@@ -10,8 +10,8 @@ use super::{LockGuard, invalid};
 #[cfg(unix)]
 use crate::os::fs::OpenOptionsExt as _;
 
-pub const AGENT_DESKTOP_VERSION: &str = "1.0.2";
-pub const AGENT_DESKTOP_TAG: &str = "v1.0.2";
+pub const AGENT_DESKTOP_VERSION: &str = "1.3.1";
+pub const AGENT_DESKTOP_TAG: &str = "v1.3.1";
 pub const AGENT_DESKTOP_REPO: &str = "vercel-labs/agent-desktop";
 pub const MAX_AGENT_DESKTOP_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -84,13 +84,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::MacosArm64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.0.2-aarch64-apple-darwin.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.0.2/agent-desktop-v1.0.2-aarch64-apple-darwin.tar.gz",
-        sha256_hex: "7bee385196d7b478de80cf05ca4304aaa38f0eba593b3406ad3c247c1773be19",
+        archive_name: "agent-desktop-v1.3.1-aarch64-apple-darwin.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.3.1/agent-desktop-v1.3.1-aarch64-apple-darwin.tar.gz",
+        sha256_hex: "9b7b7cfc74892eab46c2c85d6cb7dc4863bf8dab0a222cfcfb8ae4604c69c86c",
         sha256_bytes: [
-            0x7b, 0xee, 0x38, 0x51, 0x96, 0xd7, 0xb4, 0x78, 0xde, 0x80, 0xcf, 0x05, 0xca, 0x43,
-            0x04, 0xaa, 0xa3, 0x8f, 0x0e, 0xba, 0x59, 0x3b, 0x34, 0x06, 0xad, 0x3c, 0x24, 0x7c,
-            0x17, 0x73, 0xbe, 0x19,
+            0x9b, 0x7b, 0x7c, 0xfc, 0x74, 0x89, 0x2e, 0xab, 0x46, 0xc2, 0xc8, 0x5d, 0x6c, 0xb7,
+            0xdc, 0x48, 0x63, 0xbf, 0x8d, 0xab, 0x0a, 0x22, 0x2c, 0xfc, 0xfb, 0x8a, 0xe4, 0x60,
+            0x4c, 0x69, 0xc8, 0x6c,
         ],
         main_binary: "agent-desktop",
         colocated_helper: Some("agent-desktop-macos-helper"),
@@ -98,13 +98,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::MacosX64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.0.2-x86_64-apple-darwin.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.0.2/agent-desktop-v1.0.2-x86_64-apple-darwin.tar.gz",
-        sha256_hex: "8edda6df17eafc042395502a823dbb8415bc8ac14835a6731e4d8becc9cb4121",
+        archive_name: "agent-desktop-v1.3.1-x86_64-apple-darwin.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.3.1/agent-desktop-v1.3.1-x86_64-apple-darwin.tar.gz",
+        sha256_hex: "469da10cfb68928c58caff88b92b30526e0ca895ac06bc86b7f533b1d9b309b3",
         sha256_bytes: [
-            0x8e, 0xdd, 0xa6, 0xdf, 0x17, 0xea, 0xfc, 0x04, 0x23, 0x95, 0x50, 0x2a, 0x82, 0x3d,
-            0xbb, 0x84, 0x15, 0xbc, 0x8a, 0xc1, 0x48, 0x35, 0xa6, 0x73, 0x1e, 0x4d, 0x8b, 0xec,
-            0xc9, 0xcb, 0x41, 0x21,
+            0x46, 0x9d, 0xa1, 0x0c, 0xfb, 0x68, 0x92, 0x8c, 0x58, 0xca, 0xff, 0x88, 0xb9, 0x2b,
+            0x30, 0x52, 0x6e, 0x0c, 0xa8, 0x95, 0xac, 0x06, 0xbc, 0x86, 0xb7, 0xf5, 0x33, 0xb1,
+            0xd9, 0xb3, 0x09, 0xb3,
         ],
         main_binary: "agent-desktop",
         colocated_helper: Some("agent-desktop-macos-helper"),
@@ -112,13 +112,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::LinuxArm64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.0.2-aarch64-unknown-linux-gnu.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.0.2/agent-desktop-v1.0.2-aarch64-unknown-linux-gnu.tar.gz",
-        sha256_hex: "864cb782e0afc8bf0df19622016b24bdbd1a83fc7749f784ee82aa49a7f845eb",
+        archive_name: "agent-desktop-v1.3.1-aarch64-unknown-linux-gnu.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.3.1/agent-desktop-v1.3.1-aarch64-unknown-linux-gnu.tar.gz",
+        sha256_hex: "438990a703fbeb19775596c341c3701435e80adbfa1b2f64b82ff17567d5573b",
         sha256_bytes: [
-            0x86, 0x4c, 0xb7, 0x82, 0xe0, 0xaf, 0xc8, 0xbf, 0x0d, 0xf1, 0x96, 0x22, 0x01, 0x6b,
-            0x24, 0xbd, 0xbd, 0x1a, 0x83, 0xfc, 0x77, 0x49, 0xf7, 0x84, 0xee, 0x82, 0xaa, 0x49,
-            0xa7, 0xf8, 0x45, 0xeb,
+            0x43, 0x89, 0x90, 0xa7, 0x03, 0xfb, 0xeb, 0x19, 0x77, 0x55, 0x96, 0xc3, 0x41, 0xc3,
+            0x70, 0x14, 0x35, 0xe8, 0x0a, 0xdb, 0xfa, 0x1b, 0x2f, 0x64, 0xb8, 0x2f, 0xf1, 0x75,
+            0x67, 0xd5, 0x57, 0x3b,
         ],
         main_binary: "agent-desktop",
         colocated_helper: Some("agent-desktop-linux-clipboard-owner"),
@@ -126,13 +126,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::LinuxX64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.0.2-x86_64-unknown-linux-gnu.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.0.2/agent-desktop-v1.0.2-x86_64-unknown-linux-gnu.tar.gz",
-        sha256_hex: "ad661b7a3fd8f990a769243f4889a240ca0e2c8dab3ef5bddd6019086c71e0b4",
+        archive_name: "agent-desktop-v1.3.1-x86_64-unknown-linux-gnu.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.3.1/agent-desktop-v1.3.1-x86_64-unknown-linux-gnu.tar.gz",
+        sha256_hex: "ca77b6b75034eeb12e537dd8c0a4f2a3424119253f38b7e6bd79ba0d2fef1264",
         sha256_bytes: [
-            0xad, 0x66, 0x1b, 0x7a, 0x3f, 0xd8, 0xf9, 0x90, 0xa7, 0x69, 0x24, 0x3f, 0x48, 0x89,
-            0xa2, 0x40, 0xca, 0x0e, 0x2c, 0x8d, 0xab, 0x3e, 0xf5, 0xbd, 0xdd, 0x60, 0x19, 0x08,
-            0x6c, 0x71, 0xe0, 0xb4,
+            0xca, 0x77, 0xb6, 0xb7, 0x50, 0x34, 0xee, 0xb1, 0x2e, 0x53, 0x7d, 0xd8, 0xc0, 0xa4,
+            0xf2, 0xa3, 0x42, 0x41, 0x19, 0x25, 0x3f, 0x38, 0xb7, 0xe6, 0xbd, 0x79, 0xba, 0x0d,
+            0x2f, 0xef, 0x12, 0x64,
         ],
         main_binary: "agent-desktop",
         colocated_helper: Some("agent-desktop-linux-clipboard-owner"),
@@ -140,13 +140,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::WindowsArm64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.0.2-aarch64-pc-windows-msvc.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.0.2/agent-desktop-v1.0.2-aarch64-pc-windows-msvc.tar.gz",
-        sha256_hex: "a0ecd6e17e60a0bcfbb45533a72f2d3a7a73508769588273ef08b0477d2b9687",
+        archive_name: "agent-desktop-v1.3.1-aarch64-pc-windows-msvc.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.3.1/agent-desktop-v1.3.1-aarch64-pc-windows-msvc.tar.gz",
+        sha256_hex: "805f1f61890f9983fceaf38cda94a37a049c379435d65607db5cedd22c8ef97b",
         sha256_bytes: [
-            0xa0, 0xec, 0xd6, 0xe1, 0x7e, 0x60, 0xa0, 0xbc, 0xfb, 0xb4, 0x55, 0x33, 0xa7, 0x2f,
-            0x2d, 0x3a, 0x7a, 0x73, 0x50, 0x87, 0x69, 0x58, 0x82, 0x73, 0xef, 0x08, 0xb0, 0x47,
-            0x7d, 0x2b, 0x96, 0x87,
+            0x80, 0x5f, 0x1f, 0x61, 0x89, 0x0f, 0x99, 0x83, 0xfc, 0xea, 0xf3, 0x8c, 0xda, 0x94,
+            0xa3, 0x7a, 0x04, 0x9c, 0x37, 0x94, 0x35, 0xd6, 0x56, 0x07, 0xdb, 0x5c, 0xed, 0xd2,
+            0x2c, 0x8e, 0xf9, 0x7b,
         ],
         main_binary: "agent-desktop.exe",
         colocated_helper: None,
@@ -154,13 +154,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::WindowsX64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.0.2-x86_64-pc-windows-msvc.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.0.2/agent-desktop-v1.0.2-x86_64-pc-windows-msvc.tar.gz",
-        sha256_hex: "2186c76e7df197c0e67365e45d36d869f74714c56bb8a73817e2a66f3e18e222",
+        archive_name: "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.3.1/agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz",
+        sha256_hex: "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13",
         sha256_bytes: [
-            0x21, 0x86, 0xc7, 0x6e, 0x7d, 0xf1, 0x97, 0xc0, 0xe6, 0x73, 0x65, 0xe4, 0x5d, 0x36,
-            0xd8, 0x69, 0xf7, 0x47, 0x14, 0xc5, 0x6b, 0xb8, 0xa7, 0x38, 0x17, 0xe2, 0xa6, 0x6f,
-            0x3e, 0x18, 0xe2, 0x22,
+            0x6e, 0xe4, 0xb1, 0xe0, 0x78, 0xf4, 0xe7, 0x87, 0x92, 0xe7, 0x9f, 0x16, 0xe3, 0x2e,
+            0x4a, 0x78, 0xb9, 0x91, 0x94, 0x64, 0xaa, 0x3c, 0x55, 0x62, 0x9b, 0x7e, 0x27, 0xed,
+            0x53, 0xa0, 0x8c, 0x13,
         ],
         main_binary: "agent-desktop.exe",
         colocated_helper: None,
@@ -283,6 +283,14 @@ pub fn stage_agent_desktop(
     krill_exe: Option<&Path>,
     home: &Path,
 ) -> io::Result<Option<AgentDesktopReport>> {
+    stage_agent_desktop_with_path(krill_exe, home, None)
+}
+
+pub fn stage_agent_desktop_with_path(
+    krill_exe: Option<&Path>,
+    home: &Path,
+    search_path: Option<&OsStr>,
+) -> io::Result<Option<AgentDesktopReport>> {
     let Some(asset) = current_agent_desktop_asset() else {
         return Ok(None);
     };
@@ -300,7 +308,7 @@ pub fn stage_agent_desktop(
         }
         let staged_main = bin_dir.join(asset.main_binary);
         let staged_helper = asset.colocated_helper.map(|h| bin_dir.join(h));
-        let link = ensure_agent_desktop_cli_link(home, &staged_main, None)?;
+        let link = ensure_agent_desktop_cli_link(home, &staged_main, search_path)?;
         return Ok(Some(AgentDesktopReport {
             executable: staged_main,
             helper: staged_helper,
@@ -322,12 +330,16 @@ pub fn stage_agent_desktop(
         | ProvisionSource::UnsupportedPlatform
         | ProvisionSource::RemoteRelease(_) => Ok(None),
         ProvisionSource::LocalDir(dir) => {
-            provision_from_source(home, asset, ProvisionSource::LocalDir(dir), None).map(Some)
-        }
-        ProvisionSource::ColocatedBundle(dir) => {
-            provision_from_source(home, asset, ProvisionSource::ColocatedBundle(dir), None)
+            provision_from_source(home, asset, ProvisionSource::LocalDir(dir), search_path)
                 .map(Some)
         }
+        ProvisionSource::ColocatedBundle(dir) => provision_from_source(
+            home,
+            asset,
+            ProvisionSource::ColocatedBundle(dir),
+            search_path,
+        )
+        .map(Some),
         ProvisionSource::LocalArchive {
             path,
             expected_sha256,
@@ -338,7 +350,7 @@ pub fn stage_agent_desktop(
                 path,
                 expected_sha256,
             },
-            None,
+            search_path,
         )
         .map(Some),
     }
@@ -788,6 +800,20 @@ fn extract_and_stage_archive(
     result
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn append_fallback_dirs(base: &OsStr, fallbacks: &[&Path]) -> std::ffi::OsString {
+    let mut entries: Vec<PathBuf> = std::env::split_paths(base)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    for fallback in fallbacks {
+        if !fallback.as_os_str().is_empty() && !entries.iter().any(|existing| existing == fallback)
+        {
+            entries.push((*fallback).to_path_buf());
+        }
+    }
+    std::env::join_paths(entries).unwrap_or_else(|_| base.to_os_string())
+}
+
 pub fn ensure_agent_desktop_cli_link(
     home: &Path,
     staged_main: &Path,
@@ -797,7 +823,18 @@ pub fn ensure_agent_desktop_cli_link(
     let path_env = if let Some(p) = search_path {
         p
     } else {
-        default_path = std::env::var_os("PATH").unwrap_or_default();
+        let env_path = std::env::var_os("PATH").unwrap_or_default();
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            default_path = append_fallback_dirs(
+                &env_path,
+                &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+            );
+        }
+        #[cfg(not(all(target_os = "macos", not(test))))]
+        {
+            default_path = env_path;
+        }
         &default_path
     };
     let bin_name = staged_main
@@ -1107,7 +1144,11 @@ mod tests {
 
         let asset = current_agent_desktop_asset().unwrap();
         let main_path = src_tar_dir.join(asset.main_binary);
-        fs::write(&main_path, b"#!/bin/sh\necho 1.0.2\n").unwrap();
+        fs::write(
+            &main_path,
+            format!("#!/bin/sh\necho {AGENT_DESKTOP_VERSION}\n"),
+        )
+        .unwrap();
         fs::set_permissions(&main_path, fs::Permissions::from_mode(0o755)).unwrap();
 
         if let Some(helper) = asset.colocated_helper {
@@ -1351,6 +1392,146 @@ mod tests {
             AgentDesktopLinkStatus::ForeignPreserved(link_path.clone())
         );
         assert_eq!(fs::read(&link_path).unwrap(), b"foreign-user-binary");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn append_fallback_dirs_preserves_order_and_appends_missing_without_duplicates() {
+        let base = std::env::join_paths([
+            Path::new("/usr/bin"),
+            Path::new("/opt/homebrew/bin"),
+            Path::new("/bin"),
+        ])
+        .unwrap();
+        let merged = append_fallback_dirs(
+            &base,
+            &[
+                Path::new("/opt/homebrew/bin"),
+                Path::new("/usr/local/bin"),
+                Path::new("/usr/local/bin"),
+            ],
+        );
+        let dirs: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        );
+
+        let from_empty = append_fallback_dirs(
+            OsStr::new(""),
+            &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+        );
+        let empty_dirs: Vec<PathBuf> = std::env::split_paths(&from_empty).collect();
+        assert_eq!(
+            empty_dirs,
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn foreign_binary_on_search_path_prevents_creating_local_bin_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = temp_home("foreign-no-link");
+        let home = root.join("home");
+        let bin_dir = crate::user_dirs::share_dir(&home).join("bin");
+        let foreign_dir = root.join("homebrew-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&foreign_dir).unwrap();
+
+        let asset = current_agent_desktop_asset().unwrap();
+        for name in std::iter::once(asset.main_binary).chain(asset.colocated_helper) {
+            let path = bin_dir.join(name);
+            fs::write(&path, b"#!/bin/sh\necho staged\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(
+            bin_dir.join(VERSION_STAMP_FILE),
+            format!("{AGENT_DESKTOP_VERSION}\n"),
+        )
+        .unwrap();
+
+        let foreign_bin = foreign_dir.join(asset.main_binary);
+        fs::write(&foreign_bin, b"#!/bin/sh\necho homebrew\n").unwrap();
+        fs::set_permissions(&foreign_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link_path = home.join(".local/bin").join(asset.main_binary);
+        assert!(!link_path.exists());
+
+        let status = ensure_agent_desktop_cli_link(
+            &home,
+            &bin_dir.join(asset.main_binary),
+            Some(foreign_dir.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(
+            status,
+            AgentDesktopLinkStatus::ForeignPreserved(foreign_bin.clone())
+        );
+        assert!(
+            fs::symlink_metadata(&link_path).is_err(),
+            "~/.local/bin/agent-desktop must not be created when foreign CLI exists on PATH"
+        );
+
+        let staged_report =
+            stage_agent_desktop_with_path(None, &home, Some(foreign_dir.as_os_str()))
+                .unwrap()
+                .unwrap();
+        assert_eq!(staged_report.source, AgentDesktopSource::AlreadyStaged);
+        assert_eq!(
+            staged_report.link,
+            AgentDesktopLinkStatus::ForeignPreserved(foreign_bin)
+        );
+        assert!(fs::symlink_metadata(&link_path).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn local_bin_symlink_to_foreign_binary_is_preserved_without_overwriting() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = temp_home("foreign-symlink");
+        let home = root.join("home");
+        let bin_dir = crate::user_dirs::share_dir(&home).join("bin");
+        let local_bin = home.join(".local/bin");
+        let foreign_dir = root.join("custom-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&foreign_dir).unwrap();
+
+        let asset = current_agent_desktop_asset().unwrap();
+        let staged_main = bin_dir.join(asset.main_binary);
+        fs::write(&staged_main, b"#!/bin/sh\necho staged\n").unwrap();
+        fs::set_permissions(&staged_main, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let foreign_bin = foreign_dir.join(asset.main_binary);
+        fs::write(&foreign_bin, b"#!/bin/sh\necho foreign\n").unwrap();
+        fs::set_permissions(&foreign_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link_path = local_bin.join(asset.main_binary);
+        symlink(&foreign_bin, &link_path).unwrap();
+
+        for search_path in [OsStr::new(""), local_bin.as_os_str()] {
+            let status =
+                ensure_agent_desktop_cli_link(&home, &staged_main, Some(search_path)).unwrap();
+            assert_eq!(
+                status,
+                AgentDesktopLinkStatus::ForeignPreserved(link_path.clone())
+            );
+            assert_eq!(fs::read_link(&link_path).unwrap(), foreign_bin);
+        }
 
         fs::remove_dir_all(root).unwrap();
     }
