@@ -401,8 +401,8 @@ struct Fields {
 /// | 이벤트 | 상태 |
 /// |---|---|
 /// | `SessionStart`, Cursor `sessionStart` | done(프롬프트에서 대기, 턴 완료 여부는 wait 기준점으로 구분) |
-/// | `Stop`, `StopFailure`, `Interrupt`, Antigravity `PostInvocation`, Cursor `stop` | done(프롬프트에서 대기) |
-/// | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, Antigravity `PreInvocation`, Cursor `beforeSubmitPrompt`·`afterShellExecution`·`afterMCPExecution` | working |
+/// | `Stop`, `StopFailure`, `Interrupt`, Cursor `stop` | done(프롬프트에서 대기) |
+/// | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, Antigravity `PreInvocation`·`PostInvocation`, Cursor `beforeSubmitPrompt`·`afterShellExecution`·`afterMCPExecution` | working |
 /// | `PermissionRequest`, 질문 도구(`AskUserQuestion`·`ExitPlanMode`·`request_user_input`·`ask_question`·`ask_permission`·`question`)의 `PreToolUse`/`BeforeTool` | waiting |
 /// | `Notification`의 `permission_prompt`·`elicitation_dialog` | waiting(`idle_prompt`는 Stop 약 60초 뒤라 무시) |
 /// | `SessionEnd`, Cursor `sessionEnd` | exited |
@@ -422,7 +422,7 @@ pub fn normalize(payload: &[u8]) -> Option<AgentState> {
     let state = match f.hook_event_name.as_deref()? {
         "Stop" if f.fully_idle == Some(false) => return None,
         "SessionStart" | "sessionStart" | "Stop" | "StopFailure" | "Interrupt" | "AfterAgent"
-        | "PostInvocation" | "stop" => AgentState::Done,
+        | "stop" => AgentState::Done,
         "PreToolUse" | "BeforeTool" if asks => AgentState::Waiting,
         "UserPromptSubmit"
         | "PreToolUse"
@@ -433,6 +433,7 @@ pub fn normalize(payload: &[u8]) -> Option<AgentState> {
         | "BeforeTool"
         | "AfterTool"
         | "PreInvocation"
+        | "PostInvocation"
         | "beforeSubmitPrompt"
         | "afterShellExecution"
         | "afterMCPExecution" => AgentState::Working,

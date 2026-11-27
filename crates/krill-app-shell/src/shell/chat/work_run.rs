@@ -351,11 +351,13 @@ pub(super) enum DisplayRow {
         anchor_abs_idx: usize,
         note: Arc<ItemNote>,
     },
-    /// A settled turn's "16s 작업 완료 >" line under its prompt (Orca's `NativeChatWorkingStatus`):
-    /// pressing it shows the work folded behind the turn's answer.
+    /// A turn's status line under its prompt (Orca's `NativeChatWorkingStatus`):
+    /// `worked_secs == None` while the turn is running ("Working for {time}"),
+    /// `Some(secs)` once settled ("Worked for {time} >") with a chevron when work is folded.
     TurnBar {
         user_abs_idx: usize,
-        worked_secs: u64,
+        worked_secs: Option<u64>,
+        started_at_secs: Option<u64>,
         /// Whether anything is folded behind it (no chevron otherwise).
         folds: bool,
         expanded: bool,
@@ -1054,11 +1056,14 @@ impl MemoryReceipt {
     }
 }
 
-/// Which settled turns fold their work behind a "Worked for" line (bot chats, as Orca's do).
+/// Controls turn status bars and settled-turn folding (Orca's `NativeChatWorkingStatus`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TurnFold {
-    /// The last turn is still running: it keeps its work in view.
+    /// The last turn is still running: it keeps its work in view and shows "Working for {time}".
     pub live: bool,
+    /// Fold settled turns behind a "Worked for {time} >" bar (bot chats); regular chats keep
+    /// settled turns unfolded while still showing the live "Working for {time}" bar during work.
+    pub fold_settled: bool,
     /// Prompts (absolute indices) whose turns the reader opened.
     pub expanded: BTreeSet<usize>,
 }
@@ -1140,19 +1145,32 @@ fn fold_turns(
             .map(|r| r.span().end())
             .max()
             .unwrap_or(user_abs + 1);
-        let worked = (!(last_turn && fold.live))
-            .then(|| {
-                let at = |abs: usize| {
-                    abs.checked_sub(base_index)
-                        .and_then(|rel| items.get(rel))
-                        .and_then(|item| item_epoch_secs(item))
-                };
-                let start = at(user_abs)?;
-                let end = (user_abs + 1..raw_end).rev().find_map(at)?;
-                Some(end.saturating_sub(start))
-            })
-            .flatten();
+        let at = |abs: usize| {
+            abs.checked_sub(base_index)
+                .and_then(|rel| items.get(rel))
+                .and_then(|item| item_epoch_secs(item))
+        };
+        let start = at(user_abs);
         out.push(user_row);
+        if last_turn && fold.live {
+            out.push(DisplayRow::TurnBar {
+                user_abs_idx: user_abs,
+                worked_secs: None,
+                started_at_secs: start,
+                folds: false,
+                expanded: false,
+            });
+            out.extend(body);
+            continue;
+        }
+        if !fold.fold_settled {
+            out.extend(body);
+            continue;
+        }
+        let worked = start.and_then(|start| {
+            let end = (user_abs + 1..raw_end).rev().find_map(at)?;
+            Some(end.saturating_sub(start))
+        });
         let Some(worked_secs) = worked else {
             out.extend(body);
             continue;
@@ -1177,7 +1195,8 @@ fn fold_turns(
         let expanded = fold.expanded.contains(&user_abs);
         out.push(DisplayRow::TurnBar {
             user_abs_idx: user_abs,
-            worked_secs,
+            worked_secs: Some(worked_secs),
+            started_at_secs: start,
             folds,
             expanded,
         });
@@ -1796,6 +1815,84 @@ impl WorkRun {
         }
         self.latest_detail.as_str()
     }
+
+    /// Returns the in-flight tool call description (`"{verb} · {detail}"`) when a tool call has
+    /// not yet returned a result, matching Orca's active tool activity line.
+    pub(super) fn running_tool_label(&self) -> Option<String> {
+        for step in self.steps.iter().rev() {
+            if let WorkStep::Tool(ToolPair::CallOnly { call, .. }) = step {
+                let category = ToolCategory::from_name_and_title(&call.tool_name, &call.title);
+                let verb = category.verb(true, call.is_error);
+                let detail = call_detail(call);
+                return Some(if detail.is_empty() {
+                    verb.to_owned()
+                } else {
+                    format!("{verb} · {detail}")
+                });
+            }
+        }
+        None
+    }
+
+    /// Returns the latest non-empty reasoning step in this run for Orca-style live disclosure.
+    pub(super) fn latest_reasoning(&self) -> Option<(usize, &str)> {
+        for step in self.steps.iter().rev() {
+            if let WorkStep::Reasoning { abs_idx, item } = step {
+                let text = item.text.trim();
+                if !text.is_empty() {
+                    return Some((*abs_idx, text));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Live activity line state for the active turn tail (Orca's `nativeChatLiveLine` /
+/// `describeNativeChatActiveTurnLabel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LiveTurnActivity {
+    pub label: String,
+    pub reasoning: Option<(usize, String)>,
+}
+
+/// Resolves the live activity label and optional live reasoning disclosure for a working turn.
+/// Priority (matching Orca): Stopping… > in-flight tool call > Thinking > Working….
+pub(super) fn describe_live_activity(feed: &DisplayFeed, stopping: bool) -> LiveTurnActivity {
+    if stopping {
+        return LiveTurnActivity {
+            label: ctext::STOPPING.get().to_owned(),
+            reasoning: None,
+        };
+    }
+    match feed.rows().last() {
+        Some(DisplayRow::WorkRun(run)) => {
+            if let Some(tool_label) = run.running_tool_label() {
+                return LiveTurnActivity {
+                    label: tool_label,
+                    reasoning: None,
+                };
+            }
+            let reasoning = run
+                .latest_reasoning()
+                .map(|(abs_idx, text)| (abs_idx, text.to_owned()));
+            LiveTurnActivity {
+                label: ctext::STATE_THINKING.get().to_owned(),
+                reasoning,
+            }
+        }
+        Some(DisplayRow::Item { abs_idx, item }) if item.kind == ChatItemKind::Reasoning => {
+            let text = item.text.trim();
+            LiveTurnActivity {
+                label: ctext::STATE_THINKING.get().to_owned(),
+                reasoning: (!text.is_empty()).then(|| (*abs_idx, text.to_owned())),
+            }
+        }
+        _ => LiveTurnActivity {
+            label: ctext::STATE_WORKING_LIVE.get().to_owned(),
+            reasoning: None,
+        },
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2318,18 +2415,25 @@ struct WorkRunTiming {
 #[derive(Clone, Debug, Default)]
 pub(super) struct WorkRunTimingState {
     runs: HashMap<usize, WorkRunTiming>,
+    turn_started_at: Option<Instant>,
 }
 
 impl WorkRunTimingState {
     pub(super) fn clear(&mut self) {
         self.runs.clear();
+        self.turn_started_at = None;
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.runs.values().any(|r| r.completed_at.is_none())
+        self.turn_started_at.is_some() || self.runs.values().any(|r| r.completed_at.is_none())
     }
 
     pub(super) fn sync(&mut self, feed: &DisplayFeed, agent_state: AgentState, now: Instant) {
+        if agent_state == AgentState::Working {
+            self.turn_started_at.get_or_insert(now);
+        } else {
+            self.turn_started_at = None;
+        }
         let rows = feed.rows();
         let last_ix = rows.len().saturating_sub(1);
         let mut live_keys = Vec::new();
@@ -2357,6 +2461,11 @@ impl WorkRunTimingState {
             }
         }
         self.runs.retain(|key, _| live_keys.contains(key));
+    }
+
+    pub(super) fn turn_elapsed_secs(&self, now: Instant) -> Option<u64> {
+        self.turn_started_at
+            .map(|started| now.saturating_duration_since(started).as_secs())
     }
 
     pub(super) fn migrate_head_drain(&mut self, old_run_abs_start: Option<usize>, new_base: usize) {

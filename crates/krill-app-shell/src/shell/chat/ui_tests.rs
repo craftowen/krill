@@ -6571,3 +6571,92 @@ fn remote_chat_image_stages_via_remote_fs_and_recovers_after_transient_error(
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[gpui::test]
+fn chat_live_working_shows_orca_turn_bar_live_activity_and_reasoning_disclosure(
+    cx: &mut TestAppContext,
+) {
+    let at = |kind: ChatItemKind, text: &str, ts: &str| ChatItem {
+        kind,
+        text: text.into(),
+        at: ts.into(),
+        ..Default::default()
+    };
+    let (shell, cx) = fixture(
+        cx,
+        "chat-live-working-orca",
+        vec![
+            at(
+                ChatItemKind::User,
+                "피피토 연동도 제대로 인식 안 되는 것 같은데 해결해라",
+                "2026-11-24T13:00:00Z",
+            ),
+            at(
+                ChatItemKind::Reasoning,
+                "Checking Pipito hook normalization and working status.",
+                "2026-11-24T13:00:02Z",
+            ),
+            ChatItem {
+                kind: ChatItemKind::ToolCall,
+                tool_id: "t1".into(),
+                tool_name: "read_file".into(),
+                file_path: "crates/krilld/src/status.rs".into(),
+                at: "2026-11-24T13:00:03Z".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::ToolResult,
+                tool_id: "t1".into(),
+                text: "ok".into(),
+                at: "2026-11-24T13:00:04Z".into(),
+                ..Default::default()
+            },
+        ],
+    );
+
+    assert!(cx.debug_bounds("chat-turn-status").is_none());
+    assert!(cx.debug_bounds("desktop-chat-stop").is_none());
+    assert!(cx.debug_bounds("chat-turn-bar-0").is_none());
+
+    set_phase2b_session_state(&shell, cx, krill_proto::control::AgentState::Working, 100);
+    let turn_bar = cx
+        .debug_bounds("chat-turn-bar-0")
+        .expect("live turn bar must render under user message while working");
+    let work_run = cx
+        .debug_bounds("chat-work-run-toggle")
+        .expect("live work run must stay unfolded while working");
+    let live_row = cx
+        .debug_bounds("chat-turn-status")
+        .expect("in-feed live activity row must render while working");
+    let composer = cx.debug_bounds("desktop-chat-composer").unwrap();
+    assert!(
+        turn_bar.bottom() <= work_run.top() + px(4.),
+        "live turn bar must sit above work run: {turn_bar:?} vs {work_run:?}"
+    );
+    assert!(
+        work_run.bottom() <= live_row.top() + px(4.),
+        "live activity row must sit below work run: {work_run:?} vs {live_row:?}"
+    );
+    assert!(
+        live_row.bottom() <= composer.top() + px(1.),
+        "live activity row must sit above composer: {live_row:?} vs {composer:?}"
+    );
+    assert!(
+        cx.debug_bounds("desktop-chat-stop").is_some(),
+        "Stop button must be visible while working"
+    );
+
+    assert!(cx.debug_bounds("chat-live-reasoning").is_none());
+    cx.simulate_click(live_row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-live-reasoning").is_some(),
+        "clicking live thinking row must disclose reasoning"
+    );
+
+    set_phase2b_session_state(&shell, cx, krill_proto::control::AgentState::Done, 200);
+    assert!(cx.debug_bounds("chat-turn-status").is_none());
+    assert!(cx.debug_bounds("chat-live-reasoning").is_none());
+    assert!(cx.debug_bounds("desktop-chat-stop").is_none());
+    assert!(cx.debug_bounds("chat-turn-bar-0").is_none());
+}

@@ -1828,7 +1828,11 @@ impl Shell {
                     .w_full()
                     .min_w_0()
                     .accessibility_id("chat-composer-input")
-                    .aria_label(ctext::PROMPT_PLACEHOLDER.get()),
+                    .aria_label(if interrupt_latched {
+                        ctext::SEND_AFTER_STOP.get()
+                    } else {
+                        ctext::PROMPT_PLACEHOLDER.get()
+                    }),
             )
             .child(
                 div()
@@ -2043,68 +2047,62 @@ impl Shell {
                             .child({
                                 use gpui_component::button::ButtonCustomVariant;
                                 match primary_action {
-                                    super::ComposerPrimaryAction::Stop { latched } => Button::new(
-                                        SharedString::from(format!(
+                                    super::ComposerPrimaryAction::Stop { latched } => {
+                                        Button::new(SharedString::from(format!(
                                             "desktop-chat-stop-{}",
                                             pane.get()
-                                        )),
-                                    )
-                                    .debug_selector(|| "desktop-chat-stop".into())
-                                    .icon(
-                                        gpui_component::Icon::default()
-                                            .data(ui::icons::STOP_SQUARE_SVG)
-                                            .size(px(ui::ICON_SM)),
-                                    )
-                                    .tooltip(if latched {
-                                        ctext::STOPPING.get()
-                                    } else {
-                                        ctext::STOP.get()
-                                    })
-                                    .custom(
-                                        ButtonCustomVariant::new(cx)
-                                            .color(palette.foreground)
-                                            .foreground(palette.background)
-                                            .hover(palette.foreground.opacity(0.88))
-                                            .active(palette.foreground.opacity(0.76)),
-                                    )
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .p_0()
-                                    .rounded(px(999.))
-                                    .disabled(latched)
-                                    .on_click(cx.listener(
-                                        move |this, event: &gpui::ClickEvent, _, cx| {
-                                            if event.click_count() > 1 {
-                                                return;
-                                            }
-                                            // Orca `#47784`: clicking Stop focuses this chat pane.
-                                            if this.layout.focused() != Some(pane) {
-                                                this.change(false, cx, |l| l.focus(pane));
-                                            }
-                                            this.interrupt_chat_turn(&key, cx);
-                                        },
-                                    )),
-                                    super::ComposerPrimaryAction::Sending => {
-                                        Button::new(SharedString::from(format!(
-                                            "desktop-chat-send-{}",
-                                            pane.get()
                                         )))
-                                        .debug_selector(|| "desktop-chat-send".into())
-                                        .icon(Icon::new(IconName::ArrowUp).size(px(ui::ICON_MD)))
-                                        .tooltip(ctext::SEND.get())
+                                        .debug_selector(|| "desktop-chat-stop".into())
+                                        .icon(
+                                            gpui_component::Icon::default()
+                                                .data(ui::icons::STOP_SQUARE_SVG)
+                                                .size(px(ui::ICON_SM)),
+                                        )
+                                        .tooltip(if latched {
+                                            ctext::STOPPING.get()
+                                        } else {
+                                            ctext::STOP.get()
+                                        })
                                         .custom(
                                             ButtonCustomVariant::new(cx)
-                                                .color(palette.foreground.opacity(0.4))
+                                                .color(palette.foreground)
                                                 .foreground(palette.background)
-                                                .hover(palette.foreground.opacity(0.4))
-                                                .active(palette.foreground.opacity(0.4)),
+                                                .hover(palette.foreground.opacity(0.88))
+                                                .active(palette.foreground.opacity(0.76)),
                                         )
                                         .w(px(28.))
                                         .h(px(28.))
                                         .p_0()
                                         .rounded(px(999.))
-                                        .disabled(true)
+                                        .disabled(latched)
+                                        .on_click(cx.listener(
+                                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                                if event.click_count() > 1 {
+                                                    return;
+                                                }
+                                                // Orca `#47784`: clicking Stop focuses this chat pane.
+                                                if this.layout.focused() != Some(pane) {
+                                                    this.change(false, cx, |l| l.focus(pane));
+                                                }
+                                                this.interrupt_chat_turn(&key, cx);
+                                            },
+                                        ))
+                                        .into_any_element()
                                     }
+                                    super::ComposerPrimaryAction::Sending => div()
+                                        .id(SharedString::from(format!(
+                                            "desktop-chat-send-{}",
+                                            pane.get()
+                                        )))
+                                        .debug_selector(|| "desktop-chat-send".into())
+                                        .size(px(28.))
+                                        .rounded(px(999.))
+                                        .bg(palette.foreground.opacity(0.4))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(ui::status::working_spinner(14., palette.background))
+                                        .into_any_element(),
                                     super::ComposerPrimaryAction::Send { enabled } => {
                                         let bg = if enabled {
                                             palette.foreground
@@ -2142,6 +2140,7 @@ impl Shell {
                                                 this.submit_chat_prompt(&key, window, cx);
                                             },
                                         ))
+                                        .into_any_element()
                                     }
                                 }
                             }),
