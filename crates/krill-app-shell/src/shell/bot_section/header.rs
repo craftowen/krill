@@ -21,13 +21,33 @@ impl Shell {
     pub(super) fn bot_view(&self, cx: &gpui::App) -> BotSidebarView {
         self.bot_ui
             .view
+            .clone()
             .unwrap_or_else(|| krill_app_core::settings::bot_sidebar_view(cx))
     }
 
     pub(super) fn set_bot_view(&mut self, view: BotSidebarView, cx: &mut Context<Self>) {
-        self.bot_ui.view = Some(view);
+        self.bot_ui.view = Some(view.clone());
         krill_app_core::settings::set_bot_sidebar_view(view, cx);
         cx.notify();
+    }
+
+    pub(super) fn toggle_bot_filter(
+        &mut self,
+        host_key: &str,
+        bot_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut view = self.bot_view(cx);
+        view.toggle_bot(host_key, bot_id);
+        self.set_bot_view(view, cx);
+    }
+
+    pub(super) fn clear_bot_filter(&mut self, cx: &mut Context<Self>) {
+        let mut view = self.bot_view(cx);
+        if view.has_bot_filter() {
+            view.clear_selected_bots();
+            self.set_bot_view(view, cx);
+        }
     }
 
     /// Orca `useBotCollapseAll`: offered while some listed bot has something to fold.
@@ -304,6 +324,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let focused = self.focused_session();
+        let view_opts = self.bot_view(cx);
         let mut bots: Vec<(
             usize,
             &SidebarBot,
@@ -312,6 +333,10 @@ impl Shell {
         )> = self
             .sidebar_bots
             .iter()
+            .filter(|b| {
+                view_opts.contains_bot(b.host.as_key(), b.id.as_str())
+                    && !(view_opts.hide_paused && b.paused)
+            })
             .enumerate()
             .map(|(idx, b)| {
                 let bot_focused = focused
@@ -1119,6 +1144,23 @@ fn marked(text: &str, ranges: &[view::SearchRange], p: &'static ui::Palette) -> 
     row
 }
 
+pub(super) fn bot_visibility_summary(view: &BotSidebarView, bots: &[SidebarBot]) -> String {
+    if !view.has_bot_filter() || bots.is_empty() {
+        return text::SBO_ALL_BOTS.get().to_owned();
+    }
+    let selected: Vec<&SidebarBot> = bots
+        .iter()
+        .filter(|b| view.is_bot_selected(b.host.as_key(), b.id.as_str()))
+        .collect();
+    if selected.is_empty() || selected.len() == bots.len() {
+        text::SBO_ALL_BOTS.get().to_owned()
+    } else if let [only] = selected.as_slice() {
+        only.name.clone()
+    } else {
+        text::SBO_BOTS_SELECTED_COUNT.format(&[("n", &selected.len().to_string())])
+    }
+}
+
 fn bot_options_menu(
     menu: PopupMenu,
     this: &gpui::WeakEntity<Shell>,
@@ -1129,6 +1171,139 @@ fn bot_options_menu(
         cx.observe(&shell, |_, _, cx| cx.notify()).detach();
     }
     let menu_weak = cx.weak_entity();
+    let has_bots = this
+        .upgrade()
+        .is_some_and(|s| !s.read(cx).sidebar_bots.is_empty());
+    let bots_shell = this.clone();
+    let bots_menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+        if let Some(shell) = bots_shell.upgrade() {
+            cx.observe(&shell, |_, _, cx| cx.notify()).detach();
+        }
+        let shell = bots_shell.clone();
+        let mn = cx.weak_entity();
+        menu.min_w(px(260.))
+            .max_w(px(296.))
+            .scrollable(true)
+            .max_h(px(360.).min((window.viewport_size().height - ui::SPACE_4 * 2.).max(px(0.))))
+            .item(
+                PopupMenuItem::element(move |_, cx| {
+                    let p = ui::palette(cx);
+                    let Some(shell_entity) = shell.upgrade() else {
+                        return div().id("bots-filter-unavailable");
+                    };
+                    let s = shell_entity.read(cx);
+                    let view = s.bot_view(cx);
+                    let has_selection = view.has_bot_filter();
+                    let clear_shell = shell.clone();
+                    let clear_mn = mn.clone();
+                    let mut panel = menu_parts::submenu_panel_frame("bots-filter-panel", p)
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(ui::TEXT_XS)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.muted_foreground)
+                                        .child(text::SBO_BOTS.get()),
+                                )
+                                .child(
+                                    div()
+                                        .id("bots-filter-clear")
+                                        .debug_selector(|| "bots-filter-clear".into())
+                                        .px_1()
+                                        .py_0p5()
+                                        .rounded(ui::RADIUS_XS)
+                                        .cursor_pointer()
+                                        .text_size(ui::TEXT_XS)
+                                        .text_color(p.muted_foreground)
+                                        .hover(move |d| {
+                                            d.bg(p.accent).text_color(p.accent_foreground)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            clear_shell.update(cx, Shell::clear_bot_filter).ok();
+                                            clear_mn.update(cx, |_, cx| cx.notify()).ok();
+                                        })
+                                        .child(if has_selection {
+                                            text::SBO_CLEAR_SELECTION.get()
+                                        } else {
+                                            text::SBO_SELECT_ALL.get()
+                                        }),
+                                ),
+                        )
+                        .child(menu_parts::menu_separator(p));
+
+                    for bot in &s.sidebar_bots {
+                        let host_key = bot.host.as_key().to_owned();
+                        let bot_id = bot.id.as_str().to_owned();
+                        let checked = view.is_bot_selected(&host_key, &bot_id);
+                        let row_id = format!("bots-filter-item-{host_key}-{bot_id}");
+                        let debug_id = if bot.host.is_local() {
+                            format!("bots-filter-item-{bot_id}")
+                        } else {
+                            row_id.clone()
+                        };
+                        let remote_host_badge = (!bot.host.is_local()).then(|| {
+                            let label = s.host_display_label(&bot.host, cx);
+                            super::rows::render_remote_host_badge(
+                                format!("bots-filter-host-{host_key}-{bot_id}"),
+                                format!("bots-filter-host-{bot_id}"),
+                                label,
+                                p,
+                            )
+                        });
+                        let toggle_shell = shell.clone();
+                        let toggle_mn = mn.clone();
+                        panel = panel.child(
+                            div()
+                                .id(SharedString::from(row_id))
+                                .debug_selector(move || debug_id.clone())
+                                .px_2()
+                                .py_1()
+                                .rounded(ui::RADIUS_XS)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .hover(move |d| d.bg(p.accent).text_color(p.accent_foreground))
+                                .on_click(move |_, _, cx| {
+                                    toggle_shell
+                                        .update(cx, |s, cx| {
+                                            s.toggle_bot_filter(&host_key, &bot_id, cx);
+                                        })
+                                        .ok();
+                                    toggle_mn.update(cx, |_, cx| cx.notify()).ok();
+                                })
+                                .child(menu_parts::check_slot(checked, p))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(ui::TEXT_XS)
+                                                .text_color(p.popover_foreground)
+                                                .child(bot.name.clone()),
+                                        )
+                                        .children(remote_host_badge),
+                                ),
+                        );
+                    }
+                    panel
+                })
+                .disabled(true),
+            )
+    });
     let sort_shell = this.clone();
     let sort_menu = PopupMenu::build(window, cx, move |menu, _, cx| {
         if let Some(shell) = sort_shell.upgrade() {
@@ -1204,101 +1379,144 @@ fn bot_options_menu(
             .disabled(true),
         )
     });
+    let bots_summary_shell = this.clone();
     let label_shell = this.clone();
     let paused_shell = this.clone();
     let paused_menu = menu_weak.clone();
     let sleep_shell = this.clone();
     let sleep_menu = menu_weak;
-    menu.min_w(px(240.))
-        .item(
-            PopupMenuItem::element(|_, cx| {
-                div()
-                    .id("bots-options-menu")
-                    .debug_selector(|| "bots-options-menu".into())
-                    .py_1()
-                    .text_size(ui::TEXT_XS)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ui::palette(cx).popover_foreground)
-                    .child(text::SBO_TITLE.get())
-            })
-            .disabled(true),
-        )
-        .item(
-            PopupMenuItem::submenu(text::SBO_SORT_BY.get(), sort_menu).submenu_label(
-                move |_, cx| {
-                    let p = ui::palette(cx);
-                    let current = label_shell
-                        .upgrade()
-                        .map(|s| s.read(cx).bot_view(cx).sort)
-                        .unwrap_or_default();
-                    div()
-                        .id("bots-submenu-sort")
-                        .debug_selector(|| "bots-submenu-sort".into())
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(p.popover_foreground)
-                        .child(text::SBO_SORT_BY.get())
-                        .child(div().text_color(p.muted_foreground).child(current.label()))
-                },
-            ),
-        )
-        .separator()
-        .item(
-            PopupMenuItem::element(move |_, cx| {
-                let p = ui::palette(cx);
-                let v = paused_shell
-                    .upgrade()
-                    .map(|s| s.read(cx).bot_view(cx))
-                    .unwrap_or_default();
-                let (ps, pm) = (paused_shell.clone(), paused_menu.clone());
-                let (ss, sm) = (sleep_shell.clone(), sleep_menu.clone());
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(menu_parts::section_label(text::SBO_FILTERS.get(), p))
-                    .child(menu_parts::render_filter_toggle_row(
-                        "bots-filter-hide-paused",
-                        PAUSE_SVG,
-                        text::SBO_HIDE_PAUSED.get(),
-                        v.hide_paused,
-                        false,
-                        p,
-                        move |cx| {
-                            ps.update(cx, |s, cx| {
-                                let mut v = s.bot_view(cx);
-                                v.hide_paused = !v.hide_paused;
-                                s.set_bot_view(v, cx);
-                            })
-                            .ok();
-                            pm.update(cx, |_, cx| cx.notify()).ok();
-                        },
-                    ))
-                    .child(menu_parts::render_filter_toggle_row(
-                        "bots-filter-hide-sleeping",
-                        ui::icons::MOON_SVG,
-                        text::SBO_HIDE_SLEEPING.get(),
-                        v.hide_sleeping_workers,
-                        false,
-                        p,
-                        move |cx| {
-                            ss.update(cx, |s, cx| {
-                                let mut v = s.bot_view(cx);
-                                v.hide_sleeping_workers = !v.hide_sleeping_workers;
-                                s.set_bot_view(v, cx);
-                            })
-                            .ok();
-                            sm.update(cx, |_, cx| cx.notify()).ok();
-                        },
-                    ))
-            })
-            .disabled(true),
-        )
+    let mut menu = menu.min_w(px(240.)).item(
+        PopupMenuItem::element(|_, cx| {
+            div()
+                .id("bots-options-menu")
+                .debug_selector(|| "bots-options-menu".into())
+                .py_1()
+                .text_size(ui::TEXT_XS)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::palette(cx).popover_foreground)
+                .child(text::SBO_TITLE.get())
+        })
+        .disabled(true),
+    );
+    if has_bots {
+        menu = menu
+            .item(
+                PopupMenuItem::element(|_, cx| {
+                    menu_parts::section_label(text::SBO_SHOW_SECTION.get(), ui::palette(cx))
+                })
+                .disabled(true),
+            )
+            .item(
+                PopupMenuItem::submenu(text::SBO_BOTS.get(), bots_menu).submenu_label(
+                    move |_, cx| {
+                        let p = ui::palette(cx);
+                        let summary = bots_summary_shell.upgrade().map_or_else(
+                            || text::SBO_ALL_BOTS.get().to_owned(),
+                            |s| {
+                                let s = s.read(cx);
+                                bot_visibility_summary(&s.bot_view(cx), &s.sidebar_bots)
+                            },
+                        );
+                        div()
+                            .id("bots-submenu-bots")
+                            .debug_selector(|| "bots-submenu-bots".into())
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(p.popover_foreground)
+                            .child(text::SBO_BOTS.get())
+                            .child(
+                                div()
+                                    .id("bots-filter-summary")
+                                    .debug_selector(|| "bots-filter-summary".into())
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.muted_foreground)
+                                    .child(summary),
+                            )
+                    },
+                ),
+            )
+            .separator();
+    }
+    menu.item(
+        PopupMenuItem::submenu(text::SBO_SORT_BY.get(), sort_menu).submenu_label(move |_, cx| {
+            let p = ui::palette(cx);
+            let current = label_shell
+                .upgrade()
+                .map(|s| s.read(cx).bot_view(cx).sort)
+                .unwrap_or_default();
+            div()
+                .id("bots-submenu-sort")
+                .debug_selector(|| "bots-submenu-sort".into())
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_size(ui::TEXT_XS)
+                .text_color(p.popover_foreground)
+                .child(text::SBO_SORT_BY.get())
+                .child(div().text_color(p.muted_foreground).child(current.label()))
+        }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::element(move |_, cx| {
+            let p = ui::palette(cx);
+            let v = paused_shell
+                .upgrade()
+                .map(|s| s.read(cx).bot_view(cx))
+                .unwrap_or_default();
+            let (ps, pm) = (paused_shell.clone(), paused_menu.clone());
+            let (ss, sm) = (sleep_shell.clone(), sleep_menu.clone());
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(menu_parts::section_label(text::SBO_FILTERS.get(), p))
+                .child(menu_parts::render_filter_toggle_row(
+                    "bots-filter-hide-paused",
+                    PAUSE_SVG,
+                    text::SBO_HIDE_PAUSED.get(),
+                    v.hide_paused,
+                    false,
+                    p,
+                    move |cx| {
+                        ps.update(cx, |s, cx| {
+                            let mut v = s.bot_view(cx);
+                            v.hide_paused = !v.hide_paused;
+                            s.set_bot_view(v, cx);
+                        })
+                        .ok();
+                        pm.update(cx, |_, cx| cx.notify()).ok();
+                    },
+                ))
+                .child(menu_parts::render_filter_toggle_row(
+                    "bots-filter-hide-sleeping",
+                    ui::icons::MOON_SVG,
+                    text::SBO_HIDE_SLEEPING.get(),
+                    v.hide_sleeping_workers,
+                    false,
+                    p,
+                    move |cx| {
+                        ss.update(cx, |s, cx| {
+                            let mut v = s.bot_view(cx);
+                            v.hide_sleeping_workers = !v.hide_sleeping_workers;
+                            s.set_bot_view(v, cx);
+                        })
+                        .ok();
+                        sm.update(cx, |_, cx| cx.notify()).ok();
+                    },
+                ))
+        })
+        .disabled(true),
+    )
 }
 
 /// Lucide `pause` (Orca's "Hide paused bots" glyph).
