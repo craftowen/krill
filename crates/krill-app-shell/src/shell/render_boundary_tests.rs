@@ -1,14 +1,14 @@
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
-use gpui::TestAppContext;
+use gpui::{EntityInputHandler as _, Modifiers, TestAppContext};
 use krill_app_core::layout::Axis;
 use krill_proto::SessionId;
 use krill_proto::ipc;
-use krill_proto::screen::{Cell, Op, Revision, Seq, encode_update};
+use krill_proto::screen::{Cell, CursorShape, CursorStyle, Op, Revision, Seq, encode_update};
 
 use super::tests::{layout_of, open, state_path};
-use super::{Context, Shell};
+use super::{CURSOR_BLINK, Context, Shell};
 
 #[cfg(target_os = "macos")]
 #[derive(Default)]
@@ -214,7 +214,7 @@ fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContex
         assert!(!paint_samples.is_empty());
         let sum = |xs: &[u64]| xs.iter().sum::<u64>();
         println!(
-            "T4b Stage1 ({UPDATES} UPDATEs): shell_renders=+{shell_delta} pane_renders=+{pane_delta} pane_view=+{pane_view_delta} shell.render_total_us={} pane.refresh_total_us={} terminal.paint_total_us={} (paint_n={})",
+            "T4b Stage2 ({UPDATES} UPDATEs): shell_renders=+{shell_delta} pane_renders=+{pane_delta} pane_view=+{pane_view_delta} shell.render_total_us={} pane.refresh_total_us={} terminal.paint_total_us={} (paint_n={})",
             sum(&shell_samples),
             sum(&refresh_samples),
             sum(&paint_samples),
@@ -224,17 +224,20 @@ fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
+fn terminal_update_skips_sibling_pane_chrome_and_sidebar_and_shell_notify_skips_panes(
     cx: &mut TestAppContext,
 ) {
     const UPDATES: u64 = 10;
-    let (view, cx) = open(cx, state_path("render-boundary-stage1-isolation"));
+    let (view, cx) = open(cx, state_path("render-boundary-stage2-isolation"));
     let (ours_a, _theirs_a) = UnixStream::pair().unwrap();
     let (ours_b, _theirs_b) = UnixStream::pair().unwrap();
     let pane_a = layout_of(&view, cx).active_tab().focused;
 
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
+            if s.panel_collapsed {
+                s.toggle_panel(cx);
+            }
             s.attach_test(pane_a, SessionId(711), ours_a, cx);
             s.layout.set_session(pane_a, SessionId(711));
             s.change(true, cx, |l| {
@@ -296,17 +299,24 @@ fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
         })
     };
 
-    let (a_before, b_before, tab_bar_before, status_bar_before) = cx.update(|_, cx| {
-        let s = view.read(cx);
-        (
-            pane_view_renders(s, pane_a, cx),
-            pane_view_renders(s, pane_b, cx),
-            s.tab_bar_view.read(cx).renders,
-            s.status_bar_view.read(cx).renders,
-        )
-    });
+    let (a_before, b_before, tab_bar_before, status_bar_before, right_panel_before) =
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            (
+                pane_view_renders(s, pane_a, cx),
+                pane_view_renders(s, pane_b, cx),
+                s.tab_bar_view.read(cx).renders,
+                s.status_bar_view.read(cx).renders,
+                s.right_panel_view.read(cx).renders,
+            )
+        });
+    assert!(
+        right_panel_before > 0,
+        "right panel must be mounted and rendered before UPDATE loop"
+    );
 
-    // A' (Stage 1+2A+2B): UPDATEs on focused pane_b re-render pane_b (+N) but NOT pane_a (+0), tab_bar (+0), status_bar (+0), or sidebar (+0).
+    // A': UPDATEs on focused pane_b re-render pane_b (+N) but NOT pane_a (+0),
+    // tab_bar (+0), status_bar (+0), right_panel (+0), or sidebar (+0).
     for step in 1..=UPDATES {
         let update = encode_update(
             Revision(1 + step),
@@ -325,15 +335,17 @@ fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
         cx.run_until_parked();
     }
 
-    let (a_after, b_after, tab_bar_after, status_bar_after) = cx.update(|_, cx| {
-        let s = view.read(cx);
-        (
-            pane_view_renders(s, pane_a, cx),
-            pane_view_renders(s, pane_b, cx),
-            s.tab_bar_view.read(cx).renders,
-            s.status_bar_view.read(cx).renders,
-        )
-    });
+    let (a_after, b_after, tab_bar_after, status_bar_after, right_panel_after) =
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            (
+                pane_view_renders(s, pane_a, cx),
+                pane_view_renders(s, pane_b, cx),
+                s.tab_bar_view.read(cx).renders,
+                s.status_bar_view.read(cx).renders,
+                s.right_panel_view.read(cx).renders,
+            )
+        });
     assert_eq!(b_after - b_before, usize::try_from(UPDATES).unwrap());
     assert_eq!(
         a_after - a_before,
@@ -349,6 +361,11 @@ fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
         status_bar_after - status_bar_before,
         0,
         "status bar must not re-render on stable-title terminal UPDATEs"
+    );
+    assert_eq!(
+        right_panel_after - right_panel_before,
+        0,
+        "right panel must not re-render on stable-title terminal UPDATEs"
     );
     assert_eq!(
         sidebar_notifies.load(std::sync::atomic::Ordering::Relaxed),
@@ -424,7 +441,7 @@ fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
 
     // B' (layout close): closing pane_b removes it from layout and prunes its PaneView.
     let closed_body = krill_proto::screen::Closed {
-        seq: Seq(UPDATES + 1),
+        seq: Seq(UPDATES + 2),
     };
     let closed_frame = ipc::encode_frame(
         krill_proto::screen::kind::CLOSED,
@@ -440,4 +457,189 @@ fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
     cx.run_until_parked();
     let remaining = layout_of(&view, cx).visible();
     assert_eq!(remaining, vec![pane_a]);
+}
+
+#[gpui::test]
+fn pane_local_ime_selection_blink_and_hover_skip_chrome_views(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-pane-local"));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let (ours_a, _theirs_a) = UnixStream::pair().unwrap();
+    let (ours_b, _theirs_b) = UnixStream::pair().unwrap();
+    let pane_a = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            if s.panel_collapsed {
+                s.toggle_panel(cx);
+            }
+            s.attach_test(pane_a, SessionId(721), ours_a, cx);
+            s.layout.set_session(pane_a, SessionId(721));
+            s.change(true, cx, |l| {
+                l.split(Axis::Horizontal);
+            });
+            let pane_b = s.layout.focused().unwrap();
+            s.attach_test(pane_b, SessionId(722), ours_b, cx);
+            s.layout.set_session(pane_b, SessionId(722));
+            let init_a = encode_update(
+                Revision(1),
+                Seq(0),
+                vec![Op::Reset {
+                    cols: 40,
+                    lines: 10,
+                }],
+            )
+            .unwrap();
+            let init_b = encode_update(
+                Revision(1),
+                Seq(0),
+                vec![
+                    Op::Reset {
+                        cols: 40,
+                        lines: 10,
+                    },
+                    Op::CursorStyle(CursorStyle {
+                        shape: CursorShape::Bar,
+                        blink: true,
+                    }),
+                    Op::Line {
+                        line: 0,
+                        cells: text_cells("visit https://example.com today"),
+                    },
+                ],
+            )
+            .unwrap();
+            send_frame(s, pane_a, &init_a[0], cx);
+            send_frame(s, pane_b, &init_b[0], cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let pane_b = layout_of(&view, cx).active_tab().focused;
+    let snapshot = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            (
+                pane_view_renders(s, pane_a, cx),
+                pane_view_renders(s, pane_b, cx),
+                s.tab_bar_view.read(cx).renders,
+                s.status_bar_view.read(cx).renders,
+                s.right_panel_view.read(cx).renders,
+            )
+        })
+    };
+
+    // 1. IME preedit mark
+    let before = snapshot(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(None, "한", None, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let after = snapshot(cx);
+    assert!(after.1 > before.1, "IME preedit must re-render target pane");
+    assert_eq!(after.0, before.0, "IME must not re-render sibling pane");
+    assert_eq!(after.2, before.2, "IME must not re-render tab bar");
+    assert_eq!(after.3, before.3, "IME must not re-render status bar");
+    assert_eq!(after.4, before.4, "IME must not re-render right panel");
+
+    // 2. Selection begin/end + link hover
+    let painted_b = cx.update(|_, cx| view.read(cx).live[&pane_b].painted.get());
+    let link_pos = gpui::point(
+        painted_b.0.origin.x + painted_b.1.width * 8.0,
+        painted_b.0.origin.y + painted_b.1.height * 0.5,
+    );
+    let before = snapshot(cx);
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.select_begin(pane_b, link_pos, 2, Modifiers::default(), cx);
+            s.select_end(pane_b, cx);
+            s.update_path_hover(pane_b, link_pos, true, cx);
+        });
+    });
+    cx.run_until_parked();
+    let after = snapshot(cx);
+    assert!(
+        after.1 > before.1,
+        "selection/hover must re-render target pane"
+    );
+    assert_eq!(
+        after.0, before.0,
+        "selection/hover must not re-render sibling pane"
+    );
+    assert_eq!(
+        after.2, before.2,
+        "selection/hover must not re-render tab bar"
+    );
+    assert_eq!(
+        after.3, before.3,
+        "selection/hover must not re-render status bar"
+    );
+    assert_eq!(
+        after.4, before.4,
+        "selection/hover must not re-render right panel"
+    );
+
+    // 3. Cursor blink tick: sync each mock pane's screen dimensions to its fitted grid
+    // so the 75ms fit-reclaim timer does not fire against the mock socket during the
+    // 530ms clock advance.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let grid_a = s.live[&pane_a].pane.grid().unwrap_or((40, 10));
+            let grid_b = s.live[&pane_b].pane.grid().unwrap_or((40, 10));
+            let fit_a = encode_update(
+                Revision(2),
+                Seq(1),
+                vec![Op::Reset {
+                    cols: grid_a.0,
+                    lines: grid_a.1,
+                }],
+            )
+            .unwrap();
+            let fit_b = encode_update(
+                Revision(2),
+                Seq(1),
+                vec![
+                    Op::Reset {
+                        cols: grid_b.0,
+                        lines: grid_b.1,
+                    },
+                    Op::CursorStyle(CursorStyle {
+                        shape: CursorShape::Bar,
+                        blink: true,
+                    }),
+                ],
+            )
+            .unwrap();
+            send_frame(s, pane_a, &fit_a[0], cx);
+            send_frame(s, pane_b, &fit_b[0], cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let before = snapshot(cx);
+    cx.executor().advance_clock(CURSOR_BLINK);
+    cx.run_until_parked();
+    let after = snapshot(cx);
+    assert!(
+        after.1 > before.1,
+        "cursor blink must re-render focused pane"
+    );
+    assert_eq!(
+        after.0, before.0,
+        "cursor blink must not re-render sibling pane"
+    );
+    assert_eq!(after.2, before.2, "cursor blink must not re-render tab bar");
+    assert_eq!(
+        after.3, before.3,
+        "cursor blink must not re-render status bar"
+    );
+    assert_eq!(
+        after.4, before.4,
+        "cursor blink must not re-render right panel"
+    );
 }

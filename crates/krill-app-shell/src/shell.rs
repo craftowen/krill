@@ -1001,9 +1001,10 @@ pub struct Shell {
     pane_views: HashMap<PaneId, gpui::Entity<pane_view::PaneView>>,
     pane_render_keys: HashMap<PaneId, pane_view::PaneRenderKey>,
     pane_views_notified: HashSet<PaneId>,
-    /// T4b 2단계: 크롬 형제 캐시 뷰(탭바·상태바 등)와 `Shell` notify 동기화 구독.
+    /// T4b 2단계: 크롬 형제 캐시 뷰(탭바·상태바·우측 패널)와 `Shell` notify 동기화 구독.
     tab_bar_view: gpui::Entity<chrome_views::TabBarView>,
     status_bar_view: gpui::Entity<chrome_views::StatusBarView>,
+    right_panel_view: gpui::Entity<chrome_views::RightPanelView>,
     _chrome_sync: Subscription,
     /// 테스트에서 루트 `Shell::render` 호출 횟수를 확인하는 카운터.
     #[cfg(test)]
@@ -1519,9 +1520,14 @@ impl Shell {
             let weak = cx.weak_entity();
             cx.new(|_| chrome_views::StatusBarView::new(weak))
         };
+        let right_panel_view = {
+            let weak = cx.weak_entity();
+            cx.new(|_| chrome_views::RightPanelView::new(weak))
+        };
         let chrome_sync = cx.observe_self(|this, cx| {
             this.tab_bar_view.update(cx, |_, cx| cx.notify());
             this.status_bar_view.update(cx, |_, cx| cx.notify());
+            this.right_panel_view.update(cx, |_, cx| cx.notify());
         });
         let mut shell = Self {
             language: krill_app_core::i18n::language(),
@@ -1710,6 +1716,7 @@ impl Shell {
             pane_views_notified: HashSet::new(),
             tab_bar_view,
             status_bar_view,
+            right_panel_view,
             _chrome_sync: chrome_sync,
             #[cfg(test)]
             renders: 0,
@@ -9531,20 +9538,8 @@ impl Render for Shell {
         );
         // Orca's bot page: a chat in a bot's folder gets the bot's own right sidebar,
         // and a group chat page gets the merged BotGroupItemsPanel.
-        let group_page = self.focused_bot_group().cloned();
-        let bot_page = if group_page.is_none() {
-            self.focused_bot().cloned()
-        } else {
-            None
-        };
-        self.sync_bot_files_chrome(bot_page.is_some(), cx);
-        let panel_body = if let Some(group) = group_page.filter(|_| show_panel) {
-            self.render_bot_group_panel(&group, panel_width, window, cx)
-        } else if let Some(bot) = bot_page.filter(|_| show_panel) {
-            self.render_bot_panel(&bot, panel_width, window, cx)
-        } else {
-            self.diff.clone().into_any_element()
-        };
+        let is_bot_page = self.focused_bot_group().is_none() && self.focused_bot().is_some();
+        self.sync_bot_files_chrome(is_bot_page, cx);
         let p = krill_app_core::ui::palette(cx);
         let (sidebar_bg, bg, fg) = (p.sidebar, p.background, p.foreground);
         let shell_bg = if translucent {
@@ -10354,7 +10349,13 @@ impl Render for Shell {
                                 .flex()
                                 .flex_col()
                                 .bg(sidebar_bg)
-                                .child(div().flex_1().min_h_0().child(panel_body)),
+                                .child(
+                                    div().flex_1().min_h_0().child(
+                                        self.right_panel_view
+                                            .clone()
+                                            .cached(gpui::StyleRefinement::default().size_full()),
+                                    ),
+                                ),
                         )
                     }),
             )
