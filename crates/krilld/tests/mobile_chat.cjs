@@ -7248,7 +7248,7 @@ async function unboundEmptyAndVisibilityTransitions() {
       ];
       let quietPollSeq = 0;
       const pq = fixture({
-        capabilities: {},
+        capabilities: { chat_tail: true },
         handler: async (req) => {
           if (req.action !== "chat_poll") return {};
           quietPollSeq++;
@@ -7302,6 +7302,45 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert(firstAsstText.includes("All quiet on main."), "trailing marker stripped from prose");
       assert(!firstAsstText.includes("[[KRILL_QUIET]]"), "stripped assistant card must not contain [[KRILL_QUIET]]");
       assert(secondAsstText.includes("[[KRILL_QUIET]]"), "backtick-wrapped mid-sentence mention stays intact");
+
+      // Copy button and Actions sheet (Copy & Quote) on assistant cards strip trailing [[KRILL_QUIET]],
+      // while user messages preserve [[KRILL_QUIET]] verbatim.
+      const qAsstCopyBtn = qAssistantCards[0].descendants().find((n) => n.className === "icon-button chat-copy");
+      const qAsstMoreBtn = qAssistantCards[0].descendants().find((n) => n.className === "icon-button chat-msg-more");
+      assert(qAsstCopyBtn && qAsstMoreBtn, "assistant card exposes copy and actions buttons");
+      qAsstCopyBtn.action();
+      await flush();
+      assert.equal(pq.copied.at(-1), "All quiet on main.", "assistant copy button strips trailing [[KRILL_QUIET]]");
+
+      qAsstMoreBtn.action();
+      const qSheet = pq.find("chat-actions-sheet");
+      assert.equal(qSheet.open, true, "assistant actions sheet opens");
+      qSheet.descendants().find((n) => n.textContent === "Copy").action();
+      await flush();
+      assert.equal(pq.copied.at(-1), "All quiet on main.", "assistant actions sheet Copy strips trailing [[KRILL_QUIET]]");
+
+      qAsstMoreBtn.action();
+      qSheet.descendants().find((n) => n.textContent === "Quote").action();
+      await flush();
+      assert.equal(pq.find("chat-input").value, "> All quiet on main.\n\n", "assistant actions sheet Quote strips trailing [[KRILL_QUIET]]");
+
+      const qUserCopyBtn = qUserCards[0].descendants().find((n) => n.className === "icon-button chat-copy");
+      const qUserMoreBtn = qUserCards[0].descendants().find((n) => n.className === "icon-button chat-msg-more");
+      assert(qUserCopyBtn && qUserMoreBtn, "user card exposes copy and actions buttons");
+      qUserCopyBtn.action();
+      await flush();
+      assert.equal(pq.copied.at(-1), "Why did it say [[KRILL_QUIET]]", "user copy button preserves [[KRILL_QUIET]] verbatim");
+
+      qUserMoreBtn.action();
+      qSheet.descendants().find((n) => n.textContent === "Copy").action();
+      await flush();
+      assert.equal(pq.copied.at(-1), "Why did it say [[KRILL_QUIET]]", "user actions sheet Copy preserves [[KRILL_QUIET]] verbatim");
+
+      pq.find("chat-input").value = "";
+      qUserMoreBtn.action();
+      qSheet.descendants().find((n) => n.textContent === "Quote").action();
+      await flush();
+      assert.equal(pq.find("chat-input").value, "> Why did it say [[KRILL_QUIET]]\n\n", "user actions sheet Quote preserves [[KRILL_QUIET]] verbatim");
 
       // Scrolled up + polling a pure quiet assistant item must not set unreadFromId,
       // while a subsequent visible item still sets unreadFromId and strips its trailing marker.

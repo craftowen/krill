@@ -2938,7 +2938,7 @@ actionsDialog.replaceChildren();
 function openMessageActions(item) {
 if (!item || disposed) return;
 const list = el("div", undefined, "chat-actions-sheet-list");
-const text = String(item.text || "");
+const text = assistantDisplayText(item);
 if (text.trim()) {
 list.append(
 button(
@@ -2979,7 +2979,7 @@ function messageMeta(item) {
 const meta = el("footer", undefined, "chat-meta"),
 copy = button(
 t("Copy"),
-() => copyText(item.text, copy),
+() => copyText(assistantDisplayText(item), copy),
 "icon-button chat-copy",
 "copy",
 );
