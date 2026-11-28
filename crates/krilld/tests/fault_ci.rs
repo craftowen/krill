@@ -13,7 +13,8 @@
 //!    세션 디스크 상한(≤ 32MiB)·토큰 버킷 Gap 기록 검증.
 //! 4. [`fault_injection_accelerated_24h_memory_soak`]:
 //!    10세션(120×40) × 24에포크(24시간 가속) 연속 출력·세그먼트 봉인·재접속 부하에서
-//!    데몬 `phys_footprint` 상한(≤ 60MiB, 전체 ≤ 200MiB)과 워밍업 이후 24에포크 증가량(≤ 20MiB 차단선) 검증.
+//!    출력 직후 데몬 `phys_footprint` 상한(≤ 60MiB)·증가량(≤ 20MiB)과
+//!    임시 캐시 정리 뒤 정착 `phys_footprint` 상한(≤ 48MiB)·증가량(≤ 10MiB) 검증.
 //! 5. [`release_gui_survival_e2e_2_and_3_three_rounds`] (`#[ignore]`):
 //!    실제 release `krill-app` GUI 프로세스로 생존 e2e ②(업데이트)·③(krilld kill -9 자동 복구) 3회 연속 검증.
 
@@ -1053,10 +1054,23 @@ fn fault_injection_output_flood_isolation_and_disk_cap() {
 
 /// 장애 주입: 24시간 메모리 가속 측정(10세션 120×40 × 24에포크 연속 출력·세그먼트 봉인·재접속·히스토리 조회).
 /// 워밍업(에포크 2 + 숨김 세션 강등) 이후 에포크 24까지의 데몬 `phys_footprint` 증가량이 차단선(≤ 20MiB) 안이고,
-/// 데몬 합계(≤ 60MiB) 및 전체 합계(≤ 200MiB) 예산 안임을 검사한다.
+/// 출력 직후 데몬 합계(≤ 60MiB)와 숨긴 세션 임시 캐시(`TRIM_DELAY` = 1s) 정리 뒤 정착 합계(≤ 48MiB)·증가량(≤ 10MiB)이
+/// 각 예산 안임을 검사한다.
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "macOS 전용: /usr/bin/footprint")]
 fn fault_injection_accelerated_24h_memory_soak() {
+    // 숨긴 세션의 임시 출력 캐시 정리 지연(`crates/krilld/src/term.rs` `TRIM_DELAY` = 1s)보다 충분히 뒤에 정착 값을 잰다.
+    // epoch 12·마지막 epoch 2곳에서만 기다려 총 증가 시간을 3초 안으로 묶는다.
+    const SETTLE_WAIT: Duration = Duration::from_millis(1_350);
+    // 2026-11-28 실측 5회(debug, `uptime` load averages 5.36~6.54 / 7.26~7.71 / 6.03~6.12):
+    // - e12 정착 합계(krilld+holder): 35,504 / 32,768 / 32,176 / 30,704 / 40,288 KiB
+    // - e24 정착 합계(`daemon_settled`): 36,016 / 34,064 / 31,984 / 31,136 / 40,192 KiB
+    // - 최댓값 40,288 KiB(39.34 MiB), `settled_delta(e24-e12)` -192~+1,296 KiB.
+    // 최댓값에 약 +8.7 MiB 여유(아레나 0 슬랩 편차·release 차이 흡수)를 두되 미정리 임시 캐시(~55~57 MiB)보다
+    // 충분히 낮게 48 MiB로 고정한다. 정착 증가량 상한은 기존 20 MiB의 절반인 10 MiB.
+    const SETTLED_BUDGET_KIB: u64 = 48 * 1024;
+    const SETTLED_DRIFT_LIMIT_KIB: i64 = 10 * 1024;
+
     let mut rig = Rig::new("soak24");
     let paths = rig.install_bins("bin");
     let (holder_pid, mut c, hello) = rig.start_holder(&paths);
@@ -1108,6 +1122,7 @@ fn fault_injection_accelerated_24h_memory_soak() {
     // 앱의 활성 탭(세션 0)에 화면 구독자를 붙이고, 나머지 9개 세션은 백그라운드 탭(구독자 0 → 강등)으로 둔다.
     let mut active_view = ScreenClient::attach(&rig.sock, sessions[0].0);
     let mut samples_kib: Vec<(usize, u64, u64)> = Vec::new();
+    let mut settled_samples_kib: Vec<(usize, u64, u64)> = Vec::new();
     for epoch in 1..=epochs {
         fs::write(rig.dir.join(format!("epoch-{epoch}")), []).unwrap();
         let deadline = Instant::now() + WAIT;
@@ -1166,9 +1181,19 @@ fn fault_injection_accelerated_24h_memory_soak() {
             }
         }
         if matches!(epoch, 2 | 6 | 12 | 18) || epoch == epochs {
+            let sampled_at = Instant::now();
             let krilld_kib = footprint_bytes(krilld_pid) / 1024;
             let holder_kib = footprint_bytes(holder_pid) / 1024;
             samples_kib.push((epoch, krilld_kib, holder_kib));
+            if epoch == 12 || epoch == epochs {
+                let settle_wait = SETTLE_WAIT.saturating_sub(sampled_at.elapsed());
+                if !settle_wait.is_zero() {
+                    thread::sleep(settle_wait);
+                }
+                let settled_krilld_kib = footprint_bytes(krilld_pid) / 1024;
+                let settled_holder_kib = footprint_bytes(holder_pid) / 1024;
+                settled_samples_kib.push((epoch, settled_krilld_kib, settled_holder_kib));
+            }
         }
     }
     drop(active_view);
@@ -1183,8 +1208,13 @@ fn fault_injection_accelerated_24h_memory_soak() {
     let daemon_total_kib = end_krilld + end_holder;
     let drift_kib = i64::try_from(daemon_total_kib).unwrap()
         - i64::try_from(base_krilld + base_holder).unwrap();
+    let (_, base_settled_krilld, base_settled_holder) = settled_samples_kib[0];
+    let &(_, end_settled_krilld, end_settled_holder) = settled_samples_kib.last().unwrap();
+    let daemon_settled_kib = end_settled_krilld + end_settled_holder;
+    let settled_delta_kib = i64::try_from(daemon_settled_kib).unwrap()
+        - i64::try_from(base_settled_krilld + base_settled_holder).unwrap();
     eprintln!(
-        "MK-064 24-epoch soak (10x 120x40, warmup={warmup_lines}, epoch={lines_per_epoch}): samples(epoch, krilld KiB, holder KiB)={samples_kib:?}, daemon_total={daemon_total_kib}KiB, drift(e{epochs}-e12)={drift_kib:+}KiB"
+        "MK-064 24-epoch soak (10x 120x40, warmup={warmup_lines}, epoch={lines_per_epoch}): samples(epoch, krilld KiB, holder KiB)={samples_kib:?}, daemon_total={daemon_total_kib}KiB, drift(e{epochs}-e12)={drift_kib:+}KiB, settled(epoch, krilld KiB, holder KiB)={settled_samples_kib:?}, daemon_settled={daemon_settled_kib}KiB, settled_delta(e{epochs}-e12)={settled_delta_kib:+}KiB"
     );
     assert!(
         daemon_total_kib <= 60 * 1024,
@@ -1193,6 +1223,17 @@ fn fault_injection_accelerated_24h_memory_soak() {
     assert!(
         drift_kib <= 20 * 1024,
         "24-epoch memory drift {drift_kib}KiB > 20MiB blocking limit"
+    );
+    for &(epoch, krilld_kib, holder_kib) in &settled_samples_kib {
+        let settled_kib = krilld_kib + holder_kib;
+        assert!(
+            settled_kib <= SETTLED_BUDGET_KIB,
+            "settled daemon footprint at epoch {epoch} {settled_kib}KiB > {SETTLED_BUDGET_KIB}KiB budget"
+        );
+    }
+    assert!(
+        settled_delta_kib <= SETTLED_DRIFT_LIMIT_KIB,
+        "24-epoch settled memory drift {settled_delta_kib}KiB > {SETTLED_DRIFT_LIMIT_KIB}KiB blocking limit"
     );
     let dir = rig.dir.clone();
     drop(rig);
