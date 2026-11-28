@@ -1052,6 +1052,58 @@ fn fault_injection_output_flood_isolation_and_disk_cap() {
     assert_no_holders(&dir);
 }
 
+// 2026-11-28 실측 5회(debug, `uptime` load averages 5.36~6.54 / 7.26~7.71 / 6.03~6.12):
+// - e12 정착 합계(krilld+holder): 35,504 / 32,768 / 32,176 / 30,704 / 40,288 KiB
+// - e24 정착 합계(`daemon_settled`): 36,016 / 34,064 / 31,984 / 31,136 / 40,192 KiB
+// - 최댓값 40,288 KiB(39.34 MiB), `settled_delta(e24-e12)` -192~+1,296 KiB.
+// 최댓값에 약 +8.7 MiB 여유(아레나 0 슬랩 편차·release 차이 흡수)를 두되 미정리 임시 캐시(~55~57 MiB)보다
+// 충분히 낮게 48 MiB로 고정한다. 정착 증가량 상한은 기존 20 MiB의 절반인 10 MiB.
+const SOAK_SETTLED_BUDGET_KIB: u64 = 48 * 1024;
+const SOAK_SETTLED_DRIFT_LIMIT_KIB: i64 = 10 * 1024;
+
+/// 숨긴 세션의 임시 출력 캐시 정리 지연(`crates/krilld/src/term.rs` `TRIM_DELAY` = 1s) 뒤 정착 `phys_footprint`를 잰다.
+/// 정상 부하에서는 1차 대기(`1,350ms`) 뒤 한 번 재고 바로 끝나 총 증가 시간을 3초 안으로 묶고,
+/// 부하로 PTY 드레인·정리가 늦어 상한/증가량 초과 또는 미정리 상태일 때만 200ms 간격으로 최대 5초까지 다시 잰다.
+fn sample_soak_settled(
+    krilld_pid: u32,
+    holder_pid: u32,
+    sampled_at: Instant,
+    immediate_total_kib: u64,
+    base_settled_total_kib: Option<u64>,
+) -> (u64, u64, usize) {
+    const INITIAL_WAIT: Duration = Duration::from_millis(1_350);
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+    const MAX_WAIT: Duration = Duration::from_secs(5);
+    const MIN_SETTLE_DROP_KIB: u64 = 12 * 1024;
+
+    let initial_wait = INITIAL_WAIT.saturating_sub(sampled_at.elapsed());
+    if !initial_wait.is_zero() {
+        thread::sleep(initial_wait);
+    }
+    let deadline = sampled_at + MAX_WAIT;
+    let mut retries = 0usize;
+    loop {
+        let krilld_kib = footprint_bytes(krilld_pid) / 1024;
+        let holder_kib = footprint_bytes(holder_pid) / 1024;
+        let total_kib = krilld_kib + holder_kib;
+        let over_budget = total_kib > SOAK_SETTLED_BUDGET_KIB;
+        let over_drift = base_settled_total_kib.is_some_and(|base| {
+            i64::try_from(total_kib).unwrap() - i64::try_from(base).unwrap()
+                > SOAK_SETTLED_DRIFT_LIMIT_KIB
+        });
+        let untrimmed = immediate_total_kib > SOAK_SETTLED_BUDGET_KIB
+            && immediate_total_kib.saturating_sub(total_kib) < MIN_SETTLE_DROP_KIB;
+        if (!over_budget && !over_drift && !untrimmed) || Instant::now() >= deadline {
+            return (krilld_kib, holder_kib, retries);
+        }
+        let nap = POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+        if !nap.is_zero() {
+            thread::sleep(nap);
+        }
+        retries += 1;
+    }
+}
+
 /// 장애 주입: 24시간 메모리 가속 측정(10세션 120×40 × 24에포크 연속 출력·세그먼트 봉인·재접속·히스토리 조회).
 /// 워밍업(에포크 2 + 숨김 세션 강등) 이후 에포크 24까지의 데몬 `phys_footprint` 증가량이 차단선(≤ 20MiB) 안이고,
 /// 출력 직후 데몬 합계(≤ 60MiB)와 숨긴 세션 임시 캐시(`TRIM_DELAY` = 1s) 정리 뒤 정착 합계(≤ 48MiB)·증가량(≤ 10MiB)이
@@ -1059,18 +1111,6 @@ fn fault_injection_output_flood_isolation_and_disk_cap() {
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "macOS 전용: /usr/bin/footprint")]
 fn fault_injection_accelerated_24h_memory_soak() {
-    // 숨긴 세션의 임시 출력 캐시 정리 지연(`crates/krilld/src/term.rs` `TRIM_DELAY` = 1s)보다 충분히 뒤에 정착 값을 잰다.
-    // epoch 12·마지막 epoch 2곳에서만 기다려 총 증가 시간을 3초 안으로 묶는다.
-    const SETTLE_WAIT: Duration = Duration::from_millis(1_350);
-    // 2026-11-28 실측 5회(debug, `uptime` load averages 5.36~6.54 / 7.26~7.71 / 6.03~6.12):
-    // - e12 정착 합계(krilld+holder): 35,504 / 32,768 / 32,176 / 30,704 / 40,288 KiB
-    // - e24 정착 합계(`daemon_settled`): 36,016 / 34,064 / 31,984 / 31,136 / 40,192 KiB
-    // - 최댓값 40,288 KiB(39.34 MiB), `settled_delta(e24-e12)` -192~+1,296 KiB.
-    // 최댓값에 약 +8.7 MiB 여유(아레나 0 슬랩 편차·release 차이 흡수)를 두되 미정리 임시 캐시(~55~57 MiB)보다
-    // 충분히 낮게 48 MiB로 고정한다. 정착 증가량 상한은 기존 20 MiB의 절반인 10 MiB.
-    const SETTLED_BUDGET_KIB: u64 = 48 * 1024;
-    const SETTLED_DRIFT_LIMIT_KIB: i64 = 10 * 1024;
-
     let mut rig = Rig::new("soak24");
     let paths = rig.install_bins("bin");
     let (holder_pid, mut c, hello) = rig.start_holder(&paths);
@@ -1123,6 +1163,7 @@ fn fault_injection_accelerated_24h_memory_soak() {
     let mut active_view = ScreenClient::attach(&rig.sock, sessions[0].0);
     let mut samples_kib: Vec<(usize, u64, u64)> = Vec::new();
     let mut settled_samples_kib: Vec<(usize, u64, u64)> = Vec::new();
+    let mut settled_retries = 0usize;
     for epoch in 1..=epochs {
         fs::write(rig.dir.join(format!("epoch-{epoch}")), []).unwrap();
         let deadline = Instant::now() + WAIT;
@@ -1186,12 +1227,15 @@ fn fault_injection_accelerated_24h_memory_soak() {
             let holder_kib = footprint_bytes(holder_pid) / 1024;
             samples_kib.push((epoch, krilld_kib, holder_kib));
             if epoch == 12 || epoch == epochs {
-                let settle_wait = SETTLE_WAIT.saturating_sub(sampled_at.elapsed());
-                if !settle_wait.is_zero() {
-                    thread::sleep(settle_wait);
-                }
-                let settled_krilld_kib = footprint_bytes(krilld_pid) / 1024;
-                let settled_holder_kib = footprint_bytes(holder_pid) / 1024;
+                let base_settled_total_kib = settled_samples_kib.first().map(|&(_, k, h)| k + h);
+                let (settled_krilld_kib, settled_holder_kib, retries) = sample_soak_settled(
+                    krilld_pid,
+                    holder_pid,
+                    sampled_at,
+                    krilld_kib + holder_kib,
+                    base_settled_total_kib,
+                );
+                settled_retries += retries;
                 settled_samples_kib.push((epoch, settled_krilld_kib, settled_holder_kib));
             }
         }
@@ -1214,7 +1258,7 @@ fn fault_injection_accelerated_24h_memory_soak() {
     let settled_delta_kib = i64::try_from(daemon_settled_kib).unwrap()
         - i64::try_from(base_settled_krilld + base_settled_holder).unwrap();
     eprintln!(
-        "MK-064 24-epoch soak (10x 120x40, warmup={warmup_lines}, epoch={lines_per_epoch}): samples(epoch, krilld KiB, holder KiB)={samples_kib:?}, daemon_total={daemon_total_kib}KiB, drift(e{epochs}-e12)={drift_kib:+}KiB, settled(epoch, krilld KiB, holder KiB)={settled_samples_kib:?}, daemon_settled={daemon_settled_kib}KiB, settled_delta(e{epochs}-e12)={settled_delta_kib:+}KiB"
+        "MK-064 24-epoch soak (10x 120x40, warmup={warmup_lines}, epoch={lines_per_epoch}): samples(epoch, krilld KiB, holder KiB)={samples_kib:?}, daemon_total={daemon_total_kib}KiB, drift(e{epochs}-e12)={drift_kib:+}KiB, settled(epoch, krilld KiB, holder KiB)={settled_samples_kib:?}, daemon_settled={daemon_settled_kib}KiB, settled_delta(e{epochs}-e12)={settled_delta_kib:+}KiB, settled_retries={settled_retries}"
     );
     assert!(
         daemon_total_kib <= 60 * 1024,
@@ -1227,13 +1271,13 @@ fn fault_injection_accelerated_24h_memory_soak() {
     for &(epoch, krilld_kib, holder_kib) in &settled_samples_kib {
         let settled_kib = krilld_kib + holder_kib;
         assert!(
-            settled_kib <= SETTLED_BUDGET_KIB,
-            "settled daemon footprint at epoch {epoch} {settled_kib}KiB > {SETTLED_BUDGET_KIB}KiB budget"
+            settled_kib <= SOAK_SETTLED_BUDGET_KIB,
+            "settled daemon footprint at epoch {epoch} {settled_kib}KiB > {SOAK_SETTLED_BUDGET_KIB}KiB budget"
         );
     }
     assert!(
-        settled_delta_kib <= SETTLED_DRIFT_LIMIT_KIB,
-        "24-epoch settled memory drift {settled_delta_kib}KiB > {SETTLED_DRIFT_LIMIT_KIB}KiB blocking limit"
+        settled_delta_kib <= SOAK_SETTLED_DRIFT_LIMIT_KIB,
+        "24-epoch settled memory drift {settled_delta_kib}KiB > {SOAK_SETTLED_DRIFT_LIMIT_KIB}KiB blocking limit"
     );
     let dir = rig.dir.clone();
     drop(rig);
