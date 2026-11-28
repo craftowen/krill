@@ -1,4 +1,5 @@
 use super::super::changes::tests::Dir;
+use super::stat_poll::*;
 use super::*;
 use std::thread;
 
