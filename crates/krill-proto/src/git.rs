@@ -975,7 +975,7 @@ fn record_prompt(
                 entry.history.record_context(prompt, unix_ns) || repaired
             }
         };
-        if !changed && event_id.is_none() {
+        if !changed && (matches!(source, PromptRecord::Context) || event_id.is_none()) {
             return None;
         }
         if let Some(id) = event_id {
@@ -1633,6 +1633,90 @@ mod slug_tests {
         // Removing the file clears cached entry
         std::fs::remove_file(dir.join(SESSION_PROMPTS_FILE)).unwrap();
         assert!(load_session_prompt_histories(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn noop_pre_invocation_does_not_rewrite_file_or_evict_submit_hook_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-preinv-noop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sid = crate::SessionId(42);
+        let submit_id = crate::hook::EventId {
+            unix_ns: 1_700_000_000_000_000_000,
+            pid: 1,
+        };
+        let submit_payload = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "Fix daemon pre-invocation disk storm"
+        });
+        assert!(
+            record_session_prompt_from_hook(
+                &dir,
+                sid,
+                submit_payload.to_string().as_bytes(),
+                submit_id,
+            )
+            .unwrap()
+        );
+
+        let prompts_path = dir.join(SESSION_PROMPTS_FILE);
+        let mtime_before = std::fs::metadata(&prompts_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let bytes_before = std::fs::read(&prompts_path).unwrap();
+
+        // Fire 40 (> 32-slot hook_ids ring buffer) no-op PreInvocation hooks with distinct EventIds.
+        let pre_inv_payload = serde_json::json!({
+            "hook_event_name": "PreInvocation",
+            "lastUserInput": "Fix daemon pre-invocation disk storm"
+        });
+        let pre_inv_bytes = pre_inv_payload.to_string();
+        for i in 1_u32..=40 {
+            let pre_id = crate::hook::EventId {
+                unix_ns: submit_id.unix_ns + u64::from(i) * 1_000_000_000,
+                pid: i + 10,
+            };
+            assert!(
+                !record_session_prompt_from_hook(&dir, sid, pre_inv_bytes.as_bytes(), pre_id)
+                    .unwrap(),
+                "no-op PreInvocation #{i} should not record a new prompt"
+            );
+        }
+
+        let mtime_after = std::fs::metadata(&prompts_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let bytes_after = std::fs::read(&prompts_path).unwrap();
+        assert_eq!(
+            mtime_after, mtime_before,
+            "no-op PreInvocation hooks must not rewrite session-prompts.json"
+        );
+        assert_eq!(bytes_after, bytes_before);
+
+        // Replaying the original UserPromptSubmit EventId must still be deduplicated (not evicted).
+        assert!(
+            !record_session_prompt_from_hook(
+                &dir,
+                sid,
+                submit_payload.to_string().as_bytes(),
+                submit_id,
+            )
+            .unwrap(),
+            "original UserPromptSubmit EventId must remain in hook_ids"
+        );
+        let hist = load_session_prompt_histories(&dir).remove(&sid).unwrap();
+        assert_eq!(hist.total_turns, 1);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }
