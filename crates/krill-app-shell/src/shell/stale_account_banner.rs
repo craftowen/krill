@@ -20,6 +20,18 @@ struct Switching {
     waiting_for_turn: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum StaleAccountKey {
+    Switching {
+        next: String,
+        waiting_for_turn: bool,
+    },
+    Stale {
+        current: String,
+        next: String,
+    },
+}
+
 fn non_empty(value: &str) -> Option<&str> {
     Some(value.trim()).filter(|v| !v.is_empty())
 }
@@ -95,6 +107,21 @@ impl Shell {
                 account_id: target.id,
             },
         })
+    }
+
+    pub(super) fn stale_account_key(&self, id: PaneId, cx: &App) -> Option<StaleAccountKey> {
+        if let Some(Switching {
+            next,
+            waiting_for_turn,
+        }) = self.switching_account(id, cx)
+        {
+            return Some(StaleAccountKey::Switching {
+                next,
+                waiting_for_turn,
+            });
+        }
+        let Stale { current, next, .. } = self.stale_account(id, cx)?;
+        Some(StaleAccountKey::Stale { current, next })
     }
 
     pub(super) fn render_stale_account_banner(

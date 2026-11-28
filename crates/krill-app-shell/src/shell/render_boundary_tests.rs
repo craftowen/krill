@@ -2,6 +2,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use gpui::TestAppContext;
+use krill_app_core::layout::Axis;
 use krill_proto::SessionId;
 use krill_proto::ipc;
 use krill_proto::screen::{Cell, Op, Revision, Seq, encode_update};
@@ -99,6 +100,13 @@ fn send_frame(
     }
 }
 
+fn pane_view_renders(shell: &Shell, pane: krill_app_core::layout::PaneId, cx: &gpui::App) -> usize {
+    shell
+        .pane_views
+        .get(&pane)
+        .map_or(0, |view| view.read(cx).renders)
+}
+
 #[gpui::test]
 fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContext) {
     const UPDATES: u64 = 10;
@@ -131,15 +139,20 @@ fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContex
     });
     cx.run_until_parked();
 
-    let (shell_before, pane_before) = cx.update(|_, cx| {
+    let (shell_before, pane_before, pane_view_before) = cx.update(|_, cx| {
         let s = view.read(cx);
-        (s.renders, s.pane_renders.get(&pane).copied().unwrap_or(0))
+        (
+            s.renders,
+            s.pane_renders.get(&pane).copied().unwrap_or(0),
+            pane_view_renders(s, pane, cx),
+        )
     });
     assert!(shell_before > 0, "initial draw must count Shell::render");
     assert!(
         pane_before > 0,
         "initial draw must count terminal pane render"
     );
+    assert_eq!(pane_view_before, pane_before);
 
     #[cfg(target_os = "macos")]
     let collector = Arc::new(WorkTraceCollector::default());
@@ -164,17 +177,19 @@ fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContex
         cx.run_until_parked();
     }
 
-    let (shell_after, pane_after) = cx.update(|_, cx| {
+    let (shell_after, pane_after, pane_view_after) = cx.update(|_, cx| {
         let s = view.read(cx);
-        (s.renders, s.pane_renders.get(&pane).copied().unwrap_or(0))
+        (
+            s.renders,
+            s.pane_renders.get(&pane).copied().unwrap_or(0),
+            pane_view_renders(s, pane, cx),
+        )
     });
     let shell_delta = shell_after - shell_before;
     let pane_delta = pane_after - pane_before;
+    let pane_view_delta = pane_view_after - pane_view_before;
     assert_eq!(pane_delta, usize::try_from(UPDATES).unwrap());
-    assert!(
-        shell_delta >= usize::try_from(UPDATES).unwrap(),
-        "baseline before boundary split re-renders Shell on every UPDATE (delta={shell_delta})"
-    );
+    assert_eq!(pane_view_delta, usize::try_from(UPDATES).unwrap());
 
     #[cfg(target_os = "macos")]
     {
@@ -199,11 +214,185 @@ fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContex
         assert!(!paint_samples.is_empty());
         let sum = |xs: &[u64]| xs.iter().sum::<u64>();
         println!(
-            "T4 baseline ({UPDATES} UPDATEs): shell_renders=+{shell_delta} pane_renders=+{pane_delta} shell.render_total_us={} pane.refresh_total_us={} terminal.paint_total_us={} (paint_n={})",
+            "T4b Stage1 ({UPDATES} UPDATEs): shell_renders=+{shell_delta} pane_renders=+{pane_delta} pane_view=+{pane_view_delta} shell.render_total_us={} pane.refresh_total_us={} terminal.paint_total_us={} (paint_n={})",
             sum(&shell_samples),
             sum(&refresh_samples),
             sum(&paint_samples),
             paint_samples.len(),
         );
     }
+}
+
+#[gpui::test]
+fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
+    cx: &mut TestAppContext,
+) {
+    const UPDATES: u64 = 10;
+    let (view, cx) = open(cx, state_path("render-boundary-stage1-isolation"));
+    let (ours_a, _theirs_a) = UnixStream::pair().unwrap();
+    let (ours_b, _theirs_b) = UnixStream::pair().unwrap();
+    let pane_a = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane_a, SessionId(711), ours_a, cx);
+            s.layout.set_session(pane_a, SessionId(711));
+            s.change(true, cx, |l| {
+                l.split(Axis::Horizontal);
+            });
+            let pane_b = s.layout.focused().unwrap();
+            assert_ne!(pane_a, pane_b);
+            s.attach_test(pane_b, SessionId(712), ours_b, cx);
+            s.layout.set_session(pane_b, SessionId(712));
+            let init_a = encode_update(
+                Revision(1),
+                Seq(0),
+                vec![
+                    Op::Reset {
+                        cols: 40,
+                        lines: 24,
+                    },
+                    Op::Title("pane-a".into()),
+                    Op::Line {
+                        line: 0,
+                        cells: text_cells("a0"),
+                    },
+                ],
+            )
+            .unwrap();
+            let init_b = encode_update(
+                Revision(1),
+                Seq(0),
+                vec![
+                    Op::Reset {
+                        cols: 40,
+                        lines: 24,
+                    },
+                    Op::Title("pane-b".into()),
+                    Op::Line {
+                        line: 0,
+                        cells: text_cells("b0"),
+                    },
+                ],
+            )
+            .unwrap();
+            send_frame(s, pane_a, &init_a[0], cx);
+            send_frame(s, pane_b, &init_b[0], cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let pane_b = layout_of(&view, cx).active_tab().focused;
+    assert_ne!(pane_a, pane_b);
+
+    let sidebar_notifies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _sidebar_obs = {
+        let counter = Arc::clone(&sidebar_notifies);
+        cx.update(|_, cx| {
+            let sidebar = view.read(cx).sidebar.clone();
+            cx.observe(&sidebar, move |_, _| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+        })
+    };
+
+    let (a_before, b_before) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+        )
+    });
+
+    // A' (Stage 1): UPDATEs on focused pane_b re-render pane_b (+N) but NOT pane_a (+0) or sidebar (+0).
+    for step in 1..=UPDATES {
+        let update = encode_update(
+            Revision(1 + step),
+            Seq(step),
+            vec![Op::Line {
+                line: 0,
+                cells: text_cells(&format!("b tick {step:02}")),
+            }],
+        )
+        .unwrap();
+        cx.update(|_, cx| {
+            view.update(cx, |s, cx| {
+                send_frame(s, pane_b, &update[0], cx);
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    let (a_after, b_after) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+        )
+    });
+    assert_eq!(b_after - b_before, usize::try_from(UPDATES).unwrap());
+    assert_eq!(
+        a_after - a_before,
+        0,
+        "sibling split pane must not re-render"
+    );
+    assert_eq!(
+        sidebar_notifies.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "sidebar must receive 0 notifies on stable-title terminal UPDATEs"
+    );
+
+    // C': Shell-only notify (chrome refresh) must not re-render cached terminal panes (+0).
+    let (shell_before, a_before, b_before) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.renders,
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+        )
+    });
+    for _ in 0..5 {
+        cx.update(|_, cx| {
+            view.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+    }
+    let (shell_after, a_after, b_after) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.renders,
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+        )
+    });
+    assert_eq!(shell_after - shell_before, 5);
+    assert_eq!(
+        a_after - a_before,
+        0,
+        "Shell-only notify must not re-render pane_a"
+    );
+    assert_eq!(
+        b_after - b_before,
+        0,
+        "Shell-only notify must not re-render pane_b"
+    );
+
+    // B' (layout close): closing pane_b removes it from layout and prunes its PaneView.
+    let closed_body = krill_proto::screen::Closed {
+        seq: Seq(UPDATES + 1),
+    };
+    let closed_frame = ipc::encode_frame(
+        krill_proto::screen::kind::CLOSED,
+        &postcard::to_stdvec(&closed_body).unwrap(),
+    )
+    .unwrap();
+    let (closed_kind, closed_payload) = ipc::read_frame(&mut &closed_frame[..]).unwrap().unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            assert!(!s.on_frame(pane_b, closed_kind, &closed_payload, cx));
+        });
+    });
+    cx.run_until_parked();
+    let remaining = layout_of(&view, cx).visible();
+    assert_eq!(remaining, vec![pane_a]);
 }

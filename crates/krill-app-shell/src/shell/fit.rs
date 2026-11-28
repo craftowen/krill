@@ -74,12 +74,23 @@ impl Shell {
                 if let Some(live) = this.live.get_mut(&pane) {
                     let notice = live.pane.fit(want.0, want.1);
                     this.show(notice.as_ref(), cx);
-                    cx.notify();
+                    this.notify_pane(pane, cx);
                 }
             })
             .ok();
         });
         self.fits.tasks.insert(pane, (want, task));
+    }
+
+    /// Marks a pane as visible in the current frame so cached pane views do not drop
+    /// visibility tracking when their render is skipped.
+    pub(super) fn note_visible_pane(&mut self, pane: PaneId) {
+        if let Some(live) = self.live.get_mut(&pane)
+            && self.fits.drawing.insert(pane)
+            && !self.fits.drawn.contains(&pane)
+        {
+            live.pane.show();
+        }
     }
 
     /// 칸 몸통을 덮는 빈 요소. 잰 크기가 75ms 동안 바뀌지 않으면 [`Pane::fit`](krill_app_core::pane::Pane::fit)한다.
@@ -89,10 +100,8 @@ impl Shell {
         pane: PaneId,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let live = self.live.get_mut(&pane)?;
-        if self.fits.drawing.insert(pane) && !self.fits.drawn.contains(&pane) {
-            live.pane.show();
-        }
+        self.note_visible_pane(pane);
+        self.live.get(&pane)?;
         let me = cx.weak_entity();
         let probe = canvas(
             move |bounds, window, cx| {

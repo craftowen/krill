@@ -2533,7 +2533,10 @@ impl Shell {
 
     // Term and background tabs keep their lists. Only a closed pane or a
     // reassigned terminal invalidates its cached reader anchor/follow intent.
-    fn prune_chat_lists(&mut self) {
+    pub(super) fn prune_chat_lists(&mut self) {
+        if self.chat.lists.is_empty() {
+            return;
+        }
         let layout = &self.layout;
         self.chat.lists.retain(|(pane, session), list| {
             layout.pane_exists(*pane)
