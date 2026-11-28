@@ -314,6 +314,45 @@ fn chat_poll_reads_composer_meta_from_the_transcript(cx: &mut gpui::TestAppConte
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn parse_transcript_record_extracts_pi_model_and_thinking_level() {
+    let mut meta = ComposerMeta::default();
+    parse_transcript_record(
+        &serde_json::json!({
+            "type": "model_change",
+            "provider": "opengateway",
+            "modelId": "deepseek/deepseek-v4.1-flash-ultrafast"
+        }),
+        &mut meta,
+    );
+    parse_transcript_record(
+        &serde_json::json!({
+            "type": "thinking_level_change",
+            "thinkingLevel": "medium"
+        }),
+        &mut meta,
+    );
+    assert_eq!(
+        meta.model.as_deref(),
+        Some("deepseek/deepseek-v4.1-flash-ultrafast")
+    );
+    assert_eq!(meta.effort.as_deref(), Some("medium"));
+
+    parse_transcript_record(
+        &serde_json::json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "thinkingLevel": "high"
+            }
+        }),
+        &mut meta,
+    );
+    assert_eq!(meta.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(meta.effort.as_deref(), Some("high"));
+}
+
 #[gpui::test]
 fn work_run_list_sync_preserves_anchor_across_boundary_prepend_head_drain_and_tail_growth(
     cx: &mut gpui::TestAppContext,

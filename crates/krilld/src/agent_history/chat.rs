@@ -1,7 +1,7 @@
 //! Zero-State 증분 트랜스크립트 리더(OWE-945 / MK-242).
 //!
 //! 상주 DB나 워커 스레드 없이 요청 시 `offset` 바이트부터 트랜스크립트 파일을 읽어
-//! 4대 에이전트(`claude`·`codex`·`agy`·`opencode`)의 대화를 단일 `ChatItem` 스키마
+//! 5대 에이전트(`claude`·`codex`·`agy`·`opencode`·`pi`)의 대화를 단일 `ChatItem` 스키마
 //! (`User`·`Assistant`·`Reasoning`·`ToolCall`·`ToolResult`·`Question`·`Permission`)로 정규화한다.
 
 #[cfg(test)]
@@ -27,7 +27,8 @@ use crate::agent::control::StoredLaunch;
 use super::vault::{
     VaultRoots, agy_candidate_dirs, collect_roots, extract_agy_user_request,
     extract_agy_workspace_from_record, is_injected_user_context, msys_or_cygwin_to_windows,
-    normalize_path, opencode_candidate_bases, strip_injected_user_blocks, strip_windows_verbatim,
+    normalize_path, opencode_candidate_bases, pi_file_matches_id, pi_session_dirs,
+    strip_injected_user_blocks, strip_windows_verbatim,
 };
 
 /// 폴링 1회당 읽는 최대 바이트(512 KiB).
@@ -1375,10 +1376,14 @@ fn resolve_transcript_uncached(
             return Some((full, inferred_sid));
         } else if p.is_file() {
             let inferred_sid = if sid.is_empty() {
-                p.file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_owned()
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                if agent == VaultAgent::Pi {
+                    stem.rsplit_once('_')
+                        .map_or(stem, |(_, suffix)| suffix)
+                        .to_owned()
+                } else {
+                    stem.to_owned()
+                }
             } else {
                 sid
             };
@@ -1403,6 +1408,7 @@ fn resolve_transcript_uncached(
         VaultAgent::Codex => &roots.codex,
         VaultAgent::Agy => &roots.agy,
         VaultAgent::OpenCode => &roots.opencode,
+        VaultAgent::Pi => &roots.pi,
     };
     for r in default_roots {
         if !search_dirs.contains(r) {
@@ -1411,7 +1417,7 @@ fn resolve_transcript_uncached(
     }
 
     let norm_cwd = normalize_path(cwd);
-    // Claude keeps one folder per cwd. Look there first so a large `projects/` never hides the session.
+    // Claude and Pi each keep one folder per cwd. Look there first so a large directory never hides the session.
     let mut claude_dirs: Vec<PathBuf> = if agent == VaultAgent::Claude {
         search_dirs
             .iter()
@@ -1431,11 +1437,35 @@ fn resolve_transcript_uncached(
             }
         });
     }
+    let mut pi_dirs: Vec<PathBuf> = if agent == VaultAgent::Pi {
+        search_dirs
+            .iter()
+            .flat_map(|root| pi_project_dirs(root, cwd))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if pi_dirs.len() > 1 {
+        let mut seen = Vec::with_capacity(pi_dirs.len());
+        pi_dirs.retain(|d| {
+            if seen.contains(d) {
+                false
+            } else {
+                seen.push(d.clone());
+                true
+            }
+        });
+    }
     if !sid.is_empty() {
         for dir in &claude_dirs {
             let cand = dir.join(format!("{sid}.jsonl"));
             if cand.is_file() {
                 return Some((cand, sid));
+            }
+        }
+        for dir in &pi_dirs {
+            if let Some(found) = find_pi_file_in_dir(dir, &sid) {
+                return Some((found, sid));
             }
         }
     }
@@ -1455,6 +1485,7 @@ fn resolve_transcript_uncached(
     if !norm_cwd.is_empty() {
         if let Some((_, path, found_sid)) = claude_dirs
             .iter()
+            .chain(pi_dirs.iter())
             .filter_map(|dir| newest_claude_in_dir(dir, &norm_cwd, filter))
             .max_by_key(|found| found.0)
         {
@@ -1642,6 +1673,109 @@ fn claude_project_dirs(root: &Path, cwd: &str) -> Vec<PathBuf> {
     dirs
 }
 
+/// Pi's session folder: strip leading `/` or `\`, replace `/`, `\`, `:` with `-`, wrap in `--...--`.
+fn encode_pi_project_name(cwd: &str) -> String {
+    let stripped = cwd
+        .trim()
+        .trim_start_matches(['/', '\\'])
+        .trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        return String::new();
+    }
+    let encoded: String = stripped
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' => '-',
+            other => other,
+        })
+        .collect();
+    format!("--{encoded}--")
+}
+
+fn pi_project_name_candidates(cwd: &str) -> (Vec<String>, bool) {
+    let stripped = strip_windows_verbatim(cwd);
+    let trimmed = stripped.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut raw_variants = vec![trimmed.to_owned()];
+    let mut win_or_msys = false;
+
+    if let Some((drive, rest)) = split_win_drive_path(trimmed) {
+        win_or_msys = true;
+        push_win_drive_variants(&mut raw_variants, drive, rest);
+    } else if let Some(win) = msys_or_cygwin_to_windows(trimmed)
+        && let Some((drive, rest)) = split_win_drive_path(&win)
+    {
+        win_or_msys = true;
+        push_win_drive_variants(&mut raw_variants, drive, rest);
+    }
+
+    let mut names = Vec::new();
+    for raw in raw_variants {
+        let encoded = encode_pi_project_name(&raw);
+        if !encoded.is_empty() && !names.contains(&encoded) {
+            names.push(encoded);
+        }
+    }
+    (names, win_or_msys)
+}
+
+fn pi_project_dirs(root: &Path, cwd: &str) -> Vec<PathBuf> {
+    let (names, win_or_msys) = pi_project_name_candidates(cwd);
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
+    for base in pi_session_dirs(root) {
+        for name in &names {
+            let dir = base.join(name);
+            if dir.is_dir() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        if dirs.is_empty()
+            && (win_or_msys || cfg!(windows))
+            && let Ok(entries) = fs::read_dir(&base)
+        {
+            for entry in entries.take(2048).flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(name_str) = file_name.to_str() else {
+                    continue;
+                };
+                if names.iter().any(|cand| cand.eq_ignore_ascii_case(name_str)) {
+                    let p = entry.path();
+                    if !dirs.contains(&p) {
+                        dirs.push(p);
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn find_pi_file_in_dir(dir: &Path, sid: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut matched: Vec<PathBuf> = entries
+        .take(4096)
+        .flatten()
+        .filter_map(|entry| {
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() || !ft.is_file() {
+                return None;
+            }
+            let name = entry.file_name();
+            pi_file_matches_id(&name.to_string_lossy(), sid).then(|| entry.path())
+        })
+        .collect();
+    matched.sort_unstable();
+    matched.pop()
+}
+
 #[cfg(test)]
 fn claude_project_dir(root: &Path, cwd: &str) -> Option<PathBuf> {
     claude_project_dirs(root, cwd).into_iter().next()
@@ -1755,6 +1889,34 @@ fn find_transcript_by_id(
                                 }
                             }
                         }
+                    }
+                }
+            }
+            None
+        }
+        VaultAgent::Pi => {
+            for base in pi_session_dirs(root) {
+                let Ok(entries) = fs::read_dir(&base) else {
+                    continue;
+                };
+                for entry in entries.take(1024).flatten() {
+                    if !budget.take() {
+                        break;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_file() {
+                        if pi_file_matches_id(&entry.file_name().to_string_lossy(), sid) {
+                            return Some(entry.path());
+                        }
+                    } else if ft.is_dir()
+                        && let Some(found) = find_pi_file_in_dir(&entry.path(), sid)
+                    {
+                        return Some(found);
                     }
                 }
             }
@@ -1924,6 +2086,42 @@ fn find_newest_transcript_by_cwd(
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+        VaultAgent::Pi => {
+            for base in pi_session_dirs(root) {
+                let Ok(entries) = fs::read_dir(&base) else {
+                    continue;
+                };
+                for entry in entries.take(512).flatten() {
+                    if !budget.take() {
+                        break;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    if ft.is_dir() {
+                        if let Some((mtime, found, sid)) =
+                            newest_claude_in_dir(&p, norm_cwd, filter)
+                            && best.as_ref().is_none_or(|b| mtime > b.0)
+                        {
+                            best = Some((mtime, found, sid));
+                        }
+                    } else if ft.is_file()
+                        && p.extension().is_some_and(|e| e == "jsonl")
+                        && let Some(mtime) = file_mtime(&p)
+                        && best.as_ref().is_none_or(|b| mtime > b.0)
+                        && let Some((sid, file_cwd)) = peek_jsonl_id_and_cwd(&p)
+                        && cwds_match(norm_cwd, &file_cwd)
+                        && filter.allows(&p, &sid)
+                    {
+                        best = Some((mtime, p, sid));
                     }
                 }
             }
@@ -2290,6 +2488,7 @@ fn parse_line_into_items(agent: VaultAgent, v: &Value, out: &mut Vec<ChatItem>) 
             let mut remaining = MAX_POLL_BYTES;
             parse_opencode_value(v, None, out, &mut remaining, None);
         }
+        VaultAgent::Pi => parse_pi_line(v, out),
     }
     for item in out
         .iter_mut()
@@ -2809,6 +3008,248 @@ fn parse_opencode_part(default_kind: ChatItemKind, part: &Value, out: &mut Vec<C
     }
 }
 
+fn parse_pi_line(v: &Value, out: &mut Vec<ChatItem>) {
+    let rec_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+    match rec_type {
+        "message" => {
+            let Some(msg) = v.get("message") else {
+                return;
+            };
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "user" => parse_content_blocks(ChatItemKind::User, msg, out),
+                "assistant" => parse_pi_assistant_message(msg, out),
+                "toolResult" | "tool_result" => parse_pi_tool_result(msg, out),
+                "bashExecution" => parse_pi_bash_execution(msg, out),
+                "custom" if msg.get("display").and_then(Value::as_bool) == Some(true) => {
+                    parse_content_blocks(ChatItemKind::User, msg, out);
+                }
+                _ => {}
+            }
+        }
+        "custom_message" if v.get("display").and_then(Value::as_bool) == Some(true) => {
+            parse_content_blocks(ChatItemKind::User, v, out);
+        }
+        _ => {}
+    }
+}
+
+fn parse_pi_assistant_message(msg: &Value, out: &mut Vec<ChatItem>) {
+    let before = out.len();
+    if let Some(content) = msg.get("content") {
+        if let Some(s) = content.as_str() {
+            let cleaned = clean_user_or_assistant_text(ChatItemKind::Assistant, s);
+            if !cleaned.is_empty() {
+                push_item(
+                    out,
+                    ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: bounded(&cleaned, MAX_CHAT_TEXT),
+                        ..ChatItem::default()
+                    },
+                );
+            }
+        } else if let Some(arr) = content.as_array() {
+            for block in arr {
+                if let Some(s) = block.as_str() {
+                    let cleaned = clean_user_or_assistant_text(ChatItemKind::Assistant, s);
+                    if !cleaned.is_empty() {
+                        push_item(
+                            out,
+                            ChatItem {
+                                kind: ChatItemKind::Assistant,
+                                text: bounded(&cleaned, MAX_CHAT_TEXT),
+                                ..ChatItem::default()
+                            },
+                        );
+                    }
+                    continue;
+                }
+                let b_type = block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match b_type.as_str() {
+                    "thinking" | "reasoning" => {
+                        if let Some(t) = block
+                            .get("thinking")
+                            .or_else(|| block.get("text"))
+                            .or_else(|| block.get("content"))
+                            .and_then(Value::as_str)
+                        {
+                            push_item(
+                                out,
+                                ChatItem {
+                                    kind: ChatItemKind::Reasoning,
+                                    text: bounded(t.trim(), MAX_CHAT_TEXT),
+                                    ..ChatItem::default()
+                                },
+                            );
+                        }
+                    }
+                    "toolcall" | "tool_call" | "tool_use" => {
+                        let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                        let args = block
+                            .get("arguments")
+                            .or_else(|| block.get("input"))
+                            .or_else(|| block.get("args"))
+                            .unwrap_or(&Value::Null);
+                        emit_tool_or_special(name, id, args, out);
+                    }
+                    "image" => {}
+                    _ => {
+                        if let Some(t) = block
+                            .get("text")
+                            .or_else(|| block.get("content"))
+                            .and_then(Value::as_str)
+                        {
+                            let cleaned = clean_user_or_assistant_text(ChatItemKind::Assistant, t);
+                            if !cleaned.is_empty() {
+                                push_item(
+                                    out,
+                                    ChatItem {
+                                        kind: ChatItemKind::Assistant,
+                                        text: bounded(&cleaned, MAX_CHAT_TEXT),
+                                        ..ChatItem::default()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.len() == before
+        && msg.get("stopReason").and_then(Value::as_str) == Some("error")
+        && let Some(err) = msg.get("errorMessage").and_then(Value::as_str)
+        && !err.trim().is_empty()
+    {
+        push_item(
+            out,
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: bounded(err.trim(), MAX_CHAT_TEXT),
+                is_error: true,
+                ..ChatItem::default()
+            },
+        );
+    }
+}
+
+fn parse_pi_tool_result(msg: &Value, out: &mut Vec<ChatItem>) {
+    let tool_id = msg
+        .get("toolCallId")
+        .or_else(|| msg.get("tool_call_id"))
+        .or_else(|| msg.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let tool_name = msg
+        .get("toolName")
+        .or_else(|| msg.get("tool_name"))
+        .or_else(|| msg.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_error = msg
+        .get("isError")
+        .or_else(|| msg.get("is_error"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let text = match msg.get("content") {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Array(arr)) => {
+            let mut parts = Vec::new();
+            let mut saw_image = false;
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        parts.push(s.trim().to_owned());
+                    }
+                } else if item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+                {
+                    saw_image = true;
+                } else if let Some(t) = item
+                    .get("text")
+                    .or_else(|| item.get("content"))
+                    .and_then(Value::as_str)
+                    && !t.trim().is_empty()
+                {
+                    parts.push(t.trim().to_owned());
+                }
+            }
+            if parts.is_empty() && saw_image {
+                "[image]".to_owned()
+            } else {
+                parts.join("\n")
+            }
+        }
+        Some(other) => value_summary(other),
+        None => String::new(),
+    };
+    push_item(
+        out,
+        ChatItem {
+            kind: ChatItemKind::ToolResult,
+            tool_name: bounded(tool_name, MAX_TEXT),
+            tool_id: bounded(tool_id, MAX_TEXT),
+            text: bounded(&text, MAX_CHAT_TEXT),
+            is_error,
+            ..ChatItem::default()
+        },
+    );
+}
+
+fn parse_pi_bash_execution(msg: &Value, out: &mut Vec<ChatItem>) {
+    let command = msg
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !command.is_empty() {
+        push_item(
+            out,
+            ChatItem {
+                kind: ChatItemKind::ToolCall,
+                tool_name: "bash".to_owned(),
+                text: bounded(command, MAX_CHAT_TEXT),
+                ..ChatItem::default()
+            },
+        );
+    }
+    let output = msg
+        .get("output")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let cancelled = msg.get("cancelled").and_then(Value::as_bool) == Some(true);
+    let exit_nonzero = msg
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    if !output.is_empty() || cancelled || exit_nonzero {
+        let text = if output.is_empty() && cancelled {
+            "Cancelled"
+        } else {
+            output
+        };
+        push_item(
+            out,
+            ChatItem {
+                kind: ChatItemKind::ToolResult,
+                tool_name: "bash".to_owned(),
+                text: bounded(text, MAX_CHAT_TEXT),
+                is_error: cancelled || exit_nonzero,
+                ..ChatItem::default()
+            },
+        );
+    }
+}
+
 /// Image paths named by a record's text content (a string or text blocks).
 fn content_image_paths(record: &Value) -> Vec<String> {
     let Some(content) = record.get("content") else {
@@ -3250,6 +3691,7 @@ fn extract_tool_diff(tool_name: &str, input: &Value, file_path: &str) -> Option<
             let old = chunk
                 .get("old_string")
                 .or_else(|| chunk.get("oldString"))
+                .or_else(|| chunk.get("oldText"))
                 .or_else(|| chunk.get("TargetContent"))
                 .or_else(|| chunk.get("old"))
                 .and_then(Value::as_str)
@@ -3257,6 +3699,7 @@ fn extract_tool_diff(tool_name: &str, input: &Value, file_path: &str) -> Option<
             let new = chunk
                 .get("new_string")
                 .or_else(|| chunk.get("newString"))
+                .or_else(|| chunk.get("newText"))
                 .or_else(|| chunk.get("ReplacementContent"))
                 .or_else(|| chunk.get("new"))
                 .and_then(Value::as_str)
@@ -3282,11 +3725,13 @@ fn extract_tool_diff(tool_name: &str, input: &Value, file_path: &str) -> Option<
     let old = input
         .get("old_string")
         .or_else(|| input.get("oldString"))
+        .or_else(|| input.get("oldText"))
         .or_else(|| input.get("TargetContent"))
         .and_then(Value::as_str);
     let new = input
         .get("new_string")
         .or_else(|| input.get("newString"))
+        .or_else(|| input.get("newText"))
         .or_else(|| input.get("ReplacementContent"))
         .and_then(Value::as_str);
     if old.is_some() || new.is_some() {
@@ -3798,11 +4243,14 @@ mod tests {
                 codex: vec![dir.clone()],
                 agy: vec![dir.clone()],
                 opencode: vec![dir.clone()],
+                pi: vec![dir.clone()],
             };
             let snapshot = poll_session_in(&roots, Some(&stored), &[], 0);
             assert!(!snapshot.bound, "{profile}");
-            if ["pi", "custom", "shell"].contains(&profile) {
+            if ["custom", "shell"].contains(&profile) {
                 assert!(agent_for_session(&stored).is_none());
+            } else {
+                assert!(agent_for_session(&stored).is_some(), "{profile}");
             }
         }
         fs::remove_dir_all(dir).unwrap();
@@ -4149,10 +4597,8 @@ mod tests {
         fs::write(&transcript, format!("{}\n", lines.join("\n"))).unwrap();
 
         let roots = VaultRoots {
-            claude: Vec::new(),
-            codex: Vec::new(),
             agy: vec![dir.clone()],
-            opencode: Vec::new(),
+            ..VaultRoots::default()
         };
         let stored = StoredLaunch {
             profile: "Antigravity".to_owned(),
@@ -4970,10 +5416,8 @@ mod performance_tests {
         fs::write(&transcript, format!("{}\n", lines.join("\n"))).unwrap();
 
         let roots = VaultRoots {
-            claude: Vec::new(),
-            codex: Vec::new(),
             agy: vec![dir.clone()],
-            opencode: Vec::new(),
+            ..VaultRoots::default()
         };
         let stored = StoredLaunch {
             profile: "agy".to_owned(),
@@ -5725,5 +6169,256 @@ mod performance_tests {
         );
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn pi_chat_poll_resolves_by_id_and_cwd_and_normalizes_all_message_types() {
+        let dir = std::env::temp_dir().join(format!("krill-chat-pi-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        let cwd = "/tmp/Application Support/dev.krill.app/bots/bot-8";
+        let encoded_dir = dir
+            .join("sessions")
+            .join("--tmp-Application Support-dev.krill.app-bots-bot-8--");
+        fs::create_dir_all(&encoded_dir).unwrap();
+        let sid = "01a2128b-fe27-74a3-a39e-05d7f6d9ffb7";
+        let transcript = encoded_dir.join(format!("2026-11-25T11-51-34-183Z_{sid}.jsonl"));
+
+        let initial_lines = [
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": sid,
+                "timestamp": "2026-11-25T11:51:34.183Z",
+                "cwd": cwd
+            }),
+            serde_json::json!({
+                "type": "model_change",
+                "id": "m1",
+                "parentId": null,
+                "timestamp": "2026-11-25T11:51:34.276Z",
+                "provider": "opengateway",
+                "modelId": "deepseek/deepseek-v4.1-flash-ultrafast"
+            }),
+            serde_json::json!({
+                "type": "thinking_level_change",
+                "id": "t1",
+                "parentId": "m1",
+                "timestamp": "2026-11-25T11:51:34.276Z",
+                "thinkingLevel": "medium"
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "sys1",
+                "parentId": "t1",
+                "timestamp": "2026-11-25T11:51:38.000Z",
+                "message": { "role": "system", "content": "hidden system prompt" }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "u1",
+                "parentId": "sys1",
+                "timestamp": "2026-11-25T11:51:38.500Z",
+                "message": {
+                    "role": "user",
+                    "content": [{ "type": "text", "text": "ㅎㅇ" }]
+                }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "a1",
+                "parentId": "u1",
+                "timestamp": "2026-11-25T11:51:39.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "", "redacted": true },
+                        { "type": "thinking", "thinking": "Greeting the owner." },
+                        { "type": "text", "text": "안녕하세요, 스피드웨건이에요." },
+                        {
+                            "type": "toolCall",
+                            "id": "call_edit_1",
+                            "name": "edit",
+                            "arguments": {
+                                "path": "src/main.rs",
+                                "edits": [{ "oldText": "old_fn()", "newText": "new_fn()" }]
+                            }
+                        }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "tr1",
+                "parentId": "a1",
+                "timestamp": "2026-11-25T11:51:39.500Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call_edit_1",
+                    "toolName": "edit",
+                    "content": [
+                        { "type": "text", "text": "Applied edit" },
+                        { "type": "image", "data": "AAAA_RAW_BASE64_SHOULD_NOT_LEAK", "mimeType": "image/png" }
+                    ],
+                    "isError": false
+                }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "tr2",
+                "parentId": "tr1",
+                "timestamp": "2026-11-25T11:51:39.600Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call_img_1",
+                    "toolName": "read",
+                    "content": [
+                        { "type": "image", "data": "BBBB_RAW_BASE64_SHOULD_NOT_LEAK", "mimeType": "image/png" }
+                    ],
+                    "isError": false
+                }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "b1",
+                "parentId": "tr2",
+                "timestamp": "2026-11-25T11:51:40.000Z",
+                "message": {
+                    "role": "bashExecution",
+                    "command": "echo ok",
+                    "output": "ok",
+                    "exitCode": 0,
+                    "cancelled": false
+                }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "err1",
+                "parentId": "b1",
+                "timestamp": "2026-11-25T11:51:41.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [],
+                    "stopReason": "error",
+                    "errorMessage": "provider rate limit"
+                }
+            }),
+        ];
+        let mut raw = String::new();
+        for line in &initial_lines {
+            raw.push_str(&line.to_string());
+            raw.push('\n');
+        }
+        fs::write(&transcript, &raw).unwrap();
+
+        let roots = VaultRoots {
+            pi: vec![dir.clone()],
+            ..VaultRoots::default()
+        };
+        let stored_by_id = StoredLaunch {
+            profile: "pi".to_owned(),
+            permission: krill_proto::agent::Permission::Yolo,
+            session_id: Some(sid.to_owned()),
+            transcript_path: None,
+            cwd: cwd.as_bytes().to_vec(),
+            hibernation_blocked: false,
+            account: None,
+            bot_instructions: None,
+            launched_at: None,
+        };
+        let snap = poll_session_in(&roots, Some(&stored_by_id), b"", 0);
+        assert!(snap.bound);
+        assert_eq!(snap.agent, "pi");
+        assert_eq!(snap.session_id, sid);
+        assert_eq!(snap.transcript_path, transcript.to_string_lossy());
+        assert_eq!(snap.items.len(), 9);
+        assert_eq!(snap.items[0].kind, ChatItemKind::User);
+        assert_eq!(snap.items[0].text, "ㅎㅇ");
+        assert_eq!(snap.items[0].at, "2026-11-25T11:51:38.500Z");
+        assert_eq!(snap.items[1].kind, ChatItemKind::Reasoning);
+        assert_eq!(snap.items[1].text, "Greeting the owner.");
+        assert_eq!(snap.items[2].kind, ChatItemKind::Assistant);
+        assert_eq!(snap.items[2].text, "안녕하세요, 스피드웨건이에요.");
+        assert_eq!(snap.items[3].kind, ChatItemKind::ToolCall);
+        assert_eq!(snap.items[3].tool_name, "edit");
+        assert_eq!(snap.items[3].file_path, "src/main.rs");
+        assert!(snap.items[3].text.contains("-old_fn()"));
+        assert!(snap.items[3].text.contains("+new_fn()"));
+        assert_eq!(snap.items[4].kind, ChatItemKind::ToolResult);
+        assert_eq!(snap.items[4].tool_name, "edit");
+        assert_eq!(snap.items[4].tool_id, "call_edit_1");
+        assert_eq!(snap.items[4].text, "Applied edit");
+        assert!(!snap.items[4].text.contains("BASE64"));
+        assert_eq!(snap.items[5].kind, ChatItemKind::ToolResult);
+        assert_eq!(snap.items[5].text, "[image]");
+        assert_eq!(snap.items[6].kind, ChatItemKind::ToolCall);
+        assert_eq!(snap.items[6].tool_name, "bash");
+        assert_eq!(snap.items[6].text, "echo ok");
+        assert_eq!(snap.items[7].kind, ChatItemKind::ToolResult);
+        assert_eq!(snap.items[7].text, "ok");
+        assert!(!snap.items[7].is_error);
+        assert_eq!(snap.items[8].kind, ChatItemKind::Assistant);
+        assert_eq!(snap.items[8].text, "provider rate limit");
+        assert!(snap.items[8].is_error);
+
+        // Incremental poll after appending a second turn must return only the new items.
+        let follow_up = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "message",
+                "id": "u2",
+                "parentId": "err1",
+                "timestamp": "2026-11-25T11:52:00.000Z",
+                "message": { "role": "user", "content": "다음 질문" }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "a2",
+                "parentId": "u2",
+                "timestamp": "2026-11-25T11:52:01.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "바로 답해드릴게요." }]
+                }
+            })
+        );
+        raw.push_str(&follow_up);
+        fs::write(&transcript, &raw).unwrap();
+        let delta = poll_session_in(&roots, Some(&stored_by_id), b"", snap.next_offset);
+        assert!(delta.bound && !delta.reset);
+        assert_eq!(delta.items.len(), 2);
+        assert_eq!(delta.items[0].kind, ChatItemKind::User);
+        assert_eq!(delta.items[0].text, "다음 질문");
+        assert_eq!(delta.items[1].kind, ChatItemKind::Assistant);
+        assert_eq!(delta.items[1].text, "바로 답해드릴게요.");
+
+        // Direct transcript_path binding without session_id strips timestamp prefix cleanly.
+        let stored_by_path = StoredLaunch {
+            session_id: None,
+            transcript_path: Some(transcript.to_string_lossy().into_owned()),
+            ..stored_by_id.clone()
+        };
+        let by_path = poll_session_in(&roots, Some(&stored_by_path), b"", 0);
+        assert!(by_path.bound);
+        assert_eq!(by_path.session_id, sid);
+        assert_eq!(by_path.items.len(), 11);
+
+        // Fallback resolution by cwd without session_id or transcript_path.
+        let stored_by_cwd = StoredLaunch {
+            session_id: None,
+            ..stored_by_id
+        };
+        let by_cwd = poll_session_in(&roots, Some(&stored_by_cwd), b"", 0);
+        assert!(by_cwd.bound);
+        assert_eq!(by_cwd.session_id, sid);
+        assert_eq!(by_cwd.items.len(), 11);
+
+        // Mobile history paging works on Pi JSONL transcripts too.
+        let (latest, start) = latest_page(by_cwd.clone(), None).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(latest.items.len(), 11);
+        let replayed = replay_page(by_cwd, 0, latest.next_offset).unwrap();
+        assert_eq!(replayed.items.len(), 11);
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

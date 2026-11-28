@@ -99,6 +99,8 @@ fn vault_search_and_resume_roundtrip_and_agent_parsing() {
         ("agy", VaultAgent::Agy, "agy --conversation s1"),
         ("antigravity", VaultAgent::Agy, "agy --conversation s1"),
         ("opencode", VaultAgent::OpenCode, "opencode --session s1"),
+        ("pi", VaultAgent::Pi, "pi --session s1"),
+        ("PI", VaultAgent::Pi, "pi --session s1"),
     ] {
         let parsed = VaultAgent::parse(input).unwrap();
         assert_eq!(parsed, expected);

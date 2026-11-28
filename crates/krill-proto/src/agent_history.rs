@@ -42,10 +42,17 @@ pub enum VaultAgent {
     Codex,
     Agy,
     OpenCode,
+    Pi,
 }
 
 impl VaultAgent {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Agy, Self::OpenCode];
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Agy,
+        Self::OpenCode,
+        Self::Pi,
+    ];
 
     #[must_use]
     pub fn profile(self) -> &'static str {
@@ -54,6 +61,7 @@ impl VaultAgent {
             Self::Codex => "codex",
             Self::Agy => "agy",
             Self::OpenCode => "opencode",
+            Self::Pi => "pi",
         }
     }
 
@@ -64,6 +72,7 @@ impl VaultAgent {
             Self::Codex => "Codex",
             Self::Agy => "Antigravity",
             Self::OpenCode => "OpenCode",
+            Self::Pi => "Pi",
         }
     }
 
@@ -83,6 +92,8 @@ impl VaultAgent {
             || trimmed.eq_ignore_ascii_case("open-code")
         {
             Some(Self::OpenCode)
+        } else if trimmed.eq_ignore_ascii_case("pi") {
+            Some(Self::Pi)
         } else {
             None
         }
@@ -96,6 +107,7 @@ impl VaultAgent {
             Self::Codex => format!("codex resume {id}"),
             Self::Agy => format!("agy --conversation {id}"),
             Self::OpenCode => format!("opencode --session {id}"),
+            Self::Pi => format!("pi --session {id}"),
         }
     }
 }

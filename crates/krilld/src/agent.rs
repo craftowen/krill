@@ -1077,6 +1077,17 @@ pub(crate) fn resume_in_with_bot_mcp(
         files_guard.disarm();
         return Ok((launch, kept_id, account));
     }
+    if is(profile, "pi") {
+        let mut launch = wrap_account(profile, permission, login, account.as_ref());
+        if let Some(id) = &kept_id {
+            launch.argv.push(b"--session".to_vec());
+            launch.argv.push(id.as_bytes().to_vec());
+        } else {
+            launch.argv.push(b"--continue".to_vec());
+        }
+        files_guard.disarm();
+        return Ok((launch, kept_id, account));
+    }
     let launch = wrap_account(profile, permission, login, account.as_ref());
     files_guard.disarm();
     Ok((launch, kept_id, account))
@@ -1125,6 +1136,15 @@ pub(crate) fn fork_in(
         let settings =
             claude::Settings::create_for_fork(state, &krill, session, version.as_deref())?;
         let launch = settings.fork(profile, permission, login, kept_id.as_deref())?;
+        files_guard.disarm();
+        return Ok((launch, None, account));
+    }
+    if is(profile, "pi")
+        && let Some(id) = &kept_id
+    {
+        let mut launch = wrap_account(profile, permission, login, account.as_ref());
+        launch.argv.push(b"--fork".to_vec());
+        launch.argv.push(id.as_bytes().to_vec());
         files_guard.disarm();
         return Ok((launch, None, account));
     }

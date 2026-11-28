@@ -3542,7 +3542,7 @@ impl RuntimeInner {
     }
 }
 
-/// Extracts the latest assistant reply via `agent_history/chat.rs` (`claude`/`codex`/`agy`/`opencode`)
+/// Extracts the latest assistant reply via `agent_history/chat.rs` (`claude`/`codex`/`agy`/`opencode`/`pi`)
 /// with bounded JSONL flush wait, safe `snap.reset` handling (never re-reading `0` when
 /// `prev_offset > 0` unless `snap.reset == true`), and clean fallback to PTY screen tail.
 pub fn extract_final_reply(
@@ -3595,7 +3595,7 @@ pub fn extract_final_reply(
         }
     }
 
-    // Fallback for agents without structured transcript normalization (`grok`/`omp`/`pi`/`cursor`)
+    // Fallback for agents without structured transcript normalization (`grok`/`omp`/`cursor`)
     // or if no JSONL assistant record flushed within budget.
     let pty_tail = registry.capture_session_plain_tail(session_id);
     let next_offset = if saw_reset || snap.reset {

@@ -478,6 +478,8 @@ fn normalize_agent_family(agent: &str) -> &'static str {
         "codex"
     } else if lower.contains("omp") {
         "omp"
+    } else if lower == "pi" {
+        "pi"
     } else if lower.contains("agy") || lower.contains("antigravity") || lower.contains("gemini") {
         "agy"
     } else if lower.contains("opencode") {
@@ -639,7 +641,7 @@ pub(super) fn slash_command_opens_in_terminal(
                 | "timeline"
                 | "export"
         ),
-        "omp" => matches!(
+        "omp" | "pi" => matches!(
             cmd.as_str(),
             "model"
                 | "switch"
@@ -651,6 +653,9 @@ pub(super) fn slash_command_opens_in_terminal(
                 | "settings"
                 | "extensions"
                 | "hotkeys"
+                | "login"
+                | "logout"
+                | "session"
         ),
         _ => matches!(
             cmd.as_str(),
@@ -886,6 +891,11 @@ pub(super) fn scan_slash_catalog(
                         collect_skill_dir(&anc.join(".opencode/skills"), &mut raw);
                         collect_skill_dir(&anc.join(".agents/skills"), &mut raw);
                     }
+                    "pi" => {
+                        collect_command_md_dir(&anc.join(".pi/prompts"), &mut raw);
+                        collect_skill_dir(&anc.join(".pi/skills"), &mut raw);
+                        collect_skill_dir(&anc.join(".agents/skills"), &mut raw);
+                    }
                     _ => {
                         collect_command_md_dir(&anc.join(".claude/commands"), &mut raw);
                         collect_skill_dir(&anc.join(".claude/skills"), &mut raw);
@@ -914,6 +924,11 @@ pub(super) fn scan_slash_catalog(
                     collect_command_md_dir(&home.join(".config/opencode/commands"), &mut raw);
                     collect_command_md_dir(&home.join(".config/opencode/command"), &mut raw);
                     collect_skill_dir(&home.join(".config/opencode/skills"), &mut raw);
+                    collect_skill_dir(&home.join(".agents/skills"), &mut raw);
+                }
+                "pi" => {
+                    collect_command_md_dir(&home.join(".pi/agent/prompts"), &mut raw);
+                    collect_skill_dir(&home.join(".pi/agent/skills"), &mut raw);
                     collect_skill_dir(&home.join(".agents/skills"), &mut raw);
                 }
                 _ => {

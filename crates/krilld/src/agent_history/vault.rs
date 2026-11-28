@@ -170,6 +170,7 @@ pub(crate) struct VaultRoots {
     pub codex: Vec<PathBuf>,
     pub agy: Vec<PathBuf>,
     pub opencode: Vec<PathBuf>,
+    pub pi: Vec<PathBuf>,
 }
 
 impl VaultRoots {
@@ -235,6 +236,15 @@ pub(super) fn collect_roots(state_dir: Option<&Path>) -> VaultRoots {
         VaultRoots::push_unique(&mut roots.opencode, h.join(".local/share/opencode"));
         VaultRoots::push_unique(&mut roots.opencode, h.join(".config/opencode"));
     }
+    if let Some(p) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        VaultRoots::push_unique(&mut roots.pi, p);
+    }
+    if let Some(p) = env_or_home("PI_CODING_AGENT_DIR", ".pi/agent") {
+        VaultRoots::push_unique(&mut roots.pi, p);
+    }
 
     let accounts = crate::usage::accounts::load_file(
         home.as_deref().unwrap_or_else(|| Path::new("")),
@@ -265,6 +275,8 @@ fn add_account_roots(
             VaultRoots::push_unique(&mut roots.agy, path);
         } else if account.provider.eq_ignore_ascii_case("opencode") {
             VaultRoots::push_unique(&mut roots.opencode, path);
+        } else if account.provider.eq_ignore_ascii_case("pi") {
+            VaultRoots::push_unique(&mut roots.pi, path);
         }
     }
     if let Some(state) = state_dir {
@@ -274,6 +286,7 @@ fn add_account_roots(
             ("codex", &mut roots.codex),
             ("agy", &mut roots.agy),
             ("opencode", &mut roots.opencode),
+            ("pi", &mut roots.pi),
         ] {
             if let Ok(entries) = fs::read_dir(profiles.join(sub)) {
                 for item in entries.take(64).flatten() {
@@ -340,6 +353,7 @@ pub(crate) fn profile_dir_for_vault_target_in(
                         || account.provider.eq_ignore_ascii_case("antigravity")
                 }
                 VaultAgent::OpenCode => account.provider.eq_ignore_ascii_case("opencode"),
+                VaultAgent::Pi => account.provider.eq_ignore_ascii_case("pi"),
             };
             if matches_provider && root_contains_target(dir, target) {
                 return Some(dir.to_path_buf());
@@ -352,6 +366,7 @@ pub(crate) fn profile_dir_for_vault_target_in(
             VaultAgent::Codex => "codex",
             VaultAgent::Agy => "agy",
             VaultAgent::OpenCode => "opencode",
+            VaultAgent::Pi => "pi",
         };
         if let Ok(entries) = fs::read_dir(state.join("profiles").join(sub)) {
             for item in entries.take(64).flatten() {
@@ -408,6 +423,27 @@ pub(super) fn opencode_candidate_bases(dir: &Path) -> Vec<PathBuf> {
         }
     }
     bases
+}
+
+pub(super) fn pi_session_dirs(dir: &Path) -> Vec<PathBuf> {
+    let sessions = dir.join("sessions");
+    if sessions.is_dir() {
+        vec![sessions]
+    } else if dir.is_dir() {
+        vec![dir.to_path_buf()]
+    } else {
+        vec![sessions, dir.to_path_buf()]
+    }
+}
+
+pub(super) fn pi_file_matches_id(file_name: &str, sid: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    stem == sid
+        || stem
+            .strip_suffix(sid)
+            .is_some_and(|prefix| prefix.ends_with('_'))
 }
 
 fn root_contains_target(dir: &Path, target: &VaultTarget) -> bool {
@@ -481,6 +517,41 @@ fn root_contains_target(dir: &Path, target: &VaultTarget) -> bool {
             }
             false
         }
+        VaultAgent::Pi => {
+            for base in pi_session_dirs(dir) {
+                let Ok(listing) = fs::read_dir(&base) else {
+                    continue;
+                };
+                for entry in listing.take(512).flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_file() {
+                        let name = entry.file_name();
+                        if pi_file_matches_id(&name.to_string_lossy(), &target.id) {
+                            return true;
+                        }
+                    } else if ft.is_dir()
+                        && let Ok(files) = fs::read_dir(entry.path())
+                    {
+                        for file in files.take(512).flatten() {
+                            if file.file_type().is_ok_and(|t| t.is_file())
+                                && pi_file_matches_id(
+                                    &file.file_name().to_string_lossy(),
+                                    &target.id,
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -533,6 +604,11 @@ fn search_in_with_budget(
     if wants(VaultAgent::OpenCode) {
         for root in &roots.opencode {
             indexer.scan_opencode(root);
+        }
+    }
+    if wants(VaultAgent::Pi) {
+        for root in &roots.pi {
+            indexer.scan_pi(root);
         }
     }
 
@@ -1269,6 +1345,158 @@ impl Indexer {
             let storage_root = session_dir.parent().map(Path::to_path_buf);
             self.walk_opencode_dir(&session_dir, storage_root.as_deref(), 3);
         }
+    }
+
+    fn scan_pi(&mut self, root: &Path) {
+        for session_dir in pi_session_dirs(root) {
+            if self.exhausted() {
+                break;
+            }
+            if !session_dir.is_dir() {
+                continue;
+            }
+            self.walk_jsonl(&session_dir, 2, false, |this, path| {
+                this.parse_pi_file(path);
+            });
+        }
+    }
+
+    fn parse_pi_file(&mut self, path: &Path) {
+        let stamp = file_stamp(path);
+        if let Some((mtime_ns, size)) = stamp
+            && let Some(cached) = lookup_cached_doc(path, mtime_ns, size)
+        {
+            self.truncated |= cached.partial;
+            self.skipped |= cached.skipped;
+            self.insert(cached.doc);
+            return;
+        }
+
+        let mut id = String::new();
+        let mut cwd = String::new();
+        let mut custom_title = String::new();
+        let mut first_user = String::new();
+        let mut summary = String::new();
+        let mut first_assistant = String::new();
+        let mut messages = Vec::new();
+        let mut saw_json = false;
+
+        let res = self.read_lines(path, |line| {
+            let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                return;
+            };
+            saw_json = true;
+            let rec_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+            match rec_type {
+                "session" => {
+                    if id.is_empty()
+                        && let Some(s) = v.get("id").and_then(Value::as_str)
+                        && !s.trim().is_empty()
+                    {
+                        s.trim().clone_into(&mut id);
+                    }
+                    if cwd.is_empty()
+                        && let Some(c) = v.get("cwd").and_then(Value::as_str)
+                        && !c.trim().is_empty()
+                    {
+                        c.trim().clone_into(&mut cwd);
+                    }
+                }
+                "session_info" => {
+                    if let Some(name) = v.get("name").and_then(Value::as_str)
+                        && !name.trim().is_empty()
+                    {
+                        name.trim().clone_into(&mut custom_title);
+                    }
+                }
+                "compaction" | "branch_summary" => {
+                    if let Some(s) = v.get("summary").and_then(Value::as_str)
+                        && !s.trim().is_empty()
+                    {
+                        s.trim().clone_into(&mut summary);
+                    }
+                }
+                "message" => {
+                    let Some(msg) = v.get("message") else {
+                        return;
+                    };
+                    let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+                    match role {
+                        "user" => {
+                            let before = messages.len();
+                            extract_content_messages("user", msg, &mut messages);
+                            if first_user.is_empty()
+                                && let Some((_, text)) = messages
+                                    .get(before..)
+                                    .and_then(|added| added.iter().find(|(r, _)| r == "user"))
+                            {
+                                first_user = truncate_chars(&one_line(text), TITLE_CHARS);
+                            }
+                        }
+                        "assistant" => {
+                            let before = messages.len();
+                            extract_content_messages("assistant", msg, &mut messages);
+                            if first_assistant.is_empty()
+                                && let Some((_, text)) = messages
+                                    .get(before..)
+                                    .and_then(|added| added.iter().find(|(r, _)| r == "assistant"))
+                            {
+                                first_assistant = truncate_chars(&one_line(text), SNIPPET_CHARS);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        });
+
+        let Ok(outcome) = res else {
+            self.skipped = true;
+            return;
+        };
+        if id.is_empty()
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            let candidate = stem.rsplit_once('_').map_or(stem, |(_, suffix)| suffix);
+            if crate::agent::control::valid_session_id(candidate) {
+                candidate.clone_into(&mut id);
+            } else if crate::agent::control::valid_session_id(stem) {
+                stem.clone_into(&mut id);
+            }
+        }
+        if !saw_json || id.is_empty() || cwd.is_empty() {
+            self.skipped = true;
+            return;
+        }
+        let title = first_non_empty(&[&custom_title, &first_user, &summary, &id]);
+        let sum = first_non_empty(&[&summary, &first_assistant]);
+        let doc = VaultDoc {
+            agent: VaultAgent::Pi,
+            id,
+            cwd,
+            modified: outcome.modified,
+            title,
+            summary: sum,
+            messages,
+        };
+        if let Some((mtime_ns, size)) = stamp
+            && !outcome.budget_capped
+            && !self.is_exhausted()
+        {
+            store_cached_doc(
+                path,
+                CachedVaultDoc {
+                    partial: outcome.file_partial,
+                    skipped: outcome.file_skipped,
+                    mtime_ns,
+                    size,
+                    doc: doc.clone(),
+                    has_primary_title: !custom_title.is_empty(),
+                },
+            );
+        }
+        self.insert(doc);
     }
 
     fn walk_jsonl(

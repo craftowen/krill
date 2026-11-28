@@ -1179,6 +1179,8 @@ fn infer_profile_from_transcript(transcript_path: Option<&str>) -> Option<&'stat
         Some("agy")
     } else if path.contains("opencode") {
         Some("opencode")
+    } else if path.contains(".pi/") || path.contains(".pi\\") {
+        Some("pi")
     } else if path.contains(".claude") || path.contains("/claude/") {
         Some("claude")
     } else {

@@ -105,6 +105,7 @@ impl Registry {
             VaultAgent::Codex => Some("CODEX_HOME"),
             VaultAgent::Agy => None,
             VaultAgent::OpenCode => Some("OPENCODE_CONFIG_DIR"),
+            VaultAgent::Pi => Some("PI_CODING_AGENT_DIR"),
         };
         let account =
             crate::agent::resume_account(profile, state.as_deref(), None, Some(&target.id))
