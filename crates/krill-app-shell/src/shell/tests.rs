@@ -4106,6 +4106,62 @@ fn focus_change_commits_ime_without_window(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn ime_marked_text_snaps_scrollback_to_bottom(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    use krill_proto::screen::{Cell, HistoryRows, Msg as _, Op, Revision, Seq, encode_update};
+    use std::os::unix::net::UnixStream;
+
+    let (view, cx) = open(cx, state_path("ime-scrollback-snap"));
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let pane = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane, krill_proto::SessionId(9), ours, cx);
+            let frame = &encode_update(Revision(1), Seq(1), vec![Op::Reset { cols: 10, lines: 3 }])
+                .unwrap()[0];
+            let (k, b) = krill_proto::ipc::read_frame(&mut &frame[..])
+                .unwrap()
+                .unwrap();
+            assert!(s.on_frame(pane, k, &b, cx));
+
+            // Request scrollback by scrolling up 3 lines (sets in-flight req = 1),
+            // then deliver HistoryRows for req = 1.
+            s.live.get_mut(&pane).unwrap().pane.scroll(3);
+            let hist = HistoryRows {
+                req: 1,
+                total: 5,
+                pages: 0,
+                skip: 0,
+                rows: vec![vec![Cell::default(); 10]; 5],
+            }
+            .encode()
+            .unwrap();
+            let (hk, hb) = krill_proto::ipc::read_frame(&mut hist.as_slice())
+                .unwrap()
+                .unwrap();
+            assert!(s.on_frame(pane, hk, &hb, cx));
+            assert_eq!(s.live[&pane].pane.scroll_offset(), 3);
+
+            // Empty marked text while scrolled up does NOT snap scrollback
+            s.replace_and_mark_text_in_range(None, "", None, window, cx);
+            assert_eq!(s.live[&pane].pane.scroll_offset(), 3);
+
+            // Non-empty Korean composition snaps scrollback to bottom (0) and clears selection
+            s.live.get_mut(&pane).unwrap().selection = Some(Anchored {
+                anchor: (0, 0),
+                head: (0, 3),
+                block: false,
+            });
+            s.replace_and_mark_text_in_range(None, "한", None, window, cx);
+            assert_eq!(s.live[&pane].pane.scroll_offset(), 0);
+            assert!(s.live[&pane].ime.is_composing());
+            assert!(s.live[&pane].selection.is_none());
+        });
+    });
+}
+
 /// AS-12: 포커스가 셸 밖에 있으면(검색 바 입력 중) keyup이 PTY로 새지 않는다.
 #[gpui::test]
 fn key_up_without_shell_focus_sends_nothing(cx: &mut TestAppContext) {

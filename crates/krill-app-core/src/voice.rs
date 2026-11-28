@@ -218,8 +218,17 @@ pub fn transcribe_wav(
     ))
 }
 
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix(['f', 'F']).is_some_and(|n| {
+        !n.is_empty()
+            && !n.starts_with('0')
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && matches!(n.parse::<u8>(), Ok(1..=20))
+    })
+}
+
 /// gpui `Keystroke`를 저장용 정규 단축키 문자열(예: `"Alt+Shift+Space"`)로 변환한다.
-/// 단독 수식키나 `Escape`는 거부해 `None`을 반환한다.
+/// 단독 수식키·`Escape`·Shift 단독 일반 키는 거부해 `None`을 반환한다.
 #[must_use]
 pub fn format_keystroke(ks: &gpui::Keystroke) -> Option<String> {
     let raw_key = ks.key.trim().to_ascii_lowercase();
@@ -240,8 +249,13 @@ pub fn format_keystroke(ks: &gpui::Keystroke) -> Option<String> {
     {
         return None;
     }
-    // 최소 1개의 수식키를 요구해 일반 타이핑을 가로채지 않는다.
-    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift && !ks.modifiers.platform {
+    // 기능키(F1~F20)는 단독/수식 조합을 허용하지만, 그 외 키는 Ctrl/Alt/Cmd 중 하나 이상을 요구해
+    // Shift+A 같은 대문자 타이핑을 가로채지 않는다.
+    if !is_function_key(&raw_key)
+        && !ks.modifiers.control
+        && !ks.modifiers.alt
+        && !ks.modifiers.platform
+    {
         return None;
     }
     let mut parts = Vec::new();
@@ -396,6 +410,78 @@ mod tests {
             key_char: Some("v".to_owned()),
         };
         assert_eq!(format_keystroke(&bare), None);
+
+        // Shift-only printable key is rejected so uppercase typing is never hijacked
+        let shift_a = gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                shift: true,
+                ..gpui::Modifiers::default()
+            },
+            key: "a".to_owned(),
+            key_char: Some("A".to_owned()),
+        };
+        assert_eq!(format_keystroke(&shift_a), None);
+
+        // Function keys F1..=F20 are allowed bare or with Shift
+        let f8 = gpui::Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: "f8".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(format_keystroke(&f8).as_deref(), Some("F8"));
+        assert!(matches_shortcut(&f8, "F8"));
+
+        let shift_f8 = gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                shift: true,
+                ..gpui::Modifiers::default()
+            },
+            key: "f8".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(format_keystroke(&shift_f8).as_deref(), Some("Shift+F8"));
+        assert!(matches_shortcut(&shift_f8, "Shift+F8"));
+
+        let f1 = gpui::Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: "f1".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(format_keystroke(&f1).as_deref(), Some("F1"));
+
+        let f20 = gpui::Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: "f20".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(format_keystroke(&f20).as_deref(), Some("F20"));
+
+        // Out-of-range function-key names (F0, F21, F99) must be rejected when bare or Shift-only
+        for invalid in ["f0", "f01", "f21", "f99"] {
+            let bare_bad = gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: invalid.to_owned(),
+                key_char: None,
+            };
+            assert_eq!(
+                format_keystroke(&bare_bad),
+                None,
+                "{invalid} must be rejected"
+            );
+            let shift_bad = gpui::Keystroke {
+                modifiers: gpui::Modifiers {
+                    shift: true,
+                    ..gpui::Modifiers::default()
+                },
+                key: invalid.to_owned(),
+                key_char: None,
+            };
+            assert_eq!(
+                format_keystroke(&shift_bad),
+                None,
+                "Shift+{invalid} must be rejected"
+            );
+        }
     }
 
     #[test]

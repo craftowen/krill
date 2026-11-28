@@ -235,6 +235,11 @@ impl Shell {
     }
 
     #[must_use]
+    pub(super) fn has_side_panel_focus(&self, window: &Window, cx: &App) -> bool {
+        self.side_panel_focus.contains_focused(window, cx)
+    }
+
+    #[must_use]
     pub(super) fn pane_focus_state(&self, id: PaneId, window: &Window, cx: &App) -> PaneFocusState {
         if self.layout.focused() != Some(id) {
             return PaneFocusState::Inactive;
