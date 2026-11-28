@@ -202,6 +202,52 @@ pub(crate) struct MobileDashboardInputs {
     pub repositories: Vec<control::RepositoryTrees>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AccountsFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl AccountsFileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+struct CachedAccountLabels {
+    path: PathBuf,
+    stamp: AccountsFileStamp,
+    labels: Arc<HashMap<String, String>>,
+}
+
+#[derive(Default)]
+struct AccountsLabelCache {
+    cached: Option<CachedAccountLabels>,
+    #[cfg(test)]
+    loads: usize,
+}
+
 /// krilld 전체에 하나.
 pub struct Registry {
     holder: Option<Arc<Holder>>,
@@ -238,6 +284,8 @@ pub struct Registry {
     account_processing: std::sync::atomic::AtomicBool,
     account_replacements: Mutex<std::collections::BTreeSet<SessionId>>,
     account_switch_opt_out: Mutex<std::collections::BTreeSet<SessionId>>,
+    /// `SessionAccounts` 요청용 `accounts.toml` 스탬프 캐시.
+    session_accounts_cache: Mutex<AccountsLabelCache>,
     /// main에 프로세스 종료를 알린다(업그레이드 답을 보낸 뒤).
     exit: OnceLock<Sender<()>>,
     /// 디스크 사용량을 잴 상태 디렉터리(MK-071).
@@ -337,6 +385,7 @@ impl Registry {
             account_processing: std::sync::atomic::AtomicBool::new(false),
             account_replacements: Mutex::default(),
             account_switch_opt_out: Mutex::default(),
+            session_accounts_cache: Mutex::default(),
             exit: OnceLock::new(),
             dir: dir.map(Path::to_path_buf),
             mobile: OnceLock::new(),
@@ -2563,14 +2612,54 @@ impl Registry {
         )
     }
 
+    /// `accounts.toml`의 파일 메타데이터 스탬프가 같으면 디스크 읽기·TOML 파싱을 생략하고 캐시를 돌려준다.
+    fn cached_account_labels(&self) -> Arc<HashMap<String, String>> {
+        use crate::usage::accounts::{config_path, default_home, load_file_result};
+        let home = default_home();
+        let state = self.state_dir();
+        let path = config_path(&home, state.as_deref());
+        let Ok(meta) = std::fs::metadata(&path) else {
+            lock(&self.session_accounts_cache).cached = None;
+            return Arc::new(HashMap::new());
+        };
+        let stamp = AccountsFileStamp::from_metadata(&meta);
+        {
+            let guard = lock(&self.session_accounts_cache);
+            if let Some(entry) = &guard.cached
+                && entry.path == path
+                && entry.stamp == stamp
+            {
+                return Arc::clone(&entry.labels);
+            }
+        }
+        let Ok(file) = load_file_result(&home, state.as_deref()) else {
+            lock(&self.session_accounts_cache).cached = None;
+            return Arc::new(HashMap::new());
+        };
+        let mut map = HashMap::with_capacity(file.accounts.len());
+        for account in file.accounts {
+            map.entry(account.id).or_insert(account.label);
+        }
+        let labels = Arc::new(map);
+        {
+            let mut guard = lock(&self.session_accounts_cache);
+            #[cfg(test)]
+            {
+                guard.loads = guard.loads.saturating_add(1);
+            }
+            guard.cached = Some(CachedAccountLabels {
+                path,
+                stamp,
+                labels: Arc::clone(&labels),
+            });
+        }
+        labels
+    }
+
     /// 세션별 실행 계정 표시용 목록(OWE-707). OWE-698 `StoredLaunch::account`를
     /// 읽어 범위 내 세션만 담는다. 셸·구 기록·라벨 없는 세션은 빼 배지를 숨긴다.
     /// PTY에는 손대지 않는다. 데몬 재시작 뒤에도 디스크 기록에서 복원된다.
     fn session_accounts(&self, peer: &Peer) -> Reply {
-        use crate::usage::accounts::{default_home, load_file};
-        let home = default_home();
-        let state = self.state_dir();
-        let file = load_file(&home, state.as_deref());
         let ids: Vec<SessionId> = {
             let st = lock(&self.state);
             st.sessions
@@ -2579,7 +2668,7 @@ impl Registry {
                 .filter(|_| peer.scope.full())
                 .collect()
         };
-        let mut out = Vec::new();
+        let mut launches = Vec::new();
         for session in ids {
             let stored = self.agents.stored(session).ok().flatten();
             let Some(launch) = stored.and_then(|s| s.account) else {
@@ -2588,12 +2677,18 @@ impl Registry {
             if launch.id.is_empty() && launch.dir.is_empty() {
                 continue;
             }
-            let label = file
-                .accounts
-                .iter()
-                .find(|a| a.id == launch.id)
-                .map(|a| a.label.clone())
+            launches.push((session, launch));
+        }
+        if launches.is_empty() {
+            return Reply::SessionAccounts(Vec::new());
+        }
+        let labels = self.cached_account_labels();
+        let mut out = Vec::with_capacity(launches.len());
+        for (session, launch) in launches {
+            let label = labels
+                .get(&launch.id)
                 .filter(|l| !l.is_empty())
+                .cloned()
                 .unwrap_or_else(|| launch.id.clone());
             if label.is_empty() {
                 continue;

@@ -1281,6 +1281,188 @@ fn session_accounts_returns_launch_account_with_label() {
     fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn session_accounts_caches_by_file_stamp_and_reloads_on_change() {
+    use krill_proto::control::SessionAccount;
+
+    let dir = std::env::temp_dir().join(format!(
+        "krilld-session-accounts-stamp-{}",
+        std::process::id()
+    ));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let accounts_path = dir.join("accounts.toml");
+    fs::write(
+        &accounts_path,
+        concat!(
+            "[[accounts]]\nid = \"claude-work\"\nprovider = \"claude\"\nlabel = \"Work Max\"\nprofile_dir = \"/tmp/sacc-work\"\n\n",
+            "[[accounts]]\nid = \"codex-empty\"\nprovider = \"codex\"\nlabel = \"\"\nprofile_dir = \"/tmp/sacc-codex\"\n\n",
+            "[[accounts]]\nid = \"codex-empty\"\nprovider = \"codex\"\nlabel = \"Ignored Duplicate\"\nprofile_dir = \"/tmp/sacc-codex-2\"\n",
+        ),
+    )
+    .unwrap();
+
+    let reg = Registry::new(None, Some(&dir));
+    let mut writers = Vec::new();
+    for sid in [SessionId(7), SessionId(8), SessionId(9)] {
+        let (master, writer) = UnixStream::pair().unwrap();
+        let session = Session::start(
+            sid,
+            OwnedFd::from(master),
+            WinSize { cols: 80, rows: 24 },
+            Arc::clone(&reg.look),
+            None,
+        )
+        .unwrap();
+        lock(&reg.state).sessions.insert(
+            sid,
+            Entry {
+                session,
+                pid: 0,
+                cwd: PathBuf::new(),
+                wrapped: false,
+            },
+        );
+        writers.push(writer);
+    }
+    reg.agents
+        .remember_session(
+            SessionId(7),
+            &control::AgentLaunch {
+                profile: "claude".into(),
+                permission: Permission::Manual,
+            },
+            None,
+            vec![],
+            Some(crate::agent::control::LaunchAccount {
+                id: "claude-work".into(),
+                env_key: "CLAUDE_CONFIG_DIR".into(),
+                dir: "/tmp/sacc-work".into(),
+            }),
+        )
+        .unwrap();
+    reg.agents
+        .remember_session(
+            SessionId(8),
+            &control::AgentLaunch {
+                profile: "codex".into(),
+                permission: Permission::Manual,
+            },
+            None,
+            vec![],
+            Some(crate::agent::control::LaunchAccount {
+                id: "codex-empty".into(),
+                env_key: "CODEX_HOME".into(),
+                dir: "/tmp/sacc-codex".into(),
+            }),
+        )
+        .unwrap();
+
+    let peer = Peer {
+        pid: None,
+        scope: Scope::Full,
+    };
+    let expected_initial = Reply::SessionAccounts(vec![
+        SessionAccount {
+            session: SessionId(7),
+            account_id: "claude-work".into(),
+            label: "Work Max".into(),
+        },
+        SessionAccount {
+            session: SessionId(8),
+            account_id: "codex-empty".into(),
+            label: "codex-empty".into(),
+        },
+    ]);
+
+    for _ in 0..4 {
+        assert_eq!(
+            reg.handle(&peer, Request::SessionAccounts, &mut HashMap::new()),
+            expected_initial
+        );
+    }
+    assert_eq!(
+        lock(&reg.session_accounts_cache).loads,
+        1,
+        "unchanged accounts.toml must be read and parsed only once across repeated requests"
+    );
+
+    // Updating accounts.toml changes its metadata stamp and the next request returns the new labels.
+    fs::write(
+        &accounts_path,
+        concat!(
+            "[[accounts]]\nid = \"claude-work\"\nprovider = \"claude\"\nlabel = \"Work Pro Updated\"\nprofile_dir = \"/tmp/sacc-work\"\n\n",
+            "[[accounts]]\nid = \"codex-empty\"\nprovider = \"codex\"\nlabel = \"Codex Team\"\nprofile_dir = \"/tmp/sacc-codex\"\n",
+        ),
+    )
+    .unwrap();
+    let expected_updated = Reply::SessionAccounts(vec![
+        SessionAccount {
+            session: SessionId(7),
+            account_id: "claude-work".into(),
+            label: "Work Pro Updated".into(),
+        },
+        SessionAccount {
+            session: SessionId(8),
+            account_id: "codex-empty".into(),
+            label: "Codex Team".into(),
+        },
+    ]);
+    for _ in 0..3 {
+        assert_eq!(
+            reg.handle(&peer, Request::SessionAccounts, &mut HashMap::new()),
+            expected_updated
+        );
+    }
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 2);
+
+    // Removing accounts.toml invalidates the cache and falls back to account_id.
+    fs::remove_file(&accounts_path).unwrap();
+    assert_eq!(
+        reg.handle(&peer, Request::SessionAccounts, &mut HashMap::new()),
+        Reply::SessionAccounts(vec![
+            SessionAccount {
+                session: SessionId(7),
+                account_id: "claude-work".into(),
+                label: "claude-work".into(),
+            },
+            SessionAccount {
+                session: SessionId(8),
+                account_id: "codex-empty".into(),
+                label: "codex-empty".into(),
+            },
+        ])
+    );
+    assert!(lock(&reg.session_accounts_cache).cached.is_none());
+
+    // Recreating accounts.toml loads the fresh label again.
+    fs::write(
+        &accounts_path,
+        "[[accounts]]\nid = \"claude-work\"\nprovider = \"claude\"\nlabel = \"Restored Label\"\nprofile_dir = \"/tmp/sacc-work\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        reg.handle(&peer, Request::SessionAccounts, &mut HashMap::new()),
+        Reply::SessionAccounts(vec![
+            SessionAccount {
+                session: SessionId(7),
+                account_id: "claude-work".into(),
+                label: "Restored Label".into(),
+            },
+            SessionAccount {
+                session: SessionId(8),
+                account_id: "codex-empty".into(),
+                label: "codex-empty".into(),
+            },
+        ])
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 3);
+
+    drop(writers);
+    drop(reg);
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// 구버전 앱이 끄기 요청을 보내도 자동 수집을 멈추거나 설정 파일을 덮어쓰지 않는다.
 #[test]
 fn legacy_direct_usage_request_cannot_disable_collection() {
