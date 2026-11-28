@@ -1,4 +1,4 @@
-//! Cached sibling chrome views for `Shell` (T4b/T4c).
+//! Cached sibling chrome views for `Shell`.
 //!
 //! Each view owns an independent GPUI [`Entity`] embedded via [`Entity::cached`]
 //! as a sibling of the terminal pane surface. Pane-local updates notify only

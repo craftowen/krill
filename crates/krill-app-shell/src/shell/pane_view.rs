@@ -1,4 +1,4 @@
-//! Cached per-pane view boundary for terminal panes (T4b/T4c).
+//! Cached per-pane view boundary for terminal panes.
 //!
 //! Wraps a terminal pane in its own GPUI [`Entity`] embedded via
 //! [`Entity::cached`], so pane-local updates (terminal `UPDATE`, IME,

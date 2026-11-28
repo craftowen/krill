@@ -997,9 +997,9 @@ pub struct Shell {
     startup_reconcile_panes: Vec<PaneId>,
     /// 마지막으로 OS 창 제목에 반영한 문자열. 동일 제목이면 매 프레임 `AppKit` FFI 호출을 생략한다.
     last_window_title: Option<String>,
-    /// T4b/T4c: 터미널 칸별 캐시 뷰 엔티티.
+    /// 터미널 칸별 캐시 뷰 엔티티.
     pane_views: HashMap<PaneId, gpui::Entity<pane_view::PaneView>>,
-    /// T4b/T4c: 크롬 형제 캐시 뷰(상태바·우측 패널)와 `Shell` notify 동기화 구독.
+    /// 크롬 형제 캐시 뷰(상태바·우측 패널)와 `Shell` notify 동기화 구독.
     status_bar_view: gpui::Entity<chrome_views::StatusBarView>,
     right_panel_view: gpui::Entity<chrome_views::RightPanelView>,
     _chrome_sync: Subscription,

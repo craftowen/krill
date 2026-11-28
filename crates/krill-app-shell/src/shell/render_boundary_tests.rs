@@ -218,7 +218,7 @@ fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContex
         assert!(!paint_samples.is_empty());
         let sum = |xs: &[u64]| xs.iter().sum::<u64>();
         println!(
-            "T4c ({UPDATES} UPDATEs): shell_renders=+{shell_delta} pane_renders=+{pane_delta} pane_view=+{pane_view_delta} shell.render_total_us={} pane.refresh_total_us={} terminal.paint_total_us={} (paint_n={})",
+            "render boundary ({UPDATES} UPDATEs): shell_renders=+{shell_delta} pane_renders=+{pane_delta} pane_view=+{pane_view_delta} shell.render_total_us={} pane.refresh_total_us={} terminal.paint_total_us={} (paint_n={})",
             sum(&shell_samples),
             sum(&refresh_samples),
             sum(&paint_samples),
@@ -435,7 +435,7 @@ fn terminal_update_isolates_siblings_and_chrome_while_shell_notify_rerenders_pan
         "diff notify must not re-render pane_b"
     );
 
-    // New Criterion C (structural freshness): Shell notify MUST re-render all mounted
+    // Structural freshness: Shell notify MUST re-render all mounted
     // PaneViews (+N) alongside chrome views so external inputs never go stale.
     let (shell_before, a_before, b_before, status_before, right_before) = cx.update(|_, cx| {
         let s = view.read(cx);
@@ -730,7 +730,7 @@ fn pane_local_ime_selection_scroll_blink_and_hover_skip_chrome_views(cx: &mut Te
     );
 }
 
-/// V4 #1 regression: transitioning a terminal pane to Hybrid Chat overlay must drop
+/// Regression: transitioning a terminal pane to Hybrid Chat overlay must drop
 /// its cached `PaneView` and fall back to `Shell::notify` on subsequent terminal
 /// UPDATEs and `schedule_fit` ticks; switching back to Terminal restores isolation.
 #[gpui::test]
@@ -866,7 +866,7 @@ fn chat_overlay_transition_wakes_shell_on_terminal_update_and_fit(cx: &mut TestA
     );
 }
 
-/// V4 #2 & V4x #3 regression: changing `terminal_font_family` in `Config` must
+/// Regression: changing `terminal_font_family` in `Config` must
 /// re-render all mounted `PaneView`s (both focused and unfocused split panes)
 /// in the same frame without any manual `PaneRenderKey` enumeration.
 #[gpui::test]
@@ -939,7 +939,7 @@ fn terminal_font_family_change_rerenders_all_mounted_panes(cx: &mut TestAppConte
     std::fs::remove_dir_all(cfg_dir).unwrap();
 }
 
-/// V4x #1 regression: `StatusBarView` must NOT snapshot `screen_plain_text` during render;
+/// Regression: `StatusBarView` must NOT snapshot `screen_plain_text` during render;
 /// after a stable-title UPDATE (with `StatusBarView` staying cached at +0 renders),
 /// opening `status-orchestration-menu` and triggering Codex handoff must use the latest text.
 #[gpui::test]
@@ -1020,7 +1020,7 @@ fn status_bar_handoff_reads_latest_screen_without_status_bar_rerender(cx: &mut T
     );
 }
 
-/// V4x #2 regression: starting from an empty screen (e.g. cold -> restart -> linked),
+/// Regression: starting from an empty screen (e.g. cold -> restart -> linked),
 /// the first terminal UPDATE with an unchanged title must enable "Copy last N lines"
 /// in `toolbar_menu` because `can_copy` is evaluated lazily when the menu opens.
 #[gpui::test]
@@ -1093,7 +1093,7 @@ fn toolbar_menu_copy_enabled_after_first_output_with_same_title(cx: &mut TestApp
     );
 }
 
-/// V4x §(2) regression: in-render `cell_pixels` changes inside `Shell::render` must
+/// Regression: in-render `cell_pixels` changes inside `Shell::render` must
 /// schedule a post-draw `Shell` notify (`defer_notify`) so `observe_self` propagates
 /// to cached child views (`StatusBarView`, `RightPanelView`, mounted `PaneView`s).
 #[gpui::test]
@@ -1158,7 +1158,7 @@ fn in_render_cell_pixels_change_propagates_to_cached_views(cx: &mut TestAppConte
     );
 }
 
-/// V4b Counterexample A regression: blurring `pane-rename-input` without pressing Enter
+/// Regression: blurring `pane-rename-input` without pressing Enter
 /// runs inside `DrawPhase::Focus`; `on_blur_deferred` must defer `Shell` notify so
 /// `observe_self` re-renders `PaneView`, removing the input and displaying the new title.
 #[gpui::test]
@@ -1240,7 +1240,7 @@ fn pane_rename_blur_clears_input_and_updates_pane_view_title(cx: &mut TestAppCon
     );
 }
 
-/// V4b Counterexample B regression: blurring `tab-rename-input` without pressing Enter
+/// Regression: blurring `tab-rename-input` without pressing Enter
 /// must propagate `Shell` notify past `DrawPhase::Focus` so the focused `PaneView`
 /// re-renders out of `PaneFocusState::Retained` back to `PaneFocusState::Active`.
 #[gpui::test]
@@ -1313,7 +1313,7 @@ fn tab_rename_blur_restores_focused_pane_focus_indicator(cx: &mut TestAppContext
     );
 }
 
-/// T4d regression: blurring and re-focusing `Shell::focus` (runs in `DrawPhase::Focus`)
+/// Regression: blurring and re-focusing `Shell::focus` (runs in `DrawPhase::Focus`)
 /// must propagate through `observe_self` to re-render mounted `PaneView`, `StatusBarView`,
 /// and `RightPanelView`.
 #[gpui::test]
@@ -1525,7 +1525,7 @@ fn scan_direct_focus_listeners(rel_path: &str, src: &str) -> Vec<String> {
     violations
 }
 
-/// Guardrail (T4d): prevents adding direct `.on_focus`/`.on_blur`/`.on_focus_in`/`.on_focus_out`
+/// Guardrail: prevents adding direct `.on_focus`/`.on_blur`/`.on_focus_in`/`.on_focus_out`
 /// registrations in `krill-app-shell` non-test code outside `Shell::on_focus_deferred` /
 /// `Shell::on_blur_deferred`.
 #[test]
