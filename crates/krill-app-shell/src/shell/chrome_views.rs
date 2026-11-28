@@ -72,3 +72,34 @@ impl Render for TabBarView {
         el
     }
 }
+
+pub(super) struct StatusBarView {
+    shell: WeakEntity<Shell>,
+    #[cfg(test)]
+    pub(super) renders: usize,
+}
+
+impl StatusBarView {
+    pub(super) fn new(shell: WeakEntity<Shell>) -> Self {
+        Self {
+            shell,
+            #[cfg(test)]
+            renders: 0,
+        }
+    }
+}
+
+impl Render for StatusBarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let Some(shell) = self.shell.upgrade() else {
+            return gpui::Empty.into_any_element();
+        };
+        shell.update(cx, |this, cx| {
+            this.render_status_bar(window, cx).into_any_element()
+        })
+    }
+}

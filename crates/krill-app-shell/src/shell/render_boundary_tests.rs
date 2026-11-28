@@ -296,16 +296,17 @@ fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
         })
     };
 
-    let (a_before, b_before, tab_bar_before) = cx.update(|_, cx| {
+    let (a_before, b_before, tab_bar_before, status_bar_before) = cx.update(|_, cx| {
         let s = view.read(cx);
         (
             pane_view_renders(s, pane_a, cx),
             pane_view_renders(s, pane_b, cx),
             s.tab_bar_view.read(cx).renders,
+            s.status_bar_view.read(cx).renders,
         )
     });
 
-    // A' (Stage 1+2A): UPDATEs on focused pane_b re-render pane_b (+N) but NOT pane_a (+0), tab_bar (+0), or sidebar (+0).
+    // A' (Stage 1+2A+2B): UPDATEs on focused pane_b re-render pane_b (+N) but NOT pane_a (+0), tab_bar (+0), status_bar (+0), or sidebar (+0).
     for step in 1..=UPDATES {
         let update = encode_update(
             Revision(1 + step),
@@ -324,12 +325,13 @@ fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
         cx.run_until_parked();
     }
 
-    let (a_after, b_after, tab_bar_after) = cx.update(|_, cx| {
+    let (a_after, b_after, tab_bar_after, status_bar_after) = cx.update(|_, cx| {
         let s = view.read(cx);
         (
             pane_view_renders(s, pane_a, cx),
             pane_view_renders(s, pane_b, cx),
             s.tab_bar_view.read(cx).renders,
+            s.status_bar_view.read(cx).renders,
         )
     });
     assert_eq!(b_after - b_before, usize::try_from(UPDATES).unwrap());
@@ -344,12 +346,17 @@ fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
         "tab bar must not re-render on stable-title terminal UPDATEs"
     );
     assert_eq!(
+        status_bar_after - status_bar_before,
+        0,
+        "status bar must not re-render on stable-title terminal UPDATEs"
+    );
+    assert_eq!(
         sidebar_notifies.load(std::sync::atomic::Ordering::Relaxed),
         0,
         "sidebar must receive 0 notifies on stable-title terminal UPDATEs"
     );
 
-    // B' (title change): changing title re-renders tab bar.
+    // B' (title + status change): changing title re-renders tab bar; changing status re-renders status bar.
     let title_update = encode_update(
         Revision(1 + UPDATES + 1),
         Seq(UPDATES + 1),
@@ -366,6 +373,18 @@ fn terminal_update_skips_sibling_pane_and_sidebar_and_shell_notify_skips_panes(
     assert!(
         tab_bar_after_title > tab_bar_after,
         "tab bar must re-render when pane title changes"
+    );
+    let status_before_link = cx.update(|_, cx| view.read(cx).status_bar_view.read(cx).renders);
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.set_link(super::Link::Up, cx);
+        });
+    });
+    cx.run_until_parked();
+    let status_after_link = cx.update(|_, cx| view.read(cx).status_bar_view.read(cx).renders);
+    assert!(
+        status_after_link > status_before_link,
+        "status bar must re-render when daemon/session status changes"
     );
 
     // C': Shell-only notify (chrome refresh) must not re-render cached terminal panes (+0).

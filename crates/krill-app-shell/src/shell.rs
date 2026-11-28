@@ -1001,8 +1001,9 @@ pub struct Shell {
     pane_views: HashMap<PaneId, gpui::Entity<pane_view::PaneView>>,
     pane_render_keys: HashMap<PaneId, pane_view::PaneRenderKey>,
     pane_views_notified: HashSet<PaneId>,
-    /// T4b 2단계: 크롬 형제 캐시 뷰(탭바 등)와 `Shell` notify 동기화 구독.
+    /// T4b 2단계: 크롬 형제 캐시 뷰(탭바·상태바 등)와 `Shell` notify 동기화 구독.
     tab_bar_view: gpui::Entity<chrome_views::TabBarView>,
+    status_bar_view: gpui::Entity<chrome_views::StatusBarView>,
     _chrome_sync: Subscription,
     /// 테스트에서 루트 `Shell::render` 호출 횟수를 확인하는 카운터.
     #[cfg(test)]
@@ -1514,8 +1515,13 @@ impl Shell {
             let weak = cx.weak_entity();
             cx.new(|_| chrome_views::TabBarView::new(weak))
         };
+        let status_bar_view = {
+            let weak = cx.weak_entity();
+            cx.new(|_| chrome_views::StatusBarView::new(weak))
+        };
         let chrome_sync = cx.observe_self(|this, cx| {
             this.tab_bar_view.update(cx, |_, cx| cx.notify());
+            this.status_bar_view.update(cx, |_, cx| cx.notify());
         });
         let mut shell = Self {
             language: krill_app_core::i18n::language(),
@@ -1703,6 +1709,7 @@ impl Shell {
             pane_render_keys: HashMap::new(),
             pane_views_notified: HashSet::new(),
             tab_bar_view,
+            status_bar_view,
             _chrome_sync: chrome_sync,
             #[cfg(test)]
             renders: 0,
@@ -10351,7 +10358,14 @@ impl Render for Shell {
                         )
                     }),
             )
-            .child(self.render_status_bar(window, cx))
+            .child(
+                self.status_bar_view.clone().cached(
+                    gpui::StyleRefinement::default()
+                        .w_full()
+                        .h(krill_app_core::ui::STATUS_BAR_HEIGHT)
+                        .flex_none(),
+                ),
+            )
             .children(self.modal.clone().map(|modal| {
                 use krill_app_core::i18n::catalog;
                 // Import is Orca's small dialog, not the Bots page.
