@@ -4866,7 +4866,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.submit_chat_prompt_with_mode(key, true, false, window, cx);
+        self.submit_chat_prompt_with_mode(key, ChatSubmitMode::Steer, false, window, cx);
     }
 
     pub(super) fn steer_chat_prompt_from_click(
@@ -4875,7 +4875,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.submit_chat_prompt_with_mode(key, true, true, window, cx);
+        self.submit_chat_prompt_with_mode(key, ChatSubmitMode::Steer, true, window, cx);
     }
 
     pub(super) fn submit_chat_prompt(
@@ -4884,7 +4884,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.submit_chat_prompt_with_mode(key, false, false, window, cx);
+        self.submit_chat_prompt_with_mode(key, ChatSubmitMode::Auto, false, window, cx);
     }
 
     pub(super) fn submit_chat_prompt_from_click(
@@ -4893,17 +4893,36 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.submit_chat_prompt_with_mode(key, false, true, window, cx);
+        self.submit_chat_prompt_with_mode(key, ChatSubmitMode::Auto, true, window, cx);
+    }
+
+    pub(super) fn queue_chat_prompt_from_click(
+        &mut self,
+        key: &ChatKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_chat_prompt_with_mode(key, ChatSubmitMode::Queue, true, window, cx);
+    }
+
+    pub(super) fn send_chat_prompt_direct_from_click(
+        &mut self,
+        key: &ChatKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_chat_prompt_with_mode(key, ChatSubmitMode::Direct, true, window, cx);
     }
 
     fn submit_chat_prompt_with_mode(
         &mut self,
         key: &ChatKey,
-        steer: bool,
+        mode: ChatSubmitMode,
         unmark_ime: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let steer = mode == ChatSubmitMode::Steer;
         // CHAT-16: Clicking Send / Queue / Steer commits active Korean IME text before submitting.
         if unmark_ime && let Some((input, _)) = self.chat.inputs.get(key) {
             let input = input.clone();
@@ -4945,7 +4964,7 @@ impl Shell {
         }
         let agent_state = self.session_agent_state(&key.0, key.1, cx);
         let working = agent_state == krill_proto::control::AgentState::Working;
-        if working && !steer {
+        if working && matches!(mode, ChatSubmitMode::Auto | ChatSubmitMode::Queue) {
             let Some((input, _)) = self.chat.inputs.get(key) else {
                 return;
             };
@@ -5040,7 +5059,6 @@ impl Shell {
         }
         if self.chat.prompt_tasks.contains_key(key)
             || self.chat.prompt_review.contains(key)
-            || (!steer && working)
             || self
                 .chat_pane(key)
                 .is_some_and(|pane| self.paste_queue.has_pending_for(pane))
@@ -5228,6 +5246,14 @@ impl Shell {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatSubmitMode {
+    Auto,
+    Queue,
+    Direct,
+    Steer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerSubmissionState {
     Ready,
     InFlight,
@@ -5244,18 +5270,32 @@ pub(super) struct ComposerPrimaryInput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerPrimaryAction {
-    Send { enabled: bool },
+    Send {
+        enabled: bool,
+    },
     Sending,
-    Stop { cooling_down: bool },
+    Stop {
+        cooling_down: bool,
+    },
+    SendAndStop {
+        send_enabled: bool,
+        stop_cooling_down: bool,
+    },
 }
 
 pub(super) fn composer_primary_action(input: ComposerPrimaryInput) -> ComposerPrimaryAction {
     if input.submission == ComposerSubmissionState::InFlight {
         ComposerPrimaryAction::Sending
     } else if input.agent_state == krill_proto::control::AgentState::Working {
-        // Option A: Krill PTY blocks mid-turn submit, so Working shows Stop even with a draft.
-        ComposerPrimaryAction::Stop {
-            cooling_down: input.stop_cooling_down,
+        if !input.draft_empty && input.submission == ComposerSubmissionState::Ready {
+            ComposerPrimaryAction::SendAndStop {
+                send_enabled: true,
+                stop_cooling_down: input.stop_cooling_down,
+            }
+        } else {
+            ComposerPrimaryAction::Stop {
+                cooling_down: input.stop_cooling_down,
+            }
         }
     } else {
         ComposerPrimaryAction::Send {

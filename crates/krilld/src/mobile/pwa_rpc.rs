@@ -577,6 +577,9 @@ pub(super) struct Backend {
     // ponytail: global drop lock, per-upload locks if concurrent uploads matter
     drop_lock: Mutex<()>,
     voice_fallback: std::sync::OnceLock<Arc<crate::voice::VoiceService>>,
+    pending_models: Arc<Mutex<HashMap<SessionId, composer::PendingModelChange>>>,
+    pending_model_workers: Arc<Mutex<std::collections::HashSet<SessionId>>>,
+    pending_model_seq: Arc<AtomicU64>,
 }
 type FileStamp = Option<crate::agent::control::cache::Stamp>;
 type SnapshotDependencies = (Vec<PathBuf>, Vec<FileStamp>);
@@ -1403,6 +1406,9 @@ impl Backend {
             drop_inbox: krill_proto::os::home_dir().map(|home| krill_proto::drop::inbox_dir(&home)),
             drop_lock: Mutex::default(),
             voice_fallback: std::sync::OnceLock::new(),
+            pending_models: Arc::default(),
+            pending_model_workers: Arc::default(),
+            pending_model_seq: Arc::default(),
         }
     }
     fn voice_service(&self) -> Arc<crate::voice::VoiceService> {

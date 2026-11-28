@@ -1036,6 +1036,7 @@
     "Permission denied": "권한이 없습니다",
     "Clear the conversation and start fresh": "대화를 비우고 새로 시작합니다",
     "Stopping…": "중지하는 중…",
+    "Send now": "지금 보내기",
   };
   function detectLanguage() {
     const nav = globalThis.navigator;

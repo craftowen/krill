@@ -846,7 +846,7 @@ impl BotRuntime {
             .map(|(session_id, b)| {
                 let live = registry.is_session_live(session_id);
                 let pid = registry.session_pid(session_id).unwrap_or(b.pid);
-                let working = live && b.owner_turn_pending;
+                let working = live && b.owner_turn_pending && !registry.is_agent_exited(session_id);
                 BotSessionSummary {
                     session_id,
                     bot_id: b.bot_id,
@@ -6427,5 +6427,72 @@ mod tests {
         }
         assert_eq!(BotRuntime::group_turn_cancel_bytes("bash"), b"\x03");
         assert_eq!(BotRuntime::group_turn_cancel_bytes(""), b"\x03");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_sessions_clears_working_flag_when_agent_exited_inside_live_shell() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-bot-exited-not-working-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let store = BotStore::new(dir.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Bug Bot".to_owned(),
+                    agent_id: "agy".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let rt = BotRuntime::with_root(dir.clone());
+        let reg = Arc::new(Registry::new(None, None));
+        let sid = SessionId(914);
+        let _terminal = reg.insert_dummy_session_for_test(sid, dir.clone()).unwrap();
+        reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Exited);
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            sessions.insert(
+                sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Bug Bot".to_owned(),
+                    created_at_ms: 1_000,
+                    owner_turn_pending: true,
+                    last_prompt: Some("still running?".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        let listed = rt.list_sessions(&reg, Some(&bot.id));
+        let row = listed
+            .iter()
+            .find(|s| s.session_id == sid)
+            .expect("live shell session should be listed");
+        assert!(row.live, "shell process is still running");
+        assert!(
+            !row.working,
+            "exited agent inside live shell must not report working=true"
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 }

@@ -127,6 +127,17 @@ impl Statuses {
         status
     }
 
+    #[cfg(all(test, unix))]
+    pub fn set_state_for_test(&self, session: SessionId, state: AgentState) {
+        let mut map = lock(&self.map);
+        let r = map.entry(session).or_insert_with(|| Record {
+            status: AgentStatus::UNKNOWN,
+            last: Vec::new(),
+            last_ns: 0,
+        });
+        r.set(state, Source::Hook, r.last_ns.saturating_add(1));
+    }
+
     /// 서브에이전트 목록에 hook 하나를 반영한다. `from_parent`는 부모 세션 자신의 이벤트인지다. 바뀌었으면 참.
     pub fn subagent_hook(&self, session: SessionId, e: &HookEvent, from_parent: bool) -> bool {
         let mut map = lock(&self.subagents);

@@ -364,7 +364,52 @@ fn only_an_empty_composer_or_mode_placeholder_between_borders_is_idle() {
 
     let mut hidden = idle(STATUS);
     hidden.cursor.visible = false;
-    assert!(!composer(&hidden, None), "hidden cursor");
+    assert!(
+        composer(&hidden, None),
+        "agy 1.5.13+ hides the hardware cursor and draws a fake inverse cursor"
+    );
+    hidden.rows[2] = "> Type a message"
+        .chars()
+        .enumerate()
+        .map(|(idx, ch)| Cell {
+            ch,
+            flags: match idx.cmp(&2) {
+                std::cmp::Ordering::Equal => Flags::INVERSE,
+                std::cmp::Ordering::Greater => Flags::DIM,
+                std::cmp::Ordering::Less => Flags::default(),
+            },
+            ..Cell::default()
+        })
+        .collect();
+    assert!(
+        composer(&hidden, None),
+        "fake inverse cursor on dimmed placeholder"
+    );
+    let mut auth_login = idle(STATUS);
+    auth_login.cursor.visible = false;
+    auth_login.rows[0] = "You are not logged into Antigravity"
+        .chars()
+        .map(|ch| Cell {
+            ch,
+            ..Cell::default()
+        })
+        .collect();
+    assert!(
+        !composer(&auth_login, None),
+        "auth login screen must be rejected"
+    );
+    assert!(
+        !has_native_ui(&auth_login, &[]),
+        "auth login screen must not authorize Antigravity model control"
+    );
+    assert!(
+        !has_native_ui(&screen(&["READY"], (0, 0)), &[]),
+        "plain mock shell screen must not authorize Antigravity model control"
+    );
+    assert!(
+        has_native_ui(&screen(&[RULE, "> draft", RULE, STATUS], (1, 2)), &[]),
+        "Antigravity composer with draft still authorizes queued model selection"
+    );
     let mut moved = idle(STATUS);
     moved.cursor.column = 3;
     assert!(!composer(&moved, None), "cursor off the prompt");

@@ -1,7 +1,8 @@
 //! Codex direct /model argument semantics, from 0.164.0. Unknown layouts fail closed.
 use super::{
-    Adapter, ChatPollSnapshot, Context, Discovered, Duration, Instant, Live, Value, io, json,
-    no_current_model, observe_live_model, read, set, validate_effort, validate_model,
+    Adapter, ChatPollSnapshot, Context, Discovered, Duration, Instant, Live, ResolvedSelection,
+    Value, io, json, no_current_model, observe_live_model, read, set, validate_effort,
+    validate_model,
 };
 use krill_proto::screen::{Flags, Screen};
 
@@ -38,6 +39,10 @@ pub(super) fn banner_meets(screen: &Screen, name: &str, floor: &[u64]) -> bool {
         .rev()
         .find_map(|y| banner(&row(screen, y), name).map(str::to_owned))
         .is_none_or(|version| at_least(&version, floor))
+}
+
+pub(super) fn has_banner(screen: &Screen, name: &str) -> bool {
+    (0..screen.rows.len()).any(|y| banner(&row(screen, y), name).is_some())
 }
 
 /// Whitespace-normalized text of wrapped rows, including the NBSP after a prompt.
@@ -109,7 +114,7 @@ impl Adapter for Codex {
         match live.tap() {
             Ok(tap) => {
                 let (screen, _, _) = tap.capture();
-                if idle(&screen) {
+                if has_native_ui(models, &screen) {
                     set(models, "supported", true.into());
                     super::remove(models, "reason");
                     super::remove(models, "note");
@@ -128,6 +133,66 @@ impl Adapter for Codex {
                 super::super::sanitize_tap_reason(&error).into(),
             ),
         }
+    }
+
+    fn has_native_authority(&self, context: &Context, live: &Live<'_>) -> bool {
+        let Ok(tap) = live.tap() else {
+            return false;
+        };
+        let (screen, _, _) = tap.capture();
+        has_native_ui(&self.catalog(context), &screen)
+    }
+
+    fn resolve_model_selection(
+        &self,
+        context: &Context,
+        model: &str,
+        effort: Option<&str>,
+    ) -> io::Result<ResolvedSelection> {
+        let catalog = context.models();
+        validate_model(&catalog, model)?;
+        validate_effort(&catalog, model, effort)?;
+        let item = catalog
+            .get("items")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item.get("id").and_then(Value::as_str) == Some(model))
+            });
+        let label = item
+            .and_then(|i| i.get("label").and_then(Value::as_str))
+            .map(str::to_owned);
+        let has_efforts = item.is_some_and(|i| {
+            i.get("efforts")
+                .and_then(Value::as_array)
+                .is_some_and(|levels| !levels.is_empty())
+                || i.get("default_effort").and_then(Value::as_str).is_some()
+        });
+        Ok(ResolvedSelection {
+            model: Some(model.to_owned()),
+            label,
+            effort: effort.map(str::to_owned),
+            clear_effort: effort.is_none() && !has_efforts,
+        })
+    }
+
+    fn resolve_effort_selection(
+        &self,
+        context: &Context,
+        live: &Live<'_>,
+        fallback_model: Option<&str>,
+        effort: &str,
+    ) -> io::Result<ResolvedSelection> {
+        let catalog = context.models();
+        let screen_model = live.screen().as_ref().and_then(|screen| {
+            observed_model(&catalog, screen)
+                .or_else(|| banner_model(&catalog, screen).map(|(id, _)| id))
+        });
+        let model = screen_model
+            .or_else(|| fallback_model.map(str::to_owned))
+            .ok_or_else(no_current_model)?;
+        self.resolve_model_selection(context, &model, Some(effort))
     }
 
     fn set_model(
@@ -329,7 +394,8 @@ fn match_model_prefix(models: &Value, text: &str) -> Option<(String, usize)> {
 }
 
 fn observed_model(models: &Value, screen: &Screen) -> Option<String> {
-    let footer = wrapped_row(screen, usize::from(screen.cursor.line) + 2);
+    let base = composer_line(screen, None).unwrap_or_else(|| usize::from(screen.cursor.line));
+    let footer = wrapped_row(screen, base + 2);
     match_model_prefix(models, &footer).map(|(id, _)| id)
 }
 
@@ -383,8 +449,34 @@ fn verified(screen: &Screen) -> bool {
     banner_meets(screen, BANNER, FLOOR)
 }
 
+fn has_codex_composer(screen: &Screen) -> bool {
+    let start = screen.rows.len().saturating_sub(14);
+    (start..screen.rows.len()).any(|y| {
+        screen.rows.get(y).is_some_and(|cells| {
+            matches!(
+                cells.as_slice(),
+                [first, second, ..]
+                    if first.ch == '›'
+                        && first.flags.contains(Flags::BOLD)
+                        && second.ch == ' '
+            )
+        }) && (1..=3).any(|off| wrapped_row(screen, y + off).contains(" · "))
+    })
+}
+
+fn has_native_ui(catalog: &Value, screen: &Screen) -> bool {
+    verified(screen)
+        && (composer(screen, None)
+            || has_codex_composer(screen)
+            || observed_model(catalog, screen).is_some()
+            || banner_model(catalog, screen).is_some()
+            || has_banner(screen, BANNER)
+            || krill_proto::screen::prompt::detect(&screen.rows).is_some())
+}
+
 fn effort(screen: &Screen) -> Option<String> {
-    let footer = wrapped_row(screen, usize::from(screen.cursor.line) + 2);
+    let base = composer_line(screen, None).unwrap_or_else(|| usize::from(screen.cursor.line));
+    let footer = wrapped_row(screen, base + 2);
     let (model, _) = footer.split_once(" · ")?;
     let mut words = model.split_whitespace();
     words.next()?;
@@ -394,11 +486,12 @@ fn effort(screen: &Screen) -> Option<String> {
         .find(|effort| super::valid_effort(effort))
 }
 
-fn composer(screen: &Screen, command: Option<&str>) -> bool {
-    if !screen.cursor.visible {
-        return false;
-    }
-    let y = usize::from(screen.cursor.line);
+fn codex_row_matches(
+    screen: &Screen,
+    y: usize,
+    command: Option<&str>,
+    check_cursor_col: bool,
+) -> bool {
     let Some(cells) = screen.rows.get(y) else {
         return false;
     };
@@ -417,17 +510,43 @@ fn composer(screen: &Screen, command: Option<&str>) -> bool {
     match command {
         Some(command) => {
             row(screen, y) == format!("› {command}")
-                && usize::from(screen.cursor.column) == command.len() + 2
+                && (!check_cursor_col || usize::from(screen.cursor.column) == command.len() + 2)
                 && cells.iter().skip(2).all(|c| !c.flags.contains(Flags::DIM))
         }
         None => {
-            screen.cursor.column == 2
+            (!check_cursor_col || screen.cursor.column == 2)
                 && cells
                     .iter()
                     .skip(2)
                     .all(|c| c.ch.is_whitespace() || c.flags.contains(Flags::DIM))
         }
     }
+}
+
+fn composer_line(screen: &Screen, command: Option<&str>) -> Option<usize> {
+    if krill_proto::screen::prompt::detect(&screen.rows).is_some() {
+        return None;
+    }
+    let cursor_y = usize::from(screen.cursor.line);
+    if screen.cursor.visible
+        && screen
+            .rows
+            .get(cursor_y)
+            .and_then(|cells| cells.first())
+            .is_some_and(|c| c.ch == '›' && c.flags.contains(Flags::BOLD))
+    {
+        return codex_row_matches(screen, cursor_y, command, true).then_some(cursor_y);
+    }
+    // Codex hides its hardware cursor while streaming a turn; scan the bottom viewport for the
+    // bordered `› ` composer above the ` · ` footer so mid-turn `/model` works without waiting.
+    let start = screen.rows.len().saturating_sub(14);
+    (start..screen.rows.len())
+        .rev()
+        .find(|&y| codex_row_matches(screen, y, command, false))
+}
+
+fn composer(screen: &Screen, command: Option<&str>) -> bool {
+    composer_line(screen, command).is_some()
 }
 
 #[cfg(test)]
@@ -522,9 +641,8 @@ fn confirms_change(output: &str, id: &str, effort: Option<&str>) -> bool {
 }
 
 fn latest_confirmation(screen: &Screen, id: &str) -> bool {
-    let rows: Vec<_> = (0..usize::from(screen.cursor.line))
-        .map(|y| row(screen, y))
-        .collect();
+    let base = composer_line(screen, None).unwrap_or_else(|| usize::from(screen.cursor.line));
+    let rows: Vec<_> = (0..base).map(|y| row(screen, y)).collect();
     let Some(text) = rows
         .iter()
         .rposition(|row| row.starts_with('•'))
@@ -915,5 +1033,42 @@ mod tests {
             Some("gpt-6.2-sol")
         );
         assert!(effort(&fast_only).is_none());
+    }
+
+    #[test]
+    fn hidden_cursor_while_streaming_still_finds_empty_codex_composer_and_rejects_live_prompts() {
+        let mut hidden = screen("");
+        hidden.cursor.visible = false;
+        hidden.cursor.line = 0;
+        hidden.cursor.column = 0;
+        assert!(
+            composer(&hidden, None),
+            "Codex hides the hardware cursor while streaming; empty bottom composer must still be recognized"
+        );
+        assert_eq!(composer_line(&hidden, None), Some(2));
+
+        let mut hidden_draft = screen("still typing");
+        hidden_draft.cursor.visible = false;
+        hidden_draft.cursor.line = 0;
+        assert!(
+            !composer(&hidden_draft, None),
+            "non-empty draft must still be rejected when cursor is hidden"
+        );
+
+        let mut hidden_prompt = composer_below(&["Do you want to proceed?", "› 1. Yes", "  2. No"]);
+        hidden_prompt.cursor.visible = false;
+        assert!(
+            !composer(&hidden_prompt, None),
+            "live numbered prompt must not be treated as a ready composer"
+        );
+        let empty_catalog = serde_json::json!({"items": []});
+        assert!(
+            has_native_ui(&empty_catalog, &hidden_draft),
+            "Codex composer with draft still authorizes queued model selection"
+        );
+        assert!(
+            !has_native_ui(&empty_catalog, &Screen::default()),
+            "blank/mock shell screen must not authorize Codex model control"
+        );
     }
 }

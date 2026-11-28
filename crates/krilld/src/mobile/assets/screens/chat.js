@@ -1479,7 +1479,7 @@ input.value
 saveDrafts();
 sizeInput();
 suggest();
-syncQueueButtons();
+syncWorkingControls();
 });
 input.addEventListener("change", syncDraft);
 input.addEventListener("blur", syncDraft);
@@ -1594,6 +1594,15 @@ sendBtn.type = "submit";
 sendBtn.setAttribute("aria-label", t("Send"));
 if (ctx.icon) sendBtn.append(ctx.icon("arrowUp"));
 else sendBtn.textContent = t("Send");
+const stopBtn = el("button", undefined, "secondary composer-stop");
+stopBtn.type = "button";
+stopBtn.hidden = true;
+stopBtn.setAttribute("aria-label", t("Stop"));
+{
+const stopGlyph = svgIcon("stop");
+if (stopGlyph) stopBtn.append(stopGlyph);
+else stopBtn.textContent = t("Stop");
+}
 const modelBtn = button(t("Model"), () => chooseModel(), "composer-pill"),
 modelName = el("span", undefined, "composer-model-name"),
 modelEffort = el("span", undefined, "composer-model-effort"),
@@ -1715,6 +1724,7 @@ choiceList.setAttribute("role", "listbox");
 choiceList.setAttribute("aria-label", t("Commands, skills and files"));
 const box = el("div", undefined, "chat-composer-box"),
 queuedStrip = el("div", undefined, "chat-queued-strip"),
+workingActions = el("div", undefined, "chat-working-actions"),
 queueBtn = button(
 t("Queue"),
 () => enqueuePrompt(),
@@ -1733,6 +1743,7 @@ fromDraft: true,
 ),
 rateLimitBanner = el("div", undefined, "chat-rate-limit-banner");
 queuedStrip.hidden = true;
+workingActions.hidden = true;
 queueBtn.type = "button";
 queueBtn.hidden = true;
 steerBtn.type = "button";
@@ -1750,16 +1761,20 @@ else M.app?.navigate?.("/accounts");
 "secondary small",
 ),
 );
+workingActions.append(queueBtn, steerBtn);
 leading.append(attachBtn, modelBtn, searchToggleBtn);
-statusRow.append(leading, contextMeter, queueBtn, steerBtn, sendBtn);
+statusRow.append(leading, contextMeter, stopBtn, sendBtn);
 const voiceCtl = M.voice?.attach?.(input, statusRow, {
 ctx,
 targetKind: "session",
 targetId: () => String(sessionId),
-beforeNode: sendBtn,
-onInsert: () => sizeInput(true),
+beforeNode: stopBtn,
+onInsert: () => {
+sizeInput(true);
+syncWorkingControls();
+},
 });
-box.append(suggestions, statusLine, queuedStrip, attachment, input, statusRow);
+box.append(suggestions, statusLine, queuedStrip, attachment, input, workingActions, statusRow);
 composer.append(box, photoPicker);
 // Like Orca, the send tap takes focus so the IME commits the last syllable first.
 for (const row of [attachment, leading, contextMeter])
@@ -2258,7 +2273,7 @@ plainEnter = !event.shiftKey && !event.altKey && !modSubmit,
 desktopPointer =
 typeof globalThis.matchMedia !== "function" ||
 !globalThis.matchMedia("(pointer: coarse)")?.matches;
-if (modSubmit && isStopMode()) {
+if (modSubmit && isWorkingSession()) {
 if (input.value.trim() || currentAttachments().length) {
 event.preventDefault();
 dispatchPrompt({
@@ -2450,7 +2465,7 @@ child.className = "danger chat-picker-note";
 }
 }
 async function applyModel(choice, effort) {
-if (entry.sending || !active() || state.connection?.phase !== "ready")
+if (!active() || state.connection?.phase !== "ready")
 return;
 if (entry.modelPending) {
 if (!choice && effort) queuedEffort = effort;
@@ -2695,8 +2710,6 @@ const controllable = ["claude", "codex", "agy"].includes(agent);
 modelBtn.hidden = !agent || !capability("composer_models") || (!controllable && !!status && !status.supported && !status.model && !status.model_label && !currentModel);
 modelBtn.disabled =
 !!entry.modelPending ||
-entry.sending ||
-!!liveQuestion ||
 state.connection?.phase !== "ready";
 const text = liveQuestion ? t("Answer the current question above") : agent
 ? t("Message {0}", agentName(agent))
@@ -2997,7 +3010,13 @@ stopCooldownTimer = null;
 }
 const isStopCooldown = () =>
 Boolean(entry.stopCooldownUntil && Date.now() < entry.stopCooldownUntil);
-function isStopMode() {
+function hasComposerDraft() {
+return Boolean(
+input.value.trim() ||
+currentAttachments().some((a) => a.status === "ready"),
+);
+}
+function isWorkingSession() {
 syncStopLatch();
 return (
 capability("chat_interrupt") &&
@@ -3005,36 +3024,71 @@ state.sessions?.get(sessionId)?.state === "Working" &&
 !entry.sending
 );
 }
+function isStopMode() {
+return isWorkingSession() && !hasComposerDraft();
+}
 const stopDisabled = () =>
 !!entry.stopping ||
 isStopCooldown() ||
-!!entry.modelPending ||
 !!liveQuestion ||
 state.connection?.phase !== "ready";
-function syncQueueButtons() {
+function syncWorkingControls() {
 const atts = currentAttachments(),
 hasReady = atts.some((a) => a.status === "ready"),
 hasBusyOrErr = atts.some(
 (a) => a.status === "pending" || a.status === "error",
-);
-const show =
-isStopMode() && (Boolean(input.value.trim()) || hasReady),
-disabled =
+),
+hasDraft = Boolean(input.value.trim()) || hasReady,
+working = isWorkingSession(),
+stopMode = working && !hasDraft,
+wantMode = stopMode ? "stop" : "send";
+if (sendBtn.dataset.mode !== wantMode) {
+sendBtn.dataset.mode = wantMode;
+sendBtn.type = stopMode ? "button" : "submit";
+const label = t(stopMode ? "Stop" : "Send");
+sendBtn.setAttribute("aria-label", label);
+const glyph = ctx.icon
+? stopMode
+? svgIcon("stop")
+: ctx.icon("arrowUp")
+: null;
+if (glyph) sendBtn.replaceChildren(glyph);
+else sendBtn.textContent = label;
+}
+sendBtn.disabled = stopMode
+? stopDisabled()
+: !!entry.modelPending ||
+!!liveQuestion ||
+entry.sending ||
+hasBusyOrErr;
+const showWorkingDraft = working && hasDraft;
+const prevWorkingHidden = workingActions.hidden;
+stopBtn.hidden = !showWorkingDraft;
+stopBtn.disabled = stopDisabled();
+workingActions.hidden = !showWorkingDraft;
+const disabled =
 !!liveQuestion ||
 !!entry.modelPending ||
 !!entry.sending ||
 hasBusyOrErr ||
 state.connection?.phase !== "ready";
-queueBtn.hidden = !show;
-steerBtn.hidden = !show;
+queueBtn.hidden = !showWorkingDraft;
+steerBtn.hidden = !showWorkingDraft;
 queueBtn.disabled = disabled;
 steerBtn.disabled = disabled;
+if (prevWorkingHidden !== workingActions.hidden) syncComposerHeight();
 }
 function renderQueuedStrip() {
 const items = entry.queuedPrompts || [];
 queuedStrip.replaceChildren();
 queuedStrip.hidden = !items.length;
 if (!items.length) return;
+const workingNow = isWorkingSession();
+const sendDisabled =
+entry.sending ||
+!!liveQuestion ||
+!!entry.modelPending ||
+state.connection?.phase !== "ready";
 for (const [idx, item] of items.entries()) {
 const row = el("div", undefined, "chat-queued-item"),
 preview = String(item.text || "").trim() || t("Photo");
@@ -3073,7 +3127,40 @@ input.focus?.();
 ),
 );
 }
+const sendQueuedBtn = button(
+t(workingNow ? "Steer" : "Send now"),
+() => {
+if (
+entry.sending ||
+liveQuestion ||
+entry.modelPending ||
+state.connection?.phase !== "ready"
+)
+return;
+const wasHead = entry.queuedPrompts?.[0]?.id === item.id;
+const remaining = (entry.queuedPrompts || []).filter(
+(q) => q.id !== item.id,
+);
+if (!remaining.length || (wasHead && !remaining[0]?.failed)) {
+entry.queuePaused = false;
+}
+delete item.failed;
+entry.queuedPrompts = remaining;
+renderQueuedStrip();
+dispatchPrompt({
+text: item.text,
+photo: item.photo,
+photos: item.attachments,
+steer: workingNow,
+fromDraft: false,
+queuedItem: item,
+});
+},
+"ghost small chat-queued-steer",
+);
+sendQueuedBtn.disabled = sendDisabled;
 row.append(
+sendQueuedBtn,
 button(
 t("Remove queued"),
 () => {
@@ -3158,8 +3245,7 @@ if (
 liveQuestion ||
 entry.modelPending ||
 entry.sending ||
-attList.some((a) => a.status === "pending" || a.status === "error") ||
-(!steer && isStopMode())
+attList.some((a) => a.status === "pending" || a.status === "error")
 )
 return;
 const version = entry.draftVersion || 0;
@@ -3321,35 +3407,12 @@ syncOptimistic();
 if (cleared) pinLatestSoon();
 input.disabled = !!liveQuestion;
 modelBtn.disabled =
-!!liveQuestion ||
 !!entry.modelPending ||
-entry.sending ||
 state.connection?.phase !== "ready";
-const stopMode = isStopMode(),
-wantMode = stopMode ? "stop" : "send";
-if (sendBtn.dataset.mode !== wantMode) {
-sendBtn.dataset.mode = wantMode;
-sendBtn.type = stopMode ? "button" : "submit";
-const label = t(stopMode ? "Stop" : "Send");
-sendBtn.setAttribute("aria-label", label);
-const glyph = ctx.icon
-? stopMode
-? svgIcon("stop")
-: ctx.icon("arrowUp")
-: null;
-if (glyph) sendBtn.replaceChildren(glyph);
-else sendBtn.textContent = label;
-}
 const atts = currentAttachments();
-sendBtn.disabled = stopMode
-? stopDisabled()
-: !!entry.modelPending ||
-!!liveQuestion ||
-entry.sending ||
-atts.some((a) => a.status === "pending" || a.status === "error");
 attachBtn.disabled =
 !!liveQuestion || entry.sending || atts.length >= MAX_PHOTOS;
-syncQueueButtons();
+syncWorkingControls();
 renderQueuedStrip();
 Promise.resolve().then(() => {
 if (!disposed) flushQueued();
@@ -3468,11 +3531,9 @@ att.error = cleanRpcError(error, t);
 syncEntryPhoto();
 entry.notifyComposer?.();
 }
-sendBtn.addEventListener("click", (e) => {
-if (!isStopMode()) return;
+function triggerStop(e) {
 e.preventDefault();
-if (e.detail > 1 || !active() || sendBtn.disabled || stopDisabled())
-return;
+if (e.detail > 1 || !active() || stopDisabled()) return;
 entry.stopping = true;
 const stamp = state.sessions?.get(sessionId)?.state_since_unix_ns || null;
 entry.stopCooldownStamp = stamp;
@@ -3509,6 +3570,14 @@ if (!disposed) updateComposer();
 else entry.notifyComposer?.();
 }
 });
+}
+sendBtn.addEventListener("click", (e) => {
+if (!isStopMode() || sendBtn.disabled) return;
+triggerStop(e);
+});
+stopBtn.addEventListener("click", (e) => {
+if (!isWorkingSession() || stopBtn.disabled) return;
+triggerStop(e);
 });
 composer.addEventListener("submit", (e) => {
 e.preventDefault();

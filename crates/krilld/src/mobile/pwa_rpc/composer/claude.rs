@@ -1,7 +1,7 @@
 //! Claude native aliases, from 2.1.311. Discovery is read-only; native /model may save its default.
 use super::{
-    Adapter, ChatPollSnapshot, Context, Discovered, Duration, Instant, Live, Tap, Value, io, json,
-    native, read, set,
+    Adapter, ChatPollSnapshot, Context, Discovered, Duration, Instant, Live, ResolvedSelection,
+    Tap, Value, io, json, native, read, set,
 };
 use krill_proto::screen::{Flags, Screen};
 use native::border;
@@ -76,6 +76,62 @@ impl Adapter for Claude {
         }
     }
 
+    fn has_native_authority(&self, _context: &Context, live: &Live<'_>) -> bool {
+        live.tap().is_ok_and(|tap| has_native_ui(&tap.capture().0))
+    }
+
+    fn resolve_model_selection(
+        &self,
+        context: &Context,
+        model: &str,
+        effort: Option<&str>,
+    ) -> io::Result<ResolvedSelection> {
+        if effort.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose Claude effort separately from the model",
+            ));
+        }
+        let choices = choices(context);
+        let Some((id, label)) = choices.iter().find(|(alias, _)| *alias == model) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Model is not a verified Claude native alias",
+            ));
+        };
+        let friendly = VERSIONS
+            .iter()
+            .find(|(alias, _)| alias == id)
+            .map_or(*label, |(_, name)| *name);
+        Ok(ResolvedSelection {
+            model: Some((*id).to_owned()),
+            label: Some(friendly.to_owned()),
+            effort: None,
+            clear_effort: false,
+        })
+    }
+
+    fn resolve_effort_selection(
+        &self,
+        _context: &Context,
+        _live: &Live<'_>,
+        _fallback_model: Option<&str>,
+        effort: &str,
+    ) -> io::Result<ResolvedSelection> {
+        if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Effort is not a verified Claude effort level",
+            ));
+        }
+        Ok(ResolvedSelection {
+            model: None,
+            label: None,
+            effort: Some(effort.to_owned()),
+            clear_effort: false,
+        })
+    }
+
     fn set_model(
         &self,
         context: &Context,
@@ -115,7 +171,7 @@ fn observe_screen_into(screen: Option<&Screen>, status: &mut Value) {
         merge_screen_observation(status, screen);
     }
     let effort_supported = status.get("supported").and_then(Value::as_bool) == Some(true)
-        && screen.is_some_and(effort_available);
+        && screen.is_none_or(effort_version);
     set(status, "effort_supported", effort_supported.into());
     if effort_supported {
         set(
@@ -138,7 +194,7 @@ fn observe_statusline(
         .unwrap_or_else(|| context.home.join(".claude"));
     if krill_proto::agent::canonical_id(&snapshot.agent) == "claude"
         && snapshot.bound
-        && let Some(observed) = live.backend.dir.as_deref().and_then(|dir| {
+        && let Some(observed) = live.dir.and_then(|dir| {
             krill_proto::statusline::context::read(dir, &profile, &snapshot.session_id)
         })
         && (status.get("model").is_none_or(Value::is_null)
@@ -414,9 +470,8 @@ fn extract_effort_token(segment: &str) -> Option<String> {
 
 fn observe_footer(screen: &Screen) -> Option<(String, String, Option<String>)> {
     let lines = screen.rows.len();
-    let cursor_y = usize::from(screen.cursor.line);
-    let border_y = if composer(screen, None) {
-        ((cursor_y + 1)..=(cursor_y + 5).min(lines.saturating_sub(1)))
+    let border_y = if let Some(composer_y) = composer_line(screen, None) {
+        ((composer_y + 1)..=(composer_y + 5).min(lines.saturating_sub(1)))
             .find(|&y| native::border(screen, y))
     } else {
         (0..lines).rev().find(|&y| {
@@ -535,8 +590,12 @@ fn verified(screen: &Screen) -> bool {
     native::banner_meets(screen, BANNER, FLOOR)
 }
 
-fn composer(screen: &Screen, command: Option<&str>) -> bool {
-    let y = usize::from(screen.cursor.line);
+fn claude_row_matches(
+    screen: &Screen,
+    y: usize,
+    command: Option<&str>,
+    check_cursor_col: bool,
+) -> bool {
     let Some(cells) = screen.rows.get(y) else {
         return false;
     };
@@ -552,16 +611,83 @@ fn composer(screen: &Screen, command: Option<&str>) -> bool {
     match command {
         Some(command) => {
             native::row(screen, y) == format!("❯\u{a0}{command}")
-                && usize::from(screen.cursor.column) == command.len() + 2
+                && (!check_cursor_col || usize::from(screen.cursor.column) == command.len() + 2)
         }
         None => {
-            screen.cursor.column == 2
+            (!check_cursor_col || screen.cursor.column == 2)
                 && cells
                     .iter()
                     .skip(2)
                     .all(|c| c.ch.is_whitespace() || c.flags.contains(Flags::DIM))
         }
     }
+}
+
+fn composer_line(screen: &Screen, command: Option<&str>) -> Option<usize> {
+    if krill_proto::screen::prompt::detect(&screen.rows).is_some() || needs_manual_confirm(screen) {
+        return None;
+    }
+    let cursor_y = usize::from(screen.cursor.line);
+    if cursor_y > 0
+        && border(screen, cursor_y - 1)
+        && border(screen, cursor_y + 1)
+        && screen
+            .rows
+            .get(cursor_y)
+            .is_some_and(|cells| cells.first().is_some_and(|c| c.ch == '❯'))
+    {
+        return claude_row_matches(screen, cursor_y, command, true).then_some(cursor_y);
+    }
+    let rows = screen.rows.len();
+    if rows < 3 {
+        return None;
+    }
+    let mut bottom = rows;
+    while bottom > 2 {
+        bottom = bottom.saturating_sub(1);
+        if !border(screen, bottom) {
+            continue;
+        }
+        let top = bottom.saturating_sub(2);
+        if border(screen, top) {
+            let y = top + 1;
+            if claude_row_matches(screen, y, command, false) {
+                return Some(y);
+            }
+        }
+    }
+    None
+}
+
+fn composer(screen: &Screen, command: Option<&str>) -> bool {
+    composer_line(screen, command).is_some()
+}
+
+fn has_bordered_composer(screen: &Screen) -> bool {
+    let rows = screen.rows.len();
+    if rows < 3 {
+        return false;
+    }
+    (1..rows - 1).any(|y| {
+        border(screen, y - 1)
+            && (y + 1..=(y + 5).min(rows - 1)).any(|b| border(screen, b))
+            && screen.rows.get(y).is_some_and(|cells| {
+                matches!(
+                    cells.as_slice(),
+                    [first, second, ..] if first.ch == '❯' && second.ch == '\u{a0}'
+                )
+            })
+    })
+}
+
+fn has_native_ui(screen: &Screen) -> bool {
+    verified(screen)
+        && (composer(screen, None)
+            || has_bordered_composer(screen)
+            || observe_screen(screen).is_some()
+            || native::has_banner(screen, BANNER)
+            || krill_proto::screen::prompt::detect(&screen.rows).is_some()
+            || needs_manual_confirm(screen))
 }
 
 fn allowed(context: &Context) -> Option<Vec<String>> {
@@ -606,7 +732,7 @@ fn choices(context: &Context) -> Vec<(&'static str, &'static str)> {
 
 fn models(context: &Context, tap: &Tap) -> io::Result<Value> {
     let (screen, _, _) = tap.capture();
-    if !verified(&screen) || !composer(&screen, None) {
+    if !has_native_ui(&screen) {
         return Err(io::Error::other(WAIT));
     }
     let current = observe_screen(&screen).map(|(id, _, _)| id);

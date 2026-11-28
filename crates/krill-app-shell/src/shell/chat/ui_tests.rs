@@ -2199,8 +2199,11 @@ fn chat_autocomplete_supports_file_and_slash_selection_ime_guard_working_priorit
 
     let stop_btn = cx
         .debug_bounds("desktop-chat-stop")
-        .expect("Working session with draft text must show Stop under Option A");
-    assert!(cx.debug_bounds("desktop-chat-send").is_none());
+        .expect("Working session with draft text must show Stop alongside Send");
+    assert!(
+        cx.debug_bounds("desktop-chat-send").is_some(),
+        "Working session with draft text must also keep Send visible"
+    );
     assert_eq!(stop_btn.size, send_btn.size);
     // Orca `NativeChatComposerField`: circular 28x28 Stop button (`size-7`).
     assert!((stop_btn.size.width - px(28.)).abs() <= px(1.));
@@ -2660,7 +2663,10 @@ fn chat_phase2b_queue_steer_stop_cooldown_and_banners_work_end_to_end(cx: &mut T
 
     set_phase2b_session_state(&shell, cx, AgentState::Working, 100);
     assert!(cx.debug_bounds("desktop-chat-stop").is_some());
-    assert!(cx.debug_bounds("desktop-chat-send").is_none());
+    assert!(
+        cx.debug_bounds("desktop-chat-send").is_some(),
+        "Working with non-empty draft keeps Send visible beside Stop"
+    );
     let queue_btn = cx
         .debug_bounds("chat-composer-queue")
         .expect("Queue button appears when Working and draft is non-empty");
@@ -2670,6 +2676,10 @@ fn chat_phase2b_queue_steer_stop_cooldown_and_banners_work_end_to_end(cx: &mut T
     cx.simulate_click(queue_btn.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     assert!(input.read_with(cx, |s, _| s.value().is_empty()));
+    assert!(
+        cx.debug_bounds("desktop-chat-send").is_none(),
+        "Working with empty draft shows only Stop"
+    );
     assert!(cx.debug_bounds("chat-queued-strip").is_some());
     assert!(cx.debug_bounds("chat-queued-item").is_some());
     assert!(sent.lock().unwrap().is_empty());
@@ -2703,9 +2713,34 @@ fn chat_phase2b_queue_steer_stop_cooldown_and_banners_work_end_to_end(cx: &mut T
     .into_owned();
     assert!(dispatched.contains("queued task"));
 
-    // While Working again, Steer sends immediately without queuing into chat-queued-strip.
+    // While Working again, clicking Send (`desktop-chat-send`) dispatches directly to the PTY
+    // without staging in `chat-queued-strip`.
     sent.lock().unwrap().clear();
     set_phase2b_session_state(&shell, cx, AgentState::Working, 300);
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            state.set_value("direct follow-up", window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let direct_send_btn = cx
+        .debug_bounds("desktop-chat-send")
+        .expect("Send button stays clickable while Working with a draft");
+    cx.simulate_click(direct_send_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(input.read_with(cx, |s, _| s.value().is_empty()));
+    assert!(cx.debug_bounds("chat-queued-strip").is_none());
+    assert!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .any(|bytes| String::from_utf8_lossy(bytes).contains("direct follow-up")),
+        "clicking Send while Working must dispatch directly to the agent PTY"
+    );
+
+    // While Working again, Steer sends immediately without queuing into chat-queued-strip.
+    sent.lock().unwrap().clear();
+    set_phase2b_session_state(&shell, cx, AgentState::Working, 301);
     cx.update(|window, cx| {
         input.update(cx, |state, cx| state.set_value("urgent steer", window, cx));
     });
