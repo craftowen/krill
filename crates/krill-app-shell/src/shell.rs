@@ -995,6 +995,12 @@ pub struct Shell {
     startup_reconcile_panes: Vec<PaneId>,
     /// 마지막으로 OS 창 제목에 반영한 문자열. 동일 제목이면 매 프레임 `AppKit` FFI 호출을 생략한다.
     last_window_title: Option<String>,
+    /// 테스트에서 루트 `Shell::render` 호출 횟수를 확인하는 카운터.
+    #[cfg(test)]
+    pub(super) renders: usize,
+    /// 테스트에서 터미널 칸 렌더 호출 횟수를 칸별로 확인하는 카운터.
+    #[cfg(test)]
+    pub(super) pane_renders: HashMap<PaneId, usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1677,6 +1683,10 @@ impl Shell {
             expanded_prompt_panes: HashSet::new(),
             startup_reconcile_panes: Vec::new(),
             last_window_title: None,
+            #[cfg(test)]
+            renders: 0,
+            #[cfg(test)]
+            pane_renders: HashMap::new(),
         };
         // Unexpected entity release still hands the latest state to the
         // app-owned writer before Saver::drop disconnects it.
@@ -8065,6 +8075,10 @@ impl Shell {
         if self.layout.file(id).is_some() {
             return self.render_file_pane(id, window, cx);
         }
+        #[cfg(test)]
+        {
+            *self.pane_renders.entry(id).or_insert(0) += 1;
+        }
         let focused = self.layout.focused() == Some(id);
         let in_card = self.workspace_stage() == pane_frame::WorkspaceStage::CardStage;
         let focus_state = self.pane_focus_state(id, window, cx);
@@ -9212,6 +9226,12 @@ fn session_shown(
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "macos")]
+        let _work = krill_app_core::responsiveness::work("shell.render");
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         self.fits.next_frame();
         #[cfg(windows)]
         krill_app_core::platform::sync_window(
@@ -11344,3 +11364,6 @@ mod sidebar_scroll_tests;
 
 #[cfg(all(test, unix))]
 mod history_tests;
+
+#[cfg(all(test, unix))]
+mod render_boundary_tests;
