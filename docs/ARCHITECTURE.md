@@ -291,3 +291,4 @@ PWA는 `/`, `/manifest.json`, `/app.js`, `/app.css`, `/icon.svg`를 gzip 사전 
 | 키 입력 에코 | p95 ≤ 16ms | 33ms |
 | 출력 폭주 격리(1GB cat 중 다른 세션 입력) | p99 < 33ms | 100ms |
 | 데몬 디스크 쓰기 | 지속 ≤ 8MB/분 | — |
+| 유휴 비용 회귀 검사 | 빠른 주기 폴링 stat 상한·`read_dir` 0회(`fast_poll_stat_count_is_bounded_for_2000_file_repo`), 불변 화면 판정·`is_idle_composer` 0회(`idle_detectors_do_not_reevaluate_unchanged_screens`, `idle_sessions_do_not_reevaluate_unchanged_screens_or_idle_composer`), 사이드바 요청의 저장소당 `worktrees_stamp`·`populate_branches` 1회 및 `canonicalize`·`accounts.toml` 캐시(`worktrees_stamp_runs_once_per_repo_within_single_snapshot`, `sidebar_request_reuses_canonicalize_worktree_stamps_and_populates_branches_once`, `session_accounts_caches_by_file_stamp_and_reloads_on_change`), 앱 스냅샷 4요청 단일 쓰기(`pipelined_snapshot_writes_four_requests_once_and_reads_four_replies`), 24h 가속 소크 정착 footprint 검증(`fault_injection_accelerated_24h_memory_soak`) | 전 항목 통과 |
