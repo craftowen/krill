@@ -86,23 +86,23 @@ const FALLBACK_SIZE: WinSize = WinSize { cols: 80, rows: 24 };
 const RECORD_WARNINGS_MAX_LINES: usize = 64;
 
 // `Sidebar` 요청 안에서 경로 정규화(`canonicalize`) 호출 횟수를 검증하는 테스트 전용 카운터.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static SIDEBAR_CANONICALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn reset_sidebar_canonicalize_calls() {
     SIDEBAR_CANONICALIZE_CALLS.with(|c| c.set(0));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn sidebar_canonicalize_calls() -> usize {
     SIDEBAR_CANONICALIZE_CALLS.with(std::cell::Cell::get)
 }
 
 fn canonicalize_sidebar_path(dir: &Path) -> PathBuf {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     SIDEBAR_CANONICALIZE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     krill_proto::os::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
@@ -244,7 +244,7 @@ struct CachedAccountLabels {
 #[derive(Default)]
 struct AccountsLabelCache {
     cached: Option<CachedAccountLabels>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     loads: usize,
 }
 
@@ -2643,7 +2643,7 @@ impl Registry {
         let labels = Arc::new(map);
         {
             let mut guard = lock(&self.session_accounts_cache);
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             {
                 guard.loads = guard.loads.saturating_add(1);
             }
