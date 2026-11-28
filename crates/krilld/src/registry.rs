@@ -3972,8 +3972,10 @@ impl Registry {
                     ChatItemKind::User if !item.text.trim().is_empty() => {
                         Some(("user".to_owned(), item.text.clone()))
                     }
-                    ChatItemKind::Assistant if !item.text.trim().is_empty() => {
-                        Some(("assistant".to_owned(), item.text.clone()))
+                    ChatItemKind::Assistant => {
+                        let text =
+                            krill_proto::bots::strip_quiet_marker(&item.text).unwrap_or(&item.text);
+                        (!text.trim().is_empty()).then(|| ("assistant".to_owned(), text.to_owned()))
                     }
                     _ => None,
                 })

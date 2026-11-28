@@ -944,3 +944,127 @@ fn poll_failure_records_reason_updates_on_change_and_clears_on_recovery(
         assert_eq!(log.items.last().unwrap().text, "recovered reply");
     });
 }
+
+#[gpui::test]
+fn apply_chat_poll_does_not_set_unread_from_for_quiet_only_assistant_items(
+    cx: &mut gpui::TestAppContext,
+) {
+    let view = cx.new(|cx| Shell::new(None, cx));
+    let sid = SessionId(998);
+    let key = local_key(sid);
+    let make_snap = |offset: u64, items: Vec<ChatItem>| ChatPollSnapshot {
+        agent: "claude".into(),
+        session_id: "quiet-unread-sid".into(),
+        transcript_path: "/fake/quiet-unread.jsonl".into(),
+        bound: true,
+        next_offset: offset,
+        items,
+        ..Default::default()
+    };
+
+    view.update(cx, |shell, cx| {
+        let pane = shell.layout.focused().unwrap();
+        shell.layout.set_session(pane, sid);
+        // Initial bind with visible conversation.
+        shell.apply_chat_poll_for_host(
+            sid,
+            key.0.clone(),
+            make_snap(
+                100,
+                vec![
+                    ChatItem {
+                        kind: ChatItemKind::User,
+                        text: "check status".into(),
+                        ..Default::default()
+                    },
+                    ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: "initial reply".into(),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            None,
+        );
+        // Simulate scrolled-up chat list (not following tail).
+        let feed = shell.chat.logs.get_mut(&key).unwrap().display_feed();
+        let state = gpui::ListState::new(feed.len(), gpui::ListAlignment::Bottom, gpui::px(0.));
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: gpui::px(0.),
+        });
+        assert!(!state.is_following_tail());
+        shell.chat.lists.insert(
+            (pane, sid),
+            ChatList {
+                host: key.0.clone(),
+                feed,
+                revision: 0,
+                epoch: 1,
+                pending_len: 0,
+                pending_rev: 0,
+                state,
+            },
+        );
+
+        // Polling ONLY pure quiet assistant item(s) must NOT set unread_from.
+        shell.apply_chat_poll_for_host(
+            sid,
+            key.0.clone(),
+            make_snap(
+                200,
+                vec![
+                    ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: "[[KRILL_QUIET]]".into(),
+                        ..Default::default()
+                    },
+                    ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: "  [[KRILL_QUIET]]\n[[KRILL_QUIET]]  ".into(),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            None,
+        );
+        assert_eq!(
+            shell.chat.logs[&key].unread_from, None,
+            "quiet-only poll must not trigger unread divider"
+        );
+
+        // Polling quiet followed by visible assistant item sets unread_from to the visible item.
+        shell.apply_chat_poll_for_host(
+            sid,
+            key.0.clone(),
+            make_snap(
+                300,
+                vec![
+                    ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: "[[KRILL_QUIET]]".into(),
+                        ..Default::default()
+                    },
+                    ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: "Visible update.\n[[KRILL_QUIET]]".into(),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            None,
+        );
+        let log = shell.chat.logs.get_mut(&key).unwrap();
+        assert_eq!(log.unread_from, Some(5));
+        let feed = log.display_feed();
+        assert!(matches!(
+            feed.get(2),
+            Some(work_run::DisplayRow::UnreadDivider { first_abs_idx: 5 })
+        ));
+        let Some(work_run::DisplayRow::Item { abs_idx: 5, item }) = feed.get(3) else {
+            panic!("expected stripped visible assistant item after unread divider");
+        };
+        assert_eq!(item.text, "Visible update.");
+        cx.notify();
+    });
+}

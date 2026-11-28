@@ -780,6 +780,27 @@ target = title || rawPath || lineText;
 return { icon, verb, target };
 }
 const MAX_PREAMBLE_CHARS = 160;
+const BOT_QUIET_MARKER = "[[KRILL_QUIET]]";
+function stripQuietMarker(text) {
+let rest = String(text ?? "").trimEnd();
+if (!rest.endsWith(BOT_QUIET_MARKER)) return null;
+while (rest.endsWith(BOT_QUIET_MARKER)) {
+rest = rest.slice(0, -BOT_QUIET_MARKER.length).trimEnd();
+}
+return rest.trim() ? rest : "";
+}
+function assistantDisplayText(item) {
+const raw = String(item?.text ?? "");
+if ((item?.kind || "assistant") !== "assistant") return raw;
+const stripped = stripQuietMarker(raw);
+return stripped === null ? raw : stripped;
+}
+function isPureQuietAssistant(item) {
+return (
+(item?.kind || "assistant") === "assistant" &&
+stripQuietMarker(item?.text) === ""
+);
+}
 function isWorkItemKind(kind) {
 return (
 kind === "tool_call" || kind === "tool_result" || kind === "reasoning"
@@ -789,7 +810,8 @@ function isTurnBoundaryKind(kind) {
 return kind === "user" || kind === "question" || kind === "permission";
 }
 function isFoldablePreamble(text) {
-const trimmed = String(text || "").trim();
+const stripped = stripQuietMarker(text);
+const trimmed = String(stripped === null ? (text || "") : stripped).trim();
 if (
 !trimmed ||
 Array.from(trimmed).length > MAX_PREAMBLE_CHARS ||
@@ -811,6 +833,7 @@ const kind = items[idx]?.kind || "assistant";
 if (isTurnBoundaryKind(kind)) seenToolInTurn = false;
 else if (isToolItemKind(kind)) seenToolInTurn = true;
 else if (kind === "reasoning") {
+} else if (kind === "assistant" && isPureQuietAssistant(items[idx])) {
 } else if (
 kind === "assistant" &&
 seenToolInTurn &&
@@ -825,14 +848,26 @@ function workRunEnd(items, start, foldable) {
 let tools = 0,
 thoughts = 0,
 idx = start;
-while (
-idx < items.length &&
-(isWorkItemKind(items[idx]?.kind) || foldable?.[idx])
-) {
+while (idx < items.length) {
+if (isWorkItemKind(items[idx]?.kind) || foldable?.[idx]) {
 const kind = items[idx]?.kind;
 if (kind === "reasoning") thoughts++;
 else if (isWorkItemKind(kind)) tools++;
 idx++;
+continue;
+}
+if (isPureQuietAssistant(items[idx])) {
+let probe = idx;
+while (probe < items.length && isPureQuietAssistant(items[probe])) probe++;
+if (
+probe < items.length &&
+(isWorkItemKind(items[probe]?.kind) || foldable?.[probe])
+) {
+idx = probe;
+continue;
+}
+}
+break;
 }
 return tools >= 1 || thoughts >= 2 ? idx : 0;
 }
@@ -1322,7 +1357,7 @@ renderedItems = null,
 optimisticCard = null,
 optimisticShown = "";
 function renderWorkNote(item) {
-const trimmed = String(item.text || "").trim(),
+const trimmed = assistantDisplayText(item).trim(),
 note = el("div", undefined, "chat-card chat-work-note"),
 badge = el("span", t("Note"), "badge"),
 textNode = el("span", trimmed, "chat-work-note-text");
@@ -4244,7 +4279,10 @@ if (
 entry.items.some(
 (item) =>
 !p.ids.has(item.id) &&
-(item.kind === "user" || (!p.canConfirm && item.kind === "assistant")),
+(item.kind === "user" ||
+(!p.canConfirm &&
+item.kind === "assistant" &&
+!isPureQuietAssistant(item))),
 )
 ) {
 p.rendered = true;
@@ -4324,11 +4362,22 @@ const anchor = readerAnchor(),
 foldable = computeFoldableNotes(entry.items);
 let prevPromotedToRun = false;
 if (appendFrom > 0) {
+let firstVisibleAppend = appendFrom;
+while (
+firstVisibleAppend < entry.items.length &&
+isPureQuietAssistant(entry.items[firstVisibleAppend])
+)
+firstVisibleAppend++;
+let prevVisible = appendFrom - 1;
+while (prevVisible >= 0 && isPureQuietAssistant(entry.items[prevVisible]))
+prevVisible--;
 if (
 !tailRun &&
-entry.items[appendFrom - 1]?.kind === "reasoning" &&
-(isWorkItemKind(entry.items[appendFrom]?.kind) ||
-foldable[appendFrom])
+prevVisible >= 0 &&
+entry.items[prevVisible]?.kind === "reasoning" &&
+firstVisibleAppend < entry.items.length &&
+(isWorkItemKind(entry.items[firstVisibleAppend]?.kind) ||
+foldable[firstVisibleAppend])
 )
 prevPromotedToRun = true;
 for (let i = appendFrom - 1; !prevPromotedToRun && i >= 0; i--) {
@@ -4366,6 +4415,7 @@ idx++
 ) {
 const item = entry.items[idx];
 if (item.kind && !KNOWN_CHAT_KINDS.has(item.kind)) continue;
+if (isPureQuietAssistant(item)) continue;
 const key = itemKey(item, idx),
 isFoldedNote = Boolean(foldable[idx]);
 if (!run && idx >= runEnd)
@@ -4493,7 +4543,7 @@ let node = card;
 if (isFoldedNote) {
 wantedNotes.add(key);
 let noteNode = noteCards.get(key);
-const trimmed = String(item.text || "").trim();
+const trimmed = assistantDisplayText(item).trim();
 if (!noteNode) {
 noteNode = renderWorkNote(item);
 noteNode.dataset.chatId = key;
@@ -4666,7 +4716,11 @@ tailRun = run;
 syncTailRunSummary();
 renderedCount = entry.items.length;
 renderedItems = entry.items;
-if (!entry.items.length && entry.loaded && !optimisticText()) {
+if (
+!entry.items.some((item) => !isPureQuietAssistant(item)) &&
+entry.loaded &&
+!optimisticText()
+) {
 const empty = el("div", undefined, "chat-empty");
 empty.append(el("p", t("Start a conversation"), "muted"));
 feed.append(empty);
@@ -4762,7 +4816,10 @@ bubble.append(body);
 }
 card.append(bubble, messageMeta(item));
 } else if (kind === "assistant") {
-card.append(renderRichText(el, item.text, richOpts), messageMeta(item));
+card.append(
+renderRichText(el, assistantDisplayText(item), richOpts),
+messageMeta(item),
+);
 } else if (kind === "reasoning") {
 const details = el("details", undefined, "chat-reasoning"),
 summary = el("summary", undefined, "chat-reasoning-summary"),
@@ -5669,7 +5726,9 @@ hadItems > 0 &&
 !following &&
 entry.items.length > before
 ) {
-const firstUnread = entry.items.find((item) => !prevIds.has(item.id));
+const firstUnread = entry.items.find(
+(item) => !prevIds.has(item.id) && !isPureQuietAssistant(item),
+);
 if (firstUnread) entry.unreadFromId ||= firstUnread.id;
 }
 if (typeof res.next_offset === "number") entry.offset = res.next_offset;

@@ -3337,3 +3337,66 @@ fn v040_clear_group_thread_and_answer_with_options_wire_roundtrip() {
         assert_eq!(BotRpcRequest::decode(kind, &body).unwrap(), req);
     }
 }
+
+#[test]
+fn quiet_marker_helpers_detect_and_strip_only_trailing_sentinels() {
+    let cases: &[(&str, bool, Option<&str>)] = &[
+        // Pure quiet markers (including whitespace, newlines, and repeated markers)
+        ("[[KRILL_QUIET]]", true, Some("")),
+        ("  \n\t[[KRILL_QUIET]]\r\n  ", true, Some("")),
+        ("[[KRILL_QUIET]][[KRILL_QUIET]]", true, Some("")),
+        ("[[KRILL_QUIET]]\n\n[[KRILL_QUIET]]  \n", true, Some("")),
+        // Prose followed by trailing quiet marker(s)
+        (
+            "Nothing new to report.\n[[KRILL_QUIET]]",
+            true,
+            Some("Nothing new to report."),
+        ),
+        (
+            "Checked CI, all green.\n\n[[KRILL_QUIET]]\n",
+            true,
+            Some("Checked CI, all green."),
+        ),
+        ("All clear. [[KRILL_QUIET]]", true, Some("All clear.")),
+        (
+            "All clear.\r\n[[KRILL_QUIET]]\r\n[[KRILL_QUIET]]  ",
+            true,
+            Some("All clear."),
+        ),
+        ("이상 없음\n[[KRILL_QUIET]]", true, Some("이상 없음")),
+        (
+            "Mention `[[KRILL_QUIET]]` in prose.\n[[KRILL_QUIET]]",
+            true,
+            Some("Mention `[[KRILL_QUIET]]` in prose."),
+        ),
+        // Non-quiet texts (never alter mid-sentence, backtick-wrapped, or non-trailing text)
+        ("", false, None),
+        ("   \n\t  ", false, None),
+        ("Found 2 risky PR changes.", false, None),
+        ("Use `[[KRILL_QUIET]]` when silent.", false, None),
+        ("End your turn with `[[KRILL_QUIET]]`", false, None),
+        ("[[KRILL_QUIET]] is an internal sentinel.", false, None),
+        ("Nothing new.\n[[KRILL_QUIET]]\nMore details.", false, None),
+        ("[[KRILL_QUIET]].", false, None),
+        ("[[KRILL_QUIET]", false, None),
+        ("[KRILL_QUIET]", false, None),
+    ];
+
+    for &(input, expected_quiet, expected_strip) in cases {
+        assert_eq!(
+            is_quiet_reply(input),
+            expected_quiet,
+            "is_quiet_reply({input:?})"
+        );
+        assert_eq!(
+            strip_quiet_marker(input),
+            expected_strip,
+            "strip_quiet_marker({input:?})"
+        );
+        assert_eq!(
+            is_quiet_reply(input),
+            strip_quiet_marker(input).is_some(),
+            "is_quiet_reply must match strip_quiet_marker().is_some() for {input:?}"
+        );
+    }
+}

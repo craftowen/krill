@@ -3082,3 +3082,132 @@ fn chat_08_worker_dock_unknown_state_is_starting_then_idle_never_working() {
     );
     assert_eq!(stale_row.state, super::worker_dock::WorkerDockState::Idle);
 }
+
+#[test]
+fn display_feed_work_run_and_quote_fallback_hide_and_strip_quiet_marker() {
+    let make = |kind: ChatItemKind, text: &str| {
+        Arc::new(ChatItem {
+            kind,
+            text: text.into(),
+            ..Default::default()
+        })
+    };
+    let tool_call = |id: &str, file: &str| {
+        Arc::new(ChatItem {
+            kind: ChatItemKind::ToolCall,
+            tool_id: id.into(),
+            tool_name: "Read".into(),
+            title: file.into(),
+            file_path: file.into(),
+            ..Default::default()
+        })
+    };
+    let tool_result = |id: &str, out: &str| {
+        Arc::new(ChatItem {
+            kind: ChatItemKind::ToolResult,
+            tool_id: id.into(),
+            text: out.into(),
+            ..Default::default()
+        })
+    };
+
+    // 1. Pure quiet Assistant items are completely hidden and never become latest_assistant_abs_idx.
+    let only_quiet = vec![make(ChatItemKind::Assistant, "  [[KRILL_QUIET]] \n")];
+    let empty_feed = work_run::DisplayFeed::project(0, &only_quiet);
+    assert!(empty_feed.is_empty());
+    assert_eq!(empty_feed.latest_assistant_abs_idx(), None);
+
+    // 2. Trailing quiet is stripped on Assistant; User prompts and mid-sentence mentions stay intact.
+    let mixed = vec![
+        make(ChatItemKind::User, "Why [[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "First answer."),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]\n[[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "All clear.\n[[KRILL_QUIET]]  "),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+    ];
+    let mixed_feed = work_run::DisplayFeed::project(10, &mixed);
+    assert_eq!(mixed_feed.len(), 3);
+    assert_eq!(mixed_feed.latest_assistant_abs_idx(), Some(13));
+    let Some(work_run::DisplayRow::Item { abs_idx: 10, item }) = mixed_feed.get(0) else {
+        panic!("expected user prompt row");
+    };
+    assert_eq!(item.text, "Why [[KRILL_QUIET]]");
+    let Some(work_run::DisplayRow::Item { abs_idx: 13, item }) = mixed_feed.get(2) else {
+        panic!("expected stripped assistant row at abs_idx 13");
+    };
+    assert_eq!(item.text, "All clear.");
+
+    // Mid-sentence / backtick-wrapped mention is preserved verbatim.
+    let mention = vec![make(
+        ChatItemKind::Assistant,
+        "End with `[[KRILL_QUIET]]` when silent.",
+    )];
+    let mention_feed = work_run::DisplayFeed::project(0, &mention);
+    assert_eq!(mention_feed.len(), 1);
+    let Some(work_run::DisplayRow::Item { item, .. }) = mention_feed.get(0) else {
+        panic!("expected standalone assistant row");
+    };
+    assert_eq!(item.text, "End with `[[KRILL_QUIET]]` when silent.");
+
+    // 3. WorkRun folding: pure quiet never folds as a Note and never breaks surrounding work steps,
+    //    while foldable preambles strip trailing [[KRILL_QUIET]].
+    let work_items = vec![
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "Checking repo.\n[[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+        tool_call("c1", "Cargo.toml"),
+        tool_result("c1", "[package]"),
+        make(ChatItemKind::Assistant, "  [[KRILL_QUIET]]  "),
+        tool_call("c2", "README.md"),
+        tool_result("c2", "# Krill"),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+    ];
+    assert!(!work_run::is_foldable_preamble(&work_items[0]));
+    assert!(work_run::is_foldable_preamble(&work_items[1]));
+    let foldable = work_run::compute_foldable_notes(&work_items);
+    assert_eq!(
+        foldable,
+        vec![false, true, false, false, false, false, false, false, false]
+    );
+    let work_feed = work_run::DisplayFeed::project(20, &work_items);
+    assert_eq!(
+        work_feed.len(),
+        1,
+        "surrounding work steps must stay in one WorkRun"
+    );
+    assert_eq!(work_feed.latest_assistant_abs_idx(), None);
+    let Some(work_run::DisplayRow::WorkRun(run)) = work_feed.get(0) else {
+        panic!("expected single WorkRun");
+    };
+    assert_eq!(run.span.range(), 21..28);
+    assert_eq!(
+        run.steps.len(),
+        3,
+        "1 stripped Note + 2 paired tools, zero quiet Notes"
+    );
+    let work_run::WorkStep::Note { abs_idx: 21, item } = &run.steps[0] else {
+        panic!("expected stripped Note at abs_idx 21");
+    };
+    assert_eq!(item.text, "Checking repo.");
+    assert!(matches!(run.steps[1], work_run::WorkStep::Tool(_)));
+    assert!(matches!(run.steps[2], work_run::WorkStep::Tool(_)));
+
+    // 4. quote_fallback_text skips pure quiet and strips trailing quiet marker.
+    assert_eq!(super::quote_fallback_text(&only_quiet), None);
+    assert_eq!(
+        super::quote_fallback_text(&mixed).as_deref(),
+        Some("All clear.")
+    );
+    let user_then_quiet = vec![
+        make(ChatItemKind::User, "Ping [[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+    ];
+    assert_eq!(
+        super::quote_fallback_text(&user_then_quiet).as_deref(),
+        Some("Ping [[KRILL_QUIET]]")
+    );
+    assert_eq!(
+        super::quote_fallback_text(&mention).as_deref(),
+        Some("End with `[[KRILL_QUIET]]` when silent.")
+    );
+}
