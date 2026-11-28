@@ -10106,6 +10106,16 @@ impl Render for Shell {
                     cx.stop_propagation();
                     return;
                 }
+                if !this.has_blocking_overlay()
+                    && !this.has_dialog_or_viewer_overlay()
+                    && e.keystroke.key == "escape"
+                    && !e.keystroke.modifiers.modified()
+                    && this.cancel_active_voice_dictation(window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.dashboard.is_some()
                     && e.keystroke.key == "escape"
                     && !e.keystroke.modifiers.modified()
@@ -10369,6 +10379,7 @@ impl Render for Shell {
                     })
                     .flatten(),
             )
+            .children(self.render_voice_floating_pill(window, cx))
     }
 }
 

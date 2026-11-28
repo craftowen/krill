@@ -2162,6 +2162,7 @@ async function voicePipitoRegressions(){
  const ta={value:'',selectionStart:0,selectionEnd:0,events:[],setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},dispatchEvent(e){this.events.push(e.type);},focus(){}};
  rpcCalls.length=0;
  const ctl=V.attach(ta,hostNode,{ctx:{rpc:mockRpc},targetKind:'bot_chat',targetId:()=>'b1'});
+ assert.equal(ctl.el.children.length,1,'composer .voice-ctl contains only micBtn');
  const micBtn=ctl.el.children[0];
  await micBtn.action();
  await new Promise(r=>setTimeout(r,15));
@@ -2173,6 +2174,76 @@ async function voicePipitoRegressions(){
  ctl.onSend('krilld 확인');
  await new Promise(r=>setTimeout(r,10));
  assert(rpcCalls.some(c=>c.action==='voice.feedback'&&c.before==='크릴 데몬 확인'&&c.after==='krilld 확인'));
+ // 1b. Floating Pipito pill 0ms instant open, vibrate(15), 1024-sample processor, RMS bars, AudioContext singleton reuse (suspend/resume), and flash states
+ {
+  const fPill=fixture('home'),E=fPill.root.constructor;
+  const mobileApp=new E('div');mobileApp.id='mobile-app';fPill.doc.body.append(mobileApp);
+  fPill.doc.getElementById=id=>id==='mobile-app'?mobileApp:null;
+  let gumResolvers=[],vibrated=[],acCreated=0,suspended=0,resumed=0,closed=0,procSizes=[],lastProc=null;
+  const scheduled=[];
+  const pillBox=vm.createContext({
+   M:{},document:fPill.doc,
+   el:(t,tx,c)=>new E(t,tx,c),t:s=>s,
+   button:(l,a,c)=>{const b=new E('button',l,c);b.action=a;return b;},
+   error:()=>{},
+   navigator:{vibrate:ms=>vibrated.push(ms),mediaDevices:{getUserMedia:()=>new Promise(r=>gumResolvers.push(r))}},
+   AudioContext:class{
+    constructor(){acCreated++;this.sampleRate=48000;this.state='running';this.destination={};}
+    createMediaStreamSource(){return {connect(){},disconnect(){}};}
+    createScriptProcessor(sz){procSizes.push(sz);const p={connect(){},disconnect(){},onaudioprocess:null};lastProc=p;return p;}
+    suspend(){suspended++;this.state='suspended';return Promise.resolve();}
+    resume(){resumed++;this.state='running';return Promise.resolve();}
+    close(){closed++;this.state='closed';return Promise.resolve();}
+   },
+   isSecureContext:true,Float32Array,ArrayBuffer,DataView,Uint8Array,btoa:s=>Buffer.from(s,'binary').toString('base64'),
+   setInterval,clearInterval,setTimeout:(fn,ms)=>{scheduled.push({fn,ms});return scheduled.length;},clearTimeout:()=>{},
+   Date,Math,Promise,Error,Event,
+  });
+  const lines=appSrc.split('\n');
+  const voiceSlice=lines.slice(lines.findIndex(l=>l.includes('const voiceEncodeWav=')),lines.findIndex(l=>l.includes('M.voice='))+1).join('\n');
+  vm.runInContext(voiceSlice,pillBox);
+  const taP=new E('textarea'),hostP=new E('div');
+  const ctlP=pillBox.M.voice.attach(taP,hostP,{ctx:{rpc:mockRpc},targetKind:'session',targetId:'42'});
+  assert.equal(ctlP.el.children.length,1,'composer keeps only mic button');
+  const micP=ctlP.el.children[0];
+  // Start: 0ms pill visible BEFORE getUserMedia resolves + vibrate(15)
+  const startP1=micP.action();
+  assert.deepEqual(vibrated,[15],'0ms haptic vibrate(15) fires synchronously');
+  const pillEl=mobileApp.querySelector('.voice-pill');
+  assert(pillEl&&!pillEl.hidden,'floating .voice-pill mounts in #mobile-app immediately at 0ms');
+  assert(pillEl.className.includes('open')&&pillEl.className.includes('rec'),'pill enters open rec state before getUserMedia resolves');
+  assert(micP.classList.contains('recording'),'composer mic button enters .recording tint immediately');
+  assert.equal(pillEl.querySelectorAll('.voice-bars').length,1);
+  assert.equal(pillEl.querySelector('.voice-bars').children.length,5,'pill renders 5 audio level bars');
+  assert(pillEl.querySelector('.voice-x')&&pillEl.querySelector('.voice-stop'),'pill renders cancel and stop controls');
+  // Resolve getUserMedia -> 1024-sample processor & live RMS level meter updates bar heights
+  gumResolvers.shift()({getTracks:()=>[{stop(){}}]});
+  await startP1;
+  assert.deepEqual(procSizes,[1024],'createScriptProcessor uses 1024-sample buffer');
+  const loud=new Float32Array(1024);loud.fill(0.25);
+  lastProc.onaudioprocess({inputBuffer:{getChannelData:()=>loud}});
+  const midBarH=parseFloat(pillEl.querySelector('.voice-bars').children[2].style.height);
+  assert(midBarH>10,`loud PCM drives center bar height > 10px (got ${midBarH})`);
+  // Tapping mic button again while recording stops & transcribes -> suspend (no close) -> done flash
+  await micP.action();
+  assert.equal(suspended,1,'stopping suspends shared AudioContext instead of closing');
+  assert.equal(closed,0,'shared AudioContext is not closed on stop');
+  assert(pillEl.className.includes('done'),'successful dictation flashes done state');
+  assert.equal(pillEl.querySelector('.voice-label').textContent,'Inserted');
+  // Second recording reuses singleton AudioContext and calls resume() synchronously in tap gesture
+  const startP2=micP.action();
+  assert.equal(resumed,1,'second start calls AudioContext.resume() synchronously before getUserMedia resolves');
+  gumResolvers.shift()({getTracks:()=>[{stop(){}}]});
+  await startP2;
+  assert.equal(acCreated,1,'AudioContext singleton reused across recordings');
+  // Cancel via pill X button flashes cancel
+  await pillEl.querySelector('.voice-x').action();
+  assert(pillEl.className.includes('cancel'),'cancel button flashes cancel state');
+  // Auto-hide timer returns pill to hidden idle
+  scheduled.at(-1).fn();
+  assert.equal(pillEl.hidden,true,'flash timer hides floating pill');
+  fPill.abort.abort();
+ }
  // 2. Mobile Settings Voice / Pipito section
  const voiceSettingsCalls=[];
  const sf=fixture('settings',{
@@ -2198,7 +2269,7 @@ async function voicePipitoRegressions(){
  const koBox=vm.createContext({navigator:{language:'ko'}});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),koBox);
  const K=koBox.KrillMobile.i18n;
- for(const key of ['Voice input','Stop recording','Transcribing…','Voice / Pipito','AI Refine','Pipito not running','Pipito not installed']){
+ for(const key of ['Voice input','Stop recording','Transcribing…','Listening','Transcribing','Inserted','Cancelled','No speech','Failed','Voice / Pipito','AI Refine','Pipito not running','Pipito not installed']){
   assert.notEqual(K.t(key),key,`missing ko translation for "${key}"`);
  }
  assert.equal(K.t('Learned words ({0})',5),'자동 학습 단어장 (5)');

@@ -2792,12 +2792,7 @@ impl Shell {
         chat.last_poll = None;
         let old_voice = super::voice::VoiceComposerTarget::Chat(old_key);
         let new_voice = super::voice::VoiceComposerTarget::Chat(new_key);
-        if let Some(dictated) = self.voice.last_dictated.remove(&old_voice) {
-            self.voice
-                .last_dictated
-                .entry(new_voice)
-                .or_insert(dictated);
-        }
+        self.voice.rebind_target(&old_voice, &new_voice);
     }
 
     /// An in-flight prompt send is left to finish.

@@ -101,6 +101,20 @@ pub const QR_DARK: Hsla = hex(0x0000_0000);
 /// 완전 투명(유휴 행 테두리·겹침 마스크 등). 생 `gpui::transparent_black()` 대신 사용한다.
 pub const TRANSPARENT: Hsla = hexa(0x0000_0000, 0.0);
 
+/// Pipito 스타일 하단 음성 플로팅 필 전용 다크 캡슐 토큰(테마와 무관하게 Pipito 오버레이 정체성 유지).
+pub const VOICE_PILL_BG: Hsla = hex(0x0000_0000);
+pub const VOICE_PILL_FG: Hsla = hex(0x00ff_ffff);
+pub const VOICE_PILL_BORDER: Hsla = hexa(0x00ff_ffff, 0.14);
+pub const VOICE_PILL_RED: Hsla = hex(0x00ff_453a);
+pub const VOICE_PILL_FAIL_TEXT: Hsla = hex(0x00ff_8982);
+pub const VOICE_PILL_JADE: Hsla = hex(0x003c_c7a4);
+pub const VOICE_PILL_JADE_SOFT: Hsla = hex(0x00a8_f0de);
+pub const VOICE_PILL_DONE_BORDER: Hsla = hexa(0x003c_c7a4, 0.65);
+pub const VOICE_PILL_CANCEL_BORDER: Hsla = hexa(0x00ff_ffff, 0.28);
+pub const VOICE_PILL_FAIL_BORDER: Hsla = hexa(0x00ff_453a, 0.70);
+pub const VOICE_PILL_CONTROL_BG: Hsla = hexa(0x00ff_ffff, 0.14);
+pub const VOICE_PILL_CONTROL_HOVER: Hsla = hexa(0x00ff_ffff, 0.24);
+
 /// 완전 투명을 돌려준다. `gpui::transparent_black()` 직접 호출 대신 사용한다.
 #[must_use]
 pub const fn transparent() -> Hsla {
