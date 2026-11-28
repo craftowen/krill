@@ -3778,6 +3778,40 @@ impl Shell {
         });
     }
 
+    /// Registers a `Shell` focus listener (`DrawPhase::Focus`) whose notification
+    /// is deferred to `DrawPhase::None` when the callback returns `true`, so
+    /// `observe_self` propagates to cached child views (`PaneView`, `StatusBarView`,
+    /// `RightPanelView`).
+    pub(super) fn on_focus_deferred(
+        handle: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut listener: impl FnMut(&mut Self, &mut Window, &mut Context<Self>) -> bool + 'static,
+    ) -> Subscription {
+        cx.on_focus(handle, window, move |this, window, cx| {
+            if listener(this, window, cx) {
+                Self::defer_notify(cx);
+            }
+        })
+    }
+
+    /// Registers a `Shell` blur listener (`DrawPhase::Focus`) whose notification
+    /// is deferred to `DrawPhase::None` when the callback returns `true`, so
+    /// `observe_self` propagates to cached child views (`PaneView`, `StatusBarView`,
+    /// `RightPanelView`).
+    pub(super) fn on_blur_deferred(
+        handle: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut listener: impl FnMut(&mut Self, &mut Window, &mut Context<Self>) -> bool + 'static,
+    ) -> Subscription {
+        cx.on_blur(handle, window, move |this, window, cx| {
+            if listener(this, window, cx) {
+                Self::defer_notify(cx);
+            }
+        })
+    }
+
     fn push_appearance(&mut self, cx: &mut Context<Self>) {
         let theme = krill_app_core::ui::terminal_theme(cx);
         self.terminal_theme = theme;
@@ -9396,8 +9430,8 @@ impl Render for Shell {
         if self.focus_observed_window != Some(window.window_handle()) {
             self.focus_observed_window = Some(window.window_handle());
             self.focus_subscriptions = vec![
-                cx.on_focus(&self.focus, window, |_, _, cx| cx.notify()),
-                cx.on_blur(&self.focus, window, |_, _, cx| cx.notify()),
+                Self::on_focus_deferred(&self.focus, window, cx, |_, _, _| true),
+                Self::on_blur_deferred(&self.focus, window, cx, |_, _, _| true),
             ];
         }
         if !cx.has_active_drag() {

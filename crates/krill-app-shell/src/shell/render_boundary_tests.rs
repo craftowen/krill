@@ -1157,3 +1157,414 @@ fn in_render_cell_pixels_change_propagates_to_cached_views(cx: &mut TestAppConte
         "in-render cell_pixels change must trigger a post-draw PaneView re-render"
     );
 }
+
+/// V4b Counterexample A regression: blurring `pane-rename-input` without pressing Enter
+/// runs inside `DrawPhase::Focus`; `on_blur_deferred` must defer `Shell` notify so
+/// `observe_self` re-renders `PaneView`, removing the input and displaying the new title.
+#[gpui::test]
+fn pane_rename_blur_clears_input_and_updates_pane_view_title(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-pane-rename-blur"));
+    cx.update(|window, _| window.activate_window());
+    let (ours_a, _theirs_a) = UnixStream::pair().unwrap();
+    let (ours_b, _theirs_b) = UnixStream::pair().unwrap();
+    let pane_a = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane_a, SessionId(751), ours_a, cx);
+            s.layout.set_session(pane_a, SessionId(751));
+            s.change(true, cx, |l| {
+                l.split(Axis::Horizontal);
+            });
+            let pane_b = s.layout.focused().unwrap();
+            s.attach_test(pane_b, SessionId(752), ours_b, cx);
+            s.layout.set_session(pane_b, SessionId(752));
+        });
+    });
+    cx.run_until_parked();
+
+    let pane_b = layout_of(&view, cx).active_tab().focused;
+    let title_selector: &'static str =
+        Box::leak(format!("pane-title-{}", pane_b.get()).into_boxed_str());
+
+    // Open inline pane rename and type a new title without pressing Enter.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.begin_pane_rename(pane_b, window, cx);
+            if let Some(rename) = &s.pane_rename {
+                rename
+                    .input
+                    .update(cx, |input, cx| input.set_value("API", window, cx));
+            }
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("pane-rename-input").is_some(),
+        "pane-rename-input must be mounted inside PaneView before blur"
+    );
+    assert!(
+        cx.debug_bounds(title_selector).is_none(),
+        "pane-title badge must be hidden while pane-rename-input is active"
+    );
+
+    let pane_b_before = cx.update(|_, cx| pane_view_renders(view.read(cx), pane_b, cx));
+
+    // Move focus elsewhere without pressing Enter (triggers `on_blur` in `DrawPhase::Focus`).
+    let other_focus = cx.update(|_, cx| cx.focus_handle());
+    cx.update(|window, cx| window.focus(&other_focus, cx));
+    cx.run_until_parked();
+
+    let (renaming, saved_title, pane_b_after) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.pane_rename.is_some(),
+            s.layout.pane_title(pane_b).map(str::to_owned),
+            pane_view_renders(s, pane_b, cx),
+        )
+    });
+    assert!(!renaming, "pane_rename must clear on blur");
+    assert_eq!(saved_title.as_deref(), Some("API"));
+    assert!(
+        pane_b_after > pane_b_before,
+        "PaneView must re-render after DrawPhase::Focus blur commits rename"
+    );
+    assert!(
+        cx.debug_bounds("pane-rename-input").is_none(),
+        "stale pane-rename-input must not remain in PaneView after blur"
+    );
+    assert!(
+        cx.debug_bounds(title_selector).is_some(),
+        "new pane-title badge must appear in PaneView after blur"
+    );
+}
+
+/// V4b Counterexample B regression: blurring `tab-rename-input` without pressing Enter
+/// must propagate `Shell` notify past `DrawPhase::Focus` so the focused `PaneView`
+/// re-renders out of `PaneFocusState::Retained` back to `PaneFocusState::Active`.
+#[gpui::test]
+fn tab_rename_blur_restores_focused_pane_focus_indicator(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-tab-rename-blur"));
+    cx.update(|window, cx| {
+        window.activate_window();
+        let focus = view.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let pane = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane, SessionId(753), ours, cx);
+            s.layout.set_session(pane, SessionId(753));
+        });
+    });
+    cx.run_until_parked();
+
+    let initial_state = cx.update(|window, cx| view.read(cx).pane_focus_state(pane, window, cx));
+    assert_eq!(initial_state, super::pane_frame::PaneFocusState::Active);
+
+    // Begin tab rename: `tab_rename` acts as a workspace focus blocker -> PaneView caches Retained.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.begin_tab_rename(0, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let (renaming, blocked_state, pane_before_blur) = cx.update(|window, cx| {
+        let s = view.read(cx);
+        (
+            s.tab_rename.is_some(),
+            s.pane_focus_state(pane, window, cx),
+            pane_view_renders(s, pane, cx),
+        )
+    });
+    assert!(renaming);
+    assert_eq!(blocked_state, super::pane_frame::PaneFocusState::Retained);
+    assert!(cx.debug_bounds("tab-rename-input").is_some());
+
+    // Blur tab-rename-input by focusing workspace directly without pressing Enter.
+    cx.update(|window, cx| {
+        let focus = view.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    cx.run_until_parked();
+
+    let (renaming_after, restored_state, pane_after_blur) = cx.update(|window, cx| {
+        let s = view.read(cx);
+        (
+            s.tab_rename.is_some(),
+            s.pane_focus_state(pane, window, cx),
+            pane_view_renders(s, pane, cx),
+        )
+    });
+    assert!(!renaming_after, "tab_rename must clear on blur");
+    assert!(cx.debug_bounds("tab-rename-input").is_none());
+    assert_eq!(
+        restored_state,
+        super::pane_frame::PaneFocusState::Active,
+        "focused pane focus state must return to Active after tab rename blur"
+    );
+    assert!(
+        pane_after_blur > pane_before_blur,
+        "PaneView must re-render after tab rename blur to clear Retained focus visuals"
+    );
+}
+
+/// T4d regression: blurring and re-focusing `Shell::focus` (runs in `DrawPhase::Focus`)
+/// must propagate through `observe_self` to re-render mounted `PaneView`, `StatusBarView`,
+/// and `RightPanelView`.
+#[gpui::test]
+fn shell_focus_and_blur_rerender_pane_status_bar_and_right_panel(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-focus-blur-chrome"));
+    cx.update(|window, cx| {
+        window.activate_window();
+        let focus = view.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let pane = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            if s.panel_collapsed {
+                s.toggle_panel(cx);
+            }
+            s.attach_test(pane, SessionId(754), ours, cx);
+            s.layout.set_session(pane, SessionId(754));
+        });
+    });
+    cx.run_until_parked();
+
+    let counts = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            (
+                pane_view_renders(s, pane, cx),
+                s.status_bar_view.read(cx).renders,
+                s.right_panel_view.read(cx).renders,
+            )
+        })
+    };
+
+    let before_blur = counts(cx);
+    let external = cx.update(|_, cx| cx.focus_handle());
+    cx.update(|window, cx| window.focus(&external, cx));
+    cx.run_until_parked();
+    let after_blur = counts(cx);
+    assert!(
+        after_blur.0 > before_blur.0,
+        "Shell::focus blur must re-render PaneView"
+    );
+    assert!(
+        after_blur.1 > before_blur.1,
+        "Shell::focus blur must re-render StatusBarView"
+    );
+    assert!(
+        after_blur.2 > before_blur.2,
+        "Shell::focus blur must re-render RightPanelView"
+    );
+
+    cx.update(|window, cx| {
+        let focus = view.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    cx.run_until_parked();
+    let after_focus = counts(cx);
+    assert!(
+        after_focus.0 > after_blur.0,
+        "Shell::focus focus must re-render PaneView"
+    );
+    assert!(
+        after_focus.1 > after_blur.1,
+        "Shell::focus focus must re-render StatusBarView"
+    );
+    assert!(
+        after_focus.2 > after_blur.2,
+        "Shell::focus focus must re-render RightPanelView"
+    );
+}
+
+fn collect_non_test_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if name != "tests" {
+                collect_non_test_rs_files(&path, out);
+            }
+        } else if path.extension().is_some_and(|e| e == "rs") && !name.contains("test") {
+            out.push(path);
+        }
+    }
+}
+
+/// Strips comments and string literals while preserving newlines so line numbers match.
+fn strip_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'r' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let hashes = j - (i + 1);
+                i = j + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut k = 0;
+                        while k < hashes && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'#' {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 2;
+                    continue;
+                }
+                let b = bytes[i];
+                i += 1;
+                if b == b'\n' {
+                    out.push(b'\n');
+                }
+                if b == b'"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn scan_direct_focus_listeners(rel_path: &str, src: &str) -> Vec<String> {
+    let stripped = strip_comments_and_strings(src);
+    let mut violations = Vec::new();
+    let mut in_deferred_helper = false;
+    let mut brace_depth = 0isize;
+    for (idx, line) in stripped.lines().enumerate() {
+        if line.contains("fn on_focus_deferred(") || line.contains("fn on_blur_deferred(") {
+            in_deferred_helper = true;
+            brace_depth = 0;
+        }
+        let opens = line.bytes().filter(|&b| b == b'{').count();
+        let closes = line.bytes().filter(|&b| b == b'}').count();
+        let allowed_here = in_deferred_helper && rel_path == "shell.rs";
+        if !allowed_here {
+            for pat in [".on_focus(", ".on_blur(", ".on_focus_in(", ".on_focus_out("] {
+                if line.contains(pat) {
+                    violations.push(format!(
+                        "{rel_path}:{}: direct `{pat}` bypasses Shell::defer_notify in DrawPhase::Focus; use Shell::on_focus_deferred / Shell::on_blur_deferred",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+        if in_deferred_helper {
+            brace_depth += isize::try_from(opens).unwrap_or(0);
+            brace_depth -= isize::try_from(closes).unwrap_or(0);
+            if closes > 0 && brace_depth <= 0 {
+                in_deferred_helper = false;
+            }
+        }
+    }
+    violations
+}
+
+/// Guardrail (T4d): prevents adding direct `.on_focus`/`.on_blur`/`.on_focus_in`/`.on_focus_out`
+/// registrations in `krill-app-shell` non-test code outside `Shell::on_focus_deferred` /
+/// `Shell::on_blur_deferred`.
+#[test]
+fn no_direct_focus_or_blur_listeners_outside_deferred_helpers() {
+    let clean = r##"
+        // cx.on_blur(&h, window, |_, _, cx| cx.notify());
+        /* cx.on_focus(&h, window, |_, _, cx| cx.notify()); */
+        let s = "cx.on_blur(&h, window, ...)";
+        let r = r#"cx.on_focus_out(&h, window, ...)"#;
+        Self::on_focus_deferred(&h, window, cx, |_, _, _| true);
+        Self::on_blur_deferred(&h, window, cx, |_, _, _| true);
+    "##;
+    assert!(scan_direct_focus_listeners("other.rs", clean).is_empty());
+    for bad in [
+        "cx.on_focus(&h, window, |_, _, cx| cx.notify())",
+        "cx.on_blur(&h, window, |_, _, cx| cx.notify())",
+        "cx.on_focus_in(&h, window, |_, _, cx| cx.notify())",
+        "cx.on_focus_out(&h, window, |_, _, cx| cx.notify())",
+    ] {
+        assert!(
+            !scan_direct_focus_listeners("other.rs", bad).is_empty(),
+            "scanner must reject `{bad}`"
+        );
+    }
+
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_non_test_rs_files(&src_dir, &mut files);
+    files.sort();
+    let mut violations = Vec::new();
+    for file in files {
+        let content = std::fs::read_to_string(&file).unwrap();
+        let rel = file.strip_prefix(&src_dir).unwrap_or(&file);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        violations.extend(scan_direct_focus_listeners(&rel_str, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Direct focus/blur listener registrations found outside deferred helpers:\n{}",
+        violations.join("\n")
+    );
+}
