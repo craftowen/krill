@@ -175,6 +175,119 @@ fn sidebar_uses_launch_and_persisted_hook_cwd_without_shell_reports() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn sidebar_request_reuses_canonicalize_worktree_stamps_and_populates_branches_once() {
+    let dir = std::env::temp_dir().join(format!(
+        "krilld-sidebar-request-reuse-{}",
+        std::process::id()
+    ));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let base = krill_proto::os::canonicalize(&dir).unwrap();
+    let repo = base.join("repo");
+    let wt = base.join("wt-1");
+    let extra = base.join("extra-repo");
+    let git = |args: &[&str]| {
+        let ok = krill_proto::os::background_command("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main", repo.to_str().unwrap()]);
+    git(&[
+        "-C",
+        repo.to_str().unwrap(),
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    ]);
+    git(&[
+        "-C",
+        repo.to_str().unwrap(),
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feature",
+        wt.to_str().unwrap(),
+    ]);
+    git(&["init", "-q", "-b", "dev", extra.to_str().unwrap()]);
+    fs::write(
+        base.join("projects.toml"),
+        format!(
+            "[[projects]]\npath = \"{}\"\n",
+            extra.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    let reg = Registry::new(None, Some(&base));
+    let mut writers = Vec::new();
+    // 4 sessions across only 2 distinct raw cwd paths (3 share `wt`, 1 uses `repo`).
+    for (sid, cwd) in [
+        (SessionId(1), wt.clone()),
+        (SessionId(2), wt.clone()),
+        (SessionId(3), wt.clone()),
+        (SessionId(4), repo.clone()),
+    ] {
+        let (master, writer) = UnixStream::pair().unwrap();
+        let session = Session::start(
+            sid,
+            OwnedFd::from(master),
+            WinSize { cols: 80, rows: 24 },
+            Arc::clone(&reg.look),
+            None,
+        )
+        .unwrap();
+        lock(&reg.state).sessions.insert(
+            sid,
+            Entry {
+                session,
+                pid: 0,
+                cwd,
+                wrapped: false,
+            },
+        );
+        writers.push(writer);
+    }
+
+    let peer = Peer {
+        pid: None,
+        scope: Scope::Full,
+    };
+
+    // First request populates sidebar directories: canonicalize runs once per unique raw path (2, not 4),
+    // and populate_branches runs once (not twice despite projects.toml).
+    reset_sidebar_canonicalize_calls();
+    sidebar::reset_test_counters();
+    let Reply::Sidebar(first) = reg.handle(&peer, Request::Sidebar, &mut HashMap::new()) else {
+        panic!("expected sidebar reply");
+    };
+    assert_eq!(sidebar_canonicalize_calls(), 2);
+    assert_eq!(sidebar::populate_branches_calls(), 1);
+    assert_eq!(first.sessions.len(), 4);
+    assert_eq!(first.repositories.len(), 2);
+
+    // Warm steady-state request: worktrees_stamp runs once for the 4 sessions in `repo`,
+    // populate_branches runs once, and output matches the first response.
+    sidebar::reset_test_counters();
+    let Reply::Sidebar(second) = reg.handle(&peer, Request::Sidebar, &mut HashMap::new()) else {
+        panic!("expected sidebar reply");
+    };
+    assert_eq!(sidebar::worktrees_stamp_calls(), 1);
+    assert_eq!(sidebar::populate_branches_calls(), 1);
+    assert_eq!(second, first);
+
+    drop(writers);
+    drop(reg);
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// 상태 폴더 없이 만든 레지스트리(단독 테스트)가 `KRILL_STATE_DIR`·운영 기본 폴더로 넘어가 사용자 파일
 /// (Claude 주입 settings 삭제, 프롬프트 기록, 오케스트레이션 저장소)을 건드리지 않는다.
 #[test]

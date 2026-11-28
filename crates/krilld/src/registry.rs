@@ -85,6 +85,28 @@ const FALLBACK_SIZE: WinSize = WinSize { cols: 80, rows: 24 };
 /// 경고 파일에 남기는 최대 줄 수. 넘으면 오래된 것부터 버린다.
 const RECORD_WARNINGS_MAX_LINES: usize = 64;
 
+// `Sidebar` 요청 안에서 경로 정규화(`canonicalize`) 호출 횟수를 검증하는 테스트 전용 카운터.
+#[cfg(test)]
+thread_local! {
+    static SIDEBAR_CANONICALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_sidebar_canonicalize_calls() {
+    SIDEBAR_CANONICALIZE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn sidebar_canonicalize_calls() -> usize {
+    SIDEBAR_CANONICALIZE_CALLS.with(std::cell::Cell::get)
+}
+
+fn canonicalize_sidebar_path(dir: &Path) -> PathBuf {
+    #[cfg(test)]
+    SIDEBAR_CANONICALIZE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    krill_proto::os::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
 /// 기록 실패 한 줄을 상태 디렉터리에 남긴다(없으면 만든다). 쓰기 실패는 무시한다(거부가 판정을 바꾸지 않듯이
 /// 경고 실패도 동작을 바꾸지 않는다). [`krill_proto::diag::record_warnings`]로 읽어 `krill doctor`가 보인다.
 fn note_record_warning(dir: &Path, msg: &str) {
@@ -1367,37 +1389,59 @@ impl Registry {
             Request::States => Ok(self.states(peer)),
             Request::SessionAccounts => Ok(self.session_accounts(peer)),
             Request::Sidebar => {
-                let st = lock(&self.state);
-                let entries: Vec<_> = st
-                    .sessions
-                    .keys()
-                    .filter(|_| peer.scope.full())
-                    .copied()
-                    .collect();
-                drop(st);
+                let sessions: Vec<_> = {
+                    let st = lock(&self.state);
+                    st.sessions
+                        .iter()
+                        .filter(|_| peer.scope.full())
+                        .map(|(&id, e)| {
+                            let live = !st.exited.contains_key(&id)
+                                && scope::session_of(e.pid, &st.roots) == Some(id);
+                            (id, e.pid, live, e.cwd.clone(), e.session.tap())
+                        })
+                        .collect()
+                };
                 // Use the same fallback as session creation/resume. Windows cannot query another
                 // process's cwd, and a restored engine may not have received a shell report yet.
-                let entries: Vec<_> = entries
+                // 한 요청 안에서 같은 raw 경로의 canonicalize 결과를 재사용한다.
+                let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+                let entries: Vec<_> = sessions
                     .into_iter()
-                    .map(|id| (id, self.session_cwd(id)))
+                    .map(|(id, pid, live, initial, tap)| {
+                        let cwd = self.resolve_session_cwd(id, pid, live, initial, &tap, |dir| {
+                            if let Some(cached) = canonical_cache.get(&dir) {
+                                return cached.clone();
+                            }
+                            let resolved = canonicalize_sidebar_path(&dir);
+                            canonical_cache.insert(dir, resolved.clone());
+                            resolved
+                        });
+                        (id, cwd)
+                    })
                     .collect();
-                sidebar::snapshot(&self.sidebar, &entries).map(|mut data| {
-                    let state = self.state_dir();
-                    if peer.scope.full() {
-                        if let Some(dir) = &state {
-                            sidebar::include_projects(&mut data, dir);
+                let state = self.state_dir();
+                let projects_dir = if peer.scope.full() {
+                    state.as_deref()
+                } else {
+                    None
+                };
+                sidebar::snapshot_with_projects(&self.sidebar, &entries, projects_dir).map(
+                    |mut data| {
+                        if peer.scope.full() {
+                            data.closed_sessions = self.closed_sidebar_ranges();
                         }
-                        data.closed_sessions = self.closed_sidebar_ranges();
-                    }
-                    if let Some(dir) = state {
-                        data.prompt_histories =
-                            krill_proto::git::load_session_prompt_histories(&dir)
-                                .into_iter()
-                                .filter(|(id, _)| data.sessions.iter().any(|s| s.session == *id))
-                                .collect();
-                    }
-                    Reply::Sidebar(data)
-                })
+                        if let Some(dir) = state {
+                            data.prompt_histories =
+                                krill_proto::git::load_session_prompt_histories(&dir)
+                                    .into_iter()
+                                    .filter(|(id, _)| {
+                                        data.sessions.iter().any(|s| s.session == *id)
+                                    })
+                                    .collect();
+                        }
+                        Reply::Sidebar(data)
+                    },
+                )
             }
             Request::WorktreeRefs { repo } => {
                 if peer.authorize("worktree-refs", SessionId(0), &self.audit) {
@@ -1560,8 +1604,6 @@ impl Registry {
     }
 
     fn session_cwd(&self, id: SessionId) -> Option<PathBuf> {
-        use krill_proto::os::ffi::OsStrExt as _;
-
         let (pid, live, initial, tap) = {
             let st = lock(&self.state);
             let e = st.sessions.get(&id)?;
@@ -1569,8 +1611,24 @@ impl Registry {
                 !st.exited.contains_key(&id) && scope::session_of(e.pid, &st.roots) == Some(id);
             (e.pid, live, e.cwd.clone(), e.session.tap())
         };
+        self.resolve_session_cwd(id, pid, live, initial, &tap, |dir| {
+            krill_proto::os::canonicalize(&dir).unwrap_or(dir)
+        })
+    }
+
+    fn resolve_session_cwd(
+        &self,
+        id: SessionId,
+        pid: u32,
+        live: bool,
+        initial: PathBuf,
+        tap: &Tap,
+        mut canonicalize: impl FnMut(PathBuf) -> PathBuf,
+    ) -> Option<PathBuf> {
+        use krill_proto::os::ffi::OsStrExt as _;
+
         if live && let Some(dir) = tap.cwd(pid) {
-            return Some(krill_proto::os::canonicalize(&dir).unwrap_or(dir));
+            return Some(canonicalize(dir));
         }
         // Keep the last observed cwd when a session exits or its shell stops reporting.
         if let Some(dir) = lock(&self.sidebar).directory(id) {
@@ -1586,10 +1644,9 @@ impl Registry {
             .map(|s| PathBuf::from(std::ffi::OsStr::from_bytes(&s.cwd)))
             .filter(|p| p.is_absolute())
         {
-            return Some(krill_proto::os::canonicalize(&dir).unwrap_or(dir));
+            return Some(canonicalize(dir));
         }
-        (!initial.as_os_str().is_empty())
-            .then(|| krill_proto::os::canonicalize(&initial).unwrap_or(initial))
+        (!initial.as_os_str().is_empty()).then(|| canonicalize(initial))
     }
 
     /// 화면 스트림이 붙을 세션. 범위 밖이면 감사 로그에 남기고 없는 세션처럼 답한다.
