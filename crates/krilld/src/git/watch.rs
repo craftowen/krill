@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,14 +76,38 @@ pub struct Watch {
     latest: Option<Result<Arc<Changes>, String>>,
 }
 
-const STAT_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const FAST_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const FALLBACK_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 const STAT_ENTRY_BUDGET: usize = 1024;
 const STAT_MAX_DEPTH: usize = 8;
+
+/// Fixed git metadata files stat'd on every fast (400ms) poll per metadata root.
+/// Covers commit (`logs/HEAD`, `index`, plus the cached current branch loose ref),
+/// stage (`index`), checkout/branch switch (`HEAD`, `index`, `logs/HEAD`),
+/// stash (`refs/stash`, `logs/refs/stash`), fetch (`FETCH_HEAD`, `packed-refs`),
+/// reset/merge/amend (`ORIG_HEAD`, `MERGE_HEAD`), and config changes (`config`).
+const FAST_METADATA_FILES: &[&str] = &[
+    "HEAD",
+    "index",
+    "packed-refs",
+    "config",
+    "logs/HEAD",
+    "FETCH_HEAD",
+    "ORIG_HEAD",
+    "MERGE_HEAD",
+    "refs/stash",
+    "logs/refs/stash",
+];
+
+#[cfg(all(test, unix))]
+const FAST_MAX_STATS_PER_ROOT: usize = FAST_METADATA_FILES.len() + 1;
 
 struct ActiveWatcher {
     _watcher: RecommendedWatcher,
     stop: Arc<AtomicBool>,
     poller: Option<thread::JoinHandle<()>>,
+    fallback_hits: Arc<AtomicU64>,
 }
 
 impl Drop for ActiveWatcher {
@@ -259,6 +283,15 @@ impl Watch {
     /// Arc keeps repeated UI reads from copying the bounded path list.
     pub fn snapshot(&self) -> Option<&Result<Arc<Changes>, String>> {
         self.latest.as_ref()
+    }
+
+    /// Count of slow worktree fallback hits that observed a change without any preceding
+    /// `FSEvents` event in the same interval.
+    #[must_use]
+    pub fn fallback_hits(&self) -> u64 {
+        self.watcher
+            .as_ref()
+            .map_or(0, |w| w.fallback_hits.load(Ordering::Relaxed))
     }
 }
 
@@ -463,6 +496,8 @@ fn register(
     let roots = metadata.clone();
     let watched_repo = repo.to_path_buf();
     let notify_tx = tx.clone();
+    let fsevents_seq = Arc::new(AtomicU64::new(0));
+    let notify_seq = Arc::clone(&fsevents_seq);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let relevant = event.map_or(true, |e| {
             e.need_rescan()
@@ -471,6 +506,7 @@ fn register(
                     .any(|path| relevant(path, &watched_repo, &roots))
         });
         if relevant {
+            notify_seq.fetch_add(1, Ordering::Release);
             notify_tx.try_send(()).ok();
         }
     })
@@ -497,20 +533,24 @@ fn register(
     paths.commit().map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let poller_stop = Arc::clone(&stop);
-    let polled_repo = repo.to_path_buf();
-    let mut prev = fingerprint(&polled_repo, &metadata);
+    let fallback_hits = Arc::new(AtomicU64::new(0));
+    let mut state = StatPoller::new(
+        repo.to_path_buf(),
+        metadata,
+        fsevents_seq,
+        Arc::clone(&fallback_hits),
+        Instant::now(),
+    );
     let poller = thread::Builder::new()
         .name("git-watch-stat".into())
         .spawn(move || {
             crate::alloc::mobile_thread().ok();
             while !poller_stop.load(Ordering::Acquire) {
-                thread::park_timeout(STAT_POLL_INTERVAL);
+                thread::park_timeout(FAST_POLL_INTERVAL);
                 if poller_stop.load(Ordering::Acquire) {
                     break;
                 }
-                let next = fingerprint(&polled_repo, &metadata);
-                if next != prev {
-                    prev = next;
+                if state.step(Instant::now()).changed() {
                     tx.try_send(()).ok();
                 }
             }
@@ -520,47 +560,215 @@ fn register(
         _watcher: watcher,
         stop,
         poller,
+        fallback_hits,
     })
 }
 
-fn fingerprint(repo: &Path, metadata: &[PathBuf]) -> u64 {
-    let mut budget = STAT_ENTRY_BUDGET;
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct StatCounts {
+    stats: usize,
+    read_dirs: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SlowOutcome {
+    #[default]
+    Skipped,
+    Unchanged,
+    ChangedWithFsevents,
+    FallbackHit,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PollStep {
+    fast_changed: bool,
+    slow: SlowOutcome,
+    #[cfg(all(test, unix))]
+    counts: StatCounts,
+}
+
+impl PollStep {
+    fn changed(self) -> bool {
+        self.fast_changed
+            || matches!(
+                self.slow,
+                SlowOutcome::ChangedWithFsevents | SlowOutcome::FallbackHit
+            )
+    }
+}
+
+#[derive(Debug, Default)]
+struct HeadRefCache {
+    head_hash: Option<u64>,
+    target: Option<PathBuf>,
+}
+
+impl HeadRefCache {
+    fn resolve(&mut self, head_path: &Path, head_hash: Option<u64>) -> Option<&Path> {
+        if head_hash != self.head_hash {
+            self.head_hash = head_hash;
+            self.target = head_hash.and_then(|_| read_symbolic_head_ref(head_path));
+        }
+        self.target.as_deref()
+    }
+}
+
+struct StatPoller {
+    repo: PathBuf,
+    metadata: Vec<PathBuf>,
+    head_cache: HeadRefCache,
+    prev_fast: u64,
+    prev_slow: u64,
+    last_slow: Instant,
+    last_slow_fsevents_seq: u64,
+    last_fallback_log: Option<Instant>,
+    fsevents_seq: Arc<AtomicU64>,
+    fallback_hits: Arc<AtomicU64>,
+}
+
+impl StatPoller {
+    fn new(
+        repo: PathBuf,
+        metadata: Vec<PathBuf>,
+        fsevents_seq: Arc<AtomicU64>,
+        fallback_hits: Arc<AtomicU64>,
+        now: Instant,
+    ) -> Self {
+        let mut head_cache = HeadRefCache::default();
+        let mut counts = StatCounts::default();
+        // Hash fixed git metadata before the worktree walk so large worktrees cannot starve
+        // metadata detection out of the entry budget.
+        let prev_fast = fast_fingerprint(&metadata, &mut head_cache, &mut counts);
+        let prev_slow = worktree_fingerprint(&repo, &mut counts);
+        let last_slow_fsevents_seq = fsevents_seq.load(Ordering::Acquire);
+        Self {
+            repo,
+            metadata,
+            head_cache,
+            prev_fast,
+            prev_slow,
+            last_slow: now,
+            last_slow_fsevents_seq,
+            last_fallback_log: None,
+            fsevents_seq,
+            fallback_hits,
+        }
+    }
+
+    fn step(&mut self, now: Instant) -> PollStep {
+        let mut counts = StatCounts::default();
+        let next_fast = fast_fingerprint(&self.metadata, &mut self.head_cache, &mut counts);
+        let fast_changed = next_fast != self.prev_fast;
+        if fast_changed {
+            self.prev_fast = next_fast;
+        }
+
+        let slow = if now.saturating_duration_since(self.last_slow) >= SLOW_POLL_INTERVAL {
+            self.last_slow = now;
+            let next_slow = worktree_fingerprint(&self.repo, &mut counts);
+            let cur_fs_seq = self.fsevents_seq.load(Ordering::Acquire);
+            let outcome = if next_slow == self.prev_slow {
+                SlowOutcome::Unchanged
+            } else {
+                self.prev_slow = next_slow;
+                if cur_fs_seq == self.last_slow_fsevents_seq {
+                    let hits = self.fallback_hits.fetch_add(1, Ordering::Relaxed) + 1;
+                    let should_log = self
+                        .last_fallback_log
+                        .is_none_or(|t| now.saturating_duration_since(t) >= FALLBACK_LOG_COOLDOWN);
+                    if should_log {
+                        self.last_fallback_log = Some(now);
+                        tracing::debug!(
+                            fallback_hits = hits,
+                            stats = counts.stats,
+                            read_dirs = counts.read_dirs,
+                            "git watch slow poller detected worktree change without fsevents"
+                        );
+                    }
+                    SlowOutcome::FallbackHit
+                } else {
+                    SlowOutcome::ChangedWithFsevents
+                }
+            };
+            self.last_slow_fsevents_seq = cur_fs_seq;
+            outcome
+        } else {
+            SlowOutcome::Skipped
+        };
+
+        PollStep {
+            fast_changed,
+            slow,
+            #[cfg(all(test, unix))]
+            counts,
+        }
+    }
+}
+
+fn fast_fingerprint(
+    metadata: &[PathBuf],
+    head_cache: &mut HeadRefCache,
+    counts: &mut StatCounts,
+) -> u64 {
     let mut acc = 0_u64;
-    visit_dir(repo, 0, true, &mut budget, &mut acc);
-    for root in metadata {
-        for leaf in ["HEAD", "index", "packed-refs", "config"] {
-            if budget == 0 {
-                break;
-            }
+    let mut primary_head_hash = None;
+    for (idx, root) in metadata.iter().enumerate() {
+        for leaf in FAST_METADATA_FILES {
             let path = root.join(leaf);
+            counts.stats += 1;
             if let Ok(meta) = fs::symlink_metadata(&path) {
-                budget -= 1;
-                acc = acc.wrapping_add(hash_entry(&path, &meta));
+                let entry_hash = hash_entry(&path, &meta);
+                if idx == 0 && *leaf == "HEAD" {
+                    primary_head_hash = Some(entry_hash);
+                }
+                acc = acc.wrapping_add(entry_hash);
             }
         }
-        for (dir_leaf, max_depth) in [("logs", 1_usize), ("worktrees", 4), ("refs", 4)] {
-            if budget == 0 {
-                break;
-            }
-            let path = root.join(dir_leaf);
-            if path.is_dir() {
-                visit_dir(
-                    &path,
-                    STAT_MAX_DEPTH - max_depth,
-                    false,
-                    &mut budget,
-                    &mut acc,
-                );
+    }
+    // Stat the current branch's loose ref in the commondir (last root, matching gitdir for a
+    // normal repository and shared `.git` for a linked worktree).
+    if let (Some(gitdir), Some(commondir)) = (metadata.first(), metadata.last()) {
+        let head_path = gitdir.join("HEAD");
+        if let Some(ref_rel) = head_cache.resolve(&head_path, primary_head_hash) {
+            let ref_path = commondir.join(ref_rel);
+            counts.stats += 1;
+            if let Ok(meta) = fs::symlink_metadata(&ref_path) {
+                acc = acc.wrapping_add(hash_entry(&ref_path, &meta));
             }
         }
     }
     acc
 }
 
-fn visit_dir(dir: &Path, depth: usize, skip_ignored: bool, budget: &mut usize, acc: &mut u64) {
+fn read_symbolic_head_ref(head_path: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(head_path).ok()?;
+    let rest = bytes.strip_prefix(b"ref:")?.trim_ascii();
+    if rest.is_empty() {
+        return None;
+    }
+    let rel = path_from_line(rest);
+    let mut clean = PathBuf::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(part) => clean.push(part),
+            _ => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+fn worktree_fingerprint(repo: &Path, counts: &mut StatCounts) -> u64 {
+    let mut budget = STAT_ENTRY_BUDGET;
+    let mut acc = 0_u64;
+    visit_dir(repo, 0, &mut budget, &mut acc, counts);
+    acc
+}
+
+fn visit_dir(dir: &Path, depth: usize, budget: &mut usize, acc: &mut u64, counts: &mut StatCounts) {
     if *budget == 0 || depth > STAT_MAX_DEPTH {
         return;
     }
+    counts.read_dirs += 1;
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -569,29 +777,29 @@ fn visit_dir(dir: &Path, depth: usize, skip_ignored: bool, budget: &mut usize, a
             return;
         }
         let name = entry.file_name();
-        if skip_ignored
-            && [
-                ".git",
-                "node_modules",
-                "target",
-                "dist",
-                "build",
-                ".next",
-                ".venv",
-            ]
-            .iter()
-            .any(|s| name == *s)
+        if [
+            ".git",
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            ".next",
+            ".venv",
+        ]
+        .iter()
+        .any(|s| name == *s)
         {
             continue;
         }
         let path = entry.path();
+        counts.stats += 1;
         let Ok(meta) = entry.metadata() else {
             continue;
         };
         *budget -= 1;
         *acc = acc.wrapping_add(hash_entry(&path, &meta));
         if meta.is_dir() && depth < STAT_MAX_DEPTH {
-            visit_dir(&path, depth + 1, skip_ignored, budget, acc);
+            visit_dir(&path, depth + 1, budget, acc, counts);
         }
     }
 }

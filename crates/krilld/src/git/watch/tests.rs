@@ -298,3 +298,277 @@ fn hub_keeps_watch_visible_until_all_subscribers_hide() {
     assert_eq!(hidden_last, GitWatchReply::Hidden);
     assert!(hub.entries.values().all(|e| !e.watch.visible));
 }
+
+fn populate_worktree_files(root: &Path, subdirs: usize, files_per_dir: usize) {
+    for d in 0..subdirs {
+        let dir = root.join(format!("d{d:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        for f in 0..files_per_dir {
+            fs::write(dir.join(format!("f{f:03}.txt")), "x\n").unwrap();
+        }
+    }
+}
+
+#[test]
+fn fast_poll_stat_count_is_bounded_for_2000_file_repo() {
+    let dir = Dir::new("fast_stat_2000");
+    dir.git(&["init", "-q"]);
+    fs::write(dir.0.join("seed.txt"), "seed\n").unwrap();
+    dir.git(&["add", "seed.txt"]);
+    dir.git(&["commit", "-qm", "initial"]);
+    populate_worktree_files(&dir.0, 20, 100);
+
+    let metadata = metadata_dirs(&dir.0).unwrap();
+    assert_eq!(metadata.len(), 1);
+    let t0 = Instant::now();
+    let mut poller = StatPoller::new(
+        dir.0.clone(),
+        metadata.clone(),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        t0,
+    );
+
+    // Fast tick (400ms): fixed metadata files + current branch loose ref only, no dir walks.
+    let fast = poller.step(t0 + FAST_POLL_INTERVAL);
+    assert_eq!(fast.slow, SlowOutcome::Skipped);
+    assert!(!fast.changed());
+    assert_eq!(fast.counts.read_dirs, 0);
+    assert!(
+        fast.counts.stats <= FAST_MAX_STATS_PER_ROOT * metadata.len(),
+        "fast poll stats {} exceeded bound {} for {} metadata roots",
+        fast.counts.stats,
+        FAST_MAX_STATS_PER_ROOT * metadata.len(),
+        metadata.len()
+    );
+
+    // Confirm the 2,000-file fixture actually exhausts the slow worktree walk budget.
+    let slow = poller.step(t0 + SLOW_POLL_INTERVAL);
+    assert_eq!(slow.slow, SlowOutcome::Unchanged);
+    assert!(slow.counts.read_dirs > 0);
+    assert!(slow.counts.stats >= STAT_ENTRY_BUDGET);
+
+    // Linked worktree (2 metadata roots: worktree gitdir + commondir) stays bounded per root.
+    let wt_parent = Dir::new("fast_stat_2000_wt");
+    let wt_path = wt_parent.0.join("linked");
+    dir.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "wt-branch",
+        wt_path.to_str().unwrap(),
+    ]);
+    let wt_metadata = metadata_dirs(&wt_path).unwrap();
+    assert_eq!(wt_metadata.len(), 2);
+    let mut wt_poller = StatPoller::new(
+        wt_path,
+        wt_metadata.clone(),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        t0,
+    );
+    let wt_fast = wt_poller.step(t0 + FAST_POLL_INTERVAL);
+    assert_eq!(wt_fast.slow, SlowOutcome::Skipped);
+    assert_eq!(wt_fast.counts.read_dirs, 0);
+    assert!(
+        wt_fast.counts.stats <= FAST_MAX_STATS_PER_ROOT * wt_metadata.len(),
+        "linked worktree fast stats {} exceeded bound {}",
+        wt_fast.counts.stats,
+        FAST_MAX_STATS_PER_ROOT * wt_metadata.len()
+    );
+}
+
+#[test]
+fn metadata_changes_update_fingerprint_above_1024_entry_budget() {
+    let dir = Dir::new("meta_above_1024");
+    dir.git(&["init", "-q"]);
+    fs::write(dir.0.join("tracked.txt"), "v1\n").unwrap();
+    dir.git(&["add", "tracked.txt"]);
+    dir.git(&["commit", "-qm", "initial"]);
+    populate_worktree_files(&dir.0, 12, 100);
+
+    // Prove the repo exhausts STAT_ENTRY_BUDGET (the old code skipped all git metadata here).
+    let mut wt_counts = StatCounts::default();
+    let _ = worktree_fingerprint(&dir.0, &mut wt_counts);
+    assert_eq!(wt_counts.stats, STAT_ENTRY_BUDGET);
+
+    let metadata = metadata_dirs(&dir.0).unwrap();
+    let t0 = Instant::now();
+    let mut tick = t0;
+    let mut poller = StatPoller::new(
+        dir.0.clone(),
+        metadata,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        t0,
+    );
+    let mut next_fast_tick = |poller: &mut StatPoller| {
+        tick += Duration::from_millis(10);
+        let step = poller.step(tick);
+        assert_eq!(step.slow, SlowOutcome::Skipped);
+        assert_eq!(step.counts.read_dirs, 0);
+        step
+    };
+
+    // 1. `index` change (stage)
+    fs::write(dir.0.join("tracked.txt"), "v2-staged\n").unwrap();
+    dir.git(&["add", "tracked.txt"]);
+    assert!(
+        next_fast_tick(&mut poller).fast_changed,
+        "staging (index) must change fast fingerprint above 1,024 worktree entries"
+    );
+
+    // 2. `HEAD` change (branch checkout)
+    dir.git(&["checkout", "-qb", "topic"]);
+    assert!(
+        next_fast_tick(&mut poller).fast_changed,
+        "branch switch (HEAD) must change fast fingerprint above 1,024 worktree entries"
+    );
+
+    // 3. `packed-refs` change
+    dir.git(&["pack-refs", "--all"]);
+    assert!(
+        next_fast_tick(&mut poller).fast_changed,
+        "pack-refs (packed-refs) must change fast fingerprint above 1,024 worktree entries"
+    );
+
+    // 4. Commit with reflog disabled and no index change (current branch loose ref)
+    dir.git(&[
+        "-c",
+        "core.logAllRefUpdates=false",
+        "commit",
+        "-qm",
+        "empty-on-topic",
+        "--allow-empty",
+    ]);
+    assert!(
+        next_fast_tick(&mut poller).fast_changed,
+        "commit without reflog must change fast fingerprint via current branch loose ref"
+    );
+
+    // 5. Stash push & drop (`refs/stash` + `logs/refs/stash`)
+    fs::write(dir.0.join("tracked.txt"), "v3-for-stash\n").unwrap();
+    dir.git(&["stash", "push", "-q", "-m", "wip"]);
+    assert!(
+        next_fast_tick(&mut poller).fast_changed,
+        "stash push must change fast fingerprint"
+    );
+    dir.git(&["stash", "drop", "-q"]);
+    assert!(
+        next_fast_tick(&mut poller).fast_changed,
+        "stash drop must change fast fingerprint"
+    );
+
+    // 6. Fetch (`FETCH_HEAD`) from a local bare remote
+    let remote = Dir::new("meta_above_1024_remote");
+    remote.git(&["init", "--bare", "-q"]);
+    dir.git(&["remote", "add", "origin", remote.0.to_str().unwrap()]);
+    dir.git(&["push", "-q", "origin", "topic"]);
+    let _ = next_fast_tick(&mut poller);
+    dir.git(&["fetch", "-q", "origin"]);
+    assert!(
+        next_fast_tick(&mut poller).fast_changed,
+        "fetch (FETCH_HEAD) must change fast fingerprint"
+    );
+
+    // 7. Config change (`config`)
+    dir.git(&["config", "krill.watchtest", "enabled"]);
+    assert!(
+        next_fast_tick(&mut poller).fast_changed,
+        "config edit must change fast fingerprint"
+    );
+}
+
+#[test]
+fn slow_cycle_catches_worktree_edits_and_records_fallback_hits() {
+    let dir = Dir::new("slow_fallback");
+    dir.git(&["init", "-q"]);
+    fs::write(dir.0.join("file.txt"), "one\n").unwrap();
+    dir.git(&["add", "file.txt"]);
+    dir.git(&["commit", "-qm", "initial"]);
+
+    let metadata = metadata_dirs(&dir.0).unwrap();
+    let fsevents_seq = Arc::new(AtomicU64::new(0));
+    let fallback_hits = Arc::new(AtomicU64::new(0));
+    let t0 = Instant::now();
+    let mut poller = StatPoller::new(
+        dir.0.clone(),
+        metadata,
+        Arc::clone(&fsevents_seq),
+        Arc::clone(&fallback_hits),
+        t0,
+    );
+
+    // Worktree-only edit: fast ticks must not walk the worktree or report a change.
+    fs::write(dir.0.join("file.txt"), "one\ntwo\n").unwrap();
+    let fast1 = poller.step(t0 + FAST_POLL_INTERVAL);
+    assert_eq!(fast1.slow, SlowOutcome::Skipped);
+    assert!(!fast1.changed());
+    assert_eq!(fast1.counts.read_dirs, 0);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 0);
+
+    let fast2 = poller.step(
+        t0 + SLOW_POLL_INTERVAL
+            .checked_sub(Duration::from_millis(1))
+            .unwrap(),
+    );
+    assert_eq!(fast2.slow, SlowOutcome::Skipped);
+    assert!(!fast2.changed());
+    assert_eq!(fast2.counts.read_dirs, 0);
+
+    // Slow tick (3s) with no FSEvents activity detects the edit and counts a fallback hit.
+    let t_slow1 = t0 + SLOW_POLL_INTERVAL;
+    let slow1 = poller.step(t_slow1);
+    assert!(!slow1.fast_changed);
+    assert_eq!(slow1.slow, SlowOutcome::FallbackHit);
+    assert!(slow1.changed());
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(poller.last_fallback_log, Some(t_slow1));
+
+    // When FSEvents fired in the preceding interval, slow scan does not count a fallback hit.
+    fs::write(dir.0.join("file.txt"), "one\ntwo\nthree\n").unwrap();
+    fsevents_seq.fetch_add(1, Ordering::Release);
+    let t_slow2 = t_slow1 + SLOW_POLL_INTERVAL;
+    let slow2 = poller.step(t_slow2);
+    assert_eq!(slow2.slow, SlowOutcome::ChangedWithFsevents);
+    assert!(slow2.changed());
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 1);
+
+    // Another missed FSEvents edit within FALLBACK_LOG_COOLDOWN increments the counter
+    // without advancing the rate-limited debug log timestamp.
+    fs::write(dir.0.join("file.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    let t_slow3 = t_slow2 + SLOW_POLL_INTERVAL;
+    let slow3 = poller.step(t_slow3);
+    assert_eq!(slow3.slow, SlowOutcome::FallbackHit);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(poller.last_fallback_log, Some(t_slow1));
+
+    // Once FALLBACK_LOG_COOLDOWN elapses, logging is re-armed.
+    fs::write(dir.0.join("file.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    let t_slow4 = t_slow1 + FALLBACK_LOG_COOLDOWN;
+    let slow4 = poller.step(t_slow4);
+    assert_eq!(slow4.slow, SlowOutcome::FallbackHit);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 3);
+    assert_eq!(poller.last_fallback_log, Some(t_slow4));
+}
+
+#[test]
+fn symbolic_head_ref_rejects_detached_and_traversal() {
+    let dir = Dir::new("head_ref_parse");
+    let head = dir.0.join("HEAD");
+    fs::write(&head, "ref: refs/heads/feat/watch\r\n").unwrap();
+    assert_eq!(
+        read_symbolic_head_ref(&head),
+        Some(PathBuf::from("refs/heads/feat/watch"))
+    );
+
+    fs::write(&head, "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+    assert_eq!(read_symbolic_head_ref(&head), None);
+
+    fs::write(&head, "ref: ../outside\n").unwrap();
+    assert_eq!(read_symbolic_head_ref(&head), None);
+
+    fs::write(&head, "ref: /etc/passwd\n").unwrap();
+    assert_eq!(read_symbolic_head_ref(&head), None);
+}
