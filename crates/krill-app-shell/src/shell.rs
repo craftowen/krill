@@ -19,6 +19,7 @@
 // Automations design reference: Orca (MIT, Copyright (c) 2026 Lovecast Inc.).
 mod account_input;
 mod chat;
+mod chrome_views;
 mod close;
 mod commands;
 mod diff;
@@ -1000,6 +1001,9 @@ pub struct Shell {
     pane_views: HashMap<PaneId, gpui::Entity<pane_view::PaneView>>,
     pane_render_keys: HashMap<PaneId, pane_view::PaneRenderKey>,
     pane_views_notified: HashSet<PaneId>,
+    /// T4b 2단계: 크롬 형제 캐시 뷰(탭바 등)와 `Shell` notify 동기화 구독.
+    tab_bar_view: gpui::Entity<chrome_views::TabBarView>,
+    _chrome_sync: Subscription,
     /// 테스트에서 루트 `Shell::render` 호출 횟수를 확인하는 카운터.
     #[cfg(test)]
     pub(super) renders: usize,
@@ -1506,6 +1510,13 @@ impl Shell {
         });
         let (layout_save_requests, receiver) = persist::Requests::new();
         let layout_save_task = persist::schedule(receiver, cx);
+        let tab_bar_view = {
+            let weak = cx.weak_entity();
+            cx.new(|_| chrome_views::TabBarView::new(weak))
+        };
+        let chrome_sync = cx.observe_self(|this, cx| {
+            this.tab_bar_view.update(cx, |_, cx| cx.notify());
+        });
         let mut shell = Self {
             language: krill_app_core::i18n::language(),
             sidebar,
@@ -1691,6 +1702,8 @@ impl Shell {
             pane_views: HashMap::new(),
             pane_render_keys: HashMap::new(),
             pane_views_notified: HashSet::new(),
+            tab_bar_view,
+            _chrome_sync: chrome_sync,
             #[cfg(test)]
             renders: 0,
             #[cfg(test)]
@@ -10287,7 +10300,14 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .bg(shell_bg)
-                            .child(self.render_tab_bar(window, cx))
+                            .child(
+                                self.tab_bar_view.clone().cached(
+                                    gpui::StyleRefinement::default()
+                                        .w_full()
+                                        .h(krill_app_core::ui::TITLEBAR_HEIGHT)
+                                        .flex_none(),
+                                ),
+                            )
                             .child(
                                 div()
                                     .flex_1()

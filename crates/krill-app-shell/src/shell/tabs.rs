@@ -722,6 +722,7 @@ impl Shell {
         div()
             .id("titlebar")
             .debug_selector(|| "titlebar".into())
+            .w_full()
             .flex()
             .items_center()
             .h(ui::TITLEBAR_HEIGHT)
