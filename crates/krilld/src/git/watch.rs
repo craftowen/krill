@@ -78,9 +78,19 @@ pub struct Watch {
 
 const FAST_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const FALLBACK_GRACE_WINDOW: Duration = FAST_POLL_INTERVAL;
 const FALLBACK_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 const STAT_ENTRY_BUDGET: usize = 1024;
 const STAT_MAX_DEPTH: usize = 8;
+const IGNORED_WORKTREE_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".venv",
+];
 
 /// Fixed git metadata files stat'd on every fast (400ms) poll per metadata root.
 /// Covers commit (`logs/HEAD`, `index`, plus the cached current branch loose ref),
@@ -499,14 +509,30 @@ fn register(
     let fsevents_seq = Arc::new(AtomicU64::new(0));
     let notify_seq = Arc::clone(&fsevents_seq);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let relevant = event.map_or(true, |e| {
-            e.need_rescan()
-                || e.paths
-                    .iter()
-                    .any(|path| relevant(path, &watched_repo, &roots))
-        });
-        if relevant {
+        let (is_relevant, is_worktree) = match event {
+            Ok(e) => {
+                if e.need_rescan() {
+                    (true, true)
+                } else {
+                    let wt = e
+                        .paths
+                        .iter()
+                        .any(|path| relevant_worktree_path(path, &watched_repo));
+                    let rel = wt
+                        || e.paths
+                            .iter()
+                            .any(|path| relevant(path, &watched_repo, &roots));
+                    (rel, wt)
+                }
+            }
+            Err(_) => (true, true),
+        };
+        // Only count FSEvents targeting this worktree's scanned tree (or rescan/error) so
+        // unrelated commondir/other-worktree events cannot mask slow worktree fallback misses.
+        if is_worktree {
             notify_seq.fetch_add(1, Ordering::Release);
+        }
+        if is_relevant {
             notify_tx.try_send(()).ok();
         }
     })
@@ -576,13 +602,22 @@ enum SlowOutcome {
     Skipped,
     Unchanged,
     ChangedWithFsevents,
-    FallbackHit,
+    PendingFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingFallback {
+    detected_at: Instant,
+    baseline_seq: u64,
+    counts: StatCounts,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct PollStep {
     fast_changed: bool,
     slow: SlowOutcome,
+    #[cfg(all(test, unix))]
+    fallback_confirmed: bool,
     #[cfg(all(test, unix))]
     counts: StatCounts,
 }
@@ -592,7 +627,7 @@ impl PollStep {
         self.fast_changed
             || matches!(
                 self.slow,
-                SlowOutcome::ChangedWithFsevents | SlowOutcome::FallbackHit
+                SlowOutcome::ChangedWithFsevents | SlowOutcome::PendingFallback
             )
     }
 }
@@ -621,6 +656,7 @@ struct StatPoller {
     prev_slow: u64,
     last_slow: Instant,
     last_slow_fsevents_seq: u64,
+    pending_fallback: Option<PendingFallback>,
     last_fallback_log: Option<Instant>,
     fsevents_seq: Arc<AtomicU64>,
     fallback_hits: Arc<AtomicU64>,
@@ -634,13 +670,33 @@ impl StatPoller {
         fallback_hits: Arc<AtomicU64>,
         now: Instant,
     ) -> Self {
+        Self::new_with_worktree(
+            repo,
+            metadata,
+            fsevents_seq,
+            fallback_hits,
+            now,
+            worktree_fingerprint,
+        )
+    }
+
+    fn new_with_worktree(
+        repo: PathBuf,
+        metadata: Vec<PathBuf>,
+        fsevents_seq: Arc<AtomicU64>,
+        fallback_hits: Arc<AtomicU64>,
+        now: Instant,
+        scan_worktree: impl FnOnce(&Path, &mut StatCounts) -> u64,
+    ) -> Self {
         let mut head_cache = HeadRefCache::default();
         let mut counts = StatCounts::default();
+        // Capture the FSEvents watermark BEFORE walking the worktree so events arriving
+        // mid-scan are not consumed as already covered by the initial baseline.
+        let last_slow_fsevents_seq = fsevents_seq.load(Ordering::Acquire);
         // Hash fixed git metadata before the worktree walk so large worktrees cannot starve
         // metadata detection out of the entry budget.
         let prev_fast = fast_fingerprint(&metadata, &mut head_cache, &mut counts);
-        let prev_slow = worktree_fingerprint(&repo, &mut counts);
-        let last_slow_fsevents_seq = fsevents_seq.load(Ordering::Acquire);
+        let prev_slow = scan_worktree(&repo, &mut counts);
         Self {
             repo,
             metadata,
@@ -649,6 +705,7 @@ impl StatPoller {
             prev_slow,
             last_slow: now,
             last_slow_fsevents_seq,
+            pending_fallback: None,
             last_fallback_log: None,
             fsevents_seq,
             fallback_hits,
@@ -656,6 +713,29 @@ impl StatPoller {
     }
 
     fn step(&mut self, now: Instant) -> PollStep {
+        self.step_with_worktree(now, worktree_fingerprint)
+    }
+
+    fn step_with_worktree(
+        &mut self,
+        now: Instant,
+        scan_worktree: impl FnOnce(&Path, &mut StatCounts) -> u64,
+    ) -> PollStep {
+        let mut fallback_confirmed = false;
+        if let Some(pending) = self.pending_fallback {
+            let cur_fs_seq = self.fsevents_seq.load(Ordering::Acquire);
+            if cur_fs_seq != pending.baseline_seq {
+                // FSEvents arrived within the grace window: cancel the pending fallback hit and
+                // advance the watermark so this late event cannot mask a genuine miss next cycle.
+                self.pending_fallback = None;
+                self.last_slow_fsevents_seq = cur_fs_seq;
+            } else if now.saturating_duration_since(pending.detected_at) >= FALLBACK_GRACE_WINDOW {
+                self.pending_fallback = None;
+                fallback_confirmed = true;
+                self.record_fallback_hit(now, pending.counts);
+            }
+        }
+
         let mut counts = StatCounts::default();
         let next_fast = fast_fingerprint(&self.metadata, &mut self.head_cache, &mut counts);
         let fast_changed = next_fast != self.prev_fast;
@@ -665,42 +745,66 @@ impl StatPoller {
 
         let slow = if now.saturating_duration_since(self.last_slow) >= SLOW_POLL_INTERVAL {
             self.last_slow = now;
-            let next_slow = worktree_fingerprint(&self.repo, &mut counts);
-            let cur_fs_seq = self.fsevents_seq.load(Ordering::Acquire);
-            let outcome = if next_slow == self.prev_slow {
+            // Read the FSEvents watermark BEFORE scanning the worktree so mid-scan FSEvents
+            // are never consumed by an earlier snapshot of a visited file.
+            let seq_before = self.fsevents_seq.load(Ordering::Acquire);
+            let next_slow = scan_worktree(&self.repo, &mut counts);
+            let seq_after = self.fsevents_seq.load(Ordering::Acquire);
+            if next_slow == self.prev_slow {
+                self.last_slow_fsevents_seq = seq_before;
                 SlowOutcome::Unchanged
             } else {
                 self.prev_slow = next_slow;
-                if cur_fs_seq == self.last_slow_fsevents_seq {
-                    let hits = self.fallback_hits.fetch_add(1, Ordering::Relaxed) + 1;
-                    let should_log = self
-                        .last_fallback_log
-                        .is_none_or(|t| now.saturating_duration_since(t) >= FALLBACK_LOG_COOLDOWN);
-                    if should_log {
-                        self.last_fallback_log = Some(now);
-                        tracing::debug!(
-                            fallback_hits = hits,
-                            stats = counts.stats,
-                            read_dirs = counts.read_dirs,
-                            "git watch slow poller detected worktree change without fsevents"
-                        );
-                    }
-                    SlowOutcome::FallbackHit
+                if seq_after == self.last_slow_fsevents_seq {
+                    // Wake immediately via PollStep::changed(), but defer counting/logging the
+                    // fallback hit across FALLBACK_GRACE_WINDOW so async FSEvents delivery lag
+                    // does not create false positives.
+                    self.pending_fallback = Some(PendingFallback {
+                        detected_at: now,
+                        baseline_seq: seq_after,
+                        counts,
+                    });
+                    SlowOutcome::PendingFallback
                 } else {
+                    // Advance only to `seq_before` when pre-scan FSEvents already explain the
+                    // change, preserving mid-scan events for the next slow scan; if the event
+                    // arrived during the scan itself, advance to `seq_after` so it does not leak.
+                    self.last_slow_fsevents_seq = if seq_before == self.last_slow_fsevents_seq {
+                        seq_after
+                    } else {
+                        seq_before
+                    };
                     SlowOutcome::ChangedWithFsevents
                 }
-            };
-            self.last_slow_fsevents_seq = cur_fs_seq;
-            outcome
+            }
         } else {
             SlowOutcome::Skipped
         };
 
+        let _ = fallback_confirmed;
         PollStep {
             fast_changed,
             slow,
             #[cfg(all(test, unix))]
+            fallback_confirmed,
+            #[cfg(all(test, unix))]
             counts,
+        }
+    }
+
+    fn record_fallback_hit(&mut self, now: Instant, counts: StatCounts) {
+        let hits = self.fallback_hits.fetch_add(1, Ordering::Relaxed) + 1;
+        let should_log = self
+            .last_fallback_log
+            .is_none_or(|t| now.saturating_duration_since(t) >= FALLBACK_LOG_COOLDOWN);
+        if should_log {
+            self.last_fallback_log = Some(now);
+            tracing::debug!(
+                fallback_hits = hits,
+                stats = counts.stats,
+                read_dirs = counts.read_dirs,
+                "git watch slow poller detected worktree change without fsevents"
+            );
         }
     }
 }
@@ -777,18 +881,7 @@ fn visit_dir(dir: &Path, depth: usize, budget: &mut usize, acc: &mut u64, counts
             return;
         }
         let name = entry.file_name();
-        if [
-            ".git",
-            "node_modules",
-            "target",
-            "dist",
-            "build",
-            ".next",
-            ".venv",
-        ]
-        .iter()
-        .any(|s| name == *s)
-        {
+        if IGNORED_WORKTREE_DIRS.iter().any(|s| name == *s) {
             continue;
         }
         let path = entry.path();
@@ -861,6 +954,13 @@ fn path_from_line(bytes: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(bytes))
 }
 
+fn relevant_worktree_path(path: &Path, repo: &Path) -> bool {
+    path.strip_prefix(repo).is_ok_and(|p| {
+        !p.components()
+            .any(|c| IGNORED_WORKTREE_DIRS.iter().any(|s| c.as_os_str() == *s))
+    })
+}
+
 fn relevant(path: &Path, repo: &Path, metadata: &[PathBuf]) -> bool {
     if metadata.iter().any(|root| {
         path.strip_prefix(root).is_ok_and(|p| {
@@ -882,21 +982,7 @@ fn relevant(path: &Path, repo: &Path, metadata: &[PathBuf]) -> bool {
     }) {
         return true;
     }
-    path.strip_prefix(repo).is_ok_and(|p| {
-        !p.components().any(|c| {
-            [
-                ".git",
-                "node_modules",
-                "target",
-                "dist",
-                "build",
-                ".next",
-                ".venv",
-            ]
-            .iter()
-            .any(|s| c.as_os_str() == *s)
-        })
-    })
+    relevant_worktree_path(path, repo)
 }
 
 #[cfg(test)]

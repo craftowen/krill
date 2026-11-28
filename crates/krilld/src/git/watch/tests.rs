@@ -517,14 +517,23 @@ fn slow_cycle_catches_worktree_edits_and_records_fallback_hits() {
     assert!(!fast2.changed());
     assert_eq!(fast2.counts.read_dirs, 0);
 
-    // Slow tick (3s) with no FSEvents activity detects the edit and counts a fallback hit.
+    // Slow tick (3s) with no FSEvents activity wakes immediately and enters grace.
     let t_slow1 = t0 + SLOW_POLL_INTERVAL;
     let slow1 = poller.step(t_slow1);
     assert!(!slow1.fast_changed);
-    assert_eq!(slow1.slow, SlowOutcome::FallbackHit);
+    assert_eq!(slow1.slow, SlowOutcome::PendingFallback);
     assert!(slow1.changed());
+    assert!(!slow1.fallback_confirmed);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 0);
+
+    // After FALLBACK_GRACE_WINDOW with still no FSEvents, the fallback hit is confirmed & logged.
+    let t_confirm1 = t_slow1 + FALLBACK_GRACE_WINDOW;
+    let confirm1 = poller.step(t_confirm1);
+    assert_eq!(confirm1.slow, SlowOutcome::Skipped);
+    assert!(confirm1.fallback_confirmed);
+    assert!(!confirm1.changed());
     assert_eq!(fallback_hits.load(Ordering::Relaxed), 1);
-    assert_eq!(poller.last_fallback_log, Some(t_slow1));
+    assert_eq!(poller.last_fallback_log, Some(t_confirm1));
 
     // When FSEvents fired in the preceding interval, slow scan does not count a fallback hit.
     fs::write(dir.0.join("file.txt"), "one\ntwo\nthree\n").unwrap();
@@ -533,24 +542,292 @@ fn slow_cycle_catches_worktree_edits_and_records_fallback_hits() {
     let slow2 = poller.step(t_slow2);
     assert_eq!(slow2.slow, SlowOutcome::ChangedWithFsevents);
     assert!(slow2.changed());
+    assert!(!slow2.fallback_confirmed);
     assert_eq!(fallback_hits.load(Ordering::Relaxed), 1);
 
-    // Another missed FSEvents edit within FALLBACK_LOG_COOLDOWN increments the counter
-    // without advancing the rate-limited debug log timestamp.
+    // Another missed FSEvents edit within FALLBACK_LOG_COOLDOWN increments the counter after
+    // grace without advancing the rate-limited debug log timestamp.
     fs::write(dir.0.join("file.txt"), "one\ntwo\nthree\nfour\n").unwrap();
     let t_slow3 = t_slow2 + SLOW_POLL_INTERVAL;
     let slow3 = poller.step(t_slow3);
-    assert_eq!(slow3.slow, SlowOutcome::FallbackHit);
+    assert_eq!(slow3.slow, SlowOutcome::PendingFallback);
+    assert!(slow3.changed());
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 1);
+    let confirm3 = poller.step(t_slow3 + FALLBACK_GRACE_WINDOW);
+    assert!(confirm3.fallback_confirmed);
     assert_eq!(fallback_hits.load(Ordering::Relaxed), 2);
-    assert_eq!(poller.last_fallback_log, Some(t_slow1));
+    assert_eq!(poller.last_fallback_log, Some(t_confirm1));
 
-    // Once FALLBACK_LOG_COOLDOWN elapses, logging is re-armed.
+    // Once FALLBACK_LOG_COOLDOWN elapses, logging is re-armed on confirmation.
     fs::write(dir.0.join("file.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
-    let t_slow4 = t_slow1 + FALLBACK_LOG_COOLDOWN;
+    let t_slow4 = t_confirm1 + FALLBACK_LOG_COOLDOWN;
     let slow4 = poller.step(t_slow4);
-    assert_eq!(slow4.slow, SlowOutcome::FallbackHit);
+    assert_eq!(slow4.slow, SlowOutcome::PendingFallback);
+    let t_confirm4 = t_slow4 + FALLBACK_GRACE_WINDOW;
+    let confirm4 = poller.step(t_confirm4);
+    assert!(confirm4.fallback_confirmed);
     assert_eq!(fallback_hits.load(Ordering::Relaxed), 3);
-    assert_eq!(poller.last_fallback_log, Some(t_slow4));
+    assert_eq!(poller.last_fallback_log, Some(t_confirm4));
+}
+
+#[test]
+fn mid_scan_fsevents_are_not_consumed_as_false_fallback_hit() {
+    // 1. Mid-scan FSEvents during an Unchanged slow scan must remain unconsumed for the next scan.
+    let dir = Dir::new("mid_scan_unchanged");
+    dir.git(&["init", "-q"]);
+    fs::write(dir.0.join("a.txt"), "v1\n").unwrap();
+    fs::write(dir.0.join("b.txt"), "v1\n").unwrap();
+    dir.git(&["add", "a.txt", "b.txt"]);
+    dir.git(&["commit", "-qm", "initial"]);
+
+    let metadata = metadata_dirs(&dir.0).unwrap();
+    let fsevents_seq = Arc::new(AtomicU64::new(0));
+    let fallback_hits = Arc::new(AtomicU64::new(0));
+    let t0 = Instant::now();
+    let mut poller = StatPoller::new(
+        dir.0.clone(),
+        metadata.clone(),
+        Arc::clone(&fsevents_seq),
+        Arc::clone(&fallback_hits),
+        t0,
+    );
+
+    let t_slow1 = t0 + SLOW_POLL_INTERVAL;
+    let seq_for_scan = Arc::clone(&fsevents_seq);
+    let slow1 = poller.step_with_worktree(t_slow1, |repo, counts| {
+        let fp = worktree_fingerprint(repo, counts);
+        // Simulate an edit to an already-visited file and its FSEvents firing before scan returns.
+        fs::write(repo.join("a.txt"), "v2-mid-scan\n").unwrap();
+        seq_for_scan.fetch_add(1, Ordering::Release);
+        fp
+    });
+    assert_eq!(slow1.slow, SlowOutcome::Unchanged);
+    assert_eq!(poller.last_slow_fsevents_seq, 0);
+
+    let t_slow2 = t_slow1 + SLOW_POLL_INTERVAL;
+    let slow2 = poller.step(t_slow2);
+    assert_eq!(slow2.slow, SlowOutcome::ChangedWithFsevents);
+    assert!(slow2.changed());
+    let after2 = poller.step(t_slow2 + FALLBACK_GRACE_WINDOW);
+    assert!(!after2.fallback_confirmed);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 0);
+
+    // 2. Mid-scan FSEvents during a ChangedWithFsevents scan must also remain unconsumed.
+    fs::write(dir.0.join("b.txt"), "v2-pre-scan\n").unwrap();
+    fsevents_seq.fetch_add(1, Ordering::Release);
+    let t_slow3 = t_slow2 + SLOW_POLL_INTERVAL;
+    let seq_for_scan2 = Arc::clone(&fsevents_seq);
+    let slow3 = poller.step_with_worktree(t_slow3, |repo, counts| {
+        let fp = worktree_fingerprint(repo, counts);
+        fs::write(repo.join("a.txt"), "v3-mid-changed-scan\n").unwrap();
+        seq_for_scan2.fetch_add(1, Ordering::Release);
+        fp
+    });
+    assert_eq!(slow3.slow, SlowOutcome::ChangedWithFsevents);
+    let t_slow4 = t_slow3 + SLOW_POLL_INTERVAL;
+    let slow4 = poller.step(t_slow4);
+    assert_eq!(slow4.slow, SlowOutcome::ChangedWithFsevents);
+    let after4 = poller.step(t_slow4 + FALLBACK_GRACE_WINDOW);
+    assert!(!after4.fallback_confirmed);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 0);
+
+    // 3. Mid-scan FSEvents during StatPoller::new initial baseline must not be consumed either.
+    let init_seq = Arc::new(AtomicU64::new(0));
+    let init_hits = Arc::new(AtomicU64::new(0));
+    let seq_for_init = Arc::clone(&init_seq);
+    let mut init_poller = StatPoller::new_with_worktree(
+        dir.0.clone(),
+        metadata,
+        Arc::clone(&init_seq),
+        Arc::clone(&init_hits),
+        t0,
+        |repo, counts| {
+            let fp = worktree_fingerprint(repo, counts);
+            fs::write(repo.join("a.txt"), "v4-during-init\n").unwrap();
+            seq_for_init.fetch_add(1, Ordering::Release);
+            fp
+        },
+    );
+    assert_eq!(init_poller.last_slow_fsevents_seq, 0);
+    let first_slow = init_poller.step(t0 + SLOW_POLL_INTERVAL);
+    assert_eq!(first_slow.slow, SlowOutcome::ChangedWithFsevents);
+    assert_eq!(init_hits.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn fallback_grace_cancels_late_fsevents_and_confirms_true_misses() {
+    let dir = Dir::new("fallback_grace");
+    dir.git(&["init", "-q"]);
+    fs::write(dir.0.join("file.txt"), "v1\n").unwrap();
+    dir.git(&["add", "file.txt"]);
+    dir.git(&["commit", "-qm", "initial"]);
+
+    let metadata = metadata_dirs(&dir.0).unwrap();
+    let fsevents_seq = Arc::new(AtomicU64::new(0));
+    let fallback_hits = Arc::new(AtomicU64::new(0));
+    let t0 = Instant::now();
+    let mut poller = StatPoller::new(
+        dir.0.clone(),
+        metadata,
+        Arc::clone(&fsevents_seq),
+        Arc::clone(&fallback_hits),
+        t0,
+    );
+
+    // Case 1: Slow scan catches save just before async FSEvents arrives.
+    // Wake must go out immediately, and late FSEvents within grace must cancel the fallback hit
+    // and advance the watermark so it cannot mask the next interval.
+    fs::write(dir.0.join("file.txt"), "v2-late-fsevents\n").unwrap();
+    let t_slow1 = t0 + SLOW_POLL_INTERVAL;
+    let slow1 = poller.step(t_slow1);
+    assert_eq!(slow1.slow, SlowOutcome::PendingFallback);
+    assert!(slow1.changed(), "wake signal must fire immediately");
+    assert!(!slow1.fallback_confirmed);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 0);
+
+    fsevents_seq.fetch_add(1, Ordering::Release);
+    let cancel1 = poller.step(t_slow1 + FALLBACK_GRACE_WINDOW);
+    assert!(!cancel1.fallback_confirmed);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 0);
+    assert!(poller.pending_fallback.is_none());
+    assert_eq!(poller.last_slow_fsevents_seq, 1);
+
+    // Case 2: Genuine FSEvents miss in the very next interval (no FSEvents increment).
+    // Wake fires immediately; hit is NOT counted before grace elapses, and IS confirmed once
+    // FALLBACK_GRACE_WINDOW expires without FSEvents.
+    fs::write(dir.0.join("file.txt"), "v3-genuine-miss\n").unwrap();
+    let t_slow2 = t_slow1 + SLOW_POLL_INTERVAL;
+    let slow2 = poller.step(t_slow2);
+    assert_eq!(slow2.slow, SlowOutcome::PendingFallback);
+    assert!(slow2.changed(), "wake signal must fire immediately");
+    assert!(!slow2.fallback_confirmed);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 0);
+
+    let before_grace = poller.step(
+        t_slow2
+            + FALLBACK_GRACE_WINDOW
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
+    );
+    assert!(!before_grace.fallback_confirmed);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 0);
+
+    let at_grace = poller.step(t_slow2 + FALLBACK_GRACE_WINDOW);
+    assert!(at_grace.fallback_confirmed);
+    assert!(!at_grace.changed());
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn linked_worktree_reflogless_commit_detected_on_fast_cycle() {
+    let main_dir = Dir::new("linked_wt_reflogless_main");
+    main_dir.git(&["init", "-q"]);
+    fs::write(main_dir.0.join("seed.txt"), "seed\n").unwrap();
+    main_dir.git(&["add", "seed.txt"]);
+    main_dir.git(&["commit", "-qm", "initial"]);
+
+    let wt_parent = Dir::new("linked_wt_reflogless_wt");
+    let wt_path = wt_parent.0.join("linked");
+    main_dir.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "wt-topic",
+        wt_path.to_str().unwrap(),
+    ]);
+
+    let wt_metadata = metadata_dirs(&wt_path).unwrap();
+    assert_eq!(wt_metadata.len(), 2);
+    let t0 = Instant::now();
+    let mut poller = StatPoller::new(
+        wt_path.clone(),
+        wt_metadata.clone(),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        t0,
+    );
+
+    let run_wt_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&wt_path)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Commit with reflog disabled and no index change updates only commondir/refs/heads/wt-topic.
+    run_wt_git(&[
+        "-c",
+        "core.logAllRefUpdates=false",
+        "commit",
+        "-qm",
+        "wt-empty-1",
+        "--allow-empty",
+    ]);
+    let fast1 = poller.step(t0 + FAST_POLL_INTERVAL);
+    assert_eq!(fast1.slow, SlowOutcome::Skipped);
+    assert_eq!(fast1.counts.read_dirs, 0);
+    assert!(fast1.counts.stats <= FAST_MAX_STATS_PER_ROOT * wt_metadata.len());
+    assert!(
+        fast1.fast_changed,
+        "linked worktree reflog-less commit must change fast fingerprint via commondir loose ref"
+    );
+
+    // Branch switch updates HEAD cache, and a subsequent reflog-less commit on the new branch
+    // must also be caught via the new branch's commondir loose ref.
+    run_wt_git(&["checkout", "-qb", "wt-topic-2"]);
+    let fast2 = poller.step(t0 + FAST_POLL_INTERVAL * 2);
+    assert_eq!(fast2.slow, SlowOutcome::Skipped);
+    assert!(fast2.fast_changed);
+
+    run_wt_git(&[
+        "-c",
+        "core.logAllRefUpdates=false",
+        "commit",
+        "-qm",
+        "wt-empty-2",
+        "--allow-empty",
+    ]);
+    let fast3 = poller.step(t0 + FAST_POLL_INTERVAL * 3);
+    assert_eq!(fast3.slow, SlowOutcome::Skipped);
+    assert_eq!(fast3.counts.read_dirs, 0);
+    assert!(
+        fast3.fast_changed,
+        "linked worktree reflog-less commit after branch switch must change fast fingerprint"
+    );
+}
+
+#[test]
+fn worktree_fsevents_filter_excludes_commondir_and_other_worktrees() {
+    let repo = Path::new("/repo-wt");
+    assert!(relevant_worktree_path(
+        Path::new("/repo-wt/src/lib.rs"),
+        repo
+    ));
+    assert!(!relevant_worktree_path(Path::new("/repo-wt/.git"), repo));
+    assert!(!relevant_worktree_path(
+        Path::new("/repo-wt/target/debug/out"),
+        repo
+    ));
+    assert!(!relevant_worktree_path(
+        Path::new("/common/.git/worktrees/other-wt/HEAD"),
+        repo
+    ));
+    assert!(!relevant_worktree_path(
+        Path::new("/common/.git/index"),
+        repo
+    ));
 }
 
 #[test]
