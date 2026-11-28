@@ -722,7 +722,6 @@ impl Shell {
         div()
             .id("titlebar")
             .debug_selector(|| "titlebar".into())
-            .w_full()
             .flex()
             .items_center()
             .h(ui::TITLEBAR_HEIGHT)
@@ -854,7 +853,7 @@ impl Shell {
         let launch_host = self.launch_host.clone();
         let weak = cx.weak_entity();
         let disabled = self.agents_busy || self.agents.is_none() || self.link != Link::Up;
-        let toolbar_menu = self.toolbar_menu(cx);
+        let toolbar_menu = Self::toolbar_menu(cx);
         div()
             .flex_none()
             .h_full()

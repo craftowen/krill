@@ -1,13 +1,17 @@
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use gpui::{EntityInputHandler as _, Modifiers, TestAppContext};
+use gpui::{ClipboardItem, EntityInputHandler as _, Modifiers, TestAppContext, px};
 use krill_app_core::layout::Axis;
 use krill_proto::SessionId;
 use krill_proto::ipc;
-use krill_proto::screen::{Cell, CursorShape, CursorStyle, Op, Revision, Seq, encode_update};
+use krill_proto::screen::{
+    Cell, CursorShape, CursorStyle, HistoryRequest, HistoryRows, Msg as _, Op, Revision, Seq,
+    encode_update,
+};
 
-use super::tests::{layout_of, open, state_path};
+use super::tests::{layout_of, open, pick_overflow, state_path};
 use super::{CURSOR_BLINK, Context, Shell};
 
 #[cfg(target_os = "macos")]
@@ -214,7 +218,7 @@ fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContex
         assert!(!paint_samples.is_empty());
         let sum = |xs: &[u64]| xs.iter().sum::<u64>();
         println!(
-            "T4b Stage2 ({UPDATES} UPDATEs): shell_renders=+{shell_delta} pane_renders=+{pane_delta} pane_view=+{pane_view_delta} shell.render_total_us={} pane.refresh_total_us={} terminal.paint_total_us={} (paint_n={})",
+            "T4c ({UPDATES} UPDATEs): shell_renders=+{shell_delta} pane_renders=+{pane_delta} pane_view=+{pane_view_delta} shell.render_total_us={} pane.refresh_total_us={} terminal.paint_total_us={} (paint_n={})",
             sum(&shell_samples),
             sum(&refresh_samples),
             sum(&paint_samples),
@@ -224,11 +228,11 @@ fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn terminal_update_skips_sibling_pane_chrome_and_sidebar_and_shell_notify_skips_panes(
+fn terminal_update_isolates_siblings_and_chrome_while_shell_notify_rerenders_panes(
     cx: &mut TestAppContext,
 ) {
     const UPDATES: u64 = 10;
-    let (view, cx) = open(cx, state_path("render-boundary-stage2-isolation"));
+    let (view, cx) = open(cx, state_path("render-boundary-t4c-isolation"));
     let (ours_a, _theirs_a) = UnixStream::pair().unwrap();
     let (ours_b, _theirs_b) = UnixStream::pair().unwrap();
     let pane_a = layout_of(&view, cx).active_tab().focused;
@@ -299,24 +303,22 @@ fn terminal_update_skips_sibling_pane_chrome_and_sidebar_and_shell_notify_skips_
         })
     };
 
-    let (a_before, b_before, tab_bar_before, status_bar_before, right_panel_before) =
-        cx.update(|_, cx| {
-            let s = view.read(cx);
-            (
-                pane_view_renders(s, pane_a, cx),
-                pane_view_renders(s, pane_b, cx),
-                s.tab_bar_view.read(cx).renders,
-                s.status_bar_view.read(cx).renders,
-                s.right_panel_view.read(cx).renders,
-            )
-        });
+    let (a_before, b_before, status_bar_before, right_panel_before) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+            s.status_bar_view.read(cx).renders,
+            s.right_panel_view.read(cx).renders,
+        )
+    });
     assert!(
         right_panel_before > 0,
         "right panel must be mounted and rendered before UPDATE loop"
     );
 
     // A': UPDATEs on focused pane_b re-render pane_b (+N) but NOT pane_a (+0),
-    // tab_bar (+0), status_bar (+0), right_panel (+0), or sidebar (+0).
+    // status_bar (+0), right_panel (+0), or sidebar (+0).
     for step in 1..=UPDATES {
         let update = encode_update(
             Revision(1 + step),
@@ -335,27 +337,20 @@ fn terminal_update_skips_sibling_pane_chrome_and_sidebar_and_shell_notify_skips_
         cx.run_until_parked();
     }
 
-    let (a_after, b_after, tab_bar_after, status_bar_after, right_panel_after) =
-        cx.update(|_, cx| {
-            let s = view.read(cx);
-            (
-                pane_view_renders(s, pane_a, cx),
-                pane_view_renders(s, pane_b, cx),
-                s.tab_bar_view.read(cx).renders,
-                s.status_bar_view.read(cx).renders,
-                s.right_panel_view.read(cx).renders,
-            )
-        });
+    let (a_after, b_after, status_bar_after, right_panel_after) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+            s.status_bar_view.read(cx).renders,
+            s.right_panel_view.read(cx).renders,
+        )
+    });
     assert_eq!(b_after - b_before, usize::try_from(UPDATES).unwrap());
     assert_eq!(
         a_after - a_before,
         0,
         "sibling split pane must not re-render"
-    );
-    assert_eq!(
-        tab_bar_after - tab_bar_before,
-        0,
-        "tab bar must not re-render on stable-title terminal UPDATEs"
     );
     assert_eq!(
         status_bar_after - status_bar_before,
@@ -373,7 +368,8 @@ fn terminal_update_skips_sibling_pane_chrome_and_sidebar_and_shell_notify_skips_
         "sidebar must receive 0 notifies on stable-title terminal UPDATEs"
     );
 
-    // B' (title + status change): changing title re-renders tab bar; changing status re-renders status bar.
+    // B' (title + status + right panel positive checks):
+    // 1. Title change updates tab label.
     let title_update = encode_update(
         Revision(1 + UPDATES + 1),
         Seq(UPDATES + 1),
@@ -386,11 +382,10 @@ fn terminal_update_skips_sibling_pane_chrome_and_sidebar_and_shell_notify_skips_
         });
     });
     cx.run_until_parked();
-    let tab_bar_after_title = cx.update(|_, cx| view.read(cx).tab_bar_view.read(cx).renders);
-    assert!(
-        tab_bar_after_title > tab_bar_after,
-        "tab bar must re-render when pane title changes"
-    );
+    let label_after_title = cx.update(|_, cx| view.read(cx).pane_label(pane_b, cx));
+    assert_eq!(label_after_title, "pane-b-renamed");
+
+    // 2. Daemon/link status change re-renders status bar.
     let status_before_link = cx.update(|_, cx| view.read(cx).status_bar_view.read(cx).renders);
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
@@ -404,13 +399,52 @@ fn terminal_update_skips_sibling_pane_chrome_and_sidebar_and_shell_notify_skips_
         "status bar must re-render when daemon/session status changes"
     );
 
-    // C': Shell-only notify (chrome refresh) must not re-render cached terminal panes (+0).
-    let (shell_before, a_before, b_before) = cx.update(|_, cx| {
+    // 3. RightPanelView positive test: notifying `diff` re-renders RightPanelView
+    // while leaving cached terminal panes untouched (+0).
+    let (rp_before_diff, a_before_diff, b_before_diff) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.right_panel_view.read(cx).renders,
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+        )
+    });
+    cx.update(|_, cx| {
+        let diff = view.read(cx).diff.clone();
+        diff.update(cx, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    let (rp_after_diff, a_after_diff, b_after_diff) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.right_panel_view.read(cx).renders,
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+        )
+    });
+    assert!(
+        rp_after_diff > rp_before_diff,
+        "right panel must re-render when diff panel notifies"
+    );
+    assert_eq!(
+        a_after_diff, a_before_diff,
+        "diff notify must not re-render pane_a"
+    );
+    assert_eq!(
+        b_after_diff, b_before_diff,
+        "diff notify must not re-render pane_b"
+    );
+
+    // New Criterion C (structural freshness): Shell notify MUST re-render all mounted
+    // PaneViews (+N) alongside chrome views so external inputs never go stale.
+    let (shell_before, a_before, b_before, status_before, right_before) = cx.update(|_, cx| {
         let s = view.read(cx);
         (
             s.renders,
             pane_view_renders(s, pane_a, cx),
             pane_view_renders(s, pane_b, cx),
+            s.status_bar_view.read(cx).renders,
+            s.right_panel_view.read(cx).renders,
         )
     });
     for _ in 0..5 {
@@ -419,24 +453,36 @@ fn terminal_update_skips_sibling_pane_chrome_and_sidebar_and_shell_notify_skips_
         });
         cx.run_until_parked();
     }
-    let (shell_after, a_after, b_after) = cx.update(|_, cx| {
+    let (shell_after, a_after, b_after, status_after, right_after) = cx.update(|_, cx| {
         let s = view.read(cx);
         (
             s.renders,
             pane_view_renders(s, pane_a, cx),
             pane_view_renders(s, pane_b, cx),
+            s.status_bar_view.read(cx).renders,
+            s.right_panel_view.read(cx).renders,
         )
     });
     assert_eq!(shell_after - shell_before, 5);
     assert_eq!(
         a_after - a_before,
-        0,
-        "Shell-only notify must not re-render pane_a"
+        5,
+        "Shell notify must propagate to mounted pane_a"
     );
     assert_eq!(
         b_after - b_before,
-        0,
-        "Shell-only notify must not re-render pane_b"
+        5,
+        "Shell notify must propagate to mounted pane_b"
+    );
+    assert_eq!(
+        status_after - status_before,
+        5,
+        "Shell notify must propagate to status_bar_view"
+    );
+    assert_eq!(
+        right_after - right_before,
+        5,
+        "Shell notify must propagate to right_panel_view"
     );
 
     // B' (layout close): closing pane_b removes it from layout and prunes its PaneView.
@@ -457,10 +503,12 @@ fn terminal_update_skips_sibling_pane_chrome_and_sidebar_and_shell_notify_skips_
     cx.run_until_parked();
     let remaining = layout_of(&view, cx).visible();
     assert_eq!(remaining, vec![pane_a]);
+    let pruned = cx.update(|_, cx| !view.read(cx).pane_views.contains_key(&pane_b));
+    assert!(pruned, "closed pane's PaneView must be pruned");
 }
 
 #[gpui::test]
-fn pane_local_ime_selection_blink_and_hover_skip_chrome_views(cx: &mut TestAppContext) {
+fn pane_local_ime_selection_scroll_blink_and_hover_skip_chrome_views(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, state_path("render-boundary-pane-local"));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -522,7 +570,6 @@ fn pane_local_ime_selection_blink_and_hover_skip_chrome_views(cx: &mut TestAppCo
             (
                 pane_view_renders(s, pane_a, cx),
                 pane_view_renders(s, pane_b, cx),
-                s.tab_bar_view.read(cx).renders,
                 s.status_bar_view.read(cx).renders,
                 s.right_panel_view.read(cx).renders,
             )
@@ -540,9 +587,8 @@ fn pane_local_ime_selection_blink_and_hover_skip_chrome_views(cx: &mut TestAppCo
     let after = snapshot(cx);
     assert!(after.1 > before.1, "IME preedit must re-render target pane");
     assert_eq!(after.0, before.0, "IME must not re-render sibling pane");
-    assert_eq!(after.2, before.2, "IME must not re-render tab bar");
-    assert_eq!(after.3, before.3, "IME must not re-render status bar");
-    assert_eq!(after.4, before.4, "IME must not re-render right panel");
+    assert_eq!(after.2, before.2, "IME must not re-render status bar");
+    assert_eq!(after.3, before.3, "IME must not re-render right panel");
 
     // 2. Selection begin/end + link hover
     let painted_b = cx.update(|_, cx| view.read(cx).live[&pane_b].painted.get());
@@ -570,30 +616,71 @@ fn pane_local_ime_selection_blink_and_hover_skip_chrome_views(cx: &mut TestAppCo
     );
     assert_eq!(
         after.2, before.2,
-        "selection/hover must not re-render tab bar"
-    );
-    assert_eq!(
-        after.3, before.3,
         "selection/hover must not re-render status bar"
     );
     assert_eq!(
-        after.4, before.4,
+        after.3, before.3,
         "selection/hover must not re-render right panel"
     );
 
-    // 3. Cursor blink tick: sync each mock pane's screen dimensions to its fitted grid
+    // 3. Scroll path (`scroll_terminal` / `on_scroll` wheel) must isolate chrome & sibling pane.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            // Feed scrollback lines so scrolling moves offset.
+            let scrollback = encode_update(
+                Revision(2),
+                Seq(1),
+                vec![
+                    Op::Scroll(5),
+                    Op::Line {
+                        line: 9,
+                        cells: text_cells("scrolled-bottom"),
+                    },
+                ],
+            )
+            .unwrap();
+            send_frame(s, pane_b, &scrollback[0], cx);
+        });
+    });
+    cx.run_until_parked();
+    let before = snapshot(cx);
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.scroll_terminal(3, cx);
+            s.scroll_terminal(-2, cx);
+        });
+    });
+    cx.run_until_parked();
+    let after = snapshot(cx);
+    assert!(
+        after.1 > before.1,
+        "scroll_terminal must re-render target pane"
+    );
+    assert_eq!(
+        after.0, before.0,
+        "scroll_terminal must not re-render sibling pane"
+    );
+    assert_eq!(
+        after.2, before.2,
+        "scroll_terminal must not re-render status bar"
+    );
+    assert_eq!(
+        after.3, before.3,
+        "scroll_terminal must not re-render right panel"
+    );
+
+    // 4. Cursor blink tick: sync each mock pane's screen dimensions to its fitted grid
     // so the 75ms fit-reclaim timer does not fire against the mock socket during the
     // 530ms clock advance.
-    cx.executor()
-        .advance_clock(std::time::Duration::from_millis(100));
+    cx.executor().advance_clock(Duration::from_millis(100));
     cx.run_until_parked();
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
             let grid_a = s.live[&pane_a].pane.grid().unwrap_or((40, 10));
             let grid_b = s.live[&pane_b].pane.grid().unwrap_or((40, 10));
             let fit_a = encode_update(
-                Revision(2),
-                Seq(1),
+                Revision(3),
+                Seq(2),
                 vec![Op::Reset {
                     cols: grid_a.0,
                     lines: grid_a.1,
@@ -601,8 +688,8 @@ fn pane_local_ime_selection_blink_and_hover_skip_chrome_views(cx: &mut TestAppCo
             )
             .unwrap();
             let fit_b = encode_update(
-                Revision(2),
-                Seq(1),
+                Revision(3),
+                Seq(2),
                 vec![
                     Op::Reset {
                         cols: grid_b.0,
@@ -633,13 +720,440 @@ fn pane_local_ime_selection_blink_and_hover_skip_chrome_views(cx: &mut TestAppCo
         after.0, before.0,
         "cursor blink must not re-render sibling pane"
     );
-    assert_eq!(after.2, before.2, "cursor blink must not re-render tab bar");
     assert_eq!(
-        after.3, before.3,
+        after.2, before.2,
         "cursor blink must not re-render status bar"
     );
     assert_eq!(
-        after.4, before.4,
+        after.3, before.3,
         "cursor blink must not re-render right panel"
+    );
+}
+
+/// V4 #1 regression: transitioning a terminal pane to Hybrid Chat overlay must drop
+/// its cached `PaneView` and fall back to `Shell::notify` on subsequent terminal
+/// UPDATEs and `schedule_fit` ticks; switching back to Terminal restores isolation.
+#[gpui::test]
+fn chat_overlay_transition_wakes_shell_on_terminal_update_and_fit(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-chat-overlay"));
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let pane = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane, SessionId(731), ours, cx);
+            s.layout.set_session(pane, SessionId(731));
+            let init = encode_update(
+                Revision(1),
+                Seq(0),
+                vec![
+                    Op::Reset {
+                        cols: 80,
+                        lines: 24,
+                    },
+                    Op::Title("chat-pane".into()),
+                    Op::Line {
+                        line: 0,
+                        cells: text_cells("initial"),
+                    },
+                ],
+            )
+            .unwrap();
+            send_frame(s, pane, &init[0], cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let cached_before = cx.update(|_, cx| {
+        let s = view.read(cx);
+        s.uses_cached_pane_view(pane, cx) && s.pane_views.contains_key(&pane)
+    });
+    assert!(
+        cached_before,
+        "terminal pane must start with cached PaneView"
+    );
+
+    // Switch to Hybrid Chat overlay.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.set_pane_chat_view(pane, true, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let uncached_in_chat = cx.update(|_, cx| {
+        let s = view.read(cx);
+        !s.uses_cached_pane_view(pane, cx) && !s.pane_views.contains_key(&pane)
+    });
+    assert!(
+        uncached_in_chat,
+        "chat overlay must evict stale PaneView so notifications wake Shell"
+    );
+
+    // Terminal UPDATE with unchanged title must wake Shell while in chat mode.
+    let shell_before_update = cx.update(|_, cx| view.read(cx).renders);
+    let update = encode_update(
+        Revision(2),
+        Seq(1),
+        vec![Op::Line {
+            line: 0,
+            cells: text_cells("chat-mode-output"),
+        }],
+    )
+    .unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            send_frame(s, pane, &update[0], cx);
+        });
+    });
+    cx.run_until_parked();
+    let shell_after_update = cx.update(|_, cx| view.read(cx).renders);
+    assert!(
+        shell_after_update > shell_before_update,
+        "terminal UPDATE while in chat overlay must wake Shell"
+    );
+
+    // `schedule_fit` timer firing while in chat mode must also wake Shell.
+    let shell_before_fit = cx.update(|_, cx| view.read(cx).renders);
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.schedule_fit(pane, (60, 18), cx);
+        });
+    });
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.run_until_parked();
+    let shell_after_fit = cx.update(|_, cx| view.read(cx).renders);
+    assert!(
+        shell_after_fit > shell_before_fit,
+        "schedule_fit while in chat overlay must wake Shell"
+    );
+
+    // Switching back to Terminal restores cached PaneView isolation.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.set_pane_chat_view(pane, false, cx);
+        });
+    });
+    cx.run_until_parked();
+    let (cached_again, status_before) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.uses_cached_pane_view(pane, cx) && s.pane_views.contains_key(&pane),
+            s.status_bar_view.read(cx).renders,
+        )
+    });
+    assert!(cached_again, "returning to terminal must remount PaneView");
+
+    let update2 = encode_update(
+        Revision(3),
+        Seq(2),
+        vec![Op::Line {
+            line: 0,
+            cells: text_cells("back-in-terminal"),
+        }],
+    )
+    .unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            send_frame(s, pane, &update2[0], cx);
+        });
+    });
+    cx.run_until_parked();
+    let status_after = cx.update(|_, cx| view.read(cx).status_bar_view.read(cx).renders);
+    assert_eq!(
+        status_after, status_before,
+        "returning to terminal must restore StatusBarView cache isolation"
+    );
+}
+
+/// V4 #2 & V4x #3 regression: changing `terminal_font_family` in `Config` must
+/// re-render all mounted `PaneView`s (both focused and unfocused split panes)
+/// in the same frame without any manual `PaneRenderKey` enumeration.
+#[gpui::test]
+fn terminal_font_family_change_rerenders_all_mounted_panes(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-font-family"));
+    let (ours_a, _theirs_a) = UnixStream::pair().unwrap();
+    let (ours_b, _theirs_b) = UnixStream::pair().unwrap();
+    let pane_a = layout_of(&view, cx).active_tab().focused;
+
+    let cfg_dir = state_path("render-boundary-font-family-cfg")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("settings.toml"),
+        "terminal_font_family = \"Menlo\"\n",
+    )
+    .unwrap();
+    cx.update(|_, cx| krill_app_core::settings::init_at(Some(cfg_dir.clone()), cx));
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane_a, SessionId(735), ours_a, cx);
+            s.layout.set_session(pane_a, SessionId(735));
+            s.change(true, cx, |l| {
+                l.split(Axis::Horizontal);
+            });
+            let pane_b = s.layout.focused().unwrap();
+            s.attach_test(pane_b, SessionId(736), ours_b, cx);
+            s.layout.set_session(pane_b, SessionId(736));
+        });
+    });
+    cx.run_until_parked();
+
+    let pane_b = layout_of(&view, cx).active_tab().focused;
+    let (a_before, b_before) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+        )
+    });
+
+    std::fs::write(
+        cfg_dir.join("settings.toml"),
+        "terminal_font_family = \"Courier\"\n",
+    )
+    .unwrap();
+    cx.update(|_, cx| krill_app_core::settings::init_at(Some(cfg_dir.clone()), cx));
+    cx.run_until_parked();
+
+    let (a_after, b_after, active_family) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            pane_view_renders(s, pane_a, cx),
+            pane_view_renders(s, pane_b, cx),
+            krill_app_core::settings::terminal_font_family(cx),
+        )
+    });
+    assert_eq!(active_family.as_ref(), "Courier");
+    assert!(
+        a_after > a_before,
+        "unfocused split pane_a must re-render when terminal_font_family changes"
+    );
+    assert!(
+        b_after > b_before,
+        "focused split pane_b must re-render when terminal_font_family changes"
+    );
+    std::fs::remove_dir_all(cfg_dir).unwrap();
+}
+
+/// V4x #1 regression: `StatusBarView` must NOT snapshot `screen_plain_text` during render;
+/// after a stable-title UPDATE (with `StatusBarView` staying cached at +0 renders),
+/// opening `status-orchestration-menu` and triggering Codex handoff must use the latest text.
+#[gpui::test]
+fn status_bar_handoff_reads_latest_screen_without_status_bar_rerender(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-handoff-fresh"));
+    cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let pane = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane, SessionId(741), ours, cx);
+            s.layout.set_session(pane, SessionId(741));
+            let init = encode_update(
+                Revision(1),
+                Seq(0),
+                vec![
+                    Op::Reset {
+                        cols: 80,
+                        lines: 10,
+                    },
+                    Op::Title("handoff-tab".into()),
+                    Op::Line {
+                        line: 0,
+                        cells: text_cells("stale-initial-output"),
+                    },
+                ],
+            )
+            .unwrap();
+            send_frame(s, pane, &init[0], cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let status_before = cx.update(|_, cx| view.read(cx).status_bar_view.read(cx).renders);
+    let update = encode_update(
+        Revision(2),
+        Seq(1),
+        vec![Op::Line {
+            line: 0,
+            cells: text_cells("fresh-latest-handoff-output"),
+        }],
+    )
+    .unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            send_frame(s, pane, &update[0], cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let status_after = cx.update(|_, cx| view.read(cx).status_bar_view.read(cx).renders);
+    assert_eq!(
+        status_after, status_before,
+        "stable-title UPDATE must keep StatusBarView cached (+0)"
+    );
+
+    // Open status-orchestration-menu and activate the first enabled item (Hand off to Codex).
+    // First `down` lands on index 0 (label header); second `down` skips disabled/separator to Codex.
+    cx.write_to_clipboard(ClipboardItem::new_string("empty".into()));
+    let menu_bounds = cx.debug_bounds("status-orchestration-menu").unwrap();
+    cx.simulate_click(menu_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+
+    let clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        clip.contains("fresh-latest-handoff-output"),
+        "handoff clipboard must contain latest terminal output, got: {clip:?}"
+    );
+    assert!(
+        !clip.contains("stale-initial-output"),
+        "handoff clipboard must not contain stale cached output, got: {clip:?}"
+    );
+}
+
+/// V4x #2 regression: starting from an empty screen (e.g. cold -> restart -> linked),
+/// the first terminal UPDATE with an unchanged title must enable "Copy last N lines"
+/// in `toolbar_menu` because `can_copy` is evaluated lazily when the menu opens.
+#[gpui::test]
+fn toolbar_menu_copy_enabled_after_first_output_with_same_title(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-copy-lazy"));
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    theirs
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let pane = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane, SessionId(742), ours, cx);
+            s.layout.set_session(pane, SessionId(742));
+            // Confirm screen starts empty before any Reset/Line frame.
+            assert!(s.live[&pane].pane.screen().rows.is_empty());
+        });
+    });
+    cx.run_until_parked();
+
+    // First UPDATE populates rows without changing title.
+    let init = encode_update(
+        Revision(1),
+        Seq(0),
+        vec![
+            Op::Reset { cols: 20, lines: 2 },
+            Op::Line {
+                line: 0,
+                cells: text_cells("first-line"),
+            },
+        ],
+    )
+    .unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            send_frame(s, pane, &init[0], cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Trigger "Copy last N lines" through the toolbar overflow menu.
+    cx.write_to_clipboard(ClipboardItem::new_string("before-copy".into()));
+    pick_overflow(cx, "down down down down down enter");
+    let (k, body) = ipc::read_frame(&mut theirs)
+        .expect("copy context must be enabled and request HistoryRequest")
+        .unwrap();
+    let req = HistoryRequest::decode(k, &body).unwrap();
+    let rows = HistoryRows {
+        req: req.req,
+        skip: 0,
+        total: 0,
+        pages: 0,
+        rows: Vec::new(),
+    };
+    let frame = rows.encode().unwrap();
+    let (k, body) = ipc::read_frame(&mut &frame[..]).unwrap().unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            assert!(s.on_frame(pane, k, &body, cx));
+        });
+    });
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        copied.contains("first-line"),
+        "toolbar copy must copy the first output line, got: {copied:?}"
+    );
+}
+
+/// V4x §(2) regression: in-render `cell_pixels` changes inside `Shell::render` must
+/// schedule a post-draw `Shell` notify (`defer_notify`) so `observe_self` propagates
+/// to cached child views (`StatusBarView`, `RightPanelView`, mounted `PaneView`s).
+#[gpui::test]
+fn in_render_cell_pixels_change_propagates_to_cached_views(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-in-render-notify"));
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let pane = layout_of(&view, cx).active_tab().focused;
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            if s.panel_collapsed {
+                s.toggle_panel(cx);
+            }
+            s.attach_test(pane, SessionId(743), ours, cx);
+            s.layout.set_session(pane, SessionId(743));
+        });
+    });
+    cx.run_until_parked();
+
+    let (status_before, right_before, pane_before) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.cell_pixels.is_some());
+        (
+            s.status_bar_view.read(cx).renders,
+            s.right_panel_view.read(cx).renders,
+            pane_view_renders(s, pane, cx),
+        )
+    });
+
+    // Simulate a scale/metric change observed only inside `Shell::render` (without a
+    // pre-draw `Shell::notify`), triggered by a pane-only notify.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.cell_pixels = Some(krill_proto::theme::CellSize {
+                width: 1,
+                height: 1,
+            });
+            s.notify_pane(pane, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let (status_after, right_after, pane_after) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.status_bar_view.read(cx).renders,
+            s.right_panel_view.read(cx).renders,
+            pane_view_renders(s, pane, cx),
+        )
+    });
+    assert!(
+        status_after > status_before,
+        "in-render cell_pixels change must propagate to StatusBarView"
+    );
+    assert!(
+        right_after > right_before,
+        "in-render cell_pixels change must propagate to RightPanelView"
+    );
+    assert!(
+        pane_after >= pane_before + 2,
+        "in-render cell_pixels change must trigger a post-draw PaneView re-render"
     );
 }

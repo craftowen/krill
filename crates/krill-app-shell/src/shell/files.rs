@@ -2496,6 +2496,7 @@ impl Shell {
             // 전송이 없는 원격: 같은 경로의 로컬 파일을 읽지 않는다. 전송이 생기면 `sync_files`가 다시 읽는다.
             self.files.tabs.insert(pane, FileTab::offline(host, path));
             self.files.cache_count = usize::MAX;
+            Self::defer_notify(cx);
             cx.notify();
             return;
         };

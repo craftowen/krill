@@ -3003,6 +3003,9 @@ impl Shell {
         if self.layout.session(pane).is_none() {
             return;
         }
+        if chat {
+            self.pane_views.remove(&pane);
+        }
         self.layout.set_chat_view(pane, chat);
         self.save();
         cx.notify();

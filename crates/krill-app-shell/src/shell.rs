@@ -997,12 +997,9 @@ pub struct Shell {
     startup_reconcile_panes: Vec<PaneId>,
     /// 마지막으로 OS 창 제목에 반영한 문자열. 동일 제목이면 매 프레임 `AppKit` FFI 호출을 생략한다.
     last_window_title: Option<String>,
-    /// T4b 1단계: 터미널 칸별 캐시 뷰 엔티티·외부 입력 키·선행 notify 추적.
+    /// T4b/T4c: 터미널 칸별 캐시 뷰 엔티티.
     pane_views: HashMap<PaneId, gpui::Entity<pane_view::PaneView>>,
-    pane_render_keys: HashMap<PaneId, pane_view::PaneRenderKey>,
-    pane_views_notified: HashSet<PaneId>,
-    /// T4b 2단계: 크롬 형제 캐시 뷰(탭바·상태바·우측 패널)와 `Shell` notify 동기화 구독.
-    tab_bar_view: gpui::Entity<chrome_views::TabBarView>,
+    /// T4b/T4c: 크롬 형제 캐시 뷰(상태바·우측 패널)와 `Shell` notify 동기화 구독.
     status_bar_view: gpui::Entity<chrome_views::StatusBarView>,
     right_panel_view: gpui::Entity<chrome_views::RightPanelView>,
     _chrome_sync: Subscription,
@@ -1512,10 +1509,6 @@ impl Shell {
         });
         let (layout_save_requests, receiver) = persist::Requests::new();
         let layout_save_task = persist::schedule(receiver, cx);
-        let tab_bar_view = {
-            let weak = cx.weak_entity();
-            cx.new(|_| chrome_views::TabBarView::new(weak))
-        };
         let status_bar_view = {
             let weak = cx.weak_entity();
             cx.new(|_| chrome_views::StatusBarView::new(weak))
@@ -1525,9 +1518,12 @@ impl Shell {
             cx.new(|_| chrome_views::RightPanelView::new(weak))
         };
         let chrome_sync = cx.observe_self(|this, cx| {
-            this.tab_bar_view.update(cx, |_, cx| cx.notify());
             this.status_bar_view.update(cx, |_, cx| cx.notify());
             this.right_panel_view.update(cx, |_, cx| cx.notify());
+            let pane_views: Vec<_> = this.pane_views.values().cloned().collect();
+            for view in pane_views {
+                view.update(cx, |_, cx| cx.notify());
+            }
         });
         let mut shell = Self {
             language: krill_app_core::i18n::language(),
@@ -1712,9 +1708,6 @@ impl Shell {
             startup_reconcile_panes: Vec::new(),
             last_window_title: None,
             pane_views: HashMap::new(),
-            pane_render_keys: HashMap::new(),
-            pane_views_notified: HashSet::new(),
-            tab_bar_view,
             status_bar_view,
             right_panel_view,
             _chrome_sync: chrome_sync,
@@ -3776,6 +3769,15 @@ impl Shell {
         });
     }
 
+    /// Schedules a `Shell` notification after the current draw phase ends
+    /// (`DrawPhase::None`) so `observe_self` propagates to cached child views.
+    pub(super) fn defer_notify(cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            weak.update(cx, |_, cx| cx.notify()).ok();
+        });
+    }
+
     fn push_appearance(&mut self, cx: &mut Context<Self>) {
         let theme = krill_app_core::ui::terminal_theme(cx);
         self.terminal_theme = theme;
@@ -5218,8 +5220,6 @@ impl Shell {
         self.outcome_unknown.retain(|p, _| layout.pane_exists(*p));
         self.split_launchers.retain(|p, _| layout.pane_exists(*p));
         self.pane_views.retain(|p, _| layout.pane_exists(*p));
-        self.pane_render_keys.retain(|p, _| layout.pane_exists(*p));
-        self.pane_views_notified.retain(|p| layout.pane_exists(*p));
         self.live.retain(|p, live| {
             visible.contains(p)
                 || layout.pane_exists(*p)
@@ -7797,8 +7797,9 @@ impl Shell {
         let (axis, ratio, first, second) = match node {
             PaneTree::Leaf(id) => {
                 if self.uses_cached_pane_view(*id, cx) {
-                    return self.render_cached_pane(*id, window, cx);
+                    return self.render_cached_pane(*id, cx);
                 }
+                self.pane_views.remove(id);
                 return self.render_pane(*id, window, cx);
             }
             PaneTree::Split {
@@ -9436,8 +9437,12 @@ impl Render for Shell {
             height: pixel(cell.height),
         });
         if self.cell_pixels != cell {
+            let had_prev = self.cell_pixels.is_some();
             self.cell_pixels = cell;
             self.push_appearance(cx);
+            if had_prev {
+                Self::defer_notify(cx);
+            }
         }
         if self.activation.is_none() {
             self.activation = Some(cx.observe_window_activation(window, |this, window, cx| {
@@ -10302,14 +10307,7 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .bg(shell_bg)
-                            .child(
-                                self.tab_bar_view.clone().cached(
-                                    gpui::StyleRefinement::default()
-                                        .w_full()
-                                        .h(krill_app_core::ui::TITLEBAR_HEIGHT)
-                                        .flex_none(),
-                                ),
-                            )
+                            .child(self.render_tab_bar(window, cx))
                             .child(
                                 div()
                                     .flex_1()
