@@ -53,15 +53,9 @@ pub(super) struct LoadEarlierScrollPreserve {
 }
 
 impl LoadEarlierScrollPreserve {
-    fn begin(&mut self, current_max_y: f32) {
+    fn arm(&mut self, current_max_y: f32) {
         self.max_y_before = Some(current_max_y);
-        self.wait_frames = 0;
-    }
-
-    fn arm_reconcile(&mut self) {
-        if self.max_y_before.is_some() {
-            self.wait_frames = 2;
-        }
+        self.wait_frames = 2;
     }
 
     fn cancel(&mut self) {
@@ -1356,6 +1350,7 @@ impl Shell {
                             state.scroll.scroll_to_bottom();
                         } else if (next_tail != prev_tail || next_tail_sig != prev_tail_sig)
                             && next_tail.is_some()
+                            && !state.loading_earlier
                             && !state.load_earlier_scroll.is_active()
                         {
                             if !state.follow_paused || is_group_timeline_near_bottom(&state.scroll)
@@ -1408,9 +1403,7 @@ impl Shell {
         state.loading_earlier = true;
         state.action_error = None;
         state.follow_paused = true;
-        state
-            .load_earlier_scroll
-            .begin(f32::from(state.scroll.max_offset().y));
+        state.load_earlier_scroll.cancel();
         let gid = key.group_id.clone();
         let tid = resolved_thread_id(&key, Some(state));
         cx.notify();
@@ -1467,7 +1460,9 @@ impl Shell {
                     }
                 }
                 if added_earlier {
-                    state.load_earlier_scroll.arm_reconcile();
+                    state
+                        .load_earlier_scroll
+                        .arm(f32::from(state.scroll.max_offset().y));
                 } else {
                     state.load_earlier_scroll.cancel();
                 }
@@ -2001,7 +1996,7 @@ impl Shell {
         .detach();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn send_group_approval_input(
         &mut self,
         key: GroupRoomKey,
@@ -2796,13 +2791,13 @@ impl Shell {
                 r.initial_scrolled.set(true);
                 r.load_earlier_scroll.cancel();
                 r.scroll.scroll_to_bottom();
-            } else {
+            } else if !r.loading_earlier {
                 let cur_y = f32::from(r.scroll.offset().y);
                 let max_y = f32::from(r.scroll.max_offset().y);
                 if let Some(next_y) = r.load_earlier_scroll.reconcile(cur_y, max_y) {
                     r.scroll.set_offset(point(px(0.), px(next_y)));
                 }
-                if !r.loading_earlier && r.load_earlier_scroll.take_reconcile_frame() {
+                if r.load_earlier_scroll.take_reconcile_frame() {
                     needs_preserve_frame = true;
                 }
             }
@@ -4561,8 +4556,7 @@ mod tests {
         assert!(!preserve.take_reconcile_frame());
 
         // 1. Prepending earlier messages shifts offset by -delta once layout grows (handling 1-frame lag).
-        preserve.begin(460.0);
-        preserve.arm_reconcile();
+        preserve.arm(460.0);
         assert!(preserve.is_active());
         // First render frame before GPUI layout measures prepended height asks for a follow-up frame.
         assert_eq!(preserve.reconcile(0.0, 460.0), None);
@@ -4573,14 +4567,12 @@ mod tests {
         assert!(!preserve.take_reconcile_frame());
 
         // 2. Non-zero offset shifts cleanly and clamps to [-max_y, 0.0].
-        preserve.begin(500.0);
-        preserve.arm_reconcile();
+        preserve.arm(500.0);
         assert_eq!(preserve.reconcile(-120.0, 650.0), Some(-270.0));
         assert!(!preserve.is_active());
 
         // 3. Exhausting wait frames clears preservation if layout never grows (e.g. content still fits viewport).
-        preserve.begin(0.0);
-        preserve.arm_reconcile();
+        preserve.arm(0.0);
         assert_eq!(preserve.reconcile(0.0, 0.0), None);
         assert!(preserve.take_reconcile_frame());
         assert_eq!(preserve.reconcile(0.0, 0.0), None);
@@ -4589,11 +4581,36 @@ mod tests {
         assert!(!preserve.take_reconcile_frame());
         assert!(!preserve.is_active());
 
-        // 4. Failed or empty load_earlier cancels preservation cleanly so future bottom messages never jump up.
-        preserve.begin(700.0);
+        // 4. Failed, empty, /clear, or send cancels preservation cleanly so future bottom messages never jump up.
+        preserve.arm(700.0);
         preserve.cancel();
         assert!(!preserve.is_active());
         assert_eq!(preserve.reconcile(-700.0, 900.0), None);
+        assert!(!preserve.take_reconcile_frame());
+    }
+
+    #[test]
+    fn load_earlier_scroll_preserve_ignores_inflight_bottom_growth_until_armed() {
+        let mut preserve = LoadEarlierScrollPreserve::default();
+
+        // While load_earlier RPC is in flight, preservation stays unarmed (cancelled).
+        // Bottom content growth (e.g. active bot reply / streaming preview / resize) from 460 -> 620
+        // must NOT shift the scroll offset and must NOT consume or invalidate preservation.
+        preserve.cancel();
+        assert!(!preserve.is_active());
+        assert_eq!(preserve.reconcile(0.0, 460.0), None);
+        assert_eq!(preserve.reconcile(0.0, 620.0), None);
+        assert!(!preserve.take_reconcile_frame());
+
+        // When the RPC completes with prepended messages, we arm using the fresh pre-prepend max_y (620.0).
+        preserve.arm(620.0);
+        assert!(preserve.is_active());
+        // Pre-layout frame requests a follow-up frame without shifting.
+        assert_eq!(preserve.reconcile(0.0, 620.0), None);
+        assert!(preserve.take_reconcile_frame());
+        // Post-layout frame sees prepended height (+240px: 620 -> 860) and shifts offset by -240.0.
+        assert_eq!(preserve.reconcile(0.0, 860.0), Some(-240.0));
+        assert!(!preserve.is_active());
         assert!(!preserve.take_reconcile_frame());
     }
 }
