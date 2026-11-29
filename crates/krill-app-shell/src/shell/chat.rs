@@ -762,6 +762,8 @@ pub(crate) struct ChatState {
     pub poll_tasks: BTreeMap<ChatKey, Task<()>>,
     poll_generations: BTreeMap<ChatKey, u64>,
     next_poll_generation: u64,
+    /// Per-chat `/clear` cutoff timestamps (epoch ms) filtering pre-clear bot activity notes.
+    pub(super) cleared_cutoffs: BTreeMap<ChatKey, ClearCutoff>,
     pub copied_item: Option<(ChatKey, usize, std::time::Instant)>,
     copied_item_timer: Option<Task<()>>,
     pub(super) copied_code: Option<(ChatKey, CopiedCodeTarget)>,
@@ -870,6 +872,58 @@ pub(super) enum BotCardResolution {
     Copied,
 }
 
+/// Per-chat `/clear` cutoff timestamp (epoch ms) used to filter pre-clear bot activity rows
+/// (item notes, memory receipts, offer cards) and prompt history turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ClearCutoff {
+    /// Immediate local cutoff set on `/clear` before the daemon confirms (or kept if RPC fails
+    /// or talks to an older daemon without `cleared_at_ms`).
+    pub(super) optimistic: Option<u64>,
+    /// Authoritative server-side `cleared_at_ms` reported by `chat_clear` or `chat_poll`.
+    pub(super) confirmed: Option<u64>,
+}
+
+impl ClearCutoff {
+    pub(super) fn effective(&self) -> Option<u64> {
+        match (self.optimistic, self.confirmed) {
+            (Some(opt), Some(conf)) => Some(opt.max(conf)),
+            (Some(opt), None) => Some(opt),
+            (None, Some(conf)) => Some(conf),
+            (None, None) => None,
+        }
+    }
+
+    pub(super) fn set_optimistic(&mut self, cutoff_ms: u64) -> bool {
+        let before = self.effective();
+        self.optimistic = Some(
+            self.optimistic
+                .map_or(cutoff_ms, |prev| prev.max(cutoff_ms)),
+        );
+        self.effective() != before
+    }
+
+    pub(super) fn confirm_clear_reply(&mut self, server_ms: u64) -> bool {
+        let before = self.effective();
+        self.optimistic = None;
+        self.confirmed = Some(self.confirmed.map_or(server_ms, |prev| prev.max(server_ms)));
+        self.effective() != before
+    }
+
+    pub(super) fn observe_poll_cleared_at(&mut self, server_ms: u64) -> bool {
+        let before = self.effective();
+        let prev_confirmed = self.confirmed;
+        if prev_confirmed.is_none_or(|prev| server_ms > prev) {
+            self.confirmed = Some(server_ms);
+            if prev_confirmed.is_some_and(|prev| server_ms > prev)
+                || self.optimistic.is_some_and(|opt| server_ms >= opt)
+            {
+                self.optimistic = None;
+            }
+        }
+        self.effective() != before
+    }
+}
+
 impl ChatState {
     pub(super) fn review_pending_prompt(&mut self, key: &ChatKey) {
         if self.prompt_tasks.contains_key(key) {
@@ -953,6 +1007,7 @@ struct ChatPage {
     snapshot: ChatPollSnapshot,
     start: u64,
     has_earlier: bool,
+    cleared_at_ms: Option<u64>,
 }
 
 fn chat_tail_request(session: SessionId, before: Option<u64>) -> String {
@@ -1085,13 +1140,19 @@ struct WireChatSnapshotData {
     items: Option<Vec<WireChatItem>>,
     page_start: Option<u64>,
     has_earlier: Option<bool>,
+    #[serde(default)]
+    cleared_at_ms: Option<u64>,
+}
+
+struct ParsedChatSnapshot {
+    snapshot: ChatPollSnapshot,
+    page_start: Option<u64>,
+    has_earlier: Option<bool>,
+    cleared_at_ms: Option<u64>,
 }
 
 impl WireChatSnapshotData {
-    fn into_snapshot(
-        self,
-        require_items: bool,
-    ) -> Option<(ChatPollSnapshot, Option<u64>, Option<bool>)> {
+    fn into_snapshot(self, require_items: bool) -> Option<ParsedChatSnapshot> {
         use krill_proto::agent_history::MAX_TEXT;
         if self.agent.len() > MAX_TEXT
             || self.session_id.len() > MAX_TEXT
@@ -1111,10 +1172,8 @@ impl WireChatSnapshotData {
         for raw in raw_items {
             items.push(raw.into_chat_item()?);
         }
-        let page_start = self.page_start;
-        let has_earlier = self.has_earlier;
-        Some((
-            ChatPollSnapshot {
+        Some(ParsedChatSnapshot {
+            snapshot: ChatPollSnapshot {
                 agent: self.agent,
                 session_id: self.session_id,
                 transcript_path: self.transcript_path,
@@ -1123,9 +1182,10 @@ impl WireChatSnapshotData {
                 bound: self.bound,
                 items,
             },
-            page_start,
-            has_earlier,
-        ))
+            page_start: self.page_start,
+            has_earlier: self.has_earlier,
+            cleared_at_ms: self.cleared_at_ms,
+        })
     }
 }
 
@@ -1136,14 +1196,35 @@ struct WireChatEnvelope {
     data: Option<WireChatSnapshotData>,
 }
 
+#[derive(serde::Deserialize)]
+struct WireChatClearData {
+    #[serde(default)]
+    cleared_at_ms: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireChatClearEnvelope {
+    #[serde(default)]
+    ok: bool,
+    data: Option<WireChatClearData>,
+}
+
+fn parse_chat_clear_at_ms(raw: &str) -> Option<u64> {
+    let env: WireChatClearEnvelope = serde_json::from_str(raw).ok()?;
+    if !env.ok {
+        return None;
+    }
+    env.data?.cleared_at_ms
+}
+
 /// Parses an incremental JSON `chat_poll` response in a single typed pass (including per-item `at`).
-fn parse_chat_snapshot(raw: &str) -> Option<ChatPollSnapshot> {
+fn parse_chat_snapshot(raw: &str) -> Option<(ChatPollSnapshot, Option<u64>)> {
     let env: WireChatEnvelope = serde_json::from_str(raw).ok()?;
     if !env.ok {
         return None;
     }
-    let (snapshot, _, _) = env.data?.into_snapshot(true)?;
-    Some(snapshot)
+    let parsed = env.data?.into_snapshot(true)?;
+    Some((parsed.snapshot, parsed.cleared_at_ms))
 }
 
 /// `None` also covers an older daemon, which has no tail page and is read from the start instead.
@@ -1152,11 +1233,12 @@ fn parse_chat_page(raw: &str) -> Option<ChatPage> {
     if !env.ok {
         return None;
     }
-    let (snapshot, page_start, has_earlier) = env.data?.into_snapshot(false)?;
+    let parsed = env.data?.into_snapshot(false)?;
     Some(ChatPage {
-        start: page_start?,
-        has_earlier: has_earlier?,
-        snapshot,
+        start: parsed.page_start?,
+        has_earlier: parsed.has_earlier?,
+        snapshot: parsed.snapshot,
+        cleared_at_ms: parsed.cleared_at_ms,
     })
 }
 
@@ -1851,6 +1933,60 @@ impl Shell {
             .unwrap_or(false)
     }
 
+    pub(super) fn effective_chat_clear_cutoff(&self, key: &ChatKey) -> Option<u64> {
+        self.chat
+            .cleared_cutoffs
+            .get(key)
+            .and_then(ClearCutoff::effective)
+    }
+
+    fn observe_chat_poll_cleared_at(&mut self, key: &ChatKey, server_ms: u64) -> bool {
+        let changed = self
+            .chat
+            .cleared_cutoffs
+            .entry(key.clone())
+            .or_default()
+            .observe_poll_cleared_at(server_ms);
+        if changed && let Some(cutoff) = self.effective_chat_clear_cutoff(key) {
+            self.prune_hidden_open_memory_notes(key, cutoff);
+        }
+        changed
+    }
+
+    fn prune_hidden_open_memory_notes(&mut self, key: &ChatKey, cutoff_ms: u64) {
+        if let Some(log) = self.chat.logs.get(key) {
+            for note in &log.item_notes.0 {
+                if note.at_ms <= cutoff_ms && matches!(note.action, work_run::NoteAction::Memory(_))
+                {
+                    self.chat.open_memory_notes.remove(&note.at_ms);
+                }
+            }
+        }
+    }
+
+    fn max_visible_bot_note_at_ms(&self, key: &ChatKey) -> u64 {
+        let log_max = self.chat.logs.get(key).map_or(0, |log| {
+            let note_max = log.item_notes.0.iter().map(|n| n.at_ms).max().unwrap_or(0);
+            let turn_max = log.item_notes.1.iter().map(|t| t.at_ms).max().unwrap_or(0);
+            note_max.max(turn_max)
+        });
+        let cached_max = self
+            .chat_bot(key)
+            .and_then(|bot| {
+                let home = bot.home_session().is_some_and(|h| h.session_id == key.1);
+                let bot_key: BotKey = (key.0.clone(), bot.id.clone());
+                self.chat.bot_notes.get(&bot_key).and_then(|(_, notes)| {
+                    notes
+                        .iter()
+                        .filter(|n| home || n.session == Some(key.1))
+                        .map(|n| n.note.at_ms)
+                        .max()
+                })
+            })
+            .unwrap_or(0);
+        log_max.max(cached_max)
+    }
+
     /// Keeps a bot chat's item lines current: the Home Chat shows every change since it began,
     /// another chat the changes it made. The bot's items are read again every few seconds.
     pub(super) fn sync_bot_item_notes(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
@@ -1869,11 +2005,13 @@ impl Shell {
         let bot_id = bot.id.clone();
         let bot_key: BotKey = (key.0.clone(), bot_id.clone());
         let home = bot.home_session().is_some_and(|h| h.session_id == key.1);
-        let since = bot
+        let created_at_ms = bot
             .sessions
             .iter()
             .find(|s| s.session_id == key.1)
             .map_or(0, |s| s.created_at_ms);
+        let cleared_after = self.effective_chat_clear_cutoff(key);
+        let since = created_at_ms.max(cleared_after.map_or(0, |ms| ms.saturating_add(1)));
         let stale = self
             .chat
             .bot_notes
@@ -2011,6 +2149,7 @@ impl Shell {
                         at_ms: t.unix_ns / 1_000_000,
                         text: t.text.clone(),
                     })
+                    .filter(|t| t.at_ms >= since)
                     .collect()
             })
             .unwrap_or_default();
@@ -2637,6 +2776,11 @@ impl Shell {
         if let Some(bot) = chat.cached_bots.remove(&old_key) {
             chat.cached_bots.entry(new_key.clone()).or_insert(bot);
         }
+        if let Some(cutoff) = chat.cleared_cutoffs.remove(&old_key) {
+            chat.cleared_cutoffs
+                .entry(new_key.clone())
+                .or_insert(cutoff);
+        }
         if let Some(find) = chat.finds.remove(&old_key) {
             chat.finds.entry(new_key.clone()).or_insert(find);
         }
@@ -2865,6 +3009,7 @@ impl Shell {
         chat.poll_failure_reasons.retain(|key, _| keep(key));
         chat.poll_tasks.retain(|key, _| keep(key));
         chat.poll_generations.retain(|key, _| keep(key));
+        chat.cleared_cutoffs.retain(|key, _| keep(key));
         chat.cached_bots.retain(|key, _| keep(key));
         chat.logs.retain(|key, _| keep(key));
         chat.inputs.retain(|key, _| keep(key));
@@ -3336,7 +3481,7 @@ impl Shell {
         let task_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let seeding = seed.is_some();
-            let (page, reply, meta, workflow_err) = cx
+            let (page, reply, cleared_at_ms, meta, workflow_err) = cx
                 .background_executor()
                 .spawn(async move {
                     #[cfg(test)]
@@ -3377,6 +3522,7 @@ impl Shell {
                         },
                         None => None,
                     };
+                    let mut cleared_at_ms: Option<u64> = None;
                     let reply = if page.is_some() {
                         None
                     } else if let Some(err) = workflow_transport_err {
@@ -3409,7 +3555,8 @@ impl Shell {
                             }
                             None => None,
                         };
-                        if let Some(snap) = json_snap {
+                        if let Some((snap, cleared_ms)) = json_snap {
+                            cleared_at_ms = cleared_ms;
                             Some(Ok(Reply::AgentHistory(Response::ChatPolled(snap))))
                         } else if let Some(err) = workflow_transport_err {
                             Some(Err(err))
@@ -3427,7 +3574,7 @@ impl Shell {
                         }
                         _ => None,
                     };
-                    (page, reply, meta, workflow_err)
+                    (page, reply, cleared_at_ms, meta, workflow_err)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -3457,7 +3604,11 @@ impl Shell {
                                 "chat history poll recovered"
                             );
                         }
-                        this.apply_chat_tail(session, host, page, meta, agent_state, now);
+                        let cutoff_changed =
+                            this.apply_chat_tail(session, host, page, meta, agent_state, now);
+                        if cutoff_changed {
+                            this.sync_bot_item_notes(&task_key, cx);
+                        }
                         this.refresh_chat_composer(&task_key, false, cx);
                         this.flush_queued_chat_prompt_if_ready(&task_key, cx);
                         should_notify = true;
@@ -3501,6 +3652,12 @@ impl Shell {
                             agent_state,
                             now,
                         );
+                        let cutoff_changed = cleared_at_ms.is_some_and(|server_ms| {
+                            this.observe_chat_poll_cleared_at(&task_key, server_ms)
+                        });
+                        if cutoff_changed {
+                            this.sync_bot_item_notes(&task_key, cx);
+                        }
                         let mut seeded_changed = false;
                         if seeding {
                             let log = this.chat.logs.entry(task_key.clone()).or_default();
@@ -3513,7 +3670,8 @@ impl Shell {
                             this.refresh_chat_composer(&task_key, false, cx);
                         }
                         this.flush_queued_chat_prompt_if_ready(&task_key, cx);
-                        should_notify = cleared_failure || poll_changed || seeded_changed;
+                        should_notify =
+                            cleared_failure || poll_changed || seeded_changed || cutoff_changed;
                     } else {
                         let reason = summarize_poll_failure(reply.as_ref());
                         let reason_changed = this
@@ -3562,7 +3720,7 @@ impl Shell {
         meta: Option<ComposerMeta>,
         agent_state: krill_proto::control::AgentState,
         now: std::time::Instant,
-    ) {
+    ) -> bool {
         let key = (host.clone(), session);
         if self
             .chat
@@ -3579,8 +3737,11 @@ impl Shell {
             }
             log.offset = page.snapshot.next_offset;
             log.sync_timing(agent_state, now);
-            return;
+            return false;
         }
+        let cutoff_changed = page
+            .cleared_at_ms
+            .is_some_and(|server_ms| self.observe_chat_poll_cleared_at(&key, server_ms));
         self.chat.logs.entry(key.clone()).or_default().binding = Default::default();
         self.apply_chat_poll_for_host_with_state(
             session,
@@ -3630,6 +3791,7 @@ impl Shell {
                 }
             }
         }
+        cutoff_changed
     }
 
     fn load_earlier_chat(&mut self, pane: super::PaneId, key: &ChatKey, cx: &mut Context<Self>) {
@@ -7787,8 +7949,17 @@ impl Shell {
         self.chat
             .poll_generations
             .insert(key.clone(), clear_generation);
+        let submitted_at_ms = self.chat_now_epoch_ms();
+        let optimistic_cutoff = submitted_at_ms.max(self.max_visible_bot_note_at_ms(key));
+        self.chat
+            .cleared_cutoffs
+            .entry(key.clone())
+            .or_default()
+            .set_optimistic(optimistic_cutoff);
+        self.prune_hidden_open_memory_notes(key, optimistic_cutoff);
         let log = self.chat.logs.entry(key.clone()).or_default();
         log.reset_transcript();
+        log.set_item_notes(Vec::new(), Vec::new());
         log.bound = false;
         log.offset = 0;
         log.binding = (String::new(), String::new());
@@ -7798,7 +7969,6 @@ impl Shell {
 
         self.chat.next_pending_id = self.chat.next_pending_id.wrapping_add(1);
         let pending_id = self.chat.next_pending_id;
-        let submitted_at_ms = self.chat_now_epoch_ms();
         self.chat
             .pending_prompts
             .entry(key.clone())
@@ -7834,20 +8004,36 @@ impl Shell {
                     .background_executor()
                     .spawn(async move { workflow(&req) })
                     .await;
-                if let Err(err) = clear_res {
-                    tracing::warn!(
-                        host = %task_key.0,
-                        session = session.0,
-                        error = %err,
-                        "daemon chat_clear failed; proceeding with PTY clear"
-                    );
-                }
+                let server_cleared_at_ms = match clear_res {
+                    Ok(raw) => parse_chat_clear_at_ms(&raw),
+                    Err(err) => {
+                        tracing::warn!(
+                            host = %task_key.0,
+                            session = session.0,
+                            error = %err,
+                            "daemon chat_clear failed; proceeding with PTY clear"
+                        );
+                        None
+                    }
+                };
                 prompt::update_with_optional_window(&this, win, cx, |this, window, cx| {
                     if this.chat.poll_generations.get(&task_key).copied() != Some(clear_generation)
                     {
                         return;
                     }
                     this.chat.poll_tasks.remove(&task_key);
+                    if let Some(server_ms) = server_cleared_at_ms {
+                        let changed = this
+                            .chat
+                            .cleared_cutoffs
+                            .entry(task_key.clone())
+                            .or_default()
+                            .confirm_clear_reply(server_ms);
+                        if changed {
+                            this.sync_bot_item_notes(&task_key, cx);
+                            cx.notify();
+                        }
+                    }
                     this.dispatch_pending_chat_prompt(
                         PendingDispatch {
                             key: task_key.clone(),

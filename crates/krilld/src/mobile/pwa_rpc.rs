@@ -1779,9 +1779,10 @@ impl Backend {
                     }
                 }
                 result?;
+                let mut cleared_at_ms = None;
                 if clear_cmd.is_some() {
                     if let Some(reg) = self.registry.upgrade() {
-                        reg.clear_chat_session(SessionId(session)).ok();
+                        cleared_at_ms = reg.clear_chat_session(SessionId(session)).ok().flatten();
                     }
                     feed::unsubscribe_chat(session);
                     composer_status::invalidate_all();
@@ -1796,7 +1797,13 @@ impl Backend {
                     }
                 }
                 if clear_cmd.is_some() {
-                    Ok(json!({"sent":true,"cleared":true}))
+                    let mut payload = serde_json::Map::new();
+                    payload.insert("sent".into(), Value::Bool(true));
+                    payload.insert("cleared".into(), Value::Bool(true));
+                    if let Some(ms) = cleared_at_ms {
+                        payload.insert("cleared_at_ms".into(), ms.into());
+                    }
+                    Ok(Value::Object(payload))
                 } else {
                     Ok(json!({"sent":true}))
                 }
@@ -1876,6 +1883,9 @@ impl Backend {
                     let mut value = chat_page_value(snapshot, start)?;
                     if let Some(object) = value.as_object_mut() {
                         object.insert("has_earlier".into(), (start > 0).into());
+                        if let Some(ms) = registry.chat_cleared_at_ms(SessionId(session)) {
+                            object.insert("cleared_at_ms".into(), ms.into());
+                        }
                     }
                     return Ok(value);
                 }
@@ -1885,14 +1895,25 @@ impl Backend {
                 } else {
                     snapshot
                 };
-                chat_page_value(snapshot, offset)
+                let mut value = chat_page_value(snapshot, offset)?;
+                if let Some(ms) = registry.chat_cleared_at_ms(SessionId(session))
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert("cleared_at_ms".into(), ms.into());
+                }
+                Ok(value)
             }
             Action::ChatClear { session } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
-                registry.clear_chat_session(SessionId(session))?;
+                let cleared_at_ms = registry.clear_chat_session(SessionId(session))?;
                 feed::unsubscribe_chat(session);
                 composer_status::invalidate_all();
-                Ok(json!({"cleared": true}))
+                let mut payload = serde_json::Map::new();
+                payload.insert("cleared".into(), Value::Bool(true));
+                if let Some(ms) = cleared_at_ms {
+                    payload.insert("cleared_at_ms".into(), ms.into());
+                }
+                Ok(Value::Object(payload))
             }
             Action::AnswerQuestion { .. } => Err(review_in_term()),
             Action::Accounts => to_value(self.accounts(&UsageRequest::ListAccounts)?),
@@ -4105,7 +4126,12 @@ impl Backend {
                 watch_path,
             });
         }
-        let delta = chat_page_value(snapshot, offset)?;
+        let mut delta = chat_page_value(snapshot, offset)?;
+        if let Some(ms) = registry.chat_cleared_at_ms(SessionId(session))
+            && let Some(object) = delta.as_object_mut()
+        {
+            object.insert("cleared_at_ms".into(), ms.into());
+        }
         Ok(feed::ChatFeedPoll {
             delta: Some(delta),
             next_offset,
@@ -9482,6 +9508,28 @@ value = "{}"
         .unwrap();
         assert_eq!(reply["ok"], true, "chat_clear should succeed: {reply}");
         assert_eq!(reply["data"]["cleared"], true);
+        let cleared_at_ms = reply["data"]["cleared_at_ms"]
+            .as_u64()
+            .expect("chat_clear must return cleared_at_ms");
+        assert_eq!(reg.chat_cleared_at_ms(id), Some(cleared_at_ms));
+
+        let poll_latest: Value = serde_json::from_str(
+            &backend.request(
+                &json!({"action": "chat_poll", "session": id.0, "offset": 0, "latest": true})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            poll_latest["ok"], true,
+            "latest chat_poll should succeed: {poll_latest}"
+        );
+        assert_eq!(poll_latest["data"]["bound"], false);
+        assert_eq!(
+            poll_latest["data"]["cleared_at_ms"].as_u64(),
+            Some(cleared_at_ms),
+            "latest chat_poll must include cleared_at_ms: {poll_latest}"
+        );
 
         let poll: Value = serde_json::from_str(
             &backend
@@ -9491,6 +9539,41 @@ value = "{}"
         assert_eq!(poll["ok"], true, "chat_poll should succeed: {poll}");
         assert_eq!(poll["data"]["bound"], false);
         assert_eq!(poll["data"]["items"].as_array().map(Vec::len), Some(0));
+        assert_eq!(
+            poll["data"]["cleared_at_ms"].as_u64(),
+            Some(cleared_at_ms),
+            "incremental chat_poll must include cleared_at_ms: {poll}"
+        );
+
+        // When a new conversation starts and `poll_chat_for_feed` produces a delta,
+        // the delta must also carry `cleared_at_ms`.
+        let new_tp = dir.join("new.jsonl");
+        fs::write(
+            &new_tp,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello after clear\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            &launch_path,
+            serde_json::to_vec(&json!({
+                "profile": "claude",
+                "permission": "yolo",
+                "session_id": "conv-new-rpc",
+                "transcript_path": new_tp.to_string_lossy(),
+                "cwd": dir.to_string_lossy().as_bytes(),
+                "hibernation_blocked": false,
+                "launched_at": 1_700_000_000u64,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let feed_poll = backend.poll_chat_for_feed(id.0, 0).expect("feed poll");
+        let delta = feed_poll.delta.expect("expected chat feed delta");
+        assert_eq!(
+            delta["cleared_at_ms"].as_u64(),
+            Some(cleared_at_ms),
+            "chat feed delta must include cleared_at_ms: {delta}"
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

@@ -1112,9 +1112,13 @@ fn clear_chat_binding_retires_old_conversation_persists_and_allows_agy_rebind_pr
     );
 
     // 1. `/clear` retires the old conversation while preserving profile, YOLO permission, account, and bot instructions.
-    control
+    let cleared_at_ms = control
         .clear_chat_binding(session, &[], &[])
         .expect("clear_chat_binding");
+    assert!(
+        cleared_at_ms.is_some(),
+        "clear_chat_binding should stamp cleared_at_ms"
+    );
     let stored_after_clear = control.stored(session).unwrap().unwrap();
     assert_eq!(stored_after_clear.session_id, None);
     assert_eq!(stored_after_clear.transcript_path, None);
@@ -1136,6 +1140,8 @@ fn clear_chat_binding_retires_old_conversation_persists_and_allows_agy_rebind_pr
             .any(|p| p.contains("conv-old-1"))
     );
     assert!(cleared.cleared_at.is_some());
+    assert_eq!(cleared.cleared_at_ms, cleared_at_ms);
+    assert_eq!(cleared.effective_cleared_at_ms(), cleared_at_ms);
 
     // 3. Delayed pre-clear hook and discovery for the retired conversation are ignored (never resurrect).
     let stale_stop = br#"{"hook_event_name":"Stop","conversation_id":"conv-old-1","transcript_path":"/tmp/brain/conv-old-1/.system_generated/logs/transcript_full.jsonl"}"#;
@@ -1187,11 +1193,160 @@ fn clear_chat_binding_retires_old_conversation_persists_and_allows_agy_rebind_pr
             .iter()
             .any(|id| id == "conv-new-2")
     );
+    assert!(
+        reloaded
+            .cleared_bindings(session)
+            .cleared_at_ms
+            .is_some_and(|ms| ms >= cleared_at_ms.unwrap_or(0)),
+        "in-process agy rotation must update cleared_at_ms"
+    );
 
     // 6. forget() cleans up the cleared sidecar file as well.
     reloaded.forget(session);
     assert!(reloaded.cleared_bindings(session).is_empty());
     assert!(!dir.join("agent-launches/88.cleared.json").exists());
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cleared_bindings_persists_ms_falls_back_from_legacy_secs_and_tracks_terminal_clear() {
+    let dir = std::env::temp_dir().join(format!(
+        "krill-cleared-ms-terminal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("agent-launches")).unwrap();
+
+    // 1. Legacy `<id>.cleared.json` with only `cleared_at` (seconds) falls back to `secs * 1_000`.
+    let legacy_session = SessionId(91);
+    fs::write(
+        dir.join("agent-launches/91.cleared.json"),
+        br#"{"cleared_at":1700000123}"#,
+    )
+    .unwrap();
+    let control = Control::new(Some(&dir));
+    let legacy = control.cleared_bindings(legacy_session);
+    assert!(!legacy.is_empty());
+    assert_eq!(legacy.cleared_at, Some(1_700_000_123));
+    assert_eq!(legacy.cleared_at_ms, None);
+    assert_eq!(legacy.effective_cleared_at_ms(), Some(1_700_000_123_000));
+
+    // When `cleared_at_ms` is present, `effective_cleared_at_ms` prefers it over `cleared_at`.
+    let with_ms = ClearedBindings {
+        session_ids: Vec::new(),
+        transcript_paths: Vec::new(),
+        cleared_at: Some(1_700_000_123),
+        cleared_at_ms: Some(1_700_000_123_456),
+    };
+    assert!(!with_ms.is_empty());
+    assert_eq!(with_ms.effective_cleared_at_ms(), Some(1_700_000_123_456));
+    let only_ms = ClearedBindings {
+        cleared_at_ms: Some(42),
+        ..Default::default()
+    };
+    assert!(!only_ms.is_empty());
+    assert_eq!(only_ms.effective_cleared_at_ms(), Some(42));
+
+    // 2. Terminal `/clear` (`SessionStart` with `source == "clear"`) while `stored.session_id.is_some()`
+    //    retires the previous session_id/transcript_path and stamps both `cleared_at` and `cleared_at_ms`.
+    let term_session = SessionId(92);
+    control
+        .remember_session(
+            term_session,
+            &AgentLaunch {
+                profile: "claude".into(),
+                permission: Permission::Manual,
+            },
+            Some("claude-old-1".into()),
+            b"/work/repo".to_vec(),
+            None,
+        )
+        .unwrap();
+    control.bind_discovered_session(
+        term_session,
+        "claude-old-1",
+        Some(Path::new("/tmp/claude-old-1.jsonl")),
+    );
+    let term_clear_hook = br#"{"hook_event_name":"SessionStart","source":"clear","session_id":"claude-new-2","transcript_path":"/tmp/claude-new-2.jsonl"}"#;
+    assert!(
+        !control.record_hook_session(term_session, term_clear_hook),
+        "terminal SessionStart(clear) rotation must succeed"
+    );
+    let rotated = control.stored(term_session).unwrap().unwrap();
+    assert_eq!(rotated.session_id.as_deref(), Some("claude-new-2"));
+    assert_eq!(
+        rotated.transcript_path.as_deref(),
+        Some("/tmp/claude-new-2.jsonl")
+    );
+    let reloaded = Control::new(Some(&dir));
+    let term_cleared = reloaded.cleared_bindings(term_session);
+    assert!(
+        term_cleared
+            .session_ids
+            .iter()
+            .any(|id| id == "claude-old-1")
+    );
+    assert!(
+        term_cleared
+            .transcript_paths
+            .iter()
+            .any(|p| p == "/tmp/claude-old-1.jsonl")
+    );
+    assert!(term_cleared.cleared_at.is_some());
+    let first_clear_ms = term_cleared
+        .cleared_at_ms
+        .expect("terminal clear must persist cleared_at_ms");
+    assert_eq!(term_cleared.effective_cleared_at_ms(), Some(first_clear_ms));
+
+    // Duplicate SessionStart(clear) for the same already-bound session_id must NOT retire it.
+    assert!(!reloaded.record_hook_session(term_session, term_clear_hook));
+    let after_dup = reloaded.cleared_bindings(term_session);
+    assert!(
+        !after_dup.session_ids.iter().any(|id| id == "claude-new-2"),
+        "duplicate clear hook must not retire the active session"
+    );
+    assert_eq!(after_dup.cleared_at_ms, Some(first_clear_ms));
+
+    // 3. If `clear_chat_binding` already cleared `stored.session_id`, a subsequent
+    //    `SessionStart(source: "clear")` hook binds the new session without overwriting `cleared_at_ms`.
+    let rpc_session = SessionId(93);
+    reloaded
+        .remember_session(
+            rpc_session,
+            &AgentLaunch {
+                profile: "claude".into(),
+                permission: Permission::Manual,
+            },
+            Some("rpc-old-1".into()),
+            b"/work/repo".to_vec(),
+            None,
+        )
+        .unwrap();
+    let rpc_clear_ms = reloaded
+        .clear_chat_binding(rpc_session, &[], &[])
+        .expect("clear_chat_binding")
+        .expect("cleared_at_ms");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let follow_up_hook = br#"{"hook_event_name":"SessionStart","source":"clear","session_id":"rpc-new-2","transcript_path":"/tmp/rpc-new-2.jsonl"}"#;
+    assert!(!reloaded.record_hook_session(rpc_session, follow_up_hook));
+    assert_eq!(
+        reloaded
+            .stored(rpc_session)
+            .unwrap()
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("rpc-new-2")
+    );
+    assert_eq!(
+        reloaded.cleared_bindings(rpc_session).cleared_at_ms,
+        Some(rpc_clear_ms),
+        "follow-up SessionStart(clear) after clear_chat_binding must preserve cleared_at_ms"
+    );
 
     fs::remove_dir_all(dir).unwrap();
 }
