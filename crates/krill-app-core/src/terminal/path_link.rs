@@ -256,16 +256,20 @@ pub fn sanitize_external_url(raw: &str) -> Option<String> {
     Some(percent_encode_nsurl_unsafe(&base))
 }
 
-/// Percent-encodes ASCII characters that WHATWG `url::Url` allows in paths/queries/fragments
+/// Percent-encodes non-ASCII UTF-8 bytes and ASCII characters that WHATWG `url::Url` allows
+/// in paths/queries/fragments (or non-special schemes such as `mailto:`/`vscode:`/`cursor:`)
 /// but macOS `NSURL::URLWithString:` (RFC 3986) rejects.
 fn percent_encode_nsurl_unsafe(url: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    if !url.bytes().any(is_nsurl_unsafe_ascii) {
+    if !url
+        .bytes()
+        .any(|byte| is_nsurl_unsafe_ascii(byte) || !byte.is_ascii())
+    {
         return url.to_owned();
     }
     let mut out = String::with_capacity(url.len() + 8);
     for byte in url.bytes() {
-        if is_nsurl_unsafe_ascii(byte) {
+        if is_nsurl_unsafe_ascii(byte) || !byte.is_ascii() {
             out.push('%');
             out.push(HEX[usize::from(byte >> 4)] as char);
             out.push(HEX[usize::from(byte & 0x0f)] as char);
