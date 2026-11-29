@@ -740,3 +740,36 @@ fn disk_list_cache_seeds_items_before_network_completes(cx: &mut TestAppContext)
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn truncate_utf8_preserves_multibyte_char_boundaries_without_replacement_char() {
+    // Each Korean syllable is 3 UTF-8 bytes; slicing at 4 or 5 bytes splits "나".
+    let korean = "가나다".as_bytes();
+    let (s4, t4) = detail::truncate_utf8_at(korean, 4);
+    assert!(t4);
+    assert_eq!(s4, "가");
+    assert!(!s4.contains('\u{FFFD}'));
+
+    let (s5, t5) = detail::truncate_utf8_at(korean, 5);
+    assert!(t5);
+    assert_eq!(s5, "가");
+    assert!(!s5.contains('\u{FFFD}'));
+
+    let (s6, t6) = detail::truncate_utf8_at(korean, 6);
+    assert!(t6);
+    assert_eq!(s6, "가나");
+
+    // 4-byte emoji split at 1, 2, or 3 bytes backs off cleanly to the preceding char.
+    let emoji = "a😀b".as_bytes();
+    for limit in [2, 3, 4] {
+        let (out, trunc) = detail::truncate_utf8_at(emoji, limit);
+        assert!(trunc);
+        assert_eq!(out, "a", "limit={limit}");
+        assert!(!out.contains('\u{FFFD}'));
+    }
+
+    // Untruncated input passes through verbatim.
+    let (full, trunc) = detail::truncate_utf8_at(korean, korean.len());
+    assert!(!trunc);
+    assert_eq!(full, "가나다");
+}
