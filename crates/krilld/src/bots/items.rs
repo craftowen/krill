@@ -753,7 +753,7 @@ impl BotItemsStore {
                     status_decisions,
                     now_ms,
                 )?;
-                if new_status == BotItemStatus::NeedsYou {
+                if new_status == BotItemStatus::NeedsYou && trimmed_comment.is_none() {
                     let row_id = tx.last_insert_rowid();
                     tx.execute(
                         "UPDATE items SET question_event = ?1 WHERE uid = ?2",
@@ -772,17 +772,24 @@ impl BotItemsStore {
                     &params_in.decisions,
                     now_ms,
                 )?;
-                if status_changed.is_none()
-                    && has_decisions
-                    && item.status == BotItemStatus::NeedsYou
+                if item.status == BotItemStatus::NeedsYou
+                    && (status_changed == Some(BotItemStatus::NeedsYou) || has_decisions)
                 {
                     let row_id = tx.last_insert_rowid();
-                    tx.execute(
-                        "UPDATE items SET question_event = ?1, \
-                         mail_state = COALESCE(mail_state, 'owed') WHERE uid = ?2",
-                        params![row_id.to_string(), uid],
-                    )
-                    .map_err(sql_err)?;
+                    if status_changed.is_none() && has_decisions {
+                        tx.execute(
+                            "UPDATE items SET question_event = ?1, \
+                             mail_state = COALESCE(mail_state, 'owed') WHERE uid = ?2",
+                            params![row_id.to_string(), uid],
+                        )
+                        .map_err(sql_err)?;
+                    } else {
+                        tx.execute(
+                            "UPDATE items SET question_event = ?1 WHERE uid = ?2",
+                            params![row_id.to_string(), uid],
+                        )
+                        .map_err(sql_err)?;
+                    }
                 }
             } else if status_changed.is_none() && has_decisions {
                 let prompt_text = params_in
@@ -1079,7 +1086,7 @@ impl BotItemsStore {
                     if matched_lines > 0 {
                         let all_answered = collected.iter().all(Option::is_some);
                         let all_done = skip_remaining || all_answered;
-                        let summary = if all_answered {
+                        let summary = if all_done {
                             format_collected_decision_answers(&ask_ev.decisions, collected)
                         } else {
                             raw_summary.clone()
@@ -1095,7 +1102,7 @@ impl BotItemsStore {
                         }
                         let all_answered = collected.iter().all(Option::is_some);
                         let all_done = skip_remaining || all_answered;
-                        let summary = if all_answered {
+                        let summary = if all_done {
                             format_collected_decision_answers(&ask_ev.decisions, collected)
                         } else {
                             clamped.clone()
@@ -3739,6 +3746,139 @@ mod tests {
         assert_eq!(outcome.item.status, BotItemStatus::Working);
         assert!(outcome.should_wake_bot);
         assert_eq!(outcome.origin_session_id, Some(krill_proto::SessionId(777)));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn needs_you_comment_sets_question_event_and_skip_remaining_keeps_earlier_answers() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-items-question-event-skip-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("items.sqlite");
+        let store = BotItemsStore::new(db_path.clone());
+        let bot_id = BotId::new("bot-multi").unwrap();
+        let owner = BotItemActor::Owner { device: None };
+        let bot_actor = BotItemActor::Bot {
+            bot_id: bot_id.clone(),
+            session_id: Some(krill_proto::SessionId(901)),
+        };
+
+        let item = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot_id.clone(),
+                    title: "Three-question ask".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Working),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                1_000,
+            )
+            .unwrap();
+
+        let asked = store
+            .update_item(
+                &UpdateBotItemParams {
+                    item_id: item.uid.clone(),
+                    status: Some(BotItemStatus::NeedsYou),
+                    title: None,
+                    description: None,
+                    done_means: None,
+                    comment: Some("Please pick your preferences".to_owned()),
+                    decisions: vec![
+                        BotItemDecision {
+                            question: "Region".to_owned(),
+                            options: vec!["us-east".to_owned(), "eu-west".to_owned()],
+                            recommended: None,
+                            multi: false,
+                        },
+                        BotItemDecision {
+                            question: "Tier".to_owned(),
+                            options: vec!["pro".to_owned(), "basic".to_owned()],
+                            recommended: None,
+                            multi: false,
+                        },
+                        BotItemDecision {
+                            question: "Alerts".to_owned(),
+                            options: vec!["slack".to_owned(), "email".to_owned()],
+                            recommended: None,
+                            multi: false,
+                        },
+                    ],
+                    close_note: None,
+                    snoozed_until_ms: FieldPatch::Unchanged,
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                2_000,
+            )
+            .unwrap();
+
+        // 1. question_event must point to the Commented event carrying the decisions,
+        //    not the decisionless Status event.
+        let commented_ev = asked
+            .events
+            .iter()
+            .find(|ev| ev.kind == BotItemEventKind::Commented && !ev.decisions.is_empty())
+            .expect("commented event with decisions");
+        let conn = Connection::open(&db_path).unwrap();
+        let stored_q_ev: Option<String> = conn
+            .query_row(
+                "SELECT question_event FROM items WHERE uid = ?1",
+                params![item.uid],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored_q_ev.as_deref(),
+            Some(commented_ev.id.to_string().as_str()),
+            "question_event must reference the Commented event holding decisions"
+        );
+        drop(conn);
+
+        // 2. Owner answers Q1 without skipping remaining -> bot stays asleep.
+        let step1 = store
+            .answer_item_with_options(
+                &item.uid,
+                None,
+                Some(0),
+                Some("0"),
+                None,
+                &owner,
+                3_000,
+                false,
+            )
+            .unwrap();
+        assert!(!step1.should_wake_bot);
+        assert_eq!(step1.item.status, BotItemStatus::NeedsYou);
+
+        // 3. Owner answers Q2 and clicks "Send anyway" (skip_remaining = true) ->
+        //    bot wakes with BOTH Q1 and Q2 answers intact.
+        let step2 = store
+            .answer_item_with_options(
+                &item.uid,
+                None,
+                Some(1),
+                Some("1"),
+                None,
+                &owner,
+                4_000,
+                true,
+            )
+            .unwrap();
+        assert!(step2.should_wake_bot);
+        assert_eq!(step2.item.status, BotItemStatus::Working);
+        assert_eq!(
+            step2.answer_summary, "Region → us-east\nTier → basic",
+            "skip_remaining wake summary must preserve previously submitted answers"
+        );
 
         fs::remove_dir_all(&dir).ok();
     }
