@@ -415,7 +415,11 @@ pub fn execute(state_dir: &Path, cwd: &Path, cmd: &ParsedCommand) -> Result<File
                     cmd.path
                 ));
             }
-            let wt = crate::set::resolve_worktree(&base_dir);
+            let wt = if cmd.worktree.is_some() {
+                crate::set::resolve_worktree(&base_dir)
+            } else {
+                crate::set::resolve_worktree(resolved.parent().unwrap_or(&resolved))
+            };
             let Ok(stripped) = resolved.strip_prefix(&wt) else {
                 return Err(format!(
                     "target path is outside worktree {}: {}",
@@ -721,6 +725,58 @@ mod tests {
         let open_cmd = parse(&[OsString::from("open"), OsString::from("hello.rs")]).unwrap();
         assert!(execute(&state_dir, &repo, &open_cmd).is_err());
         assert_eq!(fs::read(&queue_path).unwrap(), original);
+
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn execute_diff_resolves_target_worktree_for_absolute_path_outside_cwd() {
+        let tmp =
+            std::env::temp_dir().join(format!("krill-file-diff-abs-test-{}", std::process::id()));
+        fs::remove_dir_all(&tmp).ok();
+        let state_dir = tmp.join("state");
+        let caller_cwd = tmp.join("caller-cwd");
+        let target_repo = tmp.join("target-repo");
+        fs::create_dir_all(&caller_cwd).unwrap();
+        fs::create_dir_all(target_repo.join(".git")).unwrap();
+        fs::create_dir_all(target_repo.join("src")).unwrap();
+        let existing_file = target_repo.join("src/lib.rs");
+        fs::write(&existing_file, "pub fn ok() {}\n").unwrap();
+        let deleted_file = target_repo.join("src/removed.rs");
+
+        // Without --worktree, diff on an absolute path outside cwd resolves the target repo.
+        let diff_existing = parse(&[
+            OsString::from("diff"),
+            existing_file.as_os_str().to_os_string(),
+        ])
+        .unwrap();
+        let req1 = execute(&state_dir, &caller_cwd, &diff_existing).unwrap();
+        let canon_repo = fs::canonicalize(&target_repo).unwrap();
+        assert_eq!(req1.worktree, canon_repo);
+        assert_eq!(req1.relative_path, "src/lib.rs");
+
+        // Deleted file inside a separate repo also resolves to that repo's worktree.
+        let diff_deleted = parse(&[
+            OsString::from("diff"),
+            deleted_file.as_os_str().to_os_string(),
+            OsString::from("--staged"),
+        ])
+        .unwrap();
+        let req2 = execute(&state_dir, &caller_cwd, &diff_deleted).unwrap();
+        assert_eq!(req2.worktree, canon_repo);
+        assert_eq!(req2.relative_path, "src/removed.rs");
+        assert!(req2.staged);
+
+        // Explicit --worktree must still reject files outside that worktree.
+        let diff_wrong_wt = parse(&[
+            OsString::from("diff"),
+            existing_file.as_os_str().to_os_string(),
+            OsString::from("--worktree"),
+            caller_cwd.as_os_str().to_os_string(),
+        ])
+        .unwrap();
+        let err = execute(&state_dir, &caller_cwd, &diff_wrong_wt).unwrap_err();
+        assert!(err.contains("outside worktree"), "unexpected error: {err}");
 
         fs::remove_dir_all(&tmp).ok();
     }
