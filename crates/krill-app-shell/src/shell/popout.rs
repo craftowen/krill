@@ -887,6 +887,20 @@ fn open_settings_from_menu(
 pub(super) const ACCOUNTS_POLL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Shell {
+    /// Builds the handoff brief lazily from the live terminal screen at click time
+    /// so `StatusBarView::render` never snapshots stale pane text.
+    pub(super) fn build_handoff_payload(&self, sid: u64, target_agent: &str) -> String {
+        let text_body = self
+            .live
+            .values()
+            .find(|l| l.pane.session().is_some_and(|s| s.0 == sid))
+            .map(|l| screen_plain_text(&l.pane.shown()))
+            .unwrap_or_default();
+        format!(
+            "[KRILL SESSION HANDOFF]\nSource session: s{sid}\nTarget agent: {target_agent}\n--- Recent terminal context ---\n{text_body}\n--- End context ---\n"
+        )
+    }
+
     /// 현재 실행 중인 호스트·세션에 속하는 캐시 URL만 메뉴에 표시한다.
     /// 화면이 바뀌어도 다음 감지 결과가 올 때까지 직전 결과를 유지한다(버튼 깜빡임 방지).
     pub(super) fn detected_ports(
@@ -1472,13 +1486,8 @@ impl Shell {
             ("tasks", &orch_store.tasks.len().to_string()),
         ]);
         let orch_tooltip = format!("{} — {orch_full_label}", text::ORCH_MENU_TITLE.get());
-        let active_handoff_text = session.and_then(|sid| {
-            self.live
-                .values()
-                .find(|l| l.pane.session() == Some(sid))
-                .map(|l| (sid.0, screen_plain_text(&l.pane.shown())))
-        });
-        let orch_menu = ui::button_with_tooltip_when(tooltips_on,
+        let orch_menu = ui::button_with_tooltip_when(
+            tooltips_on,
             Button::new("status-orchestration-menu")
                 .icon(gpui_component::Icon::default().data(ui::icons::WORKFLOW_SVG))
                 .when(orch_counted, |b| b.label(orch_compact_label))
@@ -1491,230 +1500,244 @@ impl Shell {
             orch_tooltip,
         )
         .dropdown_menu_with_anchor(gpui::Anchor::BottomRight, {
-                let weak = cx.weak_entity();
-                let state_dir = state_dir.clone();
-                move |mut menu, window, _| {
-                    menu = fit_above_status_bar(menu, window)
-                        .min_w(px(300.).min((window.viewport_size().width - ui::SPACE_4 * 2.).max(ui::SPACE_4)))
+            let weak = cx.weak_entity();
+            let state_dir = state_dir.clone();
+            move |mut menu, window, cx| {
+                menu =
+                    fit_above_status_bar(menu, window)
+                        .min_w(px(300.).min(
+                            (window.viewport_size().width - ui::SPACE_4 * 2.).max(ui::SPACE_4),
+                        ))
                         .label(text::ORCH_MENU_TITLE.get());
-                    // OWE-652: Run이 하나도 없으면 빈 상태 안내를 보인다.
-                    if !orch_has_content(&orch_store) {
-                        menu = menu.item(PopupMenuItem::new(text::ORCH_EMPTY.get()).disabled(true));
-                    }
-                    for task in orch_store.tasks.iter().take(6) {
-                        // OWE-883: 내부 영문 상태·`{:?}` 대신 카탈로그 표시 이름과 의존 목록을 보인다.
-                        let row = krill_app_core::settings::orchestration_task_line(
-                            &task.run_id,
-                            &task.id,
-                            &task.title,
-                            task.status,
-                            &task.deps,
-                        );
-                        menu = menu.item(PopupMenuItem::new(row).disabled(true));
-                    }
-                    let pending_questions: Vec<_> = orch_store
-                        .messages
-                        .iter()
-                        .filter(|msg| {
-                            msg.msg_type == krill_proto::orchestration::MessageType::Question
-                                && !msg.acked
-                        })
-                        .take(3)
-                        .collect();
-                    if !pending_questions.is_empty() {
-                        menu = menu.separator().label(text::PENDING_QUESTIONS.get());
-                        for (idx, question) in pending_questions.into_iter().enumerate() {
-                            let question_id = question.id.clone();
-                            let summary = question.summary.clone();
-                            let dir = state_dir.clone();
-                            let weak = weak.clone();
-                            menu = menu.item(PopupMenuItem::element(move |_, _| {
-                                let mut row = div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().flex_1().min_w_0().text_size(ui::TEXT_SM).truncate().child(summary.clone()));
-                                for (answer, label) in [
-                                    ("yes", text::QUESTION_YES.get()),
-                                    ("no", text::QUESTION_NO.get()),
-                                ] {
-                                    let button_id = format!("orch-question-{answer}-{idx}");
-                                    let qid = question_id.clone();
-                                    let dir = dir.clone();
-                                    let weak = weak.clone();
-                                    row = row.child(
-                                        Button::new(gpui::ElementId::Name(button_id.clone().into()))
-                                            .label(label)
-                                            .debug_selector(move || button_id.clone())
-                                            .ghost()
-                                            .xsmall()
-                                            .on_click(move |_, _, cx| {
-                                                // AS-22: 파일 잠금+쓰기를 UI 스레드에서 하지 않는다.
-                                                weak.update(cx, |_, cx| {
-                                                    Shell::answer_question(
-                                                        dir.clone(),
-                                                        qid.clone(),
-                                                        answer,
-                                                        cx,
-                                                    );
-                                                })
-                                                .ok();
-                                            }),
-                                    );
-                                }
-                                row
-                            }));
-                        }
-                    }
-                    let workers = unreleased_workers(&orch_store);
-                    if !workers.is_empty() {
-                        menu = menu.separator().label(text::WORKERS.get());
-                        for (idx, dispatch) in workers.into_iter().enumerate() {
-                            let can_release = dispatch.validate_release().is_ok();
-                            let did = dispatch.id.clone();
-                            let label = format!(
-                                "{} ({})",
-                                dispatch.worker_name,
-                                dispatch.status.as_str()
-                            );
-                            let dir = state_dir.clone();
-                            let weak = weak.clone();
-                            menu = menu.item(PopupMenuItem::element(move |_, _| {
-                                let button_id = format!("orch-worker-release-{idx}");
-                                let did = did.clone();
+                // OWE-652: Run이 하나도 없으면 빈 상태 안내를 보인다.
+                if !orch_has_content(&orch_store) {
+                    menu = menu.item(PopupMenuItem::new(text::ORCH_EMPTY.get()).disabled(true));
+                }
+                for task in orch_store.tasks.iter().take(6) {
+                    // OWE-883: 내부 영문 상태·`{:?}` 대신 카탈로그 표시 이름과 의존 목록을 보인다.
+                    let row = krill_app_core::settings::orchestration_task_line(
+                        &task.run_id,
+                        &task.id,
+                        &task.title,
+                        task.status,
+                        &task.deps,
+                    );
+                    menu = menu.item(PopupMenuItem::new(row).disabled(true));
+                }
+                let pending_questions: Vec<_> = orch_store
+                    .messages
+                    .iter()
+                    .filter(|msg| {
+                        msg.msg_type == krill_proto::orchestration::MessageType::Question
+                            && !msg.acked
+                    })
+                    .take(3)
+                    .collect();
+                if !pending_questions.is_empty() {
+                    menu = menu.separator().label(text::PENDING_QUESTIONS.get());
+                    for (idx, question) in pending_questions.into_iter().enumerate() {
+                        let question_id = question.id.clone();
+                        let summary = question.summary.clone();
+                        let dir = state_dir.clone();
+                        let weak = weak.clone();
+                        menu = menu.item(PopupMenuItem::element(move |_, _| {
+                            let mut row = div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(ui::TEXT_SM)
+                                        .truncate()
+                                        .child(summary.clone()),
+                                );
+                            for (answer, label) in [
+                                ("yes", text::QUESTION_YES.get()),
+                                ("no", text::QUESTION_NO.get()),
+                            ] {
+                                let button_id = format!("orch-question-{answer}-{idx}");
+                                let qid = question_id.clone();
                                 let dir = dir.clone();
                                 let weak = weak.clone();
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().flex_1().min_w_0().text_size(ui::TEXT_SM).truncate().child(label.clone()))
-                                    .child(
-                                        Button::new(gpui::ElementId::Name(button_id.clone().into()))
-                                            .label(text::WORKER_RELEASE.get())
-                                            .disabled(!can_release)
-                                            .debug_selector(move || button_id.clone())
-                                            .ghost()
-                                            .xsmall()
-                                            .on_click(move |_, _, cx| {
-                                                // R2: Released를 먼저 저장하지 않는다. 아카이빙→Close 검증→
-                                                // Released 순서가 실패하면 상태는 그대로 두고 오류를 알린다.
-                                                weak.update(cx, |this, cx| {
-                                                    this.release_worker(did.clone(), dir.clone(), cx);
-                                                })
-                                                .ok();
-                                            }),
-                                    )
-                            }));
-                        }
-                    }
-                    let pending_gates: Vec<_> = orch_store
-                        .gates
-                        .iter()
-                        .filter(|g| g.status == krill_proto::orchestration::GateStatus::Pending)
-                        .cloned()
-                        .collect();
-                    if !pending_gates.is_empty() {
-                        menu = menu.separator();
-                        for gate in pending_gates {
-                            let approve_label = text::ORCH_GATE_APPROVE
-                                .format(&[("id", &gate.id), ("summary", &gate.question)]);
-                            let reject_label = text::ORCH_GATE_REJECT
-                                .format(&[("id", &gate.id), ("summary", &gate.question)]);
-                            let gate_id_ok = gate.id.clone();
-                            let dir_ok = state_dir.clone();
-                            let weak_ok = weak.clone();
-                            menu = menu.item(PopupMenuItem::new(approve_label).on_click(
-                                move |_, _, cx| {
-                                    // AS-22: 파일 잠금+쓰기를 UI 스레드에서 하지 않는다.
-                                    weak_ok
-                                        .update(cx, |_, cx| {
-                                            Shell::resolve_gate(
-                                                dir_ok.clone(),
-                                                gate_id_ok.clone(),
-                                                "approve",
-                                                cx,
-                                            );
-                                        })
-                                        .ok();
-                                },
-                            ));
-                            let gate_id_no = gate.id;
-                            let dir_no = state_dir.clone();
-                            let weak_no = weak.clone();
-                            menu = menu.item(PopupMenuItem::new(reject_label).on_click(
-                                move |_, _, cx| {
-                                    // AS-22: 파일 잠금+쓰기를 UI 스레드에서 하지 않는다.
-                                    weak_no
-                                        .update(cx, |_, cx| {
-                                            Shell::resolve_gate(
-                                                dir_no.clone(),
-                                                gate_id_no.clone(),
-                                                "reject",
-                                                cx,
-                                            );
-                                        })
-                                        .ok();
-                                },
-                            ));
-                        }
-                    }
-                    if let Some((sid, ref text_body)) = active_handoff_text {
-                        let body_codex = format!(
-                            "[KRILL SESSION HANDOFF]\nSource session: s{sid}\nTarget agent: codex\n--- Recent terminal context ---\n{text_body}\n--- End context ---\n"
-                        );
-                        let body_claude = format!(
-                            "[KRILL SESSION HANDOFF]\nSource session: s{sid}\nTarget agent: claude\n--- Recent terminal context ---\n{text_body}\n--- End context ---\n"
-                        );
-                        let weak_codex = weak.clone();
-                        let weak_claude = weak.clone();
-                        menu = menu
-                            .separator()
-                            .item(
-                                PopupMenuItem::new(text::ORCH_HANDOFF_CODEX.get())
-                                    .icon(ui::icons::agent_menu_icon("codex"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            body_codex.clone(),
-                                        ));
-                                        weak_codex
-                                            .update(cx, |this, cx| {
-                                                this.spawn_handoff_agent(
-                                                    "codex",
-                                                    body_codex.clone(),
+                                row = row.child(
+                                    Button::new(gpui::ElementId::Name(button_id.clone().into()))
+                                        .label(label)
+                                        .debug_selector(move || button_id.clone())
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(move |_, _, cx| {
+                                            // AS-22: 파일 잠금+쓰기를 UI 스레드에서 하지 않는다.
+                                            weak.update(cx, |_, cx| {
+                                                Shell::answer_question(
+                                                    dir.clone(),
+                                                    qid.clone(),
+                                                    answer,
                                                     cx,
                                                 );
                                             })
                                             .ok();
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new(text::ORCH_HANDOFF_CLAUDE.get())
-                                    .icon(ui::icons::agent_menu_icon("claude"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            body_claude.clone(),
-                                        ));
-                                        weak_claude
-                                            .update(cx, |this, cx| {
-                                                this.spawn_handoff_agent(
-                                                    "claude",
-                                                    body_claude.clone(),
-                                                    cx,
-                                                );
-                                            })
-                                            .ok();
-                                    }),
-                            );
+                                        }),
+                                );
+                            }
+                            row
+                        }));
                     }
-                    menu
                 }
-            })
-            .on_open_change(track_menu_open(cx.weak_entity()));
+                let workers = unreleased_workers(&orch_store);
+                if !workers.is_empty() {
+                    menu = menu.separator().label(text::WORKERS.get());
+                    for (idx, dispatch) in workers.into_iter().enumerate() {
+                        let can_release = dispatch.validate_release().is_ok();
+                        let did = dispatch.id.clone();
+                        let label =
+                            format!("{} ({})", dispatch.worker_name, dispatch.status.as_str());
+                        let dir = state_dir.clone();
+                        let weak = weak.clone();
+                        menu = menu.item(PopupMenuItem::element(move |_, _| {
+                            let button_id = format!("orch-worker-release-{idx}");
+                            let did = did.clone();
+                            let dir = dir.clone();
+                            let weak = weak.clone();
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(ui::TEXT_SM)
+                                        .truncate()
+                                        .child(label.clone()),
+                                )
+                                .child(
+                                    Button::new(gpui::ElementId::Name(button_id.clone().into()))
+                                        .label(text::WORKER_RELEASE.get())
+                                        .disabled(!can_release)
+                                        .debug_selector(move || button_id.clone())
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(move |_, _, cx| {
+                                            // R2: Released를 먼저 저장하지 않는다. 아카이빙→Close 검증→
+                                            // Released 순서가 실패하면 상태는 그대로 두고 오류를 알린다.
+                                            weak.update(cx, |this, cx| {
+                                                this.release_worker(did.clone(), dir.clone(), cx);
+                                            })
+                                            .ok();
+                                        }),
+                                )
+                        }));
+                    }
+                }
+                let pending_gates: Vec<_> = orch_store
+                    .gates
+                    .iter()
+                    .filter(|g| g.status == krill_proto::orchestration::GateStatus::Pending)
+                    .cloned()
+                    .collect();
+                if !pending_gates.is_empty() {
+                    menu = menu.separator();
+                    for gate in pending_gates {
+                        let approve_label = text::ORCH_GATE_APPROVE
+                            .format(&[("id", &gate.id), ("summary", &gate.question)]);
+                        let reject_label = text::ORCH_GATE_REJECT
+                            .format(&[("id", &gate.id), ("summary", &gate.question)]);
+                        let gate_id_ok = gate.id.clone();
+                        let dir_ok = state_dir.clone();
+                        let weak_ok = weak.clone();
+                        menu = menu.item(PopupMenuItem::new(approve_label).on_click(
+                            move |_, _, cx| {
+                                // AS-22: 파일 잠금+쓰기를 UI 스레드에서 하지 않는다.
+                                weak_ok
+                                    .update(cx, |_, cx| {
+                                        Shell::resolve_gate(
+                                            dir_ok.clone(),
+                                            gate_id_ok.clone(),
+                                            "approve",
+                                            cx,
+                                        );
+                                    })
+                                    .ok();
+                            },
+                        ));
+                        let gate_id_no = gate.id;
+                        let dir_no = state_dir.clone();
+                        let weak_no = weak.clone();
+                        menu = menu.item(PopupMenuItem::new(reject_label).on_click(
+                            move |_, _, cx| {
+                                // AS-22: 파일 잠금+쓰기를 UI 스레드에서 하지 않는다.
+                                weak_no
+                                    .update(cx, |_, cx| {
+                                        Shell::resolve_gate(
+                                            dir_no.clone(),
+                                            gate_id_no.clone(),
+                                            "reject",
+                                            cx,
+                                        );
+                                    })
+                                    .ok();
+                            },
+                        ));
+                    }
+                }
+                let handoff_sid = weak
+                    .read_with(cx, |this, _| {
+                        this.layout
+                            .focused()
+                            .and_then(|p| this.layout.session(p))
+                            .filter(|sid| {
+                                this.live.values().any(|l| l.pane.session() == Some(*sid))
+                            })
+                            .map(|sid| sid.0)
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(sid) = handoff_sid {
+                    let weak_codex = weak.clone();
+                    let weak_claude = weak.clone();
+                    menu = menu
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(text::ORCH_HANDOFF_CODEX.get())
+                                .icon(ui::icons::agent_menu_icon("codex"))
+                                .on_click(move |_, _, cx| {
+                                    weak_codex
+                                        .update(cx, |this, cx| {
+                                            let body = this.build_handoff_payload(sid, "codex");
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                body.clone(),
+                                            ));
+                                            this.spawn_handoff_agent("codex", body, cx);
+                                        })
+                                        .ok();
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(text::ORCH_HANDOFF_CLAUDE.get())
+                                .icon(ui::icons::agent_menu_icon("claude"))
+                                .on_click(move |_, _, cx| {
+                                    weak_claude
+                                        .update(cx, |this, cx| {
+                                            let body = this.build_handoff_payload(sid, "claude");
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                body.clone(),
+                                            ));
+                                            this.spawn_handoff_agent("claude", body, cx);
+                                        })
+                                        .ok();
+                                }),
+                        );
+                }
+                menu
+            }
+        })
+        .on_open_change(track_menu_open(cx.weak_entity()));
         let detected_ports = self.detected_ports();
         let ports_weak = cx.weak_entity();
         let ports_shown = !detected_ports.is_empty();
