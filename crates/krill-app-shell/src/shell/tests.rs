@@ -15719,3 +15719,122 @@ fn narrowed_sidebar_column_clips_titlebar_overflow(cx: &mut TestAppContext) {
         );
     }
 }
+
+#[gpui::test]
+fn voice_floating_pill_renders_at_bottom_center_and_ignores_held_shortcut_and_cancels_on_escape(
+    cx: &mut TestAppContext,
+) {
+    use super::voice::{VoiceComposerTarget, VoiceFinishKind, VoicePhase};
+    use krill_app_core::hosts::HostId;
+    use krill_app_core::platform::audio::AudioLevelHandle;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let (view, cx) = open(cx, state_path("voice-floating-pill"));
+    let target = VoiceComposerTarget::Chat((HostId::Local, SessionId(901)));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let level = AudioLevelHandle::new();
+    level.set(0.75);
+
+    // 1. Entering Starting phase immediately renders the bottom-center floating pill.
+    view.update(cx, |s, cx| {
+        s.voice.shortcut = "Alt+Shift+Space".into();
+        s.voice.shortcut_loaded = true;
+        s.voice.step_level_smoothing(level.get());
+        assert!((s.voice.smoothed_level - 0.75).abs() < 1e-5);
+        s.voice.step_level_smoothing(0.0);
+        assert!(
+            (s.voice.smoothed_level - 0.525).abs() < 1e-5,
+            "Pipito decay should be 0.7 * prev + 0.3 * raw"
+        );
+        s.voice.phase = VoicePhase::Starting {
+            session_id: 1,
+            target: target.clone(),
+            started_at: Instant::now(),
+            level: level.clone(),
+            aborted: Arc::clone(&aborted),
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let pill_bounds = cx
+        .debug_bounds("composer-voice-recording")
+        .expect("floating recording pill should render immediately");
+    assert!(
+        cx.debug_bounds("composer-voice-cancel").is_some(),
+        "floating pill must include cancel button"
+    );
+    assert!(
+        cx.debug_bounds("composer-voice-stop").is_some(),
+        "floating pill must include stop button"
+    );
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let pill_center_x = f32::from(pill_bounds.center().x);
+    let viewport_center_x = f32::from(viewport.width) * 0.5;
+    assert!(
+        (pill_center_x - viewport_center_x).abs() <= 4.0,
+        "floating pill must be horizontally centered (pill={pill_center_x}, viewport={viewport_center_x})"
+    );
+    assert!(
+        f32::from(pill_bounds.bottom()) > f32::from(viewport.height) * 0.75,
+        "floating pill must sit near the bottom of the window"
+    );
+
+    // 2. Held shortcut repeat (is_held=true) must be swallowed without stopping recording.
+    let held_handled = cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let ev = gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("alt-shift-space").unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            };
+            s.handle_voice_shortcut(&ev, window, cx)
+        })
+    });
+    assert!(held_handled, "held voice shortcut must return true");
+    assert!(
+        !aborted.load(Ordering::Acquire),
+        "held shortcut repeat must not abort active recording"
+    );
+    view.read_with(cx, |s, _| {
+        assert!(matches!(s.voice.phase, VoicePhase::Starting { .. }));
+    });
+
+    // 3. Pressing Escape cancels active dictation and flashes Finished(Cancel).
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        aborted.load(Ordering::Acquire),
+        "Escape must mark Starting recorder aborted"
+    );
+    view.read_with(cx, |s, _| {
+        assert!(matches!(
+            s.voice.phase,
+            VoicePhase::Finished {
+                kind: VoiceFinishKind::Cancel,
+                ..
+            }
+        ));
+    });
+    assert!(
+        cx.debug_bounds("composer-voice-finished").is_some(),
+        "cancel flash pill should render"
+    );
+
+    // 4. Transcribing phase renders composer-voice-transcribing in floating pill.
+    view.update(cx, |s, cx| {
+        s.voice.flash_task = None;
+        s.voice.phase = VoicePhase::Transcribing {
+            session_id: 2,
+            target: target.clone(),
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("composer-voice-transcribing").is_some(),
+        "floating transcribing pill should render"
+    );
+    assert!(cx.debug_bounds("composer-voice-recording").is_none());
+}

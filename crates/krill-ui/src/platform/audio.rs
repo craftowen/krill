@@ -4,6 +4,109 @@
 //! - Windows: `winmm` `waveIn*` (16kHz, 1ch, s16le, `CALLBACK_EVENT`)
 //! - Linux: `pw-record` / `arecord` 자식 프로세스(오디오 하드웨어 없는 CI에서도 깨끗이 컴파일)
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// 실시간 마이크 입력 레벨(0.0..=1.0)을 락 없이 공유 읽기하는 핸들.
+#[derive(Clone, Debug)]
+pub struct AudioLevelHandle {
+    bits: Arc<AtomicU32>,
+}
+
+impl Default for AudioLevelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioLevelHandle {
+    /// 초기값 0.0으로 새 공유 레벨 핸들을 만든다.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+        }
+    }
+
+    /// 최근 측정된 정규화 마이크 레벨(0.0..=1.0)을 읽는다.
+    #[must_use]
+    pub fn get(&self) -> f32 {
+        let v = f32::from_bits(self.bits.load(Ordering::Relaxed));
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// 정규화 마이크 레벨(0.0..=1.0)을 기록한다.
+    pub fn set(&self, level: f32) {
+        let clamped = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// 내부 `Arc<AtomicU32>` 핸들을 반환한다.
+    #[must_use]
+    pub fn as_atomic(&self) -> &Arc<AtomicU32> {
+        &self.bits
+    }
+}
+
+/// Pipito 오버레이와 동일한 dB 스케일(`((20 * log10(rms) + 50) / 38).clamp(0, 1)`)로
+/// 정규화 RMS(0.0..=1.0)를 미터 레벨로 변환한다.
+#[must_use]
+pub fn rms_to_pipito_level(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 1e-6 {
+        return 0.0;
+    }
+    ((20.0 * rms.log10() + 50.0) / 38.0).clamp(0.0, 1.0)
+}
+
+/// s16le 바이트 버퍼의 실시간 마이크 레벨(0.0..=1.0)을 계산한다.
+#[must_use]
+pub fn pcm_s16le_level(pcm_bytes: &[u8]) -> f32 {
+    let chunks = pcm_bytes.as_chunks::<2>().0;
+    if chunks.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for &[lo, hi] in chunks {
+        let sample = f64::from(i16::from_le_bytes([lo, hi])) / 32_768.0;
+        sum_sq += sample * sample;
+    }
+    let count = f64::from(u32::try_from(chunks.len()).unwrap_or(u32::MAX));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "normalized RMS is bounded in 0.0..=1.0"
+    )]
+    let rms = (sum_sq / count).sqrt() as f32;
+    rms_to_pipito_level(rms)
+}
+
+/// 16-bit PCM 샘플 슬라이스의 실시간 마이크 레벨(0.0..=1.0)을 계산한다.
+#[must_use]
+pub fn pcm_i16_level(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for &sample in samples {
+        let s = f64::from(sample) / 32_768.0;
+        sum_sq += s * s;
+    }
+    let count = f64::from(u32::try_from(samples.len()).unwrap_or(u32::MAX));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "normalized RMS is bounded in 0.0..=1.0"
+    )]
+    let rms = (sum_sq / count).sqrt() as f32;
+    rms_to_pipito_level(rms)
+}
+
 /// 16kHz 모노 16-bit PCM 샘플 슬라이스를 표준 44바이트 RIFF/WAVE 바이트로 감싼다.
 #[must_use]
 pub fn encode_wav_16k_mono(samples: &[i16]) -> Vec<u8> {
@@ -62,14 +165,14 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::encode_wav_16k_mono;
+    use super::{AudioLevelHandle, encode_wav_16k_mono, pcm_s16le_level};
 
     const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
     const K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
     const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
-    const BUFFER_COUNT: usize = 3;
-    /// 100ms @ 16kHz mono 16-bit = 3,200 bytes.
-    const BUFFER_BYTES: u32 = 3_200;
+    const BUFFER_COUNT: usize = 6;
+    /// 20ms @ 16kHz mono 16-bit = 640 bytes.
+    const BUFFER_BYTES: u32 = 640;
     /// 최대 녹음 샘플 수(약 120초).
     const MAX_SAMPLES: usize = 16_000 * 120;
 
@@ -142,6 +245,7 @@ mod imp {
     struct CaptureState {
         samples: Mutex<Vec<i16>>,
         running: AtomicBool,
+        level: AudioLevelHandle,
     }
 
     extern "C" fn input_callback(
@@ -166,6 +270,7 @@ mod imp {
                 let bytes = unsafe {
                     std::slice::from_raw_parts(buf.audio_data as *const u8, sample_count * 2)
                 };
+                state.level.set(pcm_s16le_level(bytes));
                 let mut guard = state
                     .samples
                     .lock()
@@ -201,6 +306,10 @@ mod imp {
 
     impl AudioRecorder {
         pub fn start() -> Result<Self, String> {
+            Self::start_with_level(AudioLevelHandle::new())
+        }
+
+        pub fn start_with_level(level: AudioLevelHandle) -> Result<Self, String> {
             let fmt = AudioStreamBasicDescription {
                 sample_rate: 16_000.0,
                 format_id: K_AUDIO_FORMAT_LINEAR_PCM,
@@ -215,6 +324,7 @@ mod imp {
             let state = Arc::new(CaptureState {
                 samples: Mutex::new(Vec::with_capacity(16_000 * 4)),
                 running: AtomicBool::new(true),
+                level,
             });
             let state_ptr = Arc::as_ptr(&state);
             let mut queue: AudioQueueRef = ptr::null_mut();
@@ -275,6 +385,16 @@ mod imp {
             })
         }
 
+        #[must_use]
+        pub fn level(&self) -> f32 {
+            self.owner.level.get()
+        }
+
+        #[must_use]
+        pub fn level_handle(&self) -> AudioLevelHandle {
+            self.owner.level.clone()
+        }
+
         fn teardown(&mut self) {
             if !self.queue.is_null() {
                 self.owner.running.store(false, Ordering::Release);
@@ -284,6 +404,7 @@ mod imp {
                 let _ = unsafe { AudioQueueDispose(self.queue, 1) };
                 self.queue = ptr::null_mut();
             }
+            self.owner.level.set(0.0);
             let _ = self.state;
         }
 
@@ -320,14 +441,15 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use super::wrap_s16le_wav_16k_mono;
+    use super::{AudioLevelHandle, pcm_s16le_level, wrap_s16le_wav_16k_mono};
 
     const WAVE_MAPPER: u32 = u32::MAX;
     const WAVE_FORMAT_PCM: u16 = 1;
     const CALLBACK_EVENT: u32 = 0x0005_0000;
     const WHDR_DONE: u32 = 0x0000_0001;
-    const BUFFER_COUNT: usize = 3;
-    const BUFFER_BYTES: usize = 3_200;
+    const BUFFER_COUNT: usize = 6;
+    /// 20ms @ 16kHz mono 16-bit = 640 bytes.
+    const BUFFER_BYTES: usize = 640;
     const MAX_PCM_BYTES: usize = 16_000 * 2 * 120;
 
     type HWaveIn = *mut c_void;
@@ -379,6 +501,7 @@ mod imp {
     pub struct AudioRecorder {
         stop_flag: Arc<AtomicBool>,
         pcm: Arc<Mutex<Vec<u8>>>,
+        level: AudioLevelHandle,
         worker: Option<thread::JoinHandle<()>>,
     }
 
@@ -390,16 +513,21 @@ mod imp {
 
     impl AudioRecorder {
         pub fn start() -> Result<Self, String> {
+            Self::start_with_level(AudioLevelHandle::new())
+        }
+
+        pub fn start_with_level(level: AudioLevelHandle) -> Result<Self, String> {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let pcm = Arc::new(Mutex::new(Vec::with_capacity(16_000 * 8)));
             let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
             let stop_bg = Arc::clone(&stop_flag);
             let pcm_bg = Arc::clone(&pcm);
+            let level_bg = level.clone();
 
             let worker = thread::Builder::new()
                 .name("krill-win-audio".to_owned())
                 .spawn(move || {
-                    run_winmm_capture(&stop_bg, &pcm_bg, &tx);
+                    run_winmm_capture(&stop_bg, &pcm_bg, &level_bg, &tx);
                 })
                 .map_err(|e| format!("Audio thread start failed: {e}"))?;
 
@@ -407,6 +535,7 @@ mod imp {
                 Ok(Ok(())) => Ok(Self {
                     stop_flag,
                     pcm,
+                    level,
                     worker: Some(worker),
                 }),
                 Ok(Err(msg)) => {
@@ -420,11 +549,22 @@ mod imp {
             }
         }
 
+        #[must_use]
+        pub fn level(&self) -> f32 {
+            self.level.get()
+        }
+
+        #[must_use]
+        pub fn level_handle(&self) -> AudioLevelHandle {
+            self.level.clone()
+        }
+
         pub fn stop(mut self) -> Result<Vec<u8>, String> {
             self.stop_flag.store(true, Ordering::Release);
             if let Some(handle) = self.worker.take() {
                 handle.join().ok();
             }
+            self.level.set(0.0);
             let guard = self
                 .pcm
                 .lock()
@@ -440,6 +580,7 @@ mod imp {
             if let Some(handle) = self.worker.take() {
                 handle.join().ok();
             }
+            self.level.set(0.0);
         }
     }
 
@@ -449,12 +590,14 @@ mod imp {
             if let Some(handle) = self.worker.take() {
                 handle.join().ok();
             }
+            self.level.set(0.0);
         }
     }
 
     fn run_winmm_capture(
         stop_flag: &AtomicBool,
         pcm: &Mutex<Vec<u8>>,
+        level: &AudioLevelHandle,
         ready: &std::sync::mpsc::Sender<Result<(), String>>,
     ) {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -507,7 +650,7 @@ mod imp {
             .iter_mut()
             .map(|b| WaveHdr {
                 lp_data: b.as_mut_ptr(),
-                dw_buffer_length: u32::try_from(BUFFER_BYTES).unwrap_or(3200),
+                dw_buffer_length: u32::try_from(BUFFER_BYTES).unwrap_or(640),
                 dw_bytes_recorded: 0,
                 dw_user: 0,
                 dw_flags: 0,
@@ -547,14 +690,15 @@ mod imp {
         ready.send(Ok(())).ok();
 
         while !stop_flag.load(Ordering::Acquire) {
-            // SAFETY: 최대 50ms 대기하며 완료된 버퍼를 수거한다.
-            let _ = unsafe { WaitForSingleObject(event, 50) };
+            // SAFETY: 최대 20ms 대기하며 완료된 버퍼를 수거한다.
+            let _ = unsafe { WaitForSingleObject(event, 20) };
             for (hdr, buf) in hdrs.iter_mut().zip(raw_bufs.iter()) {
                 if hdr.dw_flags & WHDR_DONE != 0 {
                     let recorded = (hdr.dw_bytes_recorded as usize).min(buf.len());
                     if recorded > 0
                         && let Some(slice) = buf.get(..recorded)
                     {
+                        level.set(pcm_s16le_level(slice));
                         let mut guard = pcm
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -608,13 +752,14 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use super::wrap_s16le_wav_16k_mono;
+    use super::{AudioLevelHandle, pcm_s16le_level, wrap_s16le_wav_16k_mono};
 
     const MAX_PCM_BYTES: usize = 16_000 * 2 * 120;
 
     pub struct AudioRecorder {
         child: Option<Child>,
         pcm: Arc<Mutex<Vec<u8>>>,
+        level: AudioLevelHandle,
         reader: Option<thread::JoinHandle<()>>,
     }
 
@@ -626,6 +771,10 @@ mod imp {
 
     impl AudioRecorder {
         pub fn start() -> Result<Self, String> {
+            Self::start_with_level(AudioLevelHandle::new())
+        }
+
+        pub fn start_with_level(level: AudioLevelHandle) -> Result<Self, String> {
             let mut child = spawn_linux_recorder()?;
             let stdout = child
                 .stdout
@@ -633,15 +782,19 @@ mod imp {
                 .ok_or_else(|| "Audio capture stdout unavailable".to_owned())?;
             let pcm = Arc::new(Mutex::new(Vec::with_capacity(16_000 * 8)));
             let pcm_bg = Arc::clone(&pcm);
+            let level_bg = level.clone();
             let reader = thread::Builder::new()
                 .name("krill-linux-audio".to_owned())
                 .spawn(move || {
                     let mut out = stdout;
-                    let mut buf = [0u8; 4096];
+                    let mut buf = [0u8; 640];
                     loop {
                         match out.read(&mut buf) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
+                                if let Some(slice) = buf.get(..n) {
+                                    level_bg.set(pcm_s16le_level(slice));
+                                }
                                 let mut guard = pcm_bg
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -660,8 +813,19 @@ mod imp {
             Ok(Self {
                 child: Some(child),
                 pcm,
+                level,
                 reader: Some(reader),
             })
+        }
+
+        #[must_use]
+        pub fn level(&self) -> f32 {
+            self.level.get()
+        }
+
+        #[must_use]
+        pub fn level_handle(&self) -> AudioLevelHandle {
+            self.level.clone()
         }
 
         pub fn stop(mut self) -> Result<Vec<u8>, String> {
@@ -688,6 +852,7 @@ mod imp {
             if let Some(reader) = self.reader.take() {
                 reader.join().ok();
             }
+            self.level.set(0.0);
         }
     }
 
@@ -754,5 +919,38 @@ mod tests {
         let wav = wrap_s16le_wav_16k_mono(&[1, 2, 3, 4, 5]);
         assert_eq!(wav.len(), 44 + 4);
         assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 4);
+    }
+
+    #[test]
+    fn pipito_level_scale_matches_db_curve_and_clamps() {
+        assert!(rms_to_pipito_level(0.0).abs() < 1e-6);
+        assert!(rms_to_pipito_level(f32::NAN).abs() < 1e-6);
+        assert!(pcm_i16_level(&[]).abs() < 1e-6);
+        assert!(pcm_i16_level(&[0; 320]).abs() < 1e-6);
+        // rms = 0.1 -> -20 dB -> (-20 + 50) / 38 = 30 / 38
+        let expected = ((20.0 * 0.1_f32.log10() + 50.0) / 38.0).clamp(0.0, 1.0);
+        assert!((rms_to_pipito_level(0.1) - expected).abs() < 1e-5);
+        // Full-scale square wave clamps at 1.0
+        assert!((pcm_i16_level(&[i16::MAX; 16]) - 1.0).abs() < 1e-6);
+        let bytes: Vec<u8> = [3_277_i16; 32]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        assert!((pcm_s16le_level(&bytes) - expected).abs() < 0.01);
+    }
+
+    #[test]
+    fn audio_level_handle_reads_writes_and_clamps() {
+        let handle = AudioLevelHandle::new();
+        assert!(handle.get().abs() < 1e-6);
+        let shared = handle.clone();
+        handle.set(0.65);
+        assert!((shared.get() - 0.65).abs() < 1e-6);
+        handle.set(2.5);
+        assert!((shared.get() - 1.0).abs() < 1e-6);
+        handle.set(-0.5);
+        assert!(shared.get().abs() < 1e-6);
+        handle.set(f32::NAN);
+        assert!(shared.get().abs() < 1e-6);
     }
 }
