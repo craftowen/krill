@@ -294,7 +294,13 @@ impl WorkspaceSearch {
     }
 
     pub fn collapse_all(&mut self) {
-        if self.collapsed_files.len() == self.result.files.len() {
+        let all_collapsed = !self.result.files.is_empty()
+            && self
+                .result
+                .files
+                .iter()
+                .all(|file| self.collapsed_files.contains(&file.relative_path));
+        if all_collapsed {
             self.collapsed_files.clear();
         } else {
             for file in &self.result.files {
@@ -305,6 +311,15 @@ impl WorkspaceSearch {
     }
 
     pub(crate) fn rebuild_rows(&mut self) {
+        let prev_selection = self.selected_row.and_then(|ix| match self.rows.get(ix) {
+            Some(SearchRow::FileHeader { file_idx, .. }) => Some((*file_idx, None)),
+            Some(SearchRow::Match {
+                file_idx,
+                match_idx,
+                ..
+            }) => Some((*file_idx, Some(*match_idx))),
+            None => None,
+        });
         self.rows.clear();
         for (file_idx, file) in self.result.files.iter().enumerate() {
             let collapsed = self.collapsed_files.contains(&file.relative_path);
@@ -330,6 +345,28 @@ impl WorkspaceSearch {
                 }
             }
         }
+        self.selected_row = prev_selection.and_then(|(target_file, target_match)| {
+            if let Some(target_match) = target_match
+                && let Some(ix) = self.rows.iter().position(|row| {
+                    matches!(
+                        row,
+                        SearchRow::Match {
+                            file_idx,
+                            match_idx,
+                            ..
+                        } if *file_idx == target_file && *match_idx == target_match
+                    )
+                })
+            {
+                return Some(ix);
+            }
+            self.rows.iter().position(|row| {
+                matches!(
+                    row,
+                    SearchRow::FileHeader { file_idx, .. } if *file_idx == target_file
+                )
+            })
+        });
     }
 }
 
@@ -2564,6 +2601,72 @@ mod performance_tests {
             "glob matching took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn collapse_all_handles_stale_entries_and_preserves_selected_row() {
+        let mut search = WorkspaceSearch::new(PathBuf::from("/repo"));
+        let hit = |line| SearchMatch {
+            line,
+            column: 1,
+            match_length: 4,
+            line_content: format!("line {line}"),
+        };
+        search.result = SearchResult {
+            files: vec![
+                SearchFileResult {
+                    path: PathBuf::from("/repo/src/a.rs"),
+                    relative_path: "src/a.rs".into(),
+                    matches: vec![hit(1), hit(2)],
+                },
+                SearchFileResult {
+                    path: PathBuf::from("/repo/src/b.rs"),
+                    relative_path: "src/b.rs".into(),
+                    matches: vec![hit(10), hit(20)],
+                },
+            ],
+            total_matches: 4,
+            truncated: false,
+        };
+        search.rebuild_rows();
+        assert_eq!(search.rows.len(), 6);
+
+        // Select the 2nd match of src/b.rs (row 5).
+        search.selected_row = Some(5);
+
+        // Collapsing src/a.rs shifts rows: selected_row must track the same match (now row 3), not go OOB.
+        search.toggle_file_collapse("src/a.rs");
+        assert_eq!(search.rows.len(), 4);
+        assert_eq!(search.selected_row, Some(3));
+        assert!(matches!(
+            search.rows.get(3),
+            Some(SearchRow::Match {
+                file_idx: 1,
+                match_idx: 1,
+                ..
+            })
+        ));
+
+        // Inject a stale entry so collapsed_files.len() == result.files.len() even though src/b.rs is expanded.
+        search.collapsed_files.insert("src/stale.rs".into());
+        assert_eq!(search.collapsed_files.len(), search.result.files.len());
+
+        // collapse_all must collapse src/b.rs (not expand everything) and fall back selection to src/b.rs's header.
+        search.collapse_all();
+        assert!(search.collapsed_files.contains("src/a.rs"));
+        assert!(search.collapsed_files.contains("src/b.rs"));
+        assert_eq!(search.rows.len(), 2);
+        assert_eq!(search.selected_row, Some(1));
+        assert!(matches!(
+            search.rows.get(1),
+            Some(SearchRow::FileHeader { file_idx: 1, .. })
+        ));
+
+        // Now that every current result file is collapsed, calling collapse_all again expands all of them.
+        search.collapse_all();
+        assert!(search.collapsed_files.is_empty());
+        assert_eq!(search.rows.len(), 6);
+        assert_eq!(search.selected_row, Some(3));
     }
 }
 
