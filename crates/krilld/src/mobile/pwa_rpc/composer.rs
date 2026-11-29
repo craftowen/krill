@@ -345,26 +345,19 @@ impl Backend {
         if std::thread::Builder::new()
             .name(format!("model-apply-{}", id.0))
             .spawn(move || {
-                struct WorkerGuard {
-                    id: SessionId,
-                    workers: Arc<Mutex<HashSet<SessionId>>>,
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_pending_model_worker(
+                        &registry,
+                        dir.as_deref(),
+                        &pending_models,
+                        &pending_workers,
+                        id,
+                    );
+                }))
+                .is_err()
+                {
+                    tracing::error!(session = id.0, "mobile model-apply worker panicked");
                 }
-                impl Drop for WorkerGuard {
-                    fn drop(&mut self) {
-                        lock(&self.workers).remove(&self.id);
-                    }
-                }
-                let _guard = WorkerGuard {
-                    id,
-                    workers: Arc::clone(&pending_workers),
-                };
-                run_pending_model_worker(
-                    &registry,
-                    dir.as_deref(),
-                    &pending_models,
-                    &pending_workers,
-                    id,
-                );
             })
             .is_err()
         {
@@ -557,6 +550,73 @@ fn no_current_model() -> io::Error {
     io::Error::other("Wait for an idle chat with an observed current model")
 }
 
+/// Owns a session's active slot in `pending_model_workers`.
+/// Disarms atomically under `pending_models -> pending_model_workers` once released so
+/// dropping an exiting worker can never erase a newly spawned successor worker's slot.
+struct PendingWorkerSlot<'a> {
+    id: SessionId,
+    models: &'a Mutex<HashMap<SessionId, PendingModelChange>>,
+    workers: &'a Mutex<HashSet<SessionId>>,
+    active: bool,
+}
+
+impl<'a> PendingWorkerSlot<'a> {
+    fn new(
+        id: SessionId,
+        models: &'a Mutex<HashMap<SessionId, PendingModelChange>>,
+        workers: &'a Mutex<HashSet<SessionId>>,
+    ) -> Self {
+        Self {
+            id,
+            models,
+            workers,
+            active: true,
+        }
+    }
+
+    fn next_pending(&mut self) -> Option<PendingModelChange> {
+        let map = lock(self.models);
+        if let Some(entry) = map.get(&self.id) {
+            Some(entry.clone())
+        } else {
+            lock(self.workers).remove(&self.id);
+            self.active = false;
+            None
+        }
+    }
+
+    fn release_if_empty(&mut self, clear_generation: Option<u64>, force_clear: bool) -> bool {
+        let mut map = lock(self.models);
+        if force_clear {
+            map.remove(&self.id);
+        } else if let Some(expected_gen) = clear_generation
+            && map
+                .get(&self.id)
+                .is_some_and(|cur| cur.generation == expected_gen)
+        {
+            map.remove(&self.id);
+        }
+        if map.contains_key(&self.id) {
+            return false;
+        }
+        lock(self.workers).remove(&self.id);
+        self.active = false;
+        true
+    }
+}
+
+impl Drop for PendingWorkerSlot<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            // Preserve strict lock order `pending_models` -> `pending_model_workers`.
+            let mut map = lock(self.models);
+            map.remove(&self.id);
+            lock(self.workers).remove(&self.id);
+            self.active = false;
+        }
+    }
+}
+
 fn run_pending_model_worker(
     registry: &Weak<Registry>,
     dir: Option<&Path>,
@@ -564,44 +624,31 @@ fn run_pending_model_worker(
     pending_workers: &Mutex<HashSet<SessionId>>,
     id: SessionId,
 ) {
-    let release_if_empty = |clear_generation: Option<u64>, force_clear: bool| -> bool {
-        let mut map = lock(pending_models);
-        if force_clear {
-            map.remove(&id);
-        } else if let Some(expected_gen) = clear_generation
-            && map
-                .get(&id)
-                .is_some_and(|cur| cur.generation == expected_gen)
-        {
-            map.remove(&id);
-        }
-        if map.contains_key(&id) {
-            return false;
-        }
-        lock(pending_workers).remove(&id);
-        true
-    };
-    let deadline = Instant::now() + PENDING_MAX_WAIT;
-    while Instant::now() < deadline {
-        let pending = {
-            let map = lock(pending_models);
-            if let Some(entry) = map.get(&id) {
-                entry.clone()
-            } else {
-                lock(pending_workers).remove(&id);
-                return;
-            }
+    let mut slot = PendingWorkerSlot::new(id, pending_models, pending_workers);
+    let mut active_generation: Option<u64> = None;
+    let mut deadline = Instant::now() + PENDING_MAX_WAIT;
+    loop {
+        let Some(pending) = slot.next_pending() else {
+            return;
         };
+        if active_generation != Some(pending.generation) {
+            active_generation = Some(pending.generation);
+            deadline = Instant::now() + PENDING_MAX_WAIT;
+        }
+        if Instant::now() >= deadline {
+            let _ = slot.release_if_empty(None, true);
+            return;
+        }
         let Some(reg) = registry.upgrade() else {
-            let _ = release_if_empty(None, true);
+            let _ = slot.release_if_empty(None, true);
             return;
         };
         if reg.mobile_composer_tap(id).is_err() {
-            let _ = release_if_empty(None, true);
+            let _ = slot.release_if_empty(None, true);
             return;
         }
         let Some(adapter) = adapter(&pending.context.agent) else {
-            if release_if_empty(Some(pending.generation), false) {
+            if slot.release_if_empty(Some(pending.generation), false) {
                 return;
             }
             continue;
@@ -650,13 +697,12 @@ fn run_pending_model_worker(
             }
             Ok(_) | Err(_) => {
                 super::composer_status::invalidate_all();
-                if release_if_empty(Some(pending.generation), false) {
+                if slot.release_if_empty(Some(pending.generation), false) {
                     return;
                 }
             }
         }
     }
-    let _ = release_if_empty(None, true);
 }
 
 pub(crate) fn prewarm_agy_launch(home: &Path, config: Option<PathBuf>) {
