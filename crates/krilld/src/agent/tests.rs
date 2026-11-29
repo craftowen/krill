@@ -2347,6 +2347,21 @@ fn resume_passes_bot_instructions_again_and_plain_resume_is_unchanged() {
         .position(|a| a == "--append-system-prompt")
         .unwrap();
     assert_eq!(std::fs::read_to_string(&pi[at + 1]).unwrap(), text);
+    assert_eq!(pi.last().map(String::as_str), Some("--continue"));
+
+    let pi_with_id = resume(&profile(&["pi"]), 935, Some("pi-conv-1"), Some(text));
+    assert!(pi_with_id.ends_with(&["--session".to_owned(), "pi-conv-1".to_owned()]));
+
+    let (pi_fork, _, _) = fork_in(
+        &profile(&["pi"]),
+        Permission::Manual,
+        krill_proto::SessionId(936),
+        Some(&dir),
+        Some("pi-conv-1"),
+        None,
+    )
+    .unwrap();
+    assert!(argv_of(&pi_fork).ends_with(&["--fork".to_owned(), "pi-conv-1".to_owned()]));
 
     let agy = resume(&profile(&["agy"]), 933, Some("conv-1"), Some(text));
     let at = agy.iter().position(|a| a == "--add-dir").unwrap();

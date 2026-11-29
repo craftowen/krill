@@ -3984,7 +3984,7 @@ impl Registry {
                 VaultAgent::Claude => Some(ProviderKind::Claude),
                 VaultAgent::Codex => Some(ProviderKind::Codex),
                 VaultAgent::Agy => Some(ProviderKind::Antigravity),
-                VaultAgent::OpenCode => None,
+                VaultAgent::OpenCode | VaultAgent::Pi => None,
             }
         });
         if let Some(provider) = provider

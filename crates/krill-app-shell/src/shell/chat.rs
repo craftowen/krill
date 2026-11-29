@@ -1237,12 +1237,36 @@ pub(crate) fn parse_transcript_record(record: &serde_json::Value, meta: &mut Com
         }
     }
 
+    if record.get("type").and_then(serde_json::Value::as_str) == Some("model_change")
+        && let Some(model) = record
+            .get("modelId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| is_valid_token_string(v))
+    {
+        meta.model = Some(model.to_owned());
+    }
+    if record.get("type").and_then(serde_json::Value::as_str) == Some("thinking_level_change")
+        && let Some(effort) = record
+            .get("thinkingLevel")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| is_valid_token_string(v))
+    {
+        meta.effort = Some(effort.to_owned());
+    }
+
     if let Some(model) = message
         .get("model")
         .and_then(serde_json::Value::as_str)
         .filter(|v| is_valid_token_string(v) && !v.starts_with('<'))
     {
         meta.model = Some(model.to_owned());
+    }
+    if let Some(effort) = message
+        .get("thinkingLevel")
+        .and_then(serde_json::Value::as_str)
+        .filter(|v| is_valid_token_string(v))
+    {
+        meta.effort = Some(effort.to_owned());
     }
 
     if let Some(info) = payload.get("info") {

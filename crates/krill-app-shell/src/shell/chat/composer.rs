@@ -24,6 +24,7 @@ pub(super) fn agent_display_name(agent: &str) -> String {
         "agy" | "antigravity" => "Antigravity".to_string(),
         "opencode" => "OpenCode".to_string(),
         "cursor" => "Cursor".to_string(),
+        "pi" => "Pi".to_string(),
         other => {
             let mut chars = other.chars();
             match chars.next() {

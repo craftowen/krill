@@ -235,6 +235,7 @@ fn vault_search_indexes_claude_codex_agy_opencode_titles_summaries_and_bodies() 
         codex: vec![codex_root.clone()],
         agy: vec![agy_root.clone()],
         opencode: vec![opencode_root.clone()],
+        ..VaultRoots::default()
     };
 
     // Empty query returns all 4 conversations
@@ -492,6 +493,66 @@ fn vault_large_jsonl_head_tail_and_incremental_cache() {
     );
     assert_eq!(snap_updated.hits.len(), 1);
     assert_eq!(snap_updated.hits[0].id, sess_id);
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn ai_vault_indexes_and_resolves_pi_sessions() {
+    use krill_proto::agent_history::{SearchQuery, VaultAgent};
+    use vault::{VaultRoots, profile_dir_for_vault_target, search_in};
+
+    let root = std::env::temp_dir().join(format!("krill-pi-vault-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let pi_root = root.join("pi-profile");
+    let pi_dir = pi_root.join("sessions/--tmp-work-pi--");
+    fs::create_dir_all(&pi_dir).unwrap();
+    let pi_id = "01a2128b-fe27-74a3-a39e-05d7f6d9ffb7";
+    fs::write(
+        pi_dir.join(format!("2026-11-25T11-51-34-183Z_{pi_id}.jsonl")),
+        concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"01a2128b-fe27-74a3-a39e-05d7f6d9ffb7\",\"timestamp\":\"2026-11-25T11:51:34.183Z\",\"cwd\":\"/tmp/work/pi\"}\n",
+            "{\"type\":\"session_info\",\"id\":\"info1\",\"parentId\":null,\"timestamp\":\"2026-11-25T11:51:35.000Z\",\"name\":\"Speedwagon Pi Session\"}\n",
+            "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":\"info1\",\"timestamp\":\"2026-11-25T11:51:36.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Investigate Pi transcript indexing\"}]}}\n",
+            "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"timestamp\":\"2026-11-25T11:51:37.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Pi sessions are now indexed in Vault.\"}]}}\n",
+        ),
+    )
+    .unwrap();
+
+    let roots = VaultRoots {
+        pi: vec![pi_root.clone()],
+        ..VaultRoots::default()
+    };
+    let snap = search_in(
+        &roots,
+        &SearchQuery {
+            query: "indexed Vault".into(),
+            agents: vec![VaultAgent::Pi],
+            ..SearchQuery::default()
+        },
+    );
+    assert_eq!(snap.hits.len(), 1);
+    let hit = &snap.hits[0];
+    assert_eq!(hit.agent, VaultAgent::Pi);
+    assert_eq!(hit.id, pi_id);
+    assert_eq!(hit.cwd, "/tmp/work/pi");
+    assert_eq!(hit.title, "Speedwagon Pi Session");
+    assert!(hit.snippet.contains("indexed"));
+
+    let mut accounts = crate::usage::accounts::AccountsFile::default();
+    accounts
+        .accounts
+        .push(crate::usage::accounts::StoredAccount {
+            id: "pi-work".into(),
+            provider: "pi".into(),
+            label: "Pi Work".into(),
+            email: None,
+            profile_dir: pi_root.display().to_string(),
+        });
+    assert_eq!(
+        profile_dir_for_vault_target(&accounts, &hit.target(), None),
+        Some(pi_root.clone())
+    );
 
     fs::remove_dir_all(&root).ok();
 }

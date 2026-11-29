@@ -266,9 +266,15 @@ export default function (pi) {{
   const events = {{ session_start: "SessionStart", agent_start: "UserPromptSubmit",
     agent_settled: "Stop", session_shutdown: "SessionEnd" }};
   for (const [event, name] of Object.entries(events)) {{
-    pi.on(event, async (_event, ctx) => {{
+    pi.on(event, async (ev, ctx) => {{
       if (!process.env.MK_PANE_ID) return;
       try {{
+        const payload = {{ hook_event_name: name, session_id: ctx.sessionManager.getSessionId() }};
+        const file = ctx.sessionManager.getSessionFile?.();
+        if (file) payload.transcript_path = file;
+        if (event === "session_start" && ev?.reason) {{
+          payload.source = ev.reason === "new" ? "clear" : ev.reason;
+        }}
         await new Promise((resolve) => {{
           const child = spawn({exe}, ["hook", "pi"], {{
             stdio: ["pipe", "ignore", "ignore"], timeout: 1000, killSignal: "SIGKILL", windowsHide: true
@@ -276,8 +282,7 @@ export default function (pi) {{
           child.on("error", () => resolve());
           child.on("close", () => resolve());
           child.stdin.on("error", () => {{}});
-          child.stdin.end(JSON.stringify({{ hook_event_name: name,
-            session_id: ctx.sessionManager.getSessionId() }}));
+          child.stdin.end(JSON.stringify(payload));
         }});
       }} catch {{}}
     }});
@@ -573,6 +578,8 @@ mod tests {
         assert!(extension.contains("timeout: 1000"));
         assert!(extension.contains(r#"["hook", "pi"]"#));
         assert!(extension.contains("child.stdin.end(JSON.stringify"));
+        assert!(extension.contains("getSessionFile"));
+        assert!(extension.contains("transcript_path"));
         assert!(extension.contains("/a path/'krill'"));
         assert!(!extension.contains("shell: true"));
         assert!(!extension.contains("tool_call:"));
