@@ -85,6 +85,28 @@ const FALLBACK_SIZE: WinSize = WinSize { cols: 80, rows: 24 };
 /// 경고 파일에 남기는 최대 줄 수. 넘으면 오래된 것부터 버린다.
 const RECORD_WARNINGS_MAX_LINES: usize = 64;
 
+// `Sidebar` 요청 안에서 경로 정규화(`canonicalize`) 호출 횟수를 검증하는 테스트 전용 카운터.
+#[cfg(all(test, unix))]
+thread_local! {
+    static SIDEBAR_CANONICALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, unix))]
+fn reset_sidebar_canonicalize_calls() {
+    SIDEBAR_CANONICALIZE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(all(test, unix))]
+fn sidebar_canonicalize_calls() -> usize {
+    SIDEBAR_CANONICALIZE_CALLS.with(std::cell::Cell::get)
+}
+
+fn canonicalize_sidebar_path(dir: &Path) -> PathBuf {
+    #[cfg(all(test, unix))]
+    SIDEBAR_CANONICALIZE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    krill_proto::os::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
 /// 기록 실패 한 줄을 상태 디렉터리에 남긴다(없으면 만든다). 쓰기 실패는 무시한다(거부가 판정을 바꾸지 않듯이
 /// 경고 실패도 동작을 바꾸지 않는다). [`krill_proto::diag::record_warnings`]로 읽어 `krill doctor`가 보인다.
 fn note_record_warning(dir: &Path, msg: &str) {
@@ -180,6 +202,52 @@ pub(crate) struct MobileDashboardInputs {
     pub repositories: Vec<control::RepositoryTrees>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AccountsFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl AccountsFileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+struct CachedAccountLabels {
+    path: PathBuf,
+    stamp: AccountsFileStamp,
+    labels: Arc<HashMap<String, String>>,
+}
+
+#[derive(Default)]
+struct AccountsLabelCache {
+    cached: Option<CachedAccountLabels>,
+    #[cfg(all(test, unix))]
+    loads: usize,
+}
+
 /// krilld 전체에 하나.
 pub struct Registry {
     holder: Option<Arc<Holder>>,
@@ -216,6 +284,8 @@ pub struct Registry {
     account_processing: std::sync::atomic::AtomicBool,
     account_replacements: Mutex<std::collections::BTreeSet<SessionId>>,
     account_switch_opt_out: Mutex<std::collections::BTreeSet<SessionId>>,
+    /// `SessionAccounts` 요청용 `accounts.toml` 스탬프 캐시.
+    session_accounts_cache: Mutex<AccountsLabelCache>,
     /// main에 프로세스 종료를 알린다(업그레이드 답을 보낸 뒤).
     exit: OnceLock<Sender<()>>,
     /// 디스크 사용량을 잴 상태 디렉터리(MK-071).
@@ -315,6 +385,7 @@ impl Registry {
             account_processing: std::sync::atomic::AtomicBool::new(false),
             account_replacements: Mutex::default(),
             account_switch_opt_out: Mutex::default(),
+            session_accounts_cache: Mutex::default(),
             exit: OnceLock::new(),
             dir: dir.map(Path::to_path_buf),
             mobile: OnceLock::new(),
@@ -1367,37 +1438,59 @@ impl Registry {
             Request::States => Ok(self.states(peer)),
             Request::SessionAccounts => Ok(self.session_accounts(peer)),
             Request::Sidebar => {
-                let st = lock(&self.state);
-                let entries: Vec<_> = st
-                    .sessions
-                    .keys()
-                    .filter(|_| peer.scope.full())
-                    .copied()
-                    .collect();
-                drop(st);
+                let sessions: Vec<_> = {
+                    let st = lock(&self.state);
+                    st.sessions
+                        .iter()
+                        .filter(|_| peer.scope.full())
+                        .map(|(&id, e)| {
+                            let live = !st.exited.contains_key(&id)
+                                && scope::session_of(e.pid, &st.roots) == Some(id);
+                            (id, e.pid, live, e.cwd.clone(), e.session.tap())
+                        })
+                        .collect()
+                };
                 // Use the same fallback as session creation/resume. Windows cannot query another
                 // process's cwd, and a restored engine may not have received a shell report yet.
-                let entries: Vec<_> = entries
+                // 한 요청 안에서 같은 raw 경로의 canonicalize 결과를 재사용한다.
+                let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+                let entries: Vec<_> = sessions
                     .into_iter()
-                    .map(|id| (id, self.session_cwd(id)))
+                    .map(|(id, pid, live, initial, tap)| {
+                        let cwd = self.resolve_session_cwd(id, pid, live, initial, &tap, |dir| {
+                            if let Some(cached) = canonical_cache.get(&dir) {
+                                return cached.clone();
+                            }
+                            let resolved = canonicalize_sidebar_path(&dir);
+                            canonical_cache.insert(dir, resolved.clone());
+                            resolved
+                        });
+                        (id, cwd)
+                    })
                     .collect();
-                sidebar::snapshot(&self.sidebar, &entries).map(|mut data| {
-                    let state = self.state_dir();
-                    if peer.scope.full() {
-                        if let Some(dir) = &state {
-                            sidebar::include_projects(&mut data, dir);
+                let state = self.state_dir();
+                let projects_dir = if peer.scope.full() {
+                    state.as_deref()
+                } else {
+                    None
+                };
+                sidebar::snapshot_with_projects(&self.sidebar, &entries, projects_dir).map(
+                    |mut data| {
+                        if peer.scope.full() {
+                            data.closed_sessions = self.closed_sidebar_ranges();
                         }
-                        data.closed_sessions = self.closed_sidebar_ranges();
-                    }
-                    if let Some(dir) = state {
-                        data.prompt_histories =
-                            krill_proto::git::load_session_prompt_histories(&dir)
-                                .into_iter()
-                                .filter(|(id, _)| data.sessions.iter().any(|s| s.session == *id))
-                                .collect();
-                    }
-                    Reply::Sidebar(data)
-                })
+                        if let Some(dir) = state {
+                            data.prompt_histories =
+                                krill_proto::git::load_session_prompt_histories(&dir)
+                                    .into_iter()
+                                    .filter(|(id, _)| {
+                                        data.sessions.iter().any(|s| s.session == *id)
+                                    })
+                                    .collect();
+                        }
+                        Reply::Sidebar(data)
+                    },
+                )
             }
             Request::WorktreeRefs { repo } => {
                 if peer.authorize("worktree-refs", SessionId(0), &self.audit) {
@@ -1560,8 +1653,6 @@ impl Registry {
     }
 
     fn session_cwd(&self, id: SessionId) -> Option<PathBuf> {
-        use krill_proto::os::ffi::OsStrExt as _;
-
         let (pid, live, initial, tap) = {
             let st = lock(&self.state);
             let e = st.sessions.get(&id)?;
@@ -1569,8 +1660,24 @@ impl Registry {
                 !st.exited.contains_key(&id) && scope::session_of(e.pid, &st.roots) == Some(id);
             (e.pid, live, e.cwd.clone(), e.session.tap())
         };
+        self.resolve_session_cwd(id, pid, live, initial, &tap, |dir| {
+            krill_proto::os::canonicalize(&dir).unwrap_or(dir)
+        })
+    }
+
+    fn resolve_session_cwd(
+        &self,
+        id: SessionId,
+        pid: u32,
+        live: bool,
+        initial: PathBuf,
+        tap: &Tap,
+        mut canonicalize: impl FnMut(PathBuf) -> PathBuf,
+    ) -> Option<PathBuf> {
+        use krill_proto::os::ffi::OsStrExt as _;
+
         if live && let Some(dir) = tap.cwd(pid) {
-            return Some(krill_proto::os::canonicalize(&dir).unwrap_or(dir));
+            return Some(canonicalize(dir));
         }
         // Keep the last observed cwd when a session exits or its shell stops reporting.
         if let Some(dir) = lock(&self.sidebar).directory(id) {
@@ -1586,10 +1693,9 @@ impl Registry {
             .map(|s| PathBuf::from(std::ffi::OsStr::from_bytes(&s.cwd)))
             .filter(|p| p.is_absolute())
         {
-            return Some(krill_proto::os::canonicalize(&dir).unwrap_or(dir));
+            return Some(canonicalize(dir));
         }
-        (!initial.as_os_str().is_empty())
-            .then(|| krill_proto::os::canonicalize(&initial).unwrap_or(initial))
+        (!initial.as_os_str().is_empty()).then(|| canonicalize(initial))
     }
 
     /// 화면 스트림이 붙을 세션. 범위 밖이면 감사 로그에 남기고 없는 세션처럼 답한다.
@@ -2506,14 +2612,54 @@ impl Registry {
         )
     }
 
+    /// `accounts.toml`의 파일 메타데이터 스탬프가 같으면 디스크 읽기·TOML 파싱을 생략하고 캐시를 돌려준다.
+    fn cached_account_labels(&self) -> Arc<HashMap<String, String>> {
+        use crate::usage::accounts::{config_path, default_home, load_file_result};
+        let home = default_home();
+        let state = self.state_dir();
+        let path = config_path(&home, state.as_deref());
+        let Ok(meta) = std::fs::metadata(&path) else {
+            lock(&self.session_accounts_cache).cached = None;
+            return Arc::new(HashMap::new());
+        };
+        let stamp = AccountsFileStamp::from_metadata(&meta);
+        {
+            let guard = lock(&self.session_accounts_cache);
+            if let Some(entry) = &guard.cached
+                && entry.path == path
+                && entry.stamp == stamp
+            {
+                return Arc::clone(&entry.labels);
+            }
+        }
+        let Ok(file) = load_file_result(&home, state.as_deref()) else {
+            lock(&self.session_accounts_cache).cached = None;
+            return Arc::new(HashMap::new());
+        };
+        let mut map = HashMap::with_capacity(file.accounts.len());
+        for account in file.accounts {
+            map.entry(account.id).or_insert(account.label);
+        }
+        let labels = Arc::new(map);
+        {
+            let mut guard = lock(&self.session_accounts_cache);
+            #[cfg(all(test, unix))]
+            {
+                guard.loads = guard.loads.saturating_add(1);
+            }
+            guard.cached = Some(CachedAccountLabels {
+                path,
+                stamp,
+                labels: Arc::clone(&labels),
+            });
+        }
+        labels
+    }
+
     /// 세션별 실행 계정 표시용 목록(OWE-707). OWE-698 `StoredLaunch::account`를
     /// 읽어 범위 내 세션만 담는다. 셸·구 기록·라벨 없는 세션은 빼 배지를 숨긴다.
     /// PTY에는 손대지 않는다. 데몬 재시작 뒤에도 디스크 기록에서 복원된다.
     fn session_accounts(&self, peer: &Peer) -> Reply {
-        use crate::usage::accounts::{default_home, load_file};
-        let home = default_home();
-        let state = self.state_dir();
-        let file = load_file(&home, state.as_deref());
         let ids: Vec<SessionId> = {
             let st = lock(&self.state);
             st.sessions
@@ -2522,7 +2668,7 @@ impl Registry {
                 .filter(|_| peer.scope.full())
                 .collect()
         };
-        let mut out = Vec::new();
+        let mut launches = Vec::new();
         for session in ids {
             let stored = self.agents.stored(session).ok().flatten();
             let Some(launch) = stored.and_then(|s| s.account) else {
@@ -2531,12 +2677,18 @@ impl Registry {
             if launch.id.is_empty() && launch.dir.is_empty() {
                 continue;
             }
-            let label = file
-                .accounts
-                .iter()
-                .find(|a| a.id == launch.id)
-                .map(|a| a.label.clone())
+            launches.push((session, launch));
+        }
+        if launches.is_empty() {
+            return Reply::SessionAccounts(Vec::new());
+        }
+        let labels = self.cached_account_labels();
+        let mut out = Vec::with_capacity(launches.len());
+        for (session, launch) in launches {
+            let label = labels
+                .get(&launch.id)
                 .filter(|l| !l.is_empty())
+                .cloned()
                 .unwrap_or_else(|| launch.id.clone());
             if label.is_empty() {
                 continue;

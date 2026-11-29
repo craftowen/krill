@@ -45,23 +45,30 @@ impl Shell {
 
     /// 탭 넘침 메뉴(⌄) 위쪽 항목: 채팅 보기·상하 분할·오른쪽 패널·저장 명령·맥락 복사.
     pub(super) fn toolbar_menu(
-        &self,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         use krill_app_core::i18n::catalog::shell as shell_text;
-        let settings = krill_app_core::settings::current(cx);
-        let lines = settings
-            .copy_context_lines
-            .clamp(1, krill_app_core::commands::MAX_CONTEXT_LINES);
-        let commands = Arc::new(settings.quick_commands);
-        let live = self.layout.focused().and_then(|p| self.live.get(&p));
-        let can_inject = live.is_some_and(|l| l.pane.is_linked() && !l.pane.is_closed());
-        let can_copy = live.is_some_and(|l| !l.pane.screen().rows.is_empty());
-        let chat_view = self.is_active_chat_view_in(cx);
-        let panel_open = !self.panel_collapsed;
         let this = cx.weak_entity();
         move |menu, window, cx| {
-            let commands = Arc::clone(&commands);
+            let settings = krill_app_core::settings::current(cx);
+            let lines = settings
+                .copy_context_lines
+                .clamp(1, krill_app_core::commands::MAX_CONTEXT_LINES);
+            let commands = Arc::new(settings.quick_commands);
+            let (can_inject, can_copy, chat_view, panel_open) = this
+                .read_with(cx, |s, cx| {
+                    let live = s.layout.focused().and_then(|p| s.live.get(&p));
+                    let can_inject =
+                        live.is_some_and(|l| l.pane.is_linked() && !l.pane.is_closed());
+                    let can_copy = live.is_some_and(|l| !l.pane.screen().rows.is_empty());
+                    (
+                        can_inject,
+                        can_copy,
+                        s.is_active_chat_view_in(cx),
+                        !s.panel_collapsed,
+                    )
+                })
+                .unwrap_or((false, false, false, false));
             let quick_this = this.clone();
             menu.item(
                 PopupMenuItem::new(shell_text::TOGGLE_CHAT_VIEW.get())
