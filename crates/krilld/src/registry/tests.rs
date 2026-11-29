@@ -4982,7 +4982,12 @@ fn clear_chat_session_stops_chat_poll_resurrection_and_binds_new_agy_conversatio
     assert!(!before.items.is_empty());
 
     // Run `/clear`: daemon retires old conversation & clears session binding.
-    reg.clear_chat_session(session).expect("clear_chat_session");
+    let cleared_at_ms = reg.clear_chat_session(session).expect("clear_chat_session");
+    assert!(
+        cleared_at_ms.is_some(),
+        "clear_chat_session must return cleared_at_ms"
+    );
+    assert_eq!(reg.chat_cleared_at_ms(session), cleared_at_ms);
 
     // Repeated polls (including offset=0 reload) must stay unbound & empty — NEVER resurrect old_id.
     let after_clear = reg.chat_poll(session, before.next_offset);

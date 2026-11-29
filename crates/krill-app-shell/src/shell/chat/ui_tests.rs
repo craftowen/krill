@@ -1852,6 +1852,7 @@ fn chat_pending_card_renders_orca_intrinsic_bubble_confirms_fifo_and_rebases_acr
                 },
                 start: 20,
                 has_earlier: true,
+                cleared_at_ms: None,
             },
             None,
             krill_proto::control::AgentState::Done,
@@ -7271,4 +7272,551 @@ fn p0_1_and_p0_4_esc_shortcut_pending_dismiss_and_offline_poll_banner_suppress(
         vec![b"\x1b".to_vec()],
         "second Esc while Working with no open overlays must send b\"\\x1b\""
     );
+}
+
+fn make_bot_activity_notes(session: SessionId, base_ms: u64, tag: &str) -> Vec<BotNote> {
+    use krill_proto::bots::{
+        BotId, BotItem, BotItemActor, BotItemEvent, BotItemEventKind, BotItemStatus,
+        BotMemoryHistoryEntry, BotOffer,
+    };
+    let bot_id = BotId::new("orca-like").unwrap();
+    let item = BotItem {
+        uid: format!("item-{tag}"),
+        number: 1,
+        owner_bot_id: bot_id.clone(),
+        title: format!("Task {tag}"),
+        description: None,
+        done_means: None,
+        status: BotItemStatus::Done,
+        close_note: None,
+        links: Vec::new(),
+        events: vec![
+            BotItemEvent {
+                id: 1,
+                item_uid: format!("item-{tag}"),
+                kind: BotItemEventKind::Made,
+                actor: BotItemActor::Bot {
+                    bot_id: bot_id.clone(),
+                    session_id: Some(session),
+                },
+                text: String::new(),
+                decisions: Vec::new(),
+                created_at_ms: base_ms,
+            },
+            BotItemEvent {
+                id: 2,
+                item_uid: format!("item-{tag}"),
+                kind: BotItemEventKind::Status,
+                actor: BotItemActor::Bot {
+                    bot_id: bot_id.clone(),
+                    session_id: Some(session),
+                },
+                text: "in_progress -> done".into(),
+                decisions: Vec::new(),
+                created_at_ms: base_ms + 10,
+            },
+        ],
+        snoozed_until_ms: None,
+        version: 2,
+        last_activity_at_ms: base_ms + 10,
+        created_at_ms: base_ms,
+        updated_at_ms: base_ms + 10,
+        closed_at_ms: Some(base_ms + 10),
+        waiting_reason: None,
+        waiting_since_ms: None,
+    };
+    let mut notes = bot_notes(&[item]);
+    notes.extend(memory_notes(&[BotMemoryHistoryEntry {
+        entry_id: format!("turn-s{}-{tag}", session.0),
+        bot_id: bot_id.clone(),
+        timestamp_ms: base_ms + 20,
+        actor: "bot:orca-like".into(),
+        action: "turn".into(),
+        added: vec![format!("Fact {tag}")],
+        removed: Vec::new(),
+        before_content: String::new(),
+        after_content: String::new(),
+        undoable: true,
+        undone: false,
+    }]));
+    notes.extend(offer_notes(vec![BotOffer {
+        offer_id: format!("offer-{tag}"),
+        bot_id,
+        session_id: Some(session.0),
+        name: format!("Helper {tag}"),
+        purpose: format!("Handles {tag}"),
+        offered_at_ms: base_ms + 30,
+        created: None,
+        dismissed: false,
+    }]));
+    notes.sort_by_key(|n| n.note.at_ms);
+    notes
+}
+
+#[gpui::test]
+fn bot_chat_clear_hides_pre_clear_item_memory_offer_notes_and_shows_post_clear_notes(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::input::Delivery;
+
+    let (shell, cx) = fixture(
+        cx,
+        "bot-chat-clear-notes-and-post-clear",
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "before clear".into(),
+                at: "2026-11-22T01:00:00Z".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "done before clear".into(),
+                at: "2026-11-22T01:00:05Z".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    let key = local_key(SESSION);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let clear_secs = now_secs + 60;
+    let clear_ms: u64 = clear_secs * 1_000;
+    let pre_base: u64 = now_secs.saturating_sub(60) * 1_000;
+    let post_base: u64 = (clear_secs + 60) * 1_000;
+    let pre_memory_ms = pre_base + 20;
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.paths = Some(krill_proto::daemon::Paths {
+                socket: "/unused".into(),
+                holder: "/unused".into(),
+                krilld: "/unused".into(),
+            });
+            s.sidebar_bots = vec![bot_for(SESSION, false)];
+            let bot_id = s.sidebar_bots[0].id.clone();
+            s.chat.bot_notes.insert(
+                (krill_app_core::hosts::HostId::Local, bot_id),
+                (
+                    std::time::Instant::now(),
+                    make_bot_activity_notes(SESSION, pre_base, "pre"),
+                ),
+            );
+            s.chat.open_memory_notes.insert(pre_memory_ms);
+            s.chat.now_override = Some(clear_ms / 1_000);
+            s.chat.prompt_delivery = Some(Delivery::Applied);
+            s.chat.workflow_call = Some(Arc::new(move |req: &str| {
+                if req.contains("\"chat_clear\"") {
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "data": { "cleared": true, "cleared_at_ms": clear_ms }
+                    })
+                    .to_string())
+                } else {
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "agent": "claude",
+                            "session_id": "",
+                            "transcript_path": "",
+                            "next_offset": 0,
+                            "reset": false,
+                            "bound": false,
+                            "items": [],
+                            "page_start": 0,
+                            "has_earlier": false,
+                            "cleared_at_ms": clear_ms
+                        }
+                    })
+                    .to_string())
+                }
+            }));
+            s.sidebar.update(cx, |sb, cx| {
+                sb.record_local_prompt(SESSION, "pre-clear prompt", cx);
+            });
+            let _ = s.ensure_chat_input(key.clone(), window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Before `/clear`, all pre-clear activity notes (item, memory receipt, offer card) and turns are visible.
+    shell.read_with(cx, |s, _| {
+        let log = &s.chat.logs[&key];
+        assert_eq!(
+            log.item_notes.0.len(),
+            4,
+            "expected 2 item + 1 memory + 1 offer note"
+        );
+        assert!(
+            !log.item_notes.1.is_empty(),
+            "expected pre-clear prompt history turn before /clear"
+        );
+    });
+    assert!(cx.debug_bounds("chat-memory-note").is_some());
+    assert!(cx.debug_bounds("chat-create-offer").is_some());
+
+    // Submit `/clear`.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| state.set_value("/clear", window, cx));
+            s.submit_chat_prompt(&key, window, cx);
+        });
+    });
+
+    // Immediately after `/clear` (0ms), items, item_notes, DisplayFeed, and open_memory_notes clear.
+    shell.update(cx, |s, cx| {
+        let log = s.chat.logs.get_mut(&key).unwrap();
+        assert!(log.items.is_empty());
+        assert!(log.item_notes.0.is_empty());
+        assert!(log.item_notes.1.is_empty());
+        assert!(log.display_feed().is_empty());
+        assert!(
+            !s.chat.open_memory_notes.contains(&pre_memory_ms),
+            "stale expanded memory note state must be removed on /clear"
+        );
+        // Re-running sync_bot_item_notes must NOT repopulate pre-clear notes or turns.
+        s.sync_bot_item_notes(&key, cx);
+        let log = s.chat.logs.get_mut(&key).unwrap();
+        assert!(
+            log.item_notes.0.is_empty(),
+            "sync_bot_item_notes must not resurrect pre-clear item/memory/offer notes"
+        );
+        assert!(
+            log.display_feed().is_empty(),
+            "DisplayFeed must stay empty after sync_bot_item_notes"
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-memory-note").is_none());
+    assert!(cx.debug_bounds("chat-create-offer").is_none());
+
+    // Notes created AFTER `cleared_at_ms` appear normally while pre-clear notes stay hidden.
+    shell.update(cx, |s, cx| {
+        let bot_id = s.sidebar_bots[0].id.clone();
+        let mut all_notes = make_bot_activity_notes(SESSION, pre_base, "pre");
+        all_notes.extend(make_bot_activity_notes(SESSION, post_base, "post"));
+        all_notes.sort_by_key(|n| n.note.at_ms);
+        s.chat.bot_notes.insert(
+            (krill_app_core::hosts::HostId::Local, bot_id),
+            (std::time::Instant::now(), all_notes),
+        );
+        s.sync_bot_item_notes(&key, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    shell.update(cx, |s, _| {
+        let log = s.chat.logs.get_mut(&key).unwrap();
+        assert_eq!(
+            log.item_notes.0.len(),
+            4,
+            "only post-clear item/memory/offer notes should appear"
+        );
+        assert!(
+            log.item_notes.0.iter().all(|n| n.at_ms > clear_ms),
+            "no pre-clear note may leak after /clear"
+        );
+        assert!(!log.display_feed().is_empty());
+    });
+    assert!(cx.debug_bounds("chat-memory-note").is_some());
+    assert!(cx.debug_bounds("chat-create-offer").is_some());
+}
+
+#[gpui::test]
+fn bot_chat_poll_cleared_at_ms_hides_pre_clear_notes_even_when_items_empty(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx) = fixture(cx, "bot-chat-poll-cleared-at-ms", vec![]);
+    let pane = shell.read_with(cx, |s, _| s.layout.focused().unwrap());
+    let key = local_key(SESSION);
+    let pre_base: u64 = 1_700_000_100_000;
+    let first_clear_ms: u64 = 1_700_000_200_000;
+    let mid_base: u64 = 1_700_000_250_000;
+    let second_clear_ms: u64 = 1_700_000_300_000;
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let phase_ref = Arc::clone(&phase);
+
+    shell.update(cx, |s, cx| {
+        s.paths = Some(krill_proto::daemon::Paths {
+            socket: "/unused".into(),
+            holder: "/unused".into(),
+            krilld: "/unused".into(),
+        });
+        s.sidebar_bots = vec![bot_for(SESSION, false)];
+        let bot_id = s.sidebar_bots[0].id.clone();
+        s.chat.bot_notes.insert(
+            (krill_app_core::hosts::HostId::Local, bot_id),
+            (
+                std::time::Instant::now(),
+                make_bot_activity_notes(SESSION, pre_base, "pre"),
+            ),
+        );
+        // Simulate fresh app restart where `log` is unseeded and `cleared_cutoffs` is empty.
+        let log = s.chat.logs.get_mut(&key).unwrap();
+        log.seeded = false;
+        log.offset = 0;
+        log.bound = false;
+        s.chat.workflow_call = Some(Arc::new(move |req: &str| {
+            let v: serde_json::Value = serde_json::from_str(req).unwrap();
+            let is_latest = v.get("latest").and_then(serde_json::Value::as_bool) == Some(true);
+            let cleared_ms = if phase_ref.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                first_clear_ms
+            } else {
+                second_clear_ms
+            };
+            let mut data = serde_json::json!({
+                "agent": "claude",
+                "session_id": "",
+                "transcript_path": "",
+                "next_offset": 0,
+                "reset": false,
+                "bound": false,
+                "items": [],
+                "cleared_at_ms": cleared_ms
+            });
+            if is_latest {
+                data["page_start"] = 0.into();
+                data["has_earlier"] = false.into();
+            }
+            Ok(serde_json::json!({"ok": true, "data": data}).to_string())
+        }));
+        s.sync_bot_item_notes(&key, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // 1. Tail poll (`latest: true`) with empty items + `cleared_at_ms` hides pre-clear notes.
+    shell.update(cx, |s, cx| {
+        s.poll_session_chat(pane, SESSION, cx);
+    });
+    cx.run_until_parked();
+    shell.update(cx, |s, _| {
+        assert_eq!(s.effective_chat_clear_cutoff(&key), Some(first_clear_ms));
+        let log = s.chat.logs.get_mut(&key).unwrap();
+        assert!(log.seeded);
+        assert!(
+            log.item_notes.0.is_empty(),
+            "tail poll cleared_at_ms must hide pre-clear bot notes"
+        );
+        assert!(log.display_feed().is_empty());
+    });
+    assert!(cx.debug_bounds("chat-memory-note").is_none());
+    assert!(cx.debug_bounds("chat-create-offer").is_none());
+
+    // 2. New notes arrive after first clear; then mobile/terminal triggers a second `/clear`,
+    //    observed via incremental `chat_poll` with `items: []` and `reset: false`.
+    shell.update(cx, |s, cx| {
+        let bot_id = s.sidebar_bots[0].id.clone();
+        s.chat.bot_notes.insert(
+            (krill_app_core::hosts::HostId::Local, bot_id),
+            (
+                std::time::Instant::now(),
+                make_bot_activity_notes(SESSION, mid_base, "mid"),
+            ),
+        );
+        s.sync_bot_item_notes(&key, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-memory-note").is_some());
+
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+    shell.update(cx, |s, cx| {
+        s.poll_session_chat(pane, SESSION, cx);
+    });
+    cx.run_until_parked();
+    shell.update(cx, |s, _| {
+        assert_eq!(s.effective_chat_clear_cutoff(&key), Some(second_clear_ms));
+        let log = s.chat.logs.get_mut(&key).unwrap();
+        assert!(
+            log.item_notes.0.is_empty(),
+            "incremental poll cleared_at_ms must hide pre-clear notes even when snap.items is empty"
+        );
+        assert!(log.display_feed().is_empty());
+    });
+    assert!(cx.debug_bounds("chat-memory-note").is_none());
+    assert!(cx.debug_bounds("chat-create-offer").is_none());
+}
+
+#[gpui::test]
+fn bot_chat_clear_handles_remote_clock_skew_and_failed_clear_rpc(cx: &mut TestAppContext) {
+    use krill_proto::input::Delivery;
+
+    let (shell, cx) = fixture(cx, "bot-chat-clear-clock-skew", vec![]);
+    let pane = shell.read_with(cx, |s, _| s.layout.focused().unwrap());
+    let key = local_key(SESSION);
+
+    // Case A: Remote clock is AHEAD of local clock (local=100_000ms, remote note at 109_500ms).
+    // Optimistic cutoff must hide the currently visible note at 0ms even before chat_clear returns.
+    let local_behind_secs: u64 = 100;
+    let remote_ahead_note_ms: u64 = 109_500;
+    let remote_ahead_server_clear_ms: u64 = 110_000;
+    let clear_mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clear_mode_ref = Arc::clone(&clear_mode);
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.paths = Some(krill_proto::daemon::Paths {
+                socket: "/unused".into(),
+                holder: "/unused".into(),
+                krilld: "/unused".into(),
+            });
+            s.sidebar_bots = vec![bot_for(SESSION, false)];
+            let bot_id = s.sidebar_bots[0].id.clone();
+            s.chat.bot_notes.insert(
+                (krill_app_core::hosts::HostId::Local, bot_id),
+                (
+                    std::time::Instant::now(),
+                    make_bot_activity_notes(SESSION, remote_ahead_note_ms, "ahead"),
+                ),
+            );
+            s.chat.now_override = Some(local_behind_secs);
+            s.chat.prompt_delivery = Some(Delivery::Applied);
+            s.chat.workflow_call = Some(Arc::new(move |req: &str| {
+                let mode = clear_mode_ref.load(std::sync::atomic::Ordering::SeqCst);
+                if req.contains("\"chat_clear\"") {
+                    match mode {
+                        0 => Ok(serde_json::json!({
+                            "ok": true,
+                            "data": { "cleared": true, "cleared_at_ms": remote_ahead_server_clear_ms }
+                        })
+                        .to_string()),
+                        1 => Ok(serde_json::json!({
+                            "ok": true,
+                            "data": { "cleared": true, "cleared_at_ms": 200_500u64 }
+                        })
+                        .to_string()),
+                        _ => Err(std::io::Error::other("daemon unavailable")),
+                    }
+                } else {
+                    // Simulate stale server cleared_at_ms=200_500 arriving in chat_poll after
+                    // a later optimistic clear whose RPC failed.
+                    let stale_ms = if mode >= 2 {
+                        200_500u64
+                    } else {
+                        remote_ahead_server_clear_ms
+                    };
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "agent": "claude",
+                            "session_id": "",
+                            "transcript_path": "",
+                            "next_offset": 0,
+                            "reset": false,
+                            "bound": false,
+                            "items": [],
+                            "cleared_at_ms": stale_ms
+                        }
+                    })
+                    .to_string())
+                }
+            }));
+            s.sync_bot_item_notes(&key, cx);
+            assert_eq!(s.chat.logs[&key].item_notes.0.len(), 4);
+
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| state.set_value("/clear", window, cx));
+            s.submit_chat_prompt(&key, window, cx);
+
+            // At 0ms (before chat_clear resolves), optimistic cutoff >= max visible note at_ms.
+            assert_eq!(
+                s.effective_chat_clear_cutoff(&key),
+                Some(remote_ahead_note_ms + 30)
+            );
+            s.sync_bot_item_notes(&key, cx);
+            assert!(
+                s.chat.logs[&key].item_notes.0.is_empty(),
+                "optimistic cutoff must hide remote-ahead notes immediately at 0ms"
+            );
+        });
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.effective_chat_clear_cutoff(&key),
+            Some(remote_ahead_server_clear_ms)
+        );
+    });
+
+    // Case B: Local clock is AHEAD of remote clock (local=210_000, remote server_ms=200_500).
+    // Authoritative `server_ms` from `chat_clear` replaces optimistic `210_000` so a post-clear
+    // remote note at `201_000` appears immediately!
+    clear_mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let bot_id = s.sidebar_bots[0].id.clone();
+            s.chat.bot_notes.insert(
+                (krill_app_core::hosts::HostId::Local, bot_id),
+                (
+                    std::time::Instant::now(),
+                    make_bot_activity_notes(SESSION, 200_000, "behind-pre"),
+                ),
+            );
+            s.chat.now_override = Some(210);
+            s.sync_bot_item_notes(&key, cx);
+            assert_eq!(s.chat.logs[&key].item_notes.0.len(), 4);
+
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| state.set_value("/clear", window, cx));
+            s.submit_chat_prompt(&key, window, cx);
+            assert_eq!(s.effective_chat_clear_cutoff(&key), Some(210_000));
+        });
+    });
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        assert_eq!(
+            s.effective_chat_clear_cutoff(&key),
+            Some(200_500),
+            "authoritative server_ms must replace local-ahead optimistic cutoff"
+        );
+        let bot_id = s.sidebar_bots[0].id.clone();
+        s.chat.bot_notes.insert(
+            (krill_app_core::hosts::HostId::Local, bot_id),
+            (
+                std::time::Instant::now(),
+                make_bot_activity_notes(SESSION, 201_000, "behind-post"),
+            ),
+        );
+        s.sync_bot_item_notes(&key, cx);
+        assert_eq!(
+            s.chat.logs[&key].item_notes.0.len(),
+            4,
+            "post-clear remote notes with timestamp < local clock but > server_ms must appear"
+        );
+    });
+
+    // Case C: Subsequent `/clear` whose `chat_clear` RPC fails retains optimistic cutoff (220_000),
+    // and a later `chat_poll` returning the stale `200_500` must NOT undo the optimistic clear.
+    clear_mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.chat.now_override = Some(220);
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| state.set_value("/clear", window, cx));
+            s.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        assert_eq!(s.effective_chat_clear_cutoff(&key), Some(220_000));
+        s.chat.logs.get_mut(&key).unwrap().seeded = true;
+        s.poll_session_chat(pane, SESSION, cx);
+    });
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        assert_eq!(
+            s.effective_chat_clear_cutoff(&key),
+            Some(220_000),
+            "stale server cleared_at_ms in chat_poll must never undo a newer optimistic clear"
+        );
+        s.sync_bot_item_notes(&key, cx);
+        assert!(
+            s.chat.logs[&key].item_notes.0.is_empty(),
+            "notes hidden by failed-RPC optimistic clear must stay hidden"
+        );
+    });
 }

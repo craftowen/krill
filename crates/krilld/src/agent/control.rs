@@ -67,13 +67,30 @@ pub(crate) struct ClearedBindings {
     pub transcript_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_at_ms: Option<u64>,
 }
 
 const MAX_CLEARED_ENTRIES: usize = 32;
 
 impl ClearedBindings {
     pub(crate) fn is_empty(&self) -> bool {
-        self.session_ids.is_empty() && self.transcript_paths.is_empty() && self.cleared_at.is_none()
+        self.session_ids.is_empty()
+            && self.transcript_paths.is_empty()
+            && self.cleared_at.is_none()
+            && self.cleared_at_ms.is_none()
+    }
+
+    pub(crate) fn effective_cleared_at_ms(&self) -> Option<u64> {
+        self.cleared_at_ms
+            .or_else(|| self.cleared_at.map(|s| s.saturating_mul(1_000)))
+    }
+
+    fn stamp_cleared_now(&mut self) -> Option<u64> {
+        let now_ms = now_epoch_ms();
+        self.cleared_at_ms = now_ms;
+        self.cleared_at = now_ms.map(|ms| ms / 1_000).or_else(now_epoch_secs);
+        self.effective_cleared_at_ms()
     }
 
     pub(crate) fn contains(&self, sid: Option<&str>, path: Option<&Path>) -> bool {
@@ -386,7 +403,7 @@ impl Control {
         session: SessionId,
         extra_sids: &[&str],
         extra_paths: &[&str],
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<u64>> {
         let _guard = lock(&self.config);
         let mut cleared = self.read_cleared_locked(session);
         for sid in extra_sids {
@@ -404,8 +421,9 @@ impl Control {
             }
             self.write_stored_preserving_launched_at(session, &mut stored)?;
         }
-        cleared.cleared_at = now_epoch_secs();
-        self.write_cleared_locked(session, &cleared)
+        let cleared_at_ms = cleared.stamp_cleared_now();
+        self.write_cleared_locked(session, &cleared)?;
+        Ok(cleared_at_ms)
     }
 
     #[cfg(all(test, unix))]
@@ -774,12 +792,14 @@ impl Control {
                     cleared.record_id(old_sid);
                     cleared_changed = true;
                 }
-                if let Some(old_tp) = stored.transcript_path.as_deref() {
+                if let Some(old_tp) = stored.transcript_path.as_deref()
+                    && transcript_path != Some(old_tp)
+                {
                     cleared.record_path(old_tp);
                     cleared_changed = true;
                 }
                 if cleared_changed {
-                    cleared.cleared_at = now_epoch_secs();
+                    cleared.stamp_cleared_now();
                     self.write_cleared_locked(session, &cleared).ok();
                 }
             } else {
@@ -852,16 +872,39 @@ impl Control {
         }
         let next_blocked = blocked || foreign_session_id;
         let had_session_id = stored.session_id.is_some();
+        let is_terminal_clear_rotation = !is_subagent_or_foreign
+            && event_name.is_some_and(|event| matches!(event, "SessionStart" | "sessionStart"))
+            && payload
+                .as_ref()
+                .ok()
+                .and_then(|p| p.get("source").and_then(serde_json::Value::as_str))
+                == Some("clear")
+            && had_session_id
+            && id != stored.session_id.as_deref();
+        if is_terminal_clear_rotation {
+            if let Some(old_sid) = stored.session_id.as_deref() {
+                cleared.record_id(old_sid);
+            }
+            if let Some(old_tp) = stored.transcript_path.as_deref()
+                && transcript_path != Some(old_tp)
+            {
+                cleared.record_path(old_tp);
+            }
+            cleared.stamp_cleared_now();
+            self.write_cleared_locked(session, &cleared).ok();
+        }
         let should_update_id = !is_subagent_or_foreign
             && id.is_some_and(|incoming| stored.session_id.as_deref() != Some(incoming));
+        let should_clear_stale_id = is_terminal_clear_rotation && id.is_none();
         let should_update_transcript = !is_subagent_or_foreign
             && transcript_path
                 .is_some_and(|incoming| stored.transcript_path.as_deref() != Some(incoming));
-        let should_clear_stale_transcript = should_update_id
+        let should_clear_stale_transcript = (should_update_id || should_clear_stale_id)
             && had_session_id
             && transcript_path.is_none()
             && stored.transcript_path.is_some();
         if !should_update_id
+            && !should_clear_stale_id
             && !should_update_transcript
             && !should_clear_stale_transcript
             && (!next_blocked || stored.hibernation_blocked)
@@ -870,6 +913,8 @@ impl Control {
         }
         if should_update_id && let Some(id) = id {
             stored.session_id = Some(id.to_owned());
+        } else if should_clear_stale_id {
+            stored.session_id = None;
         }
         if should_update_transcript && let Some(tp) = transcript_path {
             stored.transcript_path = Some(tp.to_owned());
@@ -1100,6 +1145,13 @@ fn now_epoch_secs() -> Option<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs())
+}
+
+fn now_epoch_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn file_launched_at(path: &Path) -> Option<u64> {

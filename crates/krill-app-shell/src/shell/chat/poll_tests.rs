@@ -812,6 +812,7 @@ fn apply_chat_tail_rebases_answered_and_submissions_to_chat_base_origin(
         let page = ChatPage {
             start: 500,
             has_earlier: true,
+            cleared_at_ms: None,
             snapshot: ChatPollSnapshot {
                 agent: "claude".into(),
                 session_id: "tail-ans".into(),
