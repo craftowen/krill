@@ -343,6 +343,7 @@ impl Shell {
                 self.bot_ui.templates = Some((dialog, sub));
             }
         }
+        Self::defer_notify(cx);
         cx.notify();
     }
 

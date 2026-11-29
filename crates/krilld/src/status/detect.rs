@@ -4,6 +4,7 @@
 //! 문구·글리프 지식은 [`ScreenRules`]에 있고 서명 규칙 파일(MK-091)로 교체할 수 있다.
 //! 기본값은 내장 규칙이다.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use krill_proto::agent::rules::{MenuHit, ScreenRules, has_pending_question};
@@ -33,6 +34,59 @@ pub fn badge(status: &AgentStatus) -> Option<&'static str> {
     status.badge()
 }
 
+/// `(revision, title, rules)`가 같을 때 재사용하는 화면·제목 판정 결과.
+/// 시간 조건(`QUIET`, `STRAY_WAITING`, `STRAY_WORKING`)과 `AgentStatus` 분기는 캐시하지 않고 매 틱 평가한다.
+#[derive(Debug, Clone, Copy)]
+struct ScreenEval {
+    menu: Option<AgentState>,
+    title_state: Option<AgentState>,
+    flags: u8,
+}
+
+impl ScreenEval {
+    const PENDING_QUESTION: u8 = 1 << 0;
+    const IS_PROMPT: u8 = 1 << 1;
+    const ACTIVE_WORK: u8 = 1 << 2;
+    const AGY_INTERRUPTED: u8 = 1 << 3;
+
+    const fn pending_question(self) -> bool {
+        self.flags & Self::PENDING_QUESTION != 0
+    }
+
+    const fn is_prompt(self) -> bool {
+        self.flags & Self::IS_PROMPT != 0
+    }
+
+    const fn active_work(self) -> bool {
+        self.flags & Self::ACTIVE_WORK != 0
+    }
+
+    const fn agy_interrupted(self) -> bool {
+        self.flags & Self::AGY_INTERRUPTED != 0
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScreenEvalCache {
+    revision: u64,
+    title: String,
+    eval: ScreenEval,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EvalCounts {
+    pub(crate) screen_evals: usize,
+    pub(crate) pending_question: usize,
+    pub(crate) auth_login: usize,
+    pub(crate) menu_hit: usize,
+    pub(crate) title_state: usize,
+    pub(crate) is_prompt: usize,
+    pub(crate) active_work: usize,
+    pub(crate) agy_interrupted: usize,
+    pub(crate) rules_swaps: usize,
+}
+
 /// 세션별 화면 이력. 저장하지 않는다: 재기동 직후에는 waiting 해제를 위해 대화상자를 다시 봐야 한다.
 #[derive(Debug)]
 pub struct Detector {
@@ -47,7 +101,12 @@ pub struct Detector {
     stray_waiting: Option<(u64, Instant)>,
     /// hook `Working` 중 스피너·출력 변화 없이 빈 컴포저가 유지된 `(since_unix_ns, revision, first_seen)`.
     idle_working: Option<(u64, u64, Instant)>,
-    rules: ScreenRules,
+    rules: Arc<ScreenRules>,
+    screen_cache: Option<ScreenEvalCache>,
+    #[cfg(test)]
+    eval_counts: EvalCounts,
+    #[cfg(test)]
+    bypass_cache: bool,
 }
 
 impl Default for Detector {
@@ -67,8 +126,30 @@ impl Detector {
             dialog_waiting_since: None,
             stray_waiting: None,
             idle_working: None,
-            rules,
+            rules: Arc::new(rules),
+            screen_cache: None,
+            #[cfg(test)]
+            eval_counts: EvalCounts::default(),
+            #[cfg(test)]
+            bypass_cache: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uncached_with_rules(rules: ScreenRules) -> Self {
+        let mut detector = Self::with_rules(rules);
+        detector.bypass_cache = true;
+        detector
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_counts(&self) -> EvalCounts {
+        self.eval_counts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_eval_counts(&mut self) {
+        self.eval_counts = EvalCounts::default();
     }
 
     /// 현재 쓰는 화면 규칙.
@@ -78,7 +159,28 @@ impl Detector {
 
     /// 화면 규칙을 바꾼다. 서명 파일이 교체되면 감시 루프가 호출한다.
     pub fn set_rules(&mut self, rules: ScreenRules) {
+        if self.rules.as_ref() == &rules {
+            return;
+        }
+        self.rules = Arc::new(rules);
+        self.screen_cache = None;
+        #[cfg(test)]
+        {
+            self.eval_counts.rules_swaps += 1;
+        }
+    }
+
+    /// 공유된 규칙 `Arc`로 교체한다. 포인터가 같으면 깊은 비교·복제·캐시 무효화를 건너뛴다.
+    pub(crate) fn set_rules_shared(&mut self, rules: Arc<ScreenRules>) {
+        if Arc::ptr_eq(&self.rules, &rules) {
+            return;
+        }
         self.rules = rules;
+        self.screen_cache = None;
+        #[cfg(test)]
+        {
+            self.eval_counts.rules_swaps += 1;
+        }
     }
 }
 
@@ -110,27 +212,16 @@ impl Detector {
         let quiet = self
             .changed
             .is_some_and(|at| now.saturating_duration_since(at) >= QUIET);
-        let pending_question = has_pending_question(screen);
-        let question_quiet = if pending_question {
+        let eval = self.cached_or_eval_screen(title, screen, revision);
+        let question_quiet = if eval.pending_question() {
             now.saturating_duration_since(*self.pending_question_since.get_or_insert(now)) >= QUIET
         } else {
             self.pending_question_since = None;
             false
         };
-        let agy_auth_blocked = krill_proto::screen::agy::auth_login_text(screen);
-        let menu = if agy_auth_blocked {
-            Some(AgentState::Blocked)
-        } else {
-            self.rules
-                .menu_hit(screen)
-                .map(|hit| match hit {
-                    MenuHit::Blocked => AgentState::Blocked,
-                    MenuHit::Waiting => AgentState::Waiting,
-                })
-                .or(pending_question.then_some(AgentState::Waiting))
-        };
-        let title_state = self.title_state(title);
-        let at_prompt = idle_composer || self.rules.is_prompt(screen);
+        let menu = eval.menu;
+        let title_state = eval.title_state;
+        let at_prompt = idle_composer || eval.is_prompt();
         if matches!(status.state, AgentState::Waiting | AgentState::Blocked)
             && matches!(status.source, Some(Source::Hook | Source::Screen))
         {
@@ -194,10 +285,10 @@ impl Detector {
             && menu.is_none()
             && title_state != Some(AgentState::Working)
             && idle_composer
-            && !screen_shows_active_work(screen)
+            && !eval.active_work()
         {
             let is_agy = krill_proto::agent::canonical_id(&status.agent) == "agy";
-            if is_agy && quiet && has_agy_interrupted_marker(screen) {
+            if is_agy && quiet && eval.agy_interrupted() {
                 self.idle_working = None;
                 return Some(Evidence {
                     state: AgentState::Done,
@@ -254,15 +345,98 @@ impl Detector {
         })
     }
 
+    fn cached_or_eval_screen(&mut self, title: &str, screen: &str, revision: u64) -> ScreenEval {
+        let use_cache = {
+            #[cfg(test)]
+            {
+                !self.bypass_cache
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
+        if use_cache
+            && let Some(cached) = self.screen_cache.as_ref()
+            && cached.revision == revision
+            && cached.title == title
+        {
+            return cached.eval;
+        }
+        let eval = self.eval_screen(title, screen);
+        if use_cache {
+            self.screen_cache = Some(ScreenEvalCache {
+                revision,
+                title: title.to_owned(),
+                eval,
+            });
+        }
+        eval
+    }
+
+    fn eval_screen(&mut self, title: &str, screen: &str) -> ScreenEval {
+        #[cfg(test)]
+        {
+            self.eval_counts.screen_evals += 1;
+            self.eval_counts.pending_question += 1;
+            self.eval_counts.auth_login += 1;
+        }
+        let pending_question = has_pending_question(screen);
+        let agy_auth_blocked = krill_proto::screen::agy::auth_login_text(screen);
+        let menu = if agy_auth_blocked {
+            Some(AgentState::Blocked)
+        } else {
+            #[cfg(test)]
+            {
+                self.eval_counts.menu_hit += 1;
+            }
+            self.rules
+                .menu_hit(screen)
+                .map(|hit| match hit {
+                    MenuHit::Blocked => AgentState::Blocked,
+                    MenuHit::Waiting => AgentState::Waiting,
+                })
+                .or(pending_question.then_some(AgentState::Waiting))
+        };
+        #[cfg(test)]
+        {
+            self.eval_counts.title_state += 1;
+            self.eval_counts.is_prompt += 1;
+            self.eval_counts.active_work += 1;
+            self.eval_counts.agy_interrupted += 1;
+        }
+        let title_state = self.title_state(title);
+        let is_prompt = self.rules.is_prompt(screen);
+        let active_work = screen_shows_active_work(screen);
+        let agy_interrupted = has_agy_interrupted_marker(screen);
+        let mut flags = 0u8;
+        if pending_question {
+            flags |= ScreenEval::PENDING_QUESTION;
+        }
+        if is_prompt {
+            flags |= ScreenEval::IS_PROMPT;
+        }
+        if active_work {
+            flags |= ScreenEval::ACTIVE_WORK;
+        }
+        if agy_interrupted {
+            flags |= ScreenEval::AGY_INTERRUPTED;
+        }
+        ScreenEval {
+            menu,
+            title_state,
+            flags,
+        }
+    }
+
     fn title_state(&mut self, title: &str) -> Option<AgentState> {
         let title = title.trim();
         if title == "π !" || title.starts_with("π ! ") {
             return Some(AgentState::Waiting);
         }
-        let (glyph, rest) = (
-            title.chars().next()?,
-            title.chars().skip(1).collect::<String>(),
-        );
+        let mut chars = title.chars();
+        let glyph = chars.next()?;
+        let rest = chars.as_str();
         let rules = &self.rules;
         if rest.starts_with(char::is_whitespace) {
             if glyph == rules.done_glyph || glyph == '◇' {
@@ -342,6 +516,16 @@ fn has_agy_interrupted_marker(screen: &str) -> bool {
         })
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower))
+}
+
 fn screen_shows_active_work(screen: &str) -> bool {
     screen
         .lines()
@@ -350,9 +534,8 @@ fn screen_shows_active_work(screen: &str) -> bool {
         .rev()
         .take(12)
         .any(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.contains("esc to interrupt")
-                || lower.contains("esc to cancel")
+            contains_ascii_ci(line, b"esc to interrupt")
+                || contains_ascii_ci(line, b"esc to cancel")
                 || line.contains("• Working")
                 || line.contains("Generating...")
                 || line.contains("Thinking...")
@@ -363,5 +546,7 @@ fn screen_shows_active_work(screen: &str) -> bool {
         })
 }
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod tests;
