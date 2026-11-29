@@ -8753,3 +8753,50 @@ fn remote_collapsed_reveal_fold_and_toggle_card_sessions(cx: &mut TestAppContext
         );
     });
 }
+
+#[gpui::test]
+fn toggle_card_sessions_expand_moves_cursor_to_focused_session(cx: &mut TestAppContext) {
+    let repo = PathBuf::from("/repo");
+    let wt = PathBuf::from("/repo/a");
+    let sidebar = cx.new(|cx| {
+        let mut s = Sidebar::new(None);
+        s.snapshot = Snapshot {
+            sessions: vec![
+                session(10, AgentState::Working, Some("/repo/a")),
+                session(11, AgentState::Done, Some("/repo/a")),
+            ],
+            trees: BTreeMap::from([(repo, vec![wt.clone()])]),
+        };
+        s.rebuild(cx);
+        s
+    });
+
+    sidebar.update(cx, |s, cx| {
+        // Focus session 11 while the worktree card is collapsed (no nested Session rows yet).
+        s.focused = Some(SessionId(11));
+        s.focused_host = HostId::Local;
+        let wt_idx = s
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Worktree(p) if p == &wt))
+            .unwrap();
+        s.cursor = Some(wt_idx);
+        assert!(!s.expanded_cards.contains(&wt));
+
+        // Expanding the card must rebuild rows first and move cursor onto focused session 11.
+        s.toggle_card_sessions(&wt, cx);
+        let cursor_row = s.cursor.and_then(|i| s.rows.get(i));
+        assert!(
+            matches!(cursor_row, Some(Row::Session(sess, true)) if sess.id == SessionId(11)),
+            "expanding a folded card should move cursor to the focused session row, got {cursor_row:?}"
+        );
+
+        // Collapsing the card again moves cursor cleanly back onto the worktree row.
+        s.toggle_card_sessions(&wt, cx);
+        let collapsed_row = s.cursor.and_then(|i| s.rows.get(i));
+        assert!(
+            matches!(collapsed_row, Some(Row::Worktree(p)) if p == &wt),
+            "collapsing card should return cursor to worktree row, got {collapsed_row:?}"
+        );
+    });
+}
