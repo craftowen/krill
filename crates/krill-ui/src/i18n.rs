@@ -513,7 +513,7 @@ catalog! {
         BP_TABS => ("봇 패널", "Bot panel"),
         BP_HOME => ("홈", "Home"),
         BP_CONNECTORS => ("커넥터", "Connectors"),
-        BP_CHATS => ("Chats", "Chats"),
+        BP_CHATS => ("채팅", "Chats"),
         BP_FILES => ("파일", "Files"),
         BP_IDLE => ("대기 중", "Idle"),
         BP_SHARE_BOT => ("봇 공유…", "Share bot…"),
@@ -1250,8 +1250,9 @@ catalog! {
         GRP_SEND_FAILED => ("메시지를 보내지 못했습니다: {err}", "Could not send message: {err}"),
         GRP_NO_MENTIONED_HINT => ("멘션된 봇이 없어 응답이 실행되지 않았습니다.", "No bots matched that mention."),
         // Domain A — Bots sidebar 1:1 parity
-        SB_SECTION_TITLE => ("Bots", "Bots"),
-        SB_HOME_CHAT_EXACT => ("Home Chat", "Home Chat"),
+        SB_SECTION_TITLE => ("봇", "Bots"),
+        SB_HOME_CHAT_EXACT => ("홈 채팅", "Home Chat"),
+        ERR_UNEXPECTED_RESPONSE => ("예상치 못한 응답을 받았습니다: {detail}", "Unexpected response: {detail}"),
         SB_RUNS_ON => ("{host}에서 실행 중", "Runs on {host}"),
         SB_UP_NEXT_NEW_ONE => ("새 제안 1개 · 클릭해 보기", "1 new suggestion · click to see"),
         SB_UP_NEXT_NEW_MANY => ("새 제안 {n}개 · 클릭해 보기", "{n} new suggestions · click to see"),
@@ -2398,6 +2399,23 @@ catalog! {
         AGY_WINDOWS_CHANGED => ("호스트 기본 계정이 변경되었습니다. 저장된 계정을 선택해 다시 적용하세요.", "The host default account changed. Select a saved account to apply it again."),
         AGY_STALE_USAGE => ("사용량을 조회하는 동안 네이티브 계정이 변경되었습니다. 사용량을 다시 새로고침하세요.", "The native account changed while reading usage. Refresh usage again."),
         AGY_ADD_ACCOUNT_HELP => ("계정을 추가하려면 agy에서 /logout을 실행하고 다시 로그인한 뒤 여기에서 저장하세요.", "To add an account, run /logout in agy, sign in again, then Save it here."),
+        AGY_SIGN_IN_GOOGLE => ("Google로 로그인", "Sign in with Google"),
+        AGY_ADD_ACCOUNT_IN_APP => ("다른 Google 계정으로 로그인합니다. 두 계정 모두 여기에 저장되어 서로 전환할 수 있습니다.", "Sign in to another Google account. Both stay saved here to switch between."),
+        AGY_SIGN_IN_STARTING => ("로그인을 시작하는 중…", "Starting sign-in…"),
+        AGY_SIGN_IN_FINISH_IN_BROWSER => ("브라우저에서 마친 뒤 코드를 붙여넣으세요.", "Finish in your browser, then paste the code."),
+        AGY_SIGN_IN_VERIFYING => ("로그인을 마무리하는 중…", "Finishing sign-in…"),
+        AGY_SIGN_IN_OTHER_WINDOW => ("다른 창에서 로그인이 진행 중입니다.", "Sign-in is in progress in another window."),
+        AGY_SIGN_IN_EXPIRED => ("로그인 시간이 초과되었습니다. 다시 시도하세요.", "Sign-in timed out. Try again."),
+        AGY_SIGN_IN_FAILED => ("로그인하지 못했습니다. 다시 시도하세요.", "Sign-in failed. Try again."),
+        AGY_SIGN_IN_CANCEL => ("로그인 취소", "Cancel sign-in"),
+        AGY_SIGN_IN_PASTE_CODE => ("코드를 붙여넣으세요", "Paste the code"),
+        AGY_SIGN_IN_CONTINUE => ("계속", "Continue"),
+        AGY_SIGN_IN_PAGE_DIDNT_OPEN => ("페이지가 열리지 않았나요?", "Page didn't open?"),
+        AGY_SIGN_IN_COPY_LINK => ("로그인 링크 복사", "Copy the sign-in link"),
+        AGY_SIGN_IN_COPIED => ("복사됨", "Copied"),
+        AGY_SIGN_IN_BAD_ANSWER => ("로그인 후 Google이 보여 주는 코드 또는 그 페이지의 주소를 붙여넣고 다시 시도하세요.", "Paste the code Google shows after you sign in, or the address of that page, then try again."),
+        AGY_LAUNCHES_USE => ("새로 실행하는 agy는 이 계정을 사용합니다", "New agy launches use this account"),
+        AGY_LOGIN_NOW => ("현재 agy 로그인", "agy's login right now"),
         AGY_TIME_JUST_NOW => ("방금 전", "just now"),
         AGY_TIME_MINUTES_AGO => ("{n}분 전", "{n}m ago"),
         AGY_TIME_HOURS_AGO => ("{n}시간 전", "{n}h ago"),
@@ -3215,6 +3233,19 @@ catalog! {
         PICKER_MODEL => ("모델", "Model"),
         PICKER_EFFORT => ("사고 수준", "Thinking level"),
         PICKER_WAIT => ("에이전트가 입력을 기다릴 때 바꿀 수 있습니다", "Available while the agent waits for input"),
+        PICKER_MODEL_SEARCH_PLACEHOLDER => ("모델 검색…", "Search models…"),
+        PICKER_MODEL_NO_MATCH => ("일치하는 모델이 없습니다", "No matching models"),
+        PICKER_LOADING => ("모델 목록을 불러오는 중입니다", "Loading models…"),
+        PICKER_UNAVAILABLE => ("이 세션에서는 실시간 모델 변경을 지원하지 않습니다", "Live model switching isn't available in this session"),
+        PICKER_CLI_NOT_FOUND => ("Antigravity CLI를 찾을 수 없습니다", "Antigravity CLI was not found"),
+        PICKER_CLI_TOO_OLD => ("모델 변경에는 최신 버전의 CLI가 필요합니다", "Update the CLI to switch models here"),
+        PICKER_LIST_FAILED => ("모델 목록을 불러오지 못했습니다. 잠시 후 다시 시도하세요", "Could not load models. Try again in a moment"),
+        PICKER_WINDOWS_UNAVAILABLE => ("Windows에서는 실시간 모델 변경을 지원하지 않습니다", "Live model switching isn't available on Windows"),
+        PICKER_CONFIRM_IN_TERM => ("터미널에서 확인이 필요합니다. Term 보기에서 진행하세요", "Confirmation needed in terminal. Confirm in Term"),
+        PICKER_NOT_CONFIRMED => ("변경 확인 응답을 받지 못했습니다. 터미널을 확인해 주세요", "Model change wasn't confirmed. Check the terminal"),
+        PICKER_SESSION_UNAVAILABLE => ("세션이 응답하지 않아 변경하지 못했습니다", "Could not reach the session to apply changes"),
+        EFFORT_AUTO => ("자동", "Auto"),
+        EFFORT_DEFAULT => ("기본", "Default"),
         EFFORT_MINIMAL => ("최소", "Minimal"),
         EFFORT_LOW => ("낮음", "Low"),
         EFFORT_MEDIUM => ("보통", "Medium"),
@@ -3392,7 +3423,26 @@ catalog! {
         LIMIT_TURN_ON_AUTO => ("초기화 시 자동 계속", "Continue automatically at reset"),
         LIMIT_CANCEL_AT => ("{time}에 계속하지 않기", "Don't continue at {time}"),
         LIMIT_AGENT => ("에이전트", "Agent"),
-        AUTO_CONTINUE_PROMPT => ("Continue from where you stopped.", "Continue from where you stopped."),
+        AUTO_CONTINUE_PROMPT => ("중단된 곳부터 이어서 진행해 주세요.", "Continue from where you stopped."),
+        ORCHESTRATION_SENDER => ("Krill 오케스트레이션", "Krill orchestration"),
+        PLAIN_TEXT => ("텍스트", "Text"),
+        TOOL_NOT_CONFIGURED => ("도구 `{name}`이 이 봇에 설정되어 있지 않습니다", "Tool `{name}` is not configured on this bot"),
+        ATTACH_LIMIT_EXCEEDED => ("첨부 파일은 한 번에 최대 {limit}개까지 추가할 수 있습니다", "Up to {limit} attachments per message"),
+        ATTACH_UNREADABLE => ("첨부 파일을 읽을 수 없습니다: {name}", "Could not read attachment: {name}"),
+        FIND_PREV => ("이전 결과", "Previous match"),
+        FIND_NEXT => ("다음 결과", "Next match"),
+        FIND_CLOSE => ("검색 닫기", "Close search"),
+        MORE_OPTIONS => ("더 보기", "More options"),
+        WORKER_STARTING => ("시작 중", "Starting"),
+        PENDING_DISMISS => ("닫기", "Dismiss"),
+        SLASH_NEW_DESC => ("새 대화 시작", "Start a new conversation"),
+        SHORT_AGO_NOW => ("방금", "now"),
+        SHORT_AGO_MINUTES => ("{n}분", "{n}m"),
+        SHORT_AGO_HOURS => ("{n}시간", "{n}h"),
+        SHORT_AGO_DAYS => ("{n}일", "{n}d"),
+        SHORT_AGO_WEEKS => ("{n}주", "{n}w"),
+        SHORT_AGO_MONTHS => ("{n}개월", "{n}mo"),
+        SHORT_AGO_YEARS => ("{n}년", "{n}y"),
         MANAGE_ACCOUNTS => ("계정 관리…", "Manage accounts…"),
         ADD_ACCOUNT => ("계정 추가…", "Add account…"),
         PLAN_APPROVAL_BADGE => ("계획 승인", "Plan approval"),
@@ -4239,7 +4289,7 @@ catalog! {
         CONN_GOOGLE_NEW_APP_HINT => ("새 Google 앱을 설정하려면 Google Cloud Console에서 데스크톱 OAuth 클라이언트 JSON을 받아 선택하세요.", "To set up a new Google app, download a Desktop OAuth client JSON from Google Cloud Console and pick it here."),
         LOOK_STEPS_CHECKING => ("둘러보기 진행 중…", "Looking around…"),
         LOOK_STEPS_TOGGLE => ("둘러보기 걸음 보기", "Toggle look steps"),
-        CHAT_HOME_TITLE => ("Home Chat", "Home Chat"),
+        CHAT_HOME_TITLE => ("홈 채팅", "Home Chat"),
     }
 }
 
@@ -4885,13 +4935,17 @@ pub const SETTINGS_SEARCH_INDEX: &[(crate::admin_tab::AdminTab, Message, &[&str]
     ),
     (
         crate::admin_tab::AdminTab::Agents,
-        catalog::settings::SKILLS_TITLE,
-        &["스킬", "훅", "skill", "hook"],
-    ),
-    (
-        crate::admin_tab::AdminTab::Agents,
         catalog::settings::AUTO_SETUP_ALL_TITLE,
-        &["자동 설정", "원클릭", "auto setup", "one click"],
+        &[
+            "자동 설정",
+            "원클릭",
+            "스킬",
+            "훅",
+            "auto setup",
+            "one click",
+            "skill",
+            "hook",
+        ],
     ),
     (
         crate::admin_tab::AdminTab::Agents,
@@ -5031,6 +5085,18 @@ pub const SETTINGS_SEARCH_INDEX: &[(crate::admin_tab::AdminTab, Message, &[&str]
         ],
     ),
     (
+        crate::admin_tab::AdminTab::QuickCommands,
+        catalog::settings::TAB_QUICK_COMMANDS,
+        &[
+            "빠른 명령",
+            "단축 명령",
+            "스니펫",
+            "quick command",
+            "quick commands",
+            "snippet",
+        ],
+    ),
+    (
         crate::admin_tab::AdminTab::Shortcuts,
         catalog::settings::TAB_SHORTCUTS,
         &["단축키", "키 바인딩", "shortcut", "keybinding", "keys.toml"],
@@ -5071,6 +5137,20 @@ pub const SETTINGS_SEARCH_INDEX: &[(crate::admin_tab::AdminTab, Message, &[&str]
             "worktree cleanup",
             "target",
             "node_modules",
+        ],
+    ),
+    (
+        crate::admin_tab::AdminTab::Feedback,
+        catalog::settings::TAB_FEEDBACK,
+        &[
+            "피드백",
+            "의견",
+            "버그",
+            "제보",
+            "문의",
+            "feedback",
+            "bug",
+            "report",
         ],
     ),
     (
@@ -6003,6 +6083,18 @@ mod platform_shortcut_tests {
             ko_spawn
                 .contains(catalog::settings::REMOTE_HOST_DISCONNECTED.in_language(Language::Ko)),
             "{ko_spawn}"
+        );
+    }
+
+    #[test]
+    fn bots_sidebar_section_title_is_translated_in_korean() {
+        assert_eq!(
+            catalog::bots::SB_SECTION_TITLE.in_language(Language::Ko),
+            "봇"
+        );
+        assert_eq!(
+            catalog::bots::SB_SECTION_TITLE.in_language(Language::En),
+            "Bots"
         );
     }
 }

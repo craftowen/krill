@@ -143,19 +143,35 @@ impl DisplayFeed {
             let item = &items[rel_idx];
             if !is_work_or_foldable(item.kind, foldable[rel_idx]) {
                 let abs_idx = base_index + rel_idx;
-                // A bot's launch preamble is its instructions, not something its owner said.
-                let item = match (
-                    item.kind,
-                    krill_proto::bots::strip_launch_preamble(&item.text),
-                ) {
-                    (ChatItemKind::User, Some("")) => {
-                        rel_idx += 1;
-                        continue;
+                // A bot's launch preamble is its instructions, not something its owner said;
+                // its trailing `[[KRILL_QUIET]]` marker is internal silence, never shown to users.
+                let item = match item.kind {
+                    ChatItemKind::User => {
+                        match krill_proto::bots::strip_launch_preamble(&item.text) {
+                            Some("") => {
+                                rel_idx += 1;
+                                continue;
+                            }
+                            Some(words) => Arc::new(ChatItem {
+                                text: words.to_owned(),
+                                ..(**item).clone()
+                            }),
+                            None => Arc::clone(item),
+                        }
                     }
-                    (ChatItemKind::User, Some(words)) => Arc::new(ChatItem {
-                        text: words.to_owned(),
-                        ..(**item).clone()
-                    }),
+                    ChatItemKind::Assistant => {
+                        match krill_proto::bots::strip_quiet_marker(&item.text) {
+                            Some("") => {
+                                rel_idx += 1;
+                                continue;
+                            }
+                            Some(cleaned) => Arc::new(ChatItem {
+                                text: cleaned.to_owned(),
+                                ..(**item).clone()
+                            }),
+                            None => Arc::clone(item),
+                        }
+                    }
                     _ => Arc::clone(item),
                 };
                 if item.kind == ChatItemKind::User && is_context_cleared_marker(&item.text) {
@@ -204,12 +220,7 @@ impl DisplayFeed {
                 rel_idx += 1;
                 continue;
             }
-            let mut rel_end = rel_idx + 1;
-            while rel_end < items.len()
-                && is_work_or_foldable(items[rel_end].kind, foldable[rel_end])
-            {
-                rel_end += 1;
-            }
+            let rel_end = work_run_end(items, &foldable, rel_idx);
             let slice = &items[rel_idx..rel_end];
             let has_tool = slice.iter().any(|entry| {
                 matches!(
@@ -1211,16 +1222,9 @@ fn fold_turns(
     out
 }
 
-/// Orca's `formatNativeChatDuration`: `16s`, `2m 5s`, `1h 3m 0s`.
+/// Formats completed turn durations in the active UI language (`16초`/`16s`, `2분 5초`/`2m 5s`, `1시간 2분`/`1h 2m`).
 pub(super) fn format_turn_duration(secs: u64) -> String {
-    if secs < 60 {
-        return format!("{secs}s");
-    }
-    let minutes = secs / 60;
-    if minutes < 60 {
-        return format!("{minutes}m {}s", secs % 60);
-    }
-    format!("{}h {}m {}s", minutes / 60, minutes % 60, secs % 60)
+    format_elapsed_secs(secs)
 }
 
 /// One change to a bot's item shown in its chat.
@@ -1277,7 +1281,11 @@ pub(crate) fn parse_inbound_notice(text: &str) -> Option<InboundNotice> {
         }
         if from.is_empty() {
             // Pointers from daemons before senders were named.
-            from.push("Krill orchestration".to_owned());
+            from.push(
+                krill_app_core::i18n::catalog::chat::ORCHESTRATION_SENDER
+                    .get()
+                    .to_owned(),
+            );
         }
         return Some(InboundNotice {
             kind,
@@ -1713,10 +1721,15 @@ impl WorkRun {
                     });
                 }
                 ChatItemKind::Assistant => {
-                    steps.push(WorkStep::Note {
-                        abs_idx,
-                        item: Arc::clone(item),
-                    });
+                    let item = match krill_proto::bots::strip_quiet_marker(&item.text) {
+                        Some("") => continue,
+                        Some(cleaned) => Arc::new(ChatItem {
+                            text: cleaned.to_owned(),
+                            ..(**item).clone()
+                        }),
+                        None => Arc::clone(item),
+                    };
+                    steps.push(WorkStep::Note { abs_idx, item });
                 }
                 _ => {}
             }
@@ -2521,11 +2534,17 @@ fn is_turn_boundary(kind: ChatItemKind) -> bool {
     )
 }
 
+fn is_pure_quiet_assistant(item: &ChatItem) -> bool {
+    item.kind == ChatItemKind::Assistant
+        && krill_proto::bots::strip_quiet_marker(&item.text) == Some("")
+}
+
 pub(super) fn is_foldable_preamble(item: &ChatItem) -> bool {
     if item.kind != ChatItemKind::Assistant {
         return false;
     }
-    let trimmed = item.text.trim();
+    let text = krill_proto::bots::strip_quiet_marker(&item.text).unwrap_or(&item.text);
+    let trimmed = text.trim();
     !trimmed.is_empty()
         && trimmed.chars().count() <= MAX_PREAMBLE_CHARS
         && !trimmed.contains('\n')
@@ -2546,6 +2565,9 @@ pub(super) fn compute_foldable_notes(items: &[Arc<ChatItem>]) -> Vec<bool> {
             continue;
         }
         if item.kind == ChatItemKind::Assistant {
+            if is_pure_quiet_assistant(item) {
+                continue;
+            }
             if seen_tool_ahead && is_foldable_preamble(item) {
                 foldable[idx] = true;
             } else {
@@ -2560,6 +2582,28 @@ fn is_work_or_foldable(kind: ChatItemKind, folded: bool) -> bool {
     is_work_kind(kind) || folded
 }
 
+fn work_run_end(items: &[Arc<ChatItem>], foldable: &[bool], start: usize) -> usize {
+    let mut rel_end = start + 1;
+    loop {
+        while rel_end < items.len() && is_work_or_foldable(items[rel_end].kind, foldable[rel_end]) {
+            rel_end += 1;
+        }
+        let mut probe = rel_end;
+        while probe < items.len() && is_pure_quiet_assistant(&items[probe]) {
+            probe += 1;
+        }
+        if probe > rel_end
+            && probe < items.len()
+            && is_work_or_foldable(items[probe].kind, foldable[probe])
+        {
+            rel_end = probe;
+        } else {
+            break;
+        }
+    }
+    rel_end
+}
+
 pub(super) fn straddling_run_rel_start(items: &[Arc<ChatItem>], excess: usize) -> Option<usize> {
     if excess == 0 || excess >= items.len() {
         return None;
@@ -2571,10 +2615,7 @@ pub(super) fn straddling_run_rel_start(items: &[Arc<ChatItem>], excess: usize) -
             rel_idx += 1;
             continue;
         }
-        let mut rel_end = rel_idx + 1;
-        while rel_end < items.len() && is_work_or_foldable(items[rel_end].kind, foldable[rel_end]) {
-            rel_end += 1;
-        }
+        let rel_end = work_run_end(items, &foldable, rel_idx);
         let has_tool = items[rel_idx..rel_end].iter().any(|entry| {
             matches!(
                 entry.kind,

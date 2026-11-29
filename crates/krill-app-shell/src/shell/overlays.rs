@@ -61,6 +61,7 @@ impl super::Shell {
     pub(super) fn open_pending_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(env) = self.pending.onboarding.take() {
             self.open_onboarding_modal(env, window, cx);
+            Self::defer_notify(cx);
         }
     }
 

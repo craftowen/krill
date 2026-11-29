@@ -478,7 +478,13 @@ impl Shared {
             daemon: conn.daemon_identity,
             machine: conn.machine_identity,
         };
-        let res = f(&mut conn.stream);
+        let res = f(&mut conn.stream).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                io::Error::from(io::ErrorKind::TimedOut)
+            } else {
+                e
+            }
+        });
         if !self.target.is_current() {
             *guard = None;
             return Err(io::ErrorKind::Interrupted.into());
@@ -631,10 +637,16 @@ impl Shared {
         let result = self.with_identified_conn(
             FEAT_CONTROL | FEAT_HOOK | FEAT_SIDEBAR,
             Duration::from_secs(5),
-            |stream| fetch_from(stream, &external, is_local),
+            |stream| fetch_from_tracked(stream, &external, is_local),
         );
         match result {
-            Ok(((snapshot, branches, histories, closed), identities, epoch)) => {
+            Ok((((snapshot, branches, histories, closed), stream_aligned), identities, epoch)) => {
+                if !stream_aligned
+                    && let Ok(mut guard) = self.conn.lock()
+                    && guard.as_ref().is_some_and(|c| c.epoch == epoch)
+                {
+                    *guard = None;
+                }
                 if let Ok(mut guard) = self.branches.lock() {
                     *guard = branches;
                 }
@@ -1109,36 +1121,60 @@ fn strip_verbatim(bytes: Vec<u8>) -> Vec<u8> {
     }
 }
 
-fn fetch_from(
-    stream: &mut UnixStream,
-    external: &BTreeMap<PathBuf, super::external::ExternalHit>,
-    is_local: bool,
-) -> io::Result<(
+type FetchedSnapshot = (
     Snapshot,
     BTreeMap<PathBuf, String>,
     super::PromptHistories,
     krill_proto::control::ClosedSessionRanges,
-)> {
+);
+
+#[cfg(all(test, unix))]
+fn fetch_from<S: io::Read + io::Write>(
+    stream: &mut S,
+    external: &BTreeMap<PathBuf, super::external::ExternalHit>,
+    is_local: bool,
+) -> io::Result<FetchedSnapshot> {
+    fetch_from_tracked(stream, external, is_local).map(|(fetched, _)| fetched)
+}
+
+fn fetch_from_tracked<S: io::Read + io::Write>(
+    stream: &mut S,
+    external: &BTreeMap<PathBuf, super::external::ExternalHit>,
+    is_local: bool,
+) -> io::Result<(FetchedSnapshot, bool)> {
     use krill_proto::ipc;
-    let mut call = |request: Request| -> io::Result<Reply> {
-        stream.write_all(&request.encode()?)?;
+    // 네 요청을 한 번에 써서 왕복을 줄이고, 같은 연결에서 차례로 읽어 세션 목록과 어긋나지 않게 한다.
+    let mut batch = Vec::with_capacity(64);
+    for request in [
+        Request::List,
+        Request::States,
+        Request::Sidebar,
+        Request::SessionAccounts,
+    ] {
+        batch.extend_from_slice(&request.encode()?);
+    }
+    stream.write_all(&batch)?;
+    let mut read_reply = || -> io::Result<Reply> {
         let (kind, bytes) = ipc::read_frame(stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
         Reply::decode(kind, &bytes).map_err(io::Error::other)
     };
-    let Reply::Sessions(sessions) = call(Request::List)? else {
+    let Reply::Sessions(sessions) = read_reply()? else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    let Reply::States(states) = call(Request::States)? else {
+    let Reply::States(states) = read_reply()? else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    let Reply::Sidebar(data) = call(Request::Sidebar)? else {
+    let Reply::Sidebar(data) = read_reply()? else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    // OWE-707: 실행 당시 계정 표시용. 구 데몬(`BadRequest`·`Failed`)이면 비워 배지를 숨긴다.
+    // OWE-707: 실행 당시 계정 표시용. 구 데몬(`BadRequest`·`Failed`·읽기 오류)이면 비워 배지를 숨긴다.
     // 같은 연결에서 이어서 읽어 세션 목록과 어긋나지 않게 한다. PTY에는 손대지 않는다.
-    let accounts: BTreeMap<_, _> = match call(Request::SessionAccounts) {
-        Ok(Reply::SessionAccounts(list)) => list.into_iter().map(|a| (a.session, a)).collect(),
-        Ok(_) | Err(_) => BTreeMap::new(),
+    let (accounts, stream_aligned): (BTreeMap<_, _>, bool) = match read_reply() {
+        Ok(Reply::SessionAccounts(list)) => {
+            (list.into_iter().map(|a| (a.session, a)).collect(), true)
+        }
+        Ok(_) => (BTreeMap::new(), true),
+        Err(_) => (BTreeMap::new(), false),
     };
     let path = |bytes: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(strip_verbatim(bytes)));
     let branches: BTreeMap<PathBuf, String> = data
@@ -1244,7 +1280,10 @@ fn fetch_from(
         .into_iter()
         .filter(|(id, _)| sessions.iter().any(|s| s.id == *id))
         .collect();
-    Ok((Snapshot { sessions, trees }, branches, histories, closed))
+    Ok((
+        (Snapshot { sessions, trees }, branches, histories, closed),
+        stream_aligned,
+    ))
 }
 
 #[cfg(test)]
@@ -2025,6 +2064,293 @@ mod tests {
         t1.join().unwrap();
         t2.join().unwrap();
         drop(socket);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    struct FakeSnapshotStream {
+        writes: Vec<Vec<u8>>,
+        replies: std::collections::VecDeque<Vec<u8>>,
+        current: Option<(Vec<u8>, usize)>,
+        reply_frames_read: usize,
+        eof_reads: usize,
+        writes_before_first_read: Option<usize>,
+    }
+
+    impl FakeSnapshotStream {
+        fn new(replies: Vec<Reply>) -> Self {
+            Self {
+                writes: Vec::new(),
+                replies: replies
+                    .into_iter()
+                    .map(|reply| reply.encode().unwrap())
+                    .collect(),
+                current: None,
+                reply_frames_read: 0,
+                eof_reads: 0,
+                writes_before_first_read: None,
+            }
+        }
+
+        fn decoded_requests(&self) -> Vec<Request> {
+            let mut combined = Vec::new();
+            for chunk in &self.writes {
+                combined.extend_from_slice(chunk);
+            }
+            let mut cursor = io::Cursor::new(combined);
+            let mut out = Vec::new();
+            while let Some((kind, body)) = krill_proto::ipc::read_frame(&mut cursor).unwrap() {
+                out.push(Request::decode(kind, &body).unwrap());
+            }
+            out
+        }
+    }
+
+    impl io::Write for FakeSnapshotStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl io::Read for FakeSnapshotStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.writes_before_first_read.is_none() {
+                self.writes_before_first_read = Some(self.writes.len());
+            }
+            if self.current.is_none() {
+                if let Some(next) = self.replies.pop_front() {
+                    self.reply_frames_read += 1;
+                    self.current = Some((next, 0));
+                } else {
+                    self.eof_reads += 1;
+                    return Ok(0);
+                }
+            }
+            let Some((frame, offset)) = self.current.as_mut() else {
+                return Ok(0);
+            };
+            let remaining = &frame[*offset..];
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            *offset += n;
+            if *offset >= frame.len() {
+                self.current = None;
+            }
+            Ok(n)
+        }
+    }
+
+    fn base_snapshot_replies() -> [Reply; 3] {
+        use krill_proto::SessionId;
+        use krill_proto::control::{AgentStatus, Info, SessionStatus, SidebarData};
+        [
+            Reply::Sessions(vec![Info {
+                session: SessionId(7),
+                pid: 42,
+                status: None,
+            }]),
+            Reply::States(vec![SessionStatus {
+                session: SessionId(7),
+                status: AgentStatus {
+                    state: AgentState::Working,
+                    agent: "claude".into(),
+                    ..AgentStatus::UNKNOWN
+                },
+            }]),
+            Reply::Sidebar(SidebarData::default()),
+        ]
+    }
+
+    #[test]
+    fn pipelined_snapshot_writes_four_requests_once_and_reads_four_replies() {
+        use krill_proto::SessionId;
+        use krill_proto::control::SessionAccount;
+
+        let [sessions, states, sidebar] = base_snapshot_replies();
+        let expected_account = SessionAccount {
+            session: SessionId(7),
+            account_id: "claude-work".into(),
+            label: "Work Max".into(),
+        };
+        let mut stream = FakeSnapshotStream::new(vec![
+            sessions,
+            states,
+            sidebar,
+            Reply::SessionAccounts(vec![expected_account.clone()]),
+        ]);
+        let ((snapshot, ..), stream_aligned) =
+            fetch_from_tracked(&mut stream, &BTreeMap::new(), false).unwrap();
+
+        assert_eq!(
+            stream.writes.len(),
+            1,
+            "all 4 requests must be sent in a single write"
+        );
+        assert_eq!(
+            stream.writes_before_first_read,
+            Some(1),
+            "pipelined write must complete before the first reply read"
+        );
+        assert_eq!(
+            stream.decoded_requests(),
+            vec![
+                Request::List,
+                Request::States,
+                Request::Sidebar,
+                Request::SessionAccounts,
+            ]
+        );
+        assert_eq!(stream.reply_frames_read, 4);
+        assert!(stream.replies.is_empty());
+        assert!(stream.current.is_none());
+        assert!(stream_aligned);
+        assert_eq!(snapshot.sessions.len(), 1);
+        assert_eq!(snapshot.sessions[0].id, SessionId(7));
+        assert_eq!(snapshot.sessions[0].account, Some(expected_account));
+    }
+
+    #[test]
+    fn pipelined_snapshot_tolerates_legacy_session_accounts_failures_and_eof() {
+        use krill_proto::control::Failure;
+
+        for fourth in [
+            Some(Reply::Failed(Failure::BadRequest)),
+            Some(Reply::Failed(Failure::Denied)),
+            None,
+        ] {
+            let [sessions, states, sidebar] = base_snapshot_replies();
+            let mut replies = vec![sessions, states, sidebar];
+            let expect_aligned = fourth.is_some();
+            if let Some(reply) = fourth {
+                replies.push(reply);
+            }
+            let mut stream = FakeSnapshotStream::new(replies);
+            let ((snapshot, ..), stream_aligned) =
+                fetch_from_tracked(&mut stream, &BTreeMap::new(), false).unwrap();
+
+            assert_eq!(stream.writes.len(), 1);
+            assert_eq!(
+                stream.decoded_requests(),
+                vec![
+                    Request::List,
+                    Request::States,
+                    Request::Sidebar,
+                    Request::SessionAccounts,
+                ]
+            );
+            assert_eq!(stream_aligned, expect_aligned);
+            if expect_aligned {
+                assert_eq!(stream.reply_frames_read, 4);
+                assert_eq!(stream.eof_reads, 0);
+            } else {
+                assert_eq!(stream.reply_frames_read, 3);
+                assert_eq!(stream.eof_reads, 1);
+            }
+            assert_eq!(snapshot.sessions.len(), 1);
+            assert_eq!(snapshot.sessions[0].account, None);
+        }
+    }
+
+    #[test]
+    fn pipelined_snapshot_rejects_errors_in_first_three_replies_and_drops_conn() {
+        use krill_proto::control::Failure;
+        use krill_proto::ipc::{self as wire, ServerHello};
+        use std::os::unix::net::UnixListener;
+
+        let [s, st, sb] = base_snapshot_replies();
+        let error_cases: [(Vec<Reply>, io::ErrorKind, usize); 7] = [
+            (
+                vec![Reply::Failed(Failure::BadRequest)],
+                io::ErrorKind::InvalidData,
+                1,
+            ),
+            (vec![Reply::States(vec![])], io::ErrorKind::InvalidData, 1),
+            (vec![], io::ErrorKind::UnexpectedEof, 0),
+            (
+                vec![s.clone(), Reply::Failed(Failure::Denied)],
+                io::ErrorKind::InvalidData,
+                2,
+            ),
+            (vec![s.clone()], io::ErrorKind::UnexpectedEof, 1),
+            (
+                vec![s.clone(), st.clone(), Reply::Failed(Failure::BadRequest)],
+                io::ErrorKind::InvalidData,
+                3,
+            ),
+            (vec![s, st], io::ErrorKind::UnexpectedEof, 2),
+        ];
+        for (replies, expected_kind, expected_frames) in error_cases {
+            let mut stream = FakeSnapshotStream::new(replies);
+            let err = fetch_from_tracked(&mut stream, &BTreeMap::new(), false).unwrap_err();
+            assert_eq!(err.kind(), expected_kind);
+            assert_eq!(stream.writes.len(), 1);
+            assert_eq!(stream.reply_frames_read, expected_frames);
+        }
+        let _ = sb;
+
+        // Real socket check: error in first 3 replies fails and drops the cached connection;
+        // EOF on the 4th reply succeeds with empty accounts and also drops the dead stream.
+        let root = std::env::temp_dir().join(format!("krill-sb-pipe-drop-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        for (name, fail_second) in [("fail-second", true), ("eof-fourth", false)] {
+            let path = root.join(format!("{name}.sock"));
+            let listener = UnixListener::bind(&path).unwrap();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let hello = ServerHello {
+                    proto_min: wire::PROTO_MIN,
+                    proto_max: wire::PROTO_MAX,
+                    features: wire::FEATURES,
+                    build: "fixture".into(),
+                    instance_id: 1,
+                };
+                stream.write_all(&hello.encode().unwrap()).unwrap();
+                wire::read_frame(&mut stream).unwrap().unwrap();
+                for expected in [
+                    Request::List,
+                    Request::States,
+                    Request::Sidebar,
+                    Request::SessionAccounts,
+                ] {
+                    let (kind, body) = wire::read_frame(&mut stream).unwrap().unwrap();
+                    assert_eq!(Request::decode(kind, &body).unwrap(), expected);
+                }
+                let [s, st, sb] = base_snapshot_replies();
+                if fail_second {
+                    stream.write_all(&s.encode().unwrap()).unwrap();
+                    stream
+                        .write_all(&Reply::Failed(Failure::BadRequest).encode().unwrap())
+                        .unwrap();
+                } else {
+                    for reply in [s, st, sb] {
+                        stream.write_all(&reply.encode().unwrap()).unwrap();
+                    }
+                    // Close before sending 4th reply to simulate legacy daemon EOF.
+                }
+            });
+            let socket = Socket::new(HostTarget::remote(format!("pipe-{name}"), path));
+            let res = socket.fetch_identified();
+            if fail_second {
+                assert!(res.is_err());
+            } else {
+                let observed = res.unwrap();
+                assert_eq!(observed.snapshot.sessions.len(), 1);
+                assert_eq!(observed.snapshot.sessions[0].account, None);
+            }
+            assert!(
+                socket.shared.conn.lock().unwrap().is_none(),
+                "{name}: cached connection must be discarded"
+            );
+            worker.join().unwrap();
+        }
         fs::remove_dir_all(&root).ok();
     }
 }

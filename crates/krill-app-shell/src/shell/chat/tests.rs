@@ -864,7 +864,7 @@ fn user_prompt_fold_threshold_and_chat_log_wrap_state() {
 }
 
 #[test]
-fn composer_primary_action_respects_sending_working_latch_and_draft_state() {
+fn composer_primary_action_respects_sending_working_cooldown_and_draft_state() {
     use krill_proto::control::AgentState;
 
     assert_eq!(
@@ -872,7 +872,7 @@ fn composer_primary_action_respects_sending_working_latch_and_draft_state() {
             agent_state: AgentState::Working,
             submission: ComposerSubmissionState::InFlight,
             draft_empty: true,
-            interrupt_latched: false,
+            stop_cooling_down: false,
         }),
         ComposerPrimaryAction::Sending,
     );
@@ -881,7 +881,7 @@ fn composer_primary_action_respects_sending_working_latch_and_draft_state() {
             agent_state: AgentState::Working,
             submission: ComposerSubmissionState::InFlight,
             draft_empty: false,
-            interrupt_latched: false,
+            stop_cooling_down: false,
         }),
         ComposerPrimaryAction::Sending,
     );
@@ -891,9 +891,11 @@ fn composer_primary_action_respects_sending_working_latch_and_draft_state() {
             agent_state: AgentState::Working,
             submission: ComposerSubmissionState::ReviewRequired,
             draft_empty: false,
-            interrupt_latched: false,
+            stop_cooling_down: false,
         }),
-        ComposerPrimaryAction::Stop { latched: false },
+        ComposerPrimaryAction::Stop {
+            cooling_down: false,
+        },
     );
 
     // Option A: Working + ready shows Stop even when draft text or attachments exist.
@@ -902,29 +904,33 @@ fn composer_primary_action_respects_sending_working_latch_and_draft_state() {
             agent_state: AgentState::Working,
             submission: ComposerSubmissionState::Ready,
             draft_empty: true,
-            interrupt_latched: false,
+            stop_cooling_down: false,
         }),
-        ComposerPrimaryAction::Stop { latched: false },
+        ComposerPrimaryAction::Stop {
+            cooling_down: false,
+        },
     );
     assert_eq!(
         composer_primary_action(ComposerPrimaryInput {
             agent_state: AgentState::Working,
             submission: ComposerSubmissionState::Ready,
             draft_empty: false,
-            interrupt_latched: false,
+            stop_cooling_down: false,
         }),
-        ComposerPrimaryAction::Stop { latched: false },
+        ComposerPrimaryAction::Stop {
+            cooling_down: false,
+        },
     );
 
-    // Latched Working keeps Stop disabled even when text is typed afterward.
+    // Cooling-down Working keeps Stop disabled briefly even when text is typed afterward.
     assert_eq!(
         composer_primary_action(ComposerPrimaryInput {
             agent_state: AgentState::Working,
             submission: ComposerSubmissionState::Ready,
             draft_empty: false,
-            interrupt_latched: true,
+            stop_cooling_down: true,
         }),
-        ComposerPrimaryAction::Stop { latched: true },
+        ComposerPrimaryAction::Stop { cooling_down: true },
     );
 
     for state in [
@@ -939,7 +945,7 @@ fn composer_primary_action_respects_sending_working_latch_and_draft_state() {
                 agent_state: state,
                 submission: ComposerSubmissionState::Ready,
                 draft_empty: true,
-                interrupt_latched: false,
+                stop_cooling_down: false,
             }),
             ComposerPrimaryAction::Send { enabled: false },
         );
@@ -948,7 +954,7 @@ fn composer_primary_action_respects_sending_working_latch_and_draft_state() {
                 agent_state: state,
                 submission: ComposerSubmissionState::Ready,
                 draft_empty: false,
-                interrupt_latched: false,
+                stop_cooling_down: false,
             }),
             ComposerPrimaryAction::Send { enabled: true },
         );
@@ -957,7 +963,7 @@ fn composer_primary_action_respects_sending_working_latch_and_draft_state() {
                 agent_state: state,
                 submission: ComposerSubmissionState::ReviewRequired,
                 draft_empty: false,
-                interrupt_latched: false,
+                stop_cooling_down: false,
             }),
             ComposerPrimaryAction::Send { enabled: false },
         );
@@ -1644,9 +1650,9 @@ fn bot_chat_folds_settled_turns_behind_their_answer() {
             "bar:1:true:false"
         ]
     );
-    assert_eq!(work_run::format_turn_duration(16), "16s");
-    assert_eq!(work_run::format_turn_duration(125), "2m 5s");
-    assert_eq!(work_run::format_turn_duration(3_725), "1h 2m 5s");
+    assert_eq!(work_run::format_turn_duration(16), "16초");
+    assert_eq!(work_run::format_turn_duration(125), "2분 5초");
+    assert_eq!(work_run::format_turn_duration(3_725), "1시간 2분");
 }
 
 /// Orca's memory note summary: counts while one or two kinds changed, a total past that.
@@ -2910,4 +2916,421 @@ fn live_activity_follows_orca_priority_stopping_tool_thinking_working() {
     );
     assert!(!timing.is_active());
     assert_eq!(timing.turn_elapsed_secs(t0 + Duration::from_secs(16)), None);
+}
+
+#[test]
+fn p0_1_chat_interrupt_sequence_uses_esc_for_tui_agents_and_ctrl_c_only_for_shells() {
+    for agent in [
+        "agy",
+        "antigravity",
+        "claude",
+        "openclaude",
+        "codex",
+        "opencode",
+        "pi",
+        "omp",
+        "cursor",
+        "gemini",
+        "CLAUDE",
+        " Codex ",
+    ] {
+        assert_eq!(
+            chat_interrupt_sequence(agent),
+            b"\x1b",
+            "interactive TUI agent {agent} must always receive Esc (never Ctrl-C)"
+        );
+    }
+    for shell_name in ["", "zsh", "bash", "fish", "unknown-cli"] {
+        assert_eq!(
+            chat_interrupt_sequence(shell_name),
+            b"\x03",
+            "raw shell/unknown session {shell_name:?} should receive Ctrl-C"
+        );
+    }
+}
+
+#[test]
+fn p0_3_localize_composer_notice_maps_backend_reasons_without_english_leaks() {
+    let cases = [
+        (
+            "Wait for Claude to finish the current turn.",
+            true,
+            ctext::PICKER_WAIT.get(),
+        ),
+        (
+            "Still loading models...",
+            false,
+            ctext::PICKER_LOADING.get(),
+        ),
+        (
+            "claude CLI not found in PATH",
+            false,
+            ctext::PICKER_CLI_NOT_FOUND.get(),
+        ),
+        (
+            "Requires codex >= 0.164.0",
+            false,
+            ctext::PICKER_CLI_TOO_OLD.get(),
+        ),
+        (
+            "Agent did not return its model list",
+            false,
+            ctext::PICKER_LIST_FAILED.get(),
+        ),
+        (
+            "Model switching is unavailable on Windows",
+            false,
+            ctext::PICKER_WINDOWS_UNAVAILABLE.get(),
+        ),
+        (
+            "Confirm in Term to finish switching",
+            true,
+            ctext::PICKER_CONFIRM_IN_TERM.get(),
+        ),
+        (
+            "Model change was not confirmed",
+            true,
+            ctext::PICKER_NOT_CONFIRMED.get(),
+        ),
+        (
+            "This session does not expose model switching",
+            false,
+            ctext::PICKER_SESSION_UNAVAILABLE.get(),
+        ),
+        (
+            "Some unexpected daemon failure string",
+            false,
+            ctext::PICKER_UNAVAILABLE.get(),
+        ),
+    ];
+    for (raw, supported, expected) in cases {
+        let got = composer::localize_composer_notice(Some(raw), supported)
+            .expect("error/unavailable must produce localized notice");
+        assert_eq!(got.as_ref(), expected, "raw={raw}");
+    }
+    assert!(composer::localize_composer_notice(None, true).is_none());
+    assert_eq!(
+        composer::localize_composer_notice(None, false).as_deref(),
+        Some(ctext::PICKER_UNAVAILABLE.get())
+    );
+}
+
+#[test]
+fn p0_3_resolved_efforts_and_effort_text_cover_per_model_and_extended_variants() {
+    assert_eq!(composer::effort_text(" Auto "), ctext::EFFORT_AUTO.get());
+    assert_eq!(
+        composer::effort_text("DEFAULT"),
+        ctext::EFFORT_DEFAULT.get()
+    );
+    assert_eq!(composer::effort_text("x-high"), ctext::EFFORT_XHIGH.get());
+    assert_eq!(
+        composer::effort_text("extra-high"),
+        ctext::EFFORT_XHIGH.get()
+    );
+
+    // Standalone agy model with empty efforts must return empty (no effort chip).
+    let agy_meta = ComposerMeta {
+        supported: true,
+        effort_supported: true,
+        current_model_id: Some("gemini-2.5-flash".into()),
+        models: vec![
+            ComposerModelItem {
+                id: "gemini-2.5-flash".into(),
+                label: "Gemini 2.5 Flash".into(),
+                efforts: vec![],
+                default_effort: None,
+            },
+            ComposerModelItem {
+                id: "gemini-4-carbon".into(),
+                label: "Gemini 4 Carbon".into(),
+                efforts: vec!["high".into(), "low".into()],
+                default_effort: Some("high".into()),
+            },
+        ],
+        ..Default::default()
+    };
+    assert!(
+        composer::resolved_efforts_for_model("agy", Some(&agy_meta), Some("gemini-2.5-flash"))
+            .is_empty()
+    );
+    assert_eq!(
+        composer::resolved_efforts_for_model("agy", Some(&agy_meta), Some("gemini-4-carbon")),
+        vec!["low", "high"]
+    );
+
+    // Unsupported effort clears choices even if model has efforts.
+    let no_effort_meta = ComposerMeta {
+        effort_supported: false,
+        ..agy_meta
+    };
+    assert!(
+        composer::resolved_efforts_for_model("agy", Some(&no_effort_meta), Some("gemini-4-carbon"))
+            .is_empty()
+    );
+    // Unknown empty agent must NOT default to Claude's choices.
+    assert!(composer::resolved_efforts_for_model("", None, None).is_empty());
+}
+
+#[test]
+fn chat_35_oversized_fence_skips_highlight_and_uses_segment_cache() {
+    let huge = "let x = 1;\n".repeat(7_000); // > 64 KiB
+    assert!(huge.len() > 64 * 1024);
+    let theme = gpui_component::highlighter::HighlightTheme::default_dark();
+    let highlights = super::code_view::highlight_code_runs_cached("rust", &huge, &theme);
+    assert!(
+        highlights.is_empty(),
+        "oversized code block must fall back to plain monospace without running syntax highlight"
+    );
+    let fenced = format!("intro\n```rust\n{huge}```\noutro");
+    let first = super::body::parse_chat_segments_cached(&fenced);
+    let second = super::body::parse_chat_segments_cached(&fenced);
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+}
+
+#[test]
+fn bot_31_markdown_local_image_paths_handles_spaces_angle_brackets_and_file_urls() {
+    let dir = std::env::temp_dir().join(format!("krill-img-paths-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img1 = dir.join("my photo.png");
+    let img2 = dir.join("shot 2.png");
+    std::fs::write(&img1, b"png").unwrap();
+    std::fs::write(&img2, b"png").unwrap();
+    let encoded_url = format!("file://{}", img1.to_string_lossy().replace(' ', "%20"));
+    let md = format!(
+        "![one]({encoded_url})\n![two](<{}> \"cap\")\n![three]({} \"title\")",
+        img1.display(),
+        img2.display()
+    );
+    let found = super::images::markdown_local_image_paths(&md);
+    assert!(found.contains(&img1), "expected {img1:?} in {found:?}");
+    assert!(found.contains(&img2), "expected {img2:?} in {found:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn chat_08_worker_dock_unknown_state_is_starting_then_idle_never_working() {
+    use krill_proto::orchestration::{
+        Dispatch, DispatchReleaseState, DispatchSessionOrigin, DispatchStatus, OrchestrationStore,
+        Run, RunStatus,
+    };
+    let mut store = OrchestrationStore::default();
+    let now_ms: u64 = 1_000_000;
+    store.runs.push(Run {
+        id: "run-1".into(),
+        title: "Test".into(),
+        coordinator_session_id: Some(1),
+        status: RunStatus::Active,
+        created_at_ms: now_ms - 60_000,
+        updated_at_ms: now_ms,
+    });
+    store.dispatches.push(Dispatch {
+        id: "disp-start".into(),
+        run_id: "run-1".into(),
+        task_id: None,
+        worker_name: "starter".into(),
+        agent: "claude".into(),
+        session_id: Some(9),
+        depth: 1,
+        cwd: "/tmp".into(),
+        prompt: "booting".into(),
+        status: DispatchStatus::Active,
+        summary: None,
+        archived_output: None,
+        started_at_ms: now_ms - 5_000,
+        ended_at_ms: None,
+        release_state: DispatchReleaseState::Active,
+        session_origin: DispatchSessionOrigin::Created,
+        model: None,
+        effort: None,
+        retry_of: None,
+        request_id: None,
+    });
+    store.dispatches.push(Dispatch {
+        id: "disp-stale".into(),
+        run_id: "run-1".into(),
+        task_id: None,
+        worker_name: "unbound".into(),
+        agent: "codex".into(),
+        session_id: None,
+        depth: 1,
+        cwd: "/tmp".into(),
+        prompt: "unbound".into(),
+        status: DispatchStatus::Active,
+        summary: None,
+        archived_output: None,
+        started_at_ms: now_ms - 30_000,
+        ended_at_ms: None,
+        release_state: DispatchReleaseState::Active,
+        session_origin: DispatchSessionOrigin::Created,
+        model: None,
+        effort: None,
+        retry_of: None,
+        request_id: None,
+    });
+    let mut sessions = std::collections::HashMap::new();
+    sessions.insert(
+        SessionId(9),
+        super::worker_dock::SessionObservation {
+            state: krill_proto::control::AgentState::Unknown,
+            since_ms: now_ms - 5_000,
+            exited: false,
+        },
+    );
+    let empty_set = std::collections::BTreeSet::new();
+    let snap = super::worker_dock::build_worker_dock_snapshot(
+        &store,
+        SessionId(1),
+        &sessions,
+        &empty_set,
+        &empty_set,
+        now_ms,
+    );
+    assert_eq!(
+        snap.active_count, 0,
+        "Unknown/unbound must not inflate Working count"
+    );
+    let start_row = snap
+        .rows
+        .iter()
+        .find(|r| r.dispatch_id == "disp-start")
+        .unwrap();
+    let stale_row = snap
+        .rows
+        .iter()
+        .find(|r| r.dispatch_id == "disp-stale")
+        .unwrap();
+    assert_eq!(
+        start_row.state,
+        super::worker_dock::WorkerDockState::Starting
+    );
+    assert_eq!(stale_row.state, super::worker_dock::WorkerDockState::Idle);
+}
+
+#[test]
+fn display_feed_work_run_and_quote_fallback_hide_and_strip_quiet_marker() {
+    let make = |kind: ChatItemKind, text: &str| {
+        Arc::new(ChatItem {
+            kind,
+            text: text.into(),
+            ..Default::default()
+        })
+    };
+    let tool_call = |id: &str, file: &str| {
+        Arc::new(ChatItem {
+            kind: ChatItemKind::ToolCall,
+            tool_id: id.into(),
+            tool_name: "Read".into(),
+            title: file.into(),
+            file_path: file.into(),
+            ..Default::default()
+        })
+    };
+    let tool_result = |id: &str, out: &str| {
+        Arc::new(ChatItem {
+            kind: ChatItemKind::ToolResult,
+            tool_id: id.into(),
+            text: out.into(),
+            ..Default::default()
+        })
+    };
+
+    // 1. Pure quiet Assistant items are completely hidden and never become latest_assistant_abs_idx.
+    let only_quiet = vec![make(ChatItemKind::Assistant, "  [[KRILL_QUIET]] \n")];
+    let empty_feed = work_run::DisplayFeed::project(0, &only_quiet);
+    assert!(empty_feed.is_empty());
+    assert_eq!(empty_feed.latest_assistant_abs_idx(), None);
+
+    // 2. Trailing quiet is stripped on Assistant; User prompts and mid-sentence mentions stay intact.
+    let mixed = vec![
+        make(ChatItemKind::User, "Why [[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "First answer."),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]\n[[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "All clear.\n[[KRILL_QUIET]]  "),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+    ];
+    let mixed_feed = work_run::DisplayFeed::project(10, &mixed);
+    assert_eq!(mixed_feed.len(), 3);
+    assert_eq!(mixed_feed.latest_assistant_abs_idx(), Some(13));
+    let Some(work_run::DisplayRow::Item { abs_idx: 10, item }) = mixed_feed.get(0) else {
+        panic!("expected user prompt row");
+    };
+    assert_eq!(item.text, "Why [[KRILL_QUIET]]");
+    let Some(work_run::DisplayRow::Item { abs_idx: 13, item }) = mixed_feed.get(2) else {
+        panic!("expected stripped assistant row at abs_idx 13");
+    };
+    assert_eq!(item.text, "All clear.");
+
+    // Mid-sentence / backtick-wrapped mention is preserved verbatim.
+    let mention = vec![make(
+        ChatItemKind::Assistant,
+        "End with `[[KRILL_QUIET]]` when silent.",
+    )];
+    let mention_feed = work_run::DisplayFeed::project(0, &mention);
+    assert_eq!(mention_feed.len(), 1);
+    let Some(work_run::DisplayRow::Item { item, .. }) = mention_feed.get(0) else {
+        panic!("expected standalone assistant row");
+    };
+    assert_eq!(item.text, "End with `[[KRILL_QUIET]]` when silent.");
+
+    // 3. WorkRun folding: pure quiet never folds as a Note and never breaks surrounding work steps,
+    //    while foldable preambles strip trailing [[KRILL_QUIET]].
+    let work_items = vec![
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "Checking repo.\n[[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+        tool_call("c1", "Cargo.toml"),
+        tool_result("c1", "[package]"),
+        make(ChatItemKind::Assistant, "  [[KRILL_QUIET]]  "),
+        tool_call("c2", "README.md"),
+        tool_result("c2", "# Krill"),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+    ];
+    assert!(!work_run::is_foldable_preamble(&work_items[0]));
+    assert!(work_run::is_foldable_preamble(&work_items[1]));
+    let foldable = work_run::compute_foldable_notes(&work_items);
+    assert_eq!(
+        foldable,
+        vec![false, true, false, false, false, false, false, false, false]
+    );
+    let work_feed = work_run::DisplayFeed::project(20, &work_items);
+    assert_eq!(
+        work_feed.len(),
+        1,
+        "surrounding work steps must stay in one WorkRun"
+    );
+    assert_eq!(work_feed.latest_assistant_abs_idx(), None);
+    let Some(work_run::DisplayRow::WorkRun(run)) = work_feed.get(0) else {
+        panic!("expected single WorkRun");
+    };
+    assert_eq!(run.span.range(), 21..28);
+    assert_eq!(
+        run.steps.len(),
+        3,
+        "1 stripped Note + 2 paired tools, zero quiet Notes"
+    );
+    let work_run::WorkStep::Note { abs_idx: 21, item } = &run.steps[0] else {
+        panic!("expected stripped Note at abs_idx 21");
+    };
+    assert_eq!(item.text, "Checking repo.");
+    assert!(matches!(run.steps[1], work_run::WorkStep::Tool(_)));
+    assert!(matches!(run.steps[2], work_run::WorkStep::Tool(_)));
+
+    // 4. quote_fallback_text skips pure quiet and strips trailing quiet marker.
+    assert_eq!(super::quote_fallback_text(&only_quiet), None);
+    assert_eq!(
+        super::quote_fallback_text(&mixed).as_deref(),
+        Some("All clear.")
+    );
+    let user_then_quiet = vec![
+        make(ChatItemKind::User, "Ping [[KRILL_QUIET]]"),
+        make(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+    ];
+    assert_eq!(
+        super::quote_fallback_text(&user_then_quiet).as_deref(),
+        Some("Ping [[KRILL_QUIET]]")
+    );
+    assert_eq!(
+        super::quote_fallback_text(&mention).as_deref(),
+        Some("End with `[[KRILL_QUIET]]` when silent.")
+    );
 }

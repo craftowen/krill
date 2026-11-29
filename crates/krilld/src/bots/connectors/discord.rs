@@ -827,10 +827,12 @@ fn run_discord_loop_with_timeouts(
             }
         }
 
-        ws.close();
         if stop.is_stopped() || fatal_close {
+            ws.close_with_code(1000, "shutdown");
             break;
         }
+        // Discord Gateway v10 invalidates sessions on close codes 1000/1001; use 4000 so OP_RESUME works.
+        ws.close_with_code(4000, "reconnect");
         if attempting_resume && !resumed_or_ready {
             consecutive_resume_failures = consecutive_resume_failures.saturating_add(1);
             if consecutive_resume_failures >= 2 {
@@ -992,6 +994,29 @@ fn handle_message_create(
         .and_then(|t| t.get("parent_id"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    let raw_content = data
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mentions_array_hit = bot_user_id.is_some_and(|uid| {
+        data.get("mentions")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|m| m.get("id").and_then(Value::as_str) == Some(uid))
+            })
+    });
+    let mentions_text_hit = bot_user_id.is_some_and(|uid| {
+        raw_content.contains(&format!("<@{uid}>")) || raw_content.contains(&format!("<@!{uid}>"))
+    });
+    let mentions_bot = mentions_array_hit || mentions_text_hit;
+
+    // Short-circuit unmentioned guild messages outside participated threads BEFORE calling
+    // `GET /channels/{id}` so busy servers never trigger spurious REST calls or 429 sleeps (CORE-15).
+    if guild_id.is_some() && !mentions_bot && !participated_threads.contains(channel_id) {
+        return;
+    }
+
     let mut parent_id = thread_obj_parent_id.clone().or_else(|| {
         data.get("parent_id")
             .and_then(Value::as_str)
@@ -1028,23 +1053,6 @@ fn handle_message_create(
     {
         return;
     }
-
-    let raw_content = data
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let mentions_array_hit = bot_user_id.is_some_and(|uid| {
-        data.get("mentions")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|m| m.get("id").and_then(Value::as_str) == Some(uid))
-            })
-    });
-    let mentions_text_hit = bot_user_id.is_some_and(|uid| {
-        raw_content.contains(&format!("<@{uid}>")) || raw_content.contains(&format!("<@!{uid}>"))
-    });
-    let mentions_bot = mentions_array_hit || mentions_text_hit;
 
     if guild_id.is_some() {
         let in_participated_thread = is_thread && participated_threads.contains(channel_id);
@@ -1650,6 +1658,17 @@ mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
             write_server_frame(&mut sock1, true, 1, br#"{"op":7,"d":null}"#).unwrap();
+            let (close_op, close_body) = read_client_frame(&mut sock1).unwrap();
+            assert_eq!(
+                close_op, 8,
+                "expected WebSocket close frame on OP_RECONNECT"
+            );
+            assert!(close_body.len() >= 2);
+            let close_code = u16::from_be_bytes([close_body[0], close_body[1]]);
+            assert!(
+                close_code != 1000 && close_code != 1001,
+                "OP_RECONNECT must not close with 1000/1001 (got {close_code}), which invalidates OP_RESUME"
+            );
             drop(sock1);
 
             // Connection #2: Client reconnects to resume_gateway_url and sends op 6 Resume with seq=4!
@@ -2355,15 +2374,16 @@ mod tests {
         let stop2_r = Arc::clone(&stop2_srv);
         let stop2_w = Arc::clone(&stop2_srv);
         let r2_thread = thread::spawn(move || {
-            rest2.set_nonblocking(true).ok();
             while !stop2_r.load(std::sync::atomic::Ordering::Acquire) {
                 let Ok((mut sock, _)) = rest2.accept() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
+                    break;
                 };
-                sock.set_nonblocking(false).ok();
-                let mut buf = [0u8; 2048];
-                if sock.read(&mut buf).unwrap_or(0) == 0 {
+                if stop2_r.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let (method, _, _, _) = read_http(&mut sock);
+                if method.is_empty() {
                     continue;
                 }
                 let body = format!(r#"{{"url":"ws://{ws2_addr}"}}"#);
@@ -2372,18 +2392,25 @@ mod tests {
                     body.len()
                 );
                 sock.write_all(wire.as_bytes()).ok();
+                sock.flush().ok();
             }
         });
         let reconnect_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
         let reconnect_times_bg = Arc::clone(&reconnect_times);
         let w2_thread = thread::spawn(move || {
-            ws2.set_nonblocking(true).ok();
+            // Keep accepted sockets open until shutdown so the client can finish reading
+            // OP_HELLO/OP_RECONNECT and send OP_IDENTIFY + close code 4000 without hitting
+            // a Windows loopback TCP RST (`WSAECONNRESET`) on a dropped server socket.
+            let mut held_sockets = Vec::new();
             while !stop2_w.load(std::sync::atomic::Ordering::Acquire) {
                 let Ok((mut sock, _)) = ws2.accept() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
+                    break;
                 };
-                sock.set_nonblocking(false).ok();
+                if stop2_w.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                sock.set_nodelay(true).ok();
+                sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
                 if accept_ws_test_handshake(&mut sock).is_ok() {
                     lock(&reconnect_times_bg).push(Instant::now());
                     write_server_frame(
@@ -2395,6 +2422,8 @@ mod tests {
                     .ok();
                     // Immediately send OP_RECONNECT without READY/RESUMED.
                     write_server_frame(&mut sock, true, 1, br#"{"op":7,"d":null}"#).ok();
+                    sock.flush().ok();
+                    held_sockets.push(sock);
                 }
             }
         });
@@ -2430,17 +2459,170 @@ mod tests {
                 Duration::from_secs(5),
             );
         });
+        let second_deadline = Instant::now() + Duration::from_secs(3);
+        while lock(&reconnect_times).len() < 2 && Instant::now() < second_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // After the 2nd consecutive OP_RECONNECT, backoff (1,000ms) must prevent a rapid 3rd connect.
         thread::sleep(Duration::from_millis(450));
         stop2.signal();
         stop2_srv.store(true, std::sync::atomic::Ordering::Release);
+        std::net::TcpStream::connect(rest2_addr).ok();
+        std::net::TcpStream::connect(ws2_addr).ok();
         worker2.join().unwrap();
         r2_thread.join().ok();
         w2_thread.join().ok();
 
-        let count = lock(&reconnect_times).len();
+        let times = lock(&reconnect_times);
+        let count = times.len();
         assert!(
-            (2..=3).contains(&count),
-            "2nd consecutive OP_RECONNECT must apply backoff (expected 2..=3 connections in 450ms, got {count})"
+            count >= 2,
+            "1st OP_RECONNECT must reconnect promptly (expected >=2 connections, got {count})"
+        );
+        let first_gap = times[1].saturating_duration_since(times[0]);
+        assert!(
+            first_gap < Duration::from_millis(850),
+            "1st OP_RECONNECT must skip 1000ms backoff (gap was {first_gap:?})"
+        );
+        if count > 2 {
+            let second_gap = times[2].saturating_duration_since(times[1]);
+            assert!(
+                second_gap >= Duration::from_millis(850),
+                "2nd consecutive OP_RECONNECT must apply 1000ms backoff (gap was {second_gap:?}, total {count} connections)"
+            );
+        }
+    }
+
+    #[test]
+    fn unmentioned_guild_message_triggers_zero_channel_meta_rest_calls() {
+        struct QuietBridge {
+            bot: BotConfig,
+        }
+        impl ConnectorBridge for QuietBridge {
+            fn dispatch_external_message(
+                &self,
+                _: InboundExternalMessage,
+            ) -> io::Result<crate::bots::connectors::DispatchOutcome> {
+                Err(io::Error::other("unused"))
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<crate::bots::connectors::AccessDecision> {
+                Ok(crate::bots::connectors::AccessDecision::Allowed)
+            }
+            fn lookup_or_create_link(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+                _: krill_proto::bots::ActsFor,
+            ) -> io::Result<krill_proto::bots::ExternalConversationLink> {
+                Err(io::Error::other("unused"))
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                (&self.bot.id == bot_id).then(|| self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+        }
+
+        let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rest_hits_srv = Arc::clone(&rest_hits);
+        let rest_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rest_addr = rest_listener.local_addr().unwrap();
+        rest_listener.set_nonblocking(true).ok();
+        let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let rest_thread = thread::spawn(move || {
+            while !stop_srv_bg.load(std::sync::atomic::Ordering::Acquire) {
+                match rest_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        rest_hits_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let mut buf = [0u8; 1024];
+                        if stream.read(&mut buf).unwrap_or(0) > 0 {
+                            stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                )
+                                .ok();
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let bot =
+            BotConfig::new(BotId::new("dc-quiet").unwrap(), "DcQuiet", "claude", 1_000).unwrap();
+        let bridge: Arc<dyn ConnectorBridge> = Arc::new(QuietBridge { bot: bot.clone() });
+        let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge)));
+        let sender = Arc::new(DiscordSender::new(
+            &format!("http://{rest_addr}"),
+            Zeroizing::new("tok".to_owned()),
+        ));
+        let mut session = GatewaySession {
+            session_id: Some("s1".to_owned()),
+            resume_gateway_url: None,
+            seq: Some(1),
+            bot_user_id: Some("bot-uid-999".to_owned()),
+            account_label: Some("DcQuiet".to_owned()),
+        };
+        let mut participated_threads = BTreeSet::new();
+        let unmentioned_msg = json!({
+            "id": "m-1",
+            "guild_id": "g-1",
+            "channel_id": "ch-busy-1",
+            "content": "just regular guild chatter without mentioning the bot",
+            "mentions": [],
+            "author": { "id": "user-1", "username": "alice", "bot": false }
+        });
+
+        handle_dispatch(
+            &bot.id,
+            "MESSAGE_CREATE",
+            &unmentioned_msg,
+            &mut session,
+            &sender,
+            &bridge,
+            &router,
+            &mut participated_threads,
+        );
+
+        stop_srv.store(true, std::sync::atomic::Ordering::Release);
+        rest_thread.join().ok();
+        assert_eq!(
+            rest_hits.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "unmentioned guild MESSAGE_CREATE must NOT trigger GET /channels/{{id}} REST calls"
         );
     }
 }

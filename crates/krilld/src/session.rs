@@ -666,6 +666,19 @@ impl Tap {
         ))
     }
 
+    /// Cell-aware idle composer check (dimmed placeholder prompts on Claude/Codex/Agy).
+    pub(crate) fn is_idle_composer(&self, agent: &str) -> bool {
+        let canonical = krill_proto::agent::canonical_id(agent);
+        if !matches!(canonical, "claude" | "codex" | "agy") {
+            return false;
+        }
+        let screen = self.0.live().engine.screen();
+        matches!(
+            crate::registry::prompt_delivery::composer_state(canonical, &screen),
+            crate::registry::prompt_delivery::ComposerState::Empty
+        )
+    }
+
     /// 세션 셸의 현재 디렉터리: 프로세스 `pid`의 cwd, 읽지 못하면(Windows) 셸이 OSC 7·9;9로 알린 값.
     pub(crate) fn cwd(&self, pid: u32) -> Option<std::path::PathBuf> {
         crate::sys::current_directory(pid)
@@ -933,8 +946,12 @@ impl Tap {
         input::write_input_if_untouched(self, bytes, expected_last_input_ns)
     }
 
-    pub(crate) fn write_interrupt(&self, still_working: impl FnOnce() -> bool) -> io::Result<bool> {
-        input::write_interrupt(self, still_working)
+    pub(crate) fn write_interrupt(
+        &self,
+        bytes: &[u8],
+        still_working: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
+        input::write_interrupt(self, bytes, still_working)
     }
 
     pub(crate) fn guarded_command(

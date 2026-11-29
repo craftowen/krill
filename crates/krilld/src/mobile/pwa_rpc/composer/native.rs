@@ -111,11 +111,8 @@ impl Adapter for Codex {
                 let (screen, _, _) = tap.capture();
                 if idle(&screen) {
                     set(models, "supported", true.into());
-                    set(
-                        models,
-                        "reason",
-                        "Changes the model in this running Codex chat session only.".into(),
-                    );
+                    super::remove(models, "reason");
+                    super::remove(models, "note");
                     if let Some(current) = observed_model(models, &screen)
                         .or_else(|| banner_model(models, &screen).map(|(id, _)| id))
                     {
@@ -162,11 +159,13 @@ impl Adapter for Codex {
             |effort| format!("/model {model} --reasoning={effort}"),
         );
         let working = live.working();
-        super::command(
+        let (revision, seq) = super::command_waiting(
             &tap,
             working,
             revision.0,
+            seq.0,
             command.as_bytes(),
+            idle,
             |screen, pasted| {
                 verified(screen) && composer(screen, pasted.then_some(command.as_str()))
             },
@@ -178,11 +177,11 @@ impl Adapter for Codex {
             let settled = composer(&screen, None)
                 && observed_model(&catalog, &screen).as_deref() == Some(model)
                 && latest_confirmation(&screen, model)
-                && fresh_confirmation(&tap, seq.0, model)
+                && fresh_confirmation(&tap, seq, model)
                 && effort.is_none_or(|effort| self::effort(&screen).as_deref() == Some(effort));
             // Codex hides its cursor while it streams, so only fresh output can confirm mid-turn.
-            if observed.0 > revision.0
-                && (settled || working && streamed_confirmation(&tap, seq.0, model, effort))
+            if observed.0 > revision
+                && (settled || working && streamed_confirmation(&tap, seq, model, effort))
             {
                 return Ok(json!({"applied":true,"supported":true,"model":model,"effort":effort}));
             }
@@ -210,12 +209,35 @@ impl Adapter for Codex {
         _snapshot: &ChatPollSnapshot,
         status: &mut Value,
     ) {
-        let supported = status.get("supported").cloned().unwrap_or(false.into());
-        set(status, "effort_supported", supported);
-        let Some(screen) = live.screen() else {
-            return;
-        };
-        observe_screen_into(catalog, &screen, status);
+        if let Some(screen) = live.screen() {
+            observe_screen_into(catalog, &screen, status);
+        }
+        let supported = status
+            .get("supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active_model = status.get("model").and_then(Value::as_str);
+        let active_model_has_efforts = active_model.is_none_or(|model_id| {
+            catalog
+                .get("items")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| item.get("id").and_then(Value::as_str) == Some(model_id))
+                })
+                .is_none_or(|item| {
+                    item.get("efforts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|levels| !levels.is_empty())
+                        || item.get("default_effort").and_then(Value::as_str).is_some()
+                })
+        });
+        set(
+            status,
+            "effort_supported",
+            (supported && active_model_has_efforts).into(),
+        );
     }
 }
 
@@ -332,9 +354,8 @@ fn banner_model(models: &Value, screen: &Screen) -> Option<(String, Option<Strin
             let before_slash = after.split('/').next().unwrap_or("");
             let effort = before_slash
                 .split_whitespace()
-                .next()
                 .map(str::to_ascii_lowercase)
-                .filter(|word| super::valid_effort(word));
+                .find(|word| super::valid_effort(word));
             return Some((id, effort));
         }
     }
@@ -365,11 +386,12 @@ fn verified(screen: &Screen) -> bool {
 fn effort(screen: &Screen) -> Option<String> {
     let footer = wrapped_row(screen, usize::from(screen.cursor.line) + 2);
     let (model, _) = footer.split_once(" · ")?;
-    model
-        .split_whitespace()
-        .last()
+    let mut words = model.split_whitespace();
+    words.next()?;
+    words
+        .rev()
         .map(str::to_ascii_lowercase)
-        .filter(|effort| super::valid_effort(effort))
+        .find(|effort| super::valid_effort(effort))
 }
 
 fn composer(screen: &Screen, command: Option<&str>) -> bool {
@@ -846,5 +868,52 @@ mod tests {
         observe_screen_into(&catalog, &prompt_screen, &mut existing);
         assert_eq!(existing["model"], "gpt-5.4-mini");
         assert_eq!(existing["effort"], "low");
+    }
+    #[test]
+    fn fast_mode_badge_in_footer_does_not_mask_model_or_effort() {
+        let catalog = serde_json::json!({
+            "items": [
+                {"id": "gpt-6.2-sol", "label": "GPT-6.2-Sol"}
+            ]
+        });
+        let make = |footer: &str| {
+            let mut s = screen("");
+            s.rows[4] = footer
+                .chars()
+                .map(|ch| Cell {
+                    ch,
+                    ..Cell::default()
+                })
+                .collect();
+            s
+        };
+        let medium_fast = make("  GPT-6.2-Sol medium fast · main · Context 0% used");
+        assert_eq!(
+            observed_model(&catalog, &medium_fast).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(effort(&medium_fast).as_deref(), Some("medium"));
+
+        let high_fast =
+            make("  GPT-6.2-Sol high fast · main · Context 0% used · 5h 0% left · weekly 22% left");
+        assert_eq!(
+            observed_model(&catalog, &high_fast).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(effort(&high_fast).as_deref(), Some("high"));
+
+        let plain_xhigh = make("  GPT-6.2-Sol xhigh · main");
+        assert_eq!(
+            observed_model(&catalog, &plain_xhigh).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(effort(&plain_xhigh).as_deref(), Some("xhigh"));
+
+        let fast_only = make("  GPT-6.2-Sol fast · main · Context 0% used");
+        assert_eq!(
+            observed_model(&catalog, &fast_only).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert!(effort(&fast_only).is_none());
     }
 }
