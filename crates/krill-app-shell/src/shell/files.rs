@@ -2528,11 +2528,12 @@ impl Shell {
                 {
                     return;
                 }
+                let side_panel_focused = this.has_side_panel_focus(window, cx);
+                let prev_focus = side_panel_focused.then(|| window.focused(cx)).flatten();
+                let has_goto = this.files.goto.as_ref().is_some_and(|(p, _, _)| *p == path);
                 let mut tab =
                     Self::load_file_tab(pane, path.clone(), saved, host, window, cx, loaded);
-                if this.files.goto.as_ref().is_some_and(|(p, _, _)| *p == path)
-                    && let Body::Text { shown, .. } = &mut tab.body
-                {
+                if has_goto && let Body::Text { shown, .. } = &mut tab.body {
                     *shown = None;
                 }
                 if let Some((previous_path, offset)) = this.files.evicted_scroll.remove(&pane)
@@ -2543,7 +2544,13 @@ impl Shell {
                 }
                 this.files.tabs.insert(pane, tab);
                 this.files.cache_count = usize::MAX;
-                this.files.refocus = true;
+                if side_panel_focused && !has_goto {
+                    if let Some(prev) = prev_focus {
+                        window.focus(&prev, cx);
+                    }
+                } else {
+                    this.files.refocus = true;
+                }
                 this.apply_goto(window, cx);
                 cx.notify();
             })
@@ -2760,8 +2767,13 @@ impl Shell {
                             .released
                             .push(tab.staged_image.clone().unwrap_or_else(|| path.clone()));
                     }
+                    let side_panel_focused = this.has_side_panel_focus(window, cx);
+                    let prev_focus = side_panel_focused.then(|| window.focused(cx)).flatten();
                     let fresh =
                         Self::load_file_tab(pane, path, saved, host.clone(), window, cx, loaded);
+                    if side_panel_focused && let Some(prev) = prev_focus {
+                        window.focus(&prev, cx);
+                    }
                     this.files.tabs.insert(pane, fresh);
                     this.files.cache_count = usize::MAX;
                     cx.notify();
@@ -2781,8 +2793,9 @@ impl Shell {
                     Ok((Opened::Text(_, text), stamp)) => {
                         let prev_focus = window.focused(cx);
                         let next_shown = prepared.map(|p| build_preview(p, cx));
-                        let editor_focused =
-                            this.layout.focused() == Some(pane) && next_shown.is_none();
+                        let editor_focused = this.layout.focused() == Some(pane)
+                            && next_shown.is_none()
+                            && state.read(cx).focus_handle(cx).is_focused(window);
                         state.update(cx, |s, cx| {
                             let cursor = s.cursor_position();
                             s.set_value(text, window, cx);
@@ -2793,7 +2806,9 @@ impl Shell {
                         }
                         *shown = next_shown;
                         *doc = Doc::new(path.clone(), stamp);
-                        this.files.refocus = true;
+                        if editor_focused {
+                            this.files.refocus = true;
+                        }
                         this.files.cache_count = usize::MAX;
                         tab.revision = tab.revision.wrapping_add(1);
                         tab.error = None;

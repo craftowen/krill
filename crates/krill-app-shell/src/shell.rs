@@ -828,6 +828,7 @@ pub struct Shell {
     activation: Option<Subscription>,
     bounds_observer: Option<Subscription>,
     diff: gpui::Entity<krill_app_core::diff::Panel>,
+    side_panel_focus: FocusHandle,
     _diff_collapse: Subscription,
     _diff_send: Subscription,
     /// 어느 칸에도 없는 세션(OWE-492). 칸·탭을 닫아도 세션은 여기 남는다.
@@ -1600,6 +1601,7 @@ impl Shell {
             activation: None,
             bounds_observer: None,
             diff,
+            side_panel_focus: cx.focus_handle(),
             _diff_collapse: diff_collapse,
             _diff_send: diff_send,
             detached,
@@ -8475,7 +8477,8 @@ impl Shell {
                 el.highlight = l.pane.highlight();
                 el.highlights = l.pane.highlights().to_vec();
                 el.link = self.path_hover(id);
-                el.preedit = focused
+                let at_bottom = l.pane.scroll_offset() == 0;
+                el.preedit = (focused && at_bottom)
                     .then(|| l.ime.overlay_in_columns(usize::from(l.pane.screen().cols)))
                     .flatten()
                     .map(|o| Preedit {
@@ -8485,12 +8488,15 @@ impl Shell {
                         selected: l.ime.selected_columns(),
                     });
                 // 확정 뒤 에코 대기 글자는 화면에 아직 없어도 그린다(OWE-615 원인 1).
-                el.pending = focused.then(|| l.ime.pending()).flatten().map(|p| Preedit {
-                    origin: p.origin,
-                    text: p.text.to_owned(),
-                    columns: p.columns,
-                    selected: None,
-                });
+                el.pending = (focused && at_bottom)
+                    .then(|| l.ime.pending())
+                    .flatten()
+                    .map(|p| Preedit {
+                        origin: p.origin,
+                        text: p.text.to_owned(),
+                        columns: p.columns,
+                        selected: None,
+                    });
                 if l.pane.is_cold() || l.pane.is_closed() {
                     div()
                         .size_full()
@@ -10392,11 +10398,15 @@ impl Render for Shell {
                                 .flex_col()
                                 .bg(sidebar_bg)
                                 .child(
-                                    div().flex_1().min_h_0().child(
-                                        self.right_panel_view
-                                            .clone()
-                                            .cached(gpui::StyleRefinement::default().size_full()),
-                                    ),
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .track_focus(&self.side_panel_focus)
+                                        .child(
+                                            self.right_panel_view.clone().cached(
+                                                gpui::StyleRefinement::default().size_full(),
+                                            ),
+                                        ),
                                 ),
                         )
                     }),
@@ -11238,6 +11248,10 @@ impl EntityInputHandler for Shell {
         let Some(l) = self.ensure_input_live(pane) else {
             return;
         };
+        if !new_text.is_empty() && l.pane.scroll_offset() != 0 {
+            l.pane.scroll_to_offset(0, false);
+            l.selection = None;
+        }
         l.ime.set_marked(new_text, new_selected_range);
         self.notify_pane(pane, cx);
     }

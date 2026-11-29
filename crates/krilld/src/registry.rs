@@ -2941,15 +2941,21 @@ impl Registry {
             return;
         };
         let state_dir = self.state_dir();
-        if let Some(dir) = state_dir.as_deref() {
-            krill_proto::git::record_session_prompt_from_hook(dir, id, payload, event_id).ok();
+        let should_observe_voice = match state_dir.as_deref() {
+            Some(dir) => matches!(
+                krill_proto::git::record_session_prompt_from_hook(dir, id, payload, event_id),
+                Ok(true)
+            ),
+            None => true,
+        };
+        if should_observe_voice {
+            self.voice().observe_prompt(
+                krill_proto::voice::VoiceTargetKind::Session,
+                &id.0.to_string(),
+                &prompt,
+                self.session_cwd(id),
+            );
         }
-        self.voice().observe_prompt(
-            krill_proto::voice::VoiceTargetKind::Session,
-            &id.0.to_string(),
-            &prompt,
-            self.session_cwd(id),
-        );
         if !krill_proto::git::is_auto_rename_enabled(state_dir.as_deref()) {
             return;
         }
@@ -4547,6 +4553,9 @@ impl Registry {
             self.voice
                 .get_or_init(|| Arc::new(crate::voice::VoiceService::new(self.dir.as_deref()))),
         );
+        if svc.is_bootstrapped() {
+            return svc;
+        }
         if let Some(dir) = self.state_dir() {
             let mut prompts = Vec::new();
             let histories = krill_proto::git::load_session_prompt_histories(&dir);
@@ -8054,6 +8063,98 @@ mod spawn_observability_tests {
             "launch args missing decoded --model override: {:?}",
             profile.launch
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn voice_skips_rebootstrap_after_first_call() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-voice-rebootstrap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(None, Some(&dir));
+
+        let first = reg.voice();
+        assert!(first.is_bootstrapped());
+
+        // Holding reg.state proves a second voice() call returns early before locking state,
+        // reading session-prompts.json, or invoking ListBots.
+        let state_guard = lock(&reg.state);
+        let second = reg.voice();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        drop(state_guard);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn maybe_rename_from_hook_skips_voice_observe_on_noop_pre_invocation() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-voice-preinv-noop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(None, Some(&dir));
+        let sid = SessionId(77);
+
+        let submit_id = hook::EventId {
+            unix_ns: 1_700_000_000_000_000_000,
+            pid: 1,
+        };
+        let submit_payload = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "Deduplicate voice observe on PreInvocation"
+        });
+        reg.maybe_rename_from_hook(sid, submit_payload.to_string().as_bytes(), submit_id);
+
+        let svc = reg.voice();
+        let snap1 = svc.context_snapshot(
+            Some(krill_proto::voice::VoiceTargetKind::Session),
+            Some("77"),
+        );
+        assert_eq!(
+            snap1
+                .surrounding
+                .matches("Deduplicate voice observe on PreInvocation")
+                .count(),
+            1
+        );
+
+        let pre_inv_payload = serde_json::json!({
+            "hook_event_name": "PreInvocation",
+            "lastUserInput": "Deduplicate voice observe on PreInvocation"
+        });
+        let pre_inv_bytes = pre_inv_payload.to_string();
+        for i in 1_u32..=5 {
+            let pre_id = hook::EventId {
+                unix_ns: submit_id.unix_ns + u64::from(i) * 1_000_000_000,
+                pid: i + 10,
+            };
+            reg.maybe_rename_from_hook(sid, pre_inv_bytes.as_bytes(), pre_id);
+        }
+
+        let snap2 = svc.context_snapshot(
+            Some(krill_proto::voice::VoiceTargetKind::Session),
+            Some("77"),
+        );
+        assert_eq!(
+            snap2
+                .surrounding
+                .matches("Deduplicate voice observe on PreInvocation")
+                .count(),
+            1,
+            "no-op PreInvocation hooks must not repeatedly call observe_prompt"
+        );
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }
