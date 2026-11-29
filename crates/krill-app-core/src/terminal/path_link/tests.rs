@@ -690,3 +690,33 @@ fn resolve_markdown_link_handles_file_urls_korean_spaces_anchors_and_security() 
         None
     );
 }
+
+#[test]
+fn sanitize_external_url_percent_encodes_non_ascii_mailto_and_ide_uris() {
+    // Non-special schemes (mailto/vscode/cursor) are NOT percent-encoded by WHATWG url::Url.
+    // NSURL requires pure ASCII RFC 3986 percent-encoding, and mixing non-ASCII UTF-8 bytes
+    // with NSURL-unsafe ASCII chars like `{` must not produce Latin-1 mojibake.
+    let mailto_ko = sanitize_external_url("mailto:user@example.com?subject=한글").unwrap();
+    assert!(mailto_ko.is_ascii(), "must be pure ASCII: {mailto_ko}");
+    assert_eq!(
+        mailto_ko,
+        "mailto:user@example.com?subject=%ED%95%9C%EA%B8%80"
+    );
+
+    let mailto_mixed = sanitize_external_url("mailto:user@example.com?subject=한글{1}").unwrap();
+    assert!(
+        mailto_mixed.is_ascii(),
+        "must be pure ASCII without mojibake: {mailto_mixed}"
+    );
+    assert_eq!(
+        mailto_mixed,
+        "mailto:user@example.com?subject=%ED%95%9C%EA%B8%80%7B1%7D"
+    );
+
+    let vscode_ko = sanitize_external_url("vscode://file/Users/owen/문서/{a}.rs").unwrap();
+    assert!(vscode_ko.is_ascii(), "must be pure ASCII: {vscode_ko}");
+    assert_eq!(
+        vscode_ko,
+        "vscode://file/Users/owen/%EB%AC%B8%EC%84%9C/%7Ba%7D.rs"
+    );
+}

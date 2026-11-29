@@ -570,8 +570,12 @@ fn jump_palette_worktrees_project_filters_and_cmd_digits(cx: &mut TestAppContext
         2
     );
 
-    // Cmd+2 단축키로 2번째 최근 세션 즉시 열기.
-    cx.simulate_keystrokes("cmd-2");
+    // macOS는 Cmd+2, Windows/Linux는 Ctrl+2 단축키로 2번째 최근 세션 즉시 열기.
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-2"
+    } else {
+        "ctrl-2"
+    });
     assert_eq!(events.borrow().as_slice(), &[Event::Confirm(SessionId(2))]);
 
     // 아래 방향키로 `최근 작업 공간` 섹션의 2번째 워크트리(세션 미보유)까지 내려가 Enter → OpenWorktree(1).
@@ -1096,4 +1100,135 @@ fn vault_filter_and_repo_labels_support_windows_paths_and_drive_case() {
         cwd_repo_and_worktree(r"C:\"),
         (String::new(), String::new())
     );
+}
+
+#[gpui::test]
+fn jump_see_more_expands_beyond_visible_rows_for_chats_and_worktrees(cx: &mut TestAppContext) {
+    let sessions: Vec<Item> = (1..=65)
+        .map(|i| item(i, &format!("session-{i}"), false))
+        .collect();
+    let (view, _events, cx) = open(cx, sessions);
+    let worktrees: Vec<WorktreeEntry> = (0..15)
+        .map(|i| worktree(&format!("wt-{i}"), &format!("wt-{i}"), None))
+        .collect();
+    cx.update(|_, cx| {
+        view.update(cx, |p, cx| p.set_worktrees(worktrees, cx));
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert_eq!(
+            p.chat_window(),
+            (
+                0,
+                super::EMPTY_QUERY_RECENT_TAB_CAP,
+                65 - super::EMPTY_QUERY_RECENT_TAB_CAP
+            )
+        );
+        assert_eq!(
+            p.worktree_window(),
+            (
+                0,
+                super::EMPTY_QUERY_WORKTREE_CAP,
+                15 - super::EMPTY_QUERY_WORKTREE_CAP
+            )
+        );
+    });
+
+    // Expanding chats once must show more than VISIBLE_ROWS (8), then a second click finishes the list.
+    cx.update(|_, cx| {
+        view.update(cx, super::Palette::expand_chats);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        let expected_first = super::EMPTY_QUERY_RECENT_TAB_CAP + super::EXPAND_PAGE_ROWS;
+        assert_eq!(p.chat_window(), (0, expected_first, 65 - expected_first));
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, super::Palette::expand_chats);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert_eq!(p.chat_window(), (0, 65, 0));
+    });
+
+    // Expanding 15 worktrees once reveals all 15 (> VISIBLE_ROWS) and clears overflow.
+    cx.update(|_, cx| {
+        view.update(cx, super::Palette::expand_worktrees);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert_eq!(p.worktree_window(), (0, 15, 0));
+    });
+
+    // Changing the query resets expansion so a new filtered result starts compact again.
+    cx.update(|window, cx| {
+        let input = view.read(cx).input.clone();
+        input.update(cx, |state, cx| state.set_value("session", window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert_eq!(
+            p.chat_window(),
+            (0, super::VISIBLE_ROWS, 65 - super::VISIBLE_ROWS)
+        );
+    });
+}
+
+#[test]
+fn jump_row_shortcut_uses_platform_modifier_and_label() {
+    assert_eq!(super::row_shortcut_label_for(0, true), "⌘1");
+    assert_eq!(super::row_shortcut_label_for(8, true), "⌘9");
+    assert_eq!(super::row_shortcut_label_for(0, false), "Ctrl+1");
+    assert_eq!(super::row_shortcut_label_for(8, false), "Ctrl+9");
+
+    let cmd_3 = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            platform: true,
+            ..gpui::Modifiers::default()
+        },
+        key: "3".into(),
+        key_char: None,
+    };
+    let ctrl_3 = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            control: true,
+            ..gpui::Modifiers::default()
+        },
+        key: "3".into(),
+        key_char: None,
+    };
+    let ctrl_shift_3 = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..gpui::Modifiers::default()
+        },
+        key: "3".into(),
+        key_char: None,
+    };
+    let ctrl_0 = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            control: true,
+            ..gpui::Modifiers::default()
+        },
+        key: "0".into(),
+        key_char: None,
+    };
+
+    // macOS accepts Cmd+1..9 and rejects Ctrl+1..9.
+    assert_eq!(super::row_shortcut_index_for(&cmd_3, true), Some(2));
+    assert_eq!(super::row_shortcut_index_for(&ctrl_3, true), None);
+
+    // Windows/Linux accepts Ctrl+1..9 and rejects Win/Super+1..9, Shift combos, and 0.
+    assert_eq!(super::row_shortcut_index_for(&ctrl_3, false), Some(2));
+    assert_eq!(super::row_shortcut_index_for(&cmd_3, false), None);
+    assert_eq!(super::row_shortcut_index_for(&ctrl_shift_3, false), None);
+    assert_eq!(super::row_shortcut_index_for(&ctrl_0, false), None);
 }

@@ -3353,12 +3353,12 @@ impl Sidebar {
                         && matches!(r, Row::Worktree(p) if p == path)
                 });
             }
-            self.write_state(cx);
-            cx.notify();
+            self.persist(cx);
         } else {
             self.manually_folded_cards.remove(path);
             self.expanded_cards.insert(path.to_path_buf());
             self.uncollapse_on(host, path);
+            self.persist(cx);
             if let Some(focused_id) = self.focused
                 && self.same_machine_host(&self.focused_host, host)
                 && self.folder_on(host, focused_id) == Some(path)
@@ -3368,9 +3368,10 @@ impl Sidebar {
                 })
             {
                 self.cursor = Some(idx);
+                self.sync_viewport();
+                cx.notify();
             }
         }
-        self.persist(cx);
     }
 
     /// Open in·새 에이전트의 폴더. git 세션은 워크트리 루트, 일반 세션은 작업 디렉터리.

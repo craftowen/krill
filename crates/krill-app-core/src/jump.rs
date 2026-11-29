@@ -29,6 +29,7 @@ use crate::layout::TabColor;
 const EMPTY_QUERY_RECENT_TAB_CAP: usize = 6;
 const EMPTY_QUERY_WORKTREE_CAP: usize = 5;
 const VISIBLE_ROWS: usize = 8;
+const EXPAND_PAGE_ROWS: usize = 50;
 const ROW_HEIGHT: f32 = 28.;
 
 /// 팔레트 한 줄(열린 세션 또는 빠른 열기 파일). `label`의 소문자 글자를 미리 펼쳐 둬 키 입력마다 할당하지 않는다.
@@ -507,7 +508,7 @@ pub(crate) fn normalize_search_chars(text: &str) -> Vec<char> {
     out
 }
 
-pub(crate) fn normalize_search_str(text: &str) -> String {
+pub fn normalize_search_str(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     push_normalized_chars(text, |ch| out.push(ch));
     out
@@ -822,8 +823,8 @@ pub struct Palette {
     project_filter: Option<String>,
     workspace_path: Option<String>,
     project_paths: Vec<String>,
-    expanded_chats: bool,
-    expanded_worktrees: bool,
+    chat_expanded_limit: usize,
+    worktree_expanded_limit: usize,
     filter_open: bool,
     selected: usize,
     query: String,
@@ -858,6 +859,8 @@ impl Palette {
             let value = input.read(cx).value();
             if *value != p.query {
                 p.query = value.to_string();
+                p.chat_expanded_limit = 0;
+                p.worktree_expanded_limit = 0;
                 p.recompute_all_matches(cx);
                 p.selected = 0;
                 p.scroll_to_top();
@@ -899,8 +902,8 @@ impl Palette {
             project_filter: None,
             workspace_path: None,
             project_paths: Vec::new(),
-            expanded_chats: false,
-            expanded_worktrees: false,
+            chat_expanded_limit: 0,
+            worktree_expanded_limit: 0,
             filter_open: false,
             selected: 0,
             query: String::new(),
@@ -1317,6 +1320,8 @@ impl Palette {
             self.selection_epoch = self.selection_epoch.wrapping_add(1);
             self.pending_item_selection = None;
             self.mode = mode;
+            self.chat_expanded_limit = 0;
+            self.worktree_expanded_limit = 0;
             self.selected = 0;
             self.scroll_to_top();
             cx.notify();
@@ -1334,6 +1339,18 @@ impl Palette {
         self.quick_scroll.scroll_to_item(0);
     }
 
+    fn expand_chats(&mut self, cx: &mut Context<Self>) {
+        let (_, end, _) = self.chat_window();
+        self.chat_expanded_limit = end.saturating_add(EXPAND_PAGE_ROWS);
+        cx.notify();
+    }
+
+    fn expand_worktrees(&mut self, cx: &mut Context<Self>) {
+        let (_, end, _) = self.worktree_window();
+        self.worktree_expanded_limit = end.saturating_add(EXPAND_PAGE_ROWS);
+        cx.notify();
+    }
+
     fn chat_window(&self) -> (usize, usize, usize) {
         let has_query = !self.query.trim().is_empty();
         let session_base = self.section_base(Section::Sessions);
@@ -1344,16 +1361,26 @@ impl Palette {
         } else {
             0
         };
-        let (start, end) =
-            if !has_query && !self.expanded_chats && rel_sel < EMPTY_QUERY_RECENT_TAB_CAP {
-                (0, chat_total.min(EMPTY_QUERY_RECENT_TAB_CAP))
-            } else if chat_total <= VISIBLE_ROWS {
+        let (start, end) = if self.chat_expanded_limit > 0 {
+            let limit = self.chat_expanded_limit.max(VISIBLE_ROWS);
+            if chat_total <= limit {
                 (0, chat_total)
+            } else if rel_sel < limit {
+                (0, limit)
             } else {
-                let half = VISIBLE_ROWS / 2;
-                let s = rel_sel.saturating_sub(half).min(chat_total - VISIBLE_ROWS);
-                (s, s + VISIBLE_ROWS)
-            };
+                let half = limit / 2;
+                let s = rel_sel.saturating_sub(half).min(chat_total - limit);
+                (s, s + limit)
+            }
+        } else if !has_query && rel_sel < EMPTY_QUERY_RECENT_TAB_CAP {
+            (0, chat_total.min(EMPTY_QUERY_RECENT_TAB_CAP))
+        } else if chat_total <= VISIBLE_ROWS {
+            (0, chat_total)
+        } else {
+            let half = VISIBLE_ROWS / 2;
+            let s = rel_sel.saturating_sub(half).min(chat_total - VISIBLE_ROWS);
+            (s, s + VISIBLE_ROWS)
+        };
         (start, end, chat_total.saturating_sub(end))
     }
 
@@ -1363,16 +1390,26 @@ impl Palette {
         let wt_total = self.worktree_matches.len();
         let in_wt = self.selected >= wt_base && self.selected < wt_base + wt_total;
         let rel_sel = if in_wt { self.selected - wt_base } else { 0 };
-        let (start, end) =
-            if !has_query && !self.expanded_worktrees && rel_sel < EMPTY_QUERY_WORKTREE_CAP {
-                (0, wt_total.min(EMPTY_QUERY_WORKTREE_CAP))
-            } else if wt_total <= VISIBLE_ROWS {
+        let (start, end) = if self.worktree_expanded_limit > 0 {
+            let limit = self.worktree_expanded_limit.max(VISIBLE_ROWS);
+            if wt_total <= limit {
                 (0, wt_total)
+            } else if rel_sel < limit {
+                (0, limit)
             } else {
-                let half = VISIBLE_ROWS / 2;
-                let s = rel_sel.saturating_sub(half).min(wt_total - VISIBLE_ROWS);
-                (s, s + VISIBLE_ROWS)
-            };
+                let half = limit / 2;
+                let s = rel_sel.saturating_sub(half).min(wt_total - limit);
+                (s, s + limit)
+            }
+        } else if !has_query && rel_sel < EMPTY_QUERY_WORKTREE_CAP {
+            (0, wt_total.min(EMPTY_QUERY_WORKTREE_CAP))
+        } else if wt_total <= VISIBLE_ROWS {
+            (0, wt_total)
+        } else {
+            let half = VISIBLE_ROWS / 2;
+            let s = rel_sel.saturating_sub(half).min(wt_total - VISIBLE_ROWS);
+            (s, s + VISIBLE_ROWS)
+        };
         (start, end, wt_total.saturating_sub(end))
     }
 
@@ -1718,8 +1755,33 @@ fn render_location_chip(
     )
 }
 
+fn row_shortcut_label_for(index: usize, is_macos: bool) -> String {
+    if is_macos {
+        format!("⌘{}", index + 1)
+    } else {
+        format!("Ctrl+{}", index + 1)
+    }
+}
+
+fn row_shortcut_index_for(keystroke: &gpui::Keystroke, is_macos: bool) -> Option<usize> {
+    let m = keystroke.modifiers;
+    let primary_only = if is_macos {
+        m.platform && !m.control
+    } else {
+        m.control && !m.platform
+    };
+    if !primary_only || m.alt || m.shift || m.function {
+        return None;
+    }
+    let digit = keystroke.key.parse::<usize>().ok()?;
+    (1..=9).contains(&digit).then(|| digit - 1)
+}
+
 fn render_shortcut_combo(index: usize, pal: &crate::ui::Palette) -> gpui::Div {
-    crate::ui::keycap(pal, format!("⌘{}", index + 1))
+    crate::ui::keycap(
+        pal,
+        row_shortcut_label_for(index, cfg!(target_os = "macos")),
+    )
 }
 
 fn render_sliders_glyph(color: Hsla) -> gpui::Div {
@@ -2533,8 +2595,7 @@ impl Render for Palette {
                                 .child(text::SEE_MORE.get()),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.expanded_chats = true;
-                            cx.notify();
+                            this.expand_chats(cx);
                         })),
                 );
             }
@@ -2750,8 +2811,7 @@ impl Render for Palette {
                                 .child(text::SEE_MORE.get()),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.expanded_worktrees = true;
-                            cx.notify();
+                            this.expand_worktrees(cx);
                         })),
                 );
             }
@@ -2867,14 +2927,7 @@ impl Render for Palette {
                 }
             })
             .on_key_down(move |e: &KeyDownEvent, _, cx| {
-                if e.keystroke.modifiers.platform
-                    && !e.keystroke.modifiers.alt
-                    && !e.keystroke.modifiers.control
-                    && !e.keystroke.modifiers.shift
-                    && let Ok(digit) = e.keystroke.key.parse::<usize>()
-                    && (1..=9).contains(&digit)
-                {
-                    let idx = digit - 1;
+                if let Some(idx) = row_shortcut_index_for(&e.keystroke, cfg!(target_os = "macos")) {
                     entity.update(cx, |p, cx| {
                         if p.jump_to_row(idx, cx) {
                             cx.stop_propagation();
