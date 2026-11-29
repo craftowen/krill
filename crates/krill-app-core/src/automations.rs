@@ -4574,9 +4574,10 @@ mod tests {
         ));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
 
-        let (view, visual) = cx
-            .add_window_view(|_, cx| View::new(Some(dir.clone()), Some(PathBuf::from("/tmp")), cx));
+        let (view, visual) =
+            cx.add_window_view(|_, cx| View::new(Some(dir.clone()), Some(dir.clone()), cx));
         let closed = Arc::new(AtomicBool::new(false));
         let closed_c = Arc::clone(&closed);
         visual.update(|_, cx| {
@@ -4597,7 +4598,7 @@ mod tests {
                     .update(cx, |s, cx| s.set_value("alpha", window, cx));
                 modal
                     .cwd
-                    .update(cx, |s, cx| s.set_value("/tmp", window, cx));
+                    .update(cx, |s, cx| s.set_value(cwd.clone(), window, cx));
                 v.submit_modal(window, cx);
             });
         });
@@ -4630,7 +4631,7 @@ mod tests {
                 modal.id.update(cx, |s, cx| s.set_value("beta", window, cx));
                 modal
                     .cwd
-                    .update(cx, |s, cx| s.set_value("/tmp", window, cx));
+                    .update(cx, |s, cx| s.set_value(cwd.clone(), window, cx));
                 v.submit_modal(window, cx);
             });
         });

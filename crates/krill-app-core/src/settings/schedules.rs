@@ -1414,12 +1414,13 @@ mod command_path_tests {
             std::env::temp_dir().join(format!("krill-schedule-collision-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
         let seed = Schedules {
             schedule: vec![
                 Schedule {
                     id: "existing-job".into(),
                     cron: "0 9 * * *".into(),
-                    cwd: "/tmp".into(),
+                    cwd: cwd.clone(),
                     command: vec!["claude".into(), "-p".into()],
                     prompt: "keep me".into(),
                     enabled: true,
@@ -1428,7 +1429,7 @@ mod command_path_tests {
                 Schedule {
                     id: "other-job".into(),
                     cron: "0 10 * * *".into(),
-                    cwd: "/tmp".into(),
+                    cwd: cwd.clone(),
                     command: vec!["claude".into(), "-p".into()],
                     prompt: "other".into(),
                     enabled: true,
@@ -1455,7 +1456,7 @@ mod command_path_tests {
                 v.set_schedule_modal_values(
                     "existing-job",
                     "0 12 * * *",
-                    "/tmp",
+                    &cwd,
                     "claude -p",
                     "overwrite attempt",
                     "",
@@ -1504,7 +1505,7 @@ mod command_path_tests {
                 v.set_schedule_modal_values(
                     "existing-job",
                     "0 10 * * *",
-                    "/tmp",
+                    &cwd,
                     "claude -p",
                     "rename collision",
                     "",
