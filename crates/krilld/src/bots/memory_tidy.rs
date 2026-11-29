@@ -218,8 +218,10 @@ fn run_memory_tidy_inner(
                         existing.text = key;
                         existing.order = order;
                         existing.winning_idx = order;
-                    }
-                    if existing.source.is_none() && fact.source.is_some() {
+                        if fact.source.is_some() {
+                            existing.source.clone_from(&fact.source);
+                        }
+                    } else if existing.source.is_none() && fact.source.is_some() {
                         existing.source.clone_from(&fact.source);
                     }
                 }
@@ -385,9 +387,15 @@ fn run_memory_tidy_inner(
         }
 
         // Write archive file before CAS commit (append-only deduplicated by line, so retries are safe).
+        // Only initialize a fresh archive on NotFound; never wipe an existing archive on read failure.
         if let Some((archive_path, overflow_lines, ym)) = pending_archive {
-            let mut archive_body = std::fs::read_to_string(&archive_path)
-                .unwrap_or_else(|_| format!("# Archived Memory ({ym})\n\n"));
+            let mut archive_body = match std::fs::read_to_string(&archive_path) {
+                Ok(body) => body,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    format!("# Archived Memory ({ym})\n\n")
+                }
+                Err(err) => return Err(err),
+            };
             if !archive_body.is_empty() && !archive_body.ends_with('\n') {
                 archive_body.push('\n');
             }
@@ -837,6 +845,89 @@ mod tests {
         assert!(
             after.contains("Concurrent Fact B"),
             "CAS mismatch must preserve concurrent MEMORY.md addition: {after}"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn memory_tidy_preserves_existing_archive_on_read_error_and_keeps_newer_duplicate_source() {
+        let root = temp_dir("archive-and-source");
+        let store = BotStore::new(root.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Archive Guard Bot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // 1. Newer duplicate with source must replace older duplicate's stale source,
+        //    while a newer duplicate without source preserves the older provenance.
+        let dup_body = "# Memory\n\n\
+            - 2026-11-10 Primary repo is craftowen/krill · from: Email\n\
+            - 2026-11-15 Primary repo is craftowen/krill · from: Slack\n\
+            - 2026-11-11 Deploy target is prod · from: Linear\n\
+            - 2026-11-16 Deploy target is prod\n";
+        store.update_memory(&bot.id, dup_body, true).unwrap();
+        let (_, changes) = run_memory_tidy(&store, &bot.id, 1_795_000_000_000).unwrap();
+        assert!(changes >= 2);
+        let cleaned = store.get_memory(&bot.id).unwrap();
+        let facts = parse_memory_facts(&cleaned);
+        assert_eq!(facts.len(), 2);
+        let deploy = facts
+            .iter()
+            .find(|f| f.text == "Deploy target is prod")
+            .expect("deploy fact present");
+        assert_eq!(deploy.date.as_deref(), Some("2026-11-16"));
+        assert_eq!(deploy.source.as_deref(), Some("Linear"));
+        let repo = facts
+            .iter()
+            .find(|f| f.text == "Primary repo is craftowen/krill")
+            .expect("repo fact present");
+        assert_eq!(repo.date.as_deref(), Some("2026-11-15"));
+        assert_eq!(repo.source.as_deref(), Some("Slack"));
+
+        // 2. When overflow archival hits an unreadable (non-UTF-8) existing archive file,
+        //    tidy must return Err without overwriting the existing archive or MEMORY.md.
+        let now_ms = 1_795_000_000_000_u64;
+        let ym = format_utc_ym(now_ms / 1_000);
+        let archive_path = store
+            .bot_home(&bot)
+            .join("memory")
+            .join(format!("archive-{ym}.md"));
+        let prior_archive = b"# Archived Memory\n\n- 2026-10-01 Precious archived fact\n\xff\n";
+        fs::write(&archive_path, prior_archive).unwrap();
+
+        let mut overflow_body = String::from("# Memory\n\n");
+        for i in 0..=BOT_MEMORY_INDEX_LINE_CAP {
+            use std::fmt::Write as _;
+            writeln!(overflow_body, "- 2026-11-01 Overflow fact #{i:04}").unwrap();
+        }
+        store.update_memory(&bot.id, &overflow_body, true).unwrap();
+
+        let err = run_memory_tidy(&store, &bot.id, now_ms).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            fs::read(&archive_path).unwrap(),
+            prior_archive,
+            "existing archive file must never be wiped on non-NotFound read error"
+        );
+        assert_eq!(
+            store.get_memory(&bot.id).unwrap(),
+            overflow_body,
+            "MEMORY.md must stay intact when archive append fails"
         );
 
         fs::remove_dir_all(&root).ok();
