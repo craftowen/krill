@@ -254,3 +254,100 @@ fn queued_reply_reports_applied_queued_and_preserves_effort_clear() {
     assert_eq!(cleared["queued"], true);
     assert!(cleared["effort"].is_null());
 }
+
+#[test]
+fn pending_worker_slot_release_does_not_evict_successor_worker_on_drop() {
+    let models = Mutex::new(HashMap::new());
+    let workers = Mutex::new(HashSet::new());
+    let id = SessionId(42);
+    let ctx = Context {
+        home: PathBuf::from("/home"),
+        cwd: PathBuf::from("/repo"),
+        agent: "claude".into(),
+        config: None,
+        env: BTreeMap::new(),
+    };
+    models.lock().unwrap().insert(
+        id,
+        PendingModelChange {
+            generation: 1,
+            context: ctx.clone(),
+            model: Some("opus".into()),
+            label: Some("Opus".into()),
+            effort: None,
+            clear_effort: false,
+        },
+    );
+    workers.lock().unwrap().insert(id);
+
+    let mut worker1 = PendingWorkerSlot::new(id, &models, &workers);
+    assert!(
+        worker1.release_if_empty(Some(1), false),
+        "worker 1 releases its slot once generation 1 completes"
+    );
+    assert!(!workers.lock().unwrap().contains(&id));
+
+    // Before worker 1's guard drops, a new selection spawns worker 2 for the same session.
+    models.lock().unwrap().insert(
+        id,
+        PendingModelChange {
+            generation: 2,
+            context: ctx,
+            model: Some("sonnet".into()),
+            label: Some("Sonnet".into()),
+            effort: None,
+            clear_effort: false,
+        },
+    );
+    assert!(workers.lock().unwrap().insert(id));
+
+    // Dropping the disarmed worker 1 slot must NOT erase worker 2's active slot or pending entry.
+    drop(worker1);
+    assert!(
+        workers.lock().unwrap().contains(&id),
+        "dropping a released worker slot must preserve successor worker registration"
+    );
+    assert_eq!(
+        models.lock().unwrap().get(&id).map(|p| p.generation),
+        Some(2)
+    );
+}
+
+#[test]
+fn pending_worker_slot_panic_drop_cleans_up_pending_model_and_worker() {
+    let models = Mutex::new(HashMap::new());
+    let workers = Mutex::new(HashSet::new());
+    let id = SessionId(99);
+    models.lock().unwrap().insert(
+        id,
+        PendingModelChange {
+            generation: 1,
+            context: Context {
+                home: PathBuf::from("/home"),
+                cwd: PathBuf::from("/repo"),
+                agent: "codex".into(),
+                config: None,
+                env: BTreeMap::new(),
+            },
+            model: Some("gpt-5".into()),
+            label: Some("GPT-5".into()),
+            effort: None,
+            clear_effort: false,
+        },
+    );
+    workers.lock().unwrap().insert(id);
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _worker = PendingWorkerSlot::new(id, &models, &workers);
+        panic!("simulated worker panic");
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !workers.lock().unwrap().contains(&id),
+        "unwinding worker must release its worker slot"
+    );
+    assert!(
+        !models.lock().unwrap().contains_key(&id),
+        "unwinding worker must clear orphaned pending model state"
+    );
+}

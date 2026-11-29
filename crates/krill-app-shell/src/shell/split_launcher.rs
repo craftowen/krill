@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, Focusable as _, FontWeight, KeyDownEvent,
-    MouseButton, SharedString, Subscription, Window, div, prelude::*, px,
+    MouseButton, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_component::input::{Enter, Escape, Input, InputState, MoveDown, MoveUp};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{Icon, IconName, Sizable as _};
 use krill_app_core::i18n::{Language, Message, catalog::shell as text};
@@ -41,6 +41,7 @@ pub(super) struct SplitLauncher {
     pub(super) bot_id: Option<BotId>,
     pub(super) root_folder: Option<PathBuf>,
     pub(super) input: Option<(Entity<InputState>, Subscription)>,
+    pub(super) scroll: ScrollHandle,
     pub(super) query: String,
     pub(super) selected: usize,
     pub(super) files: Vec<PathBuf>,
@@ -78,8 +79,8 @@ pub(super) enum LauncherRow {
 }
 
 pub(super) fn landing_query_matches(candidate: &str, query: &str) -> bool {
-    let needle = query.trim().to_lowercase();
-    needle.is_empty() || candidate.to_lowercase().contains(&needle)
+    let needle = krill_app_core::jump::normalize_search_str(query.trim());
+    needle.is_empty() || krill_app_core::jump::normalize_search_str(candidate).contains(&needle)
 }
 
 fn agent_search_alias_message(agent_id: &str) -> Message {
@@ -117,7 +118,7 @@ fn split_trailing_segment(path: &Path) -> (String, String) {
 }
 
 fn rank_launcher_files<'a>(files: &'a [PathBuf], query: &str) -> Vec<&'a PathBuf> {
-    let needle = query.trim().to_lowercase();
+    let needle = krill_app_core::jump::normalize_search_str(query.trim());
     if needle.is_empty() {
         return Vec::new();
     }
@@ -129,9 +130,9 @@ fn rank_launcher_files<'a>(files: &'a [PathBuf], query: &str) -> Vec<&'a PathBuf
             .file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or_default();
-        if name.to_lowercase().contains(&needle) {
+        if krill_app_core::jump::normalize_search_str(&name).contains(&needle) {
             filename_hits.push(path);
-        } else if rel.to_lowercase().contains(&needle) {
+        } else if krill_app_core::jump::normalize_search_str(&rel).contains(&needle) {
             path_hits.push(path);
         }
     }
@@ -140,6 +141,44 @@ fn rank_launcher_files<'a>(files: &'a [PathBuf], query: &str) -> Vec<&'a PathBuf
         .chain(path_hits)
         .take(MAX_FILE_RESULTS)
         .collect()
+}
+
+fn launcher_list_child_index(
+    rows: &[LauncherRow],
+    selected: usize,
+    searching: bool,
+) -> Option<usize> {
+    if rows.is_empty() || selected >= rows.len() {
+        return None;
+    }
+    let mut child_idx = 0usize;
+    let mut shown_agents_heading = false;
+    let mut shown_new_heading = false;
+    let mut shown_files_heading = false;
+    for (idx, row) in rows.iter().enumerate() {
+        if searching {
+            match row {
+                LauncherRow::Agent { .. } if !shown_agents_heading => {
+                    shown_agents_heading = true;
+                    child_idx += 1;
+                }
+                LauncherRow::Terminal if !shown_new_heading => {
+                    shown_new_heading = true;
+                    child_idx += 1;
+                }
+                LauncherRow::File { .. } if !shown_files_heading => {
+                    shown_files_heading = true;
+                    child_idx += 1;
+                }
+                _ => {}
+            }
+        }
+        if idx == selected {
+            return Some(child_idx);
+        }
+        child_idx += 1;
+    }
+    None
 }
 
 fn fallback_agent_display_name(agent_id: &str) -> String {
@@ -361,24 +400,30 @@ impl Shell {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(text::LAUNCHER_SEARCH_PLACEHOLDER.get())
         });
-        let sub = cx.subscribe(&input, move |this, input, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let next = input.read(cx).value().to_string();
-                let should_load_files = if let Some(launcher) = this.split_launchers.get_mut(&pane)
-                {
-                    if launcher.query != next {
+        // Observe input directly so Korean IME preedit updates live (Input does not emit
+        // InputEvent::Change while composing); skip cursor-blink notifications when unchanged.
+        let sub = cx.observe(&input, move |this, input, cx| {
+            let next = input.read(cx).value().to_string();
+            let (changed, should_load_files) =
+                if let Some(launcher) = this.split_launchers.get_mut(&pane) {
+                    if launcher.query == next {
+                        (false, false)
+                    } else {
                         launcher.query = next;
                         launcher.selected = 0;
+                        launcher.scroll.scroll_to_item(0);
+                        let load = !launcher.query.trim().is_empty()
+                            && !launcher.files_loaded
+                            && !launcher.files_loading;
+                        (true, load)
                     }
-                    !launcher.query.trim().is_empty()
-                        && !launcher.files_loaded
-                        && !launcher.files_loading
                 } else {
-                    false
+                    (false, false)
                 };
-                if should_load_files {
-                    this.load_split_launcher_files(pane, cx);
-                }
+            if should_load_files {
+                this.load_split_launcher_files(pane, cx);
+            }
+            if changed {
                 cx.notify();
             }
         });
@@ -551,7 +596,8 @@ impl Shell {
     }
 
     fn step_launcher_selection(&mut self, pane: PaneId, delta: isize, cx: &mut Context<Self>) {
-        let count = self.launcher_rows(pane, cx).len();
+        let rows = self.launcher_rows(pane, cx);
+        let count = rows.len();
         if count == 0 {
             return;
         }
@@ -560,17 +606,28 @@ impl Shell {
             launcher.selected = (current + delta)
                 .rem_euclid(count.cast_signed())
                 .cast_unsigned();
+            let searching = !launcher.query.trim().is_empty();
+            if let Some(child_idx) = launcher_list_child_index(&rows, launcher.selected, searching)
+            {
+                launcher.scroll.scroll_to_item(child_idx);
+            }
             cx.notify();
         }
     }
 
     fn set_launcher_selection(&mut self, pane: PaneId, index: usize, cx: &mut Context<Self>) {
-        let count = self.launcher_rows(pane, cx).len();
+        let rows = self.launcher_rows(pane, cx);
+        let count = rows.len();
         if count == 0 {
             return;
         }
         if let Some(launcher) = self.split_launchers.get_mut(&pane) {
             launcher.selected = index.min(count.saturating_sub(1));
+            let searching = !launcher.query.trim().is_empty();
+            if let Some(child_idx) = launcher_list_child_index(&rows, launcher.selected, searching)
+            {
+                launcher.scroll.scroll_to_item(child_idx);
+            }
             cx.notify();
         }
     }
@@ -593,6 +650,7 @@ impl Shell {
         if let Some(launcher) = self.split_launchers.get_mut(&pane) {
             launcher.query.clear();
             launcher.selected = 0;
+            launcher.scroll.scroll_to_item(0);
         }
         input.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
@@ -825,10 +883,10 @@ impl Shell {
         let focus_state = self.pane_focus_state(id, window, cx);
         let is_split = self.layout.visible().len() > 1;
         let rows = self.launcher_rows(id, cx);
-        let (query, selected) = self
+        let (query, selected, scroll) = self
             .split_launchers
             .get(&id)
-            .map(|l| (l.query.clone(), l.selected))
+            .map(|l| (l.query.clone(), l.selected, l.scroll.clone()))
             .unwrap_or_default();
         let searching = !query.trim().is_empty();
         let selected = if rows.is_empty() {
@@ -871,6 +929,7 @@ impl Shell {
             .w_full()
             .max_h(px(LAUNCHER_LIST_MAX_HEIGHT))
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .p_2()
             .flex()
             .flex_col();
@@ -1052,6 +1111,9 @@ impl Shell {
                 }
             }))
             .capture_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                if this.launcher_input_is_composing(id, window, cx) {
+                    return;
+                }
                 let m = e.keystroke.modifiers;
                 if m.control && !m.platform && !m.alt && !m.shift {
                     match e.keystroke.key.as_str() {
@@ -1883,5 +1945,97 @@ mod tests {
                 .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. })),
             "canonical_id must match claude-code bot when claude is selected"
         );
+    }
+
+    #[test]
+    fn launcher_matches_nfd_korean_filenames_and_computes_scroll_child_index() {
+        // macOS APFS/HFS+ stores Korean filenames in NFD (`ㅎㅏㄴㄱㅡㄹ` = U+1112 U+1161 U+11AB ...).
+        let nfd_korean = "docs/\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}_가이드.md";
+        let files = vec![PathBuf::from("src/main.rs"), PathBuf::from(nfd_korean)];
+
+        assert!(landing_query_matches(nfd_korean, "한글"));
+        let hits = rank_launcher_files(&files, "한글");
+        assert_eq!(hits, vec![&files[1]]);
+
+        // When searching, group headings are inserted before each section (Agents, New, Files).
+        let rows = vec![
+            LauncherRow::Agent {
+                agent_id: "claude".into(),
+                label: "Claude".into(),
+            },
+            LauncherRow::Agent {
+                agent_id: "codex".into(),
+                label: "Codex".into(),
+            },
+            LauncherRow::Terminal,
+            LauncherRow::File {
+                rel_path: PathBuf::from("src/main.rs"),
+                filename: "main.rs".into(),
+                directory: "src".into(),
+            },
+            LauncherRow::File {
+                rel_path: PathBuf::from("src/lib.rs"),
+                filename: "lib.rs".into(),
+                directory: "src".into(),
+            },
+        ];
+        // Without searching, no group headings are inserted.
+        assert_eq!(launcher_list_child_index(&rows, 0, false), Some(0));
+        assert_eq!(launcher_list_child_index(&rows, 4, false), Some(4));
+        // With searching: [Agents heading(0), Claude(1), Codex(2), New heading(3), Terminal(4), Files heading(5), main.rs(6), lib.rs(7)].
+        assert_eq!(launcher_list_child_index(&rows, 0, true), Some(1));
+        assert_eq!(launcher_list_child_index(&rows, 1, true), Some(2));
+        assert_eq!(launcher_list_child_index(&rows, 2, true), Some(4));
+        assert_eq!(launcher_list_child_index(&rows, 3, true), Some(6));
+        assert_eq!(launcher_list_child_index(&rows, 4, true), Some(7));
+        assert_eq!(launcher_list_child_index(&rows, 5, true), None);
+    }
+
+    #[gpui::test]
+    fn launcher_ime_preedit_updates_query_and_guards_navigation_keys(cx: &mut TestAppContext) {
+        let (shell, vcx, _calls, _home) = setup_bot_shell(cx, "ime-preedit-guard");
+        shell.update(vcx, |s, cx| {
+            s.split_active(Axis::Horizontal, cx);
+        });
+        vcx.run_until_parked();
+        let pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
+
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.focus_split_launcher(pane, window, cx);
+                let input = s
+                    .split_launchers
+                    .get(&pane)
+                    .unwrap()
+                    .input
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .clone();
+                // Simulate Korean IME preedit (marked text without emitting InputEvent::Change).
+                input.update(cx, |state, cx| {
+                    gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                        state, None, "클", None, window, cx,
+                    );
+                });
+                assert!(s.launcher_input_is_composing(pane, window, cx));
+            });
+        });
+        vcx.run_until_parked();
+
+        // `cx.observe` must sync preedit into launcher.query immediately.
+        shell.read_with(vcx, |s, _| {
+            let l = s.split_launchers.get(&pane).unwrap();
+            assert_eq!(l.query, "클");
+            assert_eq!(l.selected, 0);
+        });
+
+        // While composing, End and Ctrl+N must NOT steal keystrokes or move launcher selection.
+        vcx.simulate_keystrokes("end");
+        vcx.simulate_keystrokes("ctrl-n");
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, _| {
+            assert_eq!(s.split_launchers.get(&pane).unwrap().selected, 0);
+        });
     }
 }

@@ -666,11 +666,21 @@ impl View {
         let added = Self::added_connectors(bot);
         let rail = self.connectors.add_rail;
         let title = hm::ADD_TO.format(&[("bot", &bot.name)]);
+        let viewport = window.viewport_size();
+        let max_dialog_w = (viewport.width - ui::SPACE_4 * 2.).max(px(0.));
+        let max_dialog_h = (viewport.height - ui::SPACE_4 * 2.).max(px(0.));
+        let rail_w = if max_dialog_w < px(520.) {
+            px(140.)
+        } else {
+            px(208.)
+        };
         // Rail: 0 all apps, 1 the bot's own, then a category.
         let mut rail_col = div()
-            .w(px(208.))
+            .id("bot-connector-add-rail")
+            .w(rail_w)
             .flex_none()
             .h_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(1.))
@@ -875,6 +885,8 @@ impl View {
             .aria_label(SharedString::from(title.clone()))
             .w(px(760.))
             .h(px(600.))
+            .max_w(max_dialog_w)
+            .max_h(max_dialog_h)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -908,6 +920,7 @@ impl View {
                     )
                     .child(
                         Button::new("bot-connector-add-close")
+                            .debug_selector(|| "bot-connector-add-close".into())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X).size(px(14.)))

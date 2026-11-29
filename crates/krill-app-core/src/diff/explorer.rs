@@ -502,7 +502,16 @@ impl Explorer {
     /// 모든 펼쳐진 폴더를 접는다.
     pub fn collapse_all(&mut self) {
         self.expanded.clear();
-        self.filter_collapsed.clear();
+        if self.filter_query.trim().is_empty() {
+            self.filter_collapsed.clear();
+        } else {
+            self.filter_collapsed.extend(
+                self.rows
+                    .iter()
+                    .filter(|row| row.is_dir)
+                    .map(|row| row.path.clone()),
+            );
+        }
         self.rebuild_rows();
     }
 
@@ -3540,5 +3549,57 @@ mod hardening_tests {
                 "Escape after IME composition ends must cancel inline edit"
             );
         });
+    }
+
+    #[test]
+    fn collapse_all_while_filtering_collapses_filtered_directories() {
+        let dir = TempDir::new("collapse-all-filter");
+        fs::create_dir_all(dir.0.join("src/nested")).unwrap();
+        fs::write(dir.0.join("src/nested/target.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir_all(dir.0.join("docs")).unwrap();
+        fs::write(dir.0.join("docs/target.md"), "# doc\n").unwrap();
+
+        let mut explorer = Explorer::new(dir.0.clone());
+        explorer.set_filter_query("target");
+
+        // Filtered tree auto-expands matching directories.
+        assert!(
+            explorer
+                .rows
+                .iter()
+                .any(|r| r.relative_path == "src" && r.is_dir && r.expanded),
+            "filtered root dir should start expanded"
+        );
+        assert!(
+            explorer
+                .rows
+                .iter()
+                .any(|r| r.relative_path == "src/nested/target.rs"),
+            "filtered leaf should be visible before collapse_all"
+        );
+
+        // Collapsing all while filtered must fold every directory instead of expanding them.
+        explorer.collapse_all();
+        assert!(
+            explorer.rows.iter().all(|r| r.is_dir && !r.expanded),
+            "collapse_all while filtered must collapse all visible directories: {:?}",
+            explorer.rows
+        );
+        assert!(
+            !explorer
+                .rows
+                .iter()
+                .any(|r| r.relative_path == "src/nested/target.rs"),
+            "nested matching files must be hidden after collapse_all"
+        );
+
+        // Re-expanding `src` keeps nested `src/nested` collapsed until explicitly opened.
+        explorer.toggle_dir(&dir.0.join("src"));
+        assert!(
+            explorer
+                .rows
+                .iter()
+                .any(|r| r.relative_path == "src/nested" && r.is_dir && !r.expanded)
+        );
     }
 }

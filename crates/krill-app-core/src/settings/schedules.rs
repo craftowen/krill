@@ -461,6 +461,7 @@ impl SettingsView {
         self.schedule_form_generation = self.schedule_form_generation.wrapping_add(1);
         if self.schedule_modal.is_some() {
             self.schedule_modal = None;
+            self.schedule_error = None;
             cx.notify();
         }
     }
@@ -689,10 +690,19 @@ impl SettingsView {
             move || {
                 let _guard = Schedules::exclusive_edit(&dir)?;
                 let mut schedules = Schedules::load(&dir)?;
+                if schedules
+                    .schedule
+                    .iter()
+                    .any(|s| s.id == entry.id && editing_id.as_deref() != Some(s.id.as_str()))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "schedule ID already exists",
+                    ));
+                }
                 if let Some(old_id) = editing_id.as_deref() {
                     schedules.schedule.retain(|s| s.id != old_id);
                 }
-                schedules.schedule.retain(|s| s.id != entry.id);
                 schedules.schedule.push(entry);
                 schedules.save(&dir)
             },
@@ -1394,5 +1404,159 @@ mod command_path_tests {
             parse_command_args(&format_command_args(&args)).unwrap(),
             args
         );
+    }
+
+    #[gpui::test]
+    fn schedule_modal_rejects_id_collision_and_clears_error_on_cancel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("krill-schedule-collision-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let seed = Schedules {
+            schedule: vec![
+                Schedule {
+                    id: "existing-job".into(),
+                    cron: "0 9 * * *".into(),
+                    cwd: cwd.clone(),
+                    command: vec!["claude".into(), "-p".into()],
+                    prompt: "keep me".into(),
+                    enabled: true,
+                    ..Schedule::default()
+                },
+                Schedule {
+                    id: "other-job".into(),
+                    cron: "0 10 * * *".into(),
+                    cwd: cwd.clone(),
+                    command: vec!["claude".into(), "-p".into()],
+                    prompt: "other".into(),
+                    enabled: true,
+                    ..Schedule::default()
+                },
+            ],
+        };
+        seed.save(&dir).unwrap();
+
+        let dir_init = dir.clone();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::settings::init_at(Some(dir_init), cx);
+        });
+        cx.run_until_parked();
+
+        let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+        vcx.run_until_parked();
+
+        // 1. Creating a new schedule with an existing ID must NOT overwrite the existing schedule.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_schedule_modal(None, window, cx);
+                v.set_schedule_modal_values(
+                    "existing-job",
+                    "0 12 * * *",
+                    &cwd,
+                    "claude -p",
+                    "overwrite attempt",
+                    "",
+                    WorkspaceMode::Reuse,
+                    window,
+                    cx,
+                );
+                v.submit_schedule_modal(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(
+                v.schedule_modal.is_some(),
+                "modal must stay open on duplicate schedule ID"
+            );
+            assert!(
+                v.schedule_modal_error().is_some(),
+                "modal must display duplicate schedule ID error"
+            );
+        });
+        let loaded = Schedules::load(&dir).unwrap();
+        assert_eq!(loaded.schedule.len(), 2);
+        assert_eq!(
+            loaded
+                .schedule
+                .iter()
+                .find(|s| s.id == "existing-job")
+                .unwrap()
+                .prompt,
+            "keep me"
+        );
+
+        // 2. Editing `other-job` and renaming it to `existing-job` must also fail without data loss.
+        let other = loaded
+            .schedule
+            .iter()
+            .find(|s| s.id == "other-job")
+            .unwrap()
+            .clone();
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_schedule_modal(Some(&other), window, cx);
+                v.set_schedule_modal_values(
+                    "existing-job",
+                    "0 10 * * *",
+                    &cwd,
+                    "claude -p",
+                    "rename collision",
+                    "",
+                    WorkspaceMode::Reuse,
+                    window,
+                    cx,
+                );
+                v.submit_schedule_modal(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.schedule_modal.is_some());
+            assert!(v.schedule_modal_error().is_some());
+        });
+        let after_rename = Schedules::load(&dir).unwrap();
+        assert_eq!(after_rename.schedule.len(), 2);
+        assert_eq!(
+            after_rename
+                .schedule
+                .iter()
+                .find(|s| s.id == "existing-job")
+                .unwrap()
+                .prompt,
+            "keep me"
+        );
+        assert_eq!(
+            after_rename
+                .schedule
+                .iter()
+                .find(|s| s.id == "other-job")
+                .unwrap()
+                .prompt,
+            "other"
+        );
+
+        // 3. Cancelling/closing the modal after an error must clear stale page-level `schedule_error`.
+        vcx.update(|_, cx| {
+            view.update(cx, SettingsView::close_schedule_modal);
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.schedule_modal.is_none());
+            assert!(
+                v.schedule_error.is_none(),
+                "cancelling schedule modal must clear stale schedule_error banner"
+            );
+        });
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

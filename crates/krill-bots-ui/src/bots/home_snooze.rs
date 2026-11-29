@@ -942,4 +942,52 @@ mod tests {
             );
         });
     }
+
+    #[gpui::test]
+    fn connector_add_dialog_clamps_to_compact_viewport(cx: &mut gpui::TestAppContext) {
+        use krill_proto::bots::{BotConfig, BotRpcRequest, BotRpcResponse};
+        use std::sync::Arc;
+
+        let bot_id = BotId::new("bot-overlay-clamp").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "Clamp Bot", "agy", 1_700_000_000_000).unwrap();
+        let bot_rpc = bot.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot_rpc.clone()])),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.simulate_resize(gpui::size(px(500.), px(460.)));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&bot_id, super::super::DetailTab::Connectors, cx);
+                v.open_connector_add_dialog(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        let dialog = vcx
+            .debug_bounds("bot-connector-add-dialog")
+            .expect("connector add dialog must render");
+        assert!(
+            dialog.left() >= px(0.) && dialog.right() <= px(500.),
+            "dialog width must clamp inside 500px viewport: {dialog:?}"
+        );
+        assert!(
+            dialog.top() >= px(0.) && dialog.bottom() <= px(460.),
+            "dialog height must clamp inside 460px viewport: {dialog:?}"
+        );
+        let close = vcx
+            .debug_bounds("bot-connector-add-close")
+            .expect("connector add close button must render");
+        assert!(
+            close.right() <= px(500.) && close.bottom() <= px(460.),
+            "close button must remain inside viewport: {close:?}"
+        );
+    }
 }

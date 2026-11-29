@@ -7498,6 +7498,57 @@ async function unboundEmptyAndVisibilityTransitions() {
       pq.dispose();
       console.log("PASS quiet marker hiding & stripping in screens/chat.js");
     }
+
+    // Swarm Mobile UX BUG-2: insertText() and openModelCommand() sync Working-mode Send/Stop/Queue/Steer controls.
+    {
+      const fWork = fixture({
+        capabilities: {
+          chat_interrupt: true,
+          composer_models: true,
+          prompt_steer: true,
+        },
+        handler: async (req) => {
+          if (req.action === "composer_models") {
+            return { supported: true, items: [{ id: "m1", label: "M1" }], current: "m1" };
+          }
+          if (req.action === "chat_composer_status") {
+            return { agent: "claude", model: "m1", effort_supported: false, models: [{ id: "m1", label: "M1" }] };
+          }
+          return { generation: "g-work-sync", agent: "claude", bound: true, items: [], next_offset: req.offset || 0 };
+        },
+      });
+      await flush();
+      fWork.state.sessions.set(7, { id: 7, agent: "claude", state: "Working", state_since_unix_ns: "1001", cwd: "/work" });
+      fWork.update();
+      await flush();
+      const sendBtn = fWork.find("primary composer-send");
+      const stopBtn = fWork.find("secondary composer-stop");
+      const workingActions = fWork.find("chat-working-actions");
+      assert.equal(sendBtn.dataset.mode, "stop", "empty Working composer starts in stop mode");
+      assert.equal(stopBtn.hidden, true, "secondary stop button hidden when draft is empty");
+      assert.equal(workingActions.hidden, true, "Queue/Steer actions hidden when draft is empty");
+
+      // Programmatic insertText() while Working must switch primary button to send and reveal Stop/Queue/Steer.
+      assert.equal(fWork.insertText("/ship-dev"), true);
+      assert.equal(sendBtn.dataset.mode, "send", "insertText while Working switches sendBtn to send mode");
+      assert.equal(sendBtn.type, "submit", "insertText while Working switches sendBtn type to submit");
+      assert.equal(stopBtn.hidden, false, "insertText while Working reveals secondary stop button");
+      assert.equal(workingActions.hidden, false, "insertText while Working reveals Queue/Steer actions");
+
+      // Typing /model and submitting invokes openModelCommand(), clearing the draft and reverting to stop mode.
+      fWork.input("/model");
+      assert.equal(sendBtn.dataset.mode, "send");
+      assert.equal(stopBtn.hidden, false);
+      assert.equal(workingActions.hidden, false);
+      fWork.submit();
+      await flush();
+      assert.equal(fWork.find("chat-input").value, "", "openModelCommand clears /model from input");
+      assert.equal(sendBtn.dataset.mode, "stop", "openModelCommand reverts empty Working composer to stop mode");
+      assert.equal(stopBtn.hidden, true, "openModelCommand hides secondary stop button when draft is now empty");
+      assert.equal(workingActions.hidden, true, "openModelCommand hides Queue/Steer actions when draft is now empty");
+      fWork.dispose();
+      console.log("PASS Working-mode composer controls stay synced across insertText and openModelCommand");
+    }
   }
 }
 main().catch((error) => {

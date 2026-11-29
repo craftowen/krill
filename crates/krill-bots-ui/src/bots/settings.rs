@@ -81,6 +81,7 @@ pub(super) struct SettingsState {
     pub(super) extras_task: Option<gpui::Task<()>>,
     /// Inline bot rename input inside Settings root top card (`BotNameInlineEdit`).
     pub(super) inline_name_editing: bool,
+    pub(super) inline_name_bot_id: Option<BotId>,
     pub(super) inline_name_input: Option<Entity<InputState>>,
     pub(super) inline_name_sub: Option<gpui::Subscription>,
     /// Serialized queue of settings patches / member removals so rapid clicks never drop updates.
@@ -97,10 +98,13 @@ impl SettingsState {
         self.look_focus_sub = None;
         self.look_focus_synced = None;
         self.soul_editing = None;
+        self.memory_add_input = None;
+        self.memory_add_sub = None;
         self.history_open = None;
         self.topic_open = None;
         self.tools_adding = false;
         self.inline_name_editing = false;
+        self.inline_name_bot_id = None;
         self.inline_name_input = None;
         self.inline_name_sub = None;
     }
