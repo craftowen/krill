@@ -3961,7 +3961,8 @@ pub use agent_desktop::{
     AGENT_DESKTOP_VERSION, AgentDesktopAsset, AgentDesktopLinkStatus, AgentDesktopReport,
     AgentDesktopSource, AgentDesktopTarget, current_agent_desktop_asset,
     ensure_agent_desktop_cli_link, ensure_agent_desktop_installed,
-    ensure_agent_desktop_installed_with_path, stage_agent_desktop, verify_archive_sha256,
+    ensure_agent_desktop_installed_with_path, stage_agent_desktop, stage_agent_desktop_with_path,
+    verify_archive_sha256,
 };
 #[cfg(test)]
 use skills::ORCA_SKILL_NAMES;

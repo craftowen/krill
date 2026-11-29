@@ -1,13 +1,14 @@
 //! Synchronize bundled instructions separately from opt-in credential provisioning.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use krill_proto::agent::Profile;
 use krill_proto::orchestration::{
-    AgentDesktopSource, ensure_agent_desktop_installed, skill_directories, stage_agent_desktop,
-    sync_builtin_skills,
+    AgentDesktopSource, ensure_agent_desktop_installed_with_path, skill_directories,
+    stage_agent_desktop_with_path, sync_builtin_skills,
 };
 
 use super::{Launch, LaunchAccount};
@@ -48,6 +49,7 @@ fn prepare_with_state(
     account: Option<&LaunchAccount>,
 ) {
     let dirs = directories(&home, profile, launch, account);
+    let search_path = launch_search_path(launch);
     let (need_stage, pending_dirs, spawn_desktop) = {
         let mut st = lock_state(cache);
         let need_stage = !st.staged_homes.contains(&home);
@@ -65,7 +67,13 @@ fn prepare_with_state(
 
     if profile.is_some() {
         if need_stage || !pending_dirs.is_empty() {
-            synchronize_pending(cache, &home, need_stage, &pending_dirs);
+            synchronize_pending(
+                cache,
+                &home,
+                need_stage,
+                &pending_dirs,
+                search_path.as_deref(),
+            );
         }
         let home_for_err = home.clone();
         if spawn_desktop
@@ -88,7 +96,13 @@ fn prepare_with_state(
         .name("krilld-agent-desktop".into())
         .spawn(move || {
             if need_stage || !pending_dirs.is_empty() {
-                synchronize_pending(cache, &home, need_stage, &pending_dirs);
+                synchronize_pending(
+                    cache,
+                    &home,
+                    need_stage,
+                    &pending_dirs,
+                    search_path.as_deref(),
+                );
             }
             if spawn_desktop {
                 install_desktop_in(cache, &home);
@@ -102,13 +116,45 @@ fn prepare_with_state(
 }
 
 fn install_desktop_in(cache: &Mutex<PreparedState>, home: &Path) {
-    let retry = match ensure_agent_desktop_installed(home, None) {
+    use krill_proto::os::ffi::OsStrExt as _;
+    let login_path = crate::shell::login_path();
+    #[cfg(target_os = "macos")]
+    let search_path =
+        (login_path != b"/usr/bin:/bin:/usr/sbin:/sbin").then(|| OsStr::from_bytes(login_path));
+    #[cfg(not(target_os = "macos"))]
+    let search_path = Some(OsStr::from_bytes(login_path));
+    let retry = match ensure_agent_desktop_installed_with_path(home, None, search_path) {
         Ok(report) => report.source == AgentDesktopSource::Busy,
         Err(_) => true,
     };
     if retry {
         lock_state(cache).desktop_homes.remove(home);
     }
+}
+
+fn launch_search_path(launch: &Launch) -> Option<OsString> {
+    use krill_proto::os::ffi::OsStrExt as _;
+    let value = launch
+        .env
+        .iter()
+        .rev()
+        .find(|(k, v)| {
+            let matches = if cfg!(windows) {
+                k.eq_ignore_ascii_case(b"PATH")
+            } else {
+                k.as_slice() == b"PATH"
+            };
+            matches && !v.is_empty()
+        })
+        .map(|(_, value)| value.as_slice())?;
+    // On macOS, `Shell::Login.launch()` seeds PATH with launchd's minimal
+    // `/usr/bin:/bin:/usr/sbin:/sbin` before rc files run; return `None` so
+    // `stage_agent_desktop_with_path` checks `/opt/homebrew/bin` and `/usr/local/bin`.
+    #[cfg(target_os = "macos")]
+    if value == b"/usr/bin:/bin:/usr/sbin:/sbin" {
+        return None;
+    }
+    Some(OsStr::from_bytes(value).to_os_string())
 }
 
 fn env_path(launch: &Launch, key: &str) -> Option<PathBuf> {
@@ -171,7 +217,8 @@ fn synchronize(
 ) {
     let cache = Mutex::new(PreparedState::default());
     let dirs = directories(home, profile, launch, account);
-    synchronize_pending(&cache, home, true, &dirs);
+    let search_path = launch_search_path(launch);
+    synchronize_pending(&cache, home, true, &dirs, search_path.as_deref());
 }
 
 fn synchronize_pending(
@@ -179,8 +226,9 @@ fn synchronize_pending(
     home: &Path,
     need_stage: bool,
     dirs: &[PathBuf],
+    search_path: Option<&OsStr>,
 ) {
-    if need_stage && stage_agent_desktop(None, home).is_ok() {
+    if need_stage && stage_agent_desktop_with_path(None, home, search_path).is_ok() {
         lock_state(cache).staged_homes.insert(home.to_path_buf());
     }
     if dirs.is_empty() {
@@ -307,7 +355,7 @@ mod tests {
         let target = home.join(".claude/skills");
         let dirs = vec![target.clone()];
 
-        synchronize_pending(&cache, &home, false, &dirs);
+        synchronize_pending(&cache, &home, false, &dirs, None);
         assert!(target.join("artifacts/SKILL.md").is_file());
         assert_eq!(lock_state(&cache).synced_dirs.get(&target), Some(&true));
 
@@ -335,5 +383,32 @@ mod tests {
         assert_eq!(pending_after_delete, dirs);
 
         std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn launch_search_path_passes_configured_path_and_falls_back_when_absent() {
+        let empty = Launch {
+            argv: Vec::new(),
+            env: Vec::new(),
+        };
+        assert_eq!(launch_search_path(&empty), None);
+
+        let custom = Launch {
+            argv: Vec::new(),
+            env: vec![(b"PATH".to_vec(), b"/opt/homebrew/bin:/usr/bin".to_vec())],
+        };
+        assert_eq!(
+            launch_search_path(&custom),
+            Some(OsString::from("/opt/homebrew/bin:/usr/bin"))
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let launchd_only = Launch {
+                argv: Vec::new(),
+                env: vec![(b"PATH".to_vec(), b"/usr/bin:/bin:/usr/sbin:/sbin".to_vec())],
+            };
+            assert_eq!(launch_search_path(&launchd_only), None);
+        }
     }
 }

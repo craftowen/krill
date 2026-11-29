@@ -13,14 +13,16 @@ pub struct ArrangeFacts<'a> {
     pub needs_you: bool,
     /// Its newest activity (or when it was made), ms.
     pub activity_at: u64,
+    /// Excluded by the explicit bot selection filter.
+    pub excluded: bool,
 }
 
 /// Orca `arrangeBotSidebarEntries`: the indexes of the bots to list, in the options' order.
 /// Bots come in saved (Manual) order, which breaks ties.
 #[must_use]
-pub fn arrange(bots: &[ArrangeFacts<'_>], view: BotSidebarView) -> Vec<usize> {
+pub fn arrange(bots: &[ArrangeFacts<'_>], view: &BotSidebarView) -> Vec<usize> {
     let mut shown: Vec<usize> = (0..bots.len())
-        .filter(|&i| !(view.hide_paused && bots[i].paused))
+        .filter(|&i| !(bots[i].excluded || view.hide_paused && bots[i].paused))
         .collect();
     match view.sort {
         BotSidebarSort::Manual => {}
@@ -48,18 +50,18 @@ pub enum SidebarEntry {
 pub fn arrange_entries(
     bots: &[ArrangeFacts<'_>],
     groups: &[ArrangeFacts<'_>],
-    view: BotSidebarView,
+    view: &BotSidebarView,
 ) -> Vec<SidebarEntry> {
     let mut entries: Vec<(SidebarEntry, &ArrangeFacts<'_>)> = bots
         .iter()
         .enumerate()
-        .filter(|(_, f)| !(view.hide_paused && f.paused))
+        .filter(|(_, f)| !(f.excluded || view.hide_paused && f.paused))
         .map(|(i, f)| (SidebarEntry::Bot(i), f))
         .chain(
             groups
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| !(view.hide_paused && f.paused))
+                .filter(|(_, f)| !(f.excluded || view.hide_paused && f.paused))
                 .map(|(i, f)| (SidebarEntry::Group(i), f)),
         )
         .collect();
@@ -546,6 +548,7 @@ mod tests {
             paused,
             needs_you,
             activity_at: at,
+            excluded: false,
         }
     }
 
@@ -557,16 +560,50 @@ mod tests {
             facts("gamma", false, true, 20),
         ];
         let mut view = BotSidebarView::default();
-        assert_eq!(arrange(&bots, view), [0, 1, 2]);
+        assert_eq!(arrange(&bots, &view), [0, 1, 2]);
         view.sort = BotSidebarSort::Name;
-        assert_eq!(arrange(&bots, view), [1, 0, 2]);
+        assert_eq!(arrange(&bots, &view), [1, 0, 2]);
         view.sort = BotSidebarSort::Recent;
-        assert_eq!(arrange(&bots, view), [0, 2, 1]);
+        assert_eq!(arrange(&bots, &view), [0, 2, 1]);
         view.sort = BotSidebarSort::Smart;
-        assert_eq!(arrange(&bots, view), [2, 0, 1]);
+        assert_eq!(arrange(&bots, &view), [2, 0, 1]);
         view.hide_paused = true;
-        assert_eq!(arrange(&bots, view), [2, 0]);
+        assert_eq!(arrange(&bots, &view), [2, 0]);
         assert_eq!(view.active_filters(), 1);
+    }
+
+    #[test]
+    fn bot_selection_filter_tracks_host_and_id_and_counts_active_filter() {
+        let mut view = BotSidebarView::default();
+        assert!(!view.has_bot_filter());
+        assert_eq!(view.active_filters(), 0);
+        assert!(view.contains_bot("local", "bot-1"));
+        assert!(view.contains_bot("remote-a", "bot-1"));
+
+        view.toggle_bot("local", "bot-1");
+        assert!(view.has_bot_filter());
+        assert_eq!(view.active_filters(), 1);
+        assert!(view.is_bot_selected("local", "bot-1"));
+        assert!(!view.is_bot_selected("remote-a", "bot-1"));
+        assert!(view.contains_bot("local", "bot-1"));
+        assert!(!view.contains_bot("remote-a", "bot-1"));
+
+        view.toggle_bot("remote-a", "bot-1");
+        assert_eq!(view.active_filters(), 1);
+        assert!(view.contains_bot("local", "bot-1"));
+        assert!(view.contains_bot("remote-a", "bot-1"));
+
+        let mut bots = [
+            facts("local-bot", false, false, 20),
+            facts("remote-bot", false, false, 10),
+        ];
+        bots[1].excluded = true;
+        assert_eq!(arrange(&bots, &view), [0]);
+
+        view.clear_selected_bots();
+        assert!(!view.has_bot_filter());
+        assert_eq!(view.active_filters(), 0);
+        assert!(view.contains_bot("remote-a", "bot-1"));
     }
 
     #[test]

@@ -526,6 +526,7 @@ impl Shell {
             work_run::DisplayRow::TurnBar {
                 user_abs_idx,
                 worked_secs,
+                started_at_secs,
                 folds,
                 expanded,
             } => self.render_turn_bar(
@@ -533,6 +534,7 @@ impl Shell {
                 session,
                 *user_abs_idx,
                 *worked_secs,
+                *started_at_secs,
                 *folds,
                 *expanded,
                 cx,
@@ -3533,26 +3535,72 @@ impl Shell {
         )
     }
 
-    /// Orca's `NativeChatWorkingStatus` once a turn settles: the bot's face, "16s 작업 완료" and a
-    /// chevron that opens the work folded behind the answer, over a rule.
+    fn live_turn_elapsed_secs(
+        &self,
+        key: &ChatKey,
+        started_at_secs: Option<u64>,
+        cx: &gpui::App,
+    ) -> u64 {
+        let now_epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs());
+        if let (Some(now_secs), Some(start_secs)) = (now_epoch_secs, started_at_secs)
+            && now_secs >= start_secs
+        {
+            return now_secs - start_secs;
+        }
+        if let Some((state, since_ns)) = self.session_status(key, cx)
+            && state == krill_proto::control::AgentState::Working
+            && since_ns > 0
+            && let Some(now_secs) = now_epoch_secs
+        {
+            let since_secs = since_ns / 1_000_000_000;
+            if now_secs >= since_secs {
+                return now_secs - since_secs;
+            }
+        }
+        self.chat
+            .logs
+            .get(key)
+            .and_then(|log| log.turn_elapsed_secs(std::time::Instant::now()))
+            .unwrap_or(0)
+    }
+
+    /// Orca's `NativeChatWorkingStatus` (`wW`): while live shows the optional bot avatar and
+    /// "Working for {time}" over a rule; once settled transitions to "Worked for {time}" with a
+    /// chevron that opens the work folded behind the answer.
     #[expect(clippy::too_many_arguments, reason = "turn bar row coordinates")]
     fn render_turn_bar(
         &mut self,
         pane: super::super::PaneId,
         session: SessionId,
         user_abs_idx: usize,
-        worked_secs: u64,
+        worked_secs: Option<u64>,
+        started_at_secs: Option<u64>,
         folds: bool,
         expanded: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ui::palette(cx);
         let key = (self.layout.host(pane).clone(), session);
+        let bot_name = self.chat_bot(&key).map(|bot| bot.name.clone());
         let face = self
             .chat_bot(&key)
             .map(|bot| self.bot_avatar(bot, 24., ui::RADIUS_SM, palette));
-        let label =
-            ctext::WORKED_FOR.format(&[("time", &work_run::format_turn_duration(worked_secs))]);
+        let is_live = worked_secs.is_none();
+        let label = if let Some(secs) = worked_secs {
+            ctext::WORKED_FOR.format(&[("time", &work_run::format_turn_duration(secs))])
+        } else {
+            let elapsed = self.live_turn_elapsed_secs(&key, started_at_secs, cx);
+            ctext::WORKING_FOR.format(&[("time", &work_run::format_turn_duration(elapsed))])
+        };
+        let live_aria = is_live.then(|| match bot_name.as_deref() {
+            Some(name) if !name.is_empty() => {
+                format!("{name}, {}", ctext::AGENT_RESPONDING.get())
+            }
+            _ => ctext::AGENT_RESPONDING.get().to_owned(),
+        });
         let muted = palette.muted_foreground;
         let line = div()
             .id(SharedString::from(format!(
@@ -3568,11 +3616,12 @@ impl Shell {
             .gap_1()
             .border_b_1()
             .border_color(palette.border)
-            .text_size(ui::TEXT_LG)
+            .text_size(ui::TEXT_SM)
             .text_color(muted)
+            .when_some(live_aria, gpui::StatefulInteractiveElement::aria_label)
             .children(face.map(|face| div().flex_none().mr_1().child(face)))
             .child(div().min_w_0().truncate().child(label))
-            .when(folds, |line| {
+            .when(!is_live && folds, |line| {
                 line.role(gpui::Role::Button)
                     .aria_label(ctext::TOGGLE_TURN_DETAILS.get())
                     .aria_expanded(expanded)
@@ -3613,6 +3662,172 @@ impl Shell {
                     .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
                     .pb_4()
                     .child(line),
+            )
+            .into_any_element()
+    }
+
+    /// Orca's in-feed live turn activity row (`MN`, `data-native-chat-turn-activity="true"`):
+    /// 16px spinning ring + clean activity label (`Stopping…` / active tool / `Thinking` /
+    /// `Working…`) + optional live reasoning disclosure directly at the tail of the live turn.
+    #[expect(clippy::too_many_arguments, reason = "live activity row coordinates")]
+    fn render_live_activity_row(
+        &mut self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        activity: &work_run::LiveTurnActivity,
+        elapsed_label: Option<&str>,
+        has_live_turn_bar: bool,
+        in_feed_primary: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = ui::palette(cx);
+        let muted = palette.muted_foreground;
+        let has_reasoning = activity.reasoning.is_some();
+        let expanded = has_reasoning
+            && self
+                .chat
+                .logs
+                .get(key)
+                .is_some_and(|log| log.live_reasoning_expanded);
+        let toggle_key = key.clone();
+        let fallback_turn_bar = (!has_live_turn_bar).then(|| {
+            let elapsed = elapsed_label.unwrap_or("0s");
+            let face = self
+                .chat_bot(key)
+                .map(|bot| self.bot_avatar(bot, 24., ui::RADIUS_SM, palette));
+            div()
+                .id(SharedString::from(format!(
+                    "chat-live-turn-bar-{}",
+                    pane.get()
+                )))
+                .debug_selector(|| "chat-live-turn-bar".into())
+                .w_full()
+                .min_w_0()
+                .min_h(gpui::px(32.))
+                .mb_3()
+                .flex()
+                .items_center()
+                .gap_1()
+                .border_b_1()
+                .border_color(palette.border)
+                .text_size(ui::TEXT_SM)
+                .text_color(muted)
+                .children(face.map(|face| div().flex_none().mr_1().child(face)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(ctext::WORKING_FOR.format(&[("time", elapsed)])),
+                )
+        });
+
+        let header = div()
+            .id(SharedString::from(format!(
+                "chat-live-activity-{}",
+                pane.get()
+            )))
+            .when(in_feed_primary, |d| {
+                d.debug_selector(|| "chat-turn-status".into())
+            })
+            .when(!in_feed_primary, |d| {
+                d.debug_selector(|| "chat-live-activity".into())
+            })
+            .w_full()
+            .min_w_0()
+            .min_h(gpui::px(24.))
+            .py_0p5()
+            .rounded(ui::RADIUS_SM)
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(has_reasoning, |d| {
+                d.role(gpui::Role::Button)
+                    .aria_label(if expanded {
+                        ctext::HIDE_DETAILS.get()
+                    } else {
+                        ctext::SHOW_DETAILS.get()
+                    })
+                    .aria_expanded(expanded)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.muted.opacity(0.5)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(log) = this.chat.logs.get_mut(&toggle_key) {
+                            log.toggle_live_reasoning();
+                        }
+                        cx.notify();
+                    }))
+            })
+            .child(ui::status::working_spinner(
+                16.,
+                palette.foreground.opacity(0.72),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(ui::TEXT_SM)
+                    .text_color(palette.foreground)
+                    .child(activity.label.clone()),
+            )
+            .children(has_reasoning.then(|| {
+                div().flex_none().flex().items_center().child(
+                    gpui_component::Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .with_size(ui::ICON_XS)
+                    .text_color(muted),
+                )
+            }));
+
+        let reasoning_box = expanded
+            .then_some(activity.reasoning.as_ref())
+            .flatten()
+            .map(|(abs_idx, text)| {
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-live-reasoning-{}-{abs_idx}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-live-reasoning".into())
+                    .ml_6()
+                    .mt_1()
+                    .pl_3()
+                    .py_1()
+                    .border_l_2()
+                    .border_color(palette.border)
+                    .max_h(gpui::px(220.))
+                    .overflow_y_scroll()
+                    .text_size(ui::TEXT_SM)
+                    .text_color(muted)
+                    .child(gpui_component::SelectableText::new(
+                        SharedString::from(format!(
+                            "chat-live-reasoning-text-{}-{abs_idx}",
+                            pane.get()
+                        )),
+                        text.clone(),
+                    ))
+            });
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                    .pb_4()
+                    .flex()
+                    .flex_col()
+                    .children(fallback_turn_bar)
+                    .child(header)
+                    .children(reasoning_box),
             )
             .into_any_element()
     }
@@ -4186,22 +4401,34 @@ impl Shell {
 
         let host = self.layout.host(pane).clone();
         let agent_state = self.session_agent_state(&host, session, cx);
-        // A bot chat folds each settled turn behind its answer, as Orca's do.
-        let fold = self
-            .chat_bot(&key)
-            .is_some()
-            .then_some(agent_state == krill_proto::control::AgentState::Working);
-        if self
-            .chat
-            .logs
-            .get_mut(&key)
-            .is_some_and(|log| log.set_turn_fold(fold))
-        {
+        let is_bot = self.chat_bot(&key).is_some();
+        let has_sending_pending = self.chat.prompt_tasks.contains_key(&key)
+            || self.chat.pending_prompts.get(&key).is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.status == super::PendingStatus::Sending)
+            });
+        let show_live_tail =
+            agent_state == krill_proto::control::AgentState::Working || has_sending_pending;
+        let stop_cooling_down = self.is_chat_stop_cooldown(&key, cx);
+        // Bot chats fold settled turns behind "Worked for {time} >"; all chats show the live
+        // "Working for {time}" turn bar while a turn is running (Orca parity).
+        let fold = if is_bot {
+            Some((show_live_tail, true))
+        } else if show_live_tail {
+            Some((true, false))
+        } else {
+            None
+        };
+        if self.chat.logs.get_mut(&key).is_some_and(|log| {
+            let changed = log.set_turn_fold(fold);
+            log.sync_timing(agent_state, std::time::Instant::now());
+            changed
+        }) {
             self.recompute_chat_find(&key);
         }
-        let unread = host.is_local() && self.sidebar.read(cx).is_unread(session);
 
-        let (bound, revision, epoch, display_feed, active_elapsed_label) =
+        let (bound, revision, epoch, display_feed, active_elapsed_label, live_reasoning_expanded) =
             match self.chat.logs.get_mut(&key) {
                 Some(log) => {
                     let feed = log.display_feed();
@@ -4222,10 +4449,31 @@ impl Shell {
                     } else {
                         None
                     };
-                    (log.bound, log.revision, log.epoch, feed, elapsed)
+                    (
+                        log.bound,
+                        log.revision,
+                        log.epoch,
+                        feed,
+                        elapsed,
+                        log.live_reasoning_expanded,
+                    )
                 }
-                None => (false, 0, 0, work_run::DisplayFeed::empty(), None),
+                None => (false, 0, 0, work_run::DisplayFeed::empty(), None, false),
             };
+        let live_activity = show_live_tail
+            .then(|| work_run::describe_live_activity(&display_feed, stop_cooling_down));
+        let has_live_turn_bar = display_feed.rows().iter().any(|row| {
+            matches!(
+                row,
+                work_run::DisplayRow::TurnBar {
+                    worked_secs: None,
+                    ..
+                }
+            )
+        });
+        let live_elapsed_secs = show_live_tail.then(|| self.live_turn_elapsed_secs(&key, None, cx));
+        let active_elapsed_label =
+            active_elapsed_label.or_else(|| live_elapsed_secs.map(work_run::format_turn_duration));
 
         for answer_key in display_feed.question_other_keys() {
             self.ensure_question_other_input(&key, answer_key, window, cx);
@@ -4283,7 +4531,9 @@ impl Shell {
             .map_or(&[][..], Vec::as_slice);
         let pending_cards: Arc<[super::PendingChatPrompt]> = Arc::from(pending_slice);
         let pending_len = pending_cards.len();
-        let pending_rev = {
+        let feed_is_empty = display_feed.is_empty() && pending_len == 0;
+        let tail_len = pending_len + usize::from(show_live_tail);
+        let tail_rev = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             for item in pending_slice {
@@ -4295,6 +4545,15 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|(ck, cid, _)| *ck == key && *cid == item.id);
                 copied.hash(&mut hasher);
+            }
+            show_live_tail.hash(&mut hasher);
+            stop_cooling_down.hash(&mut hasher);
+            live_reasoning_expanded.hash(&mut hasher);
+            live_elapsed_secs.hash(&mut hasher);
+            has_live_turn_bar.hash(&mut hasher);
+            if let Some(activity) = live_activity.as_ref() {
+                activity.label.hash(&mut hasher);
+                activity.reasoning.hash(&mut hasher);
             }
             hasher.finish()
         };
@@ -4316,7 +4575,8 @@ impl Shell {
             let first_setup = !bound && agent_state == krill_proto::control::AgentState::Working;
             (avatar, bot.name.clone(), subtitle, agent_label, first_setup)
         });
-        if display_feed.is_empty() && pending_len == 0 {
+        let mut following_tail = true;
+        if feed_is_empty {
             feed = feed.child(
                 div()
                     .id("chat-empty")
@@ -4465,14 +4725,15 @@ impl Shell {
                 ChatList::new(
                     host,
                     &display_feed,
-                    pending_len,
-                    pending_rev,
+                    tail_len,
+                    tail_rev,
                     revision,
                     epoch,
                     owner,
                 )
             });
-            let list_state = list.sync(&display_feed, pending_len, pending_rev, revision, epoch);
+            let list_state = list.sync(&display_feed, tail_len, tail_rev, revision, epoch);
+            following_tail = list_state.is_following_tail();
             self.trigger_load_earlier_if_near_top(pane, &key, cx);
             let owner = cx.weak_entity();
             let rows = Arc::clone(&display_feed);
@@ -4480,18 +4741,45 @@ impl Shell {
             let row_count = rows.len();
             let list_state_for_rows = list_state.clone();
             let pending_key = key.clone();
+            let live_activity_for_rows = live_activity.clone();
+            let live_elapsed_for_rows = active_elapsed_label.clone();
+            let in_feed_primary = following_tail;
             feed = feed.child(
                 gpui::list(list_state.clone(), move |row_ix, _, cx| {
                     if row_ix >= rows.len() {
-                        let Some(pending_item) = pending_rows.get(row_ix - rows.len()) else {
-                            return div().into_any_element();
-                        };
-                        let key_for_row = pending_key.clone();
-                        return owner
-                            .update(cx, |this, cx| {
-                                this.render_pending_chat_card(key_for_row, pane, pending_item, cx)
-                            })
-                            .unwrap_or_else(|_| div().into_any_element());
+                        let tail_ix = row_ix - rows.len();
+                        if let Some(pending_item) = pending_rows.get(tail_ix) {
+                            let key_for_row = pending_key.clone();
+                            return owner
+                                .update(cx, |this, cx| {
+                                    this.render_pending_chat_card(
+                                        key_for_row,
+                                        pane,
+                                        pending_item,
+                                        cx,
+                                    )
+                                })
+                                .unwrap_or_else(|_| div().into_any_element());
+                        }
+                        if tail_ix == pending_rows.len()
+                            && let Some(activity) = live_activity_for_rows.as_ref()
+                        {
+                            let key_for_row = pending_key.clone();
+                            return owner
+                                .update(cx, |this, cx| {
+                                    this.render_live_activity_row(
+                                        pane,
+                                        &key_for_row,
+                                        activity,
+                                        live_elapsed_for_rows.as_deref(),
+                                        has_live_turn_bar,
+                                        in_feed_primary,
+                                        cx,
+                                    )
+                                })
+                                .unwrap_or_else(|_| div().into_any_element());
+                        }
+                        return div().into_any_element();
                     }
                     let Some(row) = rows.get(row_ix) else {
                         return div().into_any_element();
@@ -4735,15 +5023,12 @@ impl Shell {
             feed = feed.child(btn);
         }
 
-        let live_line = (agent_state == krill_proto::control::AgentState::Working)
-            .then(|| self.pane_live_status_line(pane))
-            .flatten();
-        let turn_status_line =
-            (agent_state == krill_proto::control::AgentState::Working).then(|| {
-                let status_text = match &live_line {
-                    Some(line) => format!("{} · {line}", ctext::STATE_WORKING.get()),
-                    None => ctext::STATE_WORKING.get().to_owned(),
-                };
+        // Show a docked status line above the composer when the feed is empty or scrolled up
+        // away from the in-feed live activity row.
+        let turn_status_line = live_activity
+            .as_ref()
+            .filter(|_| feed_is_empty || !following_tail)
+            .map(|activity| {
                 div()
                     .id(SharedString::from(format!(
                         "chat-turn-status-{}",
@@ -4766,8 +5051,8 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .child(ui::status::status_glyph(
-                                agent_state,
-                                unread,
+                                krill_proto::control::AgentState::Working,
+                                false,
                                 ui::status::Size::Sm,
                                 cx,
                             ))
@@ -4777,8 +5062,9 @@ impl Shell {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(ui::TEXT_XS)
-                                    .text_color(muted_fg)
-                                    .child(status_text),
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.foreground)
+                                    .child(activity.label.clone()),
                             )
                             .children(active_elapsed_label.map(|elapsed| {
                                 div()

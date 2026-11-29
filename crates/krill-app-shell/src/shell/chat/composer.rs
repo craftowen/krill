@@ -24,6 +24,7 @@ pub(super) fn agent_display_name(agent: &str) -> String {
         "agy" | "antigravity" => "Antigravity".to_string(),
         "opencode" => "OpenCode".to_string(),
         "cursor" => "Cursor".to_string(),
+        "pi" => "Pi".to_string(),
         other => {
             let mut chars = other.chars();
             match chars.next() {
@@ -2193,7 +2194,11 @@ impl Shell {
                     .w_full()
                     .min_w_0()
                     .accessibility_id("chat-composer-input")
-                    .aria_label(ctext::PROMPT_PLACEHOLDER.get()),
+                    .aria_label(if stop_cooling_down {
+                        ctext::SEND_AFTER_STOP.get()
+                    } else {
+                        ctext::PROMPT_PLACEHOLDER.get()
+                    }),
             )
             .child(
                 div()
@@ -2594,28 +2599,20 @@ impl Shell {
                                             )
                                             .into_any_element()
                                     }
-                                    super::ComposerPrimaryAction::Sending => {
-                                        Button::new(SharedString::from(format!(
+                                    super::ComposerPrimaryAction::Sending => div()
+                                        .id(SharedString::from(format!(
                                             "desktop-chat-send-{}",
                                             pane.get()
                                         )))
                                         .debug_selector(|| "desktop-chat-send".into())
-                                        .icon(Icon::new(IconName::ArrowUp).size(px(ui::ICON_MD)))
-                                        .tooltip(ctext::SEND.get())
-                                        .custom(
-                                            ButtonCustomVariant::new(cx)
-                                                .color(palette.foreground.opacity(0.4))
-                                                .foreground(palette.background)
-                                                .hover(palette.foreground.opacity(0.4))
-                                                .active(palette.foreground.opacity(0.4)),
-                                        )
-                                        .w(px(28.))
-                                        .h(px(28.))
-                                        .p_0()
+                                        .size(px(28.))
                                         .rounded(px(999.))
-                                        .disabled(true)
-                                        .into_any_element()
-                                    }
+                                        .bg(palette.foreground.opacity(0.4))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(ui::status::working_spinner(14., palette.background))
+                                        .into_any_element(),
                                     super::ComposerPrimaryAction::Send { enabled } => {
                                         let bg = if enabled {
                                             palette.foreground

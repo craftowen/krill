@@ -3358,3 +3358,91 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
         );
     });
 }
+
+#[gpui::test]
+fn bot_sidebar_filter_selects_by_host_and_bot_id_and_persists(cx: &mut gpui::TestAppContext) {
+    use krill_app_core::hosts::HostId;
+
+    let (view, cx) = open(cx, state_path("bot-sidebar-filter"));
+    let shared_id = BotId::new("shared-bot-id").unwrap();
+    let local_only_id = BotId::new("local-only-bot").unwrap();
+    let remote_host = HostId::Remote("oci-filter-host".into());
+
+    let local_shared = bot(shared_id.as_str(), "Local Shared", "", Vec::new());
+    let local_only = bot(local_only_id.as_str(), "Local Only", "", Vec::new());
+    let mut remote_shared = bot(shared_id.as_str(), "Remote Shared", "", Vec::new());
+    remote_shared.host = remote_host.clone();
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_ui.loaded = true;
+            s.sidebar_bots = vec![local_shared, local_only, remote_shared];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Initially no filter: summary is All bots, active_filters == 0.
+    view.read_with(cx, |s, cx| {
+        let v = s.bot_view(cx);
+        assert_eq!(v.active_filters(), 0);
+        assert_eq!(
+            super::header::bot_visibility_summary(&v, &s.sidebar_bots),
+            krill_app_core::i18n::catalog::bots::SBO_ALL_BOTS.get()
+        );
+    });
+
+    // Select only the remote bot with shared_id: local bot with same BotId must NOT be selected.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.toggle_bot_filter(remote_host.as_key(), shared_id.as_str(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, cx| {
+        let v = s.bot_view(cx);
+        assert_eq!(v.active_filters(), 1);
+        assert!(v.is_bot_selected(remote_host.as_key(), shared_id.as_str()));
+        assert!(!v.is_bot_selected(HostId::Local.as_key(), shared_id.as_str()));
+        assert!(v.contains_bot(remote_host.as_key(), shared_id.as_str()));
+        assert!(!v.contains_bot(HostId::Local.as_key(), shared_id.as_str()));
+        assert_eq!(
+            super::header::bot_visibility_summary(&v, &s.sidebar_bots),
+            "Remote Shared"
+        );
+    });
+
+    // Adding a second bot updates the summary to "{n} selected" and keeps active_filters == 1.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.toggle_bot_filter(HostId::Local.as_key(), local_only_id.as_str(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, cx| {
+        let v = s.bot_view(cx);
+        assert_eq!(v.active_filters(), 1);
+        assert_eq!(
+            super::header::bot_visibility_summary(&v, &s.sidebar_bots),
+            krill_app_core::i18n::catalog::bots::SBO_BOTS_SELECTED_COUNT.format(&[("n", "2")])
+        );
+    });
+
+    // Clearing the filter resets active_filters to 0 and shows all bots again.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.clear_bot_filter(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, cx| {
+        let v = s.bot_view(cx);
+        assert_eq!(v.active_filters(), 0);
+        assert!(!v.has_bot_filter());
+        assert!(v.contains_bot(HostId::Local.as_key(), shared_id.as_str()));
+        assert!(v.contains_bot(remote_host.as_key(), shared_id.as_str()));
+    });
+}

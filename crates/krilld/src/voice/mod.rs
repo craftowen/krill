@@ -491,6 +491,12 @@ impl VoiceService {
         }
     }
 
+    /// 부트스트랩 시드가 이미 실행되었는지 반환한다.
+    #[must_use]
+    pub fn is_bootstrapped(&self) -> bool {
+        self.bootstrapped.load(Ordering::Acquire)
+    }
+
     /// 기동 시(또는 첫 접근 시) 1회만 백그라운드 부트스트랩 스캔으로 기존 프롬프트·레포·봇 이름을 시드한다.
     pub fn bootstrap_once(self: &Arc<Self>, prompts: Vec<String>, names: Vec<String>) {
         if self.bootstrapped.swap(true, Ordering::AcqRel) {

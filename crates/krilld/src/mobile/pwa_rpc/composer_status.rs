@@ -74,12 +74,35 @@ fn observe(record: &Value, state: &mut Value) {
             }
         }
     }
+    if record.get("type").and_then(Value::as_str) == Some("model_change")
+        && let Some(model) = record
+            .get("modelId")
+            .and_then(Value::as_str)
+            .filter(|v| command_value(v))
+    {
+        set(state, "model", model.into());
+    }
+    if record.get("type").and_then(Value::as_str) == Some("thinking_level_change")
+        && let Some(effort) = record
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .filter(|v| command_value(v))
+    {
+        set(state, "effort", effort.into());
+    }
     if let Some(model) = message
         .get("model")
         .and_then(Value::as_str)
         .filter(|v| command_value(v) && !v.starts_with('<'))
     {
         set(state, "model", model.into());
+    }
+    if let Some(effort) = message
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .filter(|v| command_value(v))
+    {
+        set(state, "effort", effort.into());
     }
     if let Some(info) = payload.get("info") {
         let used = info
@@ -177,6 +200,26 @@ mod tests {
         assert_eq!(state["context"]["percent"], 25.0);
         observe(&json!({"message":{"model":"<synthetic>"}}), &mut state);
         assert_eq!(state["model"], "observed-model");
+    }
+    #[test]
+    fn observed_pi_model_and_thinking_level_records_update_state() {
+        let mut state = json!({"model":null,"effort":null,"context":null});
+        observe(
+            &json!({"type":"model_change","provider":"opengateway","modelId":"deepseek/deepseek-v4.1"}),
+            &mut state,
+        );
+        observe(
+            &json!({"type":"thinking_level_change","thinkingLevel":"medium"}),
+            &mut state,
+        );
+        assert_eq!(state["model"], "deepseek/deepseek-v4.1");
+        assert_eq!(state["effort"], "medium");
+        observe(
+            &json!({"type":"message","message":{"role":"assistant","model":"claude-sonnet-4-5","thinkingLevel":"high"}}),
+            &mut state,
+        );
+        assert_eq!(state["model"], "claude-sonnet-4-5");
+        assert_eq!(state["effort"], "high");
     }
     #[test]
     fn missing_context_window_does_not_invent_a_percentage() {

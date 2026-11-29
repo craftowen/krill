@@ -1983,6 +1983,7 @@ impl Render for Palette {
                         Some(VaultAgent::OpenCode),
                         "OpenCode",
                     ),
+                    ("jump-agent-pi", Some(VaultAgent::Pi), "Pi"),
                 ] {
                     let active = self.agent_filter == agent;
                     filter_bar = filter_bar.child(

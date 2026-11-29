@@ -1092,6 +1092,7 @@ impl Render for Panel {
                         Some(VaultAgent::OpenCode),
                         "OpenCode",
                     ),
+                    ("vault-agent-pi", Some(VaultAgent::Pi), "Pi"),
                 ]
                 .into_iter()
                 .map(|(id, agent, label)| {

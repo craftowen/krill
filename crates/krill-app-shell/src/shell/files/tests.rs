@@ -1401,6 +1401,98 @@ fn session_tab_keeps_focus_after_viewing_file_and_closing_or_reloading(cx: &mut 
 }
 
 #[gpui::test]
+fn background_reload_does_not_steal_side_panel_focus(cx: &mut TestAppContext) {
+    let dir = TempDir::new("reload-side-panel-focus");
+    let file = dir.0.join("notes.txt");
+    fs::write(&file, "initial content\n").unwrap();
+
+    let (view, cx) = open(cx, state_path("reload-side-panel-focus"));
+    let _pane = open_file(&view, &file, cx);
+
+    // Focus the right side panel (e.g., Diff commit box / Workspace Search / File Explorer).
+    cx.update(|window, cx| {
+        let side_focus = view.read(cx).side_panel_focus.clone();
+        window.focus(&side_focus, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| view.read(cx).has_side_panel_focus(window, cx)));
+
+    // External modification triggers background reload_file; side panel focus must remain intact.
+    fs::write(&file, "updated externally\n").unwrap();
+    tick(cx);
+    assert!(
+        cx.update(|window, cx| view.read(cx).has_side_panel_focus(window, cx)),
+        "백그라운드 파일 자동 리로드가 사이드 패널 입력 포커스를 뺏으면 안 된다"
+    );
+    assert!(
+        !view.read_with(cx, |s, _| s.files.refocus),
+        "에디터가 포커스되어 있지 않으면 reload_file이 refocus를 켜면 안 된다"
+    );
+}
+
+#[gpui::test]
+fn async_file_load_preserves_side_panel_focus_while_explicit_open_focuses_editor(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("async-load-side-panel-focus");
+    let file_a = dir.0.join("slow.rs");
+    let file_b = dir.0.join("explorer.rs");
+    fs::write(&file_a, "fn slow() {\n    let x = 1;\n}\n").unwrap();
+    fs::write(&file_b, "fn from_explorer() {}\n").unwrap();
+
+    let (view, cx) = open(cx, state_path("async-load-side-panel-focus"));
+
+    // 1. Gate an async file load (simulating slow/reconnecting load with saved cursor) and move
+    //    focus into the side panel while IO is in flight: completion must not steal focus back.
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    view.update(cx, |s, cx| {
+        s.files.next_io = Some(rx);
+        s.open_file(file_a.clone(), cx);
+        if let Some(pane) = s.layout.focused() {
+            s.layout.set_file_state(
+                pane,
+                krill_app_core::layout::SavedFileState {
+                    line: 1,
+                    column: 4,
+                    preview: false,
+                },
+            );
+        }
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        let side_focus = view.read(cx).side_panel_focus.clone();
+        window.focus(&side_focus, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| view.read(cx).has_side_panel_focus(window, cx)));
+
+    tx.send(()).unwrap();
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, cx| view.read(cx).has_side_panel_focus(window, cx)),
+        "사이드 패널에 포커스가 있는 동안 완료된 백그라운드 파일 로드가 포커스를 뺏으면 안 된다"
+    );
+    assert!(
+        !view.read_with(cx, |s, _| s.files.refocus),
+        "사이드 패널 포커스 상태에서 완료된 start_file_load는 refocus를 켜면 안 된다"
+    );
+
+    // 2. Explicitly opening a file while side panel has focus (e.g. clicking a file in File Explorer)
+    //    must still focus the opened file editor.
+    let _pane_b = open_file(&view, &file_b, cx);
+    assert!(
+        cx.update(|window, cx| view.read(cx).is_editor_focused(window, cx)),
+        "파일 탐색기에서 명시적으로 연 파일은 에디터에 포커스를 주어야 한다"
+    );
+    assert!(
+        !cx.update(|window, cx| view.read(cx).has_side_panel_focus(window, cx)),
+        "명시적 파일 열기 후에는 포커스가 사이드 패널에서 에디터로 이동해야 한다"
+    );
+}
+
+#[gpui::test]
 fn remote_terminal_image_click_and_hover_open_staged_image_tab(cx: &mut TestAppContext) {
     use gpui::{Modifiers, point};
     use krill_app_core::hosts::{HostId, HostTarget};

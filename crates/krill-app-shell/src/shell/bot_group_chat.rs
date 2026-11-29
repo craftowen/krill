@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::{
     AnyElement, Context, Entity, Focusable as _, FontWeight, KeyDownEvent, ScrollHandle,
-    SharedString, Subscription, Task, Window, div, prelude::*, px,
+    SharedString, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
@@ -23,13 +23,80 @@ use krill_proto::bots::{
     BotGroupMessage, BotGroupReplyAudience, BotGroupRoomView, BotGroupTurnInfo, BotId,
     BotRpcRequest, BotRpcResponse, extract_group_mention_ids,
 };
-use krill_proto::control::{AgentState, Reply, Request};
+use krill_proto::control::{AgentState, CaptureFormat, Reply, Request};
+use krill_proto::screen::prompt::{PromptKind, PromptReply};
+use krill_proto::screen::{Cell, Color, Flags};
 
 use super::Shell;
 
 const ROOM_PAGE_LIMIT: u32 = 80;
 const EVERYONE_HANDLE: &str = "@everyone";
 const TURN_COLLAPSE_LINE_LIMIT: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupApprovalAction {
+    Permission {
+        yes: bool,
+        is_plan_exit: bool,
+    },
+    QuestionChoice {
+        index: usize,
+        label: String,
+        multi_select: bool,
+    },
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(super) struct LoadEarlierScrollPreserve {
+    pub max_y_before: Option<f32>,
+    pub wait_frames: u8,
+}
+
+impl LoadEarlierScrollPreserve {
+    fn arm(&mut self, current_max_y: f32) {
+        self.max_y_before = Some(current_max_y);
+        self.wait_frames = 2;
+    }
+
+    fn cancel(&mut self) {
+        self.max_y_before = None;
+        self.wait_frames = 0;
+    }
+
+    #[must_use]
+    fn is_active(&self) -> bool {
+        self.max_y_before.is_some()
+    }
+
+    /// Computes the shifted `y` offset (`<= 0.0`) once GPUI layout grows `max_y` past `max_y_before`.
+    fn reconcile(&mut self, offset_y: f32, max_y: f32) -> Option<f32> {
+        let old_max_y = self.max_y_before?;
+        if max_y > old_max_y {
+            let delta = max_y - old_max_y;
+            self.max_y_before = None;
+            self.wait_frames = 0;
+            return Some((offset_y - delta).clamp(-max_y, 0.0));
+        }
+        None
+    }
+
+    /// Consumes one follow-up render frame budget while waiting for GPUI layout to measure
+    /// prepended items. Clears preservation once the frame budget is exhausted so later bottom
+    /// messages never jump upward.
+    fn take_reconcile_frame(&mut self) -> bool {
+        if self.max_y_before.is_none() {
+            self.wait_frames = 0;
+            return false;
+        }
+        if self.wait_frames > 0 {
+            self.wait_frames = self.wait_frames.saturating_sub(1);
+            true
+        } else {
+            self.max_y_before = None;
+            false
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct GroupRoomKey {
@@ -76,10 +143,12 @@ pub(super) struct RoomState {
     pub mention_dismissed_at: Option<usize>,
     pub expanded_turns: HashSet<String>,
     pub selected_approval_bot: Option<BotId>,
+    pub approval_in_flight: HashSet<(SessionId, String)>,
     pub member_items: BTreeMap<SessionId, Vec<ChatItem>>,
     pub last_poll_ms: u64,
     pub focus_composer: ComposerFocus,
     pub scroll: ScrollHandle,
+    pub load_earlier_scroll: LoadEarlierScrollPreserve,
     pub follow_paused: bool,
     pub last_tail_message_id: Option<String>,
     pub last_tail_sig: Option<(String, usize, usize)>,
@@ -336,6 +405,152 @@ pub fn trailing_mention_query(text: &str) -> Option<(usize, String)> {
 pub fn insert_mention_token(text: &str, at_pos: usize, handle: &str) -> String {
     let prefix = text.get(..at_pos).unwrap_or_default();
     format!("{prefix}@{handle} ")
+}
+
+/// Returns the latest `Question` or `Permission` item if and only if no newer
+/// turn-boundary item (`User`, `Assistant`, `ToolResult`) follows it.
+fn latest_pending_prompt_item<'a>(
+    items: impl DoubleEndedIterator<Item = &'a ChatItem>,
+) -> Option<&'a ChatItem> {
+    for item in items.rev() {
+        match item.kind {
+            ChatItemKind::Question | ChatItemKind::Permission => return Some(item),
+            ChatItemKind::User | ChatItemKind::Assistant | ChatItemKind::ToolResult => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn approval_prompt_key(item: Option<&ChatItem>, state: AgentState) -> String {
+    match item {
+        Some(item) if !item.tool_id.is_empty() => item.tool_id.clone(),
+        Some(item) => format!("{:?}:{}:{}", item.kind, item.title, item.text),
+        None => format!("state:{state:?}"),
+    }
+}
+
+fn plain_capture_to_cells(plain: &str) -> Vec<Vec<Cell>> {
+    plain
+        .lines()
+        .map(|line| {
+            line.chars()
+                .map(|ch| Cell {
+                    ch,
+                    zerowidth: Vec::new(),
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    flags: Flags::default(),
+                    underline: Color::Default,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn plan_group_approval_steps(
+    rows: &[Vec<Cell>],
+    expected_prompt: &str,
+    action: &GroupApprovalAction,
+) -> Result<Vec<Vec<u8>>, String> {
+    if matches!(
+        action,
+        GroupApprovalAction::QuestionChoice {
+            multi_select: true,
+            ..
+        }
+    ) {
+        return Err(text::GRP_QUESTION_OPEN_HINT.get().to_owned());
+    }
+    let Some(detected) = krill_proto::screen::prompt::detect(rows) else {
+        return Err(ctext::REQUEST_UNVERIFIED.get().to_owned());
+    };
+    match (detected, action) {
+        (PromptKind::YesNo { prompt }, GroupApprovalAction::Permission { yes, .. }) => {
+            let expected = if expected_prompt.trim().is_empty() {
+                prompt
+            } else {
+                expected_prompt.to_owned()
+            };
+            krill_proto::screen::prompt::verify_and_plan(
+                rows,
+                &expected,
+                &PromptReply::YesNo(*yes),
+                false,
+            )
+            .map_err(|reason| format!("{} ({reason})", ctext::REQUEST_UNVERIFIED.get()))
+        }
+        (
+            PromptKind::NumberedMenu {
+                prompt,
+                options,
+                is_plan_approval,
+                ..
+            },
+            GroupApprovalAction::Permission { yes, is_plan_exit },
+        ) => {
+            if options.is_empty() {
+                return Err(ctext::REQUEST_UNVERIFIED.get().to_owned());
+            }
+            let choice_idx = if *yes {
+                0
+            } else {
+                options
+                    .iter()
+                    .rposition(|opt| {
+                        let lower = opt.label.to_ascii_lowercase();
+                        lower == "no"
+                            || lower.starts_with("no,")
+                            || lower.contains("reject")
+                            || lower.contains("cancel")
+                            || lower.contains("keep planning")
+                    })
+                    .unwrap_or_else(|| options.len().saturating_sub(1))
+            };
+            let expected =
+                if expected_prompt.trim().is_empty() || (*is_plan_exit && is_plan_approval) {
+                    prompt
+                } else {
+                    expected_prompt.to_owned()
+                };
+            krill_proto::screen::prompt::verify_and_plan(
+                rows,
+                &expected,
+                &PromptReply::Choice(choice_idx),
+                false,
+            )
+            .map_err(|reason| format!("{} ({reason})", ctext::REQUEST_UNVERIFIED.get()))
+        }
+        (
+            PromptKind::NumberedMenu {
+                prompt, options, ..
+            },
+            GroupApprovalAction::QuestionChoice { index, label, .. },
+        ) => {
+            if options.get(*index).is_some_and(|opt| opt.is_other)
+                || label.trim().eq_ignore_ascii_case("other")
+            {
+                return Err(text::GRP_QUESTION_OPEN_HINT.get().to_owned());
+            }
+            let expected = if expected_prompt.trim().is_empty() {
+                prompt
+            } else {
+                expected_prompt.to_owned()
+            };
+            krill_proto::screen::prompt::verify_and_plan(
+                rows,
+                &expected,
+                &PromptReply::Choice(*index),
+                false,
+            )
+            .map_err(|reason| format!("{} ({reason})", ctext::REQUEST_UNVERIFIED.get()))
+        }
+        (PromptKind::YesNo { .. }, GroupApprovalAction::QuestionChoice { .. }) => {
+            Err(ctext::REQUEST_UNVERIFIED.get().to_owned())
+        }
+    }
 }
 
 fn menu_heading(label: impl Into<SharedString>) -> PopupMenuItem {
@@ -1147,9 +1362,12 @@ impl Shell {
                         if !had_room {
                             state.follow_paused = false;
                             state.initial_scrolled.set(true);
+                            state.load_earlier_scroll.cancel();
                             state.scroll.scroll_to_bottom();
                         } else if (next_tail != prev_tail || next_tail_sig != prev_tail_sig)
                             && next_tail.is_some()
+                            && !state.loading_earlier
+                            && !state.load_earlier_scroll.is_active()
                         {
                             if !state.follow_paused || is_group_timeline_near_bottom(&state.scroll)
                             {
@@ -1200,6 +1418,8 @@ impl Shell {
         };
         state.loading_earlier = true;
         state.action_error = None;
+        state.follow_paused = true;
+        state.load_earlier_scroll.cancel();
         let gid = key.group_id.clone();
         let tid = resolved_thread_id(&key, Some(state));
         cx.notify();
@@ -1223,6 +1443,7 @@ impl Shell {
                     return;
                 };
                 state.loading_earlier = false;
+                let mut added_earlier = false;
                 match res {
                     Ok(BotRpcResponse::GroupRoom(earlier)) => {
                         if let Some(room) = &mut state.room {
@@ -1242,6 +1463,7 @@ impl Shell {
                                     .into_iter()
                                     .filter(|m| !existing_ids.contains(m.message_id.as_str()))
                                     .collect();
+                                added_earlier = !merged.is_empty();
                                 merged.append(&mut room.messages);
                                 room.messages = merged;
                                 room.has_earlier = earlier.has_earlier;
@@ -1252,6 +1474,13 @@ impl Shell {
                     Err(err) => {
                         state.action_error = Some(err);
                     }
+                }
+                if added_earlier {
+                    state
+                        .load_earlier_scroll
+                        .arm(f32::from(state.scroll.max_offset().y));
+                } else {
+                    state.load_earlier_scroll.cancel();
                 }
                 cx.notify();
             })
@@ -1572,9 +1801,11 @@ impl Shell {
                                 room_state.room = Some(view);
                                 room_state.expanded_turns.clear();
                                 room_state.member_items.clear();
+                                room_state.approval_in_flight.clear();
                                 room_state.stopping_all = false;
                                 room_state.stopping_bots.clear();
                                 room_state.follow_paused = false;
+                                room_state.load_earlier_scroll.cancel();
                                 room_state.last_tail_message_id = None;
                                 room_state.last_tail_sig = None;
                                 room_state.initial_scrolled.set(false);
@@ -1686,6 +1917,7 @@ impl Shell {
                                     room.messages.push(message);
                                 }
                                 room_state.follow_paused = false;
+                                room_state.load_earlier_scroll.cancel();
                                 room_state.last_tail_message_id = Some(posted_id);
                                 room_state.initial_scrolled.set(true);
                                 room_state.scroll.scroll_to_bottom();
@@ -1780,6 +2012,7 @@ impl Shell {
         .detach();
     }
 
+    #[cfg(all(test, unix))]
     pub(super) fn send_group_approval_input(
         &mut self,
         key: GroupRoomKey,
@@ -1787,7 +2020,49 @@ impl Shell {
         raw: &str,
         cx: &mut Context<Self>,
     ) {
+        let trimmed = raw.trim();
+        let action = if trimmed.eq_ignore_ascii_case("y") {
+            GroupApprovalAction::Permission {
+                yes: true,
+                is_plan_exit: false,
+            }
+        } else if trimmed.eq_ignore_ascii_case("n") {
+            GroupApprovalAction::Permission {
+                yes: false,
+                is_plan_exit: false,
+            }
+        } else if let Ok(num) = trimmed.parse::<usize>()
+            && num > 0
+        {
+            GroupApprovalAction::QuestionChoice {
+                index: num.saturating_sub(1),
+                label: String::new(),
+                multi_select: false,
+            }
+        } else {
+            GroupApprovalAction::Permission {
+                yes: true,
+                is_plan_exit: false,
+            }
+        };
+        let prompt_key = format!("raw:{trimmed}");
+        self.send_group_approval_action(key, session, prompt_key, String::new(), action, cx);
+    }
+
+    fn send_group_approval_action(
+        &mut self,
+        key: GroupRoomKey,
+        session: SessionId,
+        prompt_key: String,
+        expected_prompt: String,
+        action: GroupApprovalAction,
+        cx: &mut Context<Self>,
+    ) {
+        let inflight_key = (session, prompt_key);
         if let Some(state) = self.bot_ui.group_chat.rooms.get_mut(&key) {
+            if state.approval_in_flight.contains(&inflight_key) {
+                return;
+            }
             state.action_error = None;
         }
         let resolved = self.resolved_target_for_host(&key.host);
@@ -1802,27 +2077,59 @@ impl Shell {
             cx.notify();
             return;
         }
+        if let Some(state) = self.bot_ui.group_chat.rooms.get_mut(&key) {
+            state.approval_in_flight.insert(inflight_key.clone());
+        }
+        cx.notify();
+
         let target = resolved.into_target();
-        let bytes = raw.as_bytes().to_vec();
         cx.spawn(async move |this, cx| {
             let err = cx
                 .background_executor()
                 .spawn(async move {
                     let call = krill_app_core::resources::daemon_call_for(target);
-                    match call(&Request::SendInput {
+                    let plain = match call(&Request::Capture {
                         session,
-                        bytes,
-                        submit: false,
-                        wait_submit: false,
+                        format: CaptureFormat::Plain,
                     }) {
-                        Ok(Reply::Failed(failure)) => Some(failure.to_string()),
-                        Ok(_) => None,
-                        Err(err) => Some(err.to_string()),
+                        Ok(Reply::Captured { bytes, .. }) => {
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        }
+                        Ok(Reply::Failed(failure)) => return Some(failure.to_string()),
+                        Ok(_) => {
+                            return Some(
+                                text::ERR_UNEXPECTED_RESPONSE.format(&[("detail", "Capture")]),
+                            );
+                        }
+                        Err(err) => return Some(err.to_string()),
+                    };
+                    let rows = plain_capture_to_cells(&plain);
+                    let steps = match plan_group_approval_steps(&rows, &expected_prompt, &action) {
+                        Ok(steps) => steps,
+                        Err(err) => return Some(err),
+                    };
+                    let step_count = steps.len();
+                    for (idx, bytes) in steps.into_iter().enumerate() {
+                        match call(&Request::SendInput {
+                            session,
+                            bytes,
+                            submit: false,
+                            wait_submit: false,
+                        }) {
+                            Ok(Reply::Failed(failure)) => return Some(failure.to_string()),
+                            Ok(_) => {}
+                            Err(err) => return Some(err.to_string()),
+                        }
+                        if idx.saturating_add(1) < step_count {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
                     }
+                    None
                 })
                 .await;
             this.update(cx, |this, cx| {
                 if let Some(state) = this.bot_ui.group_chat.rooms.get_mut(&key) {
+                    state.approval_in_flight.remove(&inflight_key);
                     state.poll_gen = state.poll_gen.wrapping_add(1);
                     if let Some(err) = err {
                         state.action_error = Some(err);
@@ -1883,34 +2190,19 @@ impl Shell {
             if let Some((session_id, state)) = waiting_sid
                 && seen_bots.insert(bot.id.clone())
             {
-                let item = room_state
+                let item = match room_state
                     .and_then(|r| r.member_items.get(&session_id))
-                    .and_then(|items| {
-                        items
-                            .iter()
-                            .rev()
-                            .find(|i| {
-                                matches!(i.kind, ChatItemKind::Question | ChatItemKind::Permission)
-                            })
-                            .cloned()
-                    })
-                    .or_else(|| {
-                        self.chat
-                            .logs
-                            .get(&(key.host.clone(), session_id))
-                            .and_then(|log| {
-                                log.items
-                                    .iter()
-                                    .rev()
-                                    .find(|i| {
-                                        matches!(
-                                            i.kind,
-                                            ChatItemKind::Question | ChatItemKind::Permission
-                                        )
-                                    })
-                                    .map(|arc| (**arc).clone())
-                            })
-                    });
+                    .filter(|items| !items.is_empty())
+                {
+                    Some(items) => latest_pending_prompt_item(items.iter()).cloned(),
+                    None => self
+                        .chat
+                        .logs
+                        .get(&(key.host.clone(), session_id))
+                        .and_then(|log| {
+                            latest_pending_prompt_item(log.items.iter().map(AsRef::as_ref)).cloned()
+                        }),
+                };
                 prompts.push(MemberPromptState {
                     bot: bot.clone(),
                     session_id,
@@ -2347,7 +2639,7 @@ impl Shell {
 
     #[expect(clippy::too_many_arguments, reason = "group timeline render")]
     fn render_group_timeline(
-        &self,
+        &mut self,
         key: &GroupRoomKey,
         group: Option<&krill_proto::bots::BotGroupChat>,
         room: Option<&BotGroupRoomView>,
@@ -2495,15 +2787,32 @@ impl Shell {
             }
         }
 
-        let scroll = self.bot_ui.group_chat.rooms.get(key).map(|r| {
+        let mut needs_preserve_frame = false;
+        let scroll = self.bot_ui.group_chat.rooms.get_mut(key).map(|r| {
             if !r.initial_scrolled.get()
                 && r.room.as_ref().is_some_and(|rv| !rv.messages.is_empty())
             {
                 r.initial_scrolled.set(true);
+                r.load_earlier_scroll.cancel();
                 r.scroll.scroll_to_bottom();
+            } else if !r.loading_earlier {
+                let cur_y = f32::from(r.scroll.offset().y);
+                let max_y = f32::from(r.scroll.max_offset().y);
+                if let Some(next_y) = r.load_earlier_scroll.reconcile(cur_y, max_y) {
+                    r.scroll.set_offset(point(px(0.), px(next_y)));
+                }
+                if r.load_earlier_scroll.take_reconcile_frame() {
+                    needs_preserve_frame = true;
+                }
             }
             r.scroll.clone()
         });
+        if needs_preserve_frame {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                weak.update(cx, |_, cx| cx.notify()).ok();
+            });
+        }
 
         let wheel_key = key.clone();
         let dismiss_key = key.clone();
@@ -2540,7 +2849,10 @@ impl Shell {
                 }),
             )
             .on_scroll_wheel(cx.listener(move |this, _, _, _| {
-                if let Some(state) = this.bot_ui.group_chat.rooms.get_mut(&wheel_key) {
+                if let Some(state) = this.bot_ui.group_chat.rooms.get_mut(&wheel_key)
+                    && !state.loading_earlier
+                    && !state.load_earlier_scroll.is_active()
+                {
                     state.follow_paused = !is_group_timeline_near_bottom(&state.scroll);
                 }
             }))
@@ -3011,20 +3323,51 @@ impl Shell {
                     }))
             });
 
+        let prompt_key = approval_prompt_key(active.item.as_ref(), active.state);
+        let submitting = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(key)
+            .is_some_and(|r| r.approval_in_flight.contains(&(sid, prompt_key.clone())));
+
         let prompt_body = match &active.item {
-            Some(item) if item.kind == ChatItemKind::Question && !item.options.is_empty() => {
+            Some(item)
+                if item.kind == ChatItemKind::Question
+                    && !item.options.is_empty()
+                    && !item.multi_select =>
+            {
                 let mut opts = div().flex().flex_wrap().gap_1p5();
+                let expected = if item.text.trim().is_empty() {
+                    item.title.clone()
+                } else {
+                    item.text.clone()
+                };
                 for (idx, opt) in item.options.iter().enumerate() {
                     let k = key.clone();
+                    let pk = prompt_key.clone();
+                    let exp = expected.clone();
+                    let opt_label = opt.label.clone();
                     let label = format!("{}. {}", idx + 1, opt.label);
-                    let reply_num = format!("{}\r", idx + 1);
                     opts = opts.child(
                         Button::new(SharedString::from(format!("grp-dock-opt-{idx}")))
                             .ghost()
                             .xsmall()
+                            .disabled(submitting)
                             .label(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send_group_approval_input(k.clone(), sid, &reply_num, cx);
+                                this.send_group_approval_action(
+                                    k.clone(),
+                                    sid,
+                                    pk.clone(),
+                                    exp.clone(),
+                                    GroupApprovalAction::QuestionChoice {
+                                        index: idx,
+                                        label: opt_label.clone(),
+                                        multi_select: false,
+                                    },
+                                    cx,
+                                );
                             })),
                     );
                 }
@@ -3085,6 +3428,15 @@ impl Shell {
             Some(item) => {
                 let k1 = key.clone();
                 let k2 = key.clone();
+                let pk1 = prompt_key.clone();
+                let pk2 = prompt_key.clone();
+                let is_plan_exit = item.tool_name.eq_ignore_ascii_case("ExitPlanMode");
+                let exp1 = if item.text.trim().is_empty() {
+                    item.title.clone()
+                } else {
+                    item.text.clone()
+                };
+                let exp2 = exp1.clone();
                 div()
                     .flex()
                     .flex_col()
@@ -3108,9 +3460,20 @@ impl Shell {
                                     .debug_selector(|| "grp-dock-approve".into())
                                     .primary()
                                     .xsmall()
+                                    .disabled(submitting)
                                     .label(ctext::APPROVE.get())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_group_approval_input(k1.clone(), sid, "y\r", cx);
+                                        this.send_group_approval_action(
+                                            k1.clone(),
+                                            sid,
+                                            pk1.clone(),
+                                            exp1.clone(),
+                                            GroupApprovalAction::Permission {
+                                                yes: true,
+                                                is_plan_exit,
+                                            },
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -3118,9 +3481,20 @@ impl Shell {
                                     .debug_selector(|| "grp-dock-deny".into())
                                     .ghost()
                                     .xsmall()
+                                    .disabled(submitting)
                                     .label(ctext::DENY.get())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_group_approval_input(k2.clone(), sid, "n\r", cx);
+                                        this.send_group_approval_action(
+                                            k2.clone(),
+                                            sid,
+                                            pk2.clone(),
+                                            exp2.clone(),
+                                            GroupApprovalAction::Permission {
+                                                yes: false,
+                                                is_plan_exit,
+                                            },
+                                            cx,
+                                        );
                                     })),
                             ),
                     )
@@ -3128,6 +3502,8 @@ impl Shell {
             None if active.state == AgentState::Blocked => {
                 let k1 = key.clone();
                 let k2 = key.clone();
+                let pk1 = prompt_key.clone();
+                let pk2 = prompt_key.clone();
                 div()
                     .flex()
                     .flex_col()
@@ -3148,9 +3524,20 @@ impl Shell {
                                     .debug_selector(|| "grp-dock-approve".into())
                                     .primary()
                                     .xsmall()
+                                    .disabled(submitting)
                                     .label(ctext::APPROVE.get())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_group_approval_input(k1.clone(), sid, "y\r", cx);
+                                        this.send_group_approval_action(
+                                            k1.clone(),
+                                            sid,
+                                            pk1.clone(),
+                                            String::new(),
+                                            GroupApprovalAction::Permission {
+                                                yes: true,
+                                                is_plan_exit: false,
+                                            },
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -3158,9 +3545,20 @@ impl Shell {
                                     .debug_selector(|| "grp-dock-deny".into())
                                     .ghost()
                                     .xsmall()
+                                    .disabled(submitting)
                                     .label(ctext::DENY.get())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_group_approval_input(k2.clone(), sid, "n\r", cx);
+                                        this.send_group_approval_action(
+                                            k2.clone(),
+                                            sid,
+                                            pk2.clone(),
+                                            String::new(),
+                                            GroupApprovalAction::Permission {
+                                                yes: false,
+                                                is_plan_exit: false,
+                                            },
+                                            cx,
+                                        );
                                     })),
                             ),
                     )
@@ -3980,6 +4378,244 @@ mod tests {
         ));
         assert!(!session_belongs_to_group("Alice (group:g2:t1)", "g1", None));
         assert!(!session_belongs_to_group("Alice", "g1", None));
+    }
+
+    fn sample_chat_item(tool_id: &str, kind: ChatItemKind, text: &str) -> ChatItem {
+        ChatItem {
+            tool_id: tool_id.to_owned(),
+            kind,
+            text: text.to_owned(),
+            ..ChatItem::default()
+        }
+    }
+
+    #[test]
+    fn latest_pending_prompt_stops_at_turn_boundary() {
+        // Active question at tail is surfaced.
+        let active = [
+            sample_chat_item("u1", ChatItemKind::User, "hello"),
+            sample_chat_item("q1", ChatItemKind::Question, "Pick an option?"),
+        ];
+        assert_eq!(
+            latest_pending_prompt_item(active.iter()).map(|i| i.tool_id.as_str()),
+            Some("q1")
+        );
+
+        // Historical question/permission followed by a newer User / Assistant / ToolResult turn is ignored.
+        for boundary in [
+            ChatItemKind::User,
+            ChatItemKind::Assistant,
+            ChatItemKind::ToolResult,
+        ] {
+            let items = [
+                sample_chat_item("p1", ChatItemKind::Permission, "Run cargo test?"),
+                sample_chat_item("b1", boundary, "done"),
+            ];
+            assert!(
+                latest_pending_prompt_item(items.iter()).is_none(),
+                "historical prompt before {boundary:?} must not be surfaced"
+            );
+        }
+
+        // Permission after a newer Assistant turn IS surfaced.
+        let newer = [
+            sample_chat_item("q1", ChatItemKind::Question, "old question"),
+            sample_chat_item("a1", ChatItemKind::Assistant, "working on it"),
+            sample_chat_item("p2", ChatItemKind::Permission, "Allow write?"),
+        ];
+        assert_eq!(
+            latest_pending_prompt_item(newer.iter()).map(|i| i.tool_id.as_str()),
+            Some("p2")
+        );
+    }
+
+    #[test]
+    fn plan_group_approval_steps_verifies_live_screen_and_rejects_unverified_or_multiselect() {
+        // 1. Live numbered menu with cursor on option 1: choosing deny plans Down + Down + Enter.
+        let menu_screen = plain_capture_to_cells(
+            "Do you want to run cargo test?\n\
+             ❯ 1. Yes, allow once\n\
+               2. Yes, always\n\
+               3. No, cancel\n\
+             Enter to select · Esc to cancel",
+        );
+        let deny_steps = plan_group_approval_steps(
+            &menu_screen,
+            "Do you want to run cargo test?",
+            &GroupApprovalAction::Permission {
+                yes: false,
+                is_plan_exit: false,
+            },
+        )
+        .expect("should plan deny steps for numbered menu");
+        assert_eq!(
+            deny_steps,
+            vec![b"\x1b[B".to_vec(), b"\x1b[B".to_vec(), b"\r".to_vec()]
+        );
+
+        let approve_steps = plan_group_approval_steps(
+            &menu_screen,
+            "Do you want to run cargo test?",
+            &GroupApprovalAction::Permission {
+                yes: true,
+                is_plan_exit: false,
+            },
+        )
+        .expect("should plan approve steps for numbered menu");
+        assert_eq!(approve_steps, vec![b"\r".to_vec()]);
+
+        // 2. Mismatched expected prompt must fail closed even if a different numbered menu is on screen.
+        assert!(
+            plan_group_approval_steps(
+                &menu_screen,
+                "Delete production database?",
+                &GroupApprovalAction::Permission {
+                    yes: true,
+                    is_plan_exit: false,
+                },
+            )
+            .is_err()
+        );
+
+        // 3. ExitPlanMode permission matches a live plan-approval menu even when item text summarizes the plan.
+        let plan_screen = plain_capture_to_cells(
+            "Ready to implement this plan?\n\
+             ❯ 1. Yes, auto-accept edits\n\
+               2. Keep planning\n\
+             Enter to select",
+        );
+        let plan_steps = plan_group_approval_steps(
+            &plan_screen,
+            "Refactor auth middleware and add tests",
+            &GroupApprovalAction::Permission {
+                yes: true,
+                is_plan_exit: true,
+            },
+        )
+        .expect("ExitPlanMode should match live plan approval menu");
+        assert_eq!(plan_steps, vec![b"\r".to_vec()]);
+
+        // 4. Plain shell screen with no prompt must fail closed (never send blind bytes).
+        let shell_screen = plain_capture_to_cells("$ ls -la\ntotal 0\n$ ");
+        assert!(
+            plan_group_approval_steps(
+                &shell_screen,
+                "Allow bash?",
+                &GroupApprovalAction::Permission {
+                    yes: true,
+                    is_plan_exit: false,
+                },
+            )
+            .is_err()
+        );
+
+        // 5. Multi-select question must be rejected with fallback error.
+        assert!(
+            plan_group_approval_steps(
+                &menu_screen,
+                "Do you want to run cargo test?",
+                &GroupApprovalAction::QuestionChoice {
+                    index: 0,
+                    label: "Yes, allow once".to_owned(),
+                    multi_select: true,
+                }
+            )
+            .is_err()
+        );
+
+        // 6. "Other" custom text option must be rejected with fallback error.
+        let other_screen = plain_capture_to_cells(
+            "Which database?\n\
+             ❯ 1. Postgres\n\
+               2. Other\n\
+             Enter to select",
+        );
+        assert!(
+            plan_group_approval_steps(
+                &other_screen,
+                "Which database?",
+                &GroupApprovalAction::QuestionChoice {
+                    index: 1,
+                    label: "Other".to_owned(),
+                    multi_select: false,
+                }
+            )
+            .is_err()
+        );
+
+        // 7. In-flight duplicate guard key uniqueness per (session, prompt).
+        let item = sample_chat_item("perm-42", ChatItemKind::Permission, "Run rm?");
+        let key = approval_prompt_key(Some(&item), AgentState::Blocked);
+        assert_eq!(key, "perm-42");
+        let mut room = RoomState::default();
+        assert!(room.approval_in_flight.insert((SessionId(7), key.clone())));
+        assert!(!room.approval_in_flight.insert((SessionId(7), key)));
+    }
+
+    #[test]
+    fn load_earlier_scroll_preserve_shifts_offset_handles_lag_and_cancels_on_error() {
+        let mut preserve = LoadEarlierScrollPreserve::default();
+        assert!(!preserve.is_active());
+        assert_eq!(preserve.reconcile(0.0, 460.0), None);
+        assert!(!preserve.take_reconcile_frame());
+
+        // 1. Prepending earlier messages shifts offset by -delta once layout grows (handling 1-frame lag).
+        preserve.arm(460.0);
+        assert!(preserve.is_active());
+        // First render frame before GPUI layout measures prepended height asks for a follow-up frame.
+        assert_eq!(preserve.reconcile(0.0, 460.0), None);
+        assert!(preserve.take_reconcile_frame());
+        // Second render frame sees max_y grew 460 -> 700 (+240px): offset 0 shifts to -240.
+        assert_eq!(preserve.reconcile(0.0, 700.0), Some(-240.0));
+        assert!(!preserve.is_active());
+        assert!(!preserve.take_reconcile_frame());
+
+        // 2. Non-zero offset shifts cleanly and clamps to [-max_y, 0.0].
+        preserve.arm(500.0);
+        assert_eq!(preserve.reconcile(-120.0, 650.0), Some(-270.0));
+        assert!(!preserve.is_active());
+
+        // 3. Exhausting wait frames clears preservation if layout never grows (e.g. content still fits viewport).
+        preserve.arm(0.0);
+        assert_eq!(preserve.reconcile(0.0, 0.0), None);
+        assert!(preserve.take_reconcile_frame());
+        assert_eq!(preserve.reconcile(0.0, 0.0), None);
+        assert!(preserve.take_reconcile_frame());
+        assert_eq!(preserve.reconcile(0.0, 0.0), None);
+        assert!(!preserve.take_reconcile_frame());
+        assert!(!preserve.is_active());
+
+        // 4. Failed, empty, /clear, or send cancels preservation cleanly so future bottom messages never jump up.
+        preserve.arm(700.0);
+        preserve.cancel();
+        assert!(!preserve.is_active());
+        assert_eq!(preserve.reconcile(-700.0, 900.0), None);
+        assert!(!preserve.take_reconcile_frame());
+    }
+
+    #[test]
+    fn load_earlier_scroll_preserve_ignores_inflight_bottom_growth_until_armed() {
+        let mut preserve = LoadEarlierScrollPreserve::default();
+
+        // While load_earlier RPC is in flight, preservation stays unarmed (cancelled).
+        // Bottom content growth (e.g. active bot reply / streaming preview / resize) from 460 -> 620
+        // must NOT shift the scroll offset and must NOT consume or invalidate preservation.
+        preserve.cancel();
+        assert!(!preserve.is_active());
+        assert_eq!(preserve.reconcile(0.0, 460.0), None);
+        assert_eq!(preserve.reconcile(0.0, 620.0), None);
+        assert!(!preserve.take_reconcile_frame());
+
+        // When the RPC completes with prepended messages, we arm using the fresh pre-prepend max_y (620.0).
+        preserve.arm(620.0);
+        assert!(preserve.is_active());
+        // Pre-layout frame requests a follow-up frame without shifting.
+        assert_eq!(preserve.reconcile(0.0, 620.0), None);
+        assert!(preserve.take_reconcile_frame());
+        // Post-layout frame sees prepended height (+240px: 620 -> 860) and shifts offset by -240.0.
+        assert_eq!(preserve.reconcile(0.0, 860.0), Some(-240.0));
+        assert!(!preserve.is_active());
+        assert!(!preserve.take_reconcile_frame());
     }
 
     #[test]

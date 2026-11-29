@@ -199,6 +199,17 @@ fn spinning_ring(size_px: f32, color: Hsla) -> AnyElement {
     ActiveCometSpinner { size_px, color }.into_any_element()
 }
 
+/// 작업 중 스피너를 지정한 크기·색으로 그린다(예: 채팅 진행 행 16px, Orca `size-4`).
+pub fn working_spinner(size_px: f32, color: Hsla) -> gpui::Div {
+    div()
+        .size(px(size_px))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(spinning_ring(size_px, color))
+}
+
 /// 창 활성 상태와 감속 설정을 프레임 레이아웃 시점에 확인하는 저부하 스피너 요소.
 ///
 /// - 활성 창 + 일반 모션: 정적 코멧 SVG(`RING_SVG`)를 30fps 공용 시계(`repeat_synced`)로 GPU 회전.

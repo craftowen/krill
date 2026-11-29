@@ -458,6 +458,7 @@ impl Shell {
             .iter()
             .map(|g| self.bot_group_facts(g, cx))
             .collect();
+        let view_opts = self.bot_view(cx);
         let arrange_bots: Vec<view::ArrangeFacts<'_>> = self
             .sidebar_bots
             .iter()
@@ -467,6 +468,7 @@ impl Shell {
                 paused: b.paused,
                 needs_you: f.needs_you,
                 activity_at: f.activity_ms,
+                excluded: !view_opts.contains_bot(b.host.as_key(), b.id.as_str()),
             })
             .collect();
         let arrange_groups: Vec<view::ArrangeFacts<'_>> = self
@@ -478,11 +480,16 @@ impl Shell {
                 paused: f.all_paused,
                 needs_you: f.status == RowStatus::Permission,
                 activity_at: f.activity_ms,
+                excluded: view_opts.has_bot_filter()
+                    && !g
+                        .group
+                        .bot_ids
+                        .iter()
+                        .any(|bid| view_opts.is_bot_selected(g.host.as_key(), bid.as_str())),
             })
             .collect();
-        let view_opts = self.bot_view(cx);
-        let order = view::arrange(&arrange_bots, view_opts);
-        let entries = view::arrange_entries(&arrange_bots, &arrange_groups, view_opts);
+        let order = view::arrange(&arrange_bots, &view_opts);
+        let entries = view::arrange_entries(&arrange_bots, &arrange_groups, &view_opts);
         if let Some(search) = self.render_bot_search(&order, &facts, p, cx) {
             let searching = !self.bot_ui.query.trim().is_empty();
             section = section.child(search);
@@ -505,15 +512,45 @@ impl Shell {
             .flex_col()
             .gap_0p5();
         if entries.is_empty() {
-            list = list.child(
-                div()
-                    .id("bots-all-hidden")
-                    .debug_selector(|| "bots-all-hidden".into())
-                    .px_4()
-                    .text_size(ui::TEXT_SM)
-                    .text_color(p.muted_foreground)
-                    .child(text::SBO_ALL_HIDDEN.get()),
-            );
+            if view_opts.has_bot_filter() {
+                list = list.child(
+                    div()
+                        .id("bots-filter-empty")
+                        .debug_selector(|| "bots-filter-empty".into())
+                        .px_4()
+                        .py_1()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x_1()
+                        .text_size(ui::TEXT_SM)
+                        .text_color(p.muted_foreground)
+                        .child(text::SBO_FILTER_EMPTY.get())
+                        .child("·")
+                        .child(
+                            div()
+                                .id("bots-filter-reset")
+                                .debug_selector(|| "bots-filter-reset".into())
+                                .cursor_pointer()
+                                .text_color(p.primary)
+                                .hover(gpui::Styled::underline)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_bot_filter(cx);
+                                }))
+                                .child(text::SBO_SHOW_ALL_BOTS.get()),
+                        ),
+                );
+            } else {
+                list = list.child(
+                    div()
+                        .id("bots-all-hidden")
+                        .debug_selector(|| "bots-all-hidden".into())
+                        .px_4()
+                        .text_size(ui::TEXT_SM)
+                        .text_color(p.muted_foreground)
+                        .child(text::SBO_ALL_HIDDEN.get()),
+                );
+            }
         }
         for entry in entries {
             match entry {

@@ -344,6 +344,8 @@ pub(crate) struct SessionChatLog {
     pub(super) rate_limited_account: Option<String>,
     /// True once the user switched accounts from the rate-limit banner (`#47079`).
     pub(super) rate_limit_account_switched: bool,
+    /// Whether the live activity row's inline reasoning disclosure is open (Orca's `MN`).
+    pub(super) live_reasoning_expanded: bool,
 }
 
 impl SessionChatLog {
@@ -381,10 +383,11 @@ impl SessionChatLog {
         }
     }
 
-    /// Turns the bot chat turn fold on (`Some(live)`: whether the last turn still runs) or off.
-    pub(super) fn set_turn_fold(&mut self, live: Option<bool>) -> bool {
-        let next = live.map(|live| work_run::TurnFold {
+    /// Configures turn bars and settled-turn folding (`Some((live, fold_settled))`) or disables.
+    pub(super) fn set_turn_fold(&mut self, config: Option<(bool, bool)>) -> bool {
+        let next = config.map(|(live, fold_settled)| work_run::TurnFold {
             live,
+            fold_settled,
             expanded: self
                 .turn_fold
                 .as_ref()
@@ -420,8 +423,20 @@ impl SessionChatLog {
         agent_state: krill_proto::control::AgentState,
         now: std::time::Instant,
     ) {
+        if agent_state != krill_proto::control::AgentState::Working {
+            self.live_reasoning_expanded = false;
+        }
         let feed = self.display_feed();
         self.timing.sync(&feed, agent_state, now);
+    }
+
+    pub(super) fn turn_elapsed_secs(&self, now: std::time::Instant) -> Option<u64> {
+        self.timing.turn_elapsed_secs(now)
+    }
+
+    pub(super) fn toggle_live_reasoning(&mut self) {
+        self.live_reasoning_expanded = !self.live_reasoning_expanded;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(super) fn run_elapsed_secs(
@@ -1237,12 +1252,36 @@ pub(crate) fn parse_transcript_record(record: &serde_json::Value, meta: &mut Com
         }
     }
 
+    if record.get("type").and_then(serde_json::Value::as_str) == Some("model_change")
+        && let Some(model) = record
+            .get("modelId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| is_valid_token_string(v))
+    {
+        meta.model = Some(model.to_owned());
+    }
+    if record.get("type").and_then(serde_json::Value::as_str) == Some("thinking_level_change")
+        && let Some(effort) = record
+            .get("thinkingLevel")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| is_valid_token_string(v))
+    {
+        meta.effort = Some(effort.to_owned());
+    }
+
     if let Some(model) = message
         .get("model")
         .and_then(serde_json::Value::as_str)
         .filter(|v| is_valid_token_string(v) && !v.starts_with('<'))
     {
         meta.model = Some(model.to_owned());
+    }
+    if let Some(effort) = message
+        .get("thinkingLevel")
+        .and_then(serde_json::Value::as_str)
+        .filter(|v| is_valid_token_string(v))
+    {
+        meta.effort = Some(effort.to_owned());
     }
 
     if let Some(info) = payload.get("info") {
@@ -4603,8 +4642,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Entity<TextareaState> {
+        let stopping = self.is_chat_stop_cooldown(&key, cx);
         let placeholder = if self.chat.side_chat_mode.contains_key(&key) {
             ctext::SIDE_CHAT_PLACEHOLDER.get()
+        } else if stopping {
+            ctext::SEND_AFTER_STOP.get()
         } else {
             ctext::PROMPT_PLACEHOLDER.get()
         };
@@ -5237,19 +5279,6 @@ impl Shell {
             set.insert(opt_idx);
         }
         cx.notify();
-    }
-
-    fn pane_live_status_line(&self, pane: super::PaneId) -> Option<String> {
-        let live = self.live.get(&pane)?;
-        let screen = live.pane.screen();
-        for row in screen.rows.iter().rev() {
-            let line: String = row.iter().map(|c| c.ch).collect();
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.chars().take(120).collect());
-            }
-        }
-        None
     }
 }
 
