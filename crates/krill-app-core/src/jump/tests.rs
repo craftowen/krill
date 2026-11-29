@@ -570,8 +570,12 @@ fn jump_palette_worktrees_project_filters_and_cmd_digits(cx: &mut TestAppContext
         2
     );
 
-    // Cmd+2 단축키로 2번째 최근 세션 즉시 열기.
-    cx.simulate_keystrokes("cmd-2");
+    // macOS는 Cmd+2, Windows/Linux는 Ctrl+2 단축키로 2번째 최근 세션 즉시 열기.
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-2"
+    } else {
+        "ctrl-2"
+    });
     assert_eq!(events.borrow().as_slice(), &[Event::Confirm(SessionId(2))]);
 
     // 아래 방향키로 `최근 작업 공간` 섹션의 2번째 워크트리(세션 미보유)까지 내려가 Enter → OpenWorktree(1).
