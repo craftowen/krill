@@ -2,7 +2,7 @@
 
 use crate::session::lock;
 use krill_proto::os::ffi::{OsStrExt as _, OsStringExt as _};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -82,11 +82,23 @@ struct Discovery {
     ready: Condvar,
 }
 
+#[cfg(test)]
 pub(super) fn snapshot(
     cache: &Arc<Mutex<Cache>>,
     entries: &[(SessionId, Option<PathBuf>)],
 ) -> Result<SidebarData, Failure> {
-    let (sessions, repositories) = collect_repositories(cache, entries, LOOKUP_BUDGET)?;
+    snapshot_with_projects(cache, entries, None)
+}
+
+pub(super) fn snapshot_with_projects(
+    cache: &Arc<Mutex<Cache>>,
+    entries: &[(SessionId, Option<PathBuf>)],
+    state_dir: Option<&Path>,
+) -> Result<SidebarData, Failure> {
+    let (sessions, mut repositories) = collect_repositories(cache, entries, LOOKUP_BUDGET)?;
+    if let Some(dir) = state_dir {
+        include_project_roots(&mut repositories, dir);
+    }
     let mut data = SidebarData {
         sessions,
         repositories,
@@ -110,6 +122,14 @@ pub(super) fn mobile_repositories(
     Ok((sessions, repositories))
 }
 
+#[derive(Default)]
+struct RequestMemo {
+    /// 한 요청 안에서 저장소 `common_dir`별 `worktrees_stamp` 결과를 재사용한다.
+    stamps: HashMap<PathBuf, u64>,
+    /// 한 요청 안에서 같은 `cwd`의 저장소 조회 결과를 재사용한다.
+    lookups: HashMap<PathBuf, Option<RepositoryTrees>>,
+}
+
 fn collect_repositories(
     cache: &Arc<Mutex<Cache>>,
     entries: &[(SessionId, Option<PathBuf>)],
@@ -120,6 +140,7 @@ fn collect_repositories(
     let mut repositories: BTreeMap<Vec<u8>, RepositoryTrees> = BTreeMap::new();
     let mut bytes = 0usize;
     let mut orphans: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut memo = RequestMemo::default();
     for (session, observed) in entries {
         let path = {
             let mut cache = lock(cache);
@@ -135,7 +156,14 @@ fn collect_repositories(
                 .map_or_else(Vec::new, |p| p.as_os_str().as_bytes().to_vec()),
         });
         let Some(path) = path else { continue };
-        let Some(trees) = lookup(cache, &path, deadline) else {
+        let trees = if let Some(cached) = memo.lookups.get(&path) {
+            cached.clone()
+        } else {
+            let found = lookup_with_memo(cache, &path, deadline, &mut memo.stamps);
+            memo.lookups.insert(path.clone(), found.clone());
+            found
+        };
+        let Some(trees) = trees else {
             let home = lock(cache).homes.get(session).cloned();
             if let Some((cwd, repo)) = home
                 && cwd == path
@@ -148,7 +176,7 @@ fn collect_repositories(
             .homes
             .insert(*session, (path.clone(), trees.repo.clone()));
         if let Some(previous) = repositories.get(&trees.repo) {
-            if previous.worktrees.len() > trees.worktrees.len() {
+            if previous == &trees || previous.worktrees.len() > trees.worktrees.len() {
                 continue;
             }
             bytes -= previous.repo.len() + previous.worktrees.iter().map(Vec::len).sum::<usize>();
@@ -162,7 +190,14 @@ fn collect_repositories(
     for (repo, cwd) in orphans {
         if !repositories.contains_key(&repo) {
             let root = PathBuf::from(std::ffi::OsString::from_vec(repo.clone()));
-            let Some(trees) = lookup(cache, &root, deadline).filter(|t| t.repo == repo) else {
+            let found = if let Some(cached) = memo.lookups.get(&root) {
+                cached.clone()
+            } else {
+                let res = lookup_with_memo(cache, &root, deadline, &mut memo.stamps);
+                memo.lookups.insert(root, res.clone());
+                res
+            };
+            let Some(trees) = found.filter(|t| t.repo == repo) else {
                 continue;
             };
             repositories.insert(repo.clone(), trees);
@@ -214,6 +249,18 @@ fn collect_repositories(
     reason = "캐시 없음과 '저장소 아님' 캐시를 구분한다"
 )]
 fn fresh(cache: &Cache, path: &Path) -> Option<Option<RepositoryTrees>> {
+    fresh_with_memo(cache, path, &mut HashMap::new())
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "캐시 없음과 '저장소 아님' 캐시를 구분한다"
+)]
+fn fresh_with_memo(
+    cache: &Cache,
+    path: &Path,
+    stamps: &mut HashMap<PathBuf, u64>,
+) -> Option<Option<RepositoryTrees>> {
     let (at, repo) = cache.trees.get(path)?;
     if at.elapsed() >= DISCOVERY_TTL {
         return None;
@@ -225,20 +272,33 @@ fn fresh(cache: &Cache, path: &Path) -> Option<Option<RepositoryTrees>> {
     if at.elapsed() >= DISCOVERY_TTL {
         return None;
     }
-    if let Some((common_dir, prev_stamp)) = cache.worktree_stamps.get(repo)
-        && worktrees_stamp(common_dir) != *prev_stamp
-    {
-        return None;
+    if let Some((common_dir, prev_stamp)) = cache.worktree_stamps.get(repo) {
+        let current = *stamps
+            .entry(common_dir.clone())
+            .or_insert_with(|| worktrees_stamp(common_dir));
+        if current != *prev_stamp {
+            return None;
+        }
     }
     Some(Some(trees.clone()))
 }
 
 /// 요청 스레드용 조회. 파일·git IO는 cwd당 하나의 백그라운드 스레드가 맡고, 여기서는 `deadline`까지만
 /// 기다린다. 이전 결과가 있으면 갱신을 예약하고 즉시 돌려준다.
+#[cfg(test)]
 fn lookup(cache: &Arc<Mutex<Cache>>, path: &Path, deadline: Instant) -> Option<RepositoryTrees> {
+    lookup_with_memo(cache, path, deadline, &mut HashMap::new())
+}
+
+fn lookup_with_memo(
+    cache: &Arc<Mutex<Cache>>,
+    path: &Path,
+    deadline: Instant,
+    stamps: &mut HashMap<PathBuf, u64>,
+) -> Option<RepositoryTrees> {
     let flight = {
         let mut state = lock(cache);
-        if let Some(hit) = fresh(&state, path) {
+        if let Some(hit) = fresh_with_memo(&state, path, stamps) {
             return hit;
         }
         let flight = if let Some(flight) = state.lookups.get(path) {
@@ -372,6 +432,12 @@ fn publish_discovery(
                 );
             }
             if let Some(trees) = &result {
+                for wt in &trees.worktrees {
+                    let wt_path = PathBuf::from(std::ffi::OsString::from_vec(wt.clone()));
+                    cache
+                        .trees
+                        .insert(wt_path, (completed, Some(trees.repo.clone())));
+                }
                 cache
                     .repositories
                     .insert(trees.repo.clone(), (completed, trees.clone()));
@@ -389,9 +455,33 @@ fn publish_discovery(
     flight.ready.notify_all();
 }
 
+#[cfg(test)]
+thread_local! {
+    static WORKTREES_STAMP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static POPULATE_BRANCHES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_test_counters() {
+    WORKTREES_STAMP_CALLS.with(|c| c.set(0));
+    POPULATE_BRANCHES_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn worktrees_stamp_calls() -> usize {
+    WORKTREES_STAMP_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn populate_branches_calls() -> usize {
+    POPULATE_BRANCHES_CALLS.with(std::cell::Cell::get)
+}
+
 /// `<common_dir>/worktrees` 디렉터리와 직속 항목(최대 512개)의 이름·mtime 지문.
 /// 외부 `git worktree add/remove`가 일어나면 30초 TTL을 기다리지 않고 즉시 재조회한다.
 fn worktrees_stamp(common_dir: &Path) -> u64 {
+    #[cfg(test)]
+    WORKTREES_STAMP_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let dir = common_dir.join("worktrees");
     let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
         return 0;
@@ -460,6 +550,7 @@ fn repository_key(cwd: &Path) -> PathBuf {
 
 /// 앱에 등록된 프로젝트(`<state>/projects.toml`)를 루트 경로만 덧붙인다. 원격 앱이 세션 없는
 /// 프로젝트까지 볼 수 있게 하려는 것이다(로컬 앱은 같은 파일을 이미 합치므로 결과가 같다). git 호출 없음.
+#[cfg(test)]
 pub(super) fn include_projects(data: &mut SidebarData, state_dir: &Path) {
     include_project_roots(&mut data.repositories, state_dir);
     populate_branches(data);
@@ -536,6 +627,8 @@ fn head_branch(tree: &Path) -> Option<String> {
 }
 
 fn populate_branches(data: &mut SidebarData) {
+    #[cfg(test)]
+    POPULATE_BRANCHES_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let mut branches = Vec::new();
     for repo in &data.repositories {
         for wt in &repo.worktrees {
@@ -929,6 +1022,173 @@ mod tests {
             discovered,
             "sidebar snapshot must discover externally added worktree immediately"
         );
+    }
+
+    #[test]
+    fn worktrees_stamp_runs_once_per_repo_within_single_snapshot() {
+        let base =
+            std::env::temp_dir().join(format!("krilld-sidebar-stamp-once-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&base).unwrap();
+        let base = krill_proto::os::canonicalize(&base).unwrap();
+
+        let git = |args: &[&str]| {
+            let ok = krill_proto::os::background_command("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+
+        let repo_a = base.join("repo-a");
+        let wt_a1 = base.join("wt-a1");
+        let wt_a2 = base.join("wt-a2");
+        let repo_b = base.join("repo-b");
+        let wt_b1 = base.join("wt-b1");
+        for (repo, wts) in [
+            (&repo_a, vec![(&wt_a1, "a1"), (&wt_a2, "a2")]),
+            (&repo_b, vec![(&wt_b1, "b1")]),
+        ] {
+            let r = repo.to_str().unwrap();
+            git(&["init", "-q", "-b", "main", r]);
+            git(&["-C", r, "commit", "-q", "--allow-empty", "-m", "init"]);
+            for (wt, branch) in wts {
+                git(&[
+                    "-C",
+                    r,
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    branch,
+                    wt.to_str().unwrap(),
+                ]);
+            }
+        }
+
+        let cache = Arc::new(Mutex::new(Cache::default()));
+        // Repo A has 5 sessions across 3 worktrees (including duplicate cwds);
+        // Repo B has 3 sessions across 2 worktrees.
+        let single_repo_entries = vec![
+            (SessionId(1), Some(repo_a.clone())),
+            (SessionId(2), Some(repo_a.clone())),
+            (SessionId(3), Some(wt_a1.clone())),
+            (SessionId(4), Some(wt_a1.clone())),
+            (SessionId(5), Some(wt_a2.clone())),
+        ];
+        let two_repo_entries = vec![
+            (SessionId(1), Some(repo_a.clone())),
+            (SessionId(2), Some(repo_a.clone())),
+            (SessionId(3), Some(wt_a1.clone())),
+            (SessionId(4), Some(wt_a1.clone())),
+            (SessionId(5), Some(wt_a2.clone())),
+            (SessionId(6), Some(repo_b.clone())),
+            (SessionId(7), Some(wt_b1.clone())),
+            (SessionId(8), Some(wt_b1.clone())),
+        ];
+
+        // Warm cache first.
+        let warm = snapshot(&cache, &two_repo_entries).unwrap();
+        assert_eq!(warm.repositories.len(), 2);
+
+        // Steady-state single repo (K=5 sessions -> 1 worktrees_stamp call).
+        reset_test_counters();
+        let snap_one = snapshot(&cache, &single_repo_entries).unwrap();
+        let calls_one_repo = worktrees_stamp_calls();
+        assert_eq!(snap_one.sessions.len(), 5);
+        assert_eq!(snap_one.repositories.len(), 1);
+        assert_eq!(
+            calls_one_repo, 1,
+            "expected 1 worktrees_stamp call for 5 sessions in 1 repo, got {calls_one_repo}"
+        );
+
+        // Steady-state two repos (K=8 sessions across 2 repos -> 2 worktrees_stamp calls).
+        reset_test_counters();
+        let snap_two = snapshot(&cache, &two_repo_entries).unwrap();
+        let calls_two_repos = worktrees_stamp_calls();
+        assert_eq!(snap_two.sessions.len(), 8);
+        assert_eq!(snap_two.repositories.len(), 2);
+        assert_eq!(snap_two, warm);
+        assert_eq!(
+            calls_two_repos, 2,
+            "expected 2 worktrees_stamp calls for 8 sessions across 2 repos, got {calls_two_repos}"
+        );
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn snapshot_with_projects_matches_legacy_two_step_and_populates_branches_once() {
+        let base = std::env::temp_dir().join(format!(
+            "krilld-sidebar-projects-once-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&base).unwrap();
+        let base = krill_proto::os::canonicalize(&base).unwrap();
+
+        let git = |args: &[&str]| {
+            let ok = krill_proto::os::background_command("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+
+        let repo = base.join("repo");
+        let wt = base.join("wt-feature");
+        let extra = base.join("extra-project");
+        git(&["init", "-q", "-b", "main", repo.to_str().unwrap()]);
+        git(&[
+            "-C",
+            repo.to_str().unwrap(),
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        git(&[
+            "-C",
+            repo.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat-branch",
+            wt.to_str().unwrap(),
+        ]);
+        git(&["init", "-q", "-b", "develop", extra.to_str().unwrap()]);
+        std::fs::write(
+            base.join("projects.toml"),
+            format!(
+                "[[projects]]\npath = \"{}\"\n",
+                extra.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let entries = [
+            (SessionId(1), Some(repo.clone())),
+            (SessionId(2), Some(wt.clone())),
+        ];
+        let cache_legacy = Arc::new(Mutex::new(Cache::default()));
+        reset_test_counters();
+        let mut legacy = snapshot(&cache_legacy, &entries).unwrap();
+        include_projects(&mut legacy, &base);
+        assert_eq!(populate_branches_calls(), 2);
+
+        let cache_single = Arc::new(Mutex::new(Cache::default()));
+        reset_test_counters();
+        let single = snapshot_with_projects(&cache_single, &entries, Some(&base)).unwrap();
+        assert_eq!(populate_branches_calls(), 1);
+        assert_eq!(single, legacy);
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }
 

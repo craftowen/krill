@@ -19,6 +19,7 @@
 // Automations design reference: Orca (MIT, Copyright (c) 2026 Lovecast Inc.).
 mod account_input;
 mod chat;
+mod chrome_views;
 mod close;
 mod commands;
 mod diff;
@@ -32,6 +33,7 @@ mod new_session;
 mod notifications;
 mod overlays;
 mod pane_frame;
+mod pane_view;
 mod persist;
 pub(crate) mod popout;
 mod release;
@@ -995,6 +997,18 @@ pub struct Shell {
     startup_reconcile_panes: Vec<PaneId>,
     /// 마지막으로 OS 창 제목에 반영한 문자열. 동일 제목이면 매 프레임 `AppKit` FFI 호출을 생략한다.
     last_window_title: Option<String>,
+    /// 터미널 칸별 캐시 뷰 엔티티.
+    pane_views: HashMap<PaneId, gpui::Entity<pane_view::PaneView>>,
+    /// 크롬 형제 캐시 뷰(상태바·우측 패널)와 `Shell` notify 동기화 구독.
+    status_bar_view: gpui::Entity<chrome_views::StatusBarView>,
+    right_panel_view: gpui::Entity<chrome_views::RightPanelView>,
+    _chrome_sync: Subscription,
+    /// 테스트에서 루트 `Shell::render` 호출 횟수를 확인하는 카운터.
+    #[cfg(test)]
+    pub(super) renders: usize,
+    /// 테스트에서 터미널 칸 렌더 호출 횟수를 칸별로 확인하는 카운터.
+    #[cfg(test)]
+    pub(super) pane_renders: HashMap<PaneId, usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1495,6 +1509,22 @@ impl Shell {
         });
         let (layout_save_requests, receiver) = persist::Requests::new();
         let layout_save_task = persist::schedule(receiver, cx);
+        let status_bar_view = {
+            let weak = cx.weak_entity();
+            cx.new(|_| chrome_views::StatusBarView::new(weak))
+        };
+        let right_panel_view = {
+            let weak = cx.weak_entity();
+            cx.new(|_| chrome_views::RightPanelView::new(weak))
+        };
+        let chrome_sync = cx.observe_self(|this, cx| {
+            this.status_bar_view.update(cx, |_, cx| cx.notify());
+            this.right_panel_view.update(cx, |_, cx| cx.notify());
+            let pane_views: Vec<_> = this.pane_views.values().cloned().collect();
+            for view in pane_views {
+                view.update(cx, |_, cx| cx.notify());
+            }
+        });
         let mut shell = Self {
             language: krill_app_core::i18n::language(),
             sidebar,
@@ -1677,6 +1707,14 @@ impl Shell {
             expanded_prompt_panes: HashSet::new(),
             startup_reconcile_panes: Vec::new(),
             last_window_title: None,
+            pane_views: HashMap::new(),
+            status_bar_view,
+            right_panel_view,
+            _chrome_sync: chrome_sync,
+            #[cfg(test)]
+            renders: 0,
+            #[cfg(test)]
+            pane_renders: HashMap::new(),
         };
         // Unexpected entity release still hands the latest state to the
         // app-owned writer before Saver::drop disconnects it.
@@ -3731,6 +3769,49 @@ impl Shell {
         });
     }
 
+    /// Schedules a `Shell` notification after the current draw phase ends
+    /// (`DrawPhase::None`) so `observe_self` propagates to cached child views.
+    pub(super) fn defer_notify(cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            weak.update(cx, |_, cx| cx.notify()).ok();
+        });
+    }
+
+    /// Registers a `Shell` focus listener (`DrawPhase::Focus`) whose notification
+    /// is deferred to `DrawPhase::None` when the callback returns `true`, so
+    /// `observe_self` propagates to cached child views (`PaneView`, `StatusBarView`,
+    /// `RightPanelView`).
+    pub(super) fn on_focus_deferred(
+        handle: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut listener: impl FnMut(&mut Self, &mut Window, &mut Context<Self>) -> bool + 'static,
+    ) -> Subscription {
+        cx.on_focus(handle, window, move |this, window, cx| {
+            if listener(this, window, cx) {
+                Self::defer_notify(cx);
+            }
+        })
+    }
+
+    /// Registers a `Shell` blur listener (`DrawPhase::Focus`) whose notification
+    /// is deferred to `DrawPhase::None` when the callback returns `true`, so
+    /// `observe_self` propagates to cached child views (`PaneView`, `StatusBarView`,
+    /// `RightPanelView`).
+    pub(super) fn on_blur_deferred(
+        handle: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut listener: impl FnMut(&mut Self, &mut Window, &mut Context<Self>) -> bool + 'static,
+    ) -> Subscription {
+        cx.on_blur(handle, window, move |this, window, cx| {
+            if listener(this, window, cx) {
+                Self::defer_notify(cx);
+            }
+        })
+    }
+
     fn push_appearance(&mut self, cx: &mut Context<Self>) {
         let theme = krill_app_core::ui::terminal_theme(cx);
         self.terminal_theme = theme;
@@ -5054,9 +5135,11 @@ impl Shell {
         if self.page_open() || self.dashboard.is_some() {
             return;
         }
-        if let Some(live) = self.focused_live() {
+        if let Some(pane) = self.layout.focused()
+            && let Some(live) = self.live.get_mut(&pane)
+        {
             live.pane.scroll(lines);
-            cx.notify();
+            self.notify_pane(pane, cx);
         }
     }
 
@@ -5170,6 +5253,7 @@ impl Shell {
         self.creations.retain(|p, _| layout.pane_exists(*p));
         self.outcome_unknown.retain(|p, _| layout.pane_exists(*p));
         self.split_launchers.retain(|p, _| layout.pane_exists(*p));
+        self.pane_views.retain(|p, _| layout.pane_exists(*p));
         self.live.retain(|p, live| {
             visible.contains(p)
                 || layout.pane_exists(*p)
@@ -5313,7 +5397,11 @@ impl Shell {
     fn redraw_after_grace(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CONNECTING_GRACE).await;
-            this.update(cx, |_, cx| cx.notify()).ok();
+            this.update(cx, |this, cx| {
+                this.notify_visible_panes(cx);
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -5914,6 +6002,7 @@ impl Shell {
             if let Some(l) = self.live.get_mut(&pane) {
                 l.error = Some(e.to_string());
             }
+            self.notify_pane(pane, cx);
             cx.notify();
             return Next::Retry;
         }
@@ -5940,6 +6029,7 @@ impl Shell {
             .detach();
         }
         self.titles.insert(pane, title);
+        self.notify_pane(pane, cx);
         cx.notify();
         Next::Gone
     }
@@ -5979,6 +6069,7 @@ impl Shell {
                 self.live.insert(pane, live);
                 Self::redraw_after_grace(cx);
             }
+            self.notify_pane(pane, cx);
             cx.notify();
         } else {
             self.live.remove(&pane);
@@ -6033,6 +6124,7 @@ impl Shell {
         self.flush_clipboard_pastes(cx);
         self.rebind_account_input_target(pane);
         self.recover_account_input(cx);
+        self.notify_pane(pane, cx);
         cx.notify();
         Next::Read(linked.reader)
     }
@@ -6084,9 +6176,13 @@ impl Shell {
             // until an explicit reset/reconnect or a later error replaces it.
             self.notice = Some(notice.clone());
             l.error = Some(notice);
+            self.notify_pane(pane, cx);
             cx.notify();
         }
         if ev.closed {
+            let Some(l) = self.live.get_mut(&pane) else {
+                return false;
+            };
             l.cut();
             l.error = None;
             l.ime = Ime::default();
@@ -6094,6 +6190,9 @@ impl Shell {
             l.clear_selection();
         }
         if ev.redraw {
+            let Some(l) = self.live.get_mut(&pane) else {
+                return false;
+            };
             let s = l.pane.screen();
             let c = s.cursor;
             l.ime.set_cursor(
@@ -6109,18 +6208,6 @@ impl Shell {
             let search_res = l.pane.search_result().cloned();
             if let Some(w) = self.window {
                 l.echo.screen_changed(w, cx);
-            }
-            if self.layout.host(pane).is_local()
-                && let Some(session) = self.layout.session(pane)
-            {
-                self.sidebar
-                    .update(cx, |s, cx| s.set_title(session, &title, cx));
-            }
-            self.titles.insert(pane, title);
-            if self.layout.focused() == Some(pane)
-                && let Some((bar, _)) = &self.search
-            {
-                bar.update(cx, |b, cx| b.set_result(search_res.as_ref(), cx));
             }
             // AS-17: 출력 스크롤·리사이즈·재접속으로 선택 자리 글자가 바뀌면 선택을 지운다.
             // 끌기 중이거나 글자가 그대로면(커서만 움직임 등) 유지한다.
@@ -6139,13 +6226,31 @@ impl Shell {
                         .filter(|&want| s.cols > 0 && s.lines > 0 && (s.cols, s.lines) != want)
                 })
                 .flatten();
+            if self.layout.host(pane).is_local()
+                && let Some(session) = self.layout.session(pane)
+            {
+                self.sidebar
+                    .update(cx, |s, cx| s.set_title(session, &title, cx));
+            }
+            let title_changed = self.titles.get(&pane).map(String::as_str) != Some(title.as_str());
+            if title_changed {
+                self.titles.insert(pane, title);
+            }
+            if self.layout.focused() == Some(pane)
+                && let Some((bar, _)) = &self.search
+            {
+                bar.update(cx, |b, cx| b.set_result(search_res.as_ref(), cx));
+            }
             if self.layout.focused() == Some(pane) {
                 self.maybe_poll_active_chat(cx);
             }
             if let Some(want) = diverged_fit {
                 self.schedule_fit(pane, want, cx);
             }
-            cx.notify();
+            self.notify_pane(pane, cx);
+            if title_changed || ev.closed {
+                cx.notify();
+            }
         }
         if ev.closed {
             if let Some(session) = self
@@ -6238,7 +6343,7 @@ impl Shell {
                 {
                     l.ime.clear_pending();
                     l.ime_expiry = None;
-                    cx.notify();
+                    s.notify_pane(pane, cx);
                 }
             })
             .ok();
@@ -6264,12 +6369,12 @@ impl Shell {
         };
         self.sync_ime_expiry(pane, cx);
         if out.pty.is_empty() {
-            cx.notify();
+            self.notify_pane(pane, cx);
             return false;
         }
         self.recover_account_input(cx);
         if self.queue_input_behind_paste(pane, &out.pty) {
-            cx.notify();
+            self.notify_pane(pane, cx);
             return true;
         }
         let Some(l) = self.ensure_input_live(pane) else {
@@ -6279,7 +6384,7 @@ impl Shell {
         l.echo.key_sent(Instant::now());
         let n = l.pane.input(&out.pty, Now::get());
         self.show(n.as_ref(), cx);
-        cx.notify();
+        self.notify_pane(pane, cx);
         n.is_none()
     }
 
@@ -6483,7 +6588,7 @@ impl Shell {
             if let Some(l) = self.live.get_mut(&pane) {
                 l.clear_selection();
             }
-            cx.notify();
+            self.notify_pane(pane, cx);
             cx.stop_propagation();
             return;
         }
@@ -6603,9 +6708,16 @@ impl Shell {
         // 남겨 두면 화면 밖이라 안 보이는 옛 선택 글자를 ⌘C가 다시 복사해 앱이 복사한 내용을 덮는다.
         if matches!(event, keys::tui::Mouse::Press(0)) && l.selection.is_some() {
             l.clear_selection();
-            cx.notify();
-        }
-        if matches!(event, keys::tui::Mouse::Release(_)) {
+            self.notify_pane(pane, cx);
+            let Some(l) = self.live.get_mut(&pane) else {
+                return;
+            };
+            if matches!(event, keys::tui::Mouse::Release(_)) {
+                l.mouse_down &= !bit;
+            } else if matches!(event, keys::tui::Mouse::Move(None)) {
+                l.mouse_down = 0;
+            }
+        } else if matches!(event, keys::tui::Mouse::Release(_)) {
             l.mouse_down &= !bit;
         } else if matches!(event, keys::tui::Mouse::Move(None)) {
             l.mouse_down = 0;
@@ -6614,6 +6726,9 @@ impl Shell {
         if cx.has_active_drag() {
             return;
         }
+        let Some(l) = self.live.get_mut(&pane) else {
+            return;
+        };
         let is_drag_or_release = active_drag && !matches!(event, keys::tui::Mouse::Press(_));
         let Some((column, line)) = (if is_drag_or_release {
             krill_app_core::terminal::cell_at_clamped(&l.painted, l.pane.screen(), position)
@@ -6695,7 +6810,7 @@ impl Shell {
                 self.show(notice.as_ref(), cx);
                 cx.stop_propagation();
             } else if l.pane.scroll(lines as isize) {
-                cx.notify();
+                self.notify_pane(pane, cx);
             }
         }
     }
@@ -6742,7 +6857,7 @@ impl Shell {
             l.selecting = true;
             l.selecting_kind = SelectKind::Char;
             l.selecting_origin = None;
-            cx.notify();
+            self.notify_pane(pane, cx);
             return;
         }
         let (selection, kind) = if modifiers.alt {
@@ -6766,7 +6881,7 @@ impl Shell {
         l.selection_text = None;
         l.selecting = true;
         l.selecting_kind = kind;
-        cx.notify();
+        self.notify_pane(pane, cx);
     }
 
     /// 선택 끌기 중 끝점 이동: 누름 때 정한 단위(글자·단어·줄)를 유지한다(OWE-866).
@@ -6826,7 +6941,7 @@ impl Shell {
             }
         }
         l.selection = Some(sel);
-        cx.notify();
+        self.notify_pane(pane, cx);
     }
 
     /// 선택 끌기를 마친다. 움직이지 않은 클릭이면 선택을 지운다(OWE-866: 단어·줄
@@ -6844,7 +6959,7 @@ impl Shell {
         } else {
             l.snapshot_selection();
         }
-        cx.notify();
+        self.notify_pane(pane, cx);
         true
     }
 
@@ -6881,7 +6996,9 @@ impl Shell {
                     let flipped = this.update(cx, |t, cx| {
                         if let Some((_, hidden)) = &mut t.cursor_blink {
                             *hidden = !*hidden;
-                            cx.notify();
+                            if let Some(pane) = t.layout.focused() {
+                                t.notify_pane(pane, cx);
+                            }
                         }
                     });
                     if flipped.is_err() {
@@ -7712,7 +7829,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (axis, ratio, first, second) = match node {
-            PaneTree::Leaf(id) => return self.render_pane(*id, window, cx),
+            PaneTree::Leaf(id) => {
+                if self.uses_cached_pane_view(*id, cx) {
+                    return self.render_cached_pane(*id, cx);
+                }
+                self.pane_views.remove(id);
+                return self.render_pane(*id, window, cx);
+            }
             PaneTree::Split {
                 axis,
                 ratio,
@@ -7921,7 +8044,7 @@ impl Shell {
             );
             l.pane.scroll_to_offset(target, true);
         }
-        cx.notify();
+        self.notify_pane(id, cx);
     }
 
     fn update_scrollbar_drag(&mut self, pointer_y: Pixels, cx: &mut Context<Self>) {
@@ -7950,7 +8073,7 @@ impl Shell {
             fetched,
         );
         if l.pane.scroll_to_offset(target, true) {
-            cx.notify();
+            self.notify_pane(drag.pane, cx);
         }
     }
 
@@ -7961,7 +8084,7 @@ impl Shell {
         if let Some(l) = self.live.get_mut(&drag.pane) {
             l.pane.finish_scroll_drag();
         }
-        cx.notify();
+        self.notify_pane(drag.pane, cx);
     }
 
     /// OWE-873: 스크롤 중(바닥 위)일 때 터미널 칸 우측에 드래그 가능한 스크롤바와
@@ -8036,7 +8159,7 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(l) = this.live.get_mut(&id) {
                         l.pane.scroll(isize::MIN);
-                        cx.notify();
+                        this.notify_pane(id, cx);
                     }
                 }))
                 .child(krill_app_core::ui::badge(
@@ -8064,6 +8187,10 @@ impl Shell {
         }
         if self.layout.file(id).is_some() {
             return self.render_file_pane(id, window, cx);
+        }
+        #[cfg(test)]
+        {
+            *self.pane_renders.entry(id).or_insert(0) += 1;
         }
         let focused = self.layout.focused() == Some(id);
         let in_card = self.workspace_stage() == pane_frame::WorkspaceStage::CardStage;
@@ -9212,7 +9339,14 @@ fn session_shown(
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "macos")]
+        let _work = krill_app_core::responsiveness::work("shell.render");
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         self.fits.next_frame();
+        self.prune_chat_lists();
         #[cfg(windows)]
         krill_app_core::platform::sync_window(
             window,
@@ -9296,8 +9430,8 @@ impl Render for Shell {
         if self.focus_observed_window != Some(window.window_handle()) {
             self.focus_observed_window = Some(window.window_handle());
             self.focus_subscriptions = vec![
-                cx.on_focus(&self.focus, window, |_, _, cx| cx.notify()),
-                cx.on_blur(&self.focus, window, |_, _, cx| cx.notify()),
+                Self::on_focus_deferred(&self.focus, window, cx, |_, _, _| true),
+                Self::on_blur_deferred(&self.focus, window, cx, |_, _, _| true),
             ];
         }
         if !cx.has_active_drag() {
@@ -9337,8 +9471,12 @@ impl Render for Shell {
             height: pixel(cell.height),
         });
         if self.cell_pixels != cell {
+            let had_prev = self.cell_pixels.is_some();
             self.cell_pixels = cell;
             self.push_appearance(cx);
+            if had_prev {
+                Self::defer_notify(cx);
+            }
         }
         if self.activation.is_none() {
             self.activation = Some(cx.observe_window_activation(window, |this, window, cx| {
@@ -9439,20 +9577,8 @@ impl Render for Shell {
         );
         // Orca's bot page: a chat in a bot's folder gets the bot's own right sidebar,
         // and a group chat page gets the merged BotGroupItemsPanel.
-        let group_page = self.focused_bot_group().cloned();
-        let bot_page = if group_page.is_none() {
-            self.focused_bot().cloned()
-        } else {
-            None
-        };
-        self.sync_bot_files_chrome(bot_page.is_some(), cx);
-        let panel_body = if let Some(group) = group_page.filter(|_| show_panel) {
-            self.render_bot_group_panel(&group, panel_width, window, cx)
-        } else if let Some(bot) = bot_page.filter(|_| show_panel) {
-            self.render_bot_panel(&bot, panel_width, window, cx)
-        } else {
-            self.diff.clone().into_any_element()
-        };
+        let is_bot_page = self.focused_bot_group().is_none() && self.focused_bot().is_some();
+        self.sync_bot_files_chrome(is_bot_page, cx);
         let p = krill_app_core::ui::palette(cx);
         let (sidebar_bg, bg, fg) = (p.sidebar, p.background, p.foreground);
         let shell_bg = if translucent {
@@ -9695,13 +9821,15 @@ impl Render for Shell {
                         .then(|| this.target_for_pane(pane).zip(l.pane.session()))
                         .flatten()
                 });
-                if let Some(l) = this.focused_live() {
+                if let Some(pane) = this.layout.focused()
+                    && let Some(l) = this.live.get_mut(&pane)
+                {
                     // OWE-873 / OWE-873b: 받아 둔 스크롤백·선택·검색 하이라이트를 먼저 버리고 바닥에 고정하며,
                     // 데몬이 FEAT_CLEAR_SCROLLBACK을 협상했으면 핫·콜드 스크롤백도 비운 뒤 셸에 화면 지우기를 요청한다.
                     l.clear_selection();
                     l.pane.clear_search();
                     l.pane.clear_scrollback();
-                    cx.notify();
+                    this.notify_pane(pane, cx);
                 }
                 if let Some((target, session)) = unlinked_session {
                     cx.background_executor()
@@ -9797,11 +9925,13 @@ impl Render for Shell {
                         this.scroll_chat_overlay_home(cx);
                         return;
                     }
-                    if let Some(live) = this.focused_live() {
+                    if let Some(pane) = this.layout.focused()
+                        && let Some(live) = this.live.get_mut(&pane)
+                    {
                         live.clear_selection();
                         live.pane.scroll_top();
+                        this.notify_pane(pane, cx);
                     }
-                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ScrollBottom, _, cx| {
@@ -10251,11 +10381,24 @@ impl Render for Shell {
                                 .flex()
                                 .flex_col()
                                 .bg(sidebar_bg)
-                                .child(div().flex_1().min_h_0().child(panel_body)),
+                                .child(
+                                    div().flex_1().min_h_0().child(
+                                        self.right_panel_view
+                                            .clone()
+                                            .cached(gpui::StyleRefinement::default().size_full()),
+                                    ),
+                                ),
                         )
                     }),
             )
-            .child(self.render_status_bar(window, cx))
+            .child(
+                self.status_bar_view.clone().cached(
+                    gpui::StyleRefinement::default()
+                        .w_full()
+                        .h(krill_app_core::ui::STATUS_BAR_HEIGHT)
+                        .flex_none(),
+                ),
+            )
             .children(self.modal.clone().map(|modal| {
                 use krill_app_core::i18n::catalog;
                 // Import is Orca's small dialog, not the Bots page.
@@ -10955,6 +11098,7 @@ impl Shell {
             Now::get(),
         );
         self.drain_paste_queue(cx);
+        self.notify_pane(pane, cx);
         cx.notify();
     }
 }
@@ -11077,11 +11221,14 @@ impl EntityInputHandler for Shell {
         if new_text.is_empty() && self.focused_live().is_none() {
             return;
         }
-        let Some(l) = self.ensure_focused_input_live() else {
+        let Some(pane) = self.layout.focused() else {
+            return;
+        };
+        let Some(l) = self.ensure_input_live(pane) else {
             return;
         };
         l.ime.set_marked(new_text, new_selected_range);
-        cx.notify();
+        self.notify_pane(pane, cx);
     }
 
     fn bounds_for_range(
@@ -11344,3 +11491,6 @@ mod sidebar_scroll_tests;
 
 #[cfg(all(test, unix))]
 mod history_tests;
+
+#[cfg(all(test, unix))]
+mod render_boundary_tests;
