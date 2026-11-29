@@ -1203,6 +1203,7 @@ drafts.set(sessionId, input.value);
 saveDrafts();
 sizeInput();
 closeSuggestions();
+syncWorkingControls();
 input.focus?.();
 return true;
 }
@@ -2338,6 +2339,7 @@ input.value
 : drafts.delete(sessionId);
 saveDrafts();
 sizeInput();
+syncWorkingControls();
 chooseModel();
 }
 async function chooseModel() {
