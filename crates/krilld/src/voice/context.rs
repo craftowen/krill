@@ -68,6 +68,16 @@ impl TargetEntry {
         }
     }
 
+    fn update_cwd(&mut self, cwd: Option<PathBuf>) {
+        if let Some(dir) = cwd
+            && self.cwd.as_ref() != Some(&dir)
+        {
+            self.cwd = Some(dir);
+            self.git_vocab.clear();
+            self.git_refreshed_at = None;
+        }
+    }
+
     fn rebuild_derived(&mut self) {
         self.surrounding = format_surrounding(&self.turns);
         let mut vocab = Vec::new();
@@ -177,9 +187,7 @@ impl ContextCache {
         evict_if_full(&mut guard, &key);
         let entry = guard.entry(key).or_insert_with(|| TargetEntry::new(now));
         entry.last_touched = now;
-        if let Some(dir) = cwd {
-            entry.cwd = Some(dir);
-        }
+        entry.update_cwd(cwd);
         if !cleaned.is_empty() {
             let duplicate = entry
                 .turns
@@ -218,9 +226,7 @@ impl ContextCache {
         evict_if_full(&mut guard, &key);
         let entry = guard.entry(key).or_insert_with(|| TargetEntry::new(now));
         entry.last_touched = now;
-        if let Some(dir) = cwd {
-            entry.cwd = Some(dir);
-        }
+        entry.update_cwd(cwd);
         entry.turns.clear();
         let start = turns.len().saturating_sub(MAX_STORED_TURNS);
         for (role, text) in turns.iter().skip(start) {
@@ -232,13 +238,48 @@ impl ContextCache {
         entry.rebuild_derived();
     }
 
-    /// 대상의 `cwd`를 갱신하고, Git 캐시 TTL(>= 20초)이 지났으면 백그라운드 스레드에서 브랜치·변경 파일을 읽는다.
+    /// 대상의 `cwd`를 갱신하고, Git 캐시 TTL(>= 60초)이 지났으면 백그라운드 스레드에서 브랜치·변경 파일을 읽는다.
     pub fn schedule_git_refresh(
         self: &Arc<Self>,
         kind: VoiceTargetKind,
         id: &str,
         cwd: Option<PathBuf>,
     ) {
+        self.schedule_git_refresh_with(kind, id, cwd, collect_git_vocab);
+    }
+
+    pub(super) fn schedule_git_refresh_with<F>(
+        self: &Arc<Self>,
+        kind: VoiceTargetKind,
+        id: &str,
+        cwd: Option<PathBuf>,
+        collector: F,
+    ) where
+        F: Fn(&Path) -> Vec<String> + Send + 'static,
+    {
+        const MAX_CWD_RESCANS: usize = 4;
+
+        struct RefreshGuard {
+            cache: Arc<ContextCache>,
+            key: ContextKey,
+            armed: bool,
+        }
+
+        impl Drop for RefreshGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut guard = self
+                        .cache
+                        .entries
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = guard.get_mut(&self.key) {
+                        entry.git_refreshing = false;
+                    }
+                }
+            }
+        }
+
         let key = ContextKey {
             kind,
             id: id.trim().to_owned(),
@@ -257,12 +298,7 @@ impl ContextCache {
                 .entry(key.clone())
                 .or_insert_with(|| TargetEntry::new(now));
             entry.last_touched = now;
-            if let Some(dir) = cwd
-                && entry.cwd.as_ref() != Some(&dir)
-            {
-                entry.cwd = Some(dir);
-                entry.git_refreshed_at = None;
-            }
+            entry.update_cwd(cwd);
             let stale = entry
                 .git_refreshed_at
                 .is_none_or(|t| now.duration_since(t) >= GIT_REFRESH_TTL);
@@ -278,26 +314,65 @@ impl ContextCache {
             }
         };
 
-        let Some(dir) = dir_to_scan else {
+        let Some(mut dir) = dir_to_scan else {
             return;
         };
         let cache = Arc::clone(self);
-        thread::Builder::new()
+        let key_for_spawn = key.clone();
+        let spawn_result = thread::Builder::new()
             .name("krill-voice-git".to_owned())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let vocab = collect_git_vocab(&dir);
+                let mut reset_guard = RefreshGuard {
+                    cache: Arc::clone(&cache),
+                    key: key_for_spawn.clone(),
+                    armed: true,
+                };
+                for _ in 0..MAX_CWD_RESCANS {
+                    let vocab = collector(&dir);
+                    let mut guard = cache
+                        .entries
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(entry) = guard.get_mut(&key_for_spawn) else {
+                        reset_guard.armed = false;
+                        return;
+                    };
+                    if entry.cwd.as_deref() == Some(dir.as_path()) {
+                        entry.git_vocab = vocab;
+                        entry.git_refreshed_at = Some(Instant::now());
+                        entry.git_refreshing = false;
+                        reset_guard.armed = false;
+                        return;
+                    }
+                    // Target cwd changed while scan was in flight: discard stale vocab and
+                    // rescan the latest cwd if present (up to MAX_CWD_RESCANS).
+                    if let Some(next_dir) = entry.cwd.clone() {
+                        dir = next_dir;
+                    } else {
+                        entry.git_refreshing = false;
+                        reset_guard.armed = false;
+                        return;
+                    }
+                }
                 let mut guard = cache
                     .entries
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(entry) = guard.get_mut(&key) {
-                    entry.git_vocab = vocab;
-                    entry.git_refreshed_at = Some(Instant::now());
+                if let Some(entry) = guard.get_mut(&key_for_spawn) {
                     entry.git_refreshing = false;
                 }
-            })
-            .ok();
+                reset_guard.armed = false;
+            });
+        if spawn_result.is_err() {
+            let mut guard = self
+                .entries
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.git_refreshing = false;
+            }
+        }
     }
 }
 
