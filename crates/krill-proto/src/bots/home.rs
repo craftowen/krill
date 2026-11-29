@@ -702,6 +702,38 @@ pub fn strip_launch_preamble(text: &str) -> Option<&str> {
     Some(rest.strip_prefix("\n\n---\n\n").unwrap_or(rest).trim())
 }
 
+/// Returns `true` when `text` ends with [`BOT_QUIET_MARKER`] (`[[KRILL_QUIET]]`),
+/// ignoring trailing whitespace.
+#[must_use]
+pub fn is_quiet_reply(text: &str) -> bool {
+    text.trim_end().ends_with(BOT_QUIET_MARKER)
+}
+
+/// Strips trailing [`BOT_QUIET_MARKER`] sentinel(s) from a bot reply, mirroring
+/// [`strip_launch_preamble`].
+///
+/// - Returns `None` when `text.trim_end()` does not end with [`BOT_QUIET_MARKER`]
+///   (never altering mid-sentence or backtick-wrapped mentions like `` `[[KRILL_QUIET]]` ``).
+/// - Returns `Some("")` when nothing remains after stripping (pure quiet marker).
+/// - Returns `Some(cleaned)` with trailing whitespace/newlines around the marker removed
+///   when prose precedes it.
+#[must_use]
+pub fn strip_quiet_marker(text: &str) -> Option<&str> {
+    let mut rest = text.trim_end().strip_suffix(BOT_QUIET_MARKER)?;
+    loop {
+        rest = rest.trim_end();
+        match rest.strip_suffix(BOT_QUIET_MARKER) {
+            Some(next) => rest = next,
+            None => break,
+        }
+    }
+    if rest.trim().is_empty() {
+        Some("")
+    } else {
+        Some(rest)
+    }
+}
+
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;

@@ -192,6 +192,24 @@ pub(in crate::shell) fn session_belongs_to_group(
     label.ends_with(&legacy) || (label.contains(&prefix) && label.ends_with(')'))
 }
 
+fn live_preview_from_items(items: &[ChatItem]) -> Option<String> {
+    items.iter().rev().find_map(|i| {
+        let text = if i.kind == ChatItemKind::Assistant {
+            krill_proto::bots::strip_quiet_marker(&i.text).unwrap_or(&i.text)
+        } else {
+            &i.text
+        };
+        if text.trim().is_empty() {
+            return None;
+        }
+        if i.title.is_empty() {
+            Some(text.to_owned())
+        } else {
+            Some(format!("{}: {text}", i.title))
+        }
+    })
+}
+
 fn latest_unread_bot_message_ms(summary: &krill_proto::bots::BotGroupSummary) -> Option<u64> {
     let msg = summary.latest_message.as_ref()?;
     let body = msg.body.trim();
@@ -1334,10 +1352,8 @@ impl Shell {
                             .as_ref()
                             .and_then(|r| r.active_turns.last())
                             .and_then(|t| state.member_items.get(&t.session_id))
-                            .and_then(|items| {
-                                items.iter().rev().find(|i| !i.text.trim().is_empty())
-                            })
-                            .map_or(0, |i| i.title.len() + i.text.len());
+                            .and_then(|items| live_preview_from_items(items))
+                            .map_or(0, |s| s.len());
                         let next_tail_sig = next_tail_msg
                             .map(|m| (m.message_id.clone(), m.body.len(), live_preview_len));
                         if is_focused && let Some(m) = next_tail_msg {
@@ -2753,19 +2769,7 @@ impl Shell {
                 let live_preview = turn.and_then(|t| {
                     member_items_map
                         .and_then(|m| m.get(&t.session_id))
-                        .and_then(|items| {
-                            items
-                                .iter()
-                                .rev()
-                                .find(|i| !i.text.trim().is_empty())
-                                .map(|i| {
-                                    if i.title.is_empty() {
-                                        i.text.clone()
-                                    } else {
-                                        format!("{}: {}", i.title, i.text)
-                                    }
-                                })
-                        })
+                        .and_then(|items| live_preview_from_items(items))
                 });
                 let expanded = expanded_turns.contains(&msg.message_id);
                 list = list.child(self.render_bot_turn(
@@ -4612,5 +4616,62 @@ mod tests {
         assert_eq!(preserve.reconcile(0.0, 860.0), Some(-240.0));
         assert!(!preserve.is_active());
         assert!(!preserve.take_reconcile_frame());
+    }
+
+    #[test]
+    fn live_preview_hides_pure_quiet_marker_and_strips_trailing_marker() {
+        let make = |kind: ChatItemKind, title: &str, text: &str| ChatItem {
+            kind,
+            title: title.into(),
+            text: text.into(),
+            ..Default::default()
+        };
+
+        // Pure [[KRILL_QUIET]] alone must never flash as a live preview.
+        assert_eq!(
+            live_preview_from_items(&[make(ChatItemKind::Assistant, "", "[[KRILL_QUIET]]")]),
+            None
+        );
+        assert_eq!(
+            live_preview_from_items(&[make(
+                ChatItemKind::Assistant,
+                "Reply",
+                "  \n[[KRILL_QUIET]]\n[[KRILL_QUIET]]  "
+            )]),
+            None
+        );
+
+        // Pure quiet after a tool/earlier message falls back to the earlier visible item.
+        assert_eq!(
+            live_preview_from_items(&[
+                make(ChatItemKind::ToolCall, "Read", "Cargo.toml"),
+                make(ChatItemKind::Assistant, "", "[[KRILL_QUIET]]"),
+            ]),
+            Some("Read: Cargo.toml".to_owned())
+        );
+
+        // Prose + trailing quiet strips the marker.
+        assert_eq!(
+            live_preview_from_items(&[make(
+                ChatItemKind::Assistant,
+                "",
+                "Checked inbox, nothing urgent.\n[[KRILL_QUIET]]"
+            )]),
+            Some("Checked inbox, nothing urgent.".to_owned())
+        );
+
+        // Mid-sentence backtick mention and user prompts stay untouched.
+        assert_eq!(
+            live_preview_from_items(&[make(
+                ChatItemKind::Assistant,
+                "",
+                "Use `[[KRILL_QUIET]]` when silent."
+            )]),
+            Some("Use `[[KRILL_QUIET]]` when silent.".to_owned())
+        );
+        assert_eq!(
+            live_preview_from_items(&[make(ChatItemKind::User, "", "Explain [[KRILL_QUIET]]")]),
+            Some("Explain [[KRILL_QUIET]]".to_owned())
+        );
     }
 }

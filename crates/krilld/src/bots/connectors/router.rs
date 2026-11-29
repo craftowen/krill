@@ -21,8 +21,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use krill_proto::SessionId;
 use krill_proto::bots::{
-    BOT_QUIET_MARKER, BotAccessRequest, BotConfig, BotErrorCategory, BotId,
-    ExternalConversationLink, ExternalSource,
+    BotAccessRequest, BotConfig, BotErrorCategory, BotId, ExternalConversationLink, ExternalSource,
+    is_quiet_reply,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1168,7 +1168,7 @@ impl ConversationRouter {
         let key = (bot_id.clone(), session_id);
         let raw_text = final_reply
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.trim_end().ends_with(BOT_QUIET_MARKER));
+            .filter(|s| !s.is_empty() && !is_quiet_reply(s));
 
         let active_plan = {
             let mut turns = lock(&self.active_turns);

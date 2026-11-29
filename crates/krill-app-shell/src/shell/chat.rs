@@ -2795,12 +2795,7 @@ impl Shell {
         chat.last_poll = None;
         let old_voice = super::voice::VoiceComposerTarget::Chat(old_key);
         let new_voice = super::voice::VoiceComposerTarget::Chat(new_key);
-        if let Some(dictated) = self.voice.last_dictated.remove(&old_voice) {
-            self.voice
-                .last_dictated
-                .entry(new_voice)
-                .or_insert(dictated);
-        }
+        self.voice.rebind_target(&old_voice, &new_voice);
     }
 
     /// An in-flight prompt send is left to finish.
@@ -3828,8 +3823,15 @@ impl Shell {
                     }
                 }
             }
+            let first_visible_abs = snap
+                .items
+                .iter()
+                .position(|item| !is_hidden_quiet_assistant_item(item))
+                .map(|rel| old_end_abs.saturating_add(rel));
             if !initial_bind && !reset && is_scrolled_up {
-                log.unread_from.get_or_insert(old_end_abs);
+                if let Some(first_abs) = first_visible_abs {
+                    log.unread_from.get_or_insert(first_abs);
+                }
             } else if has_list_following {
                 log.unread_from = None;
             }
@@ -6133,16 +6135,10 @@ impl Shell {
         let key = (self.layout.host(pane).clone(), session);
         let selected = gpui_component::TextSelection::selected_text(window, cx);
         let fallback = if selected.trim().is_empty() {
-            self.chat.logs.get(&key).and_then(|log| {
-                log.items
-                    .iter()
-                    .rev()
-                    .find(|item| {
-                        matches!(item.kind, ChatItemKind::User | ChatItemKind::Assistant)
-                            && !item.text.trim().is_empty()
-                    })
-                    .map(|item| item.text.clone())
-            })
+            self.chat
+                .logs
+                .get(&key)
+                .and_then(|log| quote_fallback_text(&log.items))
         } else {
             Some(selected)
         };
@@ -8178,6 +8174,25 @@ impl Shell {
             cx.notify();
         }
     }
+}
+
+fn is_hidden_quiet_assistant_item(item: &ChatItem) -> bool {
+    item.kind == ChatItemKind::Assistant
+        && krill_proto::bots::strip_quiet_marker(&item.text) == Some("")
+}
+
+fn quote_fallback_text(items: &[Arc<ChatItem>]) -> Option<String> {
+    items.iter().rev().find_map(|item| match item.kind {
+        ChatItemKind::User => {
+            let text = krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
+            (!text.trim().is_empty()).then(|| text.to_owned())
+        }
+        ChatItemKind::Assistant => {
+            let text = krill_proto::bots::strip_quiet_marker(&item.text).unwrap_or(&item.text);
+            (!text.trim().is_empty()).then(|| text.to_owned())
+        }
+        _ => None,
+    })
 }
 
 fn display_row_matches_query(row: &work_run::DisplayRow, query_lower: &str) -> bool {
