@@ -1593,21 +1593,49 @@ fn bot_chat_folds_settled_turns_behind_their_answer() {
                     folds,
                     expanded,
                     ..
-                } => format!("bar:{worked_secs}:{folds}:{expanded}"),
+                } => match worked_secs {
+                    Some(secs) => format!("bar:{secs}:{folds}:{expanded}"),
+                    None => format!("bar:live:{folds}:{expanded}"),
+                },
                 _ => "other".into(),
             })
             .collect()
     };
     let live = work_run::TurnFold {
         live: true,
+        fold_settled: true,
         expanded: std::collections::BTreeSet::default(),
     };
     assert_eq!(
         shape(&live),
-        ["fix it", "bar:16:true:false", "fixed", "thanks", "run"]
+        [
+            "fix it",
+            "bar:16:true:false",
+            "fixed",
+            "thanks",
+            "bar:live:false:false",
+            "run"
+        ]
+    );
+    let non_bot_live = work_run::TurnFold {
+        live: true,
+        fold_settled: false,
+        expanded: std::collections::BTreeSet::default(),
+    };
+    assert_eq!(
+        shape(&non_bot_live),
+        [
+            "fix it",
+            "run",
+            "fixed",
+            "thanks",
+            "bar:live:false:false",
+            "run"
+        ]
     );
     let opened = work_run::TurnFold {
         live: false,
+        fold_settled: true,
         expanded: [0].into_iter().collect(),
     };
     assert_eq!(
@@ -2793,6 +2821,101 @@ fn noop_chat_poll_reports_no_change(cx: &mut TestAppContext) {
             "unchanged idle poll with empty items must not trigger redundant cx.notify()"
         );
     });
+}
+
+#[test]
+fn live_activity_follows_orca_priority_stopping_tool_thinking_working() {
+    let user_only = work_run::DisplayFeed::project(
+        0,
+        &[Arc::new(ChatItem {
+            kind: ChatItemKind::User,
+            text: "fix pipito".into(),
+            ..Default::default()
+        })],
+    );
+    let act = work_run::describe_live_activity(&user_only, false);
+    assert_eq!(act.label, ctext::STATE_WORKING_LIVE.get());
+    assert_eq!(act.reasoning, None);
+
+    let stopping = work_run::describe_live_activity(&user_only, true);
+    assert_eq!(stopping.label, ctext::STOPPING.get());
+    assert_eq!(stopping.reasoning, None);
+
+    let running_tool = work_run::DisplayFeed::project(
+        0,
+        &[
+            Arc::new(ChatItem {
+                kind: ChatItemKind::User,
+                text: "fix pipito".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::ToolCall,
+                tool_id: "t1".into(),
+                tool_name: "run_command".into(),
+                title: "cargo test".into(),
+                ..Default::default()
+            }),
+        ],
+    );
+    let act = work_run::describe_live_activity(&running_tool, false);
+    assert!(
+        act.label.contains("cargo test"),
+        "expected running tool detail, got {:?}",
+        act.label
+    );
+    assert_eq!(act.reasoning, None);
+
+    let between_steps = work_run::DisplayFeed::project(
+        0,
+        &[
+            Arc::new(ChatItem {
+                kind: ChatItemKind::User,
+                text: "fix pipito".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Reasoning,
+                text: "Checking status.rs PostInvocation mapping".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::ToolCall,
+                tool_id: "t1".into(),
+                tool_name: "read_file".into(),
+                file_path: "crates/krilld/src/status.rs".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::ToolResult,
+                tool_id: "t1".into(),
+                text: "ok".into(),
+                ..Default::default()
+            }),
+        ],
+    );
+    let act = work_run::describe_live_activity(&between_steps, false);
+    assert_eq!(act.label, ctext::STATE_THINKING.get());
+    assert_eq!(
+        act.reasoning,
+        Some((1, "Checking status.rs PostInvocation mapping".into()))
+    );
+
+    let mut timing = work_run::WorkRunTimingState::default();
+    let t0 = std::time::Instant::now();
+    timing.sync(&user_only, krill_proto::control::AgentState::Working, t0);
+    assert!(timing.is_active());
+    assert_eq!(
+        timing.turn_elapsed_secs(t0 + Duration::from_secs(14)),
+        Some(14)
+    );
+    timing.sync(
+        &user_only,
+        krill_proto::control::AgentState::Done,
+        t0 + Duration::from_secs(15),
+    );
+    assert!(!timing.is_active());
+    assert_eq!(timing.turn_elapsed_secs(t0 + Duration::from_secs(16)), None);
 }
 
 #[test]

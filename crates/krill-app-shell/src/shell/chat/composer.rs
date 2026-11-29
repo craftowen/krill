@@ -2194,7 +2194,11 @@ impl Shell {
                     .w_full()
                     .min_w_0()
                     .accessibility_id("chat-composer-input")
-                    .aria_label(ctext::PROMPT_PLACEHOLDER.get()),
+                    .aria_label(if stop_cooling_down {
+                        ctext::SEND_AFTER_STOP.get()
+                    } else {
+                        ctext::PROMPT_PLACEHOLDER.get()
+                    }),
             )
             .child(
                 div()
@@ -2479,42 +2483,34 @@ impl Shell {
                                         .p_0()
                                         .rounded(px(999.))
                                         .disabled(cooling_down)
-                                        .on_click(
-                                            cx.listener(
-                                                move |this, event: &gpui::ClickEvent, _, cx| {
-                                                    if event.click_count() > 1 {
-                                                        return;
-                                                    }
-                                                    // Orca `#47784`: clicking Stop focuses this chat pane.
-                                                    if this.layout.focused() != Some(pane) {
-                                                        this.change(false, cx, |l| l.focus(pane));
-                                                    }
-                                                    this.interrupt_chat_turn(&key, cx);
-                                                },
-                                            ),
-                                        )
+                                        .on_click(cx.listener(
+                                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                                if event.click_count() > 1 {
+                                                    return;
+                                                }
+                                                // Orca `#47784`: clicking Stop focuses this chat pane.
+                                                if this.layout.focused() != Some(pane) {
+                                                    this.change(false, cx, |l| l.focus(pane));
+                                                }
+                                                this.interrupt_chat_turn(&key, cx);
+                                            },
+                                        ))
+                                        .into_any_element()
                                     }
-                                    super::ComposerPrimaryAction::Sending => {
-                                        Button::new(SharedString::from(format!(
+                                    super::ComposerPrimaryAction::Sending => div()
+                                        .id(SharedString::from(format!(
                                             "desktop-chat-send-{}",
                                             pane.get()
                                         )))
                                         .debug_selector(|| "desktop-chat-send".into())
-                                        .icon(Icon::new(IconName::ArrowUp).size(px(ui::ICON_MD)))
-                                        .tooltip(ctext::SEND.get())
-                                        .custom(
-                                            ButtonCustomVariant::new(cx)
-                                                .color(palette.foreground.opacity(0.4))
-                                                .foreground(palette.background)
-                                                .hover(palette.foreground.opacity(0.4))
-                                                .active(palette.foreground.opacity(0.4)),
-                                        )
-                                        .w(px(28.))
-                                        .h(px(28.))
-                                        .p_0()
+                                        .size(px(28.))
                                         .rounded(px(999.))
-                                        .disabled(true)
-                                    }
+                                        .bg(palette.foreground.opacity(0.4))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(ui::status::working_spinner(14., palette.background))
+                                        .into_any_element(),
                                     super::ComposerPrimaryAction::Send { enabled } => {
                                         let bg = if enabled {
                                             palette.foreground
@@ -2554,6 +2550,7 @@ impl Shell {
                                                 );
                                             },
                                         ))
+                                        .into_any_element()
                                     }
                                 }
                             })),

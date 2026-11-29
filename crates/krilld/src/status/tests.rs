@@ -203,6 +203,7 @@ fn agy_sequence_snapshot() {
             r#"{"hook_event_name":"PostToolUse","toolCall":{"name":"ask_question"}}"#,
         ),
         ev(9, r#"{"hook_event_name":"PostInvocation"}"#),
+        ev(10, r#"{"hook_event_name":"Stop","fullyIdle":true}"#),
     ];
     let st = Statuses::open(None);
     assert_eq!(
@@ -215,7 +216,8 @@ fn agy_sequence_snapshot() {
 {"hook_event_name":"PreToolUse","toolCall":{"name":"ask_question"}} => Waiting/Some(Hook)/High since=60 applied
 {"hook_event_name":"Stop","fullyIdle":false} => Waiting/Some(Hook)/High since=60 ignored
 {"hook_event_name":"PostToolUse","toolCall":{"name":"ask_question"}} => Working/Some(Hook)/High since=80 applied
-{"hook_event_name":"PostInvocation"} => Done/Some(Hook)/High since=90 applied
+{"hook_event_name":"PostInvocation"} => Working/Some(Hook)/High since=80 applied
+{"hook_event_name":"Stop","fullyIdle":true} => Done/Some(Hook)/High since=100 applied
 "#
     );
     assert_eq!(st.get(S1).agent, "agy");
