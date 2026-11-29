@@ -1176,3 +1176,55 @@ fn jump_see_more_expands_beyond_visible_rows_for_chats_and_worktrees(cx: &mut Te
         );
     });
 }
+
+#[test]
+fn jump_row_shortcut_uses_platform_modifier_and_label() {
+    assert_eq!(super::row_shortcut_label_for(0, true), "⌘1");
+    assert_eq!(super::row_shortcut_label_for(8, true), "⌘9");
+    assert_eq!(super::row_shortcut_label_for(0, false), "Ctrl+1");
+    assert_eq!(super::row_shortcut_label_for(8, false), "Ctrl+9");
+
+    let cmd_3 = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            platform: true,
+            ..gpui::Modifiers::default()
+        },
+        key: "3".into(),
+        key_char: None,
+    };
+    let ctrl_3 = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            control: true,
+            ..gpui::Modifiers::default()
+        },
+        key: "3".into(),
+        key_char: None,
+    };
+    let ctrl_shift_3 = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..gpui::Modifiers::default()
+        },
+        key: "3".into(),
+        key_char: None,
+    };
+    let ctrl_0 = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            control: true,
+            ..gpui::Modifiers::default()
+        },
+        key: "0".into(),
+        key_char: None,
+    };
+
+    // macOS accepts Cmd+1..9 and rejects Ctrl+1..9.
+    assert_eq!(super::row_shortcut_index_for(&cmd_3, true), Some(2));
+    assert_eq!(super::row_shortcut_index_for(&ctrl_3, true), None);
+
+    // Windows/Linux accepts Ctrl+1..9 and rejects Win/Super+1..9, Shift combos, and 0.
+    assert_eq!(super::row_shortcut_index_for(&ctrl_3, false), Some(2));
+    assert_eq!(super::row_shortcut_index_for(&cmd_3, false), None);
+    assert_eq!(super::row_shortcut_index_for(&ctrl_shift_3, false), None);
+    assert_eq!(super::row_shortcut_index_for(&ctrl_0, false), None);
+}

@@ -508,7 +508,7 @@ pub(crate) fn normalize_search_chars(text: &str) -> Vec<char> {
     out
 }
 
-pub(crate) fn normalize_search_str(text: &str) -> String {
+pub fn normalize_search_str(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     push_normalized_chars(text, |ch| out.push(ch));
     out
@@ -1755,8 +1755,33 @@ fn render_location_chip(
     )
 }
 
+fn row_shortcut_label_for(index: usize, is_macos: bool) -> String {
+    if is_macos {
+        format!("⌘{}", index + 1)
+    } else {
+        format!("Ctrl+{}", index + 1)
+    }
+}
+
+fn row_shortcut_index_for(keystroke: &gpui::Keystroke, is_macos: bool) -> Option<usize> {
+    let m = keystroke.modifiers;
+    let primary_only = if is_macos {
+        m.platform && !m.control
+    } else {
+        m.control && !m.platform
+    };
+    if !primary_only || m.alt || m.shift || m.function {
+        return None;
+    }
+    let digit = keystroke.key.parse::<usize>().ok()?;
+    (1..=9).contains(&digit).then(|| digit - 1)
+}
+
 fn render_shortcut_combo(index: usize, pal: &crate::ui::Palette) -> gpui::Div {
-    crate::ui::keycap(pal, format!("⌘{}", index + 1))
+    crate::ui::keycap(
+        pal,
+        row_shortcut_label_for(index, cfg!(target_os = "macos")),
+    )
 }
 
 fn render_sliders_glyph(color: Hsla) -> gpui::Div {
@@ -2902,14 +2927,7 @@ impl Render for Palette {
                 }
             })
             .on_key_down(move |e: &KeyDownEvent, _, cx| {
-                if e.keystroke.modifiers.platform
-                    && !e.keystroke.modifiers.alt
-                    && !e.keystroke.modifiers.control
-                    && !e.keystroke.modifiers.shift
-                    && let Ok(digit) = e.keystroke.key.parse::<usize>()
-                    && (1..=9).contains(&digit)
-                {
-                    let idx = digit - 1;
+                if let Some(idx) = row_shortcut_index_for(&e.keystroke, cfg!(target_os = "macos")) {
                     entity.update(cx, |p, cx| {
                         if p.jump_to_row(idx, cx) {
                             cx.stop_propagation();
