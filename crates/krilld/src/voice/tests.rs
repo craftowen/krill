@@ -653,3 +653,169 @@ fn voice_git_vocab_reads_head_and_status_and_skips_auto_refresh_without_pipito()
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn voice_git_refresh_invalidates_on_turn_cwd_change_discards_stale_and_recovers_from_panic() {
+    use std::sync::mpsc;
+
+    let cache = Arc::new(ContextCache::new());
+    let repo_a = PathBuf::from("/tmp/voice-repo-a");
+    let repo_b = PathBuf::from("/tmp/voice-repo-b");
+    let repo_c = PathBuf::from("/tmp/voice-repo-c");
+
+    // 1. Seed initial git vocab for repo_a.
+    let (done_a_tx, done_a_rx) = mpsc::channel();
+    cache.schedule_git_refresh_with(
+        VoiceTargetKind::Session,
+        "s-1",
+        Some(repo_a.clone()),
+        move |dir| {
+            let token = format!("tok-{}", dir.file_name().unwrap().to_string_lossy());
+            done_a_tx.send(()).ok();
+            vec![token]
+        },
+    );
+    done_a_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial scan should complete");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = cache.snapshot(Some(VoiceTargetKind::Session), Some("s-1"));
+        if snap.session_vocab.iter().any(|v| v == "tok-voice-repo-a") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for repo_a vocab"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // 2. push_turn changing cwd to repo_b (as observe_prompt does) must invalidate
+    //    git_refreshed_at and clear stale repo_a vocab so the subsequent schedule_git_refresh
+    //    actually scans repo_b instead of skipping for 60s.
+    cache.push_turn(
+        VoiceTargetKind::Session,
+        "s-1",
+        "user",
+        "switch repo",
+        Some(repo_b.clone()),
+    );
+    let snap_after_push = cache.snapshot(Some(VoiceTargetKind::Session), Some("s-1"));
+    assert!(
+        !snap_after_push
+            .session_vocab
+            .iter()
+            .any(|v| v == "tok-voice-repo-a"),
+        "stale git vocab from repo_a must be cleared when cwd changes"
+    );
+
+    let (started_b_tx, started_b_rx) = mpsc::channel();
+    let (release_b_tx, release_b_rx) = mpsc::channel();
+    let release_b_rx = std::sync::Mutex::new(release_b_rx);
+    let repo_b_check = repo_b.clone();
+    cache.schedule_git_refresh_with(
+        VoiceTargetKind::Session,
+        "s-1",
+        Some(repo_b.clone()),
+        move |dir| {
+            if dir == repo_b_check {
+                started_b_tx.send(()).ok();
+                release_b_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .ok();
+            }
+            vec![format!(
+                "tok-{}",
+                dir.file_name().unwrap().to_string_lossy()
+            )]
+        },
+    );
+    started_b_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("repo_b scan must start after push_turn cwd change");
+
+    // 3. While repo_b scan is in flight, cwd changes to repo_c via replace_turns.
+    //    The late repo_b completion must NOT poison cache with tok-voice-repo-b;
+    //    instead the worker must discard it and scan repo_c.
+    cache.replace_turns(
+        VoiceTargetKind::Session,
+        "s-1",
+        &[("user".to_owned(), "moved to c".to_owned())],
+        Some(repo_c.clone()),
+    );
+    release_b_tx.send(()).ok();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = cache.snapshot(Some(VoiceTargetKind::Session), Some("s-1"));
+        if snap.session_vocab.iter().any(|v| v == "tok-voice-repo-c") {
+            assert!(
+                !snap.session_vocab.iter().any(|v| v == "tok-voice-repo-b"),
+                "stale repo_b vocab must not overwrite repo_c: {:?}",
+                snap.session_vocab
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for repo_c vocab"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // 4. If a background scan panics, git_refreshing must be reset via Drop guard
+    //    so subsequent refreshes are never permanently wedged.
+    let (panic_started_tx, panic_started_rx) = mpsc::channel();
+    let repo_d = PathBuf::from("/tmp/voice-repo-d");
+    cache.schedule_git_refresh_with(
+        VoiceTargetKind::Session,
+        "s-1",
+        Some(repo_d.clone()),
+        move |_| {
+            panic_started_tx.send(()).ok();
+            panic!("simulated git collector failure");
+        },
+    );
+    panic_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("panicking scan should run");
+
+    let (recovered_tx, recovered_rx) = mpsc::channel();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut triggered = false;
+    while Instant::now() < deadline {
+        let tx = recovered_tx.clone();
+        cache.schedule_git_refresh_with(
+            VoiceTargetKind::Session,
+            "s-1",
+            Some(repo_d.clone()),
+            move |_| {
+                tx.send(()).ok();
+                vec!["tok-recovered".to_owned()]
+            },
+        );
+        if recovered_rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+            triggered = true;
+            break;
+        }
+    }
+    assert!(
+        triggered,
+        "git_refreshing must recover after collector panic"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = cache.snapshot(Some(VoiceTargetKind::Session), Some("s-1"));
+        if snap.session_vocab.iter().any(|v| v == "tok-recovered") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for recovered vocab"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}

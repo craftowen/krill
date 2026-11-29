@@ -445,6 +445,25 @@ fn write_atomic_on_conn(
     let pid = std::process::id();
     let current = current_stamp(path);
     if expected.is_some() && current != expected {
+        if stage_id != 0 && offset > 0 {
+            let key = (path.to_path_buf(), stage_id);
+            let removed = {
+                let mut reg = STAGES.lock().unwrap_or_else(PoisonError::into_inner);
+                let owned_at_offset = reg.active.get(&key).is_some_and(|entry| {
+                    StageRegistry::owner_matches(entry.conn_id, conn_id) && entry.written == offset
+                });
+                if owned_at_offset {
+                    let stage = reg.active.remove(&key);
+                    reg.retire(key);
+                    stage
+                } else {
+                    None
+                }
+            };
+            if let Some(stage) = removed {
+                fs::remove_file(&stage.stage_path).ok();
+            }
+        }
         return WireWriteOutcome::Conflict { current };
     }
 
@@ -2018,6 +2037,60 @@ mod tests {
             WireWriteOutcome::Failed(_)
         ));
         assert_eq!(fs::read(&stage).unwrap(), b"0123456789");
+        abort_stage_on_conn(0, &target, 42);
+    }
+
+    #[test]
+    fn staged_continuation_conflict_cleans_owned_stage_and_ignores_other_connections() {
+        let dir = TestDir::new("stage-conflict-cleanup");
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"v1").unwrap();
+        let v1_stamp = current_stamp(&target).unwrap();
+
+        let stage_id = 77_001;
+        assert_eq!(
+            write_atomic_on_conn(10, &target, b"chunk1", Some(v1_stamp), stage_id, 0, false),
+            WireWriteOutcome::StageAck
+        );
+        let stage = staging_path(&target, stage_id);
+        assert!(stage.exists());
+
+        // External write invalidates v1_stamp before the final commit chunk arrives.
+        fs::write(&target, b"v2-concurrent-edit").unwrap();
+
+        // A different connection with a conflicting stamp must NOT delete conn 10's stage.
+        assert!(matches!(
+            write_atomic_on_conn(11, &target, b"chunk2", Some(v1_stamp), stage_id, 6, true),
+            WireWriteOutcome::Conflict { .. }
+        ));
+        assert!(
+            stage.exists(),
+            "foreign connection conflict must not unlink owner's active stage"
+        );
+
+        // Owning connection's commit chunk hitting CAS conflict must remove the stage file,
+        // free the active stage slot, and retire stage_id.
+        assert!(matches!(
+            write_atomic_on_conn(10, &target, b"chunk2", Some(v1_stamp), stage_id, 6, true),
+            WireWriteOutcome::Conflict { .. }
+        ));
+        assert!(
+            !stage.exists(),
+            "owned staged continuation conflict must unlink temporary stage file"
+        );
+        {
+            let key = (target.clone(), stage_id);
+            let reg = STAGES.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                !reg.active.contains_key(&key),
+                "active stage slot must be released on conflict"
+            );
+            assert!(
+                reg.is_retired(&key),
+                "conflicted stage handle must be retired"
+            );
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"v2-concurrent-edit");
     }
 
     #[cfg(unix)]

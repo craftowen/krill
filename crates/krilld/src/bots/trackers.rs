@@ -108,44 +108,9 @@ pub fn poll_github_bot(
             }
             if let Ok(list) = resp.json::<Vec<serde_json::Value>>() {
                 for notif in list {
-                    let title = notif
-                        .get("subject")
-                        .and_then(|s| s.get("title"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("GitHub notification");
-                    let subject_type = notif
-                        .get("subject")
-                        .and_then(|s| s.get("type"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    let raw_url = notif
-                        .get("subject")
-                        .and_then(|s| s.get("url"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default();
-                    if raw_url.is_empty() {
-                        continue;
-                    }
-                    let html_url = github_api_url_to_html_url(raw_url);
-                    let link = if subject_type.eq_ignore_ascii_case("PullRequest") {
-                        BotItemLink::Pr(html_url)
-                    } else {
-                        BotItemLink::Url(html_url)
-                    };
-                    let reason = notif
-                        .get("reason")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    let status = if matches!(reason, "review_requested" | "mention" | "assign") {
-                        BotItemStatus::NeedsYou
-                    } else {
-                        BotItemStatus::Planned
-                    };
-                    if create_dedup_item(
-                        items, &bot.id, title, None, status, link, &actor, current_ms,
-                    ) {
-                        created = created.saturating_add(1);
-                    }
+                    created = created.saturating_add(ingest_github_notification(
+                        items, &bot.id, &notif, &actor, current_ms,
+                    ));
                 }
             }
         } else {
@@ -210,46 +175,9 @@ pub fn poll_github_bot(
     // Fallback to local `gh` CLI (`CREATE_NO_WINDOW` via `background_command`).
     if bot.connectors.github.repos.is_empty() {
         let json = run_gh_cli(&["api", "notifications?per_page=10"])?;
-        if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
-            for notif in list {
-                let title = notif
-                    .get("subject")
-                    .and_then(|s| s.get("title"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("GitHub notification");
-                let subject_type = notif
-                    .get("subject")
-                    .and_then(|s| s.get("type"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let raw_url = notif
-                    .get("subject")
-                    .and_then(|s| s.get("url"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                if raw_url.is_empty() {
-                    continue;
-                }
-                let html_url = github_api_url_to_html_url(raw_url);
-                let link = if subject_type.eq_ignore_ascii_case("PullRequest") {
-                    BotItemLink::Pr(html_url)
-                } else {
-                    BotItemLink::Url(html_url)
-                };
-                if create_dedup_item(
-                    items,
-                    &bot.id,
-                    title,
-                    None,
-                    BotItemStatus::Planned,
-                    link,
-                    &actor,
-                    current_ms,
-                ) {
-                    created = created.saturating_add(1);
-                }
-            }
-        }
+        created = created.saturating_add(ingest_github_notifications_json(
+            items, &bot.id, &json, &actor, current_ms,
+        ));
     } else {
         for repo in &bot.connectors.github.repos {
             let repo = repo.trim();
@@ -278,6 +206,69 @@ pub fn poll_github_bot(
     }
 
     Ok(created)
+}
+
+fn ingest_github_notification(
+    items: &BotItemsStore,
+    bot_id: &BotId,
+    notif: &serde_json::Value,
+    actor: &BotItemActor,
+    current_ms: u64,
+) -> usize {
+    let title = notif
+        .get("subject")
+        .and_then(|s| s.get("title"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("GitHub notification");
+    let subject_type = notif
+        .get("subject")
+        .and_then(|s| s.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let raw_url = notif
+        .get("subject")
+        .and_then(|s| s.get("url"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if raw_url.is_empty() {
+        return 0;
+    }
+    let html_url = github_api_url_to_html_url(raw_url);
+    let link = if subject_type.eq_ignore_ascii_case("PullRequest") {
+        BotItemLink::Pr(html_url)
+    } else {
+        BotItemLink::Url(html_url)
+    };
+    let reason = notif
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let status = if matches!(reason, "review_requested" | "mention" | "assign") {
+        BotItemStatus::NeedsYou
+    } else {
+        BotItemStatus::Planned
+    };
+    usize::from(create_dedup_item(
+        items, bot_id, title, None, status, link, actor, current_ms,
+    ))
+}
+
+fn ingest_github_notifications_json(
+    items: &BotItemsStore,
+    bot_id: &BotId,
+    json: &str,
+    actor: &BotItemActor,
+    current_ms: u64,
+) -> usize {
+    let mut created = 0_usize;
+    if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(json) {
+        for notif in list {
+            created = created.saturating_add(ingest_github_notification(
+                items, bot_id, &notif, actor, current_ms,
+            ));
+        }
+    }
+    created
 }
 
 fn ingest_github_issue(
@@ -1886,6 +1877,78 @@ mod tests {
             "disabled bot status must NOT resurrect after in-flight poll finishes"
         );
         srv.join().ok();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn github_notifications_json_classifies_actionable_reasons_as_needs_you() {
+        let dir = temp_dir("gh-notif-reason");
+        let items = BotItemsStore::new(dir.join("items.db"));
+        let bot_id = BotId::new("bot-gh-notif").unwrap();
+        let actor = BotItemActor::System {
+            reason: "github".to_owned(),
+        };
+
+        let payload = r#"[
+            {
+                "reason": "review_requested",
+                "subject": {
+                    "title": "Review PR #42",
+                    "type": "PullRequest",
+                    "url": "https://api.github.com/repos/craftowen/krill/pulls/42"
+                }
+            },
+            {
+                "reason": "mention",
+                "subject": {
+                    "title": "Mention on issue #7",
+                    "type": "Issue",
+                    "url": "https://api.github.com/repos/craftowen/krill/issues/7"
+                }
+            },
+            {
+                "reason": "assign",
+                "subject": {
+                    "title": "Assigned issue #8",
+                    "type": "Issue",
+                    "url": "https://api.github.com/repos/craftowen/krill/issues/8"
+                }
+            },
+            {
+                "reason": "subscribed",
+                "subject": {
+                    "title": "Passive thread #9",
+                    "type": "Issue",
+                    "url": "https://api.github.com/repos/craftowen/krill/issues/9"
+                }
+            }
+        ]"#;
+
+        let created = ingest_github_notifications_json(&items, &bot_id, payload, &actor, 5_000);
+        assert_eq!(created, 4);
+
+        let all = items
+            .list_items(Some(&bot_id), None, true, true, 5_000)
+            .unwrap();
+        let status_for = |title: &str| {
+            all.iter()
+                .find(|item| item.title == title)
+                .map(|item| item.status)
+        };
+        assert_eq!(status_for("Review PR #42"), Some(BotItemStatus::NeedsYou));
+        assert_eq!(
+            status_for("Mention on issue #7"),
+            Some(BotItemStatus::NeedsYou)
+        );
+        assert_eq!(
+            status_for("Assigned issue #8"),
+            Some(BotItemStatus::NeedsYou)
+        );
+        assert_eq!(
+            status_for("Passive thread #9"),
+            Some(BotItemStatus::Planned)
+        );
+
         fs::remove_dir_all(&dir).ok();
     }
 }
