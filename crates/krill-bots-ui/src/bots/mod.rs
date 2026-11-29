@@ -963,6 +963,10 @@ impl View {
             // Clear unsaved secret/credential inputs across bot switches (UB-47).
             self.clear_connector_inputs_on_bot_switch(cx);
             self.clear_tool_inputs_on_bot_switch(cx);
+            // Reset per-bot settings pages, inline rename, quick-add drafts, and in-flight extras
+            // so switching bots in the modal never leaks previous-bot state or renames the new bot.
+            self.settings.reset_pages();
+            self.settings.extras_task = None;
         }
         self.selected_bot_id = Some(bot_id.clone());
         self.screen = Screen::Detail;

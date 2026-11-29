@@ -31,13 +31,30 @@ pub(super) struct DetailState {
 }
 
 fn truncate_utf8(bytes: &[u8]) -> (String, bool) {
-    let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-    let slice = if truncated {
-        &bytes[..MAX_PREVIEW_BYTES]
-    } else {
-        bytes
-    };
-    (String::from_utf8_lossy(slice).into_owned(), truncated)
+    truncate_utf8_at(bytes, MAX_PREVIEW_BYTES)
+}
+
+pub(super) fn truncate_utf8_at(bytes: &[u8], limit: usize) -> (String, bool) {
+    let truncated = bytes.len() > limit;
+    let slice = if truncated { &bytes[..limit] } else { bytes };
+    let mut end = slice.len();
+    if truncated {
+        // Back off an incomplete trailing UTF-8 codepoint split by the byte limit so valid
+        // multi-byte text (Korean/CJK/emoji) never ends with a spurious U+FFFD.
+        for cut in 1..=3.min(slice.len()) {
+            if let Err(err) = std::str::from_utf8(&slice[slice.len() - cut..])
+                && err.valid_up_to() == 0
+                && err.error_len().is_none()
+            {
+                end = slice.len() - cut;
+                break;
+            }
+        }
+    }
+    (
+        String::from_utf8_lossy(&slice[..end]).into_owned(),
+        truncated,
+    )
 }
 
 fn parse_local_share_path(raw: &[u8], slug: &str) -> Option<String> {
