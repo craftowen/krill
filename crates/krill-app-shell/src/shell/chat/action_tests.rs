@@ -984,9 +984,9 @@ fn chat_working_stop_button_sends_single_interrupt_latches_turn_and_preserves_dr
     assert!(cx.debug_bounds("desktop-chat-send").is_some());
     assert!(cx.debug_bounds("desktop-chat-stop").is_none());
 
-    // Option A: Working + ready switches primary button to Stop even with draft + attachments.
+    // Working + ready with draft shows both Stop and Send beside each other.
     set_session_state(&view, cx, krill_proto::control::AgentState::Working, 100);
-    assert!(cx.debug_bounds("desktop-chat-send").is_none());
+    assert!(cx.debug_bounds("desktop-chat-send").is_some());
     let stop_bounds = cx
         .debug_bounds("desktop-chat-stop")
         .expect("Working session must show Stop button even with draft text");

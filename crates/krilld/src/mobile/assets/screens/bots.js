@@ -3653,6 +3653,8 @@ groupKey: key,
 _synthetic: true,
 };
 ctx.state.sessions?.set?.(wantSid, synth);
+} else if (existing._synthetic && s) {
+existing.state = s.working ? "Working" : "Done";
 }
 }
 let lastKnownBotSession = null;

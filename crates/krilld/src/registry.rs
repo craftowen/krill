@@ -3814,12 +3814,7 @@ impl Registry {
         if state.exited.contains_key(&id)
             || entry.session.is_closed()
             || self.agents.account_binding_retiring(id)
-            || matches!(
-                self.status.get(id).state,
-                control::AgentState::Waiting
-                    | control::AgentState::Blocked
-                    | control::AgentState::Exited
-            )
+            || self.status.get(id).state == control::AgentState::Exited
         {
             return Err(io::Error::other(
                 "Wait for the running agent to become idle",
@@ -3830,6 +3825,43 @@ impl Registry {
 
     pub(crate) fn agent_working(&self, id: SessionId) -> bool {
         self.status.get(id).state == control::AgentState::Working
+    }
+
+    pub(crate) fn is_agent_exited(&self, id: SessionId) -> bool {
+        self.status.get(id).state == control::AgentState::Exited
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_agent_state_for_test(&self, id: SessionId, state: control::AgentState) {
+        self.status.set_state_for_test(id, state);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn insert_dummy_session_for_test(
+        &self,
+        id: SessionId,
+        cwd: PathBuf,
+    ) -> io::Result<std::os::unix::net::UnixStream> {
+        let (master, terminal) = std::os::unix::net::UnixStream::pair()?;
+        let session = Session::start(
+            id,
+            OwnedFd::from(master),
+            WinSize { cols: 80, rows: 24 },
+            Arc::clone(&self.look),
+            None,
+        )?;
+        let mut st = lock(&self.state);
+        st.roots.insert(id, std::process::id()).ok();
+        st.sessions.insert(
+            id,
+            Entry {
+                session,
+                pid: std::process::id(),
+                cwd,
+                wrapped: false,
+            },
+        );
+        Ok(terminal)
     }
 
     /// 모바일 정지 요청: 살아 있는 세션이 현재 `AgentState::Working`이고 열린 붙여넣기가 없을 때만
@@ -8064,6 +8096,36 @@ mod spawn_observability_tests {
             profile.launch
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mobile_composer_tap_allows_working_waiting_and_blocked_but_rejects_exited_agent() {
+        let reg = Registry::new(None, None);
+        let sid = SessionId(913);
+        let _terminal = reg
+            .insert_dummy_session_for_test(sid, std::env::temp_dir())
+            .unwrap();
+        for state in [
+            control::AgentState::Unknown,
+            control::AgentState::Working,
+            control::AgentState::Waiting,
+            control::AgentState::Blocked,
+            control::AgentState::Done,
+        ] {
+            reg.set_agent_state_for_test(sid, state);
+            assert!(
+                reg.mobile_composer_tap(sid).is_ok(),
+                "mobile_composer_tap must stay open in state {state:?}"
+            );
+            assert!(!reg.is_agent_exited(sid));
+        }
+        reg.set_agent_state_for_test(sid, control::AgentState::Exited);
+        assert!(reg.is_agent_exited(sid));
+        assert!(
+            reg.mobile_composer_tap(sid).is_err(),
+            "mobile_composer_tap must reject AgentState::Exited"
+        );
     }
 
     #[test]

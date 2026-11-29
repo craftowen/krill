@@ -1,20 +1,41 @@
 //! Session-scoped discovery. Configuration is evidence of available choices, never of a live model.
 use super::{Backend, SessionId, Value, invalid, json};
 use crate::agent::control::{LaunchAccount, StoredLaunch};
-use crate::session::Tap;
+use crate::registry::Registry;
+use crate::session::{Tap, lock};
 use krill_proto::agent::{Agents, Profile, canonical_id};
 use krill_proto::agent_history::ChatPollSnapshot;
 use krill_proto::bots::{BotAgentModel, BotAgentModels};
 use krill_proto::screen::Screen;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 mod agy;
 mod claude;
 mod native;
+
+#[derive(Clone)]
+pub(super) struct PendingModelChange {
+    generation: u64,
+    context: Context,
+    model: Option<String>,
+    label: Option<String>,
+    effort: Option<String>,
+    clear_effort: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedSelection {
+    model: Option<String>,
+    label: Option<String>,
+    effort: Option<String>,
+    clear_effort: bool,
+}
 
 /// One provider's composer control. Everything that differs by provider lives behind this.
 trait Adapter: Sync {
@@ -22,6 +43,25 @@ trait Adapter: Sync {
     fn catalog(&self, context: &Context) -> Value;
     /// Upgrades `catalog` to live control, or records why this session cannot have it.
     fn control(&self, context: &Context, live: &Live<'_>, catalog: &mut Value);
+    /// True only when the live terminal screen proves this provider's native TUI is running
+    /// (prevents a mock shell with a forged hook name from authorizing model/effort writes).
+    fn has_native_authority(&self, context: &Context, live: &Live<'_>) -> bool;
+    /// Validates and canonicalizes a model (+ optional effort) selection against this provider's catalog.
+    fn resolve_model_selection(
+        &self,
+        context: &Context,
+        model: &str,
+        effort: Option<&str>,
+    ) -> io::Result<ResolvedSelection>;
+    /// Validates and canonicalizes an effort-only selection, falling back to `fallback_model`
+    /// when the live footer is temporarily obscured.
+    fn resolve_effort_selection(
+        &self,
+        context: &Context,
+        live: &Live<'_>,
+        fallback_model: Option<&str>,
+        effort: &str,
+    ) -> io::Result<ResolvedSelection>;
     fn set_model(
         &self,
         context: &Context,
@@ -53,33 +93,29 @@ fn adapter(agent: &str) -> Option<&'static dyn Adapter> {
 }
 
 struct Live<'a> {
-    backend: &'a Backend,
+    registry: &'a Weak<Registry>,
+    dir: Option<&'a Path>,
     session: SessionId,
 }
 
 impl Live<'_> {
-    /// Refused during a question or permission prompt, so holding one is the authority to write.
+    /// Live PTY tap for an active session; composer checks guard actual writes.
     fn tap(&self) -> io::Result<Tap> {
-        self.backend
-            .registry
+        self.registry
             .upgrade()
             .ok_or_else(invalid)?
             .mobile_composer_tap(self.session)
     }
 
     fn working(&self) -> bool {
-        self.backend
-            .registry
+        self.registry
             .upgrade()
             .is_some_and(|registry| registry.agent_working(self.session))
     }
 
     /// Read-only, so it also works while the agent is busy.
     fn screen(&self) -> Option<Screen> {
-        self.backend
-            .registry
-            .upgrade()?
-            .session_capture(self.session)
+        self.registry.upgrade()?.session_capture(self.session)
     }
 }
 
@@ -143,6 +179,40 @@ fn command_waiting(
     }
 }
 
+const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const PENDING_MAX_WAIT: Duration = Duration::from_mins(10);
+
+fn is_queueable_wait_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+    ) {
+        return false;
+    }
+    let msg = err.to_string();
+    let trimmed = msg.trim();
+    trimmed.starts_with("Wait for ")
+        || trimmed == "Terminal input is busy"
+        || trimmed == "Antigravity models are still loading. Try again in a moment."
+}
+
+fn queued_reply(resolved: &ResolvedSelection) -> Value {
+    let mut reply = json!({"applied":true,"queued":true,"supported":true});
+    if let Some(ref model) = resolved.model {
+        set(&mut reply, "model", model.as_str().into());
+    }
+    if let Some(ref label) = resolved.label {
+        set(&mut reply, "label", label.as_str().into());
+    }
+    if resolved.clear_effort {
+        set(&mut reply, "effort", Value::Null);
+    } else if let Some(ref effort) = resolved.effort {
+        set(&mut reply, "effort", effort.as_str().into());
+    }
+    reply
+}
+
+#[derive(Clone)]
 pub(super) struct Context {
     pub home: PathBuf,
     pub cwd: PathBuf,
@@ -178,7 +248,140 @@ impl Backend {
         } else if let Some(adapter) = adapter(&context.agent) {
             adapter.control(context, &self.live(session), &mut models);
         }
+        if let Some(pending) = self.pending_model_for(SessionId(session), &context.agent) {
+            if let Some(model) = pending.model {
+                set(&mut models, "current", model.into());
+            }
+            set(&mut models, "model_queued", true.into());
+        }
         models
+    }
+
+    fn pending_model_for(&self, id: SessionId, agent: &str) -> Option<PendingModelChange> {
+        lock(&self.pending_models)
+            .get(&id)
+            .filter(|entry| entry.context.agent == agent)
+            .cloned()
+    }
+
+    fn clear_pending_model(&self, id: SessionId) {
+        lock(&self.pending_models).remove(&id);
+    }
+
+    fn session_accepts_queued_model(
+        &self,
+        id: SessionId,
+        adapter: &dyn Adapter,
+        context: &Context,
+        live: &Live<'_>,
+    ) -> bool {
+        self.registry
+            .upgrade()
+            .is_some_and(|reg| reg.mobile_composer_tap(id).is_ok())
+            && adapter.has_native_authority(context, live)
+    }
+
+    fn enqueue_pending_model(
+        &self,
+        id: SessionId,
+        context: Context,
+        resolved: &ResolvedSelection,
+        merge_into_existing: bool,
+    ) -> ResolvedSelection {
+        let generation = self
+            .pending_model_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let (merged, should_spawn) = {
+            let mut map = lock(&self.pending_models);
+            let next = if merge_into_existing
+                && let Some(prev) = map.get(&id)
+                && prev.context.agent == context.agent
+            {
+                PendingModelChange {
+                    generation,
+                    context,
+                    model: resolved.model.clone().or_else(|| prev.model.clone()),
+                    label: resolved.label.clone().or_else(|| prev.label.clone()),
+                    effort: if resolved.clear_effort {
+                        None
+                    } else {
+                        resolved.effort.clone().or_else(|| prev.effort.clone())
+                    },
+                    clear_effort: resolved.clear_effort,
+                }
+            } else {
+                PendingModelChange {
+                    generation,
+                    context,
+                    model: resolved.model.clone(),
+                    label: resolved.label.clone(),
+                    effort: resolved.effort.clone(),
+                    clear_effort: resolved.clear_effort,
+                }
+            };
+            let out = ResolvedSelection {
+                model: next.model.clone(),
+                label: next.label.clone(),
+                effort: next.effort.clone(),
+                clear_effort: next.clear_effort,
+            };
+            map.insert(id, next);
+            // Lock order is strictly `pending_models` -> `pending_model_workers` everywhere.
+            let should_spawn = lock(&self.pending_model_workers).insert(id);
+            (out, should_spawn)
+        };
+        if should_spawn {
+            self.spawn_pending_model_worker(id);
+        }
+        merged
+    }
+
+    fn spawn_pending_model_worker(&self, id: SessionId) {
+        let registry = self.registry.clone();
+        let dir = self.dir.clone();
+        let pending_models = Arc::clone(&self.pending_models);
+        let pending_workers = Arc::clone(&self.pending_model_workers);
+        if std::thread::Builder::new()
+            .name(format!("model-apply-{}", id.0))
+            .spawn(move || {
+                struct WorkerGuard {
+                    id: SessionId,
+                    workers: Arc<Mutex<HashSet<SessionId>>>,
+                }
+                impl Drop for WorkerGuard {
+                    fn drop(&mut self) {
+                        lock(&self.workers).remove(&self.id);
+                    }
+                }
+                let _guard = WorkerGuard {
+                    id,
+                    workers: Arc::clone(&pending_workers),
+                };
+                run_pending_model_worker(
+                    &registry,
+                    dir.as_deref(),
+                    &pending_models,
+                    &pending_workers,
+                    id,
+                );
+            })
+            .is_err()
+        {
+            let _models = lock(&self.pending_models);
+            lock(&self.pending_model_workers).remove(&id);
+        }
+    }
+
+    fn transcript_observed_model(&self, session: u64, context: &Context) -> Option<String> {
+        let registry = self.registry.upgrade()?;
+        let snapshot = registry.resolve_chat_transcript(SessionId(session));
+        let status = super::composer_status::read(&snapshot, context).ok()?;
+        status
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 
     pub(super) fn set_composer_model(
@@ -189,9 +392,27 @@ impl Backend {
     ) -> io::Result<Value> {
         ensure_model_change_platform(cfg!(windows))?;
         let context = self.composer_context(session)?;
-        match adapter(&context.agent) {
-            Some(adapter) => adapter.set_model(&context, &self.live(session), model, effort),
-            None => validate_model(&context.models(), model),
+        let Some(adapter) = adapter(&context.agent) else {
+            return validate_model(&context.models(), model);
+        };
+        let resolved = adapter.resolve_model_selection(&context, model, effort)?;
+        let id = SessionId(session);
+        let live = self.live(session);
+        match adapter.set_model(&context, &live, model, effort) {
+            Ok(value) => {
+                if value.get("applied").and_then(Value::as_bool) == Some(true) {
+                    self.clear_pending_model(id);
+                }
+                Ok(value)
+            }
+            Err(err)
+                if is_queueable_wait_error(&err)
+                    && self.session_accepts_queued_model(id, adapter, &context, &live) =>
+            {
+                let queued = self.enqueue_pending_model(id, context, &resolved, false);
+                Ok(queued_reply(&queued))
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -224,6 +445,20 @@ impl Backend {
             let live = self.live(session);
             adapter.observe(&context, &live, &catalog, &snapshot, &mut value);
         }
+        if let Some(pending) = self.pending_model_for(SessionId(session), &context.agent) {
+            if let Some(ref model) = pending.model {
+                set(&mut value, "model", model.as_str().into());
+            }
+            if let Some(ref label) = pending.label {
+                set(&mut value, "model_label", label.as_str().into());
+            }
+            if pending.clear_effort {
+                set(&mut value, "effort", Value::Null);
+            } else if let Some(ref effort) = pending.effort {
+                set(&mut value, "effort", effort.as_str().into());
+            }
+            set(&mut value, "model_queued", true.into());
+        }
         let identity = crate::agent_history::chat::generation(&snapshot);
         let generation =
             super::hex(ring::digest::digest(&ring::digest::SHA256, identity.as_bytes()).as_ref());
@@ -234,15 +469,53 @@ impl Backend {
     pub(super) fn set_composer_effort(&self, session: u64, effort: &str) -> io::Result<Value> {
         ensure_model_change_platform(cfg!(windows))?;
         let context = self.composer_context(session)?;
-        adapter(&context.agent).map_or_else(
-            || Err(no_current_model()),
-            |adapter| adapter.set_effort(&context, &self.live(session), effort),
-        )
+        let Some(adapter) = adapter(&context.agent) else {
+            return Err(no_current_model());
+        };
+        let id = SessionId(session);
+        let live = self.live(session);
+        let existing_pending = self.pending_model_for(id, &context.agent);
+        let fallback_model = existing_pending
+            .as_ref()
+            .and_then(|p| p.model.clone())
+            .or_else(|| self.transcript_observed_model(session, &context));
+        let resolved =
+            adapter.resolve_effort_selection(&context, &live, fallback_model.as_deref(), effort)?;
+        if existing_pending.is_some()
+            && self.session_accepts_queued_model(id, adapter, &context, &live)
+        {
+            let merged = self.enqueue_pending_model(id, context, &resolved, true);
+            return Ok(queued_reply(&merged));
+        }
+        let immediate = if context.agent == "claude" {
+            adapter.set_effort(&context, &live, effort)
+        } else if let Some(ref model) = resolved.model {
+            adapter.set_model(&context, &live, model, Some(effort))
+        } else {
+            adapter.set_effort(&context, &live, effort)
+        };
+        match immediate {
+            Ok(value) => {
+                if value.get("applied").and_then(Value::as_bool) == Some(true) {
+                    self.clear_pending_model(id);
+                }
+                Ok(value)
+            }
+            Err(err)
+                if is_queueable_wait_error(&err)
+                    && self.session_accepts_queued_model(id, adapter, &context, &live) =>
+            {
+                let queued = self.enqueue_pending_model(id, context, &resolved, true);
+                Ok(queued_reply(&queued))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn live(&self, session: u64) -> Live<'_> {
         Live {
-            backend: self,
+            registry: &self.registry,
+            dir: self.dir.as_deref(),
             session: SessionId(session),
         }
     }
@@ -282,6 +555,108 @@ impl Backend {
 
 fn no_current_model() -> io::Error {
     io::Error::other("Wait for an idle chat with an observed current model")
+}
+
+fn run_pending_model_worker(
+    registry: &Weak<Registry>,
+    dir: Option<&Path>,
+    pending_models: &Mutex<HashMap<SessionId, PendingModelChange>>,
+    pending_workers: &Mutex<HashSet<SessionId>>,
+    id: SessionId,
+) {
+    let release_if_empty = |clear_generation: Option<u64>, force_clear: bool| -> bool {
+        let mut map = lock(pending_models);
+        if force_clear {
+            map.remove(&id);
+        } else if let Some(expected_gen) = clear_generation
+            && map
+                .get(&id)
+                .is_some_and(|cur| cur.generation == expected_gen)
+        {
+            map.remove(&id);
+        }
+        if map.contains_key(&id) {
+            return false;
+        }
+        lock(pending_workers).remove(&id);
+        true
+    };
+    let deadline = Instant::now() + PENDING_MAX_WAIT;
+    while Instant::now() < deadline {
+        let pending = {
+            let map = lock(pending_models);
+            if let Some(entry) = map.get(&id) {
+                entry.clone()
+            } else {
+                lock(pending_workers).remove(&id);
+                return;
+            }
+        };
+        let Some(reg) = registry.upgrade() else {
+            let _ = release_if_empty(None, true);
+            return;
+        };
+        if reg.mobile_composer_tap(id).is_err() {
+            let _ = release_if_empty(None, true);
+            return;
+        }
+        let Some(adapter) = adapter(&pending.context.agent) else {
+            if release_if_empty(Some(pending.generation), false) {
+                return;
+            }
+            continue;
+        };
+        let live = Live {
+            registry,
+            dir,
+            session: id,
+        };
+        let outcome = if pending.context.agent == "claude" {
+            if let Some(ref model) = pending.model {
+                match adapter.set_model(&pending.context, &live, model, None) {
+                    Ok(_) => {
+                        if let Some(ref effort) = pending.effort {
+                            // Model applied; narrow pending entry to effort-only so a retry never re-sends `/model`.
+                            {
+                                let mut map = lock(pending_models);
+                                if let Some(cur) = map.get_mut(&id)
+                                    && cur.generation == pending.generation
+                                {
+                                    cur.model = None;
+                                }
+                            }
+                            adapter.set_effort(&pending.context, &live, effort)
+                        } else {
+                            Ok(json!({"applied":true}))
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            } else if let Some(ref effort) = pending.effort {
+                adapter.set_effort(&pending.context, &live, effort)
+            } else {
+                Ok(json!({"applied":true}))
+            }
+        } else if let Some(ref model) = pending.model {
+            adapter.set_model(&pending.context, &live, model, pending.effort.as_deref())
+        } else if let Some(ref effort) = pending.effort {
+            adapter.set_effort(&pending.context, &live, effort)
+        } else {
+            Ok(json!({"applied":true}))
+        };
+        match outcome {
+            Err(err) if is_queueable_wait_error(&err) => {
+                std::thread::sleep(PENDING_POLL_INTERVAL);
+            }
+            Ok(_) | Err(_) => {
+                super::composer_status::invalidate_all();
+                if release_if_empty(Some(pending.generation), false) {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = release_if_empty(None, true);
 }
 
 pub(crate) fn prewarm_agy_launch(home: &Path, config: Option<PathBuf>) {

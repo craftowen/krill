@@ -2401,6 +2401,7 @@ impl Shell {
                                 (matches!(
                                     primary_action,
                                     super::ComposerPrimaryAction::Stop { .. }
+                                        | super::ComposerPrimaryAction::SendAndStop { .. }
                                 ) && !draft_empty)
                                     .then(|| {
                                         let queue_key = key.clone();
@@ -2421,7 +2422,7 @@ impl Shell {
                                                 .ghost()
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
-                                                        this.submit_chat_prompt_from_click(
+                                                        this.queue_chat_prompt_from_click(
                                                             &queue_key, window, cx,
                                                         );
                                                     },
@@ -2452,7 +2453,7 @@ impl Shell {
                                 matches!(primary_action, super::ComposerPrimaryAction::Sending),
                                 cx,
                             )))
-                            .child(div().flex_none().child({
+                            .child(div().flex_none().flex().items_center().gap_1().child({
                                 use gpui_component::button::ButtonCustomVariant;
                                 match primary_action {
                                     super::ComposerPrimaryAction::Stop { cooling_down } => {
@@ -2496,6 +2497,107 @@ impl Shell {
                                             },
                                         ))
                                         .into_any_element()
+                                    }
+                                    super::ComposerPrimaryAction::SendAndStop {
+                                        send_enabled,
+                                        stop_cooling_down,
+                                    } => {
+                                        let stop_key = key.clone();
+                                        let send_key = key;
+                                        let send_bg = if send_enabled {
+                                            palette.foreground
+                                        } else {
+                                            palette.foreground.opacity(0.4)
+                                        };
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desktop-chat-stop-{}",
+                                                    pane.get()
+                                                )))
+                                                .debug_selector(|| "desktop-chat-stop".into())
+                                                .icon(
+                                                    gpui_component::Icon::default()
+                                                        .data(ui::icons::STOP_SQUARE_SVG)
+                                                        .size(px(ui::ICON_SM)),
+                                                )
+                                                .tooltip(if stop_cooling_down {
+                                                    ctext::STOPPING.get()
+                                                } else {
+                                                    ctext::STOP.get()
+                                                })
+                                                .custom(
+                                                    ButtonCustomVariant::new(cx)
+                                                        .color(palette.secondary)
+                                                        .foreground(palette.foreground)
+                                                        .hover(palette.muted)
+                                                        .active(palette.muted),
+                                                )
+                                                .w(px(28.))
+                                                .h(px(28.))
+                                                .p_0()
+                                                .rounded(px(999.))
+                                                .disabled(stop_cooling_down)
+                                                .on_click(cx.listener(
+                                                    move |this, event: &gpui::ClickEvent, _, cx| {
+                                                        if event.click_count() > 1 {
+                                                            return;
+                                                        }
+                                                        if this.layout.focused() != Some(pane) {
+                                                            this.change(false, cx, |l| {
+                                                                l.focus(pane);
+                                                            });
+                                                        }
+                                                        this.interrupt_chat_turn(&stop_key, cx);
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desktop-chat-send-{}",
+                                                    pane.get()
+                                                )))
+                                                .debug_selector(|| "desktop-chat-send".into())
+                                                .icon(
+                                                    Icon::new(IconName::ArrowUp)
+                                                        .size(px(ui::ICON_MD)),
+                                                )
+                                                .tooltip(ctext::SEND.get())
+                                                .custom(
+                                                    ButtonCustomVariant::new(cx)
+                                                        .color(send_bg)
+                                                        .foreground(palette.background)
+                                                        .hover(palette.foreground.opacity(0.88))
+                                                        .active(palette.foreground.opacity(0.76)),
+                                                )
+                                                .w(px(28.))
+                                                .h(px(28.))
+                                                .p_0()
+                                                .rounded(px(999.))
+                                                .disabled(!send_enabled)
+                                                .on_click(cx.listener(
+                                                    move |this,
+                                                          event: &gpui::ClickEvent,
+                                                          window,
+                                                          cx| {
+                                                        if event.click_count() > 1 {
+                                                            return;
+                                                        }
+                                                        if this.layout.focused() != Some(pane) {
+                                                            this.change(false, cx, |l| {
+                                                                l.focus(pane);
+                                                            });
+                                                        }
+                                                        this.send_chat_prompt_direct_from_click(
+                                                            &send_key, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .into_any_element()
                                     }
                                     super::ComposerPrimaryAction::Sending => div()
                                         .id(SharedString::from(format!(

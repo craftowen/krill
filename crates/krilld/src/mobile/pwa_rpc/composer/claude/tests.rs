@@ -481,7 +481,24 @@ fn waiting_screen_observation_populates_model_without_idle_composer() {
     assert_eq!(status["model"], "opus");
     assert_eq!(status["model_label"], "Opus 5.5");
     assert_eq!(status["effort"], "high");
-    assert_eq!(status["effort_supported"], false);
+    assert_eq!(
+        status["effort_supported"], true,
+        "Claude >= 2.1.314 keeps effort selectable even while waiting on a prompt"
+    );
+
+    let old_banner = screen(&[
+        " * ▐▛███▜▌ *   Claude Code v2.1.313",
+        "* ▝▜█████▛▘ *  Opus 5.5 · high",
+    ]);
+    let mut old_status = json!({
+        "agent": "claude",
+        "supported": true,
+        "model": null,
+        "model_label": null,
+        "effort": null
+    });
+    observe_screen_into(Some(&old_banner), &mut old_status);
+    assert_eq!(old_status["effort_supported"], false);
 }
 
 #[cfg(unix)]
@@ -665,5 +682,39 @@ mod pty_tests {
         );
         drop(user);
         session.wait().unwrap();
+    }
+
+    #[test]
+    fn composer_line_scans_bottom_box_when_cursor_moves_away_and_rejects_live_prompts() {
+        let mut streaming = composer_below(&["Working on the fix…"]);
+        streaming.cursor.line = 0;
+        streaming.cursor.column = 0;
+        assert!(
+            composer(&streaming, None),
+            "empty bottom Claude composer box must be found even when cursor is elsewhere during redraws"
+        );
+
+        let mut prompt_screen = screen(&[
+            RULE,
+            "❯\u{a0}",
+            RULE,
+            "Do you want to run cargo test?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Enter to confirm · Esc to cancel",
+        ]);
+        prompt_screen.cursor.line = 1;
+        assert!(
+            !composer(&prompt_screen, None),
+            "live approval prompt must block immediate composer writes"
+        );
+        assert!(
+            has_native_ui(&prompt_screen),
+            "live Claude approval prompt still authorizes model selection (queued)"
+        );
+        assert!(
+            !has_native_ui(&screen(&["READY"])),
+            "plain mock shell with READY alone must not authorize Claude model control"
+        );
     }
 }

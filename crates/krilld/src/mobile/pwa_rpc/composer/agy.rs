@@ -1,7 +1,7 @@
 //! Antigravity CLI /model control, from 1.4.12. `agy models` runs off the polled status path.
 use super::{
-    Adapter, ChatPollSnapshot, Context, Duration, Instant, Live, Value, io, json, native,
-    no_current_model, observe_live_model, set, valid_effort, valid_id,
+    Adapter, ChatPollSnapshot, Context, Duration, Instant, Live, ResolvedSelection, Value, io,
+    json, native, no_current_model, observe_live_model, set, valid_effort, valid_id,
 };
 use crate::session::lock;
 use crate::usage::direct;
@@ -459,17 +459,19 @@ pub(super) fn composer_ready(screen: &Screen) -> bool {
     composer(screen, None)
 }
 
-fn composer(screen: &Screen, draft: Option<&str>) -> bool {
-    let y = usize::from(screen.cursor.line);
+fn agy_row_matches(
+    screen: &Screen,
+    y: usize,
+    draft: Option<&str>,
+    allow_inverse_cursor: bool,
+) -> bool {
     let Some(cells) = screen.rows.get(y) else {
         return false;
     };
-    if !screen.cursor.visible
-        || y == 0
+    if y == 0
         || !native::border(screen, y - 1)
         || !native::border(screen, y + 1)
         || !cells.iter().all(|c| c.zerowidth.is_empty())
-        || usize::from(screen.cursor.column) != 2 + draft.map_or(0, str::len)
     {
         return false;
     }
@@ -486,21 +488,83 @@ fn composer(screen: &Screen, draft: Option<&str>) -> bool {
     }
     let prompt_fg = cells.first().map_or(Color::Default, |c| c.fg);
     let first_non_ws = tail.iter().find(|c| !c.ch.is_whitespace()).map(|c| c.ch);
+    let has_muted_tail = tail
+        .get(1..)
+        .is_some_and(|rest| rest.iter().any(|c| !c.ch.is_whitespace()));
     !matches!(first_non_ws, Some('/' | '!' | '@'))
-        && tail.iter().all(|c| {
+        && tail.iter().enumerate().all(|(idx, c)| {
             c.ch.is_whitespace()
                 || c.flags.contains(Flags::DIM)
                 || (c.fg != Color::Default && c.fg != prompt_fg)
+                || (allow_inverse_cursor
+                    && idx == 0
+                    && has_muted_tail
+                    && c.flags.contains(Flags::INVERSE))
         })
+}
+
+fn composer_line(screen: &Screen, draft: Option<&str>) -> Option<usize> {
+    if krill_proto::screen::agy::auth_login_screen(screen)
+        || krill_proto::screen::prompt::detect(&screen.rows).is_some()
+    {
+        return None;
+    }
+    let cursor_y = usize::from(screen.cursor.line);
+    if screen.cursor.visible
+        && cursor_y > 0
+        && native::border(screen, cursor_y - 1)
+        && native::border(screen, cursor_y + 1)
+        && screen
+            .rows
+            .get(cursor_y)
+            .and_then(|cells| cells.first())
+            .is_some_and(|c| c.ch == '>')
+    {
+        if usize::from(screen.cursor.column) != 2 + draft.map_or(0, str::len) {
+            return None;
+        }
+        return agy_row_matches(screen, cursor_y, draft, true).then_some(cursor_y);
+    }
+    // Ink/React TUIs (agy >= 1.5.13) and mid-turn spinner repaints often hide the hardware
+    // cursor (`DECTCEM` off) or draw a fake `Flags::INVERSE` cursor while the bordered `> `
+    // composer remains ready at the bottom of the screen.
+    let rows = screen.rows.len();
+    if rows < 3 {
+        return None;
+    }
+    let mut bottom = rows;
+    while bottom > 2 {
+        bottom = bottom.saturating_sub(1);
+        if !native::border(screen, bottom) {
+            continue;
+        }
+        let top = bottom.saturating_sub(2);
+        if native::border(screen, top) {
+            let y = top + 1;
+            if screen
+                .rows
+                .get(y)
+                .and_then(|cells| cells.first())
+                .is_some_and(|c| c.ch == '>')
+            {
+                return agy_row_matches(screen, y, draft, true).then_some(y);
+            }
+        }
+    }
+    None
+}
+
+fn composer(screen: &Screen, draft: Option<&str>) -> bool {
+    composer_line(screen, draft).is_some()
 }
 
 /// The echoed command and the completion row Enter would select. Narrow or multi-row menus
 /// may place the highlighted row below `y + 2` or omit the id column.
 fn echoed(screen: &Screen, command: &str, level: &Level) -> bool {
-    if !composer(screen, Some(command)) {
+    let Some(composer_y) = composer_line(screen, Some(command)) else {
         return false;
-    }
-    let start = usize::from(screen.cursor.line) + 2;
+    };
+    let start = composer_y + 2;
     let end = start.saturating_add(12).min(screen.rows.len());
     for y in start..end {
         let line = native::row(screen, y);
@@ -631,7 +695,8 @@ fn footer_with(screen: &Screen, families: Option<&[Family]>) -> Option<(String, 
 /// Reads from the newest `⎿` down, ignoring blank rows and sticky `┃` callout banners pinned
 /// above the composer border, and joining wrapped continuation lines on narrow mobile screens.
 fn confirmed(screen: &Screen, label: &str) -> bool {
-    let mut rows: Vec<_> = (0..usize::from(screen.cursor.line).saturating_sub(1))
+    let composer_y = composer_line(screen, None).unwrap_or_else(|| usize::from(screen.cursor.line));
+    let mut rows: Vec<_> = (0..composer_y.saturating_sub(1))
         .map(|y| native::row(screen, y))
         .collect();
     while rows
@@ -683,6 +748,15 @@ fn agy_effort_supported(supported: bool, family: Option<&Family>, effort: Option
         && (family.is_none_or(|f| f.levels.iter().any(|l| l.effort.is_some())) || effort.is_some())
 }
 
+fn has_native_ui(screen: &Screen, families: &[Family]) -> bool {
+    verified(screen)
+        && !krill_proto::screen::agy::auth_login_screen(screen)
+        && (composer(screen, None)
+            || krill_proto::screen::agy::composer_draft_text(screen).is_some()
+            || footer_with(screen, Some(families)).is_some()
+            || krill_proto::screen::prompt::detect(&screen.rows).is_some())
+}
+
 impl Adapter for Agy {
     fn catalog(&self, context: &Context) -> Value {
         let (families, failure) = cached(context);
@@ -709,7 +783,10 @@ impl Adapter for Agy {
             }
         };
         let (screen, _, _) = tap.capture();
-        if !verified(&screen) || !composer(&screen, None) {
+        if !verified(&screen) {
+            return set(catalog, "reason", UNVERIFIED.into());
+        }
+        if !has_native_ui(&screen, &families) {
             return set(catalog, "reason", WAIT.into());
         }
         set(catalog, "supported", true.into());
@@ -720,6 +797,94 @@ impl Adapter for Agy {
         {
             set(catalog, "current", family.id.as_str().into());
         }
+    }
+
+    fn has_native_authority(&self, context: &Context, live: &Live<'_>) -> bool {
+        let (Some(families), _) = cached(context) else {
+            return false;
+        };
+        live.tap()
+            .is_ok_and(|tap| has_native_ui(&tap.capture().0, &families))
+    }
+
+    fn resolve_model_selection(
+        &self,
+        context: &Context,
+        model: &str,
+        effort: Option<&str>,
+    ) -> io::Result<ResolvedSelection> {
+        let (families, failure) = cached(context);
+        let families = families.ok_or_else(|| io::Error::other(failure.unwrap_or(LOADING)))?;
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let folded = krill_proto::agent::antigravity_listed_family_selection(
+            model,
+            effort,
+            &to_listed_models(&families),
+        );
+        let (target_model, target_effort) = match &folded {
+            Some((fam, eff)) => (fam.as_str(), Some(eff.as_str())),
+            None => (model, effort),
+        };
+        let family = families
+            .iter()
+            .find(|family| family.id == target_model)
+            .ok_or_else(|| invalid("Model is not in this session's discovered catalog"))?;
+        let level = match target_effort {
+            Some(effort) => family.level(Some(effort)),
+            None => family.levels.first(),
+        }
+        .ok_or_else(|| invalid("Effort is not in this session model's discovered catalog"))?;
+        Ok(ResolvedSelection {
+            model: Some(family.id.clone()),
+            label: Some(family.label.clone()),
+            effort: level.effort.clone(),
+            clear_effort: level.effort.is_none(),
+        })
+    }
+
+    fn resolve_effort_selection(
+        &self,
+        context: &Context,
+        live: &Live<'_>,
+        fallback_model: Option<&str>,
+        effort: &str,
+    ) -> io::Result<ResolvedSelection> {
+        let (families, failure) = cached(context);
+        let families = families.ok_or_else(|| io::Error::other(failure.unwrap_or(LOADING)))?;
+        let screen_label = live
+            .screen()
+            .as_ref()
+            .and_then(|screen| footer_with(screen, Some(&families)))
+            .map(|(label, _)| label);
+        let family = screen_label
+            .as_deref()
+            .and_then(|label| families.iter().find(|family| family.label == label))
+            .or_else(|| {
+                fallback_model.and_then(|model| {
+                    let folded = krill_proto::agent::antigravity_listed_family_selection(
+                        model,
+                        Some(effort),
+                        &to_listed_models(&families),
+                    );
+                    let target = folded.as_ref().map_or(model, |(fam, _)| fam.as_str());
+                    families
+                        .iter()
+                        .find(|family| family.id == target || family.label == target)
+                })
+            })
+            .ok_or_else(no_current_model)?;
+        let level = family.level(Some(effort)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Effort is not in this session model's discovered catalog",
+            )
+        })?;
+        Ok(ResolvedSelection {
+            model: Some(family.id.clone()),
+            label: Some(family.label.clone()),
+            effort: level.effort.clone(),
+            clear_effort: level.effort.is_none(),
+        })
     }
 
     fn set_model(

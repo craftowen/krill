@@ -191,3 +191,66 @@ fn windows_platform_blocks_model_and_effort_changes() {
     let err = ensure_model_change_platform(true).unwrap_err();
     assert_eq!(err.to_string(), WINDOWS_UNAVAILABLE);
 }
+
+#[test]
+fn only_pre_write_wait_errors_are_queueable_never_validation_or_post_write_errors() {
+    for wait_msg in [
+        "Wait for an idle Antigravity chat with an empty composer.",
+        "Wait for an idle Codex 0.164.0 or later chat with an empty native composer",
+        "Wait for an idle Claude Code 2.1.311 or later chat with an empty native composer",
+        "Wait for the running agent to become idle",
+        "Terminal input is busy",
+        "Antigravity models are still loading. Try again in a moment.",
+    ] {
+        assert!(
+            is_queueable_wait_error(&io::Error::other(wait_msg)),
+            "expected queueable wait error: {wait_msg}"
+        );
+    }
+
+    for non_queueable in [
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Model is not in this session's discovered catalog",
+        ),
+        io::Error::new(io::ErrorKind::InvalidInput, "Wait for forged invalid input"),
+        io::Error::new(io::ErrorKind::NotFound, "session closed"),
+        io::Error::new(io::ErrorKind::Unsupported, "unsupported provider"),
+        io::Error::other(WINDOWS_UNAVAILABLE),
+        io::Error::other("Native command echo was not recognized; no Enter was sent"),
+        io::Error::other(
+            "Antigravity received the model command, but its confirmation was not recognized. It will not be resent.",
+        ),
+    ] {
+        assert!(
+            !is_queueable_wait_error(&non_queueable),
+            "must NOT queue: {non_queueable}"
+        );
+    }
+}
+
+#[test]
+fn queued_reply_reports_applied_queued_and_preserves_effort_clear() {
+    let with_effort = queued_reply(&ResolvedSelection {
+        model: Some("gemini-4-carbon".into()),
+        label: Some("Gemini 4 Carbon".into()),
+        effort: Some("high".into()),
+        clear_effort: false,
+    });
+    assert_eq!(with_effort["applied"], true);
+    assert_eq!(with_effort["queued"], true);
+    assert_eq!(with_effort["supported"], true);
+    assert_eq!(with_effort["model"], "gemini-4-carbon");
+    assert_eq!(with_effort["label"], "Gemini 4 Carbon");
+    assert_eq!(with_effort["effort"], "high");
+
+    let cleared = queued_reply(&ResolvedSelection {
+        model: Some("gemini-pro-orchestrator".into()),
+        label: Some("Orchestrator".into()),
+        effort: None,
+        clear_effort: true,
+    });
+    assert_eq!(cleared["applied"], true);
+    assert_eq!(cleared["queued"], true);
+    assert!(cleared["effort"].is_null());
+}

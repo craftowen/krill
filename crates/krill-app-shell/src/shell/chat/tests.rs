@@ -898,7 +898,7 @@ fn composer_primary_action_respects_sending_working_cooldown_and_draft_state() {
         },
     );
 
-    // Option A: Working + ready shows Stop even when draft text or attachments exist.
+    // Working + ready with empty draft shows Stop; with draft shows both Send and Stop.
     assert_eq!(
         composer_primary_action(ComposerPrimaryInput {
             agent_state: AgentState::Working,
@@ -917,17 +917,30 @@ fn composer_primary_action_respects_sending_working_cooldown_and_draft_state() {
             draft_empty: false,
             stop_cooling_down: false,
         }),
-        ComposerPrimaryAction::Stop {
-            cooling_down: false,
+        ComposerPrimaryAction::SendAndStop {
+            send_enabled: true,
+            stop_cooling_down: false,
         },
     );
 
-    // Cooling-down Working keeps Stop disabled briefly even when text is typed afterward.
+    // Cooling-down Working with a draft keeps Stop disabled while keeping Send enabled.
     assert_eq!(
         composer_primary_action(ComposerPrimaryInput {
             agent_state: AgentState::Working,
             submission: ComposerSubmissionState::Ready,
             draft_empty: false,
+            stop_cooling_down: true,
+        }),
+        ComposerPrimaryAction::SendAndStop {
+            send_enabled: true,
+            stop_cooling_down: true,
+        },
+    );
+    assert_eq!(
+        composer_primary_action(ComposerPrimaryInput {
+            agent_state: AgentState::Working,
+            submission: ComposerSubmissionState::Ready,
+            draft_empty: true,
             stop_cooling_down: true,
         }),
         ComposerPrimaryAction::Stop { cooling_down: true },
