@@ -225,6 +225,19 @@ impl Feed {
     }
 
     fn spawn(self: &Arc<Self>) -> bool {
+        struct FeedThreadGuard {
+            feed: Arc<Feed>,
+        }
+        impl Drop for FeedThreadGuard {
+            fn drop(&mut self) {
+                let old_sub = {
+                    let mut state = lock(&self.feed.state);
+                    state.chat_sub.take()
+                };
+                drop(old_sub);
+                *lock(&self.feed.thread) = None;
+            }
+        }
         let mut thread = lock(&self.thread);
         if thread.is_some() {
             return true;
@@ -235,7 +248,16 @@ impl Feed {
             .stack_size(super::super::gateway::RPC_STACK)
             .spawn(move || {
                 crate::alloc::mobile_thread().ok();
-                feed.run();
+                let _guard = FeedThreadGuard {
+                    feed: Arc::clone(&feed),
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    feed.run();
+                }))
+                .is_err()
+                {
+                    tracing::error!("mobile-feed thread panicked");
+                }
             })
             .ok();
         thread.is_some()
@@ -342,11 +364,11 @@ impl Feed {
                         s.watcher = new_watcher.take();
                     }
                     if let Some(delta) = res.delta
-                        && let Some(frame) = chat_push(session, &delta)
+                        && let Some((frame, stale)) = chat_push(session, &delta)
                     {
                         match (self.sink)(&frame) {
                             Ok(()) => {
-                                if let Some(s) = state.chat_sub.as_mut() {
+                                if !stale && let Some(s) = state.chat_sub.as_mut() {
                                     s.offset = res.next_offset;
                                 }
                             }
@@ -456,15 +478,20 @@ fn push(mut value: Value, rev: u64) -> Option<(Vec<u8>, String)> {
     Some((MobileReply::Workflow(text).encode().ok()?, etag))
 }
 
-fn chat_push(session: u64, data: &Value) -> Option<Vec<u8>> {
-    let mut text = format!(
+fn chat_push(session: u64, data: &Value) -> Option<(Vec<u8>, bool)> {
+    let text = format!(
         "{{\"push\":\"chat_delta\",\"session\":{session},\"data\":{}}}",
         serde_json::to_string(data).ok()?
     );
-    if text.len() >= ipc::MAX_FRAME.saturating_sub(32) {
-        text = format!("{{\"push\":\"chat_stale\",\"session\":{session}}}");
-    }
-    MobileReply::Workflow(text).encode().ok()
+    let (frame_text, stale) = if text.len() >= ipc::MAX_FRAME.saturating_sub(32) {
+        (
+            format!("{{\"push\":\"chat_stale\",\"session\":{session}}}"),
+            true,
+        )
+    } else {
+        (text, false)
+    };
+    Some((MobileReply::Workflow(frame_text).encode().ok()?, stale))
 }
 
 #[cfg(test)]
@@ -572,7 +599,9 @@ mod tests {
 
     #[test]
     fn chat_push_encodes_delta_and_downgrades_oversized_payload_to_chat_stale() {
-        let small = chat_push(9, &serde_json::json!({"items": [], "next_offset": 12})).unwrap();
+        let (small, small_stale) =
+            chat_push(9, &serde_json::json!({"items": [], "next_offset": 12})).unwrap();
+        assert!(!small_stale);
         let (kind, body) = ipc::read_frame(&mut &small[..]).unwrap().unwrap();
         let MobileReply::Workflow(text) = MobileReply::decode(kind, &body).unwrap() else {
             panic!("expected workflow frame");
@@ -583,8 +612,9 @@ mod tests {
             "items": [{"text": "x".repeat(ipc::MAX_FRAME)}],
             "next_offset": 99
         });
-        let stale = chat_push(9, &oversized).unwrap();
-        let (kind, body) = ipc::read_frame(&mut &stale[..]).unwrap().unwrap();
+        let (stale_frame, is_stale) = chat_push(9, &oversized).unwrap();
+        assert!(is_stale);
+        let (kind, body) = ipc::read_frame(&mut &stale_frame[..]).unwrap().unwrap();
         let MobileReply::Workflow(text) = MobileReply::decode(kind, &body).unwrap() else {
             panic!("expected workflow frame");
         };
@@ -618,5 +648,23 @@ mod tests {
         feed.stop();
         assert!(lock(&feed.thread).is_none());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn mobile_feed_catches_panic_and_clears_thread_slot_for_recovery() {
+        let registry = registry();
+        let feed = Feed::new(Arc::downgrade(&registry), |_: &[u8]| {
+            panic!("simulated feed sink panic");
+        });
+        // Trigger a snapshot push immediately after observe; sink panic must be caught and thread slot cleared.
+        feed.observe(Some(1_000), "different-etag", 1);
+        {
+            let mut state = lock(&feed.state);
+            state.due = Some(Instant::now());
+        }
+        feed.changed.notify_all();
+        until(|| lock(&feed.thread).is_none());
+        feed.stop();
+        assert!(lock(&feed.thread).is_none());
     }
 }

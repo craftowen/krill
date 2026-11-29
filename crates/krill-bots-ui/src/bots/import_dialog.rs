@@ -394,7 +394,11 @@ impl View {
         }
     }
 
-    fn ensure_import_dialog_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ensure_import_dialog_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.import_dialog.name_input.is_none() {
             let input =
                 cx.new(|cx| InputState::new(window, cx).placeholder(text::NAME_PLACEHOLDER.get()));
@@ -407,9 +411,10 @@ impl View {
                             this.import_dialog.typed = Some(inp.read(cx).value().to_string());
                             cx.notify();
                         }
-                        InputEvent::PressEnter { .. }
-                            if !crate::jump::entity_input_is_composing(inp, window, cx) =>
-                        {
+                        InputEvent::PressEnter {
+                            secondary: false,
+                            shift: false,
+                        } if !crate::jump::entity_input_is_composing(inp, window, cx) => {
                             this.submit_import_or_update(cx);
                         }
                         _ => {}
@@ -517,6 +522,11 @@ impl View {
         }
         let name = self.import_name().trim().to_owned();
         if name.is_empty() {
+            return;
+        }
+        if let Err(err) = krill_proto::bots::validate_bot_name(&name) {
+            self.error = Some(SharedString::from(err.to_string()));
+            cx.notify();
             return;
         }
         let Some(setup) = &self.import_dialog.runs_on else {

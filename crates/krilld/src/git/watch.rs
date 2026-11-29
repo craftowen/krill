@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +15,9 @@ use krill_proto::git::Changes;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
 use super::{GitQueue, changes};
+use stat_poll::{FAST_POLL_INTERVAL, StatPoller};
+
+mod stat_poll;
 
 pub const DEBOUNCE: Duration = Duration::from_millis(200);
 pub const MIN_INTERVAL: Duration = Duration::from_secs(3);
@@ -76,14 +79,21 @@ pub struct Watch {
     latest: Option<Result<Arc<Changes>, String>>,
 }
 
-const STAT_POLL_INTERVAL: Duration = Duration::from_millis(400);
-const STAT_ENTRY_BUDGET: usize = 1024;
-const STAT_MAX_DEPTH: usize = 8;
+const IGNORED_WORKTREE_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".venv",
+];
 
 struct ActiveWatcher {
     _watcher: RecommendedWatcher,
     stop: Arc<AtomicBool>,
     poller: Option<thread::JoinHandle<()>>,
+    fallback_hits: Arc<AtomicU64>,
 }
 
 impl Drop for ActiveWatcher {
@@ -259,6 +269,15 @@ impl Watch {
     /// Arc keeps repeated UI reads from copying the bounded path list.
     pub fn snapshot(&self) -> Option<&Result<Arc<Changes>, String>> {
         self.latest.as_ref()
+    }
+
+    /// Count of slow worktree fallback hits that observed a change without any preceding
+    /// `FSEvents` event in the same interval.
+    #[must_use]
+    pub fn fallback_hits(&self) -> u64 {
+        self.watcher
+            .as_ref()
+            .map_or(0, |w| w.fallback_hits.load(Ordering::Relaxed))
     }
 }
 
@@ -463,14 +482,33 @@ fn register(
     let roots = metadata.clone();
     let watched_repo = repo.to_path_buf();
     let notify_tx = tx.clone();
+    let fsevents_seq = Arc::new(AtomicU64::new(0));
+    let notify_seq = Arc::clone(&fsevents_seq);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let relevant = event.map_or(true, |e| {
-            e.need_rescan()
-                || e.paths
-                    .iter()
-                    .any(|path| relevant(path, &watched_repo, &roots))
-        });
-        if relevant {
+        let (is_relevant, is_worktree) = match event {
+            Ok(e) => {
+                if e.need_rescan() {
+                    (true, true)
+                } else {
+                    let wt = e
+                        .paths
+                        .iter()
+                        .any(|path| relevant_worktree_path(path, &watched_repo));
+                    let rel = wt
+                        || e.paths
+                            .iter()
+                            .any(|path| relevant(path, &watched_repo, &roots));
+                    (rel, wt)
+                }
+            }
+            Err(_) => (true, true),
+        };
+        // Only count FSEvents targeting this worktree's scanned tree (or rescan/error) so
+        // unrelated commondir/other-worktree events cannot mask slow worktree fallback misses.
+        if is_worktree {
+            notify_seq.fetch_add(1, Ordering::Release);
+        }
+        if is_relevant {
             notify_tx.try_send(()).ok();
         }
     })
@@ -497,20 +535,24 @@ fn register(
     paths.commit().map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let poller_stop = Arc::clone(&stop);
-    let polled_repo = repo.to_path_buf();
-    let mut prev = fingerprint(&polled_repo, &metadata);
+    let fallback_hits = Arc::new(AtomicU64::new(0));
+    let mut state = StatPoller::new(
+        repo.to_path_buf(),
+        metadata,
+        fsevents_seq,
+        Arc::clone(&fallback_hits),
+        Instant::now(),
+    );
     let poller = thread::Builder::new()
         .name("git-watch-stat".into())
         .spawn(move || {
             crate::alloc::mobile_thread().ok();
             while !poller_stop.load(Ordering::Acquire) {
-                thread::park_timeout(STAT_POLL_INTERVAL);
+                thread::park_timeout(FAST_POLL_INTERVAL);
                 if poller_stop.load(Ordering::Acquire) {
                     break;
                 }
-                let next = fingerprint(&polled_repo, &metadata);
-                if next != prev {
-                    prev = next;
+                if state.step(Instant::now()).changed() {
                     tx.try_send(()).ok();
                 }
             }
@@ -520,104 +562,8 @@ fn register(
         _watcher: watcher,
         stop,
         poller,
+        fallback_hits,
     })
-}
-
-fn fingerprint(repo: &Path, metadata: &[PathBuf]) -> u64 {
-    let mut budget = STAT_ENTRY_BUDGET;
-    let mut acc = 0_u64;
-    visit_dir(repo, 0, true, &mut budget, &mut acc);
-    for root in metadata {
-        for leaf in ["HEAD", "index", "packed-refs", "config"] {
-            if budget == 0 {
-                break;
-            }
-            let path = root.join(leaf);
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                budget -= 1;
-                acc = acc.wrapping_add(hash_entry(&path, &meta));
-            }
-        }
-        for (dir_leaf, max_depth) in [("logs", 1_usize), ("worktrees", 4), ("refs", 4)] {
-            if budget == 0 {
-                break;
-            }
-            let path = root.join(dir_leaf);
-            if path.is_dir() {
-                visit_dir(
-                    &path,
-                    STAT_MAX_DEPTH - max_depth,
-                    false,
-                    &mut budget,
-                    &mut acc,
-                );
-            }
-        }
-    }
-    acc
-}
-
-fn visit_dir(dir: &Path, depth: usize, skip_ignored: bool, budget: &mut usize, acc: &mut u64) {
-    if *budget == 0 || depth > STAT_MAX_DEPTH {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if *budget == 0 {
-            return;
-        }
-        let name = entry.file_name();
-        if skip_ignored
-            && [
-                ".git",
-                "node_modules",
-                "target",
-                "dist",
-                "build",
-                ".next",
-                ".venv",
-            ]
-            .iter()
-            .any(|s| name == *s)
-        {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        *budget -= 1;
-        *acc = acc.wrapping_add(hash_entry(&path, &meta));
-        if meta.is_dir() && depth < STAT_MAX_DEPTH {
-            visit_dir(&path, depth + 1, skip_ignored, budget, acc);
-        }
-    }
-}
-
-fn hash_entry(path: &Path, meta: &fs::Metadata) -> u64 {
-    use krill_proto::os::ffi::OsStrExt as _;
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in path.as_os_str().as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h ^= meta.len();
-    h = h.wrapping_mul(0x0100_0000_01b3);
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .unwrap_or_default();
-    h ^= mtime.as_secs();
-    h = h.wrapping_mul(0x0100_0000_01b3);
-    h ^= u64::from(mtime.subsec_nanos());
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
 }
 
 // Resolve .git and commondir using files rather than starting git during watcher setup.
@@ -653,6 +599,13 @@ fn path_from_line(bytes: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(bytes))
 }
 
+fn relevant_worktree_path(path: &Path, repo: &Path) -> bool {
+    path.strip_prefix(repo).is_ok_and(|p| {
+        !p.components()
+            .any(|c| IGNORED_WORKTREE_DIRS.iter().any(|s| c.as_os_str() == *s))
+    })
+}
+
 fn relevant(path: &Path, repo: &Path, metadata: &[PathBuf]) -> bool {
     if metadata.iter().any(|root| {
         path.strip_prefix(root).is_ok_and(|p| {
@@ -674,21 +627,7 @@ fn relevant(path: &Path, repo: &Path, metadata: &[PathBuf]) -> bool {
     }) {
         return true;
     }
-    path.strip_prefix(repo).is_ok_and(|p| {
-        !p.components().any(|c| {
-            [
-                ".git",
-                "node_modules",
-                "target",
-                "dist",
-                "build",
-                ".next",
-                ".venv",
-            ]
-            .iter()
-            .any(|s| c.as_os_str() == *s)
-        })
-    })
+    relevant_worktree_path(path, repo)
 }
 
 #[cfg(test)]

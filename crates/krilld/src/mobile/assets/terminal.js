@@ -51,7 +51,7 @@ globalThis.MkKeyboard = (() => {
     if (
       next > 0 &&
       doc?.activeElement?.closest?.(
-        ".command-dock,.chat-composer,.sheet,.workspace-search,.gate-card",
+        ".command-dock,.chat-composer,.sheet,.workspace-search,.gate-card,.bot-group-panel,.bot-item-form,.bot-first-chat-form,.bots-redeem-form,.voice-add-row,.chat-search-bar",
       ) &&
       ((globalThis.scrollY || 0) > 0 || (vv.offsetTop || 0) > 0)
     ) {
@@ -70,6 +70,7 @@ globalThis.MkKeyboard = (() => {
     if (changed) {
       inset = next;
       doc?.documentElement?.style.setProperty("--keyboard-inset", `${inset}px`);
+      doc?.documentElement?.classList?.toggle?.("keyboard-open", inset > 0);
     }
 
     if (notify) for (const fn of listeners) fn(inset);
@@ -2046,26 +2047,30 @@ globalThis.MkTerminalCodec = (() => {
         if (!key.repeatable) return;
         this.heldPointer = e.pointerId;
         el.setPointerCapture?.(e.pointerId);
-        const token = this.repeatToken;
+        const token = this.repeatToken,
+          generation = this.generation;
+        const handleKeyError = (e) => {
+          if (this.disposed || generation !== this.generation) return;
+          const activeRepeat = token === this.repeatToken;
+          if (activeRepeat) this.stopRepeat();
+          if (e?.disconnected) {
+            if (!["disconnected", "ended", "denied"].includes(this.phase))
+              this.disconnect("disconnected", "Disconnected");
+            return;
+          }
+          if (activeRepeat) this.error(e);
+        };
         const tick = async () => {
           try {
             await this.sendKey(key.id);
             if (token === this.repeatToken && !this.disposed)
               this.repeatTimer = setTimeout(tick, 45);
           } catch (e) {
-            if (token === this.repeatToken) {
-              this.stopRepeat();
-              this.error(e);
-            }
+            handleKeyError(e);
           }
         };
         const initial = this.sendKey(key.id);
-        initial.catch((e) => {
-          if (token === this.repeatToken) {
-            this.stopRepeat();
-            this.error(e);
-          }
-        });
+        initial.catch(handleKeyError);
         this.repeatTimer = setTimeout(() => {
           initial.then(
             () => {

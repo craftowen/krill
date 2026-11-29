@@ -424,6 +424,37 @@ fn track_unread(
     }
 }
 
+/// Tracks unread state transitions for a remote host's sessions (`BOT-30`).
+fn track_remote_unread(
+    remote_unread: &mut BTreeSet<(String, SessionId)>,
+    host_id: &str,
+    old: &[Session],
+    new: &[Session],
+    focused: Option<SessionId>,
+) {
+    remote_unread.retain(|(h, id)| {
+        h != host_id
+            || new
+                .iter()
+                .any(|s| s.id == *id && s.status.state != AgentState::Exited && !s.agent_ended())
+    });
+    for s in new {
+        let before = old.iter().find(|o| o.id == s.id).map(|o| o.status.state);
+        let state = s.status.state;
+        if state == AgentState::Working {
+            remote_unread.remove(&(host_id.to_owned(), s.id));
+        } else if before.is_some_and(|b| b != state)
+            && matches!(
+                state,
+                AgentState::Done | AgentState::Waiting | AgentState::Blocked
+            )
+            && focused != Some(s.id)
+        {
+            remote_unread.insert((host_id.to_owned(), s.id));
+        }
+    }
+}
+
 fn basename(path: &Path) -> String {
     if windows_style(path) {
         let text = path.to_string_lossy();
@@ -636,14 +667,14 @@ impl UiExpansionState {
     }
 }
 
-/// 두 `Vec<PathBuf>`는 수동 프로젝트 순서(5번째)와 워크트리 순서(6번째 구간)다. postcard는 구조체 끝 필드 추가를
-/// 옛 파일에서 못 읽으므로 구간을 따로 덧붙인다. 옛 앱은 남는 바이트를 무시한다.
+/// 5번째 구간은 하위 호환용 로컬 `Vec<PathBuf>` 프로젝트 순서, 6번째 구간은 워크트리 순서,
+/// 7번째 구간(선택)은 호스트별 프로젝트 순서 `Vec<(HostId, PathBuf)>`다.
 type PersistedSidebarState = (
     Preferences,
     WorkspaceOptions,
     lineage::LineageState,
     UiExpansionState,
-    Vec<PathBuf>,
+    Vec<(HostId, PathBuf)>,
     Vec<PathBuf>,
 );
 
@@ -718,15 +749,23 @@ fn decode_state(bytes: &[u8]) -> io::Result<PersistedSidebarState> {
     }
     let (ui, rest) =
         postcard::take_from_bytes::<UiExpansionState>(rest).map_err(|e| invalid(&e.to_string()))?;
-    let (order, rest) = if rest.is_empty() {
+    let (legacy_order, rest) = if rest.is_empty() {
         (Vec::new(), rest)
     } else {
         postcard::take_from_bytes::<Vec<PathBuf>>(rest).map_err(|e| invalid(&e.to_string()))?
     };
-    let worktree_order = if rest.is_empty() {
-        Vec::new()
+    let (worktree_order, rest) = if rest.is_empty() {
+        (Vec::new(), rest)
     } else {
-        postcard::from_bytes::<Vec<PathBuf>>(rest).map_err(|e| invalid(&e.to_string()))?
+        postcard::take_from_bytes::<Vec<PathBuf>>(rest).map_err(|e| invalid(&e.to_string()))?
+    };
+    let order = if rest.is_empty() {
+        legacy_order
+            .into_iter()
+            .map(|p| (HostId::Local, p))
+            .collect()
+    } else {
+        postcard::from_bytes::<Vec<(HostId, PathBuf)>>(rest).map_err(|e| invalid(&e.to_string()))?
     };
     Ok(sanitize_persisted_sidebar_state((
         prefs,
@@ -802,10 +841,15 @@ fn sanitize_persisted_sidebar_state(
         .map(clean_persisted_path)
         .collect();
     let mut clean_order = Vec::with_capacity(order.len());
-    for p in order {
-        let cp = clean_persisted_path(p);
-        if !clean_order.contains(&cp) {
-            clean_order.push(cp);
+    for (host, p) in order {
+        let cp = if host.is_local() {
+            clean_persisted_path(p)
+        } else {
+            p
+        };
+        let key = (host, cp);
+        if !clean_order.contains(&key) {
+            clean_order.push(key);
         }
     }
     (
@@ -841,7 +885,7 @@ fn save_state(
     opts: &WorkspaceOptions,
     lin: &lineage::LineageState,
     ui: &UiExpansionState,
-    order: &[PathBuf],
+    order: &[(HostId, PathBuf)],
     worktree_order: &[PathBuf],
 ) -> io::Result<()> {
     let mut bytes = postcard::to_stdvec(prefs).map_err(io::Error::other)?;
@@ -854,10 +898,20 @@ fn save_state(
             if need_ui {
                 bytes.extend(postcard::to_stdvec(ui).map_err(io::Error::other)?);
                 if !order.is_empty() || !worktree_order.is_empty() {
-                    bytes.extend(postcard::to_stdvec(order).map_err(io::Error::other)?);
-                    if !worktree_order.is_empty() {
+                    let mut legacy_order = Vec::with_capacity(order.len());
+                    for (_, p) in order {
+                        if !legacy_order.contains(p) {
+                            legacy_order.push(p.clone());
+                        }
+                    }
+                    bytes.extend(postcard::to_stdvec(&legacy_order).map_err(io::Error::other)?);
+                    let has_remote_order = order.iter().any(|(h, _)| !h.is_local());
+                    if !worktree_order.is_empty() || has_remote_order {
                         bytes
                             .extend(postcard::to_stdvec(worktree_order).map_err(io::Error::other)?);
+                        if has_remote_order {
+                            bytes.extend(postcard::to_stdvec(order).map_err(io::Error::other)?);
+                        }
                     }
                 }
             }
@@ -983,8 +1037,8 @@ pub struct Sidebar {
     remote_manager: Option<HostManager>,
     remote_info: BTreeMap<String, krill_hosts::HostConnectionInfo>,
     collapsed_hosts: BTreeSet<HostId>,
-    /// 사용자가 끌어다 놓아 정한 프로젝트(저장소·폴더) 순서(`sidebar.bin` 5번째 구간).
-    project_order: Vec<PathBuf>,
+    /// 사용자가 끌어다 놓아 정한 호스트별 프로젝트(저장소·폴더) 순서(`sidebar.bin` 5·7번째 구간).
+    project_order: Vec<(HostId, PathBuf)>,
     worktree_order: Vec<PathBuf>,
     /// Runtime projection of Layout order; Layout remains the persisted source.
     session_order: BTreeMap<HostId, BTreeMap<SessionId, usize>>,
@@ -1100,6 +1154,8 @@ pub struct Sidebar {
     focused_host: HostId,
     /// 보지 않은 사이 완료·대기로 바뀐 세션(OWE-662).
     unread: BTreeSet<SessionId>,
+    /// 보지 않은 사이 완료·대기로 바뀐 원격 호스트 세션(`BOT-30`).
+    remote_unread: BTreeSet<(String, SessionId)>,
     /// 에이전트 대시보드에서 사용자가 클릭해 확인한 완료(`Done | Exited`) 세션과 읽은 순서.
     read_done: BTreeMap<(HostId, SessionId), ReadDoneEntry>,
     /// 다음 완료 카드 읽음 처리에 부여할 단조 증가 순번.
@@ -1179,6 +1235,15 @@ fn project_key(row: &Row) -> Option<((bool, String), &PathBuf)> {
     }
 }
 
+fn project_rank_on(host: &HostId, row: &Row, order: &[(HostId, PathBuf)]) -> usize {
+    project_key(row).map_or(0, |(_, path)| {
+        order
+            .iter()
+            .position(|(h, p)| h == host && p == path)
+            .map_or(usize::MAX, |i| i + 1)
+    })
+}
+
 /// Non-project groups retain their leading position; unordered projects follow
 /// saved ones in their existing order.
 fn project_rank(row: &Row, order: &[PathBuf]) -> usize {
@@ -1236,7 +1301,7 @@ impl ProjectMerge {
     }
 
     /// 프로젝트 → 작업 폴더 모르는 세션 순으로 편다.
-    fn finish(mut self, order: &[PathBuf]) -> (Vec<Row>, Vec<HostId>) {
+    fn finish(mut self, order: &[(HostId, PathBuf)]) -> (Vec<Row>, Vec<HostId>) {
         // Sort whole projects so remote projects and folders can move between
         // local repositories without separating their children.
         if !order.is_empty() {
@@ -1244,7 +1309,7 @@ impl ProjectMerge {
                 chunk
                     .rows
                     .first()
-                    .map_or(0, |(_, row)| project_rank(row, order))
+                    .map_or(0, |(host, row)| project_rank_on(host, row, order))
             });
         }
         let mut rows = Vec::new();
@@ -1422,6 +1487,7 @@ impl Sidebar {
             focused_synced: None,
             focused_host: HostId::Local,
             unread: BTreeSet::new(),
+            remote_unread: BTreeSet::new(),
             read_done: BTreeMap::new(),
             next_read_done_seq: 0,
             agents: Vec::new(),
@@ -1783,7 +1849,17 @@ impl Sidebar {
         snapshot: Snapshot,
         cx: &mut Context<Self>,
     ) {
+        let focused = self
+            .focused
+            .filter(|_| self.focused_host == HostId::Remote(id.to_owned()));
         if let Some(remote) = self.remote_hosts.iter_mut().find(|r| r.id == id) {
+            track_remote_unread(
+                &mut self.remote_unread,
+                id,
+                &remote.snapshot.sessions,
+                &snapshot.sessions,
+                focused,
+            );
             remote.status = status;
             remote.snapshot = snapshot;
         } else {
@@ -1798,6 +1874,14 @@ impl Sidebar {
             });
         }
         self.prune_read_done_for_host(&HostId::Remote(id.to_owned()), cx);
+        self.rebuild(cx);
+    }
+
+    /// 테스트에서 원격 호스트를 제거한다.
+    #[doc(hidden)]
+    pub fn remove_remote_host_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.remote_hosts.retain(|r| r.id != id);
+        self.remote_unread.retain(|(h, _)| h != id);
         self.rebuild(cx);
     }
 
@@ -1978,6 +2062,8 @@ impl Sidebar {
                 });
                 s.remote_closed_sessions
                     .retain(|id, _| s.remote_hosts.iter().any(|entry| entry.id == *id));
+                s.remote_unread
+                    .retain(|(id, _)| s.remote_hosts.iter().any(|entry| entry.id == *id));
                 s.remote_poll_pacing
                     .retain(|id, _| s.remote_hosts.iter().any(|entry| entry.id == *id));
                 s.remote_orchestration.retain(|host, _| {
@@ -2290,6 +2376,16 @@ impl Sidebar {
                                     || s.remote_prompt_histories.get(&id) != Some(&histories)
                                     || s.remote_closed_sessions.get(&id) != Some(&closed)
                                 {
+                                    let focused_on_remote = s
+                                        .focused
+                                        .filter(|_| s.focused_host == HostId::Remote(id.clone()));
+                                    track_remote_unread(
+                                        &mut s.remote_unread,
+                                        &id,
+                                        &entry.snapshot.sessions,
+                                        &snap.sessions,
+                                        focused_on_remote,
+                                    );
                                     entry.status = HostStatus::Connected;
                                     entry.snapshot = snap;
                                     entry.meta = meta;
@@ -2491,9 +2587,14 @@ impl Sidebar {
                 }
             }
         }
-        if host.is_local() {
-            changed |= self.unread.remove(&id);
-            crate::alert::dismiss(id, cx);
+        match host {
+            HostId::Local => {
+                changed |= self.unread.remove(&id);
+                crate::alert::dismiss(id, cx);
+            }
+            HostId::Remote(host_id) => {
+                changed |= self.remote_unread.remove(&(host_id.clone(), id));
+            }
         }
         if changed {
             self.rebuild(cx);
@@ -2593,10 +2694,13 @@ impl Sidebar {
         self.unread.contains(&id)
     }
 
-    /// 호스트를 확인하는 미확인 여부 조회(미확인 추적은 로컬 호스트 세션에만 적용된다).
+    /// 호스트를 확인하는 미확인 여부 조회(로컬·원격 호스트 세션 모두 지원, `BOT-30`).
     #[must_use]
     pub fn is_unread_on(&self, host: &HostId, id: SessionId) -> bool {
-        host.is_local() && self.is_unread(id)
+        match host {
+            HostId::Local => self.unread.contains(&id),
+            HostId::Remote(host_id) => self.remote_unread.contains(&(host_id.clone(), id)),
+        }
     }
 
     /// 에이전트 대시보드에서 완료(`Done | Exited`) 카드가 이미 읽음 처리된 상태면 읽은 순번(`Some(seq)`)을 돌려준다.
@@ -2606,7 +2710,7 @@ impl Sidebar {
         if !matches!(session.status.state, AgentState::Done | AgentState::Exited) {
             return None;
         }
-        if host.is_local() && self.unread.contains(&session.id) {
+        if self.is_unread_on(host, session.id) {
             return None;
         }
         let entry = self.read_done.get(&(host.clone(), session.id))?;
@@ -2632,7 +2736,10 @@ impl Sidebar {
         id: SessionId,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut changed = host.is_local() && self.unread.remove(&id);
+        let mut changed = match host {
+            HostId::Local => self.unread.remove(&id),
+            HostId::Remote(host_id) => self.remote_unread.remove(&(host_id.clone(), id)),
+        };
         if let Some(session) = self.session_on(host, id)
             && matches!(session.status.state, AgentState::Done | AgentState::Exited)
         {
@@ -2734,10 +2841,14 @@ impl Sidebar {
         }
     }
 
-    /// Orca "Mark Unread" on a bot row: shows the session as unread again (local sessions only,
-    /// like the unread set itself).
+    /// Orca "Mark Unread" on a bot row: shows the session as unread again (local and remote
+    /// hosts, `BOT-30`).
     pub fn mark_session_unread(&mut self, host: &HostId, id: SessionId, cx: &mut Context<Self>) {
-        if host.is_local() && self.unread.insert(id) {
+        let inserted = match host {
+            HostId::Local => self.unread.insert(id),
+            HostId::Remote(host_id) => self.remote_unread.insert((host_id.clone(), id)),
+        };
+        if inserted {
             cx.notify();
         }
     }
@@ -2760,13 +2871,17 @@ impl Sidebar {
                 .find(|r| r.id == *id)
                 .map_or(&[], |r| &r.snapshot.sessions),
         };
-        let is_local = host.is_local();
         let unread = &self.unread;
+        let remote_unread = &self.remote_unread;
         self.read_done.retain(|(h, id), entry| {
             if h != host {
                 return true;
             }
-            if is_local && unread.contains(id) {
+            let is_unread = match h {
+                HostId::Local => unread.contains(id),
+                HostId::Remote(host_id) => remote_unread.contains(&(host_id.clone(), *id)),
+            };
+            if is_unread {
                 return false;
             }
             let Some(session) = sessions.iter().find(|s| s.id == *id) else {
@@ -2787,9 +2902,6 @@ impl Sidebar {
         path: &Path,
         cx: &mut Context<Self>,
     ) {
-        if !host.is_local() {
-            return;
-        }
         let ids: Vec<_> = self
             .snapshot_for(host)
             .sessions
@@ -2824,10 +2936,15 @@ impl Sidebar {
             self.focused != session || (session.is_some() && self.focused_host != next_host);
         self.focused = session;
         self.focused_host = next_host;
-        if !self.focused_host.is_local() {
+        if let HostId::Remote(host_id) = &self.focused_host {
+            let cleared =
+                session.is_some_and(|id| self.remote_unread.remove(&(host_id.clone(), id)));
             self.focused_synced = None;
             if changed {
                 self.reveal_focused(cx);
+            }
+            if changed || cleared {
+                cx.notify();
             }
             return;
         }
@@ -3019,12 +3136,32 @@ impl Sidebar {
             })
     }
 
+    fn uncollapse_on(&mut self, host: &HostId, path: &Path) -> bool {
+        if host.is_local() {
+            return self.collapsed.remove(path);
+        }
+        let was_collapsed = self.is_collapsed_on(host, path);
+        if was_collapsed {
+            self.remote_collapsed
+                .insert((host.clone(), path.to_path_buf()), false);
+        }
+        was_collapsed
+    }
+
+    fn project_order_for(&self, host: &HostId) -> Vec<PathBuf> {
+        self.project_order
+            .iter()
+            .filter(|(h, _)| h == host)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
     fn reveal_worktree_on(&mut self, host: &HostId, target_wt: Option<&Path>) -> bool {
         let mut uncollapsed = self.collapsed_hosts.remove(host);
         let Some(wt) = target_wt else {
             return uncollapsed;
         };
-        if self.collapsed.remove(wt) {
+        if self.uncollapse_on(host, wt) {
             uncollapsed = true;
         }
         if host.is_local() {
@@ -3060,7 +3197,7 @@ impl Sidebar {
             .map(|(repo, _)| repo.clone())
             .collect();
         for repo in &parent_repos {
-            if self.collapsed.remove(repo) {
+            if self.uncollapse_on(host, repo) {
                 uncollapsed = true;
             }
             if is_claude_wt && self.shown_external.insert(repo.clone()) {
@@ -3074,7 +3211,23 @@ impl Sidebar {
                 parent_repos.iter().map(PathBuf::as_path).collect()
             };
             for project_path in candidate_projects {
+                if self.uncollapse_on(host, project_path) {
+                    uncollapsed = true;
+                }
                 let key = basename(project_path).to_ascii_lowercase();
+                let matching_remote: Vec<PathBuf> = self
+                    .remote_collapsed
+                    .iter()
+                    .filter(|((h, p), closed)| {
+                        **closed && h == host && basename(p).to_ascii_lowercase() == key
+                    })
+                    .map(|((_, p), _)| p.clone())
+                    .collect();
+                for path in matching_remote {
+                    if self.uncollapse_on(host, &path) {
+                        uncollapsed = true;
+                    }
+                }
                 let matching_collapsed: Vec<PathBuf> = self
                     .collapsed
                     .iter()
@@ -3182,29 +3335,35 @@ impl Sidebar {
     /// 워크트리 카드의 3행 에이전트 알약 바 클릭 시 하위 세션 목록을 펼치거나 접는다.
     /// 펼침 집합은 `UiExpansionState`에 저장해 재시작 후에도 유지한다(OWE-845).
     pub fn toggle_card_sessions(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.toggle_card_sessions_on(&HostId::Local, path, cx);
+    }
+
+    pub fn toggle_card_sessions_on(&mut self, host: &HostId, path: &Path, cx: &mut Context<Self>) {
         if self.expanded_cards.remove(path) {
             self.manually_folded_cards.insert(path.to_path_buf());
             if let Some(c) = self.cursor
+                && self.same_machine_host(self.row_host(c), host)
                 && matches!(
                     self.rows.get(c),
                     Some(Row::Session(s, true)) if s.worktree.as_deref() == Some(path)
                 )
             {
-                self.cursor = self
-                    .rows
-                    .iter()
-                    .position(|r| matches!(r, Row::Worktree(p) if p == path));
+                self.cursor = self.rows.iter().enumerate().position(|(i, r)| {
+                    self.same_machine_host(self.row_host(i), host)
+                        && matches!(r, Row::Worktree(p) if p == path)
+                });
             }
             self.write_state(cx);
             cx.notify();
         } else {
             self.manually_folded_cards.remove(path);
             self.expanded_cards.insert(path.to_path_buf());
-            self.collapsed.remove(path);
+            self.uncollapse_on(host, path);
             if let Some(focused_id) = self.focused
-                && self.folder_on(&HostId::Local, focused_id) == Some(path)
+                && self.same_machine_host(&self.focused_host, host)
+                && self.folder_on(host, focused_id) == Some(path)
                 && let Some(idx) = self.rows.iter().enumerate().position(|(i, r)| {
-                    self.row_host(i).is_local()
+                    self.same_machine_host(self.row_host(i), host)
                         && matches!(r, Row::Session(s, true) if s.id == focused_id)
                 })
             {
@@ -3576,13 +3735,32 @@ impl Sidebar {
                 continue;
             };
             self.pending_added_projects
-                .remove(&(host, added_path.clone()));
+                .remove(&(host.clone(), added_path.clone()));
             self.removed_projects.retain(|p| {
                 !path_identity::same(p, &actual_repo) && !path_identity::same(p, &actual_wt)
             });
-            self.collapsed.retain(|p| {
-                !path_identity::same(p, &actual_repo) && !path_identity::same(p, &actual_wt)
-            });
+            if host.is_local() {
+                self.collapsed.retain(|p| {
+                    !path_identity::same(p, &actual_repo) && !path_identity::same(p, &actual_wt)
+                });
+            } else {
+                self.uncollapse_on(&host, &actual_repo);
+                self.uncollapse_on(&host, &actual_wt);
+                let matching_remote: Vec<PathBuf> = self
+                    .remote_collapsed
+                    .iter()
+                    .filter(|((h, p), closed)| {
+                        **closed
+                            && h == &host
+                            && (path_identity::same(p, &actual_repo)
+                                || path_identity::same(p, &actual_wt))
+                    })
+                    .map(|((_, p), _)| p.clone())
+                    .collect();
+                for p in matching_remote {
+                    self.uncollapse_on(&host, &p);
+                }
+            }
             self.sleeping_worktrees
                 .retain(|p| !path_identity::same(p, &actual_wt));
             self.recently_created_worktrees.insert(actual_wt.clone());
@@ -4574,14 +4752,28 @@ impl Sidebar {
 
     /// 프로젝트(저장소·폴더) `from`을 `to` 자리로 옮기고 보이는 순서를 저장한다.
     pub fn move_project(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
-        let mut order: Vec<PathBuf> = self
+        self.move_project_on(&HostId::Local, from, &HostId::Local, to, cx);
+    }
+
+    pub fn move_project_on(
+        &mut self,
+        from_host: &HostId,
+        from: &Path,
+        to_host: &HostId,
+        to: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let mut order: Vec<(HostId, PathBuf)> = self
             .rows
             .iter()
-            .filter_map(|row| project_key(row).map(|(_, path)| path.clone()))
+            .enumerate()
+            .filter_map(|(i, row)| {
+                project_key(row).map(|(_, path)| (self.row_host(i).clone(), path.clone()))
+            })
             .collect();
         let (Some(i), Some(j)) = (
-            order.iter().position(|p| p == from),
-            order.iter().position(|p| p == to),
+            order.iter().position(|(h, p)| h == from_host && p == from),
+            order.iter().position(|(h, p)| h == to_host && p == to),
         ) else {
             return;
         };
@@ -4591,9 +4783,9 @@ impl Sidebar {
         let moved = order.remove(i);
         order.insert(j, moved);
         // 지금 안 보이는(필터·접힌 호스트) 프로젝트의 예전 자리도 뒤에 남겨 둔다.
-        for p in &self.project_order {
-            if !order.contains(p) {
-                order.push(p.clone());
+        for entry in &self.project_order {
+            if !order.contains(entry) {
+                order.push(entry.clone());
             }
         }
         self.project_order = order;
@@ -4638,6 +4830,12 @@ impl Sidebar {
         let next_open = open.unwrap_or(closed);
         self.remote_collapsed
             .insert((host.clone(), path.to_path_buf()), !next_open);
+        if next_open {
+            self.manually_folded_cards.remove(path);
+            self.expanded_cards.insert(path.to_path_buf());
+        } else {
+            self.expanded_cards.remove(path);
+        }
         self.rebuild(cx);
     }
 
@@ -4787,7 +4985,7 @@ impl Sidebar {
                 item.title = title;
                 item.agent = agent;
                 item.state = Some(s.status.state);
-                item.unread = host.is_local() && self.unread.contains(&s.id);
+                item.unread = self.is_unread_on(&host, s.id);
                 item.age = age;
                 item.is_current_tab = is_current_tab;
                 item.is_current_worktree = is_current_worktree;
@@ -4863,8 +5061,9 @@ impl Sidebar {
                     .filter(|_| &host == focused_host)
                     .filter(|id| sessions_in_wt.iter().any(|s| s.id == *id))
                     .or_else(|| sessions_in_wt.first().map(|s| s.id));
-                let unread =
-                    host.is_local() && sessions_in_wt.iter().any(|s| self.unread.contains(&s.id));
+                let unread = sessions_in_wt
+                    .iter()
+                    .any(|s| self.is_unread_on(&host, s.id));
                 let pairs: Vec<_> = sessions_in_wt
                     .iter()
                     .filter(|s| {
@@ -5701,7 +5900,7 @@ impl Sidebar {
             .iter()
             .filter(|s| !s.is_exited() && s.worktree.as_deref() == Some(tree))
             .collect();
-        let unread = host.is_local() && sessions.iter().any(|s| self.unread.contains(&s.id));
+        let unread = sessions.iter().any(|s| self.is_unread_on(host, s.id));
         let pairs: Vec<_> = sessions
             .iter()
             .filter(|s| {
@@ -5808,3 +6007,47 @@ mod tests;
 
 #[cfg(test)]
 mod project_order_tests;
+
+#[cfg(test)]
+mod remote_unread_tests {
+    use super::*;
+
+    fn session_with_state(id: u64, state: AgentState) -> Session {
+        Session {
+            id: SessionId(id),
+            status: AgentStatus {
+                state,
+                ..AgentStatus::UNKNOWN
+            },
+            worktree: None,
+            cwd: None,
+            account: None,
+        }
+    }
+
+    #[test]
+    fn remote_unread_tracks_background_done_and_clears_on_working_or_exit() {
+        let mut remote_unread = BTreeSet::new();
+        let old = vec![session_with_state(7, AgentState::Working)];
+        let done = vec![session_with_state(7, AgentState::Done)];
+
+        // Transition Working -> Done while unfocused marks (remote, 7) unread (`BOT-30`).
+        track_remote_unread(&mut remote_unread, "macmini", &old, &done, None);
+        assert!(remote_unread.contains(&("macmini".to_owned(), SessionId(7))));
+        assert!(!remote_unread.contains(&("other".to_owned(), SessionId(7))));
+
+        // Resuming Working clears unread.
+        track_remote_unread(&mut remote_unread, "macmini", &done, &old, None);
+        assert!(!remote_unread.contains(&("macmini".to_owned(), SessionId(7))));
+
+        // Transition while focused does not mark unread.
+        track_remote_unread(
+            &mut remote_unread,
+            "macmini",
+            &old,
+            &done,
+            Some(SessionId(7)),
+        );
+        assert!(!remote_unread.contains(&("macmini".to_owned(), SessionId(7))));
+    }
+}

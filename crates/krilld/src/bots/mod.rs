@@ -193,6 +193,8 @@ impl BotsManager {
             return;
         }
         self.ensure_runtime_rehydrated(registry);
+        self.groups
+            .reconcile_live_sessions(|sid| registry.is_session_live(sid));
         self.reconcile_enabled_workers();
         let cut_turns = self.runtime.pending_unnotified_restart_cuts();
         if !cut_turns.is_empty() {
@@ -404,14 +406,40 @@ impl BotsManager {
         is_observer: bool,
         req: BotRpcRequest,
     ) -> BotRpcResponse {
-        if let Ok(resp) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.dispatch_rpc(registry, peer_session, is_observer, req)
-        })) {
+        // Unwrap `WithCapabilities` iteratively BEFORE entering the large `dispatch_rpc`
+        // stack frame so dev builds never double-stack `dispatch_rpc` (LIVE-01 / CORE-05).
+        let mut caps: Option<Vec<String>> = None;
+        let mut depth = 0usize;
+        let mut current = req;
+        while let BotRpcRequest::WithCapabilities {
+            capabilities,
+            request,
+        } = current
+        {
+            depth += 1;
+            if depth > 1 {
+                return BotRpcResponse::Error(
+                    "nested WithCapabilities request is not allowed".to_owned(),
+                );
+            }
+            caps = Some(capabilities);
+            current = *request;
+        }
+        let mut resp = if let Ok(resp) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.dispatch_rpc(registry, peer_session, is_observer, current)
+            })) {
             resp
         } else {
             tracing::warn!("bot RPC handler panicked; isolated");
             BotRpcResponse::Error("internal bot RPC panic".to_owned())
+        };
+        if let Some(capabilities) = caps
+            && !client_supports_item_waiting(&capabilities)
+        {
+            downgrade_response_for_legacy_client(&mut resp);
         }
+        resp
     }
 
     /// Dispatches a [`BotRpcRequest`] while enforcing backward-compatible item downgrades for
@@ -528,6 +556,9 @@ impl BotsManager {
             self.store.bind_link_session(link_id, new, now_ms()).ok();
         }
         self.groups.rebind_session(old, new);
+        if let Some(connectors) = self.connectors.get() {
+            connectors.rebind_session(old, new);
+        }
         for sid in lock(&self.active_cron_sessions).values_mut() {
             if *sid == old {
                 *sid = new;
@@ -606,9 +637,10 @@ impl BotsManager {
                     let home = crate::usage::accounts::default_home();
                     let accounts_snap =
                         crate::usage::accounts::refresh_accounts(&home, Some(&self.state_dir));
-                    self.runtime.poll_rate_limit_auto_continues(
+                    self.runtime.poll_rate_limit_auto_continues_with_connectors(
                         registry,
                         &self.store,
+                        self.connectors.get().map(Arc::as_ref),
                         auto_continue_enabled,
                         &accounts_snap,
                         secs,
@@ -1006,15 +1038,8 @@ impl BotsManager {
 
         let ts = now_ms();
         match req {
-            BotRpcRequest::WithCapabilities {
-                capabilities,
-                request,
-            } => {
-                let mut resp = self.dispatch_rpc(registry, peer_session, is_observer, *request);
-                if !client_supports_item_waiting(&capabilities) {
-                    downgrade_response_for_legacy_client(&mut resp);
-                }
-                resp
+            BotRpcRequest::WithCapabilities { .. } => {
+                BotRpcResponse::Error("nested WithCapabilities request is not allowed".to_owned())
             }
             BotRpcRequest::ListBots => match self.store.list_bots() {
                 Ok(bots) => BotRpcResponse::Bots(bots),
@@ -1031,6 +1056,15 @@ impl BotsManager {
                 {
                     return BotRpcResponse::Error(err);
                 }
+                if params.permission_mode.is_none() {
+                    params.permission_mode = Some(
+                        registry
+                            .agent_control()
+                            .agents()
+                            .map(|a| a.permission)
+                            .unwrap_or_default(),
+                    );
+                }
                 if krill_proto::agent::canonical_id(params.agent_id.trim()) == "agy"
                     && let Some(ref model) = params.model
                     && let Some((family, eff)) = crate::mobile::fold_agy_model_selection(
@@ -1041,6 +1075,14 @@ impl BotsManager {
                 {
                     params.model = Some(family);
                     params.effort = Some(eff);
+                }
+                if let Err(err) = validate_bot_launch_overrides(
+                    registry,
+                    &params.agent_id,
+                    params.model.as_deref(),
+                    params.effort.as_deref(),
+                ) {
+                    return BotRpcResponse::Error(err);
                 }
                 match self.store.create_bot(*params, ts) {
                     Ok(bot) => {
@@ -1056,6 +1098,15 @@ impl BotsManager {
                 {
                     return BotRpcResponse::Error(err);
                 }
+                if params.base.permission_mode.is_none() {
+                    params.base.permission_mode = Some(
+                        registry
+                            .agent_control()
+                            .agents()
+                            .map(|a| a.permission)
+                            .unwrap_or_default(),
+                    );
+                }
                 if krill_proto::agent::canonical_id(params.base.agent_id.trim()) == "agy"
                     && let Some(ref model) = params.base.model
                     && let Some((family, eff)) = crate::mobile::fold_agy_model_selection(
@@ -1066,6 +1117,14 @@ impl BotsManager {
                 {
                     params.base.model = Some(family);
                     params.base.effort = Some(eff);
+                }
+                if let Err(err) = validate_bot_launch_overrides(
+                    registry,
+                    &params.base.agent_id,
+                    params.base.model.as_deref(),
+                    params.base.effort.as_deref(),
+                ) {
+                    return BotRpcResponse::Error(err);
                 }
                 match self.store.create_bot_v2(*params, ts) {
                     Ok(bot) => {
@@ -1116,6 +1175,34 @@ impl BotsManager {
                     {
                         params.model = krill_proto::bots::FieldPatch::Set(family);
                         params.effort = krill_proto::bots::FieldPatch::Set(eff);
+                    }
+                }
+                if let Some(eff_agent_raw) = params
+                    .agent_id
+                    .as_deref()
+                    .or_else(|| prev_bot.as_ref().map(|b| b.agent_id.as_str()))
+                {
+                    let next_model = match &params.model {
+                        krill_proto::bots::FieldPatch::Set(m) => Some(m.as_str()),
+                        krill_proto::bots::FieldPatch::Clear => None,
+                        krill_proto::bots::FieldPatch::Unchanged => {
+                            prev_bot.as_ref().and_then(|b| b.model.as_deref())
+                        }
+                    };
+                    let next_effort = match &params.effort {
+                        krill_proto::bots::FieldPatch::Set(e) => Some(e.as_str()),
+                        krill_proto::bots::FieldPatch::Clear => None,
+                        krill_proto::bots::FieldPatch::Unchanged => {
+                            prev_bot.as_ref().and_then(|b| b.effort.as_deref())
+                        }
+                    };
+                    if let Err(err) = validate_bot_launch_overrides(
+                        registry,
+                        eff_agent_raw,
+                        next_model,
+                        next_effort,
+                    ) {
+                        return BotRpcResponse::Error(err);
                     }
                 }
                 match self.store.update_bot(*params, ts) {
@@ -1181,7 +1268,7 @@ impl BotsManager {
                 }
                 lock(&self.active_cron_sessions).retain(|(bid, _), _| bid != &bot_id);
                 match self.store.delete_bot_with_cleanup(&bot_id, delete_home) {
-                    Ok((removed, removed_group_ids)) => {
+                    Ok((removed, removed_group_ids, home_err)) => {
                         self.groups.on_bot_deleted(&bot_id, &removed_group_ids);
                         self.items.delete_bot_items(&bot_id).ok();
                         let mut extra_refs = collect_bot_secret_refs(&removed);
@@ -1203,7 +1290,11 @@ impl BotsManager {
                         lock(&self.composio_statuses).remove(&bot_id);
                         lock(&self.composio_last_poll_ms).remove(&bot_id);
                         self.reconcile_all_lazy_workers();
-                        BotRpcResponse::Deleted { bot_id }
+                        if let Some(err) = home_err {
+                            BotRpcResponse::Error(err.to_string())
+                        } else {
+                            BotRpcResponse::Deleted { bot_id }
+                        }
                     }
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
@@ -1595,41 +1686,35 @@ impl BotsManager {
                 option_index,
                 decision_id,
                 request_id,
-            } => match self.items.answer_item(
+            } => self.handle_answer_bot_item(
+                registry,
                 &item_id,
                 answer_text.as_deref(),
                 option_index,
                 decision_id.as_deref(),
                 request_id.as_deref(),
+                false,
                 &default_actor,
                 ts,
-            ) {
-                Ok(outcome) => {
-                    if outcome.should_wake_bot
-                        && let Ok(Some(bot)) = self.store.get_bot(&outcome.item.owner_bot_id)
-                        && !bot.paused
-                    {
-                        let wake_prompt = format!(
-                            "[Owner answered item #{}: {}]\nDecision: {}",
-                            outcome.item.number, outcome.item.title, outcome.answer_summary
-                        );
-                        self.runtime
-                            .deliver_or_wake_bot(
-                                registry,
-                                &self.store,
-                                &self.secrets,
-                                &self.tool_relay,
-                                &self.composio_base_url,
-                                &bot.id,
-                                &wake_prompt,
-                                ts,
-                            )
-                            .ok();
-                    }
-                    BotRpcResponse::Item(Box::new(outcome.item))
-                }
-                Err(err) => BotRpcResponse::Error(err.to_string()),
-            },
+            ),
+            BotRpcRequest::AnswerBotItemWithOptions {
+                item_id,
+                answer_text,
+                option_index,
+                decision_id,
+                request_id,
+                skip_remaining,
+            } => self.handle_answer_bot_item(
+                registry,
+                &item_id,
+                answer_text.as_deref(),
+                option_index,
+                decision_id.as_deref(),
+                request_id.as_deref(),
+                skip_remaining,
+                &default_actor,
+                ts,
+            ),
             BotRpcRequest::MarkBotItemsOpened {
                 bot_id,
                 up_to_event_id,
@@ -1738,7 +1823,15 @@ impl BotsManager {
             },
             BotRpcRequest::DeleteGroup { group_id } => {
                 match self.groups.delete_group(&self.store, &group_id) {
-                    Ok(()) => BotRpcResponse::Ok,
+                    Ok(()) => {
+                        self.runtime.stop_sessions_for_group(
+                            registry,
+                            &self.tool_relay,
+                            &group_id,
+                            None,
+                        );
+                        BotRpcResponse::Ok
+                    }
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
@@ -1783,6 +1876,14 @@ impl BotsManager {
                 text,
                 reply_mode,
             } => {
+                if caller_bot.is_none() && text.trim().eq_ignore_ascii_case("/clear") {
+                    return self.handle_clear_group_thread(
+                        registry,
+                        &group_id,
+                        thread_id.as_deref(),
+                        ts,
+                    );
+                }
                 let effective_sender = if sender.trim().is_empty() {
                     caller_bot.as_ref().map_or("", |(bid, _)| bid.as_str())
                 } else {
@@ -1810,9 +1911,17 @@ impl BotsManager {
             {
                 Ok(stopped) => {
                     for (bid, sid) in stopped {
-                        self.runtime
-                            .stop_session(registry, &self.tool_relay, &bid, sid)
-                            .ok();
+                        if self
+                            .runtime
+                            .interrupt_group_turn(registry, &self.store, &bid, sid)
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                bot_id = %bid,
+                                session = sid.0,
+                                "failed to interrupt group turn"
+                            );
+                        }
                     }
                     BotRpcResponse::Ok
                 }
@@ -1858,6 +1967,14 @@ impl BotsManager {
                 text,
                 audience,
             } => {
+                if caller_bot.is_none() && text.trim().eq_ignore_ascii_case("/clear") {
+                    return self.handle_clear_group_thread(
+                        registry,
+                        &group_id,
+                        thread_id.as_deref(),
+                        ts,
+                    );
+                }
                 let effective_sender = if sender.trim().is_empty() {
                     caller_bot.as_ref().map_or("", |(bid, _)| bid.as_str())
                 } else {
@@ -1888,14 +2005,26 @@ impl BotsManager {
             ) {
                 Ok(stopped) => {
                     for (bid, sid) in stopped {
-                        self.runtime
-                            .stop_session(registry, &self.tool_relay, &bid, sid)
-                            .ok();
+                        if self
+                            .runtime
+                            .interrupt_group_turn(registry, &self.store, &bid, sid)
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                bot_id = %bid,
+                                session = sid.0,
+                                "failed to interrupt group member turn"
+                            );
+                        }
                     }
                     BotRpcResponse::Ok
                 }
                 Err(err) => BotRpcResponse::Error(err.to_string()),
             },
+            BotRpcRequest::ClearGroupThread {
+                group_id,
+                thread_id,
+            } => self.handle_clear_group_thread(registry, &group_id, thread_id.as_deref(), ts),
             BotRpcRequest::SendBotMail {
                 from,
                 to_bot,
@@ -2290,6 +2419,15 @@ impl BotsManager {
                 {
                     return BotRpcResponse::Error(err);
                 }
+                if params.base.permission_mode.is_none() {
+                    params.base.permission_mode = Some(
+                        registry
+                            .agent_control()
+                            .agents()
+                            .map(|a| a.permission)
+                            .unwrap_or_default(),
+                    );
+                }
                 if krill_proto::agent::canonical_id(params.base.agent_id.trim()) == "agy"
                     && let Some(ref model) = params.base.model
                     && let Some((family, eff)) = crate::mobile::fold_agy_model_selection(
@@ -2300,6 +2438,16 @@ impl BotsManager {
                 {
                     params.base.model = Some(family);
                     params.base.effort = Some(eff);
+                }
+                if !params.base.agent_id.trim().is_empty()
+                    && let Err(err) = validate_bot_launch_overrides(
+                        registry,
+                        &params.base.agent_id,
+                        params.base.model.as_deref(),
+                        params.base.effort.as_deref(),
+                    )
+                {
+                    return BotRpcResponse::Error(err);
                 }
                 match self
                     .store
@@ -2455,6 +2603,32 @@ impl BotsManager {
                     Err(detail) => BotRpcResponse::Error(detail.message),
                 }
             }
+        }
+    }
+
+    fn handle_clear_group_thread(
+        &self,
+        registry: &Registry,
+        group_id: &str,
+        thread_id: Option<&str>,
+        ts: u64,
+    ) -> BotRpcResponse {
+        match self
+            .groups
+            .clear_group_thread(&self.store, group_id, thread_id, ts)
+        {
+            Ok((cleared_tid, room)) => {
+                if let Some(tid) = cleared_tid {
+                    self.runtime.stop_sessions_for_group(
+                        registry,
+                        &self.tool_relay,
+                        group_id,
+                        Some(&tid),
+                    );
+                }
+                BotRpcResponse::GroupRoom(room)
+            }
+            Err(err) => BotRpcResponse::Error(err.to_string()),
         }
     }
 
@@ -2751,6 +2925,90 @@ impl BotsManager {
 
         map.into_values().collect()
     }
+
+    #[expect(clippy::too_many_arguments, reason = "item answer dispatch context")]
+    fn handle_answer_bot_item(
+        &self,
+        registry: &Registry,
+        item_id: &str,
+        answer_text: Option<&str>,
+        option_index: Option<u32>,
+        decision_id: Option<&str>,
+        request_id: Option<&str>,
+        skip_remaining: bool,
+        actor: &BotItemActor,
+        ts: u64,
+    ) -> BotRpcResponse {
+        match self.items.answer_item_with_options(
+            item_id,
+            answer_text,
+            option_index,
+            decision_id,
+            request_id,
+            actor,
+            ts,
+            skip_remaining,
+        ) {
+            Ok(outcome) => {
+                if outcome.should_wake_bot
+                    && let Ok(Some(bot)) = self.store.get_bot(&outcome.item.owner_bot_id)
+                    && !bot.paused
+                {
+                    let wake_prompt = format!(
+                        "[Owner answered item #{}: {}]\nDecision: {}",
+                        outcome.item.number, outcome.item.title, outcome.answer_summary
+                    );
+                    // Deliver to the originating live group/linked session when still alive
+                    // before falling back to private Home (`BOT-17`), and log failures.
+                    let delivered_origin = if let Some(origin_sid) = outcome.origin_session_id
+                        && registry.is_session_live(origin_sid)
+                        && self.runtime.session_belongs_to_bot(origin_sid, &bot.id)
+                    {
+                        if self
+                            .runtime
+                            .deliver_turn(registry, &self.store, origin_sid, &bot.id, &wake_prompt)
+                            .is_ok()
+                        {
+                            true
+                        } else {
+                            tracing::warn!(
+                                bot_id = %bot.id,
+                                item_uid = %outcome.item.uid,
+                                session = origin_sid.0,
+                                "failed to deliver item answer wake prompt to originating session; falling back"
+                            );
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !delivered_origin
+                        && self
+                            .runtime
+                            .deliver_or_wake_bot(
+                                registry,
+                                &self.store,
+                                &self.secrets,
+                                &self.tool_relay,
+                                &self.composio_base_url,
+                                &bot.id,
+                                &wake_prompt,
+                                ts,
+                            )
+                            .is_err()
+                    {
+                        tracing::warn!(
+                            bot_id = %bot.id,
+                            item_uid = %outcome.item.uid,
+                            "failed to deliver item answer wake prompt"
+                        );
+                    }
+                }
+                BotRpcResponse::Item(Box::new(outcome.item))
+            }
+            Err(err) => BotRpcResponse::Error(err.to_string()),
+        }
+    }
 }
 
 /// Authorizes a request coming from inside a live bot session (`Scope::Session(bot_sid)`).
@@ -2805,11 +3063,20 @@ fn authorize_bot_session_rpc(
         BotRpcRequest::OfferBot { bot_id, .. } if bot_id == caller_bot => Ok(()),
         BotRpcRequest::OfferBot { .. } => deny("cannot propose a bot for another bot"),
         BotRpcRequest::SendGroupMessage {
-            group_id, sender, ..
+            group_id,
+            sender,
+            text,
+            ..
         }
         | BotRpcRequest::SendGroupMessageWithAudience {
-            group_id, sender, ..
+            group_id,
+            sender,
+            text,
+            ..
         } => {
+            if text.trim().eq_ignore_ascii_case("/clear") {
+                return deny("owner-only bot RPC");
+            }
             let group = store
                 .get_group(group_id)
                 .map_err(|e| e.to_string())?
@@ -2904,6 +3171,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::TakeOverWorkspace { .. }
         | BotRpcRequest::SendBotRunAgain { .. }
         | BotRpcRequest::AnswerBotItem { .. }
+        | BotRpcRequest::AnswerBotItemWithOptions { .. }
         | BotRpcRequest::CreateGroup { .. }
         | BotRpcRequest::UpdateGroup { .. }
         | BotRpcRequest::DeleteGroup { .. }
@@ -2912,6 +3180,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::StopGroup { .. }
         | BotRpcRequest::SetGroupReplyAudience { .. }
         | BotRpcRequest::StopGroupMember { .. }
+        | BotRpcRequest::ClearGroupThread { .. }
         | BotRpcRequest::SetConnectorConfig { .. }
         | BotRpcRequest::SetSecret { .. }
         | BotRpcRequest::DeleteSecret { .. }
@@ -3630,12 +3899,24 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         }
                     }
                 }
-                serde_json::to_string(&json!({
+                let mut resp = json!({
                     "message": plan.posted_message,
                     "dispatched_bots": dispatched,
                     "failed_bots": failed,
-                }))
-                .map_err(|e| e.to_string())
+                });
+                if plan.hop_limit_reached
+                    && let Some(obj) = resp.as_object_mut()
+                {
+                    obj.insert("hop_limit_reached".to_owned(), json!(true));
+                    obj.insert(
+                        "note".to_owned(),
+                        json!(format!(
+                            "Bot-to-bot mention hop limit ({}) reached for this thread; message was posted without dispatching further bot turns until the owner replies.",
+                            groups::MAX_BOT_TO_BOT_HOPS
+                        )),
+                    );
+                }
+                serde_json::to_string(&resp).map_err(|e| e.to_string())
             }
             "access_list" => {
                 let reqs = mgr
@@ -3839,6 +4120,46 @@ fn validate_agent_profile(registry: &Registry, raw_agent_id: &str) -> Result<(),
     } else {
         Err(format!("unknown agent profile: {trimmed}"))
     }
+}
+
+fn validate_bot_launch_overrides(
+    registry: &Registry,
+    raw_agent_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(), String> {
+    let overrides = krill_proto::agent::LaunchOverrides {
+        model: model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        effort: effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    };
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    let trimmed = raw_agent_id.trim();
+    let effective_id = if trimmed.is_empty() {
+        "claude"
+    } else {
+        trimmed
+    };
+    let agents = registry
+        .agent_control()
+        .agents()
+        .map_err(|err| err.to_string())?;
+    let Some((_, profile)) = agents.resolve(effective_id) else {
+        return Err(format!("unknown agent profile: {effective_id}"));
+    };
+    krill_proto::agent::validate_launch_overrides(
+        krill_proto::agent::canonical_id(effective_id),
+        profile,
+        &overrides,
+    )
+    .map(|_| ())
 }
 
 fn classify_turn_error_refusal(
@@ -6442,6 +6763,285 @@ mod tests {
             Some("CI on PR #42")
         );
         assert!(modern_items[0].waiting_since_ms.is_some());
+
+        // Nested WithCapabilities is rejected cleanly without recursing into dispatch_rpc (CORE-05).
+        let nested = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: Vec::new(),
+                request: Box::new(BotRpcRequest::WithCapabilities {
+                    capabilities: Vec::new(),
+                    request: Box::new(BotRpcRequest::ListBots),
+                }),
+            },
+        );
+        assert!(
+            matches!(nested, BotRpcResponse::Error(_)),
+            "nested WithCapabilities must be rejected"
+        );
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_bot_runs_downstream_cleanup_even_when_delete_home_fails() {
+        let state = std::env::temp_dir().join(format!("krill-core10-del-{}", std::process::id()));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, None));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let bot = match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "SymlinkHomeBot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => *b,
+            other => panic!("expected Bot, got {other:?}"),
+        };
+
+        // Seed a secret, an item, and a tool-relay registration for this bot.
+        mgr.secrets
+            .set_secret(
+                &bot.id,
+                "api_key",
+                zeroize::Zeroizing::new("secret-val".to_owned()),
+            )
+            .unwrap();
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateItem(Box::new(CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "Clean me up".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: None,
+                    links: Vec::new(),
+                    waiting_reason: None,
+                })),
+            ),
+            BotRpcResponse::Item(_)
+        ));
+
+        // Replace bot home directory with a symlink so `delete_home` fails cleanly.
+        let home = mgr.store.bot_home(&bot);
+        let outside = state.join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::remove_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&outside, &home).unwrap();
+
+        let resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::DeleteBot {
+                bot_id: bot.id.clone(),
+                delete_home: true,
+            },
+        );
+        assert!(
+            matches!(resp, BotRpcResponse::Error(ref msg) if msg.contains("symlink")),
+            "expected symlink delete_home error, got {resp:?}"
+        );
+
+        // Downstream cleanup MUST have still removed the bot's secrets and items!
+        assert!(
+            !mgr.secrets.has_secret(&bot.id, "api_key").unwrap(),
+            "bot secrets must be cleaned up even if delete_home fails"
+        );
+        assert!(
+            mgr.items
+                .list_items(Some(&bot.id), None, true, true, 10_000)
+                .unwrap()
+                .is_empty(),
+            "bot items must be cleaned up even if delete_home fails"
+        );
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn create_bot_default_permission_inherits_agent_setting_and_rejects_unsupported_effort() {
+        let state = std::env::temp_dir().join(format!("krill-bots-v040-{}", std::process::id()));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("agents.toml"), "permission = \"manual\"\n").unwrap();
+        let reg = Arc::new(Registry::new(None, Some(state.as_path())));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        // BOT-02: `permission_mode: None` ("Same as chats") must resolve to default agent permission
+        // (Manual), never silently escalating to Permission::Yolo.
+        let resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "SafeBot".to_owned(),
+                description: String::new(),
+                agent_id: "claude".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        );
+        let BotRpcResponse::Bot(bot) = resp else {
+            panic!("expected BotRpcResponse::Bot, got {resp:?}");
+        };
+        assert_eq!(
+            bot.permission_mode,
+            krill_proto::agent::Permission::Manual,
+            "permission_mode: None must NOT escalate to Yolo"
+        );
+
+        // BOT-11: unsupported effort for `opencode` / `cursor` must be rejected by daemon validation.
+        let bad = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "BadEffortBot".to_owned(),
+                description: String::new(),
+                agent_id: "opencode".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: Some("high".to_owned()),
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        );
+        assert!(
+            matches!(bad, BotRpcResponse::Error(_)),
+            "opencode with effort=high must fail validation, got {bad:?}"
+        );
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn send_group_message_slash_clear_clears_thread_instead_of_posting_literal() {
+        let state = temp_state("group-send-clear");
+        let reg = Arc::new(Registry::new(None, Some(state.as_path())));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Reviewer".to_owned(),
+                description: String::new(),
+                agent_id: "claude".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected BotRpcResponse::Bot");
+        };
+        let BotRpcResponse::Group(group) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateGroup {
+                name: "Team".to_owned(),
+                bot_ids: vec![bot.id.clone()],
+                description: String::new(),
+            },
+        ) else {
+            panic!("expected BotRpcResponse::Group");
+        };
+
+        let posted = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendGroupMessage {
+                group_id: group.id.clone(),
+                thread_id: None,
+                sender: "owner".to_owned(),
+                text: "Hello before clear".to_owned(),
+                reply_mode: Some(krill_proto::bots::BotGroupReplyMode::Mentions),
+            },
+        );
+        let BotRpcResponse::GroupMessagePosted { message, .. } = posted else {
+            panic!("expected GroupMessagePosted, got {posted:?}");
+        };
+        let old_tid = message.thread_id;
+
+        // Owner sending `/clear` (case-insensitive, trimmed) via SendGroupMessage clears the thread.
+        let cleared = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendGroupMessage {
+                group_id: group.id.clone(),
+                thread_id: Some(old_tid.clone()),
+                sender: "owner".to_owned(),
+                text: "  /CLEAR  ".to_owned(),
+                reply_mode: None,
+            },
+        );
+        let BotRpcResponse::GroupRoom(room) = cleared else {
+            panic!("expected GroupRoom on /clear, got {cleared:?}");
+        };
+        assert_ne!(room.active_thread_id.as_deref(), Some(old_tid.as_str()));
+        assert!(room.messages.is_empty());
+
+        // Old thread must NOT contain a literal "/clear" message.
+        let old_view = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::ReadGroup {
+                group_id: group.id.clone(),
+                thread_id: Some(old_tid),
+                limit: Some(20),
+            },
+        );
+        let BotRpcResponse::GroupView(view) = old_view else {
+            panic!("expected GroupView, got {old_view:?}");
+        };
+        assert!(
+            !view
+                .messages
+                .iter()
+                .any(|m| m.body.trim().eq_ignore_ascii_case("/clear")),
+            "literal /clear must not be posted: {:?}",
+            view.messages
+        );
+
+        // SendGroupMessageWithAudience also intercepts `/clear` for owner callers.
+        let prev_tid = room.active_thread_id.clone();
+        let cleared_aud = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendGroupMessageWithAudience {
+                group_id: group.id.clone(),
+                thread_id: prev_tid.clone(),
+                sender: "owner".to_owned(),
+                text: "/clear".to_owned(),
+                audience: krill_proto::bots::BotGroupReplyAudience::Mentions,
+            },
+        );
+        let BotRpcResponse::GroupRoom(room2) = cleared_aud else {
+            panic!(
+                "expected GroupRoom on SendGroupMessageWithAudience /clear, got {cleared_aud:?}"
+            );
+        };
+        assert_ne!(room2.active_thread_id, prev_tid);
+        assert!(room2.messages.is_empty());
 
         mgr.shutdown();
         fs::remove_dir_all(&state).ok();
