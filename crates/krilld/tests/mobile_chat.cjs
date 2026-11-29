@@ -7358,6 +7358,145 @@ async function unboundEmptyAndVisibilityTransitions() {
       );
       p14.dispose();
       console.log("PASS PR-1 v0.4.0 mobile_chat regressions (P0-1, P0-2, P0-3, MPWA-07, MPWA-10, MPWA-13, MPWA-14, MPWA-15, MPWA-16)");
+
+      // Quiet marker defense-in-depth in screens/chat.js:
+      // pure [[KRILL_QUIET]] assistant items never render or break work runs; trailing markers are stripped;
+      // user prompts and mid-sentence/backtick mentions remain intact.
+      const quietItems = [
+        { id: "0:0", kind: "user", text: "Why did it say [[KRILL_QUIET]]" },
+        { id: "0:1", kind: "assistant", text: "  [[KRILL_QUIET]]  \n" },
+        { id: "0:2", kind: "assistant", text: "Checking repo.\n[[KRILL_QUIET]]" },
+        { id: "0:3", kind: "assistant", text: "[[KRILL_QUIET]]\n[[KRILL_QUIET]]" },
+        { id: "0:4", kind: "tool_call", tool_id: "t1", tool_name: "Read", file_path: "Cargo.toml", title: "Cargo.toml" },
+        { id: "0:5", kind: "tool_result", tool_id: "t1", text: "[package]" },
+        { id: "0:6", kind: "assistant", text: "[[KRILL_QUIET]]" },
+        { id: "0:7", kind: "tool_call", tool_id: "t2", tool_name: "Read", file_path: "README.md", title: "README.md" },
+        { id: "0:8", kind: "tool_result", tool_id: "t2", text: "# Krill" },
+        { id: "0:9", kind: "assistant", text: "All quiet on main.\n[[KRILL_QUIET]]\n[[KRILL_QUIET]]" },
+        { id: "0:10", kind: "assistant", text: "Use `[[KRILL_QUIET]]` when silent." },
+        { id: "0:11", kind: "assistant", text: "[[KRILL_QUIET]]" },
+      ];
+      let quietPollSeq = 0;
+      const pq = fixture({
+        capabilities: { chat_tail: true },
+        handler: async (req) => {
+          if (req.action !== "chat_poll") return {};
+          quietPollSeq++;
+          if (quietPollSeq === 1) {
+            return {
+              generation: "g-quiet",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 120,
+              items: quietItems,
+            };
+          }
+          if (quietPollSeq === 2) {
+            return {
+              generation: "g-quiet",
+              agent: "claude",
+              bound: true,
+              page_start: 120,
+              next_offset: 160,
+              items: [{ id: "120:0", kind: "assistant", text: "[[KRILL_QUIET]]" }],
+            };
+          }
+          return {
+            generation: "g-quiet",
+            agent: "claude",
+            bound: true,
+            page_start: 160,
+            next_offset: 200,
+            items: [{ id: "160:0", kind: "assistant", text: "Visible follow-up.\n[[KRILL_QUIET]]" }],
+          };
+        },
+      });
+      await flush();
+      const qFeed = pq.find("chat-feed");
+      const qUserCards = qFeed.descendants().filter((n) => n.className === "chat-card chat-user");
+      const qAssistantCards = qFeed.descendants().filter((n) => n.className === "chat-card chat-assistant");
+      const qRuns = qFeed.descendants().filter((n) => n.className === "chat-tool-run");
+      const qNotes = qFeed.descendants().filter((n) => n.className === "chat-card chat-work-note");
+      assert.equal(qUserCards.length, 1, "user prompt mentioning [[KRILL_QUIET]] renders");
+      assert(
+        qUserCards[0].descendants().some((n) => String(n.textContent || "").includes("Why did it say [[KRILL_QUIET]]")),
+        "user prompt keeps [[KRILL_QUIET]] verbatim",
+      );
+      assert.equal(qRuns.length, 1, "pure [[KRILL_QUIET]] between work items must not split the tool run");
+      assert.equal(qNotes.length, 1, "pure [[KRILL_QUIET]] must never become a work note");
+      assert.equal(qNotes[0]._text, "Checking repo.", "folded work note strips trailing [[KRILL_QUIET]]");
+      assert.equal(qAssistantCards.length, 2, "pure [[KRILL_QUIET]] assistant items must not render cards");
+      const firstAsstText = qAssistantCards[0].descendants().map((n) => n.textContent || "").join("");
+      const secondAsstText = qAssistantCards[1].descendants().map((n) => n.textContent || "").join("");
+      assert(firstAsstText.includes("All quiet on main."), "trailing marker stripped from prose");
+      assert(!firstAsstText.includes("[[KRILL_QUIET]]"), "stripped assistant card must not contain [[KRILL_QUIET]]");
+      assert(secondAsstText.includes("[[KRILL_QUIET]]"), "backtick-wrapped mid-sentence mention stays intact");
+
+      // Copy button and Actions sheet (Copy & Quote) on assistant cards strip trailing [[KRILL_QUIET]],
+      // while user messages preserve [[KRILL_QUIET]] verbatim.
+      const qAsstCopyBtn = qAssistantCards[0].descendants().find((n) => n.className === "icon-button chat-copy");
+      const qAsstMoreBtn = qAssistantCards[0].descendants().find((n) => n.className === "icon-button chat-msg-more");
+      assert(qAsstCopyBtn && qAsstMoreBtn, "assistant card exposes copy and actions buttons");
+      qAsstCopyBtn.action();
+      await flush();
+      assert.equal(pq.copied.at(-1), "All quiet on main.", "assistant copy button strips trailing [[KRILL_QUIET]]");
+
+      qAsstMoreBtn.action();
+      const qSheet = pq.find("chat-actions-sheet");
+      assert.equal(qSheet.open, true, "assistant actions sheet opens");
+      qSheet.descendants().find((n) => n.textContent === "Copy").action();
+      await flush();
+      assert.equal(pq.copied.at(-1), "All quiet on main.", "assistant actions sheet Copy strips trailing [[KRILL_QUIET]]");
+
+      qAsstMoreBtn.action();
+      qSheet.descendants().find((n) => n.textContent === "Quote").action();
+      await flush();
+      assert.equal(pq.find("chat-input").value, "> All quiet on main.\n\n", "assistant actions sheet Quote strips trailing [[KRILL_QUIET]]");
+
+      const qUserCopyBtn = qUserCards[0].descendants().find((n) => n.className === "icon-button chat-copy");
+      const qUserMoreBtn = qUserCards[0].descendants().find((n) => n.className === "icon-button chat-msg-more");
+      assert(qUserCopyBtn && qUserMoreBtn, "user card exposes copy and actions buttons");
+      qUserCopyBtn.action();
+      await flush();
+      assert.equal(pq.copied.at(-1), "Why did it say [[KRILL_QUIET]]", "user copy button preserves [[KRILL_QUIET]] verbatim");
+
+      qUserMoreBtn.action();
+      qSheet.descendants().find((n) => n.textContent === "Copy").action();
+      await flush();
+      assert.equal(pq.copied.at(-1), "Why did it say [[KRILL_QUIET]]", "user actions sheet Copy preserves [[KRILL_QUIET]] verbatim");
+
+      pq.find("chat-input").value = "";
+      qUserMoreBtn.action();
+      qSheet.descendants().find((n) => n.textContent === "Quote").action();
+      await flush();
+      assert.equal(pq.find("chat-input").value, "> Why did it say [[KRILL_QUIET]]\n\n", "user actions sheet Quote preserves [[KRILL_QUIET]] verbatim");
+
+      // Scrolled up + polling a pure quiet assistant item must not set unreadFromId,
+      // while a subsequent visible item still sets unreadFromId and strips its trailing marker.
+      qFeed.clientHeight = 100;
+      Object.defineProperty(qFeed, "scrollHeight", { value: 1000, configurable: true });
+      qFeed.scrollTop = 200;
+      qFeed.dispatchEvent(new Event("scroll"));
+      qFeed.scrollTop = 40;
+      qFeed.dispatchEvent(new Event("scroll"));
+      delete qFeed.scrollHeight;
+      pq.update();
+      await flush();
+      assert.equal(quietPollSeq, 2, "second poll ran");
+      assert.equal(pq.entry.unreadFromId || null, null, "pure quiet poll must not set unreadFromId");
+      assert(!qFeed.descendants().some((n) => n.className === "chat-unread-divider"), "no unread divider after quiet-only poll");
+      pq.update();
+      await flush();
+      assert.equal(quietPollSeq, 3, "third poll ran");
+      assert.equal(pq.entry.unreadFromId, "160:0", "visible poll after quiet poll sets unreadFromId");
+      assert(qFeed.descendants().some((n) => n.className === "chat-unread-divider"), "unread divider appears before visible item");
+      const allAssistantAfter = qFeed.descendants().filter((n) => n.className === "chat-card chat-assistant");
+      assert.equal(allAssistantAfter.length, 3, "visible follow-up rendered while quiet item stayed hidden");
+      const thirdAsstText = allAssistantAfter[2].descendants().map((n) => n.textContent || "").join("");
+      assert(thirdAsstText.includes("Visible follow-up.") && !thirdAsstText.includes("[[KRILL_QUIET]]"));
+      pq.dispose();
+      console.log("PASS quiet marker hiding & stripping in screens/chat.js");
     }
   }
 }

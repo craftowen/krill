@@ -1225,14 +1225,29 @@ struct PreparedPhoto {
 }
 
 fn chat_page_value(
-    snapshot: krill_proto::agent_history::ChatPollSnapshot,
+    mut snapshot: krill_proto::agent_history::ChatPollSnapshot,
     offset: u64,
 ) -> io::Result<Value> {
     let identity = crate::agent_history::chat::generation(&snapshot);
     let generation = hex(ring::digest::digest(&ring::digest::SHA256, identity.as_bytes()).as_ref());
     let start = if snapshot.reset { 0 } else { offset };
+    let mut kept_meta: Vec<(usize, String)> = Vec::with_capacity(snapshot.items.len());
+    let mut kept_items = Vec::with_capacity(snapshot.items.len());
+    for (orig_index, mut item) in snapshot.items.into_iter().enumerate() {
+        if item.kind == krill_proto::agent_history::ChatItemKind::Assistant
+            && let Some(cleaned) =
+                krill_proto::bots::strip_quiet_marker(&item.text).map(str::to_owned)
+        {
+            if cleaned.is_empty() {
+                continue;
+            }
+            item.text = cleaned;
+        }
+        kept_meta.push((orig_index, item.at.clone()));
+        kept_items.push(item);
+    }
+    snapshot.items = kept_items;
     // `at`은 postcard 와이어에서 빠지는 필드라 직렬화 뒤 같은 순서의 항목에 붙인다.
-    let times: Vec<String> = snapshot.items.iter().map(|item| item.at.clone()).collect();
     let mut value = to_value(snapshot)?;
     if let Some(object) = value.as_object_mut() {
         object.insert("generation".into(), generation.into());
@@ -1241,11 +1256,11 @@ fn chat_page_value(
         if let Some(items) = object.get_mut("items").and_then(Value::as_array_mut) {
             // These are display IDs for an observed [start, next_offset) page. Historical
             // replay must keep that byte end so later appends cannot change the partition.
-            for (index, item) in items.iter_mut().enumerate() {
+            for (item, (orig_index, at)) in items.iter_mut().zip(kept_meta) {
                 if let Some(fields) = item.as_object_mut() {
-                    fields.insert("id".into(), format!("{start}:{index}").into());
-                    if let Some(at) = times.get(index).filter(|at| !at.is_empty()) {
-                        fields.insert("at".into(), at.clone().into());
+                    fields.insert("id".into(), format!("{start}:{orig_index}").into());
+                    if !at.is_empty() {
+                        fields.insert("at".into(), at.into());
                     }
                 }
             }
@@ -5725,6 +5740,102 @@ mod tests {
         .unwrap();
         assert_eq!(reset["page_start"], 0);
         assert_eq!(reset["items"][0]["id"], "0:0");
+    }
+
+    #[test]
+    fn mobile_chat_page_hides_and_strips_quiet_marker_with_deterministic_replay_ids() {
+        use crate::agent_history::chat::{poll_transcript_file, replay_page};
+        use krill_proto::agent_history::{ChatItem, ChatItemKind, ChatPollSnapshot, VaultAgent};
+
+        let snapshot = ChatPollSnapshot {
+            items: vec![
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "Why did it say [[KRILL_QUIET]]".into(),
+                    at: "2026-11-28T00:00:01Z".into(),
+                    ..ChatItem::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "  [[KRILL_QUIET]]  \n".into(),
+                    at: "2026-11-28T00:00:02Z".into(),
+                    ..ChatItem::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "All quiet on main.\n[[KRILL_QUIET]]\n[[KRILL_QUIET]]".into(),
+                    at: "2026-11-28T00:00:03Z".into(),
+                    ..ChatItem::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "Use `[[KRILL_QUIET]]` when silent.".into(),
+                    at: "2026-11-28T00:00:04Z".into(),
+                    ..ChatItem::default()
+                },
+            ],
+            next_offset: 128,
+            bound: true,
+            ..ChatPollSnapshot::default()
+        };
+
+        let page = chat_page_value(snapshot.clone(), 32).unwrap();
+        assert_eq!(page, chat_page_value(snapshot, 32).unwrap());
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "pure quiet assistant item must be omitted");
+
+        // User prompt mentioning/ending with [[KRILL_QUIET]] is preserved verbatim.
+        assert_eq!(items[0]["id"], "32:0");
+        assert_eq!(items[0]["text"], "Why did it say [[KRILL_QUIET]]");
+        assert_eq!(items[0]["at"], "2026-11-28T00:00:01Z");
+
+        // Prose + trailing quiet keeps original snapshot index 2 and aligned timestamp.
+        assert_eq!(items[1]["id"], "32:2");
+        assert_eq!(items[1]["text"], "All quiet on main.");
+        assert_eq!(items[1]["at"], "2026-11-28T00:00:03Z");
+
+        // Mid-sentence/backtick-wrapped mention is untouched and keeps original index 3.
+        assert_eq!(items[2]["id"], "32:3");
+        assert_eq!(items[2]["text"], "Use `[[KRILL_QUIET]]` when silent.");
+        assert_eq!(items[2]["at"], "2026-11-28T00:00:04Z");
+
+        // End-to-end transcript replay determinism across pages containing quiet replies.
+        let dir = std::env::temp_dir().join(format!("mobile-quiet-replay-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let mut file = fs::File::create(&path).unwrap();
+        let records = [
+            json!({"type":"user","timestamp":"2026-11-28T01:00:00Z","message":{"role":"user","content":"Check inbox [[KRILL_QUIET]]"}}),
+            json!({"type":"assistant","timestamp":"2026-11-28T01:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"[[KRILL_QUIET]]"}]}}),
+            json!({"type":"assistant","timestamp":"2026-11-28T01:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"Nothing urgent.\n[[KRILL_QUIET]]"}]}}),
+        ];
+        for rec in &records {
+            writeln!(file, "{rec}").unwrap();
+        }
+        let raw_snap = poll_transcript_file(VaultAgent::Claude, "sid-q", &path, 0);
+        // Raw transcript polling must retain [[KRILL_QUIET]] for backend quiet-turn suppression.
+        assert_eq!(raw_snap.items.len(), 3);
+        assert!(krill_proto::bots::is_quiet_reply(&raw_snap.items[1].text));
+        assert!(krill_proto::bots::is_quiet_reply(&raw_snap.items[2].text));
+        let end_page1 = raw_snap.next_offset;
+        let first_page = chat_page_value(raw_snap, 0).unwrap();
+        assert_eq!(first_page["items"].as_array().unwrap().len(), 2);
+        assert_eq!(first_page["items"][0]["id"], "0:0");
+        assert_eq!(first_page["items"][1]["id"], "0:2");
+        assert_eq!(first_page["items"][1]["text"], "Nothing urgent.");
+
+        // Append more turns later and verify replaying [0, end_page1) is byte-identical.
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"assistant","timestamp":"2026-11-28T01:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Later update"}]}})
+        )
+        .unwrap();
+        let current = poll_transcript_file(VaultAgent::Claude, "sid-q", &path, 0);
+        let replayed = replay_page(current, 0, end_page1).unwrap();
+        assert_eq!(chat_page_value(replayed, 0).unwrap(), first_page);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
