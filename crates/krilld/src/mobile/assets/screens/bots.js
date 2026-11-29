@@ -2368,8 +2368,10 @@ groupModeSelect.value = groupReplyMode;
 groupModeSelect.addEventListener("change", () => {
 groupReplyMode = groupModeSelect.value || "mentions";
 });
+let groupSending = false;
+let groupSendSeq = 0;
 const submitGroup = async () => {
-if (!ready() || !activeGroupId) return;
+if (!ready() || !activeGroupId || groupSending) return;
 const text = groupTextarea.value.trim();
 if (!text) throw Error(t("Enter a message"));
 const gSeq = groupLoadSeq;
@@ -2378,6 +2380,10 @@ const gid = activeGroupId;
 const tid = activeThreadId;
 const hid = activeGroupHost;
 const dk = currentGroupDraftKey();
+const sendSeq = ++groupSendSeq;
+groupSending = true;
+syncGroupControls();
+try {
 if (text.toLowerCase() === "/clear") {
 const prevIds = new Set((groupView?.threads || []).map((th) => th.thread_id));
 let res;
@@ -2417,6 +2423,12 @@ if (gSeq !== groupLoadSeq || lSeq !== loadSeq) return;
 groupTextarea.value = "";
 await loadGroup(gid, tid, hid);
 groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
+} finally {
+if (sendSeq === groupSendSeq) {
+groupSending = false;
+if (!ctx.signal.aborted) syncGroupControls();
+}
+}
 };
 const groupSendBtn = button(t("Send"), submitGroup, "primary small");
 const groupControls = el("div", undefined, "bot-item-controls");
@@ -2428,6 +2440,11 @@ targetId: () => activeGroupId,
 rpc: (req) => rpcHost(ctx, activeGroupHost, req),
 beforeNode: groupSendBtn,
 });
+const syncGroupControls = () => {
+const busy = !ready() || groupSending;
+groupTextarea.disabled = groupSendBtn.disabled = groupModeSelect.disabled = busy;
+groupVoice?.setDisabled?.(busy);
+};
 groupSendForm.addEventListener("submit", (e) => {
 e.preventDefault();
 ctx.act(submitGroup);
@@ -2476,6 +2493,8 @@ ctx.signal.addEventListener("abort", () => document.removeEventListener("visibil
 const clearActiveGroup = () => {
 stopGroupPolling();
 groupStopping = false;
+groupSendSeq++;
+groupSending = false;
 groupLoadSeq++;
 activeGroupId = null;
 activeGroupHost = null;
@@ -2550,6 +2569,10 @@ return true;
 };
 async function loadGroup(groupId, threadId, hostId = activeGroupHost, opts = {}) {
 if (!ready() || !groupId) return;
+if (groupId !== activeGroupId || (hostId ?? null) !== (activeGroupHost ?? null)) {
+groupSendSeq++;
+groupSending = false;
+}
 const gSeq = ++groupLoadSeq;
 const lSeq = loadSeq;
 const nearBottom =
@@ -2935,7 +2958,7 @@ mentionNodes.push(chip);
 }
 sync(groupMentions, mentionNodes);
 if (groupModeSelect.value !== groupReplyMode) groupModeSelect.value = groupReplyMode;
-groupTextarea.disabled = groupSendBtn.disabled = groupModeSelect.disabled = !ready();
+syncGroupControls();
 sync(groupSec, [groupHead, groupListBox, groupPanel]);
 } else {
 sync(groupSec, [groupHead, groupListBox]);
@@ -3865,6 +3888,7 @@ targetKind: "bot_chat",
 targetId: () => botId,
 beforeNode: startBtn,
 });
+firstChatVoice?.setDisabled?.(!ready() || chatStarting);
 form.append(input, row);
 box.append(form);
 }

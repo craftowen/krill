@@ -3951,5 +3951,221 @@ async function v040Pr1MobileRegressions(){
  }
  console.log('PASS v0.4.0 PR-1 mobile_screens regressions: MPWA-11/12/23/24/27');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function swarmMobileUxRegressions(){
+ const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+ // BUG-1: Pipito mic stop during startup, cancel+restart stream/error isolation, and updates.busy uses M.voice.active.
+ {
+  assert(appSrc.includes('M.voice.active'),'BUG-1: updates.busy checks M.voice.active (covers starting and transcribing, not only voiceActiveCount)');
+  const fPill=fixture('home'),E=fPill.root.constructor;
+  const mobileApp=new E('div');mobileApp.id='mobile-app';fPill.doc.body.append(mobileApp);
+  fPill.doc.getElementById=id=>id==='mobile-app'?mobileApp:null;
+  const gumPending=[];
+  let stoppedTracks=0,transcribeCalls=0;
+  const pillBox=vm.createContext({
+   M:{},document:fPill.doc,
+   el:(t,tx,c)=>new E(t,tx,c),t:s=>s,
+   button:(l,a,c)=>{const b=new E('button',l,c);b.action=a;return b;},
+   error:()=>{},
+   navigator:{vibrate:()=>{},mediaDevices:{getUserMedia:()=>new Promise((resolve,reject)=>gumPending.push({resolve,reject}))}},
+   AudioContext:class{
+    constructor(){this.sampleRate=16000;this.state='running';this.destination={};}
+    createMediaStreamSource(){return {connect(){},disconnect(){}};}
+    createScriptProcessor(){return {connect(){},disconnect(){},onaudioprocess:null};}
+    suspend(){this.state='suspended';return Promise.resolve();}
+    resume(){this.state='running';return Promise.resolve();}
+    close(){this.state='closed';return Promise.resolve();}
+   },
+   isSecureContext:true,Float32Array,ArrayBuffer,DataView,Uint8Array,btoa:s=>Buffer.from(s,'binary').toString('base64'),
+   setInterval,clearInterval,setTimeout:()=>1,clearTimeout:()=>{},
+   Date,Math,Promise,Error,Event,
+  });
+  const lines=appSrc.split('\n');
+  const voiceSlice=lines.slice(lines.findIndex(l=>l.includes('const voiceEncodeWav=')),lines.findIndex(l=>l.includes('M.voice='))+1).join('\n');
+  vm.runInContext(voiceSlice,pillBox);
+  const ta=new E('textarea'),host=new E('div');
+  const ctl=pillBox.M.voice.attach(ta,host,{
+   ctx:{rpc:async req=>{if(req.action==='voice.transcribe'){transcribeCalls++;return {silence:false,text:'ok'};}return {ok:true};}},
+   targetKind:'session',targetId:'7',
+  });
+  const micBtn=ctl.el.children[0];
+  // 1a. Tapping mic button while getUserMedia is still opening stops startup cleanly.
+  const start1=micBtn.action();
+  assert(micBtn.classList.contains('recording'),'mic enters recording state immediately');
+  assert.equal(pillBox.M.voice.active,true,'M.voice.active is true during starting');
+  await micBtn.action();
+  assert.equal(micBtn.classList.contains('recording'),false,'second tap on mic during starting stops recording');
+  assert.equal(pillBox.M.voice.active,false,'M.voice.active clears after stopping during starting');
+  gumPending.shift().resolve({getTracks:()=>[{stop(){stoppedTracks++;}}]});
+  await start1;
+  assert.equal(stoppedTracks,1,'late-resolving stream after tap-stop is immediately closed');
+  // 1b. Cancel during starting -> immediate restart before first getUserMedia resolves/rejects.
+  const start2=micBtn.action();
+  const gum2=gumPending.shift();
+  await ctl.stop(true); // cancel #2 while getUserMedia #2 is still pending
+  const start3=micBtn.action(); // immediately start #3 before #2 settles
+  const gum3=gumPending.shift();
+  // #2 resolves late -> must stop its tracks and must NOT clobber #3's active startup!
+  gum2.resolve({getTracks:()=>[{stop(){stoppedTracks++;}}]});
+  await start2;
+  assert.equal(stoppedTracks,2,'superseded stream #2 tracks stopped immediately');
+  assert.equal(micBtn.classList.contains('recording'),true,'recording #3 remains active after #2 settles');
+  // Now #3 resolves -> becomes active recording cleanly.
+  gum3.resolve({getTracks:()=>[{stop(){stoppedTracks++;}}]});
+  await start3;
+  assert.equal(pillBox.M.voice.active,true);
+  // Stop #3 -> transcribes cleanly once, stops #3 tracks.
+  await ctl.stop(false);
+  assert.equal(transcribeCalls,1);
+  assert.equal(stoppedTracks,3,'recording #3 stream tracks stopped on stop');
+  // 1c. Cancelled getUserMedia rejection must not throw spurious permission error.
+  const start4=micBtn.action();
+  const gum4=gumPending.shift();
+  await ctl.stop(true);
+  gum4.reject(new Error('NotAllowedError'));
+  await assert.doesNotReject(start4,'cancelled getUserMedia rejection resolves silently without toast');
+  fPill.abort.abort();
+ }
+
+ // BUG-3: Bot group chat deduplicates concurrent submits & disables controls/voice mic while sending or offline.
+ {
+  const host={id:'h1',name:'Mac',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:[]}};
+  const groupObj={group:{id:'grp-1',name:'Ops',bot_ids:['b1']},threads:[{thread_id:'t1',title:'Main thread'}],messages:[],active_run:false};
+  const sendCalls=[];
+  let sendGate=null;
+  const voiceDisabledHistory=[];
+  const bf=fixture('bots',{
+   state:{connection:{phase:'ready'},snapshot:host.snapshot},
+   globals:{
+    KrillMobile:{
+     terminal:{fontScales:[1,1.25],keys:[{id:'esc',label:'Esc'},{id:'tab',label:'Tab'}]},
+     install:{offer:null},
+     voice:{
+      attach:(ta,parent,opts)=>({
+       el:{tagName:'SPAN'},
+       onSend:()=>{},
+       setDisabled:v=>voiceDisabledHistory.push(Boolean(v)),
+       cleanup:()=>{},
+      }),
+     },
+    },
+   },
+  });
+  bf.ctx.connections=[host];
+  bf.ctx.rpcForHost=(hid,req)=>{
+   if(req.action==='bots.hub')return Promise.resolve({bots:[{id:'b1',name:'Alpha',slug:'alpha',agent_id:'claude'}],items:[],requests:[],statuses:[],groups:[{id:'grp-1',name:'Ops',bot_ids:['b1']}],sessions:[],etag:'e1'});
+   if(req.action==='bots.groups.read')return Promise.resolve({group:groupObj});
+   if(req.action==='bots.groups.send'){
+    sendCalls.push(req);
+    sendGate=deferred();
+    return sendGate.promise;
+   }
+   return Promise.resolve({});
+  };
+  bf.view.update();
+  await bf.flush();
+  const groupRow=bf.all().find(n=>n.dataset?.groupRailId==='grp-1');
+  assert(groupRow,'group rail button rendered');
+  await groupRow.action();
+  await bf.flush();
+  const ta=bf.all().find(n=>n.tagName==='TEXTAREA'&&n.attrs?.['aria-label']==='Group message');
+  const sendBtn=bf.all().find(n=>n.tagName==='BUTTON'&&n.textContent==='Send');
+  assert(ta&&sendBtn,'group textarea and send button rendered');
+  ta.value='deploy check';
+  voiceDisabledHistory.length=0;
+  const p1=sendBtn.action();
+  assert.equal(sendBtn.disabled,true,'BUG-3: groupSendBtn disabled while bots.groups.send is in flight');
+  assert.equal(ta.disabled,true,'BUG-3: groupTextarea disabled while bots.groups.send is in flight');
+  assert.equal(voiceDisabledHistory.at(-1),true,'BUG-3: groupVoice disabled while bots.groups.send is in flight');
+  // Second concurrent tap must be ignored (no duplicate RPC).
+  const p2=sendBtn.action();
+  assert.equal(sendCalls.length,1,'BUG-3: double-tap must not send duplicate bots.groups.send RPC');
+  sendGate.resolve({message:{id:'m1'},dispatched_bots:['b1']});
+  await Promise.all([p1,p2]);
+  await bf.flush();
+  assert.equal(sendBtn.disabled,false,'BUG-3: groupSendBtn re-enabled after send completes');
+  assert.equal(ta.disabled,false,'BUG-3: groupTextarea re-enabled after send completes');
+  assert.equal(voiceDisabledHistory.at(-1),false,'BUG-3: groupVoice re-enabled after send completes');
+  bf.abort.abort();
+ }
+
+ // BUG-4: Settings Voice/Pipito recovers from RPC error without infinite retry loop and ignores stale responses on host switch.
+ {
+  let statusCalls=0,shouldFail=true;
+  const sfErr=fixture('settings');
+  sfErr.ctx.rpcForHost=async(hid,req)=>{
+   if(req.action==='voice.status'){
+    statusCalls++;
+    if(shouldFail)throw Error('unsupported action');
+    return {available:true,status:'ready',refine_enabled:true,vocab_count:1};
+   }
+   if(req.action==='voice.config_get'){
+    if(shouldFail)throw Error('unsupported action');
+    return {refine_enabled:true,pinned_vocab:['Krill'],auto_vocab:[]};
+   }
+   return {};
+  };
+  sfErr.ctx.connections=[{id:'h1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{sessions:[]}}];
+  sfErr.view.update();
+  await sfErr.flush();
+  await new Promise(r=>setTimeout(r,15));
+  const badge=sfErr.all().find(n=>String(n.className||'').includes('voice-status-pill'));
+  assert(badge,'voice badge rendered');
+  assert.equal(badge.textContent,'Not connected','BUG-4: failed voice load clears stuck Loading… badge');
+  assert.equal(statusCalls,1,'BUG-4: initial failed load fired once');
+  // Subsequent snapshot updates must NOT spam failed voice.status RPCs.
+  sfErr.view.update();
+  sfErr.view.update();
+  await sfErr.flush();
+  await new Promise(r=>setTimeout(r,15));
+  assert.equal(statusCalls,1,'BUG-4: update() does not infinite-loop failed voice loads');
+  // Explicit Refresh button retries and succeeds once healthy.
+  shouldFail=false;
+  const reloadBtn=sfErr.all().find(n=>n.tagName==='BUTTON'&&n.attrs?.['aria-label']==='Refresh'&&String(n.className||'').includes('refresh-button'));
+  assert(reloadBtn,'voice refresh button exists');
+  await reloadBtn.action();
+  await sfErr.flush();
+  assert.equal(statusCalls,2,'BUG-4: explicit Refresh retries voice load');
+  assert.equal(badge.textContent,'Connected','BUG-4: badge updates to Connected after retry');
+  sfErr.abort.abort();
+
+  // Host-switch race: h1's slow voice response must not overwrite h2's UI or cache.
+  const h1Status=deferred(),h1Cfg=deferred();
+  const h2Status=deferred(),h2Cfg=deferred();
+  const sfRace=fixture('settings');
+  sfRace.ctx.rpcForHost=(hid,req)=>{
+   if(hid==='h1'&&req.action==='voice.status')return h1Status.promise;
+   if(hid==='h1'&&req.action==='voice.config_get')return h1Cfg.promise;
+   if(hid==='h2'&&req.action==='voice.status')return h2Status.promise;
+   if(hid==='h2'&&req.action==='voice.config_get')return h2Cfg.promise;
+   return Promise.resolve({});
+  };
+  sfRace.ctx.connections=[
+   {id:'h1',name:'Mac1',active:true,connection:{phase:'ready'},snapshot:{sessions:[]}},
+   {id:'h2',name:'Mac2',active:false,connection:{phase:'ready'},snapshot:{sessions:[]}},
+  ];
+  sfRace.view.update();
+  // Switch active host to h2 while h1 is still in flight.
+  sfRace.ctx.connections=[
+   {id:'h1',name:'Mac1',active:false,connection:{phase:'ready'},snapshot:{sessions:[]}},
+   {id:'h2',name:'Mac2',active:true,connection:{phase:'ready'},snapshot:{sessions:[]}},
+  ];
+  sfRace.view.update();
+  // Resolve h2 first, then resolve stale h1 late.
+  h2Status.resolve({available:true,status:'ready',refine_enabled:true,vocab_count:1});
+  h2Cfg.resolve({refine_enabled:true,pinned_vocab:['HostTwoWord'],auto_vocab:[]});
+  await sfRace.flush();
+  await new Promise(r=>setTimeout(r,10));
+  h1Status.resolve({available:false,status:'not_installed',refine_enabled:false,vocab_count:0});
+  h1Cfg.resolve({refine_enabled:false,pinned_vocab:['HostOneStale'],auto_vocab:[]});
+  await sfRace.flush();
+  await new Promise(r=>setTimeout(r,10));
+  const raceBadge=sfRace.all().find(n=>String(n.className||'').includes('voice-status-pill'));
+  assert.equal(raceBadge.textContent,'Connected','BUG-4: stale h1 response must not overwrite h2 voice status');
+  assert(sfRace.all().some(n=>String(n.textContent||'').includes('HostTwoWord')),'BUG-4: h2 vocab stays rendered');
+  assert(!sfRace.all().some(n=>String(n.textContent||'').includes('HostOneStale')),'BUG-4: stale h1 vocab must not overwrite h2');
+  sfRace.abort.abort();
+ }
+ console.log('PASS swarm mobile-ux regressions: BUG-1 voice start/stop/race, BUG-3 group send lock, BUG-4 settings voice error/host-switch');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
