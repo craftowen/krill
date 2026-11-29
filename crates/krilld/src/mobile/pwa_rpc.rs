@@ -710,6 +710,11 @@ enum Action {
         #[serde(default)]
         end_offset: Option<u64>,
     },
+    /// Retires the session's current conversation binding so `/clear` resets the chat view
+    /// cleanly across Desktop, remote hosts, and Mobile PWA without resurrecting old history.
+    ChatClear {
+        session: u64,
+    },
     #[expect(
         dead_code,
         reason = "Legacy question fields are decoded for compatibility but cannot authorize PTY input"
@@ -1012,6 +1017,8 @@ enum Action {
         #[serde(default)]
         thread_id: Option<String>,
         #[serde(default)]
+        before_message_id: Option<String>,
+        #[serde(default)]
         limit: Option<u32>,
     },
     #[serde(rename = "bots.groups.send")]
@@ -1031,11 +1038,25 @@ enum Action {
         #[serde(default)]
         title: Option<String>,
     },
+    #[serde(rename = "bots.groups.clear")]
+    BotsGroupsClear {
+        group_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
     #[serde(rename = "bots.groups.stop")]
     BotsGroupsStop {
         group_id: String,
         #[serde(default)]
         thread_id: Option<String>,
+    },
+    #[serde(rename = "bots.groups.stop_member")]
+    BotsGroupsStopMember {
+        group_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        bot_id: Option<String>,
     },
     #[serde(rename = "bots.look_around")]
     BotsLookAround {
@@ -1692,22 +1713,72 @@ impl Backend {
                 } else {
                     None
                 };
-                let result = self.send_prompt(session, &combined);
+                let clear_cmd = if saved_paths.is_empty() {
+                    let trimmed = combined.trim();
+                    let is_clear = trimmed.eq_ignore_ascii_case("/clear");
+                    let is_new = trimmed.eq_ignore_ascii_case("/new");
+                    if is_clear || is_new {
+                        let agent = self
+                            .registry
+                            .upgrade()
+                            .and_then(|reg| {
+                                let from_status =
+                                    reg.mobile_session_status(SessionId(session))?.agent;
+                                if !from_status.is_empty() {
+                                    return Some(from_status);
+                                }
+                                reg.session_agent_profile(SessionId(session))
+                            })
+                            .unwrap_or_default();
+                        let canon = krill_proto::agent::canonical_id(&agent);
+                        let lower = canon.to_ascii_lowercase();
+                        let uses_new =
+                            lower.contains("opencode") || lower == "omp" || lower == "pi";
+                        let is_codex = lower.contains("codex");
+                        if is_clear || uses_new || is_codex {
+                            // Live Codex 0.172.0 opens an interactive git worktree modal on `/new`
+                            // that swallows the next prompt, whereas `/clear` clears cleanly with
+                            // zero modal. Translate `/clear -> /new` ONLY for opencode/omp/pi.
+                            let cmd = if uses_new { "/new" } else { "/clear" };
+                            Some(cmd.to_owned())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let send_text = clear_cmd.as_deref().unwrap_or(&combined);
+                let result = self.send_prompt(session, send_text);
                 if result.is_err() {
                     for path in saved_paths {
                         fs::remove_file(path).ok();
                     }
                 }
                 result?;
-                if let Some(baseline) = agy_steer_baseline {
-                    self.promote_agy_steer_if_queued(session, &combined, baseline);
+                if clear_cmd.is_some() {
+                    if let Some(reg) = self.registry.upgrade() {
+                        reg.clear_chat_session(SessionId(session)).ok();
+                    }
+                    feed::unsubscribe_chat(session);
+                    composer_status::invalidate_all();
+                } else {
+                    if let Some(baseline) = agy_steer_baseline {
+                        self.promote_agy_steer_if_queued(session, send_text, baseline);
+                    }
+                    if let Some(reg) = self.registry.upgrade()
+                        && let Some(bots) = reg.bots_if_initialized()
+                    {
+                        bots.on_owner_prompt_submitted(SessionId(session), send_text);
+                    }
                 }
-                if let Some(reg) = self.registry.upgrade()
-                    && let Some(bots) = reg.bots_if_initialized()
-                {
-                    bots.on_owner_prompt_submitted(SessionId(session), &combined);
+                if clear_cmd.is_some() {
+                    Ok(json!({"sent":true,"cleared":true}))
+                } else {
+                    Ok(json!({"sent":true}))
                 }
-                Ok(json!({"sent":true}))
             }
             Action::Interrupt { session } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
@@ -1725,13 +1796,22 @@ impl Backend {
                 data,
                 prompt,
             } => {
+                struct TempPhotoGuard(Option<PathBuf>);
+                impl Drop for TempPhotoGuard {
+                    fn drop(&mut self) {
+                        if let Some(path) = self.0.take() {
+                            fs::remove_file(path).ok();
+                        }
+                    }
+                }
+                self.ensure_not_agy_auth_screen(session)?;
                 let path = save_photo(&mime, &data)?;
+                let mut guard = TempPhotoGuard(Some(path.clone()));
                 let quoted = krill_proto::agent::hooks::shell_quote(&path.to_string_lossy());
                 let trimmed_prompt = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let combined = match trimmed_prompt {
                     Some(p) => {
                         if p.len() >= krill_proto::input::MAX_INPUT {
-                            fs::remove_file(&path).ok();
                             return Err(invalid());
                         }
                         format!("{quoted} {p}")
@@ -1746,23 +1826,19 @@ impl Backend {
                     sanitize_plain_input(&combined)
                 };
                 if payload.len() > krill_proto::input::MAX_INPUT {
-                    fs::remove_file(&path).ok();
                     return Err(invalid());
                 }
                 self.ensure_not_agy_auth_screen(session)?;
-                let send_result = if trimmed_prompt.is_some() {
+                if trimmed_prompt.is_some() {
                     self.input_paced(
                         session,
                         &[payload, b"\r".to_vec()],
                         Duration::from_millis(60),
-                    )
+                    )?;
                 } else {
-                    self.input(session, payload)
-                };
-                if let Err(error) = send_result {
-                    fs::remove_file(&path).ok();
-                    return Err(error);
+                    self.input(session, payload)?;
                 }
+                guard.0 = None;
                 Ok(json!({"attached":true,"path":path.to_string_lossy()}))
             }
             Action::ChatPoll {
@@ -1789,6 +1865,13 @@ impl Backend {
                     snapshot
                 };
                 chat_page_value(snapshot, offset)
+            }
+            Action::ChatClear { session } => {
+                let registry = self.registry.upgrade().ok_or_else(invalid)?;
+                registry.clear_chat_session(SessionId(session))?;
+                feed::unsubscribe_chat(session);
+                composer_status::invalidate_all();
+                Ok(json!({"cleared": true}))
             }
             Action::AnswerQuestion { .. } => Err(review_in_term()),
             Action::Accounts => to_value(self.accounts(&UsageRequest::ListAccounts)?),
@@ -2714,25 +2797,41 @@ impl Backend {
             Action::BotsGroupsRead {
                 group_id,
                 thread_id,
+                before_message_id,
                 limit,
             } => {
                 let group_id = validate_bot_token(&group_id, 128)?;
                 let thread_id = validate_opt_bot_token(thread_id.as_deref(), 128)?;
+                let before_message_id = validate_opt_bot_token(before_message_id.as_deref(), 128)?;
                 let limit = match limit {
                     Some(0) => return Err(invalid()),
                     Some(n) => Some(n.min(200)),
                     None => None,
                 };
                 self.ensure_bots_active()?;
-                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ReadGroup {
-                    group_id,
-                    thread_id,
-                    limit,
-                })? {
-                    krill_proto::bots::BotRpcResponse::GroupView(view) => {
-                        bound_group_view_payload(json!({"group": to_value(view)?}))
+                if before_message_id.is_some() {
+                    match self.bot_rpc(krill_proto::bots::BotRpcRequest::ReadGroupRoom {
+                        group_id,
+                        thread_id,
+                        before_message_id,
+                        limit,
+                    })? {
+                        krill_proto::bots::BotRpcResponse::GroupRoom(room) => {
+                            bound_group_view_payload(json!({"group": to_value(room)?}))
+                        }
+                        _ => Err(invalid()),
                     }
-                    _ => Err(invalid()),
+                } else {
+                    match self.bot_rpc(krill_proto::bots::BotRpcRequest::ReadGroup {
+                        group_id,
+                        thread_id,
+                        limit,
+                    })? {
+                        krill_proto::bots::BotRpcResponse::GroupView(view) => {
+                            bound_group_view_payload(json!({"group": to_value(view)?}))
+                        }
+                        _ => Err(invalid()),
+                    }
                 }
             }
             Action::BotsGroupsSend {
@@ -2767,6 +2866,9 @@ impl Backend {
                         "message": to_value(message)?,
                         "dispatched_bots": to_value(dispatched_bots)?,
                     })),
+                    krill_proto::bots::BotRpcResponse::GroupRoom(room) => {
+                        bound_group_view_payload(json!({"cleared": true, "group": to_value(room)?}))
+                    }
                     _ => Err(invalid()),
                 }
             }
@@ -2789,6 +2891,23 @@ impl Backend {
                     _ => Err(invalid()),
                 }
             }
+            Action::BotsGroupsClear {
+                group_id,
+                thread_id,
+            } => {
+                self.ensure_bots_active()?;
+                let group_id = validate_bot_token(&group_id, 128)?;
+                let thread_id = validate_opt_bot_token(thread_id.as_deref(), 128)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ClearGroupThread {
+                    group_id,
+                    thread_id,
+                })? {
+                    krill_proto::bots::BotRpcResponse::GroupRoom(room) => {
+                        bound_group_view_payload(json!({"cleared": true, "group": to_value(room)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
             Action::BotsGroupsStop {
                 group_id,
                 thread_id,
@@ -2799,6 +2918,30 @@ impl Backend {
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::StopGroup {
                     group_id,
                     thread_id,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"stopped": true})),
+                    krill_proto::bots::BotRpcResponse::GroupView(view) => {
+                        bound_group_view_payload(json!({"stopped": true, "group": to_value(view)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsGroupsStopMember {
+                group_id,
+                thread_id,
+                bot_id,
+            } => {
+                self.ensure_bots_active()?;
+                let group_id = validate_bot_token(&group_id, 128)?;
+                let thread_id = validate_opt_bot_token(thread_id.as_deref(), 128)?;
+                let bot_id = match bot_id.as_deref() {
+                    Some(raw) => Some(krill_proto::bots::BotId::new(raw).map_err(|_| invalid())?),
+                    None => None,
+                };
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::StopGroupMember {
+                    group_id,
+                    thread_id,
+                    bot_id,
                 })? {
                     krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"stopped": true})),
                     krill_proto::bots::BotRpcResponse::GroupView(view) => {
@@ -3249,7 +3392,10 @@ impl Backend {
     }
 
     fn finish_bundle_with_etag(mut data: Value, since: Option<&str>) -> io::Result<Value> {
-        let max_wrapped = ipc::MAX_FRAME.saturating_sub(MOBILE_FRAME_HEADROOM);
+        // Reserve space for `,"etag":"<16hex>"` (+26 bytes) inserted after the shrink loop.
+        const BUNDLE_ETAG_OVERHEAD: usize = 26;
+        let max_wrapped =
+            ipc::MAX_FRAME.saturating_sub(MOBILE_FRAME_HEADROOM + BUNDLE_ETAG_OVERHEAD);
         // Shrink optional/large arrays first so composite bundles never overflow the 1 MiB frame limit.
         while wrapped_ok_len(&data) >= max_wrapped {
             let mut shrank = false;
@@ -3262,10 +3408,33 @@ impl Backend {
                     "groups",
                     "bots",
                 ] {
-                    if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut)
+                    let popped_cursor = if let Some(arr) =
+                        obj.get_mut(key).and_then(Value::as_array_mut)
                         && arr.len() > 1
                     {
                         arr.pop();
+                        let updated_cursor = match key {
+                            "items" => Some((
+                                "items_next_cursor",
+                                arr.last()
+                                    .and_then(item_cursor_from_value)
+                                    .map_or(Value::Null, Value::String),
+                            )),
+                            "bots" => {
+                                Some(("bots_next_cursor", Value::String(arr.len().to_string())))
+                            }
+                            _ => None,
+                        };
+                        Some(updated_cursor)
+                    } else {
+                        None
+                    };
+                    if let Some(updated_cursor) = popped_cursor {
+                        if let Some((cursor_key, cursor_val)) = updated_cursor
+                            && obj.contains_key(cursor_key)
+                        {
+                            obj.insert(cursor_key.into(), cursor_val);
+                        }
                         obj.insert("truncated".into(), Value::Bool(true));
                         shrank = true;
                         break;
@@ -6443,7 +6612,8 @@ mod tests {
             json!({"ok": true, "data": {"interrupted": false}})
         );
 
-        // Working session receives exactly b"\x03" and returns {"interrupted": true}.
+        // Working TUI agent session (`claude`) receives single Esc (b"\x1b") and returns
+        // {"interrupted": true}, and a rapid follow-up Esc within 50ms is not blocked by PasteGuard.
         registry
             .record_test_hook(
                 SessionId(session_id),
@@ -6465,6 +6635,44 @@ mod tests {
         .unwrap();
         assert_eq!(
             working_reply,
+            json!({"ok": true, "data": {"interrupted": true}})
+        );
+        let n = pty.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b");
+
+        let rapid_reply: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "interrupt", "session": session_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            rapid_reply,
+            json!({"ok": true, "data": {"interrupted": true}})
+        );
+        let n = pty.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b");
+
+        // Working non-agent / raw shell session receives Ctrl+C (b"\x03").
+        registry
+            .record_test_hook(
+                SessionId(session_id),
+                &HookEvent {
+                    id: EventId {
+                        pid: child_pid,
+                        unix_ns: 1_500,
+                    },
+                    agent: "zsh".into(),
+                    ppid: child_pid,
+                    input: Input::Complete,
+                    payload: br#"{"hook_event_name":"UserPromptSubmit"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+        let shell_reply: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "interrupt", "session": session_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            shell_reply,
             json!({"ok": true, "data": {"interrupted": true}})
         );
         let n = pty.read(&mut buf).unwrap();
@@ -7122,6 +7330,7 @@ mod revision_tests {
             r#"{"action":"bots.groups.create","name":"Team","bot_ids":["b1"]}"#,
             r#"{"action":"bots.groups.send","group_id":"grp-1","text":"hi"}"#,
             r#"{"action":"bots.groups.new_thread","group_id":"grp-1"}"#,
+            r#"{"action":"bots.groups.clear","group_id":"grp-1"}"#,
             r#"{"action":"bots.groups.stop","group_id":"grp-1"}"#,
             r#"{"action":"bots.look_around","bot_id":"b1"}"#,
             r#"{"action":"bots.suggestions.dismiss","bot_id":"b1","suggestion_id":"sug-1"}"#,
@@ -7698,6 +7907,38 @@ mod revision_tests {
         )
         .unwrap();
         assert_eq!(grp_stop["ok"], true, "{grp_stop}");
+        let grp_clear: Value = serde_json::from_str(
+            &backend.request(
+                &json!({"action": "bots.groups.clear", "group_id": grp_id, "thread_id": th_id})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(grp_clear["ok"], true, "{grp_clear}");
+        assert_eq!(grp_clear["data"]["cleared"], true, "{grp_clear}");
+        let cleared_tid = grp_clear["data"]["group"]["active_thread_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(cleared_tid, th_id);
+        let grp_send_clear: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.groups.send",
+                    "group_id": grp_id,
+                    "thread_id": cleared_tid,
+                    "text": "/clear"
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(grp_send_clear["ok"], true, "{grp_send_clear}");
+        assert_eq!(grp_send_clear["data"]["cleared"], true, "{grp_send_clear}");
+        assert_ne!(
+            grp_send_clear["data"]["group"]["active_thread_id"].as_str(),
+            Some(cleared_tid.as_str())
+        );
 
         let sugs: Value = serde_json::from_str(
             &backend
@@ -8326,6 +8567,7 @@ mod revision_tests {
             r#"{"action":"bots.groups.read","group_id":"grp-1","thread_id":"thr-1","limit":20}"#,
             r#"{"action":"bots.groups.send","group_id":"grp-1","text":"@b1 hello","reply_mode":"mentions"}"#,
             r#"{"action":"bots.groups.new_thread","group_id":"grp-1","title":"Triage"}"#,
+            r#"{"action":"bots.groups.clear","group_id":"grp-1","thread_id":"thr-1"}"#,
             r#"{"action":"bots.groups.stop","group_id":"grp-1"}"#,
             r#"{"action":"bots.look_around","bot_id":"b1"}"#,
             r#"{"action":"bots.suggestions.list","bot_id":"b1","include_dismissed":false}"#,
@@ -8905,6 +9147,233 @@ value = "{}"
         assert_eq!(avs["data"]["avatars"][b1.id.as_str()]["mime"], "image/png");
         assert!(avs["data"]["avatars"][b2.id.as_str()].is_null());
         assert_eq!(avs["data"]["remaining"].as_array().unwrap().len(), 0);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finish_bundle_with_etag_respects_frame_limit_across_26_byte_etag_boundary() {
+        let limit = ipc::MAX_FRAME - MOBILE_FRAME_HEADROOM;
+        for k in 1..=26 {
+            let target_pre_etag = limit - k;
+            let base = json!({
+                "items": [
+                    {"uid": "u1", "last_activity_at_ms": 1000, "title": "first"},
+                    {"uid": "u2", "last_activity_at_ms": 900, "title": ""}
+                ],
+                "items_next_cursor": null
+            });
+            let base_len = wrapped_ok_len(&base);
+            assert!(target_pre_etag > base_len);
+            let pad = "a".repeat(target_pre_etag - base_len);
+            let payload = json!({
+                "items": [
+                    {"uid": "u1", "last_activity_at_ms": 1000, "title": "first"},
+                    {"uid": "u2", "last_activity_at_ms": 900, "title": pad}
+                ],
+                "items_next_cursor": null
+            });
+            assert_eq!(wrapped_ok_len(&payload), target_pre_etag);
+            let finished = Backend::finish_bundle_with_etag(payload, None).unwrap();
+            assert!(
+                wrapped_ok_len(&finished) < limit,
+                "k={k}: wrapped len {} exceeded limit {limit}",
+                wrapped_ok_len(&finished)
+            );
+            assert!(finished["etag"].is_string());
+        }
+    }
+
+    #[test]
+    fn finish_bundle_with_etag_rewinds_items_and_bots_next_cursors_when_popping() {
+        let big = "x".repeat(ipc::MAX_FRAME / 2);
+        // Oversized items bundle with null initial cursor must rewind items_next_cursor to last retained item.
+        let items_null = json!({
+            "items": [
+                {"uid": "item-1", "last_activity_at_ms": 300, "title": big.clone()},
+                {"uid": "item-2", "last_activity_at_ms": 200, "title": big.clone()},
+                {"uid": "item-3", "last_activity_at_ms": 100, "title": big.clone()}
+            ],
+            "items_next_cursor": null
+        });
+        let res = Backend::finish_bundle_with_etag(items_null, None).unwrap();
+        assert_eq!(res["truncated"], true);
+        assert_eq!(res["items"].as_array().unwrap().len(), 1);
+        assert_eq!(res["items_next_cursor"], "300|item-1");
+
+        // Oversized items bundle with non-null initial cursor must also rewind to last retained item.
+        let items_nonnull = json!({
+            "items": [
+                {"uid": "item-a", "last_activity_at_ms": 500, "title": big.clone()},
+                {"uid": "item-b", "last_activity_at_ms": 400, "title": big.clone()}
+            ],
+            "items_next_cursor": "400|item-b"
+        });
+        let res = Backend::finish_bundle_with_etag(items_nonnull, None).unwrap();
+        assert_eq!(res["truncated"], true);
+        assert_eq!(res["items"].as_array().unwrap().len(), 1);
+        assert_eq!(res["items_next_cursor"], "500|item-a");
+
+        // Oversized bots.hub bundle must rewind bots_next_cursor to retained bots.len().
+        let bots_bundle = json!({
+            "bots": [
+                {"id": "b1", "name": big.clone()},
+                {"id": "b2", "name": big.clone()},
+                {"id": "b3", "name": big}
+            ],
+            "bots_next_cursor": null
+        });
+        let res = Backend::finish_bundle_with_etag(bots_bundle, None).unwrap();
+        assert_eq!(res["truncated"], true);
+        assert_eq!(res["bots"].as_array().unwrap().len(), 1);
+        assert_eq!(res["bots_next_cursor"], "1");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn action_photo_does_not_leak_temp_file_on_agy_auth_screen() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("mk-photo-auth-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        reg.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&reg),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "test".into(),
+                instance_id: 1,
+            },
+        );
+        let id = SessionId(777);
+        let mut peer = reg
+            .insert_mock_live_session_for_test(id, dir.clone())
+            .unwrap();
+        peer.write_all(b"You are not logged into Antigravity.\r\nClick here to authenticate.\r\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if reg
+                .session_capture(id)
+                .is_some_and(|s| krill_proto::screen::agy::auth_login_screen(&s))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            reg.session_capture(id)
+                .is_some_and(|s| krill_proto::screen::agy::auth_login_screen(&s)),
+            "mock session must display agy auth screen"
+        );
+
+        let paste_dir = std::env::temp_dir().join("krill-paste");
+        let before: HashSet<_> = fs::read_dir(&paste_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+
+        // 1x1 valid PNG bytes, base64-encoded.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let reply: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "photo",
+                    "session": id.0,
+                    "mime": "image/png",
+                    "data": png_b64,
+                    "prompt": "check"
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], false, "expected auth_required error: {reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("auth_required")
+        );
+
+        let after: HashSet<_> = fs::read_dir(&paste_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        let leaked: Vec<_> = after
+            .difference(&before)
+            .filter(|name| name.to_string_lossy().starts_with("mobile-"))
+            .collect();
+        assert!(leaked.is_empty(), "leaked temp photo files: {leaked:?}");
+        drop(peer);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn action_chat_clear_and_prompt_clear_retire_binding() {
+        let dir = std::env::temp_dir().join(format!("mk-chat-clear-rpc-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        reg.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&reg),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "test".into(),
+                instance_id: 1,
+            },
+        );
+        let id = SessionId(778);
+        let _peer = reg
+            .insert_mock_live_session_for_test(id, dir.clone())
+            .unwrap();
+        let old_tp = dir.join("old.jsonl");
+        fs::write(&old_tp, "{}\n").unwrap();
+        let launch_path = dir.join("agent-launches").join("778.json");
+        fs::create_dir_all(launch_path.parent().unwrap()).unwrap();
+        fs::write(
+            &launch_path,
+            serde_json::to_vec(&json!({
+                "profile": "agy",
+                "permission": "yolo",
+                "session_id": "conv-old-rpc",
+                "transcript_path": old_tp.to_string_lossy(),
+                "cwd": dir.to_string_lossy().as_bytes(),
+                "hibernation_blocked": false,
+                "launched_at": 1_700_000_000u64,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let reply: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "chat_clear", "session": id.0}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true, "chat_clear should succeed: {reply}");
+        assert_eq!(reply["data"]["cleared"], true);
+
+        let poll: Value = serde_json::from_str(
+            &backend
+                .request(&json!({"action": "chat_poll", "session": id.0, "offset": 0}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(poll["ok"], true, "chat_poll should succeed: {poll}");
+        assert_eq!(poll["data"]["bound"], false);
+        assert_eq!(poll["data"]["items"].as_array().map(Vec::len), Some(0));
 
         fs::remove_dir_all(&dir).ok();
     }

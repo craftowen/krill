@@ -5,17 +5,43 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use krill_proto::SessionId;
+use krill_proto::agent::rules::ScreenRules;
+use krill_proto::control::{AgentState, AgentStatus};
 
-use super::detect::Detector;
+use super::detect::{Detector, Evidence};
 use crate::registry::Registry;
 use crate::sys::ExitWatch;
 
 const POLL: Duration = Duration::from_millis(100);
 const PROCESS_POLL: Duration = Duration::from_secs(1);
+
+/// `reg.screen_rules()`를 틱당 한 번만 비교해 같은 규칙이면 같은 `Arc`를 모든 세션에 공유한다.
+/// 세션별 규칙 확인은 `Arc::ptr_eq` 포인터 비교 한 번으로 끝난다(MK-091 교체 즉시 반영).
+struct RulesCache {
+    shared: Arc<ScreenRules>,
+}
+
+impl Default for RulesCache {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new(ScreenRules::default()),
+        }
+    }
+}
+
+impl RulesCache {
+    fn current(&mut self, fetched: ScreenRules) -> Arc<ScreenRules> {
+        if self.shared.as_ref() != &fetched {
+            self.shared = Arc::new(fetched);
+        }
+        Arc::clone(&self.shared)
+    }
+}
 
 #[derive(Default)]
 struct Tracked {
@@ -28,8 +54,38 @@ struct Tracked {
     /// 마지막으로 문자열화한 화면(revision·제목·평문). revision이 그대로면 다시 문자열화하지 않고
     /// 이 캐시로 감지한다(OWE-586: 유휴 20세션 문자열화 비용 제거).
     evidence: Option<(u64, String, String)>,
+    /// `(revision, canonical_agent, idle_composer)` 캐시. `Waiting | Blocked | Working`을 벗어나면 비운다.
+    idle_composer: Option<(u64, String, bool)>,
     /// [`Registry::wrapped`] 결과. 세션 수명 동안 바뀌지 않아 한 번만 읽는다.
     launched: Option<bool>,
+    #[cfg(test)]
+    idle_composer_evals: usize,
+}
+
+fn resolve_idle_composer(
+    cache: &mut Option<(u64, String, bool)>,
+    rev: u64,
+    status: &AgentStatus,
+    check: impl FnOnce(&str) -> bool,
+) -> bool {
+    let needs_composer = matches!(
+        status.state,
+        AgentState::Waiting | AgentState::Blocked | AgentState::Working
+    );
+    if !needs_composer {
+        *cache = None;
+        return false;
+    }
+    let canonical = krill_proto::agent::canonical_id(&status.agent);
+    if let Some((cached_rev, cached_agent, cached_val)) = cache.as_ref()
+        && *cached_rev == rev
+        && cached_agent == canonical
+    {
+        return *cached_val;
+    }
+    let value = check(&status.agent);
+    *cache = Some((rev, canonical.to_owned(), value));
+    value
 }
 
 fn is_missing_process(error: &io::Error, is_windows: bool) -> bool {
@@ -68,6 +124,32 @@ impl Tracked {
         }
         ended
     }
+    fn observe_session(
+        &mut self,
+        tap: &crate::session::Tap,
+        rules: &Arc<ScreenRules>,
+        status: &AgentStatus,
+        now: Instant,
+    ) -> Option<Evidence> {
+        self.detector.set_rules_shared(Arc::clone(rules));
+        if let Some((title, screen, rev)) = tap.evidence_since(self.evidence.as_ref().map(|e| e.0))
+        {
+            self.evidence = Some((rev, title, screen));
+        }
+        let (rev, title, screen) = self.evidence.as_ref()?;
+        let rev = *rev;
+        #[cfg(test)]
+        let evals = &mut self.idle_composer_evals;
+        let idle_composer = resolve_idle_composer(&mut self.idle_composer, rev, status, |agent| {
+            #[cfg(test)]
+            {
+                *evals += 1;
+            }
+            tap.is_idle_composer(agent)
+        });
+        self.detector
+            .observe_with_composer(title, screen, rev, status, now, idle_composer)
+    }
 }
 
 pub(crate) fn monitor(reg: &Registry) {
@@ -76,11 +158,12 @@ pub(crate) fn monitor(reg: &Registry) {
         .ok()
         .and_then(std::result::Result::ok);
     let mut tracked: BTreeMap<SessionId, Tracked> = BTreeMap::new();
+    let mut rules_cache = RulesCache::default();
     loop {
         // 한 바퀴의 panic이 감시 전체를 영구 정지시키지 않는다. 죽으면 GC(디스크 상한)·상태
         // 감지·동면·Exited 처리가 로그 한 줄 외에는 조용히 멈춘다(K-06).
         if panic::catch_unwind(AssertUnwindSafe(|| {
-            tick(reg, watch.as_ref(), &mut tracked);
+            tick(reg, watch.as_ref(), &mut tracked, &mut rules_cache);
         }))
         .is_err()
         {
@@ -93,7 +176,12 @@ pub(crate) fn monitor(reg: &Registry) {
 }
 
 /// 감시 한 바퀴(GC·종료 감지·상태 추론·동면). panic하면 호출자(`monitor`)가 잡고 다음 바퀴에 계속한다.
-fn tick(reg: &Registry, watch: Option<&ExitWatch>, tracked: &mut BTreeMap<SessionId, Tracked>) {
+fn tick(
+    reg: &Registry,
+    watch: Option<&ExitWatch>,
+    tracked: &mut BTreeMap<SessionId, Tracked>,
+    rules_cache: &mut RulesCache,
+) {
     reg.gc_due(Instant::now(), SystemTime::now());
     let exits = watch.and_then(|w| w.drain().ok()).unwrap_or_default();
     for (&id, t) in &mut *tracked {
@@ -109,24 +197,16 @@ fn tick(reg: &Registry, watch: Option<&ExitWatch>, tracked: &mut BTreeMap<Sessio
     });
     tracked.retain(|id, _| sessions.iter().any(|(live, _, _)| id == live));
     // 서명 규칙 파일이 교체되면 다음 폴링부터 새 규칙을 쓴다(재시작 없음, MK-091).
-    let rules = reg.screen_rules();
+    let rules = rules_cache.current(reg.screen_rules());
     for (id, root, tap) in sessions {
         let t = tracked.entry(id).or_default();
-        if t.detector.rules() != &rules {
-            t.detector.set_rules(rules.clone());
-        }
         let Some(status) = reg.with_status(id, |s| s.get(id)) else {
             continue;
         };
-        if let Some((title, screen, rev)) = tap.evidence_since(t.evidence.as_ref().map(|e| e.0)) {
-            t.evidence = Some((rev, title, screen));
-        }
-        let Some((rev, title, screen)) = t.evidence.as_ref() else {
+        let evidence = t.observe_session(&tap, &rules, &status, Instant::now());
+        if t.evidence.is_none() {
             continue;
-        };
-        let evidence = t
-            .detector
-            .observe(title, screen, *rev, &status, Instant::now());
+        }
         let raw = tap.foreground();
         let foreground = super::effective_foreground(root, raw);
         #[cfg(windows)]
@@ -205,5 +285,7 @@ fn tick(reg: &Registry, watch: Option<&ExitWatch>, tracked: &mut BTreeMap<Sessio
     }
 }
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod tests;

@@ -286,19 +286,55 @@ impl BotStore {
 
         let name = validate_bot_name(&base.name)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-        let slug = match params.slug {
-            Some(requested) => {
-                validate_bot_slug(requested.as_str())
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-                if slug_is_taken(&self.root, &bots, requested.as_str()) {
+        let slug = if let Some(requested) = params.slug {
+            validate_bot_slug(requested.as_str())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+            if slug_is_taken(&self.root, &bots, requested.as_str()) {
+                // Recreating a deleted template bot (`delete_home: false`) leaves its folder
+                // on disk while no active bot owns that slug; auto-disambiguate to `<slug>-2`
+                // instead of failing with `AlreadyExists` (`BOT-12`).
+                let template_orphan_folder = template.is_some_and(|t| {
+                    let tpl_name_slug = bot_slug_from_name(t.name);
+                    let req = requested.as_str();
+                    let matches_base = |base: &str| {
+                        req == base
+                            || req
+                                .strip_prefix(base)
+                                .and_then(|rest| rest.strip_prefix('-'))
+                                .is_some_and(|n| {
+                                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                                })
+                    };
+                    matches_base(t.id) || matches_base(tpl_name_slug.as_str())
+                }) && !bots.iter().any(|b| b.slug == requested);
+                if template_orphan_folder {
+                    allocate_unique_slug(&self.root, &bots, &requested)?
+                } else {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         format!("bot slug already exists: {}", requested.as_str()),
                     ));
                 }
+            } else {
                 requested
             }
-            None => allocate_unique_slug(&self.root, &bots, &bot_slug_from_name(&name))?,
+        } else {
+            let derived = bot_slug_from_name(&name);
+            let base_slug = if derived.as_str() == "bot"
+                && let Some(t) = template
+            {
+                let from_name = bot_slug_from_name(t.name);
+                if from_name.as_str() != "bot" {
+                    from_name
+                } else if let Ok(tpl_slug) = BotSlug::new(t.id) {
+                    tpl_slug
+                } else {
+                    derived
+                }
+            } else {
+                derived
+            };
+            allocate_unique_slug(&self.root, &bots, &base_slug)?
         };
         let id = allocate_unique_id(&bots, slug.as_str())?;
 
@@ -734,17 +770,22 @@ impl BotStore {
 
     /// Deletes a bot from the registry, cleans up links/access requests/groups, and optionally removes its home.
     pub fn delete_bot(&self, bot_id: &BotId, delete_home: bool) -> io::Result<BotConfig> {
-        let (removed, _) = self.delete_bot_with_cleanup(bot_id, delete_home)?;
+        let (removed, _, home_err) = self.delete_bot_with_cleanup(bot_id, delete_home)?;
+        if let Some(err) = home_err {
+            return Err(err);
+        }
         Ok(removed)
     }
 
     /// Deletes a bot from the registry, cleans up links, access requests/meta, offers, settings
     /// extras, and groups (pruning 0-member groups and returning their IDs).
+    /// Any `delete_home` error is returned alongside `(removed, removed_group_ids)` so callers
+    /// still execute downstream cleanup (groups, items, secrets, tool relay, workers).
     pub(crate) fn delete_bot_with_cleanup(
         &self,
         bot_id: &BotId,
         delete_home: bool,
-    ) -> io::Result<(BotConfig, Vec<String>)> {
+    ) -> io::Result<(BotConfig, Vec<String>, Option<io::Error>)> {
         let _guard = lock(&self.io_lock);
         let mut bots: Vec<BotConfig> = self.read_bots()?;
         let Some(pos) = bots.iter().position(|b| &b.id == bot_id) else {
@@ -838,30 +879,41 @@ impl BotStore {
             self.write_json(DEFAULT_TRACKERS_FILE, &defaults)?;
         }
 
+        let mut home_err = None;
         if delete_home {
             let home = self.bot_home(&removed);
             if home.exists() {
-                if fs::symlink_metadata(&home)?.file_type().is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "refusing to delete symlinked bot home",
-                    ));
+                let remove_res = (|| -> io::Result<()> {
+                    if fs::symlink_metadata(&home)?.file_type().is_symlink() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "refusing to delete symlinked bot home",
+                        ));
+                    }
+                    assert_bot_owns_home(&home, removed.id.as_str())?;
+                    fs::remove_dir_all(&home)?;
+                    Ok(())
+                })();
+                if let Err(err) = remove_res {
+                    home_err = Some(err);
                 }
-                assert_bot_owns_home(&home, removed.id.as_str())?;
-                fs::remove_dir_all(&home)?;
             }
         }
 
-        Ok((removed, removed_group_ids))
+        Ok((removed, removed_group_ids, home_err))
     }
 
     // ---------- Soul & Memory ----------
 
-    /// Reads `<home>/SOUL.md` for `bot_id`.
+    /// Reads `<home>/SOUL.md` for `bot_id` without rewriting `<home>` metadata on disk.
     pub fn get_soul(&self, bot_id: &BotId) -> io::Result<String> {
         let bot = self.get_bot(bot_id)?.ok_or_else(|| not_found_bot(bot_id))?;
-        let home = init_bot_home(&self.root, &bot, None)?;
-        read_text_bounded(&home.join("SOUL.md"))
+        let home = self.bot_home(&bot);
+        let path = home.join("SOUL.md");
+        if !path.exists() {
+            return Ok(krill_proto::bots::starter_soul(&bot.name));
+        }
+        read_text_bounded(&path)
     }
 
     /// Writes `<home>/SOUL.md` atomically (`0o600`) and updates `description` when empty.
@@ -892,10 +944,10 @@ impl BotStore {
         Ok(())
     }
 
-    /// Reads `<home>/MEMORY.md` for `bot_id`.
+    /// Reads `<home>/MEMORY.md` for `bot_id` without rewriting `<home>` metadata on disk.
     pub fn get_memory(&self, bot_id: &BotId) -> io::Result<String> {
         let bot = self.get_bot(bot_id)?.ok_or_else(|| not_found_bot(bot_id))?;
-        let home = init_bot_home(&self.root, &bot, None)?;
+        let home = self.bot_home(&bot);
         let path = home.join("MEMORY.md");
         if !path.exists() {
             return Ok(BOT_MEMORY_SEED.to_owned());
@@ -935,6 +987,7 @@ impl BotStore {
         let _guard = lock(&self.io_lock);
         self.apply_memory_with_history_locked(
             bot_id,
+            None,
             content,
             allow_deletions,
             actor,
@@ -943,9 +996,37 @@ impl BotStore {
         )
     }
 
+    /// Compare-and-swap variant of [`Self::apply_memory_with_history`]: rejects with
+    /// `io::ErrorKind::WouldBlock` if on-disk `MEMORY.md` diverged from `expected_old`
+    /// while the caller transformed it (`BOT-13`).
+    #[expect(clippy::too_many_arguments, reason = "CAS memory update inputs")]
+    pub(crate) fn apply_memory_with_history_cas(
+        &self,
+        bot_id: &BotId,
+        expected_old: &str,
+        content: &str,
+        allow_deletions: bool,
+        actor: &str,
+        action: &str,
+        now_ms: u64,
+    ) -> Result<Option<BotMemoryHistoryEntry>, MemoryUpdateError> {
+        let _guard = lock(&self.io_lock);
+        self.apply_memory_with_history_locked(
+            bot_id,
+            Some(expected_old),
+            content,
+            allow_deletions,
+            actor,
+            action,
+            now_ms,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "locked memory update inputs")]
     fn apply_memory_with_history_locked(
         &self,
         bot_id: &BotId,
+        expected_old: Option<&str>,
         content: &str,
         allow_deletions: bool,
         actor: &str,
@@ -972,6 +1053,14 @@ impl BotStore {
         } else {
             BOT_MEMORY_SEED.to_owned()
         };
+        if let Some(expected) = expected_old
+            && old != expected
+        {
+            return Err(MemoryUpdateError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "MEMORY.md changed concurrently",
+            )));
+        }
         if !allow_deletions {
             validate_memory_edit(&old, content).map_err(MemoryUpdateError::DeletionBlocked)?;
         }
@@ -1114,8 +1203,16 @@ impl BotStore {
             BOT_MEMORY_SEED.to_owned()
         };
         let rebuilt = memory_history::rewrite_single_fact(&current, old_fact, new_fact)?;
-        self.apply_memory_with_history_locked(bot_id, &rebuilt, true, actor, "edit_fact", now_ms)
-            .map_err(|err| io::Error::other(err.to_string()))?;
+        self.apply_memory_with_history_locked(
+            bot_id,
+            None,
+            &rebuilt,
+            true,
+            actor,
+            "edit_fact",
+            now_ms,
+        )
+        .map_err(|err| io::Error::other(err.to_string()))?;
         Ok(rebuilt)
     }
 
@@ -1150,6 +1247,7 @@ impl BotStore {
         let restored = entry.before_content.clone();
         self.apply_memory_with_history_locked(
             bot_id,
+            None,
             &restored,
             true,
             actor,
@@ -1184,8 +1282,13 @@ impl BotStore {
         topic: &str,
         content: &str,
     ) -> io::Result<BotMemoryTopicInfo> {
-        let bot = self.get_bot(bot_id)?.ok_or_else(|| not_found_bot(bot_id))?;
-        let home = init_bot_home(&self.root, &bot, None)?;
+        let _guard = lock(&self.io_lock);
+        let bots: Vec<BotConfig> = self.read_bots()?;
+        let bot = bots
+            .iter()
+            .find(|b| &b.id == bot_id)
+            .ok_or_else(|| not_found_bot(bot_id))?;
+        let home = init_bot_home(&self.root, bot, None)?;
         ensure_bot_subdirs_safe(&home)?;
         memory_history::set_topic(&home, topic, content)
     }
@@ -1831,7 +1934,7 @@ impl BotStore {
         options: BotPackageExportOptions,
     ) -> io::Result<(String, Vec<u8>)> {
         let bot = self.get_bot(bot_id)?.ok_or_else(|| not_found_bot(bot_id))?;
-        let home = init_bot_home(&self.root, &bot, None)?;
+        let home = self.bot_home(&bot);
         let bytes = export_bot_home_zip(&home, &bot, options)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
         if bytes.len() > MAX_RPC_ZIP_BYTES {
@@ -2143,13 +2246,16 @@ impl BotStore {
 
         let soul = read_external_soul(src_dir, &cand.name);
         let memory = read_external_memory(src_dir);
-        let requested_name = params
+        let explicit_name = params
             .as_ref()
             .map(|p| p.base.name.as_str())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or(&cand.name);
-        let clean_name =
-            validate_bot_name(requested_name).unwrap_or_else(|_| "Imported Bot".to_owned());
+            .filter(|n| !n.trim().is_empty());
+        let clean_name = if let Some(requested_name) = explicit_name {
+            validate_bot_name(requested_name)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?
+        } else {
+            validate_bot_name(&cand.name).unwrap_or_else(|_| "Imported Bot".to_owned())
+        };
         let base_slug = manifest
             .slug
             .as_deref()
@@ -3953,6 +4059,149 @@ mod tests {
 
         // load_all_suggestions returns the single-read map cleanly.
         assert!(store.load_all_suggestions().unwrap().is_empty());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_only_bot_store_methods_do_not_recreate_deleted_home_or_rewrite_metadata() {
+        let root = std::env::temp_dir().join(format!("krill-core23-ro-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let store = BotStore::new(root.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "ReadOnlyBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: "v1".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let home = store.bot_home(&bot);
+        assert!(home.is_dir());
+
+        // Remove the bot home directory to simulate a concurrent DeleteBot / missing home.
+        fs::remove_dir_all(&home).unwrap();
+        assert!(!home.exists());
+
+        // get_memory and get_soul must NOT recreate the deleted home directory on disk.
+        let _ = store.get_memory(&bot.id).unwrap();
+        let _ = store.get_soul(&bot.id).unwrap();
+        assert!(
+            !home.exists(),
+            "read-only get_memory/get_soul must NOT recreate bot home via init_bot_home"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn recreate_korean_template_bot_with_kept_folder_disambiguates_and_long_import_name_errors() {
+        let root = std::env::temp_dir().join(format!("krill-store-v040-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let store = BotStore::new(root.clone());
+
+        let tpl = &krill_proto::bots::BUILTIN_BOT_TEMPLATES[0];
+        let tpl_slug = bot_slug_from_name(tpl.name);
+
+        // 1. Create a Korean-named template bot with explicit ASCII template slug, then delete
+        //    with `delete_home: false` (orphan folder stays on disk).
+        let first = store
+            .create_bot_v2(
+                CreateBotV2Params {
+                    base: CreateBotParams {
+                        name: "버그 조사".to_owned(),
+                        description: String::new(),
+                        agent_id: "claude".to_owned(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: Some(tpl.id.to_owned()),
+                        initial_soul: None,
+                    },
+                    slug: Some(tpl_slug.clone()),
+                    avatar_color: None,
+                    skills: Vec::new(),
+                    events: Vec::new(),
+                },
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(first.slug, tpl_slug);
+        store.delete_bot(&first.id, false).unwrap();
+        assert!(store.bot_home(&first).is_dir());
+
+        // BOT-12: Recreating with the same template slug must disambiguate to `<slug>-2` instead of AlreadyExists.
+        let second = store
+            .create_bot_v2(
+                CreateBotV2Params {
+                    base: CreateBotParams {
+                        name: "버그 조사".to_owned(),
+                        description: String::new(),
+                        agent_id: "claude".to_owned(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: Some(tpl.id.to_owned()),
+                        initial_soul: None,
+                    },
+                    slug: Some(tpl_slug.clone()),
+                    avatar_color: None,
+                    skills: Vec::new(),
+                    events: Vec::new(),
+                },
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(second.slug.as_str(), format!("{}-2", tpl_slug.as_str()));
+
+        // BOT-24: import_external_bot_copy must return InvalidInput when explicit name > 64 bytes.
+        let src_dir = root.join("external-src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("SOUL.md"), "# Soul\n").unwrap();
+        let too_long = "a".repeat(80);
+        let err = store
+            .import_external_bot_copy(
+                Some(ExternalBotSourceApp::OpenClaw),
+                &src_dir.to_string_lossy(),
+                CreateBotV2Params {
+                    base: CreateBotParams {
+                        name: too_long,
+                        description: String::new(),
+                        agent_id: "claude".to_owned(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: None,
+                        initial_soul: None,
+                    },
+                    slug: None,
+                    avatar_color: None,
+                    skills: Vec::new(),
+                    events: Vec::new(),
+                },
+                3_000,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         fs::remove_dir_all(&root).ok();
     }
