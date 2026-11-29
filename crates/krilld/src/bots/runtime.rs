@@ -15,9 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use krill_proto::SessionId;
 use krill_proto::agent_history::ChatItemKind;
 use krill_proto::bots::{
-    BOT_QUIET_MARKER, BotConfig, BotId, BotRpcResponse, BotSessionRefusal, BotSessionSummary,
-    MemorySnapshot, build_launch_preamble_in, find_bot_template, init_bot_home,
-    session_belongs_to_bot,
+    BotConfig, BotId, BotRpcResponse, BotSessionRefusal, BotSessionSummary, MemorySnapshot,
+    build_launch_preamble_in, find_bot_template, init_bot_home, session_belongs_to_bot,
 };
 use krill_proto::hook::HookEvent;
 use krill_proto::orchestration::{
@@ -3629,10 +3628,10 @@ fn strip_echoed_prompt(raw: &str, last_prompt: Option<&str>) -> String {
     text
 }
 
-/// Returns `true` when a bot reply ends with [`BOT_QUIET_MARKER`] (`[[KRILL_QUIET]]`).
+/// Returns `true` when a bot reply ends with [`krill_proto::bots::BOT_QUIET_MARKER`] (`[[KRILL_QUIET]]`).
 #[must_use]
 pub fn is_quiet_reply(text: &str) -> bool {
-    text.trim_end().ends_with(BOT_QUIET_MARKER)
+    krill_proto::bots::is_quiet_reply(text)
 }
 
 fn build_bot_mcp_launch_config(
