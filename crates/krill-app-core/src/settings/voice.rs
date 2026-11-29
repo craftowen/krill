@@ -84,7 +84,7 @@ impl SettingsView {
     }
 
     pub(super) fn apply_voice_patch(&mut self, patch: VoiceConfigPatch, cx: &mut Context<Self>) {
-        self.apply_voice_patch_with_rollback(patch, None, cx);
+        self.apply_voice_patch_inner(patch, None, None, cx);
     }
 
     pub(super) fn apply_voice_patch_with_rollback(
@@ -93,6 +93,42 @@ impl SettingsView {
         rollback: Option<VoiceConfig>,
         cx: &mut Context<Self>,
     ) {
+        self.apply_voice_patch_inner(patch, rollback, None, cx);
+    }
+
+    pub(super) fn submit_voice_vocab_word(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice.saving {
+            return;
+        }
+        let Some(input) = self.voice.word_input.clone() else {
+            return;
+        };
+        let word = input.read(cx).value().trim().to_owned();
+        if word.is_empty() {
+            return;
+        }
+        let window_handle = window.window_handle();
+        self.apply_voice_patch_inner(
+            VoiceConfigPatch {
+                add_pinned: Some(word.clone()),
+                ..VoiceConfigPatch::default()
+            },
+            None,
+            Some((input, word, window_handle)),
+            cx,
+        );
+    }
+
+    fn apply_voice_patch_inner(
+        &mut self,
+        patch: VoiceConfigPatch,
+        rollback: Option<VoiceConfig>,
+        clear_word: Option<(Entity<InputState>, String, gpui::AnyWindowHandle)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice.saving {
+            return;
+        }
         let call = self.voice.caller();
         self.voice.saving = true;
         self.voice.error = None;
@@ -114,6 +150,17 @@ impl SettingsView {
                             .unwrap_or(u32::MAX);
                         }
                         this.voice.config = cfg;
+                        if let Some((input, submitted, window_handle)) = clear_word
+                            && input.read(cx).value().trim() == submitted
+                        {
+                            window_handle
+                                .update(cx, |_, window, cx| {
+                                    input.update(cx, |state, cx| {
+                                        state.set_value(String::new(), window, cx);
+                                    });
+                                })
+                                .ok();
+                        }
                     }
                     Err(err) => {
                         if let Some(prev) = rollback {
@@ -180,6 +227,10 @@ impl SettingsView {
         }
         if let Some(formatted) = voice::format_keystroke(keystroke) {
             self.stop_voice_shortcut_capture();
+            if self.voice.saving {
+                cx.notify();
+                return true;
+            }
             let prev = self.voice.config.clone();
             self.voice.config.desktop_shortcut.clone_from(&formatted);
             self.apply_voice_patch_with_rollback(
@@ -307,6 +358,9 @@ impl SettingsView {
                 saving,
                 move |next, _, cx| {
                     refine_entity.update(cx, |this, cx| {
+                        if this.voice.saving {
+                            return;
+                        }
                         let prev = this.voice.config.clone();
                         this.voice.config.refine_enabled = next;
                         this.apply_voice_patch_with_rollback(
@@ -364,6 +418,10 @@ impl SettingsView {
                                 .disabled(saving)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.stop_voice_shortcut_capture();
+                                    if this.voice.saving {
+                                        cx.notify();
+                                        return;
+                                    }
                                     let prev = this.voice.config.clone();
                                     DEFAULT_DESKTOP_SHORTCUT
                                         .clone_into(&mut this.voice.config.desktop_shortcut);
@@ -391,7 +449,6 @@ impl SettingsView {
             .saturating_add(self.voice.config.auto_vocab.len());
         let vocab_title = text::VOICE_VOCAB_TITLE.format(&[("count", &total_vocab.to_string())]);
 
-        let add_input = word_input.clone();
         let add_bar = div()
             .w_full()
             .flex()
@@ -407,20 +464,8 @@ impl SettingsView {
                 ui::secondary("voice-vocab-add", text::VOICE_ADD_WORD.get())
                     .debug_selector(|| "voice-vocab-add".into())
                     .disabled(saving)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let word = add_input.read(cx).value().trim().to_owned();
-                        if word.is_empty() {
-                            return;
-                        }
-                        add_input
-                            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
-                        this.apply_voice_patch(
-                            VoiceConfigPatch {
-                                add_pinned: Some(word),
-                                ..VoiceConfigPatch::default()
-                            },
-                            cx,
-                        );
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_voice_vocab_word(window, cx);
                     })),
             );
 
@@ -458,6 +503,7 @@ impl SettingsView {
                             .icon(IconName::Close)
                             .xsmall()
                             .ghost()
+                            .disabled(saving)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.apply_voice_patch(
                                     VoiceConfigPatch {
@@ -494,6 +540,7 @@ impl SettingsView {
                             .icon(IconName::Close)
                             .xsmall()
                             .ghost()
+                            .disabled(saving)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.apply_voice_patch(
                                     VoiceConfigPatch {
@@ -641,5 +688,110 @@ mod tests {
             r,
             VoiceRequest::ConfigSet(p) if p.desktop_shortcut.as_deref() == Some("Shift+Cmd+V")
         )));
+    }
+
+    #[gpui::test]
+    fn voice_vocab_add_preserves_input_on_error_and_guards_concurrent_saves(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        cx.update(gpui_component::init);
+        let fail_save = Arc::new(AtomicBool::new(true));
+        let fail_bg = Arc::clone(&fail_save);
+        let set_count = Arc::new(Mutex::new(0usize));
+        let set_count_bg = Arc::clone(&set_count);
+        let state = Arc::new(Mutex::new(VoiceConfig::default()));
+        let state_bg = Arc::clone(&state);
+
+        let call: crate::voice::VoiceCall = Arc::new(move |req| {
+            let mut cfg = state_bg.lock().unwrap();
+            match req {
+                VoiceRequest::Status => Ok(VoiceReply::Status(VoiceStatusInfo {
+                    available: true,
+                    status: VoiceConnectionStatus::Ready,
+                    app_version: Some("1.5.0".to_owned()),
+                    engine_ready: true,
+                    engine_error: None,
+                    refine_available: true,
+                    refine_enabled: cfg.refine_enabled,
+                    vocab_count: 0,
+                })),
+                VoiceRequest::ConfigGet => Ok(VoiceReply::Config(cfg.clone())),
+                VoiceRequest::ConfigSet(patch) => {
+                    *set_count_bg.lock().unwrap() += 1;
+                    if fail_bg.load(Ordering::Acquire) {
+                        return Err(std::io::Error::other("Pipito bridge unavailable"));
+                    }
+                    if let Some(w) = &patch.add_pinned {
+                        cfg.pinned_vocab.push(w.clone());
+                    }
+                    Ok(VoiceReply::Config(cfg.clone()))
+                }
+                _ => Ok(VoiceReply::Warmed { ok: true }),
+            }
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            let mut v = SettingsView::new(cx);
+            v.set_voice_call_for_test(call);
+            v.set_tab(AdminTab::Voice, cx);
+            v
+        });
+        vcx.run_until_parked();
+
+        // 1. Failing save must preserve the user's typed vocabulary word and show the error.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let input = v.voice.word_input.clone().expect("word_input mounted");
+                input.update(cx, |s, cx| s.set_value("한글용어", window, cx));
+                v.submit_voice_vocab_word(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.voice.error.is_some());
+            assert_eq!(
+                v.voice.word_input.as_ref().unwrap().read(cx).value(),
+                "한글용어",
+                "failed vocab save must not wipe user input"
+            );
+        });
+
+        // 2. Retry after bridge recovers succeeds and clears word_input.
+        fail_save.store(false, Ordering::Release);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.submit_voice_vocab_word(window, cx);
+                // While the first save is in flight, a concurrent patch must be ignored rather than
+                // dropping the active save_task.
+                assert!(v.voice.saving);
+                v.apply_voice_patch(
+                    krill_proto::voice::VoiceConfigPatch {
+                        remove_pinned: Some("한글용어".to_owned()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            *set_count.lock().unwrap(),
+            2,
+            "concurrent patch while saving must be ignored"
+        );
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.voice.error.is_none());
+            assert_eq!(v.voice.config.pinned_vocab, vec!["한글용어"]);
+            assert_eq!(
+                v.voice.word_input.as_ref().unwrap().read(cx).value(),
+                "",
+                "successful vocab save must clear word_input"
+            );
+        });
     }
 }
