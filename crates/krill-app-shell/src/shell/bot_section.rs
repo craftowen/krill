@@ -384,6 +384,11 @@ impl Shell {
                 // Orca expands the section so the new bot's row is visible and active.
                 self.bot_ui.collapsed = false;
                 self.bot_ui.folded.remove(&(host.clone(), bot.id.clone()));
+                let mut view = self.bot_view(cx);
+                if view.has_bot_filter() && !view.is_bot_selected(host.as_key(), bot.id.as_str()) {
+                    view.toggle_bot(host.as_key(), bot.id.as_str());
+                    self.set_bot_view(view, cx);
+                }
                 self.bot_ui.panel.shown = None;
                 self.bot_ui.panel.settings = None;
                 self.bot_ui.panel.pending_draft = None;

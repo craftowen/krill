@@ -1,5 +1,7 @@
 //! Lightweight bot display/view types shared between settings, sidebar, and bot views.
 
+use std::collections::BTreeSet;
+
 use krill_proto::bots::{BotConfig, BotId};
 use serde::{Deserialize, Serialize};
 
@@ -43,19 +45,61 @@ impl BotSidebarSort {
 }
 
 /// Orca `BotSidebarView`: how this computer's bots list.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BotSidebarView {
     pub sort: BotSidebarSort,
     pub hide_paused: bool,
     /// A bot's worker lines with nothing running drop off, as the projects' Hide sleeping.
     pub hide_sleeping_workers: bool,
+    /// Selected bots to show (`"<host_key>:<bot_id>"`). Empty means all bots are shown.
+    pub selected_bots: BTreeSet<String>,
 }
 
 impl BotSidebarView {
+    /// Stable persistence key for `(host_key, bot_id)`.
+    #[must_use]
+    pub fn bot_filter_key(host_key: &str, bot_id: &str) -> String {
+        format!("{host_key}:{bot_id}")
+    }
+
+    /// Whether a specific `(host_key, bot_id)` is explicitly checked in `selected_bots`.
+    #[must_use]
+    pub fn is_bot_selected(&self, host_key: &str, bot_id: &str) -> bool {
+        self.selected_bots
+            .contains(&Self::bot_filter_key(host_key, bot_id))
+    }
+
+    /// Whether a specific `(host_key, bot_id)` passes the bot selection filter.
+    #[must_use]
+    pub fn contains_bot(&self, host_key: &str, bot_id: &str) -> bool {
+        self.selected_bots.is_empty() || self.is_bot_selected(host_key, bot_id)
+    }
+
+    /// Toggles `(host_key, bot_id)` in `selected_bots`.
+    pub fn toggle_bot(&mut self, host_key: &str, bot_id: &str) {
+        let key = Self::bot_filter_key(host_key, bot_id);
+        if !self.selected_bots.remove(&key) {
+            self.selected_bots.insert(key);
+        }
+    }
+
+    /// Clears `selected_bots` so all bots are shown.
+    pub fn clear_selected_bots(&mut self) {
+        self.selected_bots.clear();
+    }
+
+    /// Whether the bot selection filter is active.
+    #[must_use]
+    pub fn has_bot_filter(&self) -> bool {
+        !self.selected_bots.is_empty()
+    }
+
     /// How many options differ from the default, for the button's badge.
     #[must_use]
-    pub fn active_filters(self) -> usize {
-        usize::from(self.hide_paused) + usize::from(self.hide_sleeping_workers)
+    pub fn active_filters(&self) -> usize {
+        usize::from(self.hide_paused)
+            + usize::from(self.hide_sleeping_workers)
+            + usize::from(!self.selected_bots.is_empty())
     }
 }
 
