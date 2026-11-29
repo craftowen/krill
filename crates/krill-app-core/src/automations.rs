@@ -955,6 +955,7 @@ impl View {
         self.error = None;
         cx.notify();
         let generation = self.form_generation;
+        let editing_id_for_ui = editing_id.clone();
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -974,8 +975,11 @@ impl View {
                 match result {
                     Ok(()) => {
                         this.modal = None;
+                        this.template_menu_open = false;
+                        this.restore_focus_pending = Some(());
                         this.error = None;
                         if let PageView::Detail { id: detail_id, tab } = &this.screen
+                            && editing_id_for_ui.as_deref() == Some(detail_id.as_str())
                             && detail_id != &id
                         {
                             this.screen = PageView::Detail { id, tab: *tab };
@@ -4552,5 +4556,125 @@ mod tests {
             "automations-run-rerun right {} clipped past 680px viewport",
             f32::from(rerun.right())
         );
+    }
+
+    #[gpui::test]
+    fn saving_editor_modal_restores_focus_for_escape_and_preserves_unrelated_detail_view(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        cx.update(gpui_component::init);
+        let dir = std::env::temp_dir().join(format!(
+            "krill-automations-save-focus-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (view, visual) = cx
+            .add_window_view(|_, cx| View::new(Some(dir.clone()), Some(PathBuf::from("/tmp")), cx));
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_c = Arc::clone(&closed);
+        visual.update(|_, cx| {
+            cx.subscribe(&view, move |_, _: &Close, _| {
+                closed_c.store(true, Ordering::Release);
+            })
+            .detach();
+        });
+        visual.run_until_parked();
+
+        // Open modal from List, fill valid fields, and save.
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_editor_modal(None, window, cx);
+                let modal = v.modal.as_ref().unwrap();
+                modal
+                    .id
+                    .update(cx, |s, cx| s.set_value("alpha", window, cx));
+                modal
+                    .cwd
+                    .update(cx, |s, cx| s.set_value("/tmp", window, cx));
+                v.submit_modal(window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        // Focus must return to view.focus after save so Escape immediately closes the page.
+        visual.update(|window, cx| {
+            assert!(view.read(cx).modal.is_none());
+            assert!(
+                view.read(cx).focus.is_focused(window),
+                "saving automation editor modal must restore focus to view.focus"
+            );
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(
+            closed.load(Ordering::Acquire),
+            "Escape after saving automation modal must emit Close"
+        );
+
+        // Creating a new automation while on an unrelated Detail view must NOT hijack Detail.
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.screen = PageView::Detail {
+                    id: "alpha".into(),
+                    tab: DetailTab::Overview,
+                };
+                v.open_editor_modal(None, window, cx);
+                let modal = v.modal.as_ref().unwrap();
+                modal.id.update(cx, |s, cx| s.set_value("beta", window, cx));
+                modal
+                    .cwd
+                    .update(cx, |s, cx| s.set_value("/tmp", window, cx));
+                v.submit_modal(window, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.read_entity(&view, |v, _| {
+            assert_eq!(
+                v.screen,
+                PageView::Detail {
+                    id: "alpha".into(),
+                    tab: DetailTab::Overview,
+                },
+                "creating an unrelated automation must not redirect active Detail view"
+            );
+        });
+
+        // Renaming the active Detail view's automation MUST update Detail to the new ID.
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let alpha = v
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == "alpha")
+                    .unwrap()
+                    .clone();
+                v.open_editor_modal(Some(&alpha), window, cx);
+                let modal = v.modal.as_ref().unwrap();
+                modal
+                    .id
+                    .update(cx, |s, cx| s.set_value("alpha-renamed", window, cx));
+                v.submit_modal(window, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.read_entity(&view, |v, _| {
+            assert_eq!(
+                v.screen,
+                PageView::Detail {
+                    id: "alpha-renamed".into(),
+                    tab: DetailTab::Overview,
+                },
+                "renaming the active Detail schedule must update Detail ID"
+            );
+        });
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }
