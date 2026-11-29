@@ -1082,6 +1082,7 @@ impl View {
                 }),
             );
         input.update(cx, |s, cx| s.focus(window, cx));
+        self.settings.inline_name_bot_id = Some(bot.id.clone());
         self.settings.inline_name_input = Some(input);
         self.settings.inline_name_editing = true;
         cx.notify();
@@ -1091,6 +1092,7 @@ impl View {
         if !self.settings.inline_name_editing {
             return;
         }
+        let target_bot_id = self.settings.inline_name_bot_id.take();
         let typed = self
             .settings
             .inline_name_input
@@ -1101,7 +1103,9 @@ impl View {
         self.settings.inline_name_input = None;
         self.settings.inline_name_sub = None;
         if !typed.is_empty()
-            && let Some(bot) = self.selected_bot().cloned()
+            && let Some(bot_id) = target_bot_id
+            && self.selected_bot_id.as_ref() == Some(&bot_id)
+            && let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned()
             && typed != bot.name
         {
             self.patch_bot(
@@ -1117,6 +1121,7 @@ impl View {
 
     fn cancel_inline_name_edit(&mut self, cx: &mut Context<Self>) {
         self.settings.inline_name_editing = false;
+        self.settings.inline_name_bot_id = None;
         self.settings.inline_name_input = None;
         self.settings.inline_name_sub = None;
         cx.notify();
@@ -1841,6 +1846,94 @@ mod tests {
                 assert!(!v.import_state.scanning);
                 assert!(v.settings.patch_queue.is_empty());
             });
+        });
+    }
+
+    #[gpui::test]
+    fn bot_switch_in_modal_resets_settings_pages_and_prevents_stale_inline_rename(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_a = BotId::new("bot-alpha").unwrap();
+        let bot_b = BotId::new("bot-beta").unwrap();
+        let cfg_a = BotConfig::new(bot_a.clone(), "Alpha", "claude", 1_700_000_000_000).unwrap();
+        let cfg_b = BotConfig::new(bot_b.clone(), "Beta", "claude", 1_700_000_000_000).unwrap();
+        let bots = Arc::new(Mutex::new(vec![cfg_a.clone(), cfg_b.clone()]));
+        let renamed_calls = Arc::new(Mutex::new(Vec::<(BotId, Option<String>)>::new()));
+        let bots_bg = Arc::clone(&bots);
+        let calls_bg = Arc::clone(&renamed_calls);
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots_bg.lock().unwrap().clone())),
+            BotRpcRequest::UpdateBot(params) => {
+                calls_bg
+                    .lock()
+                    .unwrap()
+                    .push((params.bot_id.clone(), params.name.clone()));
+                let mut list = bots_bg.lock().unwrap();
+                let target = list.iter_mut().find(|b| b.id == params.bot_id).unwrap();
+                apply_update_bot_params(target, params);
+                Ok(BotRpcResponse::Bot(Box::new(target.clone())))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.run_until_parked();
+
+        // Populate Bot A's Settings subpage state, quick-add draft, tidy review, and inline rename.
+        let inline_input = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.confirm_select_bot(bot_a.clone(), cx);
+                v.set_detail_tab(super::super::DetailTab::Settings, cx);
+                v.open_settings_page(SettingsPage::Memory, cx);
+                v.settings.tidy_review = true;
+                v.settings.memory_add_input = Some(cx.new(|cx| {
+                    let mut st = InputState::new(window, cx);
+                    st.set_value("Alpha private draft".to_owned(), window, cx);
+                    st
+                }));
+                v.settings.extras_task = Some(cx.spawn(async move |_, _| {
+                    std::future::pending::<()>().await;
+                }));
+                v.start_inline_name_edit(&cfg_a, window, cx);
+                let inp = v.settings.inline_name_input.clone().unwrap();
+                inp.update(cx, |st, cx| {
+                    st.set_value("Alpha Renamed".to_owned(), window, cx);
+                });
+                inp
+            })
+        });
+        vcx.run_until_parked();
+
+        // Switch to Bot B in modal mode and simulate a delayed Blur from Bot A's inline input.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.confirm_select_bot(bot_b.clone(), cx);
+            });
+            inline_input.update(cx, |_, cx| {
+                cx.emit(gpui_component::input::InputEvent::Blur);
+            });
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            renamed_calls.lock().unwrap().is_empty(),
+            "switching bots must not commit Bot A's inline rename onto Bot B: {:?}",
+            renamed_calls.lock().unwrap()
+        );
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.selected_bot_id, Some(bot_b.clone()));
+            assert_eq!(v.settings.page, SettingsPage::Root);
+            assert!(!v.settings.tidy_review);
+            assert!(v.settings.memory_add_input.is_none());
+            assert!(!v.settings.inline_name_editing);
+            assert!(v.settings.inline_name_bot_id.is_none());
+            assert!(v.settings.extras_task.is_none());
+            assert_eq!(v.bots.iter().find(|b| b.id == bot_b).unwrap().name, "Beta");
         });
     }
 }
