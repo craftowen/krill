@@ -1213,8 +1213,14 @@ impl Shell {
             None
         };
         if self.files.hover != next {
+            let prev_pane = self.files.hover.map(|h| h.0);
             self.files.hover = next;
-            cx.notify();
+            if let Some(prev) = prev_pane
+                && prev != pane
+            {
+                self.notify_pane(prev, cx);
+            }
+            self.notify_pane(pane, cx);
         }
     }
 
@@ -1229,13 +1235,14 @@ impl Shell {
             self.commit_mru_switcher(cx);
         }
         // 마우스 모드 패인의 우클릭 메뉴는 ⇧·⌥ 상태로 붙인다(render_pane). 바뀌면 다시 그린다.
-        if self
+        let mouse_panes: Vec<PaneId> = self
             .layout
             .visible()
             .into_iter()
-            .any(|p| !self.selects(p, gpui::Modifiers::default()))
-        {
-            cx.notify();
+            .filter(|&p| !self.selects(p, gpui::Modifiers::default()))
+            .collect();
+        for p in mouse_panes {
+            self.notify_pane(p, cx);
         }
         let position = window.mouse_position();
         let pane = self.layout.visible().into_iter().find(|p| {
@@ -1251,8 +1258,9 @@ impl Shell {
                 cx,
             ),
             None if self.files.hover.is_some() => {
-                self.files.hover = None;
-                cx.notify();
+                if let Some((prev, _)) = self.files.hover.take() {
+                    self.notify_pane(prev, cx);
+                }
             }
             None => {}
         }
@@ -2488,6 +2496,7 @@ impl Shell {
             // 전송이 없는 원격: 같은 경로의 로컬 파일을 읽지 않는다. 전송이 생기면 `sync_files`가 다시 읽는다.
             self.files.tabs.insert(pane, FileTab::offline(host, path));
             self.files.cache_count = usize::MAX;
+            Self::defer_notify(cx);
             cx.notify();
             return;
         };

@@ -853,7 +853,7 @@ impl Shell {
         let launch_host = self.launch_host.clone();
         let weak = cx.weak_entity();
         let disabled = self.agents_busy || self.agents.is_none() || self.link != Link::Up;
-        let toolbar_menu = self.toolbar_menu(cx);
+        let toolbar_menu = Self::toolbar_menu(cx);
         div()
             .flex_none()
             .h_full()
@@ -1267,13 +1267,16 @@ impl Shell {
         );
         let input_handle = gpui::Focusable::focus_handle(input.read(cx), cx);
         let input_id = input.entity_id();
-        let blur = cx.on_blur(&input_handle, window, move |this, _, cx| {
+        let blur = Self::on_blur_deferred(&input_handle, window, cx, move |this, _, cx| {
             if this
                 .tab_rename
                 .as_ref()
                 .is_some_and(|r| r.input.entity_id() == input_id)
             {
                 this.finish_tab_rename(true, cx);
+                true
+            } else {
+                false
             }
         });
         self.tab_rename = Some(TabRename {
@@ -1366,13 +1369,16 @@ impl Shell {
         );
         let input_handle = gpui::Focusable::focus_handle(input.read(cx), cx);
         let input_id = input.entity_id();
-        let blur = cx.on_blur(&input_handle, window, move |this, _, cx| {
+        let blur = Self::on_blur_deferred(&input_handle, window, cx, move |this, _, cx| {
             if this
                 .pane_rename
                 .as_ref()
                 .is_some_and(|r| r.input.entity_id() == input_id)
             {
                 this.finish_pane_rename(true, cx);
+                true
+            } else {
+                false
             }
         });
         self.pane_rename = Some(TabRename {
