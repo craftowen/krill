@@ -1,43 +1,90 @@
 (()=>{const M=globalThis.KrillMobile||={};M.screens||={};
 M.screens.settings=(root,ctx)=>{
  let quickHandle;const {el,button,icon,state}=ctx,t=(s,...v)=>v.reduce((out,value,i)=>out.replaceAll(`{${i}}`,String(value)),ctx.t?.(s,...v)??s),screen=el('section',undefined,'settings screen'),isTerminal=ctx.route.subpage==='terminal',header=ctx.header(isTerminal?'Terminal':'Settings',isTerminal?'/settings':'/',isTerminal?()=>ctx.backTo('/settings'):undefined);if(!isTerminal)header.classList.add('title-header');screen.append(header);const list=el('div',undefined,'settings-list');screen.append(list);root.append(screen);
- const panel=()=>{const box=el('div',undefined,'settings-choices');list.append(box);return box;};
- const collectionNotice=()=>{const link=el('a',t('Error collection notice'),'setting-link');link.href=M.i18n?.language==='ko'?'https://krill.page/privacy#mobile-errors':'https://krill.page/en/privacy#mobile-errors';link.rel='noreferrer';link.referrerPolicy='no-referrer';return link;};
+ const sectionHead=(title,aside)=>{const head=el('div',undefined,'settings-section-head');head.append(el('h2',t(title)));if(aside)head.append(aside);return head;};
+ const collectionNotice=()=>{const link=el('a',t('Error collection notice'),'settings-footer-link');link.href=M.i18n?.language==='ko'?'https://krill.page/privacy#mobile-errors':'https://krill.page/en/privacy#mobile-errors';link.rel='noreferrer';link.referrerPolicy='no-referrer';return link;};
  const block=(label,control)=>{const b=el('div',undefined,'setting-block');b.append(el('p',t(label),'setting-label'),control);return b;};
  const segmented=(key,label,options,value,save)=>{const box=el('div',undefined,'segmented');box.setAttribute('role','group');box.setAttribute('aria-label',t(label));const buttons=options.map(([v,name,raw])=>{const b=button(raw?name:t(name),()=>{for(const x of buttons)x.setAttribute('aria-pressed',String(x===b));save(v);},'segment');b.dataset.focusKey=`preference-${key}-${v}`;b.setAttribute('aria-pressed',String(String(v)===String(value)));return b;});box.append(...buttons);return block(label,box);};
- const group=(title,...rows)=>{const box=el('div',undefined,'settings-group');box.append(...rows);list.append(el('h2',t(title),'eyebrow'),box);return box;};
+ const group=(title,...rows)=>{const box=el('div',undefined,'settings-group');box.append(...rows);list.append(sectionHead(title),box);return box;};
  const text=(n,v)=>{if(n.textContent!==String(v))n.textContent=v;};
  const sync=(parent,nodes)=>{const wanted=new Set(nodes);for(const n of [...parent.children])if(!wanted.has(n))n.remove();let before=null;for(const n of [...nodes].reverse()){if(n.parentElement!==parent||n.nextSibling!==before)parent.insertBefore(n,before);before=n;}};
  let updateSettings=null;
  if(!isTerminal){
   // 1) Connected Desktops section
-  const deskHead=el('div',undefined,'home-section-heading me-section-head'),deskCount=el('small',undefined,'muted'),deskWrap=el('div',undefined,'inset-group home-desktop-group'),deskCards=el('div',undefined,'home-desktops'),deskEmpty=el('p',t('No desktops paired yet.'),'muted me-empty-row'),pairBtn=button(t('Pair a desktop'),()=>ctx.scanQr(),'pair-desktop-row','plus'),pasteBtn=button(t('Paste pairing link'),()=>ctx.pasteLink(),'pair-desktop-row me-paste-row','copy');
-  deskHead.append(el('h2',t('Desktops'),'section-title'),deskCount);deskWrap.append(deskCards,deskEmpty,pairBtn,pasteBtn);list.append(deskHead,deskWrap);
+  const deskCount=el('small',undefined,'muted'),deskHead=sectionHead('Desktops',deskCount),deskWrap=el('div',undefined,'inset-group home-desktop-group'),deskCards=el('div',undefined,'home-desktops'),deskEmpty=el('p',t('No desktops paired yet.'),'muted me-empty-row'),pairBtn=button(t('Pair a desktop'),()=>ctx.scanQr(),'pair-desktop-row','plus'),pasteBtn=button(t('Paste pairing link'),()=>ctx.pasteLink(),'pair-desktop-row me-paste-row','copy');
+  deskWrap.append(deskCards,deskEmpty,pairBtn,pasteBtn);list.append(deskHead,deskWrap);
   const hostRows=new Map();
   function hostRow(host){let e=hostRows.get(host.id);if(!e){const card=el('article',undefined,'host-card'),main=button('',()=>{ctx.setDeviceFilter?.(host.id);ctx.go('/projects');},'host-main'),box=el('span',undefined,'host-icon'),copy=el('span',undefined,'host-identity'),name=el('strong'),status=el('span',undefined,'host-status'),dot=ctx.dot('Unknown'),label=el('span'),summary=el('small',undefined,'muted session-summary');card.dataset.host=host.id;box.append(icon('monitor'));status.append(dot,label);copy.append(name,status,summary);main.append(box,copy,icon('chevronRight'));const openHostMenu=()=>{const current=ctx.getConnections().find(h=>h.id===host.id);if(!current)return;ctx.sheet(current.name,[{label:t('Rename desktop'),action:()=>ctx.renameHost(host.id)},...(current.connection?.phase!=='ready'?[{label:t('Reconnect'),action:()=>ctx.reconnectHost(host.id)}]:[]),{label:t('Remove from this phone'),danger:true,action:()=>ctx.forgetHost(host.id)}],current.endpoint);},menu=button(t('Desktop actions'),openHostMenu,'icon-button','more');ctx.longPress?.(main,openHostMenu);card.append(main,menu);e={card,main,name,dot,label,summary};hostRows.set(host.id,e);}const phase=host.connection?.phase,ready=phase==='ready',statusKind=ready?'Connected':host.connection?.blocked||phase==='denied'||phase==='error'?'Blocked':phase==='connecting'||phase==='authenticating'?'Working':'Unknown',label=ready?t('Connected'):t(host.connection?.blocked?'Sign-in required':phase==='connecting'||phase==='authenticating'?'Connecting…':'Not connected');text(e.name,host.name);text(e.label,label);e.dot.className=`status-dot ${statusKind.toLowerCase()}`;e.dot.setAttribute('aria-label',label);const snapshot=host.snapshot,n=(snapshot?.sessions||[]).filter(s=>!s.exited&&s.state!=='Exited').length,workspaces=M.workspaceGroups?M.workspaceGroups(snapshot).filter(g=>M.workspaceVisible?M.workspaceVisible(snapshot,g,host.workspaceView):true).length:0;text(e.summary,snapshot?`${t(workspaces===1?'{0} workspace':'{0} workspaces',workspaces)} · ${t(n===1?'{0} terminal':'{0} terminals',n)}`:host.endpoint||'');e.main.setAttribute('aria-label',`${host.name} · ${label}`);return e.card;}
 
   const readyHosts=()=>(ctx.getConnections?.()||[]).filter(h=>h.connection?.phase==='ready'&&!h.cached);
 
-  // 2) Tools & Accounts links (Accounts/Usage management, Krill Drop, Terminal)
-  const menu=el('div',undefined,'settings-group settings-menu settings-quick-links');
-  const accountsLink=ctx.linkRow('Accounts',null,'/usage','accounts');
-  const dropLink=ctx.linkRow('Krill Drop',null,'/drop','transfer');
-  const terminalLink=ctx.linkRow('Terminal',null,'/settings/terminal','terminal');
-  menu.append(accountsLink,dropLink,terminalLink);
-  list.append(menu);
+  // 2) General links (Accounts, Krill Drop, Terminal)
+  const menu=el('div',undefined,'settings-group settings-menu');
+  menu.append(
+   ctx.linkRow('Accounts',null,'/usage','accounts'),
+   ctx.linkRow('Krill Drop',null,'/drop','transfer'),
+   ctx.linkRow('Terminal',null,'/settings/terminal','terminal'),
+  );
+  list.append(sectionHead('General'),menu);
 
-  // 3) Voice / Pipito section
+  // 3) Voice / Pipito section — collapsed by default in a toggle/disclosure card
   const voiceCache=state._voiceCache||=(new Map());
-  const voiceSec=el('section',undefined,'me-voice-section'),voiceHead=el('div',undefined,'home-section-heading me-section-head'),voiceBadge=el('small',t('Loading…'),'muted voice-status-pill'),voiceReload=button(t('Refresh'),()=>loadVoice(true),'icon-button refresh-button','activity'),voiceBox=el('div',undefined,'settings-group voice-settings-card'),refineRow=el('label',undefined,'setting-row'),refineChk=el('input'),vocabBlock=el('div',undefined,'voice-vocab-block'),vocabHead=el('p','','setting-label'),vocabAdd=el('form',undefined,'voice-add-row'),vocabIn=el('input'),vocabBtn=button(t('Add'),()=>{},'secondary small'),vocabChips=el('div',undefined,'voice-chips');
-  refineChk.type='checkbox';refineChk.setAttribute('aria-label',t('AI Refine'));refineRow.append(el('span',t('AI Refine')),refineChk);
+  let voiceOpen=false,lastSt=null,lastCfg=null;
+  const voiceSec=el('section',undefined,'settings-group settings-disclosure me-voice-section');
+  const voicePanelId='voice-settings-panel';
+  const voiceSub=el('small',t('Loading…'),'muted settings-disclosure-sub');
+  const voiceIcon=el('span',undefined,'settings-disclosure-icon');voiceIcon.append(icon('mic'));
+  const voiceCopy=el('span',undefined,'settings-disclosure-copy');voiceCopy.append(el('strong',t('Voice / Pipito')),voiceSub);
+  const voiceCaret=el('span',undefined,'settings-disclosure-caret');voiceCaret.append(icon('chevronDown'));
+  const voiceTrigger=button('',()=>{voiceOpen=!voiceOpen;syncVoiceDisclosure();},'settings-disclosure-trigger');
+  voiceTrigger.append(voiceIcon,voiceCopy,voiceCaret);
+  voiceTrigger.setAttribute('aria-controls',voicePanelId);
+  voiceTrigger.setAttribute('aria-expanded','false');
+  voiceTrigger.setAttribute('aria-label',t('Voice / Pipito'));
+
+  const voiceBox=el('div',undefined,'settings-disclosure-body voice-settings-card');
+  voiceBox.id=voicePanelId;voiceBox.hidden=true;
+  const voiceStatusRow=el('div',undefined,'setting-row voice-status-row'),voiceStatusLeft=el('span',undefined,'voice-status-left'),voiceDot=ctx.dot?ctx.dot('Working'):el('span',undefined,'status-dot working'),voiceBadge=el('small',t('Loading…'),'muted voice-status-pill'),voiceReload=button(t('Refresh'),()=>loadVoice(true),'icon-button refresh-button','activity');
+  voiceStatusLeft.append(voiceDot,voiceBadge);voiceStatusRow.append(voiceStatusLeft,voiceReload);
+  const refineRow=el('label',undefined,'setting-row'),refineChk=el('input',undefined,'ios-switch');
+  refineChk.type='checkbox';refineChk.setAttribute('aria-label',t('AI Refine'));
+  refineRow.append(el('span',t('AI Refine')),refineChk);
+  const vocabBlock=el('div',undefined,'voice-vocab-block'),vocabHead=el('p','','setting-label'),vocabAdd=el('form',undefined,'voice-add-row'),vocabIn=el('input'),vocabBtn=button(t('Add'),()=>{},'primary small voice-add-btn'),vocabChips=el('div',undefined,'voice-chips'),vocabEmpty=el('p',t('No learned words yet.'),'muted voice-empty-hint');
   vocabIn.placeholder=t('Add word…');vocabIn.setAttribute('aria-label',t('Add word…'));vocabBtn.type='submit';vocabAdd.append(vocabIn,vocabBtn);
-  vocabBlock.append(vocabHead,vocabAdd,vocabChips);voiceBox.append(refineRow,vocabBlock);voiceHead.append(el('h2',t('Voice / Pipito'),'section-title'),voiceBadge,voiceReload);voiceSec.append(voiceHead,voiceBox);
+  vocabBlock.append(vocabHead,vocabAdd,vocabChips,vocabEmpty);
+  voiceBox.append(voiceStatusRow,refineRow,vocabBlock);
+  voiceSec.append(voiceTrigger,voiceBox);
+
+  const syncVoiceDisclosure=()=>{voiceTrigger.setAttribute('aria-expanded',String(voiceOpen));voiceSec.classList.toggle('is-open',voiceOpen);voiceBox.hidden=!voiceOpen;};
   let voiceLoaded=false,voiceBusy=false,voiceTargetId=null,voiceGen=0;
   const voiceHost=()=>{const hosts=readyHosts();return hosts.find(h=>h.active)||hosts[0]||null;};
   const voiceRpcFor=(h,req)=>{if(!h)return Promise.reject(Error('Reconnect to desktop first'));return h.id&&ctx.rpcForHost?ctx.rpcForHost(h.id,req):ctx.rpc(req);};
   const statusLabels={ready:'Connected',loading:'Loading…',not_running:'Pipito not running',not_installed:'Pipito not installed'};
-  const drawVoice=(st,cfg)=>{if(st){text(voiceBadge,t(statusLabels[st.status]||'Not connected'));voiceBadge.dataset.status=st.status||'';}if(!cfg)return;refineChk.checked=!!cfg.refine_enabled;const pinned=cfg.pinned_vocab||[],auto=cfg.auto_vocab||[];text(vocabHead,t('Learned words ({0})',pinned.length+auto.length));vocabChips.replaceChildren();for(const w of pinned){const chip=el('span',w,'voice-chip pinned'),rm=button(t('Remove'),()=>saveVoice({remove_pinned:w}),'voice-chip-x');rm.textContent='×';chip.append(rm);vocabChips.append(chip);}for(const e of auto.slice(0,12)){const chip=el('span',`${e.word} (${e.count})`,'voice-chip'),rm=button(t('Remove'),()=>saveVoice({ignore_word:e.word}),'voice-chip-x');rm.textContent='×';chip.append(rm);vocabChips.append(chip);}};
-  const loadVoice=async(force=false)=>{const h=voiceHost();if(!h)return;const targetId=h.id??null,hk=h.id??'local';if(voiceBusy&&!force&&targetId===voiceTargetId)return;const gen=++voiceGen;voiceBusy=true;voiceTargetId=targetId;voiceReload.disabled=true;const cached=voiceCache.get(hk);if(cached)drawVoice(cached.st,cached.cfg);else{text(voiceBadge,t('Loading…'));voiceBadge.dataset.status='loading';}try{const [st,cfg]=await Promise.all([voiceRpcFor(h,{action:'voice.status'}),voiceRpcFor(h,{action:'voice.config_get'})]);if(ctx.signal.aborted||gen!==voiceGen)return;voiceLoaded=true;voiceCache.set(hk,{st,cfg});drawVoice(st,cfg);}catch{if(ctx.signal.aborted||gen!==voiceGen)return;voiceLoaded=true;if(!cached){text(voiceBadge,t('Not connected'));voiceBadge.dataset.status='';}}finally{if(gen===voiceGen){voiceBusy=false;voiceReload.disabled=false;}}};
+  const statusDotKind=s=>s==='ready'?'connected':s==='loading'?'working':s==='not_running'||s==='not_installed'?'blocked':'unknown';
+  const updateVoiceSummary=()=>{
+   const stCode=lastSt?.status||'';
+   const base=t(statusLabels[stCode]||'Not connected');
+   if(stCode==='ready'&&lastCfg){
+    const count=(lastCfg.pinned_vocab||[]).length+(lastCfg.auto_vocab||[]).length;
+    const parts=[base,lastCfg.refine_enabled?t('AI Refine'):null,count>0?t(count===1?'1 word':'{0} words',count):null].filter(Boolean);
+    text(voiceSub,parts.join(' · '));
+   }else text(voiceSub,base);
+   voiceTrigger.setAttribute('aria-label',`${t('Voice / Pipito')} · ${voiceSub.textContent}`);
+  };
+  const drawVoice=(st,cfg)=>{
+   if(st){lastSt=st;const lbl=t(statusLabels[st.status]||'Not connected');text(voiceBadge,lbl);voiceBadge.dataset.status=st.status||'';voiceDot.className=`status-dot ${statusDotKind(st.status)}`;voiceDot.setAttribute('aria-label',lbl);}
+   if(cfg){
+    lastCfg=cfg;refineChk.checked=!!cfg.refine_enabled;
+    const pinned=cfg.pinned_vocab||[],auto=cfg.auto_vocab||[],total=pinned.length+auto.length;
+    text(vocabHead,t('Learned words ({0})',total));
+    vocabEmpty.hidden=total>0;
+    vocabChips.replaceChildren();
+    for(const w of pinned){const chip=el('span',w,'voice-chip pinned'),rm=button(t('Remove'),()=>saveVoice({remove_pinned:w}),'voice-chip-x');rm.textContent='×';chip.append(rm);vocabChips.append(chip);}
+    for(const e of auto.slice(0,12)){const chip=el('span',`${e.word} (${e.count})`,'voice-chip'),rm=button(t('Remove'),()=>saveVoice({ignore_word:e.word}),'voice-chip-x');rm.textContent='×';chip.append(rm);vocabChips.append(chip);}
+   }
+   updateVoiceSummary();
+  };
+  const loadVoice=async(force=false)=>{const h=voiceHost();if(!h)return;const targetId=h.id??null,hk=h.id??'local';if(voiceBusy&&!force&&targetId===voiceTargetId)return;const gen=++voiceGen;voiceBusy=true;voiceTargetId=targetId;voiceReload.disabled=true;const cached=voiceCache.get(hk);if(cached)drawVoice(cached.st,cached.cfg);else{lastSt={status:'loading'};lastCfg=null;text(voiceBadge,t('Loading…'));voiceBadge.dataset.status='loading';voiceDot.className='status-dot working';updateVoiceSummary();}try{const [st,cfg]=await Promise.all([voiceRpcFor(h,{action:'voice.status'}),voiceRpcFor(h,{action:'voice.config_get'})]);if(ctx.signal.aborted||gen!==voiceGen)return;voiceLoaded=true;voiceCache.set(hk,{st,cfg});drawVoice(st,cfg);}catch{if(ctx.signal.aborted||gen!==voiceGen)return;voiceLoaded=true;if(!cached){lastSt={status:''};lastCfg=null;text(voiceBadge,t('Not connected'));voiceBadge.dataset.status='';voiceDot.className='status-dot unknown';updateVoiceSummary();}}finally{if(gen===voiceGen){voiceBusy=false;voiceReload.disabled=false;}}};
   const saveVoice=async patch=>{const h=voiceHost();if(!h)throw Error('Reconnect to desktop first');const targetId=h.id??null,hk=h.id??'local',gen=voiceGen;const cfg=await voiceRpcFor(h,{action:'voice.config_set',...patch});if(ctx.signal.aborted)return;const prev=voiceCache.get(hk);if(prev)voiceCache.set(hk,{...prev,cfg});if(gen===voiceGen&&(voiceHost()?.id??null)===targetId)drawVoice(null,cfg);};
   refineChk.addEventListener('change',()=>{const next=refineChk.checked;ctx.act(async()=>{try{await saveVoice({refine_enabled:next});}catch(e){refineChk.checked=!next;throw e;}});},{signal:ctx.signal});
   vocabAdd.addEventListener('submit',ev=>{ev.preventDefault();const w=vocabIn.value.trim();if(!w)return;ctx.act(async()=>{await saveVoice({add_pinned:w});if(!ctx.signal.aborted&&vocabIn.value.trim()===w)vocabIn.value='';});},{signal:ctx.signal});
@@ -46,16 +93,31 @@ M.screens.settings=(root,ctx)=>{
   function syncSettings(){const hosts=ctx.getConnections?.()||[];text(deskCount,hosts.length?`${hosts.filter(h=>h.connection?.phase==='ready').length}/${hosts.length}`:'0');deskEmpty.hidden=hosts.length>0;sync(deskCards,hosts.map(hostRow));for(const [id,e] of hostRows)if(!hosts.some(h=>h.id===id)){e.card.remove();hostRows.delete(id);}ensureVoice();}
   syncSettings();updateSettings=syncSettings;list.append(voiceSec);
 
-  // 4) App Preferences section
-  const settingsHead=el('div',undefined,'home-section-heading me-section-head');settingsHead.append(el('h2',t('Preferences'),'section-title'));list.append(settingsHead);
-  const controls=el('div',undefined,'settings-group settings-inline');
+  // 4) Preferences section
+  list.append(sectionHead('Preferences'));
+  const controls=el('div',undefined,'settings-group settings-prefs-card');
   for(const [key,label,options,fallback] of [['defaultSessionView','Default session view',[['chat','Chat'],['term','Term']],'term'],['appearance','Theme',[['system','System'],['light','Light'],['dark','Dark']],'dark'],['language','Language',[['system','System'],['en','English',true],['ko','한국어',true]],'system'],['uiTextScale','UI text size',[[1,'100%'],[1.25,'125%'],[1.5,'150%']],1]])controls.append(segmented(key,label,options,key==='defaultSessionView'?(!['chat','term'].includes(state.preferences[key])?fallback:state.preferences[key]):(state.preferences[key]??fallback),v=>ctx.savePreferences({[key]:v})));
   list.append(controls);
-  if(M.diagnostics){const sheet=panel(),row=el('div',undefined,'setting-block'),label=el('label',undefined,'setting-row'),toggle=el('input');toggle.type='checkbox';toggle.checked=M.diagnostics.enabled();toggle.disabled=M.diagnostics.privacySignal;toggle.setAttribute('aria-label',t('Automatic technical error collection'));toggle.dataset.focusKey='error-reporting';toggle.addEventListener('change',()=>{toggle.checked=M.diagnostics.setEnabled(toggle.checked);},{signal:ctx.signal});label.append(el('span',t('Automatic technical error collection')),toggle);row.append(label,el('p',t(M.diagnostics.privacySignal?'Your browser privacy signal is enabled. Error collection is off.':'Automatic technical error reports help fix connection failures. No terminal content, addresses or credentials. Reports stay in memory until sent or this page closes. You can turn reporting off here.'),'muted'),collectionNotice());sheet.append(row);}
- }else{const font=el('select');font.setAttribute('aria-label',t('Terminal text size'));for(const scale of M.terminal.fontScales){const o=el('option',`${Math.round(scale*100)}%`);o.value=scale;font.append(o);}font.value=state.preferences.textScale||1;font.addEventListener('change',()=>ctx.savePreferences({textScale:Number(font.value)}),{signal:ctx.signal});group('Display',block('Terminal text size',font),segmented('inputMode','Default input mode',[['direct','Direct input'],['buffered','Buffered input']],state.preferences.inputMode||'direct',v=>ctx.savePreferences({inputMode:v})));
+
+  // 5) Privacy & Diagnostics section
+  if(M.diagnostics){
+   list.append(sectionHead('Privacy & Diagnostics'));
+   const privCard=el('div',undefined,'settings-group settings-privacy-card'),label=el('label',undefined,'setting-row'),toggle=el('input',undefined,'ios-switch');
+   toggle.type='checkbox';toggle.checked=M.diagnostics.enabled();toggle.disabled=M.diagnostics.privacySignal;toggle.setAttribute('aria-label',t('Automatic technical error collection'));toggle.dataset.focusKey='error-reporting';
+   toggle.addEventListener('change',()=>{toggle.checked=M.diagnostics.setEnabled(toggle.checked);},{signal:ctx.signal});
+   label.append(el('span',t('Automatic technical error collection')),toggle);
+   privCard.append(label);
+   const note=el('p',t(M.diagnostics.privacySignal?'Your browser privacy signal is enabled. Error collection is off.':'Automatic technical error reports help fix connection failures. No terminal content, addresses or credentials. Reports stay in memory until sent or this page closes. You can turn reporting off here.'),'muted settings-footer-note');
+   list.append(privCard,note,collectionNotice());
+  }
+ }else{
+  const font=el('select');font.setAttribute('aria-label',t('Terminal text size'));for(const scale of M.terminal.fontScales){const o=el('option',`${Math.round(scale*100)}%`);o.value=scale;font.append(o);}font.value=state.preferences.textScale||1;font.addEventListener('change',()=>ctx.savePreferences({textScale:Number(font.value)}),{signal:ctx.signal});
+  const dispGroup=group('Display',block('Terminal text size',font),segmented('inputMode','Default input mode',[['direct','Direct input'],['buffered','Buffered input']],state.preferences.inputMode||'direct',v=>ctx.savePreferences({inputMode:v})));
+  dispGroup.classList.add('settings-prefs-card');
   // Accessory keys: show/hide and order (Orca TerminalShortcutSettings). terminal.js already reads orderedKeyIds.
   const defaultVisible=M.terminal.keys.map(k=>k.id),keys=group('Accessory keys'),visible=new Set(state.preferences.visibleKeyIds||defaultVisible),resetRow=el('div',undefined,'setting-row key-reset-row'),resetKeys=button(t('Reset order'),()=>{order=[...defaultVisible];visible.clear();for(const id of defaultVisible)visible.add(id);ctx.savePreferences({orderedKeyIds:[...order],visibleKeyIds:[...defaultVisible]});drawKeys();},'ghost');resetRow.append(resetKeys);let order=[...new Set([...(state.preferences.orderedKeyIds||[]),...(M.terminal.defaultKeyOrder||M.terminal.keys.map(k=>k.id))])].filter(id=>M.terminal.keys.some(k=>k.id===id));
   const move=(id,step)=>{const i=order.indexOf(id),j=i+step;if(j<0||j>=order.length)return;[order[i],order[j]]=[order[j],order[i]];const savedScrollTop=list.scrollTop;ctx.savePreferences({orderedKeyIds:[...order]});drawKeys();list.scrollTop=savedScrollTop;(keys.querySelector(`[data-key="${id}"][data-step="${step}"]:not(:disabled)`)||keys.querySelector(`[data-key="${id}"]:not(:disabled)`))?.focus({preventScroll:true});};
-  function drawKeys(){keys.replaceChildren(resetRow);order.forEach((id,i)=>{const key=M.terminal.keys.find(k=>k.id===id),r=el('div',undefined,'setting-row key-row'),check=el('input');check.type='checkbox';check.checked=visible.has(id);check.setAttribute('aria-label',`${t('Show key')}: ${key.label}`);check.id=`accessory-key-${id}`;check.addEventListener('change',()=>{if(check.checked)visible.add(id);else visible.delete(id);ctx.savePreferences({visibleKeyIds:[...visible]});},{signal:ctx.signal});const label=el('label',undefined,'key-label');label.htmlFor=check.id;label.append(el('span',key.label,'mono key-name'),check);r.append(label);for(const [step,glyph,word] of [[-1,'↑','up'],[1,'↓','down']]){const b=button(`${t(word==='up'?'Move key up':'Move key down')}: ${key.label}`,()=>move(id,step),'key-move');b.textContent=glyph;b.dataset.key=id;b.dataset.step=String(step);b.disabled=step<0?i===0:i===order.length-1;r.append(b);}keys.append(r);});}
-  drawKeys();const quick=group('Quick actions');quick.classList.add('quick-actions-settings');quickHandle=M.quickCommands.mount(quick,ctx);}
+  function drawKeys(){keys.replaceChildren(resetRow);order.forEach((id,i)=>{const key=M.terminal.keys.find(k=>k.id===id),r=el('div',undefined,'setting-row key-row'),check=el('input',undefined,'ios-switch');check.type='checkbox';check.checked=visible.has(id);check.setAttribute('aria-label',`${t('Show key')}: ${key.label}`);check.id=`accessory-key-${id}`;check.addEventListener('change',()=>{if(check.checked)visible.add(id);else visible.delete(id);ctx.savePreferences({visibleKeyIds:[...visible]});},{signal:ctx.signal});const label=el('label',undefined,'key-label');label.htmlFor=check.id;label.append(el('span',key.label,'mono key-name'),check);r.append(label);for(const [step,glyph,word] of [[-1,'↑','up'],[1,'↓','down']]){const b=button(`${t(word==='up'?'Move key up':'Move key down')}: ${key.label}`,()=>move(id,step),'key-move');b.textContent=glyph;b.dataset.key=id;b.dataset.step=String(step);b.disabled=step<0?i===0:i===order.length-1;r.append(b);}keys.append(r);});}
+  drawKeys();const quick=group('Quick actions');quick.classList.add('quick-actions-settings');quickHandle=M.quickCommands.mount(quick,ctx);
+ }
  return {update:()=>{updateSettings?.();quickHandle?.update?.();}};};})();
