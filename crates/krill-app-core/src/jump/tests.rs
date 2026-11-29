@@ -1097,3 +1097,82 @@ fn vault_filter_and_repo_labels_support_windows_paths_and_drive_case() {
         (String::new(), String::new())
     );
 }
+
+#[gpui::test]
+fn jump_see_more_expands_beyond_visible_rows_for_chats_and_worktrees(cx: &mut TestAppContext) {
+    let sessions: Vec<Item> = (1..=65)
+        .map(|i| item(i, &format!("session-{i}"), false))
+        .collect();
+    let (view, _events, cx) = open(cx, sessions);
+    let worktrees: Vec<WorktreeEntry> = (0..15)
+        .map(|i| worktree(&format!("wt-{i}"), &format!("wt-{i}"), None))
+        .collect();
+    cx.update(|_, cx| {
+        view.update(cx, |p, cx| p.set_worktrees(worktrees, cx));
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert_eq!(
+            p.chat_window(),
+            (
+                0,
+                super::EMPTY_QUERY_RECENT_TAB_CAP,
+                65 - super::EMPTY_QUERY_RECENT_TAB_CAP
+            )
+        );
+        assert_eq!(
+            p.worktree_window(),
+            (
+                0,
+                super::EMPTY_QUERY_WORKTREE_CAP,
+                15 - super::EMPTY_QUERY_WORKTREE_CAP
+            )
+        );
+    });
+
+    // Expanding chats once must show more than VISIBLE_ROWS (8), then a second click finishes the list.
+    cx.update(|_, cx| {
+        view.update(cx, super::Palette::expand_chats);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        let expected_first = super::EMPTY_QUERY_RECENT_TAB_CAP + super::EXPAND_PAGE_ROWS;
+        assert_eq!(p.chat_window(), (0, expected_first, 65 - expected_first));
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, super::Palette::expand_chats);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert_eq!(p.chat_window(), (0, 65, 0));
+    });
+
+    // Expanding 15 worktrees once reveals all 15 (> VISIBLE_ROWS) and clears overflow.
+    cx.update(|_, cx| {
+        view.update(cx, super::Palette::expand_worktrees);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert_eq!(p.worktree_window(), (0, 15, 0));
+    });
+
+    // Changing the query resets expansion so a new filtered result starts compact again.
+    cx.update(|window, cx| {
+        let input = view.read(cx).input.clone();
+        input.update(cx, |state, cx| state.set_value("session", window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert_eq!(
+            p.chat_window(),
+            (0, super::VISIBLE_ROWS, 65 - super::VISIBLE_ROWS)
+        );
+    });
+}
