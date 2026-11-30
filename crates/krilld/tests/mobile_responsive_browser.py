@@ -149,7 +149,7 @@ def main():
                     m = evaluate(MEASURE)
                     m.update(viewport=f'{width}x{height}', screen=name)
                     m['issues'] = problems(m)
-                    if name in ('home-empty', 'home', 'up-next', 'workspaces', 'accounts', 'settings', 'todo-ko-large-light', 'workspaces-ko-large-light', 'accounts-ko-large-light', 'settings-ko-large-light') and not m.get('tabBar'):
+                    if name in ('home-empty', 'home', 'agents', 'workspaces', 'accounts', 'settings', 'settings-voice-open', 'agents-ko-large-light', 'workspaces-ko-large-light', 'accounts-ko-large-light', 'settings-ko-large-light', 'settings-voice-open-ko-large-light') and not m.get('tabBar'):
                         m['issues'].append('missing tab bar')
                     if name in ('workspaces', 'workspaces-ko-large-light') and not m.get('wsBar'):
                         m['issues'].append('missing workspace bottom bar')
@@ -191,8 +191,8 @@ def main():
                     click('.device-filter-pill')
                     capture('device-filter-sheet', width, height)
                     close()
-                    navigate('/up-next')
-                    capture('up-next', width, height)
+                    navigate('/agents')
+                    capture('agents', width, height)
                     navigate('/projects')
                     wait('document.querySelectorAll(".workspace-row").length===4')
                     capture('workspaces', width, height)
@@ -268,6 +268,10 @@ def main():
                     for subpage, name in [('', 'settings'), ('/terminal', 'terminal-settings')]:
                         navigate('/settings' + subpage)
                         capture(name, width, height)
+                        if name == 'settings':
+                            click('.settings-disclosure-trigger')
+                            capture('settings-voice-open', width, height)
+                            click('.settings-disclosure-trigger')
                     navigate('/settings')
                     named('Desktop actions')
                     capture('desktop-actions', width, height)
@@ -375,7 +379,7 @@ def main():
                         for path, name in [('/settings', 'settings'),
                                            ('/settings/terminal', 'terminal-settings'),
                                            ('/host/local', 'workspaces'),
-                                           ('/todo', 'todo'),
+                                           ('/agents', 'agents'),
                                            ('/usage', 'accounts'), (route, 'session')]:
                             navigate(path)
                             if name == 'accounts':
@@ -383,6 +387,10 @@ def main():
                             if name == 'session':
                                 evaluate('document.querySelectorAll(".terminal-scroll").forEach(n=>n.scrollTop=0);true')
                             capture(name + '-ko-large-light', width, height)
+                            if name == 'settings':
+                                click('.settings-disclosure-trigger')
+                                capture('settings-voice-open-ko-large-light', width, height)
+                                click('.settings-disclosure-trigger')
                             if name == 'session' and width >= 1000:
                                 named('분할')
                                 evaluate(f'[...document.querySelectorAll(".sheet-action")].find(n=>n.textContent.endsWith("#{other}")).click();true')

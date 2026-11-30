@@ -79,9 +79,14 @@ globalThis.WebSocket=class extends NativeWebSocket {
                 # mobile_pwa.cjs separately exercises encryption without subtle.
                 assert security['subtle'] == ('object' if security['secure'] else 'undefined'), security
                 assert evaluate('document.querySelector(".tab-bar")?.getAttribute("role")==="tablist"')
-                assert evaluate('[...document.querySelectorAll(".tab-bar-item")].map(b=>b.dataset.tab)') == ['bots', 'projects', 'todo', 'usage', 'settings']
+                assert evaluate('[...document.querySelectorAll(".tab-bar-item")].map(b=>b.dataset.tab)') == ['bots', 'projects', 'agents', 'usage', 'settings']
                 assert evaluate('document.querySelector(".tab-bar [aria-selected=true]")?.dataset.tab==="bots"')
+                assert not evaluate('!!document.querySelector(".todo-summary-banner,.bot-rail,.bot-decision-deck")')
                 shot('home')
+                navigate('/agents')
+                wait('!!document.querySelector(".agents-list") && document.querySelectorAll(".agent-row-main").length>=1')
+                assert evaluate('document.querySelector(".tab-bar [aria-selected=true]")?.dataset.tab==="agents"')
+                shot('agents')
                 navigate('/me')
                 wait('!!document.querySelector(".host-card")')
                 assert evaluate('document.querySelector(".tab-bar [aria-selected=true]")?.dataset.tab==="settings"')
@@ -173,7 +178,14 @@ globalThis.WebSocket=class extends NativeWebSocket {
                 wait('document.getElementById("git-patch").textContent.includes("+after")')
                 shot('git')
                 navigate('/settings')
+                wait('!!document.querySelector(".settings-disclosure-trigger")')
+                assert evaluate('document.querySelector(".settings-disclosure-trigger").getAttribute("aria-expanded")==="false"')
+                assert evaluate('document.querySelector(".voice-settings-card").hidden===true')
                 shot('settings')
+                browser('click', '.settings-disclosure-trigger')
+                assert evaluate('document.querySelector(".settings-disclosure-trigger").getAttribute("aria-expanded")==="true"')
+                assert evaluate('document.querySelector(".voice-settings-card").hidden===false')
+                shot('settings-voice-open')
                 navigate('/settings/terminal')
                 browser('select','select[aria-label="Terminal text size"]','1.25')
                 browser('find','role','checkbox','click','--name','Show key: Esc','--exact')
