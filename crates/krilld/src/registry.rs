@@ -3938,7 +3938,7 @@ impl Registry {
 
     /// Clears a session's bound conversation identity so `/clear` resets the chat view
     /// immediately and subsequent polls/hooks never resurrect the cleared conversation.
-    pub(crate) fn clear_chat_session(&self, id: SessionId) -> io::Result<()> {
+    pub(crate) fn clear_chat_session(&self, id: SessionId) -> io::Result<Option<u64>> {
         let resolved = self.resolve_chat_transcript(id);
         let mut extra_sids: Vec<String> = Vec::new();
         let mut extra_paths: Vec<String> = Vec::new();
@@ -3953,6 +3953,11 @@ impl Registry {
         let res = self.agents.clear_chat_binding(id, &sid_refs, &path_refs);
         crate::agent_history::vault::clear_live_agy_cache(id);
         res
+    }
+
+    /// Returns the millisecond timestamp of the latest `/clear` recorded for `id`, if any.
+    pub(crate) fn chat_cleared_at_ms(&self, id: SessionId) -> Option<u64> {
+        self.agents.cleared_bindings(id).effective_cleared_at_ms()
     }
 
     /// Resolves a session's transcript identity (`bound`, `agent`, `session_id`, `transcript_path`)
