@@ -15,14 +15,18 @@
 
 <p align="center">
   <strong>Run many CLI coding agents side by side in a native app — no Electron, no web view.</strong><br/>
-  Claude Code, Codex, Antigravity, Cursor, and OpenCode each get a Git worktree and terminal, with a queue of the agents waiting on you and diff review. In our latest 10-terminal benchmark (2026-10-28, Krill 0.2.20 vs Orca 1.4.242, screen on) Krill used <strong>153.3 MiB</strong> instead of <strong>1,153.6 MiB</strong>, about 1/7th.
+  Claude Code, Codex, Antigravity, Cursor, and OpenCode each get a Git worktree and terminal. Step in by chat while an agent works, leave long jobs to Bots, and check in from your phone.
 </p>
 
 <p align="center">
-  <a href="https://krill.page/en"><img src="https://krill.page/app-screenshot-en.png" alt="Krill native English UI preview with an ordinary terminal and real Git changes in a disposable repository" width="960" /></a>
+  <a href="https://krill.page/en"><img src="https://krill.page/krill-demo.gif" alt="Krill 0.4.3 demo: three worktrees in parallel, a follow-up sent by chat mid-task, and Bots on the phone PWA" width="960" /></a>
   <br/>
-  <sub>Native English UI preview with an ordinary terminal in a disposable Git repository (installed macOS 0.1.37). See also an <a href="https://krill.page/app-screenshot.png">actual Claude Code session in Korean</a>.</sub>
+  <sub>30-second demo in a sample repository (Krill 0.4.3): 3 worktrees in parallel → a follow-up by chat while the agent works → Bots on the phone PWA. <a href="https://krill.page/krill-demo.mp4">MP4</a></sub>
 </p>
+
+- **Step in while agents work.** Send follow-ups mid-turn, switch the model, press `Esc` to stop. Hit a usage limit? Switch accounts from the banner in one click and the work continues.
+- **Leave agents running as Bots, check from your phone.** Bots come back after a reboot and tell you why they are waiting; the phone PWA has five tabs and local voice input.
+- **Windows, Korean included.** Hangul IME composition is protected, background Git does not flash console windows, and the installer speaks Korean and English. Free and open source (Apache-2.0).
 
 ---
 
@@ -30,63 +34,23 @@
 
 Agent workspaces like [Orca](https://github.com/stablyai/orca) already keep terminal sessions alive across app restarts and manage Git worktrees. **Session survival across app restarts is table stakes — not the differentiator.**
 
-The difference is **resource efficiency and process architecture**. Orca is built on Electron (Chromium + Node.js), spawning separate main, GPU, renderer, and daemon processes while keeping a terminal instance in the renderer for every open tab. Krill delivers the same parallel-agent workflow as a **single Rust (`gpui`) UI process with no Electron or web view**, attaching UI render state only to visible panes while keeping terminal state in a single lightweight daemon (`krilld`) backed by a panic-free PTY parent (`krill-holder`).
+The difference is **resource efficiency and process architecture**. Orca is built on Electron (Chromium + Node.js), spawning separate main, GPU, renderer, and daemon processes. Krill delivers the same parallel-agent workflow as a **single Rust (`gpui`) UI process with no Electron or web view**, attaching UI render state only to visible panes while keeping terminal state in a single lightweight daemon (`krilld`) backed by a panic-free PTY parent (`krill-holder`).
 
-### Re-measured: Krill 0.2.20 vs. Orca 1.4.242 (2026-10-28, screen on)
+### Measured: Krill 0.4.3 vs. Orca 1.4.283 (2026-11-30, screen on)
 
-Same harness and machine as the 2026-10-25 run below, but with the display **on** (windows visible) and a busy machine (load average 11–52 during runs). Krill auto-updated from 0.2.19 to 0.2.20 after the first run; every 10- and 20-terminal Krill run used 0.2.20. 3-run medians.
-
-| Metric (10 terminals) | Krill 0.2.20 | Orca 1.4.242 | Krill vs. Orca |
+| Metric (10 terminals, 3-run median) | Krill 0.4.3 | Orca 1.4.283 | Krill vs. Orca |
 |---|---:|---:|---|
-| Memory (`phys_footprint`, all app + daemon processes) | **153.3 MiB** | 1,153.6 MiB | about 1/7th |
-| Idle CPU (30 s average, screen on) | **1.9%** | 12.9% | about 1/7th |
-| Install size (`.app` bundle) | **95.6 MiB** | 704.7 MiB | about 1/7th |
-
-- 20 terminals: memory 309.4 vs 1,347.6 MiB. 1 terminal: 125.4 vs 853.7 MiB.
-- With the screen on, `krill-app` itself used about 111 MiB (it was 30 MiB with the screen locked in the earlier run), which is why the memory ratio is lower than 1/15.
-
-### Earlier run: Measured Benchmark: Krill 0.2.2 vs. Orca 1.4.237 (2026-10-25)
-
-Measured on the same **Mac mini (Apple M6, 32 GB, macOS 27.0.1)** using unmodified `/Applications` release builds, fresh isolated profiles, identical `1200×760pt` windows (`1176×746` actual), and 3-run medians across 18/18 valid runs (each terminal printing 20,000 lines / ~2.8 MB of Korean, ANSI color, and >120-column text; screen locked):
-
-| Metric (10 terminals, 3-run median) | Krill 0.2.2 (Rust · GPUI) | Orca 1.4.237 (Electron) | Krill vs. Orca |
-|---|---:|---:|---|
-| **Memory (`phys_footprint`, all app + daemon processes)** | **85.9 MiB** | 1,274.9 MiB | **1/15th** (`1 / 14.8`) |
-| **Idle CPU (30s avg after output, screen locked)** | **1.13%** | 31.0% | **1/27th** (`1 / 27.4`) |
-| **Output Processing CPU Time (10 × 2.8 MB burst)** | **1.22 s** | 6.44 s | **1/5th** (`1 / 5.3`) |
-| **Install Size (`.app` bundle on disk)** | **92.1 MiB** | 689.1 MiB | **1/7th** (`1 / 7.5`) |
-
-#### Where the Memory Goes (10 Terminals, Median `phys_footprint`)
-
-| Process Group | Krill 0.2.2 | Orca 1.4.237 | Why It Differs |
-|---|---:|---:|---|
-| **App &amp; UI Rendering** | **30.2 MiB** (`krill-app`) | **994.3 MiB** (`GPU 522.9` + `Main 259.3` + `Renderer 212.1`) | Single native Rust GPUI process vs. Chromium main + GPU + renderer processes |
-| **Terminal Daemon** | **46.5 MiB** (`krilld 44.9` + `holder 1.6`) | **256.3 MiB** (`orca-terminal-host`) | 1,000 hot rows + `zstd` cold scrollback vs. Node/JS terminal host |
-| **Other Helpers** | **9.2 MiB** (`krill-link serve`) | **24.1 MiB** (`parcel-watcher 14.0` + `Network 7.6` + `crashpad 2.5`) | Built-in mobile/tunnel gateway vs. Electron utility helpers |
-| **Total (excluding shells)** | **85.9 MiB** | **1,274.9 MiB** | **Krill uses 1/15th the memory (`1 / 14.8`)** |
-
-#### Scaling by Terminal Count (1 · 10 · 20 Terminals, 3-Run Median)
-
-| Metric | Terminals | Krill 0.2.2 | Orca 1.4.237 | Krill / Orca |
-|---|---:|---:|---:|---|
-| **Memory (`phys_footprint`)** | 1 | **56.6 MiB** | 844.9 MiB | `1 / 14.9` (1/15th) |
-| | 10 | **85.9 MiB** | 1,274.9 MiB | `1 / 14.8` (**1/15th**) |
-| | 20 | **115.0 MiB** | 1,382.7 MiB | `1 / 12.0` (**1/12th**) |
-| **Idle CPU (30s avg, screen locked)** | 1 | **0.97%** | 32.6% | `1 / 33.6` (1/34th) |
-| | 10 | **1.13%** | 31.0% | `1 / 27.4` (**1/27th**) |
-| | 20 | **1.17%** | 29.0% | `1 / 24.8` (**1/25th**) |
-| **Output Processing CPU Time (2.8 MB × N)** | 1 | **0.05 s** | 1.07 s | `1 / 21.4` |
-| | 10 | **1.22 s** | 6.44 s | `1 / 5.3` (**1/5th**) |
-| | 20 | **2.91 s** | 7.69 s | `1 / 2.6` |
+| Memory (`phys_footprint`, all app + daemon processes) | **137.4 MiB** | 1,208.5 MiB | about 1/9th |
+| Idle CPU (30 s average after output, screen on) | **3.4%** | 50.2% | about 1/15th |
+| Install size (`.app` bundle) | **168.8 MiB** | 662.9 MiB | about 1/4th |
 
 <details>
-<summary><strong>Measurement conditions &amp; known limitations (read alongside the numbers)</strong></summary>
+<summary><strong>Measurement conditions</strong></summary>
 
-- **Identical setup**: Unmodified `/Applications` bundles (`Krill 0.2.2`, `Orca 1.4.237`) on Mac mini (Apple M6, 32 GB, macOS 27.0.1, 2026-10-25). Fresh isolated profile per run, `1200×760pt` window (`1176×746` actual), `N` login shell (`/bin/zsh -l`) tabs in the same 1-commit Git repository with 1 tab visible (`orca_orphaned_terminals = 0` across all 18 runs).
-- **Identical load &amp; accounting**: Each tab outputs 20,000 lines (~2.8 MB of Korean, ANSI colors, and >120-col lines). After a 30s settle, `phys_footprint` is sampled 3 times at 5s intervals and the per-process medians are summed across all app, helper, GPU, renderer, and daemon processes (including `krill-link serve`). Login shells and `perl` generators are excluded on both sides.
-- **Screen-locked state**: All 18 runs were recorded with the display locked (windows not composited on screen). Even with the display locked, Orca's GPU process used ~21–24% CPU and its renderer ~7.5%. Unlocked/visible-window CPU is a separate measurement and is not claimed here.
-- **Shared-machine load**: Runs executed on a shared workstation with concurrent background tasks (1-minute load average `15.0–184.8`, alternating app order per repetition). Memory (`phys_footprint`) is largely unaffected by background load, whereas CPU and wall-clock burst duration can fluctuate.
-- **Architectural difference**: Krill connects only the visible pane to the daemon and keeps terminal state in one daemon (`krilld`), whereas Orca keeps a terminal instance in the renderer for each tab plus state in `orca-terminal-host`. This measures real resource usage when a user opens `N` tabs. Agent processes (`claude`, `codex`, etc.) are excluded because they are identical regardless of host app.
+- Mac mini (Apple M6, 32 GB, macOS 27.2.1), display on and unlocked. Krill 0.4.3 from `/Applications`; Orca 1.4.283 is the latest GitHub release (arm64 zip, SHA-512 matched to its update manifest). Both run unmodified.
+- Fresh isolated profile per run, `1200×760pt` window, 10 login-shell tabs in the same 1-commit Git repository with one tab visible. Each tab prints 20,000 lines (~2.8 MB of Korean, ANSI color, and >120-column text) and then idles.
+- 30 s after output, `phys_footprint` is sampled 3 times at 5 s intervals and the per-process medians are summed across every app, helper, GPU, renderer, and daemon process; then idle CPU is measured for 30 s. Login shells and generators are excluded on both sides. Agent processes are excluded because they are identical in both apps.
+- 3 repetitions per app with alternating order; 6/6 runs valid. One shared workstation (1-minute load average 3.1–5.0), so CPU can fluctuate more than memory.
 
 </details>
 
@@ -98,7 +62,40 @@ Measured on the same **Mac mini (Apple M6, 32 GB, macOS 27.0.1)** using unmodifi
 <tr>
 <td width="50%" valign="top">
 
-### 1. Sessions That Outlive the App
+### 1. Step In While Agents Work
+Agent sessions open as a chat next to the terminal. Send a follow-up while the agent is still working, change the model or reasoning effort mid-session, and press `Esc` to stop a turn. When an account hits its usage limit, switch accounts from the banner in one click and the interrupted turn continues.
+
+<a href="https://krill.page/shot-chat.png"><img src="https://krill.page/shot-chat.png" alt="Krill chat view with a follow-up sent while Claude Code is working" width="100%" /></a>
+
+</td>
+<td width="50%" valign="top">
+
+### 2. Bots You Can Leave Running
+Give a bot a folder, an agent, and a role, then leave it in the sidebar. Bots have their own chat, group chats, and templates, show why they are waiting when they need you, and their sessions are restored after a reboot.
+
+<a href="https://krill.page/shot-bots.png"><img src="https://krill.page/shot-bots.png" alt="Krill Bots sidebar and bot chat" width="100%" /></a>
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### 3. Check In From Your Phone
+Scan a QR code in **Settings → Mobile** to open an end-to-end encrypted (**ChaCha20-Poly1305**, `HKDF-SHA256`) phone web app (PWA) over Relay or Tailscale. Five tabs cover Bots, Projects, To Do, Usage, and Settings. Dictate prompts with local voice input on desktop and phone.
+
+The desktop signs in with Google only when you choose the hosted relay; the phone authenticates with its QR pairing or saved device key. [Mobile Setup →](https://krill.page/en/docs#mobile)
+
+</td>
+<td width="50%" valign="top">
+
+<a href="https://krill.page/shot-mobile.png"><img src="https://krill.page/shot-mobile.png" alt="Krill mobile PWA with the five-tab bottom bar" width="100%" /></a>
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### 4. Sessions That Outlive the App
 Quit, crash, or update `krill-app` while your agents keep working in the background. Reopen the app (or run `krill attach <id>`) to replay retained keyframes and `zstd` scrollback segments, with explicit `Gap` markers if retention overflows.
 
 [Architecture §4.1 →](docs/ARCHITECTURE.md#41-장애별-보장-범위-규범) (Korean)
@@ -106,7 +103,7 @@ Quit, crash, or update `krill-app` while your agents keep working in the backgro
 </td>
 <td width="50%" valign="top">
 
-### 2. Parallel Git Worktrees &amp; Diff Review
+### 5. Parallel Git Worktrees &amp; Diff Review
 Create an isolated Git worktree per task from the sidebar or via `krill worktree new`, review repository setup scripts before running them, inspect changes across 5 review tabs (`Changes`, `Files`, `Search`, `Checks`, `History`), and drop inline diff comments right beside the terminal.
 
 [Getting Started →](GETTING_STARTED.md)
@@ -116,7 +113,7 @@ Create an isolated Git worktree per task from the sidebar or via `krill worktree
 <tr>
 <td width="50%" valign="top">
 
-### 3. Waiting Agents First (`Needs You`)
+### 6. Waiting Agents First (`Needs You`)
 Built-in lifecycle hooks (`krill hook install`) track 6 states — `working`, `waiting`, `done`, `blocked`, `idle`, and `exited` — surfacing agents that need your input at the top of the **Needs You** queue, macOS notifications, and Dock badges.
 
 [CLI Hooks Reference →](https://krill.page/en/docs#c-agents)
@@ -124,7 +121,7 @@ Built-in lifecycle hooks (`krill hook install`) track 6 states — `working`, `w
 </td>
 <td width="50%" valign="top">
 
-### 4. Multi-Agent Task DAGs &amp; Decision Gates
+### 7. Multi-Agent Task DAGs &amp; Decision Gates
 Let a coordinator agent break down dependent tasks (`krill orchestration run-create`, `task-create`), spawn worker agents in isolated worktrees (`worker-start`), exchange blocking `ask`/`reply` messages, and pause at human decision gates (`gate-create`).
 
 [Orchestration Docs →](https://krill.page/en/docs#c-orch)
@@ -134,20 +131,18 @@ Let a coordinator agent break down dependent tasks (`krill orchestration run-cre
 <tr>
 <td width="50%" valign="top">
 
-### 5. Mobile E2EE Companion (PWA)
-Scan a QR code in **Settings → Mobile** in the Mac or Windows app to monitor live agent states and open terminals from your phone browser or Home Screen web app (PWA). Connects over Relay or Tailscale with end-to-end **ChaCha20-Poly1305** (`HKDF-SHA256`) encryption.
+### 8. 1-Click Sandboxed Artifacts (`share.krill.page`)
+Publish agent-generated HTML reports, architecture diagrams, and Markdown documents as a single sandboxed public link (configurable expiry, including no expiry; 10 MiB limit) and update or revoke the same URL anytime with `krill artifacts share`.
 
-Sign in with Google on your desktop when you choose the hosted relay. Your phone opens the PWA without signing in and authenticates with its QR pairing or saved device key.
-
-[Mobile Setup →](https://krill.page/en/docs#mobile)
+[Artifacts Guide →](docs/ARTIFACTS.md)
 
 </td>
 <td width="50%" valign="top">
 
-### 6. 1-Click Sandboxed Artifacts (`share.krill.page`)
-Publish agent-generated HTML reports, architecture diagrams, and Markdown documents as a single sandboxed public link (configurable expiry, including no expiry; 10 MiB limit) and update or revoke the same URL anytime with `krill artifacts share`.
+### 9. Windows, Korean Included
+The Windows x64 preview protects Hangul IME composition in the terminal and chat, runs background Git without flashing console windows, and ships a Korean and English installer.
 
-[Artifacts Guide →](docs/ARTIFACTS.md)
+[Windows packaging →](packaging/windows/README.md) (Korean)
 
 </td>
 </tr>
@@ -156,7 +151,7 @@ Publish agent-generated HTML reports, architecture diagrams, and Markdown docume
 **Also in the box:**
 
 - **Headless `krill` CLI &amp; Remote SSH Hosts** — Drive every session, worktree, and orchestration run without the GUI (`krill ls`, `new`, `send`, `read`, `wait`, `attach`, `handoff`) or across supported remote Mac hosts (`krill --host user@host`).
-- **Account Switcher (`krill account`)** — Manage multiple agent accounts, inspect usage, and manually switch accounts across sessions.
+- **Account Switcher (`krill account`)** — Manage multiple agent accounts, inspect usage, and switch accounts by hand; the usage-limit banner offers a one-click switch.
 - **Scheduled Agent Runs (`krill schedule`)** — Run recurring agent tasks on a UTC cron schedule ([Scheduling docs](docs/SCHEDULING.md)).
 - **45 Terminal Themes &amp; First-Class Korean IME** — Ships with 15 Krill themes (including **Krill Deep**) plus 30 Orca-compatible built-in themes (and Ghostty/Warp theme import) and a dedicated Hangul IME composition state machine.
 - **Quick Open &amp; Workspace Context** — Search across worktrees, sessions, files, detected local server ports (`krill ports`), and attached reference URLs (`krill reference`).
@@ -220,11 +215,10 @@ The installer verifies the ZIP's SHA-256, installs under `%LOCALAPPDATA%\Program
 | **Windows, `x64`** | Native desktop preview; desktop GUI, interactive logon, sleep, and reboot behavior still need validation beyond the recorded Windows Server VM tests | Windows release ZIP and PowerShell installer |
 | **Mobile (iOS / Android)** | Companion web app (PWA) paired via QR code over Relay or Tailscale (ChaCha20-Poly1305 E2EE) | Scan QR from **Settings → Mobile** in the Mac or Windows app (no app-store binary) |
 | **macOS, Intel (`x86_64`)** | Not supported for this public preview | No supported release bundle or source-install promise |
-| **Linux** | Not supported for this public preview | No Linux desktop or downloadable remote-host package promised |
 | **Windows 11, ARM64** | Runs the `x64` package through Windows 11 x64 emulation; no native ARM64 build | Same Windows release ZIP and PowerShell installer |
 | **Windows 10 on ARM / 32-bit Windows** | Not supported | No release package |
 
-Linux implementation or packaging code in the repository does not promise a supported Linux download. Platform-specific failure guarantees and validation scope follow [Architecture §4.1](docs/ARCHITECTURE.md#41-장애별-보장-범위-규범) (Korean).
+Platform-specific failure guarantees and validation scope follow [Architecture §4.1](docs/ARCHITECTURE.md#41-장애별-보장-범위-규범) (Korean).
 
 ---
 
