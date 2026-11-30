@@ -286,7 +286,7 @@ impl Shell {
         true
     }
 
-    fn focused_voice_target(
+    pub(super) fn focused_voice_target(
         &self,
         window: &Window,
         cx: &Context<Self>,
@@ -305,12 +305,32 @@ impl Shell {
                 return Some(VoiceComposerTarget::Chat(key.clone()));
             }
         }
-        // 3. 활성 칸이 채팅 모드면 그 칸을 기본 대상으로 삼는다.
-        if let Some(pane) = self.layout.focused()
-            && let Some(key) = self.chat_key(pane)
-            && self.chat.inputs.contains_key(&key)
-        {
-            return Some(VoiceComposerTarget::Chat(key));
+        // 3. 활성 칸이 채팅 모드(또는 그룹 채팅)면 그 칸을 기본 대상으로 삼는다.
+        if let Some(pane) = self.layout.focused() {
+            if self.is_pane_chat_view(pane, cx)
+                && let Some(key) = self.chat_key(pane)
+                && self.chat.inputs.contains_key(&key)
+            {
+                return Some(VoiceComposerTarget::Chat(key));
+            }
+            if self.focused_bot_group().is_some()
+                && let Some(target) = self.layout.group_pane(pane)
+            {
+                let key = GroupRoomKey {
+                    host: self.layout.host(pane).clone(),
+                    group_id: target.group_id.clone(),
+                    thread_id: target.thread_id.clone(),
+                };
+                if self
+                    .bot_ui
+                    .group_chat
+                    .rooms
+                    .get(&key)
+                    .is_some_and(|r| r.composer.is_some())
+                {
+                    return Some(VoiceComposerTarget::Group(key));
+                }
+            }
         }
         None
     }

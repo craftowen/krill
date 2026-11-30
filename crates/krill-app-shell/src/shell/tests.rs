@@ -15894,3 +15894,450 @@ fn voice_floating_pill_renders_at_bottom_center_and_ignores_held_shortcut_and_ca
     );
     assert!(cx.debug_bounds("composer-voice-recording").is_none());
 }
+
+/// SHELL-8: Voice dictation shortcut must not hijack a terminal pane that happens to have a cached
+/// chat composer, must support focused bot group fallback, and must be blocked behind workspace
+/// overlays (Jump, `QuickOpen`, Dashboard).
+#[gpui::test]
+fn voice_shortcut_respects_chat_mode_group_fallback_and_workspace_blockers(
+    cx: &mut TestAppContext,
+) {
+    use super::bot_group_chat::{GroupRoomKey, RoomState};
+    use super::voice::{VoiceComposerTarget, VoicePhase};
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotGroupChat, BotGroupReplyAudience, BotGroupSummary};
+
+    let (view, cx) = open(cx, state_path("shell8-voice-target-and-overlays"));
+    cx.update(|window, _| window.activate_window());
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let sid = SessionId(8810);
+    let key = (HostId::Local, sid);
+    let pane = layout_of(&view, cx).active_tab().focused;
+
+    // 1. Cached `chat.inputs` on a terminal pane (not in chat view) must NOT become voice target.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane, sid, ours, cx);
+            s.layout.set_session(pane, sid);
+            s.voice.shortcut_loaded = true;
+            s.voice.shortcut = "Alt+Shift+Space".into();
+            let _ = s.ensure_chat_input(key.clone(), window, cx);
+            s.layout.set_chat_view(pane, false);
+            window.focus(&s.focus, cx);
+            assert!(!s.is_pane_chat_view(pane, cx));
+            assert!(s.chat.inputs.contains_key(&key));
+            assert!(
+                s.focused_voice_target(window, cx).is_none(),
+                "terminal pane with cached chat.inputs must not be targeted by voice shortcut"
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("alt-shift-space");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(matches!(s.voice.phase, VoicePhase::Idle));
+        assert!(
+            s.focus.is_focused(window),
+            "voice shortcut on terminal pane must not steal focus"
+        );
+    });
+
+    // 2. Switch to chat view -> voice target resolves, but Jump / QuickOpen / Dashboard block it.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.layout.set_chat_view(pane, true);
+            window.focus(&s.focus, cx);
+            assert_eq!(
+                s.focused_voice_target(window, cx),
+                Some(VoiceComposerTarget::Chat(key.clone()))
+            );
+            s.toggle_jump(window, cx);
+            assert!(s.jump.is_some());
+            assert!(s.has_workspace_focus_blocker(cx));
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-shift-space");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            matches!(s.voice.phase, VoicePhase::Idle),
+            "Jump palette must block voice shortcut"
+        );
+    });
+
+    // QuickOpen blocks voice shortcut.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.jump = None;
+            s.toggle_quick_open(window, cx);
+            assert!(s.files.has_quick_open());
+            assert!(s.has_workspace_focus_blocker(cx));
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-shift-space");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            matches!(s.voice.phase, VoicePhase::Idle),
+            "QuickOpen must block voice shortcut"
+        );
+    });
+
+    // Dashboard blocks voice shortcut.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.files.close_quick_open();
+            s.on_dashboard(&super::popout::DashboardPopout, window, cx);
+            assert!(s.dashboard.is_some());
+            assert!(s.has_workspace_focus_blocker(cx));
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-shift-space");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            matches!(s.voice.phase, VoicePhase::Idle),
+            "Dashboard must block voice shortcut"
+        );
+    });
+
+    // 3. Focused bot group with active composer resolves as VoiceComposerTarget::Group fallback.
+    let group_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: "grp-voice".into(),
+        thread_id: None,
+    };
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.close_dashboard(Some(window), cx);
+            let grp = BotGroupChat {
+                id: "grp-voice".into(),
+                name: "Voice Crew".into(),
+                bot_ids: Vec::new(),
+                description: String::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            s.sidebar_groups = vec![crate::shell::bot_section::SidebarGroup {
+                host: HostId::Local,
+                summary: BotGroupSummary {
+                    group: grp,
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                },
+            }];
+            s.layout.new_tab();
+            let gp = s.layout.focused().unwrap();
+            s.layout.set_group_pane(
+                gp,
+                Some(krill_app_core::layout::GroupPaneTarget {
+                    group_id: "grp-voice".into(),
+                    thread_id: None,
+                }),
+            );
+            s.bot_ui
+                .group_chat
+                .rooms
+                .insert(group_key.clone(), RoomState::default());
+            let _ = s.ensure_group_composer(&group_key, window, cx);
+            window.focus(&s.focus, cx);
+            assert_eq!(
+                s.focused_voice_target(window, cx),
+                Some(VoiceComposerTarget::Group(group_key.clone()))
+            );
+        });
+    });
+}
+
+/// SHELL-10a, 10b, 10c, 10d: Modal focus isolation, CommandPalette/Jump mode switching & refocus,
+/// MRU switcher Escape/backdrop/dashboard/workspace delegation, and panel persistence/refocus.
+#[gpui::test]
+fn shell10_modal_isolation_palette_modes_mru_switcher_and_panel_persistence(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::diff::PanelTab;
+    use krill_app_core::hosts::HostId;
+    use krill_app_core::jump::Mode;
+    use krill_proto::bots::{BotGroupChat, BotGroupReplyAudience, BotGroupSummary};
+
+    let (view, cx) = open(cx, state_path("shell10-focus-mru-panels"));
+    cx.update(|window, _| window.activate_window());
+    let (ours_a, _theirs_a) = UnixStream::pair().unwrap();
+    let (ours_b, _theirs_b) = UnixStream::pair().unwrap();
+    let pane_a = layout_of(&view, cx).active_tab().focused;
+
+    let (pane_b, chat_key_b) = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane_a, SessionId(9010), ours_a, cx);
+            s.layout.set_session(pane_a, SessionId(9010));
+            s.layout.new_tab();
+            let pane_b = s.layout.focused().unwrap();
+            s.attach_test(pane_b, SessionId(9011), ours_b, cx);
+            s.layout.set_session(pane_b, SessionId(9011));
+            let key_b = (HostId::Local, SessionId(9011));
+            s.layout.set_chat_view(pane_b, true);
+            (pane_b, key_b)
+        })
+    });
+    cx.run_until_parked();
+
+    // 10a: `Cmd+F` (`toggle_search`) over Artifacts modal must NOT open invisible terminal search.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.layout.activate(0);
+            s.layout.focus(pane_a);
+            s.open_artifacts(Some(window), cx);
+            assert!(s.page_open());
+            assert!(s.settings().is_none());
+            s.toggle_search(window, cx);
+            assert!(
+                s.search.is_none(),
+                "toggle_search over Artifacts modal must be a no-op"
+            );
+        });
+    });
+
+    // 10b: `toggle_command_palette` closes `page_open()`, switches cleanly with `toggle_jump`,
+    // and refocuses non-terminal (chat) pane on dismiss/toggle-close.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.layout.activate(1);
+            s.layout.focus(pane_b);
+            let _ = s.ensure_chat_input(chat_key_b.clone(), window, cx);
+            s.toggle_command_palette(window, cx);
+            assert!(
+                !s.page_open(),
+                "Cmd+Shift+P must close open Artifacts modal"
+            );
+            assert_eq!(
+                s.jump.as_ref().map(|(p, _)| p.read(cx).mode()),
+                Some(Mode::Commands)
+            );
+            // Cmd+J switches Commands -> Jump instead of dismissing.
+            s.toggle_jump(window, cx);
+            assert_eq!(
+                s.jump.as_ref().map(|(p, _)| p.read(cx).mode()),
+                Some(Mode::Jump)
+            );
+            // Cmd+Shift+P switches Jump -> Commands.
+            s.toggle_command_palette(window, cx);
+            assert_eq!(
+                s.jump.as_ref().map(|(p, _)| p.read(cx).mode()),
+                Some(Mode::Commands)
+            );
+            // Cmd+Shift+P again closes Commands palette and schedules non-terminal refocus.
+            s.toggle_command_palette(window, cx);
+            assert!(s.jump.is_none());
+            assert!(s.files.refocus);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        let composer = &s.chat.inputs[&chat_key_b].0;
+        assert!(
+            composer.read(cx).focus_handle(cx).is_focused(window),
+            "closing command palette over Chat pane must return focus to chat composer"
+        );
+    });
+
+    // Dismiss via `on_palette_event(Event::Dismiss)` also returns focus to chat composer.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.toggle_jump(window, cx);
+            let palette = s.jump.as_ref().unwrap().0.clone();
+            s.on_palette_event(&palette, &jump::Event::Dismiss, window, cx);
+            assert!(s.files.refocus);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        let composer = &s.chat.inputs[&chat_key_b].0;
+        assert!(
+            composer.read(cx).focus_handle(cx).is_focused(window),
+            "dismissing Jump palette over Chat pane must return focus to chat composer"
+        );
+    });
+
+    // 10c: MRU switcher Escape works while chat composer has focus, backdrop click cancels MRU,
+    // Dashboard blocks NextRecentTab/PrevRecentTab, and `recent_pane_workspace` delegates to `pane_workspace`.
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(s.layout.mru_switching());
+    });
+    assert!(cx.debug_bounds("recent-tab-switcher-backdrop").is_some());
+
+    // Escape while chat composer has focus cancels MRU via `Shell::capture_key_down`.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.layout.mru_switching(),
+            "Escape from focused chat composer must cancel active MRU switcher"
+        );
+    });
+
+    // Reopen MRU switcher and click outside the card on backdrop -> cancels MRU.
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    let backdrop = cx
+        .debug_bounds("recent-tab-switcher-backdrop")
+        .expect("MRU backdrop must render");
+    let click_outside = gpui::point(backdrop.left() + px(8.), backdrop.top() + px(8.));
+    cx.simulate_click(click_outside, gpui::Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.layout.mru_switching(),
+            "clicking MRU backdrop outside card must cancel MRU switcher"
+        );
+    });
+
+    // Dashboard blocks `NextRecentTab` and `PrevRecentTab`.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.on_dashboard(&super::popout::DashboardPopout, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(NextRecentTab);
+    cx.dispatch_action(PrevRecentTab);
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.layout.mru_switching(),
+            "NextRecentTab/PrevRecentTab must be blocked while Dashboard is open"
+        );
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| s.close_dashboard(Some(window), cx));
+    });
+    cx.run_until_parked();
+
+    // 10d: `toggle_changes` persists panel state and refocuses on collapse; `toggle_explorer`
+    // refocuses on collapse; `toggle_workspace_search` closes Settings before bot/group check.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.panel_collapsed = true;
+            s.layout.panel_collapsed = true;
+            s.toggle_changes(window, cx);
+            assert!(!s.panel_collapsed);
+            assert!(!s.layout.panel_collapsed);
+            assert_eq!(s.layout.panel_tab(), PanelTab::Changes);
+
+            // Second toggle_changes collapses, persists, and schedules refocus back to Chat composer.
+            s.toggle_changes(window, cx);
+            assert!(s.panel_collapsed);
+            assert!(s.layout.panel_collapsed);
+            assert!(s.files.refocus);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.chat.inputs[&chat_key_b]
+                .0
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "collapsing Changes panel must return focus to chat composer"
+        );
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.toggle_explorer(window, cx);
+            assert!(!s.panel_collapsed);
+            s.toggle_explorer(window, cx);
+            assert!(s.panel_collapsed);
+            assert!(s.files.refocus);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.chat.inputs[&chat_key_b]
+                .0
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "collapsing Explorer panel must return focus to chat composer"
+        );
+    });
+
+    // `toggle_workspace_search` while Settings is open over a group pane closes Settings
+    // and does NOT open the right panel to Search.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let grp = BotGroupChat {
+                id: "grp-search-guard".into(),
+                name: "Guard Crew".into(),
+                bot_ids: Vec::new(),
+                description: String::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            s.sidebar_groups = vec![crate::shell::bot_section::SidebarGroup {
+                host: HostId::Local,
+                summary: BotGroupSummary {
+                    group: grp,
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                },
+            }];
+            s.layout.new_tab();
+            let gp = s.layout.focused().unwrap();
+            s.layout.set_group_pane(
+                gp,
+                Some(krill_app_core::layout::GroupPaneTarget {
+                    group_id: "grp-search-guard".into(),
+                    thread_id: None,
+                }),
+            );
+            // Also verify 10c `recent_pane_workspace` delegates to `pane_workspace` for group panes.
+            let expected_ws = s.pane_workspace(gp, cx).unwrap();
+            assert_eq!(
+                expected_ws.folder,
+                std::path::PathBuf::from("/.krill-group/grp-search-guard")
+            );
+            let recent_panes = s.recent_panes(cx);
+            assert_eq!(
+                recent_panes,
+                vec![gp],
+                "MRU current-workspace filter must isolate group pane via pane_workspace"
+            );
+
+            s.panel_collapsed = true;
+            s.layout.panel_collapsed = true;
+            s.open_settings(
+                krill_app_core::settings::AdminTab::Appearance,
+                Some(window),
+                cx,
+            );
+            assert!(s.page_open());
+            s.toggle_workspace_search(window, cx);
+            assert!(
+                !s.page_open(),
+                "Cmd+Shift+F must close Settings modal first"
+            );
+            assert!(
+                s.panel_collapsed,
+                "Cmd+Shift+F must NOT open Search panel on a group page after closing Settings"
+            );
+        });
+    });
+}

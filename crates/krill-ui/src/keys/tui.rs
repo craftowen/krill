@@ -96,6 +96,17 @@ pub fn key_with_policy(
     event: Event,
     policy: krill_term::paste::InputPolicy,
 ) -> Option<Vec<u8>> {
+    key_with_policy_and_meta(ks, modes, event, policy, true)
+}
+
+/// Like [`key_with_policy`], while also respecting `option_as_meta` in Kitty keyboard modes.
+pub fn key_with_policy_and_meta(
+    ks: &Keystroke,
+    modes: Modes,
+    event: Event,
+    policy: krill_term::paste::InputPolicy,
+    option_as_meta: bool,
+) -> Option<Vec<u8>> {
     if policy == krill_term::paste::InputPolicy::WindowsPi
         && modes.kitty == 0
         && ks.key == "enter"
@@ -106,11 +117,22 @@ pub fn key_with_policy(
     {
         return (event != Event::Release).then(|| b"\x1b[13;2u".to_vec());
     }
-    key(ks, modes, event)
+    key_with_meta(ks, modes, event, option_as_meta)
 }
 
 /// 문자 입력은 IME로, 모호한 키·기능 키는 협상한 형식으로 보낸다.
 pub fn key(ks: &Keystroke, modes: Modes, event: Event) -> Option<Vec<u8>> {
+    key_with_meta(ks, modes, event, true)
+}
+
+/// Like [`key`], while letting Option-only printable keys fall through to platform text
+/// composition in Kitty keyboard modes when `option_as_meta` is `false`.
+pub fn key_with_meta(
+    ks: &Keystroke,
+    modes: Modes,
+    event: Event,
+    option_as_meta: bool,
+) -> Option<Vec<u8>> {
     if let Some(bytes) = shortcut_bytes(ks, modes) {
         return (event != Event::Release).then(|| bytes.to_vec());
     }
@@ -211,6 +233,19 @@ pub fn key(ks: &Keystroke, modes: Modes, event: Event) -> Option<Vec<u8>> {
     let printable = (32..127).contains(&code);
     // 문자 release도 report-all 없이 보내지 않는다. press는 IME 확정 경로가 맡는다.
     if printable && !m.control && !m.alt && (!released || !all) {
+        return None;
+    }
+    // Option을 Meta로 쓰지 않을 때(`option_as_meta = false`), kitty 모드에서도 Option+출력문자는
+    // 비미국 macOS 배열의 문자 조합(`@`, `{`, `}`, `[`, `]`, `|`, `\`)으로 넘긴다.
+    // Ctrl+Alt+키와 비출력키(Alt+Left·Alt+Backspace 등)는 그대로 유지한다.
+    if !option_as_meta
+        && printable
+        && m.alt
+        && !m.control
+        && !m.platform
+        && !m.function
+        && flags & (1 | 8) != 0
+    {
         return None;
     }
     if flags & (1 | 8) == 0 {
@@ -620,5 +655,53 @@ mod tests {
         assert!(mouse(modes, Mouse::Press(0), 0, 0, Modifiers { shift: true, ..m }).is_none());
         assert!(mouse(modes, Mouse::Press(0), 0, 0, Modifiers { alt: true, ..m }).is_none());
         assert!(mouse(Modes::default(), Mouse::Press(0), 0, 0, m).is_none());
+    }
+
+    #[test]
+    fn kitty_mode_respects_option_as_meta_for_printable_keys_only() {
+        let alt_l = Keystroke::parse("alt-l").unwrap();
+        let alt_shift_7 = Keystroke::parse("alt-shift-7").unwrap();
+        let alt_space = Keystroke::parse("alt-space").unwrap();
+        let ctrl_alt_l = Keystroke::parse("ctrl-alt-l").unwrap();
+        let alt_left = Keystroke::parse("alt-left").unwrap();
+        let alt_backspace = Keystroke::parse("alt-backspace").unwrap();
+
+        for kitty in [1, 3, 8, 11, 31] {
+            let modes = Modes { kitty, flags: 0 };
+            for ev in [Event::Press, Event::Repeat, Event::Release] {
+                for ks in [&alt_l, &alt_shift_7, &alt_space] {
+                    assert_eq!(
+                        key_with_meta(ks, modes, ev, false),
+                        None,
+                        "option_as_meta=false must defer printable Alt key {:?} in kitty={kitty} ev={ev:?}",
+                        ks.key
+                    );
+                }
+            }
+            // Ctrl+Alt+key and non-printable Alt+key remain active when option_as_meta=false.
+            assert_eq!(
+                key_with_meta(&ctrl_alt_l, modes, Event::Press, false).as_deref(),
+                Some(b"\x1b[108;7u".as_slice())
+            );
+            assert_eq!(
+                key_with_meta(&alt_left, modes, Event::Press, false).as_deref(),
+                Some(b"\x1b[1;3D".as_slice())
+            );
+            assert_eq!(
+                key_with_meta(&alt_backspace, modes, Event::Press, false).as_deref(),
+                Some(b"\x1b[127;3u".as_slice())
+            );
+            // option_as_meta=true still sends Kitty CSI-u for Option+printable.
+            assert_eq!(
+                key_with_meta(&alt_l, modes, Event::Press, true).as_deref(),
+                Some(b"\x1b[108;3u".as_slice())
+            );
+            if kitty & 2 != 0 {
+                assert_eq!(
+                    key_with_meta(&alt_l, modes, Event::Release, true).as_deref(),
+                    Some(b"\x1b[108;3:3u".as_slice())
+                );
+            }
+        }
     }
 }

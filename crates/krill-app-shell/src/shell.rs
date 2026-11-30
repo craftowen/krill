@@ -2522,8 +2522,28 @@ impl Shell {
         if self.page_open() {
             self.close_settings(Some(&mut *window), cx);
         }
-        if self.jump.take().is_some() {
-            window.focus(&self.focus, cx);
+        if let Some((palette, _)) = &self.jump {
+            if palette.read(cx).mode() == jump::Mode::Jump {
+                self.jump = None;
+                if !self.page_open() {
+                    self.files.refocus = true;
+                }
+                window.focus(&self.focus, cx);
+                cx.notify();
+                return;
+            }
+            let palette = palette.clone();
+            palette.update(cx, |p, cx| {
+                p.set_mode(jump::Mode::Jump, cx);
+                p.input().update(cx, |input, cx| {
+                    input.set_placeholder(
+                        krill_app_core::i18n::catalog::jump::PLACEHOLDER.get(),
+                        window,
+                        cx,
+                    );
+                });
+                p.focus(window, cx);
+            });
             cx.notify();
             return;
         }
@@ -2679,8 +2699,31 @@ impl Shell {
     /// ⇧⌘P: 명령 팔레트(OWE-865). Jump와 같은 슬롯을 쓰되 액션부터 보여주고,
     /// 파일 빠른 열기가 열려 있으면 닫고 시작한다.
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.jump.take().is_some() {
-            window.focus(&self.focus, cx);
+        if self.page_open() {
+            self.close_settings(Some(&mut *window), cx);
+        }
+        if let Some((palette, _)) = &self.jump {
+            if palette.read(cx).mode() == jump::Mode::Commands {
+                self.jump = None;
+                if !self.page_open() {
+                    self.files.refocus = true;
+                }
+                window.focus(&self.focus, cx);
+                cx.notify();
+                return;
+            }
+            let palette = palette.clone();
+            palette.update(cx, |p, cx| {
+                p.set_mode(jump::Mode::Commands, cx);
+                p.input().update(cx, |input, cx| {
+                    input.set_placeholder(
+                        krill_app_core::i18n::catalog::jump::PLACEHOLDER_COMMANDS.get(),
+                        window,
+                        cx,
+                    );
+                });
+                p.focus(window, cx);
+            });
             cx.notify();
             return;
         }
@@ -2776,6 +2819,9 @@ impl Shell {
             jump::Event::Dismiss => {}
         }
         if refocus_shell {
+            if !self.page_open() {
+                self.files.refocus = true;
+            }
             window.focus(&self.focus, cx);
         }
         cx.notify();
@@ -2922,6 +2968,9 @@ impl Shell {
         }
         if let Some(settings) = self.settings().cloned() {
             settings.update(cx, |v, cx| v.focus_search(window, cx));
+            return;
+        }
+        if self.page_open() {
             return;
         }
         if self.diff.read(cx).has_center_diff() {
@@ -6546,6 +6595,31 @@ impl Shell {
             }
             return;
         }
+        if e.keystroke.key == "escape"
+            && !e.keystroke.modifiers.modified()
+            && !window.default_prevented()
+            && let Some(pane) = self
+                .layout
+                .focused()
+                .filter(|&p| self.is_pane_chat_view(p, cx))
+            && let Some(key) = self.chat_key(pane)
+        {
+            if self.dismiss_chat_selection_quote(&key, window, cx) {
+                cx.stop_propagation();
+            } else if self.dismiss_open_composer_popover(&key) {
+                cx.stop_propagation();
+                cx.notify();
+            } else if self.chat.finds.contains_key(&key) {
+                self.close_chat_find(&key, window, cx);
+                cx.stop_propagation();
+            } else if self.session_agent_state(&key.0, key.1, cx)
+                == krill_proto::control::AgentState::Working
+                && self.interrupt_chat_turn(&key, cx)
+            {
+                cx.stop_propagation();
+            }
+            return;
+        }
         // AltGr/dead-key text must reach the platform input handler, including
         // Kitty modes. Remember it so a later release cannot leak a Ctrl+Alt key.
         if e.prefer_character_input {
@@ -6610,10 +6684,14 @@ impl Shell {
             keys::tui::Event::Press
         };
         let meta = krill_app_core::settings::option_as_meta(cx);
-        let Some(bytes) =
-            keys::tui::key_with_policy(ks, modes, event, self.input_policy_for(pane, cx))
-                .or_else(|| keys::tui::meta(ks, meta))
-        else {
+        let Some(bytes) = keys::tui::key_with_policy_and_meta(
+            ks,
+            modes,
+            event,
+            self.input_policy_for(pane, cx),
+            meta,
+        )
+        .or_else(|| keys::tui::meta(ks, meta)) else {
             return; // 글자 키는 IME 확정 텍스트(replace_text_in_range)로 온다
         };
         let Some(l) = self.ensure_input_live(pane) else {
@@ -6671,7 +6749,10 @@ impl Shell {
         } else {
             &e.keystroke
         };
-        if let Some(pty) = keys::tui::key(ks, l.pane.modes(), keys::tui::Event::Release) {
+        let meta = krill_app_core::settings::option_as_meta(cx);
+        if let Some(pty) =
+            keys::tui::key_with_meta(ks, l.pane.modes(), keys::tui::Event::Release, meta)
+        {
             self.send_in_key(
                 &Output {
                     pty,
@@ -7577,22 +7658,36 @@ impl Shell {
         }
         if self.panel_collapsed {
             self.panel_collapsed = false;
+            self.layout.panel_collapsed = false;
             let visible = self.security.is_window_active();
             self.diff.update(cx, |d, cx| {
                 d.set_visible(visible, cx);
                 d.show_changes(window, cx);
             });
+            let _ = self
+                .layout
+                .set_panel_tab(krill_app_core::diff::PanelTab::Changes);
+            self.save();
             cx.notify();
             return;
         }
         if self.diff.read(cx).active_tab() == krill_app_core::diff::PanelTab::Changes {
             self.panel_collapsed = true;
+            self.layout.panel_collapsed = true;
+            self.save();
             self.diff.update(cx, |d, cx| d.set_visible(false, cx));
+            self.files.refocus = true;
             window.focus(&self.focus, cx);
         } else {
             self.diff.update(cx, |d, cx| {
                 d.show_changes(window, cx);
             });
+            if self
+                .layout
+                .set_panel_tab(krill_app_core::diff::PanelTab::Changes)
+            {
+                self.save();
+            }
         }
         cx.notify();
     }
@@ -7637,6 +7732,7 @@ impl Shell {
             self.layout.panel_collapsed = true;
             self.save();
             self.diff.update(cx, |d, cx| d.set_visible(false, cx));
+            self.files.refocus = true;
             window.focus(&self.focus, cx);
         } else {
             self.diff.update(cx, |d, cx| d.show_files(window, cx));
@@ -7654,14 +7750,13 @@ impl Shell {
         if self.has_dialog_or_viewer_overlay() {
             return;
         }
-        // A bot page or group page has no Search tab (Orca hides it there).
-        if !self.page_open() && (self.focused_bot().is_some() || self.focused_bot_group().is_some())
-        {
-            return;
-        }
         // OWE-860: 설정에서 ⌘⇧F를 누르면 설정을 닫고 작업공간 검색으로 전환한다.
         if self.page_open() {
             self.close_settings(Some(&mut *window), cx);
+        }
+        // A bot page or group page has no Search tab (Orca hides it there).
+        if self.focused_bot().is_some() || self.focused_bot_group().is_some() {
+            return;
         }
         if self.panel_collapsed {
             self.panel_collapsed = false;
@@ -8251,6 +8346,8 @@ impl Shell {
                     })
             })
             .when_some(renaming_pane.clone(), |d, input| {
+                let escape_capture_input = input.clone();
+                let escape_keydown_input = input.clone();
                 d.child(
                     div()
                         .id(("pane-rename-input", id.get()))
@@ -8258,6 +8355,31 @@ impl Shell {
                         .flex_none()
                         .w(px(140.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .capture_action(cx.listener(
+                            move |_, _: &gpui_component::input::Escape, window, cx| {
+                                let composing = escape_capture_input.update(cx, |s, cx| {
+                                    gpui::EntityInputHandler::marked_text_range(s, window, cx)
+                                        .is_some()
+                                });
+                                if composing {
+                                    window.prevent_default();
+                                }
+                            },
+                        ))
+                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                            if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                                let composing = escape_keydown_input.update(cx, |s, cx| {
+                                    gpui::EntityInputHandler::marked_text_range(s, window, cx)
+                                        .is_some()
+                                });
+                                if window.default_prevented() || composing {
+                                    return;
+                                }
+                                this.cancel_pane_rename(cx);
+                                this.focus.focus(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
                         .child(gpui_component::input::Input::new(&input).xsmall()),
                 )
             })
@@ -9685,7 +9807,7 @@ impl Render for Shell {
                 this.cycle_workspace_tab_matching(-1, Some(false), cx);
             }))
             .on_action(cx.listener(|this, _: &NextRecentTab, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if this.page_open() {
@@ -9694,7 +9816,7 @@ impl Render for Shell {
                 this.on_recent_tab(1, cx);
             }))
             .on_action(cx.listener(|this, _: &PrevRecentTab, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if this.page_open() {
@@ -10234,8 +10356,14 @@ impl Render for Shell {
             }))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 krill_app_core::star_nag::record_key_down(&e.keystroke.key, cx);
-                if !this.has_blocking_overlay()
-                    && !this.has_dialog_or_viewer_overlay()
+                if this.layout.mru_switching() && e.keystroke.key == "escape" {
+                    this.layout.cancel_mru();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if !this.has_workspace_focus_blocker(cx)
                     && this.handle_voice_shortcut(e, window, cx)
                 {
                     window.prevent_default();

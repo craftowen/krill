@@ -308,17 +308,18 @@ pub fn splice_mention_token(
     cursor_byte: usize,
     handle: &str,
 ) -> (String, usize) {
-    let clamped_at = at_pos.min(text.len());
-    let clamped_cursor = cursor_byte.clamp(clamped_at, text.len());
+    let clamped_at = text.floor_char_boundary(at_pos.min(text.len()));
+    let clamped_cursor = text.floor_char_boundary(cursor_byte.clamp(clamped_at, text.len()));
     let prefix = text.get(..clamped_at).unwrap_or_default();
     let suffix = text.get(clamped_cursor..).unwrap_or_default();
-    let sep = if suffix.starts_with(char::is_whitespace) {
-        ""
-    } else {
-        " "
-    };
+    let reuse_ws_len = suffix
+        .chars()
+        .next()
+        .filter(|&c| c.is_whitespace() && !matches!(c, '\n' | '\r'))
+        .map_or(0, char::len_utf8);
+    let sep = if reuse_ws_len > 0 { "" } else { " " };
     let inserted = format!("@{handle}{sep}");
-    let new_cursor = prefix.len() + inserted.len() + usize::from(sep.is_empty());
+    let new_cursor = prefix.len() + inserted.len() + reuse_ws_len;
     let next = format!("{prefix}{inserted}{suffix}");
     (
         next,
@@ -327,8 +328,8 @@ pub fn splice_mention_token(
 }
 
 fn byte_offset_to_position(text: &str, byte_offset: usize) -> gpui_component::input::Position {
-    let clamped = byte_offset.min(text.len());
-    let prefix = text.get(..clamped).unwrap_or(text);
+    let clamped = text.floor_char_boundary(byte_offset.min(text.len()));
+    let prefix = text.get(..clamped).unwrap_or_default();
     let line = u32::try_from(prefix.bytes().filter(|&b| b == b'\n').count()).unwrap_or(0);
     let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
     let col =
@@ -783,46 +784,7 @@ impl Shell {
         if matching.is_empty() {
             return;
         }
-        self.change(true, cx, |l| {
-            let prior_focused = l.focused();
-            let prior_tab_survivor = l.visible().into_iter().find(|p| !matching.contains(p));
-            let mut target_active_idx = l.active();
-            for pane in matching {
-                if let Some(tab_idx) = l.tab_of_pane(pane) {
-                    if l.tab_panes(tab_idx).len() <= 1 {
-                        l.close_tab(tab_idx);
-                        if tab_idx < target_active_idx {
-                            target_active_idx -= 1;
-                        } else if tab_idx == target_active_idx && !l.tabs().is_empty() {
-                            target_active_idx = target_active_idx.min(l.tabs().len() - 1);
-                        }
-                    } else {
-                        l.activate(tab_idx);
-                        let tab_prior_focus = l.focused();
-                        l.focus(pane);
-                        l.close_pane();
-                        if let Some(prev) = tab_prior_focus
-                            && prev != pane
-                            && l.tab_of_pane(prev) == Some(tab_idx)
-                        {
-                            l.focus(prev);
-                        }
-                    }
-                }
-            }
-            if let Some(pane) = prior_focused
-                && let Some(tab_idx) = l.tab_of_pane(pane)
-            {
-                l.activate(tab_idx);
-                l.focus(pane);
-            } else if let Some(pane) = prior_tab_survivor
-                && let Some(tab_idx) = l.tab_of_pane(pane)
-            {
-                l.activate(tab_idx);
-            } else if !l.tabs().is_empty() {
-                l.activate(target_active_idx.min(l.tabs().len() - 1));
-            }
-        });
+        self.close_matching_panes(matching, cx);
     }
 
     #[cfg(all(test, unix))]
@@ -1586,6 +1548,31 @@ impl Shell {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn sync_group_mention_cursor(&mut self, key: &GroupRoomKey, cx: &mut Context<Self>) {
+        let Some((draft, cursor)) = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(key)
+            .and_then(|r| r.composer.as_ref())
+            .map(|(inp, _)| {
+                let st = inp.read(cx);
+                (st.value().to_string(), st.cursor())
+            })
+        else {
+            return;
+        };
+        let members = self.group_members_for_key(key);
+        let active_at = mention_query_at_cursor(&draft, cursor, &members).map(|(at, _, _)| at);
+        if let Some(room) = self.bot_ui.group_chat.rooms.get_mut(key)
+            && room.mention_dismissed_at.is_some()
+            && room.mention_dismissed_at != active_at
+        {
+            room.mention_dismissed_at = None;
+        }
+        cx.notify();
     }
 
     fn active_group_mention(
@@ -3626,10 +3613,17 @@ impl Shell {
                 let at_pos = *at_pos;
                 let cursor_end = *cursor_end;
                 let selected_idx = mention_selected.min(candidates.len().saturating_sub(1));
+                let dismiss_key = key.clone();
                 let mut list = div()
                     .id("group-mention-menu")
                     .debug_selector(|| "group-mention-menu".into())
                     .occlude()
+                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                        if let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&dismiss_key) {
+                            room.mention_dismissed_at = Some(at_pos);
+                        }
+                        cx.notify();
+                    }))
                     .w_full()
                     .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
                     .max_h(px(220.))
@@ -3715,54 +3709,53 @@ impl Shell {
                         let name = bot.name.clone();
                         let av = self.bot_avatar(bot, 18., px(5.), p);
                         let mention_handle = format!("@{handle}");
+                        let bot_sel = format!("grp-mention-{}", bot.id.as_str());
                         list = list.child(
-                            Button::new(SharedString::from(format!(
-                                "grp-mention-{}",
-                                bot.id.as_str()
-                            )))
-                            .ghost()
-                            .xsmall()
-                            .w_full()
-                            .justify_start()
-                            .toggled(is_selected)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.apply_group_mention(
-                                    &k,
-                                    &inp,
-                                    at_pos..cursor_end,
-                                    &handle,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(av)
-                                            .child(div().min_w_0().truncate().child(name)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .max_w(px(140.))
-                                            .truncate()
-                                            .text_size(ui::TEXT_XS)
-                                            .text_color(p.muted_foreground)
-                                            .child(mention_handle),
-                                    ),
-                            ),
+                            Button::new(SharedString::from(bot_sel.clone()))
+                                .debug_selector(move || bot_sel.clone())
+                                .ghost()
+                                .xsmall()
+                                .w_full()
+                                .justify_start()
+                                .toggled(is_selected)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_group_mention(
+                                        &k,
+                                        &inp,
+                                        at_pos..cursor_end,
+                                        &handle,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(av)
+                                                .child(div().min_w_0().truncate().child(name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .max_w(px(140.))
+                                                .truncate()
+                                                .text_size(ui::TEXT_XS)
+                                                .text_color(p.muted_foreground)
+                                                .child(mention_handle),
+                                        ),
+                                ),
                         );
                     }
                 }
@@ -3881,6 +3874,40 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1p5()
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener({
+                    let sync_key = key.clone();
+                    move |_, _, window, cx| {
+                        let sync_key = sync_key.clone();
+                        let weak = cx.weak_entity();
+                        window.defer(cx, move |_, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.sync_group_mention_cursor(&sync_key, cx);
+                            })
+                            .ok();
+                        });
+                    }
+                }),
+            )
+            .on_key_up(cx.listener({
+                let sync_key = key.clone();
+                move |_, e: &gpui::KeyUpEvent, window, cx| {
+                    if matches!(
+                        e.keystroke.key.as_str(),
+                        "left" | "right" | "up" | "down" | "home" | "end"
+                    ) {
+                        let sync_key = sync_key.clone();
+                        let weak = cx.weak_entity();
+                        window.defer(cx, move |_, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.sync_group_mention_cursor(&sync_key, cx);
+                            })
+                            .ok();
+                        });
+                    }
+                }
+            }))
             .on_action(
                 cx.listener(|_, action: &gpui_component::input::Enter, _, cx| {
                     // Consume plain Enter so GPUI does not fall through to text-input `\n`,
@@ -3939,6 +3966,16 @@ impl Shell {
                             window.prevent_default();
                             cx.notify();
                         }
+                        "left" | "right" | "home" | "end" => {
+                            let sync_key = key_kbd.clone();
+                            let weak = cx.weak_entity();
+                            window.defer(cx, move |_, cx| {
+                                weak.update(cx, |this, cx| {
+                                    this.sync_group_mention_cursor(&sync_key, cx);
+                                })
+                                .ok();
+                            });
+                        }
                         _ => {}
                     }
                 } else if ev.keystroke.key == "escape" && active_run {
@@ -3946,6 +3983,18 @@ impl Shell {
                     this.stop_group_turn(key_kbd.clone(), None, cx);
                     cx.stop_propagation();
                     window.prevent_default();
+                } else if matches!(
+                    ev.keystroke.key.as_str(),
+                    "left" | "right" | "up" | "down" | "home" | "end"
+                ) {
+                    let sync_key = key_kbd.clone();
+                    let weak = cx.weak_entity();
+                    window.defer(cx, move |_, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.sync_group_mention_cursor(&sync_key, cx);
+                        })
+                        .ok();
+                    });
                 }
             }))
             .child(
@@ -4347,6 +4396,39 @@ mod tests {
         let (spliced, new_cursor) = splice_mention_token(draft, 4, cursor, "alice");
         assert_eq!(spliced, "hey @alice please check");
         assert_eq!(new_cursor, "hey @alice ".len());
+
+        // SHELL-5a: multi-byte horizontal whitespace (CJK ideographic space, NBSP) advances by
+        // `len_utf8()` on a valid UTF-8 boundary, while `\n` / `\r` is NOT reused as a separator.
+        let cjk = "@al\u{3000}안녕";
+        let (spliced_cjk, cur_cjk) = splice_mention_token(cjk, 0, "@al".len(), "alice");
+        assert_eq!(spliced_cjk, "@alice\u{3000}안녕");
+        assert!(spliced_cjk.is_char_boundary(cur_cjk));
+        assert_eq!(cur_cjk, "@alice\u{3000}".len());
+        assert_eq!(
+            byte_offset_to_position(&spliced_cjk, cur_cjk),
+            gpui_component::input::Position::new(0, 7)
+        );
+
+        let nbsp = "hi @al\u{00A0}there";
+        let (spliced_nbsp, cur_nbsp) = splice_mention_token(nbsp, 3, "hi @al".len(), "alice");
+        assert_eq!(spliced_nbsp, "hi @alice\u{00A0}there");
+        assert!(spliced_nbsp.is_char_boundary(cur_nbsp));
+        assert_eq!(cur_nbsp, "hi @alice\u{00A0}".len());
+
+        let newline = "@al\nsecond line";
+        let (spliced_nl, cur_nl) = splice_mention_token(newline, 0, "@al".len(), "alice");
+        assert_eq!(spliced_nl, "@alice \nsecond line");
+        assert_eq!(cur_nl, "@alice ".len());
+        assert_eq!(
+            byte_offset_to_position(&spliced_nl, cur_nl),
+            gpui_component::input::Position::new(0, 7)
+        );
+
+        // `byte_offset_to_position` floors mid-character byte offsets instead of jumping to end.
+        assert_eq!(
+            byte_offset_to_position("가나다", 1),
+            gpui_component::input::Position::new(0, 0)
+        );
 
         // BOT-28: spaced display name prefix matches `@Bob Ops`.
         let spaced = "ping @Bob O";

@@ -303,7 +303,7 @@ impl Shell {
                     .then(|| self.bot_for_pane(pane))
                     .flatten();
                 let is_bot_home = self.is_bot_home_pane(pane);
-                let unclosable = tab.pinned || is_bot_home;
+                let unclosable = self.role == WindowRole::Floating || tab.pinned || is_bot_home;
                 let display_label = if is_bot_home {
                     "Home".to_owned()
                 } else {
@@ -1084,11 +1084,34 @@ impl Shell {
     }
 
     pub(super) fn is_tab_unclosable(&self, index: usize) -> bool {
-        self.layout.is_tab_pinned(index) || self.is_bot_home_tab(index)
+        self.role == WindowRole::Floating
+            || self.layout.is_tab_pinned(index)
+            || self.is_bot_home_tab(index)
+    }
+
+    fn close_floating_window(cx: &mut Context<Self>) {
+        let target = cx.entity();
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                if let Some(floating) = handle.downcast::<super::popout::Floating>()
+                    && floating.read(cx).is_ok_and(|f| f.shell == target)
+                {
+                    floating
+                        .update(cx, |_, window, _| window.remove_window())
+                        .ok();
+                    break;
+                }
+            }
+        });
     }
 
     /// OWE-734: 탭 닫기 요청. 봇 홈 탭은 닫지 않고, 고정된 탭(`pinned`)이면 확인 모달을 띄우고, 아니면 바로 닫는다.
     pub(super) fn request_close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.role == WindowRole::Floating {
+            self.tab_context_menu = None;
+            Self::close_floating_window(cx);
+            return;
+        }
         let Some(tab) = self.layout.tabs().get(index) else {
             return;
         };
@@ -1164,6 +1187,10 @@ impl Shell {
 
     /// OWE-872: 탭을 실제로 닫는다(탭 세션 데몬 종료 포함).
     pub(super) fn do_close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.role == WindowRole::Floating {
+            Self::close_floating_window(cx);
+            return;
+        }
         if index >= self.layout.tabs().len() {
             return;
         }
@@ -1325,7 +1352,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.layout.pane_exists(pane) {
+        if !self.is_terminal_pane(pane)
+            || self.is_split_launcher(pane)
+            || self.is_pane_chat_view(pane, cx)
+        {
             return;
         }
         self.tab_rename = None;
@@ -1489,7 +1519,7 @@ impl Shell {
 
     /// OWE-734: `Ctrl+Tab` / `Ctrl+Shift+Tab`으로 최근 사용(MRU) 순서대로 탭을 순환한다.
     pub(super) fn on_recent_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.page_open() {
+        if self.page_open() || self.dashboard.is_some() {
             return;
         }
         self.tab_context_menu = None;
@@ -1507,30 +1537,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn recent_pane_workspace(&self, pane: PaneId, cx: &App) -> krill_hosts::ssh::HostPath {
-        let host = self.layout.host(pane);
-        let folder = self
-            .layout
-            .launch(pane)
-            .map(|launch| PathBuf::from(std::ffi::OsString::from_vec(launch.cwd.clone())))
-            .or_else(|| {
-                self.layout
-                    .session(pane)
-                    .and_then(|id| self.sidebar.read(cx).folder_on(host, id))
-                    .map(ToOwned::to_owned)
-            })
-            .unwrap_or_else(|| {
-                PathBuf::from(std::ffi::OsString::from_vec(self.launch_for(pane).cwd))
-            });
-        let folder = self
-            .sidebar
-            .read(cx)
-            .workspace_for_path_on(host, &folder)
-            .unwrap_or(folder);
-        krill_hosts::ssh::HostPath::new(host.clone(), folder)
+    fn recent_pane_workspace(&self, pane: PaneId, cx: &App) -> Option<krill_hosts::ssh::HostPath> {
+        self.pane_workspace(pane, cx)
+            .map(|w| krill_hosts::ssh::HostPath::new(w.host, w.folder))
     }
 
-    fn recent_panes(&self, cx: &App) -> Vec<PaneId> {
+    pub(super) fn recent_panes(&self, cx: &App) -> Vec<PaneId> {
         let workspace = self
             .tab_workspace(self.layout.active(), cx)
             .map(|workspace| krill_hosts::ssh::HostPath::new(workspace.host, workspace.folder));
@@ -1539,7 +1551,7 @@ impl Shell {
             .into_iter()
             .filter(|&pane| {
                 self.layout.mru_scope() == krill_app_core::layout::MruScope::AllWorkspaces
-                    || workspace.as_ref() == Some(&self.recent_pane_workspace(pane, cx))
+                    || (workspace.is_some() && workspace == self.recent_pane_workspace(pane, cx))
             })
             .collect()
     }
@@ -2408,8 +2420,7 @@ impl Shell {
                 } else {
                     self.pane_label(pane, cx)
                 };
-                if all {
-                    let workspace = self.recent_pane_workspace(pane, cx);
+                if all && let Some(workspace) = self.recent_pane_workspace(pane, cx) {
                     label = format!(
                         "{label} · {} · {}",
                         workspace.host,
@@ -2546,7 +2557,25 @@ impl Shell {
                     .children(rows),
             );
 
-        Some(ui::modal_backdrop(window.viewport_size(), card))
+        let backdrop = div()
+            .id("recent-tab-switcher-backdrop")
+            .debug_selector(|| "recent-tab-switcher-backdrop".into())
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.layout.cancel_mru();
+                    cx.notify();
+                }),
+            )
+            .child(card.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            }));
+
+        Some(ui::modal_backdrop(window.viewport_size(), backdrop))
     }
 }
 

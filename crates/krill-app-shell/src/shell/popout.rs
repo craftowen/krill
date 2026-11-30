@@ -251,6 +251,10 @@ impl Render for Floating {
                 window.remove_window();
                 cx.stop_propagation();
             })
+            .capture_action(|_: &super::CloseTab, window, cx| {
+                window.remove_window();
+                cx.stop_propagation();
+            })
             .child(self.shell.clone())
     }
 }

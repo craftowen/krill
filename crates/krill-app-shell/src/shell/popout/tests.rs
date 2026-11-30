@@ -2568,3 +2568,87 @@ fn provider_remote_tab_uses_inert_local_ghost_without_interactive_ids(cx: &mut T
         "UI-25: live local scroll viewport must not be prepainted when Remote tab is active"
     );
 }
+
+/// SHELL-9: Floating popout windows hide tab close buttons, close only the floating window on
+/// `CloseTab` / `request_close_tab` / `CloseWindow`, and never close the live daemon session.
+#[gpui::test]
+fn floating_window_close_tab_and_close_window_detach_without_closing_session(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        crate::app_host::init(cx);
+    });
+
+    let open_floating_window = |cx: &mut TestAppContext, sid: SessionId| {
+        let handle = cx.add_window(|window, cx| {
+            let shell = cx.new(|cx| {
+                let mut s = Shell::new(None, cx);
+                s.role = WindowRole::Floating;
+                let pane = s.layout.focused().unwrap();
+                s.layout.set_session(pane, sid);
+                s
+            });
+            let focus = shell.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+            Floating { shell }
+        });
+        let shell = handle.read_with(cx, |f, _| f.shell.clone()).unwrap();
+        cx.run_until_parked();
+        (handle, shell)
+    };
+
+    // 1. Tab close button is hidden and Shift+Cmd+W (`CloseTab`) closes floating window cleanly.
+    let (handle1, shell1) = open_floating_window(cx, SessionId(9101));
+    let any1: gpui::AnyWindowHandle = handle1.into();
+    {
+        let vcx = &mut VisualTestContext::from_window(any1, cx);
+        assert!(
+            vcx.debug_bounds("close-tab-0").is_none(),
+            "floating window must hide tab close button"
+        );
+        vcx.dispatch_action(super::super::CloseTab);
+        vcx.run_until_parked();
+    }
+    assert!(
+        cx.update(|cx| !cx.windows().contains(&any1)),
+        "CloseTab must remove the floating window"
+    );
+    shell1.read_with(cx, |s, _| {
+        assert!(
+            s.closed_sessions.is_empty(),
+            "closing floating window via CloseTab must not terminate live daemon sessions"
+        );
+    });
+
+    // 2. Direct `request_close_tab` / `do_close_tab` closes floating window without touching session.
+    let (handle2, shell2) = open_floating_window(cx, SessionId(9102));
+    let any2: gpui::AnyWindowHandle = handle2.into();
+    shell2.update(cx, |s, cx| s.request_close_tab(0, cx));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|cx| !cx.windows().contains(&any2)),
+        "request_close_tab on Floating shell must remove the floating window"
+    );
+    shell2.read_with(cx, |s, _| {
+        assert!(s.closed_sessions.is_empty());
+        assert_eq!(s.layout.tabs().len(), 1);
+    });
+
+    // 3. `File -> Close Window` (`app_host::CloseWindow`) closes the active floating window.
+    let (handle3, shell3) = open_floating_window(cx, SessionId(9103));
+    let any3: gpui::AnyWindowHandle = handle3.into();
+    {
+        let vcx = &mut VisualTestContext::from_window(any3, cx);
+        vcx.update_window(any3, |_, window, _| window.activate_window())
+            .unwrap();
+        vcx.dispatch_action(crate::app_host::CloseWindow);
+        vcx.run_until_parked();
+    }
+    assert!(
+        cx.update(|cx| !cx.windows().contains(&any3)),
+        "CloseWindow action must close the active Floating window"
+    );
+    shell3.read_with(cx, |s, _| {
+        assert!(s.closed_sessions.is_empty());
+    });
+}
