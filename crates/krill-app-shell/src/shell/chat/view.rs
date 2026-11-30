@@ -1850,8 +1850,9 @@ impl Shell {
             .when_some(approval_focus.clone(), |d, handle| {
                 let enter_req = request.clone();
                 let esc_req = request.clone();
+                let focus_handle = handle.clone();
                 d.track_focus(&handle).on_key_down(cx.listener(
-                    move |this, e: &gpui::KeyDownEvent, _, cx| {
+                    move |this, e: &gpui::KeyDownEvent, window, cx| {
                         // `#47222`: ignore held Enter or Space auto-repeat on prompt card buttons.
                         if e.is_held && matches!(e.keystroke.key.as_str(), "enter" | "space") {
                             cx.stop_propagation();
@@ -1861,7 +1862,7 @@ impl Shell {
                             return;
                         }
                         match e.keystroke.key.as_str() {
-                            "enter" => {
+                            "enter" if focus_handle.is_focused(window) => {
                                 this.approve_chat_permission(enter_req.clone(), true, cx);
                                 cx.stop_propagation();
                             }
@@ -5153,8 +5154,28 @@ impl Shell {
                         {
                             return;
                         }
+                        window.prevent_default();
                         cx.stop_propagation();
                         this.close_chat_find(&key, window, cx);
+                    }
+                }))
+                .on_key_down(cx.listener({
+                    let key = find_key.clone();
+                    let find_input = find.input.clone();
+                    move |this, e: &gpui::KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape"
+                            && !e.keystroke.modifiers.modified()
+                            && !window.default_prevented()
+                            && !krill_app_core::jump::entity_input_is_composing(
+                                &find_input,
+                                window,
+                                cx,
+                            )
+                        {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            this.close_chat_find(&key, window, cx);
+                        }
                     }
                 }))
                 .child(
@@ -5280,15 +5301,20 @@ impl Shell {
             .on_key_down(cx.listener({
                 let esc_key = key.clone();
                 move |this, e: &gpui::KeyDownEvent, window, cx| {
-                    if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
+                    if e.keystroke.key == "escape"
+                        && !e.keystroke.modifiers.modified()
+                        && !window.default_prevented()
+                    {
                         if this.dismiss_chat_selection_quote(&esc_key, window, cx) {
                             cx.stop_propagation();
                         } else if this.dismiss_open_composer_popover(&esc_key) {
                             cx.stop_propagation();
                             cx.notify();
-                        } else if !this.chat.finds.contains_key(&esc_key)
-                            && this.session_agent_state(&esc_key.0, esc_key.1, cx)
-                                == krill_proto::control::AgentState::Working
+                        } else if this.chat.finds.contains_key(&esc_key) {
+                            this.close_chat_find(&esc_key, window, cx);
+                            cx.stop_propagation();
+                        } else if this.session_agent_state(&esc_key.0, esc_key.1, cx)
+                            == krill_proto::control::AgentState::Working
                             && this.interrupt_chat_turn(&esc_key, cx)
                         {
                             cx.stop_propagation();

@@ -7820,3 +7820,483 @@ fn bot_chat_clear_handles_remote_clock_skew_and_failed_clear_rpc(cx: &mut TestAp
         );
     });
 }
+
+/// SHELL-1: Pressing Enter while a descendant button (Copy / Deny) inside a Permission card has
+/// focus must activate that button (never silently approve), while Enter on `approval_focus`
+/// itself still approves (`y\r`).
+#[gpui::test]
+fn permission_card_enter_on_deny_denies_while_enter_on_card_approves(cx: &mut TestAppContext) {
+    use krill_proto::screen::Cell;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    struct Memory(krill_app_core::sidebar::Snapshot);
+    impl krill_app_core::sidebar::Source for Memory {
+        fn fetch(&self) -> std::io::Result<krill_app_core::sidebar::Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let (shell, cx) = fixture(cx, "chat-shell1-permission-enter-deny", vec![]);
+    let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured = Arc::clone(&sent);
+    let key = local_key(SESSION);
+
+    shell.update(cx, |shell, cx| {
+        let pane = shell.layout.focused().unwrap();
+        attach_live_test_pane(shell, pane, SESSION, cx);
+        let sidebar = shell.sidebar.clone();
+        sidebar.update(cx, |sb, cx| {
+            sb.connect_source(
+                Arc::new(Memory(krill_app_core::sidebar::Snapshot {
+                    sessions: vec![krill_app_core::sidebar::Session {
+                        id: SESSION,
+                        status: krill_proto::control::AgentStatus {
+                            state: krill_proto::control::AgentState::Waiting,
+                            agent: "claude".into(),
+                            ..krill_proto::control::AgentStatus::UNKNOWN
+                        },
+                        worktree: None,
+                        cwd: None,
+                        account: None,
+                    }],
+                    trees: BTreeMap::new(),
+                })),
+                cx,
+            );
+        });
+        shell.chat.send_input = Some(Box::new(move |bytes| {
+            captured.lock().unwrap().push(bytes);
+            true
+        }));
+        shell.apply_chat_poll(
+            SESSION,
+            snapshot(vec![ChatItem {
+                kind: ChatItemKind::Permission,
+                tool_id: "perm-enter-1".into(),
+                text: "deploy production".into(),
+                ..Default::default()
+            }]),
+        );
+        let ops = vec![
+            krill_proto::screen::Op::Reset {
+                cols: 100,
+                lines: 4,
+            },
+            krill_proto::screen::Op::Line {
+                line: 0,
+                cells: "Allow deploy production? (y/n)"
+                    .chars()
+                    .map(|ch| Cell {
+                        ch,
+                        ..Default::default()
+                    })
+                    .collect(),
+            },
+        ];
+        for frame in krill_proto::screen::encode_update(
+            krill_proto::screen::Revision(1),
+            krill_proto::screen::Seq(0),
+            ops,
+        )
+        .unwrap()
+        {
+            let (kind, body) = krill_proto::ipc::read_frame(&mut frame.as_slice())
+                .unwrap()
+                .unwrap();
+            shell.on_frame(pane, kind, &body, cx);
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("chat-permission-deny").is_some());
+    // Focus the permission card handle (`approval_focus`), then Tab across Copy -> Approve -> Deny.
+    let approval_handle = shell.read_with(cx, |s, _| {
+        s.chat
+            .approval_focus
+            .iter()
+            .find(|((k, _), _)| k == &key)
+            .map(|(_, h)| h.clone())
+            .expect("permission card must register approval_focus")
+    });
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.focus(&approval_handle, cx);
+    });
+    cx.run_until_parked();
+
+    let press_enter = |cx: &mut VisualTestContext| {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    };
+
+    // Tab 1 lands on Copy button -> Enter must NOT approve (must only copy).
+    cx.update(gpui::Window::focus_next);
+    cx.run_until_parked();
+    cx.update(|window, _| {
+        assert!(
+            !approval_handle.is_focused(window),
+            "focus_next must advance focus from approval_focus onto a child button"
+        );
+    });
+    press_enter(cx);
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "Enter on Copy button inside Permission card must not approve tool call"
+    );
+
+    // Tab 2 -> Approve, Tab 3 -> Deny. Pressing Enter on Deny must send `n\r` (NOT `y\r`).
+    cx.update(gpui::Window::focus_next);
+    cx.run_until_parked();
+    cx.update(gpui::Window::focus_next);
+    cx.run_until_parked();
+    press_enter(cx);
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![b"n\r".to_vec()],
+        "Enter on focused Deny button must send n\\r, not y\\r"
+    );
+
+    // Second permission card: focusing `approval_focus` itself and pressing Enter still sends `y\r`.
+    sent.lock().unwrap().clear();
+    shell.update(cx, |shell, cx| {
+        shell.chat.prompt_tasks.remove(&key);
+        shell.apply_chat_poll(
+            SESSION,
+            snapshot(vec![
+                ChatItem {
+                    kind: ChatItemKind::Permission,
+                    tool_id: "perm-enter-1".into(),
+                    text: "deploy production".into(),
+                    ..Default::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Permission,
+                    tool_id: "perm-enter-2".into(),
+                    text: "deploy production".into(),
+                    ..Default::default()
+                },
+            ]),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let second_handle = shell.read_with(cx, |s, _| {
+        s.chat
+            .approval_focus
+            .iter()
+            .find(|((k, req_key), _)| k == &key && req_key.contains("perm-enter-2"))
+            .map(|(_, h)| h.clone())
+            .expect("second permission card must register approval_focus")
+    });
+    cx.update(|window, cx| window.focus(&second_handle, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![b"y\r".to_vec()],
+        "Enter directly on approval_focus must still send y\\r"
+    );
+}
+
+/// SHELL-3: Pressing Escape when the `@file`/`/slash` autocomplete popover is in empty ("No
+/// results") or loading state must dismiss the popover without interrupting a Working agent turn.
+#[gpui::test]
+fn escape_dismisses_empty_and_loading_autocomplete_without_interrupting_working_turn(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::{Arc, Mutex};
+
+    let (shell, cx) = fixture(cx, "chat-shell3-escape-empty-loading-ac", vec![]);
+    let key = local_key(SESSION);
+    let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured = Arc::clone(&sent);
+
+    set_phase2b_session_state(
+        &shell,
+        cx,
+        krill_proto::control::AgentState::Working,
+        SESSION.0,
+    );
+    cx.update(|window, cx| {
+        window.activate_window();
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            attach_live_test_pane(s, pane, SESSION, cx);
+            s.chat.send_input = Some(Box::new(move |bytes| {
+                captured.lock().unwrap().push(bytes);
+                true
+            }));
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                st.set_value("/zzzz_nonexistent", window, cx);
+            });
+            let ac = s.chat.autocomplete.entry(key.clone()).or_default();
+            ac.trigger = Some(super::catalog::AutocompleteTrigger {
+                kind: super::catalog::AutocompleteKind::Slash,
+                query: "zzzz_nonexistent".into(),
+                replace_range: 0..17,
+            });
+            ac.items.clear();
+            ac.loading = false;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-autocomplete-popover").is_some(),
+        "empty ('No results') autocomplete popover must render"
+    );
+
+    // 1. Escape closes empty autocomplete popover and does NOT interrupt Working turn.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-autocomplete-popover").is_none(),
+        "Escape must dismiss empty autocomplete popover"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "Escape on empty autocomplete popover must not interrupt working agent"
+    );
+
+    // 2. Loading autocomplete popover: Escape closes it without interrupting Working turn.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                st.set_value("@src", window, cx);
+            });
+            let ac = s.chat.autocomplete.entry(key.clone()).or_default();
+            ac.dismissed = None;
+            ac.trigger = Some(super::catalog::AutocompleteTrigger {
+                kind: super::catalog::AutocompleteKind::File,
+                query: "src".into(),
+                replace_range: 0..4,
+            });
+            ac.items.clear();
+            ac.loading = true;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-autocomplete-popover").is_some(),
+        "loading autocomplete popover must render"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-autocomplete-popover").is_none(),
+        "Escape must dismiss loading autocomplete popover"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "Escape on loading autocomplete popover must not interrupt working agent"
+    );
+
+    // 3. Subsequent Escape with no open popover interrupts the Working turn.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(*sent.lock().unwrap(), vec![b"\x1b".to_vec()]);
+}
+
+/// SHELL-4: Editing a recalled prompt resets `history_cursor` and preserves user edits across
+/// Up/Down, and pressing Up on line 2 of a recalled multiline prompt does not step history.
+#[gpui::test]
+fn prompt_history_resets_on_edit_and_respects_multiline_cursor_on_up(cx: &mut TestAppContext) {
+    let (shell, cx) = fixture(cx, "chat-shell4-prompt-history", vec![]);
+    let key = local_key(SESSION);
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |st, cx| st.focus(window, cx));
+            s.record_chat_prompt_history(&key, "line one\nline two");
+            s.record_chat_prompt_history(&key, "second prompt");
+
+            // (a) Recall newest prompt, then edit it via user text insertion (`InputEvent::Change`).
+            assert!(s.step_chat_prompt_history(&key, -1, window, cx));
+            assert_eq!(input.read(cx).value().as_ref(), "second prompt");
+            assert_eq!(s.chat.history_cursor.get(&key), Some(&1));
+
+            input.update(cx, |st, cx| {
+                st.set_cursor_position(gpui_component::input::Position::new(0, 13), window, cx);
+                gpui::EntityInputHandler::replace_text_in_range(st, None, " edited", window, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let input = s.chat.inputs[&key].0.clone();
+            assert_eq!(input.read(cx).value().as_ref(), "second prompt edited");
+            assert!(
+                !s.chat.history_cursor.contains_key(&key),
+                "editing a recalled prompt must reset history_cursor"
+            );
+            assert!(
+                !s.chat.history_saved_draft.contains_key(&key),
+                "editing a recalled prompt must clear history_saved_draft"
+            );
+            // Down must not wipe the edited draft.
+            assert!(!s.step_chat_prompt_history(&key, 1, window, cx));
+            assert_eq!(input.read(cx).value().as_ref(), "second prompt edited");
+
+            // Up saves the edited draft and Down restores it intact.
+            assert!(s.step_chat_prompt_history(&key, -1, window, cx));
+            assert_eq!(input.read(cx).value().as_ref(), "second prompt");
+            assert!(s.step_chat_prompt_history(&key, 1, window, cx));
+            assert_eq!(input.read(cx).value().as_ref(), "second prompt edited");
+
+            // (b) Step back to multiline prompt and move cursor to line 2: Up must NOT step history.
+            input.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+            s.chat.history_cursor.remove(&key);
+            s.chat.history_saved_draft.remove(&key);
+            assert!(s.step_chat_prompt_history(&key, -1, window, cx));
+            assert!(s.step_chat_prompt_history(&key, -1, window, cx));
+            assert_eq!(input.read(cx).value().as_ref(), "line one\nline two");
+            assert_eq!(s.chat.history_cursor.get(&key), Some(&0));
+
+            input.update(cx, |st, cx| {
+                st.set_cursor_position(gpui_component::input::Position::new(1, 3), window, cx);
+            });
+            assert!(
+                !s.step_chat_prompt_history(&key, -1, window, cx),
+                "pressing Up on line 2 of a recalled multiline prompt must not step history"
+            );
+            assert_eq!(input.read(cx).value().as_ref(), "line one\nline two");
+        });
+    });
+}
+
+/// SHELL-6: Escape from composer or find bar Prev/Next button closes `chat-find-bar` without
+/// interrupting a Working agent turn, and a second Escape interrupts the turn.
+#[gpui::test]
+fn chat_find_bar_escape_from_composer_and_find_button_closes_find_before_interrupting(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::{Arc, Mutex};
+
+    let (shell, cx) = fixture(
+        cx,
+        "chat-shell6-find-escape-working",
+        vec![ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "Alpha Needle Beta".into(),
+            ..Default::default()
+        }],
+    );
+    let key = local_key(SESSION);
+    let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured = Arc::clone(&sent);
+
+    set_phase2b_session_state(
+        &shell,
+        cx,
+        krill_proto::control::AgentState::Working,
+        SESSION.0,
+    );
+    shell.update(cx, |s, cx| {
+        let pane = s.layout.focused().unwrap();
+        attach_live_test_pane(s, pane, SESSION, cx);
+        s.chat.send_input = Some(Box::new(move |bytes| {
+            captured.lock().unwrap().push(bytes);
+            true
+        }));
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    // Case A: Find bar open, focus moved into composer -> 1st Escape closes find bar, 2nd interrupts.
+    cx.simulate_keystrokes("cmd-f");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-find-bar").is_some());
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |st, cx| st.focus(window, cx));
+        });
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-find-bar").is_none(),
+        "Escape from composer must dismiss open chat-find-bar"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "first Escape closing chat-find-bar must not interrupt Working agent"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![b"\x1b".to_vec()],
+        "second Escape after closing chat-find-bar must interrupt Working agent"
+    );
+
+    // Case B: Find bar open with a match, focus on `chat-find-prev` button -> 1st Escape closes find,
+    // 2nd Escape interrupts Working agent.
+    sent.lock().unwrap().clear();
+    shell.update(cx, |s, _| {
+        s.chat.stop_cooldown.remove(&key);
+    });
+    cx.simulate_keystrokes("cmd-f");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-find-bar").is_some());
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let find = &s.chat.finds[&key];
+            find.input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                gpui::EntityInputHandler::replace_text_in_range(st, None, "Needle", window, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    // Advance focus from find input onto `chat-find-prev` button.
+    cx.update(gpui::Window::focus_next);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let find_input = shell.read(cx).chat.finds[&key].input.clone();
+        assert!(
+            !find_input.read(cx).focus_handle(cx).is_focused(window),
+            "focus must have moved off chat-find input onto chat-find-prev button"
+        );
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-find-bar").is_none(),
+        "Escape while chat-find-prev button has focus must close chat-find-bar"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "closing chat-find-bar from find button must not interrupt Working agent"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![b"\x1b".to_vec()],
+        "second Escape after closing chat-find-bar from find button must interrupt Working agent"
+    );
+}

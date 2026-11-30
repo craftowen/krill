@@ -510,14 +510,19 @@ pub(super) fn init(cx: &mut App) {
         );
     });
     cx.on_action(|_: &CloseWindow, cx| {
-        if let Some(window) = cx
-            .active_window()
-            .and_then(|window| window.downcast::<shell::Shell>())
-        {
-            // 액션 전달 중에는 현재 창이 빌려져 있으므로 전달이 끝난 뒤 닫는다.
-            cx.defer(move |cx| {
-                window.update(cx, shell::Shell::request_close).ok();
-            });
+        if let Some(window) = cx.active_window() {
+            if let Some(shell) = window.downcast::<shell::Shell>() {
+                // 액션 전달 중에는 현재 창이 빌려져 있으므로 전달이 끝난 뒤 닫는다.
+                cx.defer(move |cx| {
+                    shell.update(cx, shell::Shell::request_close).ok();
+                });
+            } else if let Some(floating) = window.downcast::<shell::popout::Floating>() {
+                cx.defer(move |cx| {
+                    floating
+                        .update(cx, |_, window, _| window.remove_window())
+                        .ok();
+                });
+            }
         }
     });
     krill_app_core::settings::init_actions(cx);

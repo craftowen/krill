@@ -838,16 +838,55 @@ impl Shell {
         if matching.is_empty() {
             return;
         }
+        self.close_matching_panes(matching, cx);
+    }
+
+    pub(super) fn close_matching_panes(
+        &mut self,
+        matching: Vec<krill_app_core::layout::PaneId>,
+        cx: &mut Context<Self>,
+    ) {
+        if matching.is_empty() {
+            return;
+        }
         self.change(true, cx, |l| {
+            let prior_focused = l.focused();
+            let prior_tab_survivor = l.visible().into_iter().find(|p| !matching.contains(p));
+            let mut target_active_idx = l.active();
             for pane in matching {
                 if let Some(tab_idx) = l.tab_of_pane(pane) {
                     if l.tab_panes(tab_idx).len() <= 1 {
                         l.close_tab(tab_idx);
+                        if tab_idx < target_active_idx {
+                            target_active_idx -= 1;
+                        } else if tab_idx == target_active_idx && !l.tabs().is_empty() {
+                            target_active_idx = target_active_idx.min(l.tabs().len() - 1);
+                        }
                     } else {
+                        l.activate(tab_idx);
+                        let tab_prior_focus = l.focused();
                         l.focus(pane);
                         l.close_pane();
+                        if let Some(prev) = tab_prior_focus
+                            && prev != pane
+                            && l.tab_of_pane(prev) == Some(tab_idx)
+                        {
+                            l.focus(prev);
+                        }
                     }
                 }
+            }
+            if let Some(pane) = prior_focused
+                && let Some(tab_idx) = l.tab_of_pane(pane)
+            {
+                l.activate(tab_idx);
+                l.focus(pane);
+            } else if let Some(pane) = prior_tab_survivor
+                && let Some(tab_idx) = l.tab_of_pane(pane)
+            {
+                l.activate(tab_idx);
+            } else if !l.tabs().is_empty() {
+                l.activate(target_active_idx.min(l.tabs().len() - 1));
             }
         });
     }

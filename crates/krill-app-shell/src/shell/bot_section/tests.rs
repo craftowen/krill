@@ -3446,3 +3446,222 @@ fn bot_sidebar_filter_selects_by_host_and_bot_id_and_persists(cx: &mut gpui::Tes
         assert!(v.contains_bot(remote_host.as_key(), shared_id.as_str()));
     });
 }
+
+/// SHELL-2: Deleting a bot that has a split pane in a background tab must close only the bot pane
+/// without touching the user's unrelated active tab/pane.
+#[gpui::test]
+fn close_panes_for_bot_closes_background_split_without_touching_active_tab(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::hosts::HostId;
+    use krill_app_core::layout::Axis;
+    use std::collections::HashSet;
+
+    let (view, cx) = open(cx, state_path("bot-shell2-close-panes-bot"));
+    let (p_bot, p_sibling, p_active) = view.update(cx, |s, cx| {
+        // Tab 0 (background): split [bot_pane, sibling_pane].
+        let p_bot = s.layout.focused().unwrap();
+        s.layout.set_session(p_bot, SessionId(101));
+        s.layout.split(Axis::Horizontal);
+        let p_sibling = s.layout.focused().unwrap();
+        s.layout.set_session(p_sibling, SessionId(102));
+
+        // Tab 1 (active): [unrelated_pane].
+        s.layout.new_tab();
+        let p_active = s.layout.focused().unwrap();
+        s.layout.set_session(p_active, SessionId(103));
+        assert_eq!(s.layout.active(), 1);
+
+        let sessions: HashSet<SessionId> = [SessionId(101)].into_iter().collect();
+        s.close_panes_for_bot(&HostId::Local, &sessions, cx);
+        (p_bot, p_sibling, p_active)
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.layout.active(),
+            1,
+            "active unrelated tab must stay active"
+        );
+        assert_eq!(
+            s.layout.focused(),
+            Some(p_active),
+            "unrelated active pane must stay focused"
+        );
+        assert!(s.layout.pane_exists(p_active));
+        assert!(
+            s.layout.pane_exists(p_sibling),
+            "sibling pane in background tab must stay open"
+        );
+        assert!(
+            !s.layout.pane_exists(p_bot),
+            "deleted bot's split pane in background tab must be closed"
+        );
+    });
+}
+
+/// SHELL-5b: Group chat `@mention` menu syncs on arrow-key cursor movement into/out of `@al`,
+/// applies cleanly when clicking a mention row, and dismisses when clicking outside.
+#[gpui::test]
+fn group_mention_menu_syncs_on_cursor_arrows_and_dismisses_on_outside_click(
+    cx: &mut TestAppContext,
+) {
+    use crate::shell::bot_group_chat::{GroupRoomKey, RoomState};
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupReplyAudience, BotGroupRoomView, BotGroupSummary, BotRpcResponse,
+    };
+
+    let (view, cx) = open(cx, state_path("bot-shell5b-mention-cursor-sync"));
+    let grp = BotGroupChat {
+        id: "grp-mention".into(),
+        name: "Mention Crew".into(),
+        bot_ids: vec![BotId::new("alice").unwrap(), BotId::new("bob").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let room_view = BotGroupRoomView {
+        group: grp.clone(),
+        reply_audience: BotGroupReplyAudience::All,
+        threads: Vec::new(),
+        active_thread_id: None,
+        messages: Vec::new(),
+        has_earlier: false,
+        active_turns: Vec::new(),
+    };
+    let rv_clone = room_view.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall =
+        Arc::new(move |_| Ok(BotRpcResponse::GroupRoom(rv_clone.clone())));
+    let room_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: None,
+    };
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc.clone());
+            s.apply_sidebar_state(
+                0,
+                vec![
+                    bot("alice", "Alice", "", vec![chat("alice", 51, "")]),
+                    bot("bob", "Bob", "", vec![chat("bob", 52, "")]),
+                ],
+                vec![BotGroupSummary {
+                    group: grp.clone(),
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                }],
+                cx,
+            );
+            s.bot_ui.group_chat.rooms.insert(
+                room_key.clone(),
+                RoomState {
+                    room: Some(room_view),
+                    last_poll_ms: 1,
+                    ..RoomState::default()
+                },
+            );
+            s.open_bot_group(&grp.id, None, Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Put "@al tail" in the composer with cursor at end ("tail") — menu must be closed.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.group_chat.rooms[&room_key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                st.set_value("@al tail", window, cx);
+                st.set_cursor_position(gpui_component::input::Position::new(0, 8), window, cx);
+            });
+            s.bot_ui.group_chat.rooms.get_mut(&room_key).unwrap().draft = "@al tail".into();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("group-mention-menu").is_none(),
+        "cursor at end of 'tail' must not show mention menu"
+    );
+
+    let press_key = |cx: &mut VisualTestContext, key: &str| {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    };
+
+    // Move left 5 times ("t","a","i","l"," ") back onto "@al" -> menu opens via arrow key sync.
+    for _ in 0..5 {
+        press_key(cx, "left");
+    }
+    assert!(
+        cx.debug_bounds("group-mention-menu").is_some(),
+        "arrowing back into '@al' must open group-mention-menu"
+    );
+
+    // Clicking outside (`bot-group-empty-state`) dismisses the menu cleanly via `on_mouse_down_out`.
+    let outside = cx
+        .debug_bounds("bot-group-empty-state")
+        .expect("bot-group-empty-state must render");
+    cx.simulate_click(outside.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("group-mention-menu").is_none(),
+        "clicking outside must dismiss group-mention-menu"
+    );
+
+    // Refocus composer, arrow right off `@al` (clears stale mention_dismissed_at) then left back in.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.group_chat.rooms[&room_key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            input.update(cx, |st, cx| st.focus(window, cx));
+        });
+    });
+    cx.run_until_parked();
+    press_key(cx, "right");
+    press_key(cx, "left");
+    assert!(
+        cx.debug_bounds("group-mention-menu").is_some(),
+        "moving off and back onto '@al' must clear stale dismissal and reopen menu"
+    );
+
+    // Clicking a mention row button inside the menu must apply cleanly before blur dismisses it.
+    let row = cx
+        .debug_bounds("grp-mention-alice")
+        .expect("alice mention row must render");
+    cx.simulate_click(row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        let draft = s.bot_ui.group_chat.rooms[&room_key]
+            .composer
+            .as_ref()
+            .unwrap()
+            .0
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(draft, "@alice tail");
+    });
+    assert!(cx.debug_bounds("group-mention-menu").is_none());
+}

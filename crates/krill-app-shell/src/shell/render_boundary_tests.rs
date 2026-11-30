@@ -1568,3 +1568,120 @@ fn no_direct_focus_or_blur_listeners_outside_deferred_helpers() {
         violations.join("\n")
     );
 }
+
+/// SHELL-7: Inline pane rename cancels on Escape (without committing on blur), respects IME
+/// preedit on the first Escape, and is a no-op on file/chat/split-launcher panes.
+#[gpui::test]
+fn pane_rename_escape_cancels_respects_ime_and_rejects_non_terminal_panes(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-pane-rename-escape"));
+    cx.update(|window, _| window.activate_window());
+    let (ours_a, _theirs_a) = UnixStream::pair().unwrap();
+    let (ours_b, _theirs_b) = UnixStream::pair().unwrap();
+    let pane_a = layout_of(&view, cx).active_tab().focused;
+
+    let pane_b = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.attach_test(pane_a, SessionId(761), ours_a, cx);
+            s.layout.set_session(pane_a, SessionId(761));
+            s.change(true, cx, |l| {
+                l.split(Axis::Horizontal);
+            });
+            let pane_b = s.layout.focused().unwrap();
+            s.attach_test(pane_b, SessionId(762), ours_b, cx);
+            s.layout.set_session(pane_b, SessionId(762));
+            s.layout.set_pane_title(pane_b, Some("Orig"));
+            pane_b
+        })
+    });
+    cx.run_until_parked();
+
+    // 1. Open inline pane rename, edit text, start IME preedit: first Escape must NOT cancel.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.begin_pane_rename(pane_b, window, cx);
+            let rename = s.pane_rename.as_ref().expect("terminal pane opens rename");
+            rename.input.update(cx, |input, cx| {
+                input.set_value("Temp", window, cx);
+                gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                    input, None, "한", None, window, cx,
+                );
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pane-rename-input").is_some());
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            s.pane_rename.is_some(),
+            "first Escape during IME preedit must keep pane-rename-input open"
+        );
+    });
+
+    // Clear preedit and press Escape: must cancel without saving and restore workspace focus.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            if let Some(rename) = &s.pane_rename {
+                rename.input.update(cx, |input, cx| {
+                    gpui::EntityInputHandler::unmark_text(input, window, cx);
+                });
+            }
+        });
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.pane_rename.is_none(),
+            "Escape must cancel inline pane rename"
+        );
+        assert_eq!(
+            s.layout.pane_title(pane_b),
+            Some("Orig"),
+            "cancelled inline pane rename must not commit on blur"
+        );
+        assert!(
+            s.focus.is_focused(window),
+            "Escape cancel must restore Shell workspace focus"
+        );
+    });
+    assert!(cx.debug_bounds("pane-rename-input").is_none());
+
+    // 2. No-op on file pane, chat view pane, and split-launcher pane.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            // (a) Chat view pane
+            s.layout.set_chat_view(pane_b, true);
+            assert!(s.is_pane_chat_view(pane_b, cx));
+            s.begin_pane_rename(pane_b, window, cx);
+            assert!(
+                s.pane_rename.is_none(),
+                "begin_pane_rename must be a no-op on chat view panes"
+            );
+
+            // (b) File pane
+            let file_pane = s
+                .layout
+                .open_file(std::path::PathBuf::from("/tmp/readme.md"));
+            s.begin_pane_rename(file_pane, window, cx);
+            assert!(
+                s.pane_rename.is_none(),
+                "begin_pane_rename must be a no-op on file panes"
+            );
+
+            // (c) Split-launcher pane
+            s.layout.new_tab();
+            let launcher_pane = s.layout.focused().unwrap();
+            s.register_split_launcher(launcher_pane, None, None);
+            assert!(s.is_split_launcher(launcher_pane));
+            s.begin_pane_rename(launcher_pane, window, cx);
+            assert!(
+                s.pane_rename.is_none(),
+                "begin_pane_rename must be a no-op on split-launcher panes"
+            );
+        });
+    });
+}

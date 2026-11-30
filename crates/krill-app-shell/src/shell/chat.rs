@@ -4858,6 +4858,8 @@ impl Shell {
                         this.chat.prompt_review.remove(&focus_key);
                         this.chat.prompt_failed.remove(&focus_key);
                         this.chat.multiline_blocked.remove(&focus_key);
+                        this.chat.history_cursor.remove(&focus_key);
+                        this.chat.history_saved_draft.remove(&focus_key);
                         // CHAT-27: if the user clears an abandoned queued edit, release `editing_queued`
                         // so `/btw` side-chat pill works again.
                         if this.chat.editing_queued.contains(&focus_key)
@@ -6231,7 +6233,7 @@ impl Shell {
 
         let next_text = if delta < 0 {
             let current = self.chat.history_cursor.get(key).copied();
-            if current.is_none() && !value.is_empty() && !on_first_line {
+            if !value.is_empty() && !on_first_line {
                 return false;
             }
             if current.is_none() {
@@ -6429,7 +6431,7 @@ impl Shell {
             .chat
             .autocomplete
             .get(key)
-            .is_some_and(catalog::AutocompleteState::is_open)
+            .is_some_and(catalog::AutocompleteState::should_render_popover)
         {
             if let Some(ac) = self.chat.autocomplete.get_mut(key) {
                 ac.dismiss_current();
@@ -8254,7 +8256,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.chat.finds.remove(key).is_some() {
-            window.focus(&self.focus, cx);
+            let composer_focused = self.chat.inputs.get(key).is_some_and(|(input, _)| {
+                gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(window)
+            });
+            if !composer_focused {
+                window.focus(&self.focus, cx);
+            }
             cx.notify();
         }
     }
