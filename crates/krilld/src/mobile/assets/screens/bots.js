@@ -1,4 +1,4 @@
-// Krill Bots mobile screens: #/bots, #/bots/:id, and #/up-next (safe DOM helpers only).
+// Krill Bots mobile screens: #/bots and #/bots/:id (safe DOM helpers only).
 (() => {
 const M = (globalThis.KrillMobile ||= {});
 M.screens ||= {};
@@ -182,7 +182,7 @@ const withWaitingCap = (ctx, hostId, req) =>
 hostSupportsItemWaiting(ctx, hostId)
 ? { ...req, capabilities: [BOTS_ITEM_WAITING_CAPABILITY] }
 : req;
-// Credential-scoped SWR cache + bounded localStorage cold-boot seed for #/bots, #/bots/:id, and #/up-next.
+// Credential-scoped SWR cache + bounded localStorage cold-boot seed for #/bots and #/bots/:id.
 const BOTS_SEED_PREFIX = "krill-mobile-bots-seed-v1:";
 const BOTS_SEED_TTL_MS = 24 * 60 * 60 * 1000;
 const BOTS_SEED_MAX_AVATAR_B64 = 180 * 1024;
@@ -311,7 +311,6 @@ persistable: Boolean(realScope),
 seeded: false,
 hub: null,
 details: new Map(),
-todos: new Map(),
 avatars: new Map(),
 avatarInFlight: new Set(),
 activeSessions: new Map(),
@@ -324,7 +323,6 @@ return bucket;
 function invalidateBotsCache(ctx, hostId, botId) {
 const bucket = botsCacheBucket(ctx, hostId);
 if (bucket.hub) bucket.hub.etag = null;
-for (const td of bucket.todos.values()) td.etag = null;
 for (const [k, d] of bucket.details.entries()) {
 if (!botId || k.startsWith(`${botId}:`)) d.etag = null;
 }
@@ -817,294 +815,6 @@ const bWork = liveWork.has(`${b._hostId ?? ""}:${b.id}`) ? 0 : 1;
 if (aWork !== bWork) return aWork - bWork;
 return Number(!!a.paused) - Number(!!b.paused);
 });
-}
-/** C: Top horizontal avatar quick-switch rail (all bots + groups + + New Bot). */
-function renderBotRail(ctx, t, opts) {
-const { el, button } = ctx;
-const { bots, groups, items, botSessions, avatars, activeBotId, activeGroupId, activeGroupHost, ready, onPickBot, onPickGroup, onNewBot } = opts;
-if (!bots.length && !groups.length) return null;
-const now = Date.now();
-const nav = el("nav", undefined, "bot-rail");
-nav.setAttribute("aria-label", t("Quick switch"));
-const scroller = el("div", undefined, "bot-rail-scroll");
-const sorted = sortBotsForDisplay(bots, items, botSessions);
-for (const bot of sorted) {
-const needs = items.filter(
-(i) => i.owner_bot_id === bot.id && (i._hostId ?? null) === (bot._hostId ?? null) && i.status === "needs_you" && !isActivelySnoozed(i, now),
-).length;
-const working = (botSessions || []).some(
-(s) => s.bot_id === bot.id && (s._hostId ?? null) === (bot._hostId ?? null) && s.live && s.working,
-);
-const tone = bot.paused ? "unknown" : needs > 0 ? "waiting" : working ? "working" : "connected";
-const isActive = !activeGroupId && activeBotId === bot.id;
-const avKey = bot._hostId ? `${bot._hostId}:${bot.id}` : bot.id;
-const itemBtn = button(
-"",
-() => onPickBot(bot),
-`bot-rail-item${isActive ? " active" : ""}${needs > 0 ? " needs" : ""}`,
-);
-itemBtn.dataset.botRailId = bot.id;
-itemBtn.setAttribute("aria-label", needs > 0 ? `${bot.name} (${t("{0} needs you", needs)})` : bot.name);
-if (isActive) itemBtn.setAttribute("aria-current", "true");
-const ring = el("span", undefined, "bot-rail-ring");
-ring.append(renderAvatar(el, bot, avatars.get(avKey)));
-ring.append(el("span", undefined, `bot-rail-dot ${tone}`));
-if (needs > 0) ring.append(el("span", needs > 99 ? "99+" : String(needs), "bot-rail-badge"));
-itemBtn.append(ring, el("span", bot.name, "bot-rail-name"));
-scroller.append(itemBtn);
-}
-for (const g of groups || []) {
-const isActive = activeGroupId === g.id && (activeGroupHost === undefined || (activeGroupHost ?? null) === (g._hostId ?? null));
-const gBtn = button(
-"",
-() => onPickGroup(g),
-`bot-rail-item is-group${isActive ? " active" : ""}`,
-);
-gBtn.dataset.groupRailId = g.id;
-gBtn.setAttribute("aria-label", g.name);
-if (isActive) gBtn.setAttribute("aria-current", "true");
-const ring = el("span", undefined, "bot-rail-ring");
-const av = el("span", undefined, "bot-avatar bot-group-avatar");
-av.append(ctx.icon("chat"));
-ring.append(av);
-gBtn.append(ring, el("span", g.name, "bot-rail-name"));
-scroller.append(gBtn);
-}
-if (onNewBot) {
-const addBtn = button("", onNewBot, "bot-rail-item is-add");
-addBtn.setAttribute("aria-label", t("New Bot"));
-addBtn.disabled = !ready();
-const ring = el("span", undefined, "bot-rail-ring");
-const av = el("span", undefined, "bot-avatar bot-add-avatar");
-av.append(ctx.icon("plus"));
-ring.append(av);
-addBtn.append(ring, el("span", t("New Bot"), "bot-rail-name"));
-scroller.append(addBtn);
-}
-nav.append(scroller);
-return nav;
-}
-/** D: One-tap Needs You decision card deck (auto-collapses to null when 0 urgent items). */
-function renderDecisionDeck(ctx, t, opts) {
-const { el, button } = ctx;
-const { cards, bots, ready, deckIndex, onNext, onReload, onOpenBot, compact } = opts;
-if (!cards.length) return null;
-const idx = ((deckIndex % cards.length) + cards.length) % cards.length;
-const cur = cards[idx];
-const deck = el("section", undefined, `bot-decision-deck${compact ? " compact" : ""}`);
-const card = el(
-"article",
-undefined,
-`bot-decision-card ${cur.kind === "schedule_error" ? "blocked bot-automation-run-row" : "waiting"}`,
-);
-card.dataset.decisionKind = cur.kind;
-const head = el("div", undefined, "bot-decision-card-head");
-const kindLabel =
-cur.kind === "access"
-? t("Access request")
-: cur.kind === "gate"
-? t("Approval requested")
-: cur.kind === "schedule_error"
-? t("Failed automation")
-: t("Needs attention");
-const pill = el("span", `${kindLabel} ${idx + 1}/${cards.length}`, `bot-status-pill ${cur.kind === "schedule_error" ? "blocked" : "waiting"}`);
-head.append(pill);
-if (cur.botId && onOpenBot) {
-head.append(
-button(botDisplayName(bots, cur.botId), () => onOpenBot(cur.botId, cur.hostId), "text-button bot-owner-chip"),
-);
-} else if (cur.hostName) {
-head.append(el("span", cur.hostName, "device-badge"));
-}
-card.append(head);
-card.append(el("strong", cur.title, "bot-decision-card-title"));
-if (cur.subtitle) {
-card.append(
-el("p", cur.subtitle, cur.kind === "schedule_error" ? "account-error bot-decision-card-sub" : "muted bot-decision-card-sub"),
-);
-}
-const actions = el("div", undefined, "bot-decision-card-actions");
-let cardBusy = false;
-const cardActionButtons = [];
-const setCardBusy = (v) => {
-cardBusy = v;
-for (const b of cardActionButtons) b.disabled = v || !ready();
-};
-const runCardAction = async (fn) => {
-if (cardBusy || !ready()) return;
-setCardBusy(true);
-try {
-await fn();
-} finally {
-setCardBusy(false);
-}
-};
-const finishMutation = async (hostId, toastMsg) => {
-if (toastMsg) ctx.toast?.(toastMsg);
-await refreshHost(ctx, hostId).catch(() => {});
-ctx.syncTabBar?.();
-await onReload();
-};
-if (cur.kind === "item") {
-const latest = waitingQuestion(cur.item);
-if (latest && latest.openIndices.length) {
-const dIdx = latest.openIndices[0];
-const firstDec = latest.decisions[dIdx];
-if (firstDec.question && firstDec.question !== cur.title) {
-card.append(el("p", firstDec.question, "bot-decision-q"));
-}
-const optsList = Array.isArray(firstDec.options) ? firstDec.options : [];
-if (!firstDec.multi && optsList.length > 0) {
-optsList.forEach((opt, optIdx) => {
-const isRec = firstDec.recommended === optIdx;
-const btn = button(
-"",
-() =>
-runCardAction(async () => {
-const multiQ = latest.decisions.length > 1;
-await rpcHost(ctx, cur.hostId, {
-action: "bots.item.answer",
-item_id: cur.item.uid,
-option_index: optIdx,
-decision_id: `${latest.event.id}:${dIdx}`,
-answer_text: multiQ ? `${questionLine(firstDec.question)} → ${opt}` : opt,
-});
-await finishMutation(cur.hostId, t("Answer sent"));
-}),
-`${isRec ? "primary" : "secondary"} small bot-opt-btn`,
-);
-btn.setAttribute("aria-label", opt);
-btn.append(el("span", opt));
-if (isRec) btn.append(el("span", t("Recommended"), "bot-rec-badge"));
-btn.disabled = !ready();
-cardActionButtons.push(btn);
-actions.append(btn);
-});
-} else {
-if (firstDec.multi) head.append(el("span", t("Multi-select"), "bot-status-pill"));
-const answerBtn = button(
-t("Answer question"),
-() => {
-if (opts.onOpenItem) {
-opts.onOpenItem(cur);
-return;
-}
-openItemDetailSheet(ctx, t, {
-item: cur.item,
-bots,
-multiHost: Boolean(cur.hostName),
-ready,
-onReload,
-draftKey: `bot-item:${cur.hostId ? `${cur.hostId}:${cur.item.uid}` : cur.item.uid}`,
-});
-},
-"primary small",
-);
-answerBtn.disabled = !ready();
-cardActionButtons.push(answerBtn);
-actions.append(answerBtn);
-}
-} else {
-const ctxNote = latestBotContext(cur.item);
-if (ctxNote && ctxNote.text !== cur.subtitle) {
-card.append(el("p", ctxNote.text, "muted bot-decision-card-sub"));
-}
-const doneBtn = button(
-t("Done"),
-() =>
-runCardAction(async () => {
-await rpcHost(ctx, cur.hostId, {
-action: "bots.item.update",
-item_id: cur.item.uid,
-status: "done",
-});
-await finishMutation(cur.hostId, t("Done"));
-}),
-"primary small",
-);
-const snoozeBtn = button(
-t("Snooze 4h"),
-() =>
-runCardAction(async () => {
-await rpcHost(ctx, cur.hostId, {
-action: "bots.item.update",
-item_id: cur.item.uid,
-snoozed_until_ms: { set: Date.now() + 4 * 3600 * 1000 },
-});
-await finishMutation(cur.hostId, t("Snooze 4h"));
-}),
-"secondary small",
-);
-doneBtn.disabled = snoozeBtn.disabled = !ready();
-cardActionButtons.push(doneBtn, snoozeBtn);
-actions.append(doneBtn, snoozeBtn);
-}
-} else if (cur.kind === "access") {
-const approveBtn = button(
-t("Approve"),
-() =>
-runCardAction(async () => {
-await rpcHost(ctx, cur.hostId, { action: "bots.access.decide", token: cur.request.token, approve: true });
-await finishMutation(cur.hostId, t("Access approved"));
-}),
-"primary small",
-);
-const denyBtn = button(
-t("Deny"),
-() =>
-runCardAction(async () => {
-await rpcHost(ctx, cur.hostId, { action: "bots.access.decide", token: cur.request.token, approve: false });
-await finishMutation(cur.hostId, t("Access declined"));
-}),
-"secondary small",
-);
-approveBtn.disabled = denyBtn.disabled = !ready();
-cardActionButtons.push(approveBtn, denyBtn);
-actions.append(approveBtn, denyBtn);
-} else if (cur.kind === "gate") {
-(cur.gate.options || []).forEach((opt, optIdx) => {
-const b = button(
-t(opt),
-() =>
-runCardAction(async () => {
-await rpcHost(ctx, cur.hostId, { action: "gate_reply", id: cur.gate.id, decision: opt });
-await finishMutation(cur.hostId, t("Decision sent."));
-}),
-optIdx === 0 ? "primary small" : "secondary small",
-);
-b.disabled = !ready();
-cardActionButtons.push(b);
-actions.append(b);
-});
-} else if (cur.kind === "schedule_error") {
-const retryBtn = button(
-t("Run now"),
-() =>
-runCardAction(async () => {
-try {
-await rpcHost(ctx, cur.hostId, {
-action: "bots.schedule.run",
-bot_id: cur.botId,
-schedule_id: cur.scheduleId,
-});
-await finishMutation(cur.hostId, t("Schedule started"));
-} catch (err) {
-ctx.toast?.(safeMsg(err, t));
-}
-}),
-"primary small",
-);
-retryBtn.disabled = !ready();
-cardActionButtons.push(retryBtn);
-actions.append(retryBtn);
-}
-if (cards.length > 1 && onNext) {
-const nextBtn = button(t("Next"), onNext, "ghost small bot-deck-next");
-actions.append(nextBtn);
-}
-card.append(actions);
-deck.append(card);
-return deck;
 }
 function createAccessSection(ctx, t) {
 const { el, button } = ctx;
@@ -1739,7 +1449,8 @@ const doneBtn = button(t("Done"), () => entry.onDone(), "primary small");
 const snoozeBtn = button(t("Snooze 4h"), () => entry.onSnooze(), "ghost small");
 const cancelBtn = button(t("Cancel item"), () => entry.onCancel(), "ghost small");
 const linkBtn = button(t("Add link"), () => entry.onLink(), "ghost small");
-controls.append(submit, doneBtn, snoozeBtn, linkBtn, cancelBtn);
+const activityBtn = button(t("Activity"), () => entry.onOpenSheet?.(), "ghost small");
+controls.append(submit, doneBtn, snoozeBtn, linkBtn, activityBtn, cancelBtn);
 form.append(input, controls);
 const foot = el("div", undefined, "bot-item-foot");
 const sheetDetailBtn = button(t("Details"), () => entry.onOpenSheet?.(), "secondary small bot-item-sheet-btn");
@@ -1773,6 +1484,7 @@ doneBtn,
 snoozeBtn,
 cancelBtn,
 linkBtn,
+activityBtn,
 foot,
 sheetDetailBtn,
 chatJumpBtn,
@@ -1887,9 +1599,7 @@ entry.current = item;
 entry.sync = syncItem;
 entry.onReload = onReload;
 entry.onToggle = collapsible ? () => onToggleExpand?.(cardKey) : null;
-entry.onOpenSheet = sheetDetail
-? () => openItemDetailSheet(ctx, t, { item: entry.current, bots, multiHost, ready, onReload, draftKey })
-: null;
+entry.onOpenSheet = () => openItemDetailSheet(ctx, t, { item: entry.current, bots, multiHost, ready, onReload, draftKey });
 function syncItem() {
 const cur = entry.current;
 const disabled = entry.busy || !ready();
@@ -1960,12 +1670,13 @@ entry.submit.className = cur.status === "needs_you" ? "primary small" : "seconda
 entry.input.placeholder = t(cur.status === "needs_you" ? "Type your answer…" : "Add a comment or answer…");
 entry.snoozeBtn.textContent = snoozeLabel;
 entry.snoozeBtn.setAttribute("aria-label", snoozeLabel);
-entry.doneBtn.hidden = entry.snoozeBtn.hidden = entry.cancelBtn.hidden = entry.linkBtn.hidden = Boolean(sheetDetail);
+entry.doneBtn.hidden = entry.snoozeBtn.hidden = entry.cancelBtn.hidden = entry.linkBtn.hidden = entry.activityBtn.hidden = Boolean(sheetDetail);
 entry.submit.disabled = disabled;
 entry.doneBtn.disabled = disabled || isClosed;
 entry.snoozeBtn.disabled = disabled || isClosed;
 entry.cancelBtn.disabled = disabled || isClosed;
 entry.linkBtn.disabled = disabled;
+entry.activityBtn.disabled = disabled;
 entry.input.disabled = disabled;
 entry.foot.hidden = !sheetDetail;
 if (sheetDetail) {
@@ -2060,7 +1771,7 @@ group.append(row);
 sec.append(head, group);
 return sec;
 }
-function openCreateBotSheet(ctx, t, reload, targetHosts = []) {
+function openCreateBotSheet(ctx, t, reload, targetHosts = [], opts = {}) {
 const { el, button } = ctx;
 let pickedHostId = targetHosts[0]?.id || null;
 const agentsFor = (hid) => (targetHosts.find((h) => h.id === hid)?.snapshot?.agents || ctx.state.snapshot?.agents || []);
@@ -2171,6 +1882,15 @@ el("label", t("Emoji"), "sheet-field-label"),
 emojiInput,
 button(t("Create Bot"), create, "primary"),
 );
+if (Array.isArray(opts.bots) && opts.bots.length >= 2) {
+body.append(
+button(
+t("New Group Chat"),
+() => openCreateGroupSheet(ctx, t, opts.bots, reload, targetHosts),
+"secondary",
+),
+);
+}
 });
 }
 function openCreateGroupSheet(ctx, t, bots, reload, targetHosts = []) {
@@ -2281,7 +2001,7 @@ const screen = el("section", undefined, "details bots screen");
 const header = ctx.header("Bots", "/");
 header.classList.add("title-header");
 const filterPill = ctx.deviceFilterPill ? ctx.deviceFilterPill() : null;
-const newBtn = button(t("New Bot"), () => openCreateBotSheet(ctx, t, () => load(true), botHosts()), "icon-button new-bot-btn", "plus");
+const newBtn = button(t("New Bot"), () => openCreateBotSheet(ctx, t, () => load(true), botHosts(), { bots }), "icon-button new-bot-btn", "plus");
 const refreshBtn = button(t("Refresh"), () => load(true), "icon-button refresh-button", "activity");
 if (filterPill) header.append(filterPill);
 header.append(newBtn, refreshBtn);
@@ -2296,38 +2016,21 @@ let requests = [];
 let statuses = [];
 let groups = [];
 let botSessions = [];
-let hubMode = "bots";
 let activeGroupId = ctx.state?.ui?.activeBotGroup?.id || null;
 let activeGroupHost = ctx.state?.ui?.activeBotGroup?.hostId ?? null;
 let activeThreadId = null;
 let groupView = null;
-let deckIndex = 0;
 if (ctx.state?.ui?.activeBotGroup) {
-hubMode = "groups";
 ctx.state.ui.activeBotGroup = null;
 }
 const avatars = new Map();
-const recentRows = new Map();
-const recentSec = el("section", undefined, "bots-section bots-recent-section");
-const recentHead = el("div", undefined, "home-section-heading");
-recentHead.append(el("h2", t("Recent sessions"), "section-title"), button(t("View all"), () => ctx.go("/projects", true), "text-button bots-section-action"));
-const recentBox = el("div", undefined, "recent-session-list inset-group");
-recentSec.append(recentHead, recentBox);
-const accessCtrl = createAccessSection(ctx, t);
-// Persistent group chat section & promoted composer so background draw() preserves focus, draft, and reply mode.
-const groupSec = el("section", undefined, "bots-section");
-const groupHead = el("div", undefined, "home-section-heading");
-const groupTitleEl = el("h2", t("Group chats"), "section-title");
-const createGrpBtn = button(`+ ${t("New group")}`, () => openCreateGroupSheet(ctx, t, bots, () => load(true), botHosts()), "filter-chip");
-groupHead.append(groupTitleEl, createGrpBtn);
-const groupListBox = el("div", undefined, "inset-group");
+// Persistent promoted group chat panel so background draw() preserves focus, draft, and reply mode.
 const groupPanel = el("section", undefined, "bot-group-panel bot-group-promoted");
 const groupPromotedHead = el("div", undefined, "bot-group-promoted-head");
 const groupBackBtn = button(
 t("Back to bots"),
 () => {
 clearActiveGroup();
-hubMode = "bots";
 draw();
 },
 "ghost small",
@@ -2451,7 +2154,6 @@ ctx.act(submitGroup);
 });
 groupSendForm.append(groupMentions, groupTextarea, groupControls);
 groupPanel.append(groupPromotedHead, groupTop, groupMsgBox, groupSendForm);
-groupSec.append(groupHead, groupListBox);
 let loading = false;
 let loaded = false;
 let failure = null;
@@ -2470,14 +2172,14 @@ const activeRun = Boolean(
 groupView?.active_run ||
 (groupView?.messages || []).some((m) => m.in_progress),
 );
-if (ctx.signal.aborted || !ready() || hubMode !== "groups" || !activeGroupId || !activeRun || !visible) {
+if (ctx.signal.aborted || !ready() || !activeGroupId || !activeRun || !visible) {
 stopGroupPolling();
 return;
 }
 if (groupPollTimer) return;
 groupPollTimer = setTimeout(() => {
 groupPollTimer = null;
-if (ctx.signal.aborted || !activeGroupId || hubMode !== "groups") return;
+if (ctx.signal.aborted || !activeGroupId) return;
 loadGroup(activeGroupId, activeThreadId, activeGroupHost, { silent: true }).catch(() => {
 if (!ctx.signal.aborted) syncGroupPolling();
 });
@@ -2820,35 +2522,6 @@ fetchAvatars(added);
 draw();
 }
 function renderGroupPanel() {
-createGrpBtn.disabled = !ready() || !bots.length;
-const listNodes = [];
-if (!groups.length) {
-listNodes.push(el("p", t("No group chats yet."), "muted empty"));
-} else {
-for (const g of groups) {
-const isActive = activeGroupId === g.id && (activeGroupHost ?? null) === (g._hostId ?? null);
-const row = button(
-"",
-() => {
-if (isActive) {
-clearActiveGroup();
-draw();
-} else {
-hubMode = "groups";
-return loadGroup(g.id, null, g._hostId ?? null);
-}
-},
-`bots-group-row${isActive ? " active" : ""}`,
-);
-const main = el("span", undefined, "bots-row-main");
-const sub = [(g.bot_ids || []).map((id) => botDisplayName(bots, id)).join(", "), multiHost() && g._hostName ? g._hostName : null].filter(Boolean).join(" · ");
-main.append(el("strong", g.name), el("small", sub, "muted"));
-row.append(main, ctx.icon(isActive ? "chevronDown" : "chevronRight"));
-listNodes.push(row);
-}
-}
-sync(groupListBox, listNodes);
-if (activeGroupId && groupView) {
 groupPromotedTitle.textContent = groupView.group?.name || t("Group chats");
 groupPromotedMembers.textContent = (groupView.group?.bot_ids || []).map((id) => botDisplayName(bots, id)).join(", ");
 const threadNodes = [];
@@ -2959,299 +2632,129 @@ mentionNodes.push(chip);
 sync(groupMentions, mentionNodes);
 if (groupModeSelect.value !== groupReplyMode) groupModeSelect.value = groupReplyMode;
 syncGroupControls();
-sync(groupSec, [groupHead, groupListBox, groupPanel]);
-} else {
-sync(groupSec, [groupHead, groupListBox]);
-}
-return groupSec;
-}
-function renderRecentSessionsSection(hosts) {
-if (!M.homeRecents || !hosts.length) return null;
-const values = M.homeRecents(hosts).slice(0, 3);
-if (!values.length) return null;
-const multi = multiHost();
-const nodes = values.map((v) => {
-const key = JSON.stringify([v.host.id, v.locator.groupKey, v.session.id]);
-let e = recentRows.get(key);
-if (!e) {
-const row = button(
-"",
-() => {
-const current = M.homeRecents(filteredHosts()).find(
-(r) => JSON.stringify([r.host.id, r.locator.groupKey, r.session.id]) === key,
-);
-if (current) ctx.openRecent(current.host.id, current.locator);
-},
-"recent-session-row",
-);
-const copy = el("span", undefined, "needs-copy");
-const title = el("strong");
-const meta = el("small");
-const dot = ctx.dot("Unknown");
-row.dataset.host = v.host.id;
-row.dataset.session = String(v.session.id);
-copy.append(title, meta);
-row.append(dot, copy, ctx.icon("chevronRight"));
-e = { row, title, meta, dot };
-recentRows.set(key, e);
-}
-const s = v.session;
-const agent = M.sessionAgent?.(s) ?? s.agent;
-const label =
-(M.cleanTitle?.(s.title) ?? s.title) ||
-M.sessionPathLabel?.(s, v.host.snapshot?.host?.platform || v.host.platform) ||
-`${t("Terminal")} #${s.id}`;
-e.title.textContent = label;
-e.meta.textContent = [multi ? v.host.name : null, s.group_label, agent ? M.agentName?.(agent) || agent : null]
-.filter(Boolean)
-.join(" · ");
-e.meta.querySelector(".agent-icon")?.remove();
-if (agent) e.meta.prepend(M.agentIcon?.(agent, ctx) || ctx.icon("terminal"));
-e.dot.className = `status-dot ${String(s.state || "Unknown").toLowerCase()}`;
-e.row.disabled = v.host.connection.phase !== "ready";
-e.row.setAttribute("aria-label", `${t("Resume session")}: ${label} · ${v.host.name}`);
-return e.row;
-});
-sync(recentBox, nodes);
-return recentSec;
-}
-function buildHubDecisionCards(hosts) {
-const cards = [];
-for (const item of items) {
-if (item.status === "needs_you") {
-cards.push({
-kind: "item",
-botId: item.owner_bot_id,
-hostId: item._hostId,
-hostName: multiHost() ? item._hostName : null,
-title: item.title,
-subtitle: item.description || "",
-item,
-});
-}
-}
-for (const req of requests) {
-if (req.status === "pending") {
-cards.push({
-kind: "access",
-botId: req.bot_id,
-hostId: req._hostId,
-hostName: multiHost() ? req._hostName : null,
-title: req.sender_name || req.sender_id || t("Sender"),
-subtitle: [formatSource(req.source, t), botDisplayName(bots, req.bot_id)].filter(Boolean).join(" · "),
-request: req,
-});
-}
-}
-for (const h of hosts) {
-const o = M.confirmationRequests ? M.confirmationRequests(h.snapshot?.orchestration) : { gates: [] };
-for (const g of o.gates || []) {
-cards.push({
-kind: "gate",
-botId: null,
-hostId: h.id,
-hostName: multiHost() ? h.name : null,
-title: g.question,
-subtitle: "",
-gate: g,
-});
-}
-}
-return cards;
+return groupPanel;
 }
 function draw() {
 if (ctx.signal.aborted) return;
-const anchor = captureAnchor(list, ".recent-session-row,.bots-section");
+const anchor = captureAnchor(list, ".orca-bot-row,.bots-section");
 const hosts = filteredHosts();
-const counts = M.todoCounts ? M.todoCounts(hosts) : { botNeeds: 0, botAccess: 0, gates: 0, questions: 0, sessions: 0, total: 0 };
-const liveBotNeeds = loaded ? items.filter((i) => i.status === "needs_you").length : counts.botNeeds;
-const liveBotAccess = loaded ? requests.filter((r) => r.status === "pending").length : counts.botAccess;
-const totalAttention = liveBotNeeds + liveBotAccess + counts.gates + counts.questions + counts.sessions;
 const isLegacyOnly = hosts.length > 0 && !!M.legacyNoBots?.(hosts);
 newBtn.disabled = !ready();
 refreshBtn.disabled = loading || !ready();
 const nodes = [];
 if (!ready() && !isLegacyOnly) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
 if (failure) nodes.push(el("p", failure, "account-error"));
-// C: Top Avatar Quick-Switch Rail
-if (!isLegacyOnly && (bots.length || groups.length)) {
-const rail = renderBotRail(ctx, t, {
-bots,
-groups,
-items,
-botSessions,
-avatars,
-activeBotId: null,
-activeGroupId,
-activeGroupHost,
-ready,
-onPickBot: (b) => openBotDetail(ctx, b.id, b._hostId, "chat"),
-onPickGroup: (g) => {
-hubMode = "groups";
-return loadGroup(g.id, null, g._hostId ?? null);
-},
-onNewBot: () => openCreateBotSheet(ctx, t, () => load(true), botHosts()),
-});
-if (rail) nodes.push(rail);
-}
 const groupOpen = !!(activeGroupId && groupView);
 if (groupOpen) {
 nodes.push(renderGroupPanel());
-if (!isLegacyOnly && ready()) {
-nodes.push(accessCtrl.update({ requests, bots, ready, reload: () => { for (const h of botHosts()) invalidateBotsCache(ctx, h.id); return load(false); }, multiHost: multiHost(), targetHosts: botHosts() }));
-}
-} else {
-// Top 1-line conditional banner (shown only when >=1 attention item)
-if (totalAttention > 0) {
-const bannerBtn = button("", () => ctx.go("/todo", true), "todo-summary-banner");
-const label = t(
-totalAttention === 1 ? "{0} request needs your attention" : "{0} requests need your attention",
-totalAttention,
-);
-bannerBtn.setAttribute("aria-label", label);
-const dot = ctx.dot("waiting");
-const title = el("strong", label, "todo-banner-title");
-const tag = el("span", t("Review"), "bot-status-pill waiting");
-bannerBtn.append(dot, title, tag, ctx.icon("chevronRight"));
-nodes.push(bannerBtn);
-}
-// D: One-tap Needs You Decision Card Deck (auto-collapses when 0 urgent cards)
-if (!isLegacyOnly) {
-const deck = renderDecisionDeck(ctx, t, {
-cards: buildHubDecisionCards(hosts),
-bots,
-ready,
-deckIndex,
-onNext: () => {
-deckIndex++;
-draw();
-},
-onReload: () => { for (const h of botHosts()) invalidateBotsCache(ctx, h.id); return load(false); },
-onOpenBot: (bid, hid) => openBotDetail(ctx, bid, hid, "work"),
-});
-if (deck) nodes.push(deck);
-}
-if (loading && !bots.length && !isLegacyOnly) {
+} else if (loading && !bots.length && !groups.length && !isLegacyOnly) {
 const loadingBox = el("div", undefined, "account-placeholder");
 loadingBox.append(el("span", undefined, "spinner"), el("p", t("Loading bots…")));
 nodes.push(loadingBox);
 } else if (isLegacyOnly) {
-const legacySec = el("section", undefined, "bots-section");
 const legacyBox = el("div", undefined, "bots-empty-card inset-group");
 legacyBox.append(el("p", t("Update Krill desktop to use Bots."), "empty"));
-legacySec.append(legacyBox);
-nodes.push(legacySec);
-} else {
-// A: Hub segment switcher (Your bots / Group chats)
-if (bots.length || groups.length) {
-const seg = el("div", undefined, "bot-seg-tabs");
-seg.setAttribute("role", "tablist");
-for (const [id, lbl] of [
-["bots", `${t("Your bots")} (${bots.length})`],
-["groups", `${t("Group chats")} (${groups.length})`],
-]) {
-const tabBtn = button(
-lbl,
-() => {
-hubMode = id;
-draw();
-},
-`bot-seg-tab${hubMode === id ? " active" : ""}`,
-);
-tabBtn.setAttribute("role", "tab");
-tabBtn.setAttribute("aria-selected", String(hubMode === id));
-tabBtn.dataset.hubMode = id;
-seg.append(tabBtn);
-}
-nodes.push(seg);
-}
-if (hubMode === "groups") {
-nodes.push(renderGroupPanel());
-} else {
-const botsSec = el("section", undefined, "bots-section");
-if (!bots.length && !groups.length) {
-const botsHead = el("div", undefined, "home-section-heading");
-botsHead.append(el("h2", t("Your bots"), "section-title"), el("small", String(bots.length), "muted"));
-botsSec.append(botsHead);
-}
-if (!bots.length) {
+nodes.push(legacyBox);
+} else if (!bots.length && !groups.length) {
 const emptyBox = el("div", undefined, "bots-empty-card inset-group");
-emptyBox.append(
-el("p", t("No bots configured yet."), "empty"),
-button(t("Create Bot"), () => openCreateBotSheet(ctx, t, () => load(true), botHosts()), "primary"),
-);
-botsSec.append(emptyBox);
+const createBtn = button(t("Create Bot"), () => openCreateBotSheet(ctx, t, () => load(true), botHosts(), { bots }), "primary");
+createBtn.disabled = !ready();
+emptyBox.append(el("p", t("No bots yet."), "empty"), createBtn);
+nodes.push(emptyBox);
 } else {
+const now = Date.now();
 const sortedBots = sortBotsForDisplay(bots, items, botSessions);
-const group = el("div", undefined, "inset-group");
+const groupBox = el("div", undefined, "inset-group orca-bots-list");
 const showDev = multiHost();
 for (const bot of sortedBots) {
-const openItems = items.filter((i) => i.owner_bot_id === bot.id && (i._hostId ?? null) === (bot._hostId ?? null) && i.status === "needs_you").length;
-const botErrors = statuses.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === (bot._hostId ?? null) && s.enabled && s.state === "error").length;
-const liveSessions = botSessions.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === (bot._hostId ?? null) && s.live);
+const botHost = bot._hostId ?? null;
+const openItems = items.filter((i) => i.owner_bot_id === bot.id && (i._hostId ?? null) === botHost && i.status === "needs_you" && !isActivelySnoozed(i, now)).length;
+const pendingAccess = requests.filter((r) => r.bot_id === bot.id && (r._hostId ?? null) === botHost && r.status === "pending");
+const needsCount = openItems + pendingAccess.length;
+const botErrors = statuses.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === botHost && s.enabled && s.state === "error").length;
+const liveSessions = botSessions.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === botHost && s.live);
 const workingCount = liveSessions.filter((s) => s.working).length;
 const avKey = bot._hostId ? `${bot._hostId}:${bot.id}` : bot.id;
-const row = el("div", undefined, "bot-card-row");
-const tap = button("", () => openBotDetail(ctx, bot.id, bot._hostId, "chat"), "bot-card-main");
-tap.setAttribute("aria-label", bot.name);
+const row = button("", () => openBotDetail(ctx, bot.id, bot._hostId, "chat"), `orca-bot-row${bot.paused ? " dimmed" : ""}`);
+row.dataset.botId = bot.id;
+if (bot._hostId) row.dataset.host = bot._hostId;
+const avWrap = el("span", undefined, "orca-bot-avatar-wrap");
 const avatar = renderAvatar(el, bot, avatars.get(avKey));
-const copy = el("span", undefined, "bots-row-main");
-const titleLine = el("span", undefined, "bot-title-line");
-titleLine.append(
-el("strong", bot.name),
-el(
-"span",
-t(bot.paused ? "Paused" : workingCount > 0 ? "Working" : "Active"),
-`bot-status-pill ${bot.paused ? "unknown" : workingCount > 0 ? "working" : "connected"}`,
-),
-);
-if (openItems > 0) titleLine.append(el("span", t("{0} needs you", openItems), "bot-status-pill waiting"));
-if (botErrors > 0) titleLine.append(el("span", t("Connector error"), "bot-status-pill blocked"));
-if (showDev && bot._hostName) titleLine.append(el("span", bot._hostName, "device-badge"));
-copy.append(titleLine);
-const liveLine = [
-refusalAgentLabel(bot.agent_id, t),
-workingCount > 0
-? workingCount === 1
-? t("1 active")
-: t("{0} active", workingCount)
-: liveSessions.length > 0
-? liveSessions.length === 1
-? t("1 live chat")
-: t("{0} live chats", liveSessions.length)
-: null,
-bot.description || null,
-]
-.filter(Boolean)
-.join(" · ");
-if (liveLine) copy.append(el("small", liveLine, "muted"));
-tap.append(avatar, copy, ctx.icon("chevronRight"));
-// Open Chat keeps bot context inside Bot Workspace (#/bots/:id Chat tab)
-const chatBtn = button(
-t("Open Chat"),
-() => openBotDetail(ctx, bot.id, bot._hostId, "chat"),
-"secondary small bot-chat-btn",
-);
-chatBtn.disabled = !ready() || !!bot.paused;
-if (bot.paused) chatBtn.title = t("Paused bots cannot start chat");
-row.append(tap, chatBtn);
-group.append(row);
+avatar.classList.add("orca-bot-avatar");
+avWrap.append(avatar);
+if (!bot.paused) {
+const dotKind = botErrors > 0 ? "blocked" : needsCount > 0 ? "waiting" : workingCount > 0 ? "working" : null;
+if (dotKind) avWrap.append(el("span", undefined, `orca-bot-dot ${dotKind}`));
 }
-botsSec.append(group);
+const main = el("span", undefined, "orca-bot-main");
+const titleRow = el("span", undefined, "orca-bot-title-row");
+const nameEl = el("span", bot.name, `orca-bot-name${needsCount > 0 ? " has-needs" : ""}`);
+const trailing = el("span", undefined, "orca-bot-trailing");
+if (needsCount > 0) {
+const needsInd = el("span", undefined, "orca-bot-needs");
+needsInd.setAttribute("aria-hidden", "true");
+needsInd.append(el("span", undefined, "orca-bot-needs-dot"), el("span", needsCount > 99 ? "99+" : String(needsCount), "orca-bot-needs-count"));
+trailing.append(needsInd);
+}
+if (showDev && bot._hostName) trailing.append(el("span", bot._hostName, "device-badge"));
+trailing.append(ctx.icon("chevronRight"));
+titleRow.append(nameEl, trailing);
+const subRow = el("span", undefined, "orca-bot-sub-row");
+let previewText;
+let previewTone = "";
+if (bot.paused) {
+previewText = t("Paused");
+} else if (botErrors > 0) {
+previewText = t("Connector error");
+previewTone = " is-error";
+} else if (pendingAccess.length > 0) {
+const sender = pendingAccess[0].sender_name || pendingAccess[0].sender_id || t("Someone");
+previewText = t("{0} asked for access", sender);
+previewTone = " is-waiting";
+} else if (openItems > 0) {
+previewText = openItems === 1 ? t("1 needs you") : t("{0} needs you", openItems);
+previewTone = " is-waiting";
+} else if (workingCount > 0) {
+previewText = workingCount === 1 ? t("Working") : t("{0} working", workingCount);
+} else {
+previewText = bot.description || t("Idle");
+}
+subRow.append(el("span", previewText, `orca-bot-preview${previewTone}`));
+if (!bot.paused && workingCount === 0 && liveSessions.length > 0) {
+subRow.append(el("span", liveSessions.length === 1 ? t("1 chat") : t("{0} chats", liveSessions.length), "orca-bot-hint"));
+}
+main.append(titleRow, subRow);
+row.append(avWrap, main);
+row.setAttribute("aria-label", [bot.name, previewText, showDev && bot._hostName ? bot._hostName : null].filter(Boolean).join(" · "));
+groupBox.append(row);
+}
+for (const g of groups) {
+const row = button("", () => loadGroup(g.id, null, g._hostId ?? null), "orca-bot-row orca-group-row");
+row.dataset.groupId = g.id;
+if (g._hostId) row.dataset.host = g._hostId;
+const avWrap = el("span", undefined, "orca-bot-avatar-wrap");
+const av = el("span", undefined, "bot-avatar orca-bot-avatar bot-group-avatar");
+av.append(ctx.icon("chat"));
+avWrap.append(av);
+const main = el("span", undefined, "orca-bot-main");
+const titleRow = el("span", undefined, "orca-bot-title-row");
+const trailing = el("span", undefined, "orca-bot-trailing");
+if (showDev && g._hostName) trailing.append(el("span", g._hostName, "device-badge"));
+trailing.append(ctx.icon("chevronRight"));
+titleRow.append(el("span", g.name, "orca-bot-name"), trailing);
+const sub = (g.bot_ids || []).map((id) => botDisplayName(bots, id)).join(", ") || g.description || t("Group chats");
+const subRow = el("span", undefined, "orca-bot-sub-row");
+subRow.append(el("span", sub, "orca-bot-preview"));
+main.append(titleRow, subRow);
+row.append(avWrap, main);
+row.setAttribute("aria-label", [g.name, sub, showDev && g._hostName ? g._hostName : null].filter(Boolean).join(" · "));
+groupBox.append(row);
+}
+nodes.push(groupBox);
 if (botsCursors.size > 0) {
 const more = button(t("Load more"), loadMoreBots, "secondary");
 more.disabled = !ready();
-botsSec.append(more);
-}
-}
-nodes.push(botsSec);
-}
-}
-// Bottom section: Recent project sessions (max 3 + "View all" -> Projects)
-const recentNode = renderRecentSessionsSection(hosts);
-if (recentNode) nodes.push(recentNode);
-if (!isLegacyOnly && ready()) {
-nodes.push(accessCtrl.update({ requests, bots, ready, reload: () => { for (const h of botHosts()) invalidateBotsCache(ctx, h.id); return load(false); }, multiHost: multiHost(), targetHosts: botHosts() }));
+nodes.push(more);
 }
 }
 sync(list, nodes);
@@ -4858,6 +4361,7 @@ connGroup.append(row);
 }
 connSec.append(connGroup);
 nodes.push(connSec);
+nodes.push(accessCtrl.update({ requests, bots: bot ? [bot] : [], ready, reload: () => load(true), multiHost: false }));
 // Persistent Soul & Memory (keeps textarea identity, focus, cursor, and draft across draw, M-12)
 const docsBtnLabel = t(soulLoaded ? "Reload" : "Load");
 if (loadDocsBtn.textContent !== docsBtnLabel) loadDocsBtn.textContent = docsBtnLabel;
@@ -4990,728 +4494,4 @@ unmountChat();
 },
 };
 }
-M.screens["up-next"] = (root, ctx) => {
-const { el, button } = ctx;
-const t = formatText(ctx);
-const allHosts = () => ctx.getConnections?.() || [];
-const filteredHosts = () => {
-const f = ctx.filteredConnections ? ctx.filteredConnections() : allHosts();
-if (f.length) return f;
-return ctx.state.snapshot
-? [{ id: null, name: ctx.state.snapshot?.host?.display_name || "", active: true, connection: ctx.state.connection, snapshot: ctx.state.snapshot, cached: !!ctx.state.cached }]
-: [];
-};
-const botHosts = () =>
-filteredHosts().filter(
-(h) => h.connection?.phase === "ready" && !h.cached && !!h.snapshot?.capabilities?.bots,
-);
-const ready = () => botHosts().length > 0;
-const multiHost = () => allHosts().length > 1;
-const screen = el("section", undefined, "details bots up-next screen");
-const header = ctx.header("To Do", "/");
-header.classList.add("title-header");
-const filterPill = ctx.deviceFilterPill ? ctx.deviceFilterPill() : null;
-const refreshBtn = button(t("Refresh"), () => load(true), "icon-button refresh-button", "activity");
-if (filterPill) header.append(filterPill);
-header.append(refreshBtn);
-const list = el("div", undefined, "detail-list bots-list");
-screen.append(header, list);
-root.append(screen);
-let filter = "needs_you";
-let bots = [];
-let items = [];
-const itemsCursors = new Map();
-const noStatusFilterHosts = new Set();
-let requests = [];
-let suggestions = [];
-let failedAutomations = [];
-let loading = false;
-let failure = null;
-let loadSeq = 0;
-let lastHostSig = "";
-const cardMap = new Map();
-const orchEntries = new Map();
-// Persistent containers so background draw() preserves focus inside items, access, and orchestration forms.
-const accessCtrl = createAccessSection(ctx, t);
-const orchSec = el("section", undefined, "bots-section todo-orch-section");
-const orchCountEl = el("small", "", "muted");
-const orchWrap = el("div", undefined, "bots-items-list");
-orchSec.append(orchWrap);
-const makeGroupHead = (label, dotCls, countEl) => {
-const head = el("div", undefined, "todo-group-head");
-const title = el("h2", undefined, "todo-group-title");
-title.append(el("span", undefined, `todo-group-dot ${dotCls}`), el("span", label));
-head.append(title, countEl);
-return head;
-};
-const filterBar = el("div", undefined, "todo-filter-bar");
-const filterButtons = [
-["needs_you", t("Needs You")],
-["waiting", t("Waiting")],
-["open", t("All Open")],
-["snoozed", t("Snoozed")],
-["closed", t("Closed")],
-].map(([id, lbl]) => {
-const btn = button(lbl, () => {
-filter = id;
-return load(true);
-}, "filter-chip");
-btn.dataset.filter = id;
-filterBar.append(btn);
-return btn;
-});
-const choicesSec = el("section", undefined, "bots-section todo-action-group");
-choicesSec.dataset.todoGroup = "choices";
-const choicesCountEl = el("small", "", "muted");
-const choicesHead = makeGroupHead(t("Choices needed"), "", choicesCountEl);
-const itemsWrap = el("div", undefined, "bots-items-list");
-const moreBtn = button(t("Load more"), loadMore, "secondary");
-const approvalsSec = el("section", undefined, "bots-section todo-action-group");
-approvalsSec.dataset.todoGroup = "approvals";
-const approvalsCountEl = el("small", "", "muted");
-const approvalsHead = makeGroupHead(t("Approvals needed"), "approval", approvalsCountEl);
-const blockedSec = el("section", undefined, "bots-section todo-action-group");
-blockedSec.dataset.todoGroup = "blocked";
-const blockedCountEl = el("small", "", "muted");
-const blockedHead = makeGroupHead(t("Blocked & errors"), "blocked", blockedCountEl);
-const clearCard = el("div", undefined, "todo-clear-card inset-group");
-const clearTitle = el("div", undefined, "todo-clear-title");
-clearTitle.append(ctx.icon("check"), el("strong", t("All caught up")));
-clearCard.append(clearTitle, el("p", t("Your agents are working autonomously."), "muted"));
-const hostSig = () => botHosts().map((h) => h.id ?? "local").sort().join(",");
-const itemRequestParams = (reqFilter, cursor) => ({
-action: "bots.items",
-include_closed: reqFilter === "closed",
-include_snoozed: reqFilter === "snoozed",
-...(reqFilter === "needs_you" || reqFilter === "waiting" || reqFilter === "closed" || reqFilter === "snoozed"
-? { status: reqFilter }
-: {}),
-limit: 25,
-...(cursor ? { cursor } : {}),
-});
-async function fetchBotItems(hostId, reqFilter, cursor) {
-return fetchBotItemsWithStatus(ctx, hostId, itemRequestParams(reqFilter, cursor), noStatusFilterHosts);
-}
-let lastLoadedFilter = filter;
-const hydrateTodoFromCache = (reqFilter = filter) => {
-const f = filteredHosts();
-const hosts = f.length ? f.filter((h) => !h.connection?.blocked) : [];
-const tag = (h, arr) => (h.id ? (arr || []).map((x) => ({ ...x, _hostId: h.id, _hostName: h.name })) : (arr || []));
-const hydratedBots = [];
-const hydratedItems = [];
-const hydratedReqs = [];
-const hydratedSugs = [];
-const hydratedFails = [];
-let anyCached = false;
-itemsCursors.clear();
-for (const h of hosts) {
-const bucket = botsCacheBucket(ctx, h.id);
-const td = bucket.todos.get(reqFilter);
-if (td) {
-anyCached = true;
-hydratedBots.push(...tag(h, td.bots));
-hydratedItems.push(...tag(h, td.items));
-if (td.cursor) {
-itemsCursors.set(h.id ?? null, { hostId: h.id ?? null, hostName: h.name || "", cursor: td.cursor });
-}
-hydratedReqs.push(...tag(h, td.requests));
-hydratedSugs.push(...tag(h, td.suggestions));
-hydratedFails.push(...(td.autoFails || []));
-} else if (reqFilter === "needs_you" && bucket.hub) {
-anyCached = true;
-hydratedBots.push(...tag(h, bucket.hub.bots));
-hydratedItems.push(...tag(h, bucket.hub.items));
-hydratedReqs.push(...tag(h, bucket.hub.requests));
-}
-}
-if (!anyCached) return false;
-bots = hydratedBots;
-items = hydratedItems;
-requests = hydratedReqs;
-suggestions = hydratedSugs;
-failedAutomations = hydratedFails;
-lastLoadedFilter = reqFilter;
-return true;
-};
-async function load(reset = true) {
-const targets = botHosts();
-const prevHostSig = lastHostSig;
-lastHostSig = hostSig();
-const hostChanged = Boolean(prevHostSig && prevHostSig !== lastHostSig);
-const reqFilter = filter;
-const filterChanged = reqFilter !== lastLoadedFilter;
-if (!targets.length) {
-++loadSeq;
-loading = false;
-if (!hydrateTodoFromCache(reqFilter)) {
-bots = [];
-items = [];
-itemsCursors.clear();
-requests = [];
-suggestions = [];
-failedAutomations = [];
-}
-draw();
-return;
-}
-if (hostChanged || filterChanged) {
-if (!hydrateTodoFromCache(reqFilter)) {
-items = [];
-itemsCursors.clear();
-if (hostChanged) {
-bots = [];
-requests = [];
-suggestions = [];
-failedAutomations = [];
-}
-}
-}
-if (reset) {
-for (const h of targets) invalidateBotsCache(ctx, h.id);
-}
-const seq = ++loadSeq;
-loading = true;
-failure = null;
-draw();
-try {
-const settled = await Promise.allSettled(
-targets.map(async (h) => {
-const bucket = botsCacheBucket(ctx, h.id);
-const tag = (arr) => (h.id ? (arr || []).map((x) => ({ ...x, _hostId: h.id, _hostName: h.name })) : (arr || []));
-if (hostSupportsBotsBundle(ctx, h.id)) {
-const prevTodo = bucket.todos.get(reqFilter);
-const req = withWaitingCap(ctx, h.id, {
-action: "bots.todo",
-include_closed: reqFilter === "closed",
-include_snoozed: reqFilter === "snoozed",
-...(reqFilter === "needs_you" || reqFilter === "waiting" || reqFilter === "closed" || reqFilter === "snoozed"
-? { status: reqFilter }
-: {}),
-limit: 25,
-...(!reset && prevTodo?.etag ? { since: prevTodo.etag } : {}),
-});
-const res = await rpcHost(ctx, h.id, req);
-if (res?.unchanged && prevTodo) {
-prevTodo.at = Date.now();
-return {
-host: h,
-bots: tag(prevTodo.bots),
-items: tag(prevTodo.items),
-cursor: prevTodo.cursor || null,
-requests: tag(prevTodo.requests),
-suggestions: tag(prevTodo.suggestions),
-autoFails: prevTodo.autoFails || [],
-};
-}
-const autoFails = (res?.failed_automations || []).map((fa) => ({
-hostId: h.id ?? null,
-hostName: h.name || "",
-botId: fa.bot_id,
-scheduleId: fa.schedule_id,
-title: fa.title || fa.schedule_id,
-detail: fa.last_refusal
-? mobileBotRefusalText(fa.last_refusal, t)
-: fa.last_error
-? safeMsg(fa.last_error, t)
-: "",
-}));
-const nextTodo = {
-bots: res?.bots || [],
-items: res?.items || [],
-cursor: res?.items_next_cursor || null,
-requests: res?.requests || [],
-suggestions: res?.suggestions || [],
-autoFails,
-etag: typeof res?.etag === "string" ? res.etag : null,
-at: Date.now(),
-};
-bucket.todos.set(reqFilter, nextTodo);
-return {
-host: h,
-bots: tag(nextTodo.bots),
-items: tag(nextTodo.items),
-cursor: nextTodo.cursor,
-requests: tag(nextTodo.requests),
-suggestions: tag(nextTodo.suggestions),
-autoFails,
-};
-}
-const [botsRes, itemsRes, accessRes, sugRes] = await Promise.all([
-rpcHost(ctx, h.id, { action: "bots.list", limit: 100 }),
-fetchBotItems(h.id, reqFilter, null),
-rpcHost(ctx, h.id, { action: "bots.access.list", limit: 50 }),
-rpcHost(ctx, h.id, { action: "bots.suggestions.list", include_dismissed: false }),
-]);
-const rawBots = botsRes?.bots || [];
-const hostBots = tag(rawBots);
-const schedBots = hostBots.filter((b) => Array.isArray(b.schedules) && b.schedules.length).slice(0, 8);
-const autoFails = [];
-if (schedBots.length) {
-const upList = await Promise.all(
-schedBots.map((b) =>
-rpcHost(ctx, h.id, { action: "bots.upcoming", bot_id: b.id })
-.then((res) => ({ bot: b, res }))
-.catch(() => null),
-),
-);
-for (const entry of upList) {
-if (!entry?.res?.schedules) continue;
-for (const run of entry.res.schedules) {
-if (run?.last_refusal || run?.last_error) {
-const cfg = (entry.bot.schedules || []).find((s) => s.id === run.id);
-autoFails.push({
-hostId: h.id ?? null,
-hostName: h.name || "",
-botId: entry.bot.id,
-scheduleId: run.id,
-title: cfg?.name || run.id,
-detail: run.last_refusal ? mobileBotRefusalText(run.last_refusal, t) : run.last_error ? safeMsg(run.last_error, t) : "",
-});
-}
-}
-}
-}
-const nextTodo = {
-bots: rawBots,
-items: itemsRes?.items || [],
-cursor: itemsRes?.next_cursor || null,
-requests: accessRes?.requests || [],
-suggestions: sugRes?.suggestions || [],
-autoFails,
-etag: null,
-at: Date.now(),
-};
-bucket.todos.set(reqFilter, nextTodo);
-return {
-host: h,
-bots: hostBots,
-items: tag(nextTodo.items),
-cursor: nextTodo.cursor,
-requests: tag(nextTodo.requests),
-suggestions: tag(nextTodo.suggestions),
-autoFails,
-};
-}),
-);
-if (ctx.signal.aborted || seq !== loadSeq) return;
-const perHost = [];
-const failedHosts = [];
-settled.forEach((outcome, i) => {
-if (outcome.status === "fulfilled") {
-perHost.push(outcome.value);
-} else {
-failedHosts.push({ name: targets[i]?.name || "", message: safeMsg(outcome.reason, t) });
-}
-});
-if (perHost.length) {
-bots = perHost.flatMap((r) => r.bots);
-items = perHost.flatMap((r) => r.items);
-itemsCursors.clear();
-for (const r of perHost) {
-if (r.cursor) {
-itemsCursors.set(r.host.id ?? null, {
-hostId: r.host.id ?? null,
-hostName: r.host.name || "",
-cursor: r.cursor,
-});
-}
-}
-requests = perHost.flatMap((r) => r.requests);
-suggestions = perHost.flatMap((r) => r.suggestions);
-failedAutomations = perHost.flatMap((r) => r.autoFails);
-lastLoadedFilter = reqFilter;
-} else if (reset || hostChanged || filterChanged) {
-items = [];
-itemsCursors.clear();
-if (hostChanged) {
-bots = [];
-requests = [];
-suggestions = [];
-failedAutomations = [];
-}
-}
-if (failedHosts.length) {
-failure = failedHosts
-.map((f) => (multiHost() && f.name ? `${f.name}: ${f.message}` : f.message))
-.join(" · ");
-}
-} catch (e) {
-if (ctx.signal.aborted || seq !== loadSeq) return;
-failure = safeMsg(e, t);
-} finally {
-if (!ctx.signal.aborted && seq === loadSeq) {
-loading = false;
-draw();
-}
-}
-}
-async function loadMore() {
-const nextEntry = itemsCursors.values().next().value;
-if (!nextEntry || !ready()) return;
-const seq = loadSeq;
-const reqFilter = filter;
-const { hostId, hostName, cursor } = nextEntry;
-const res = await fetchBotItems(hostId, reqFilter, cursor);
-if (ctx.signal.aborted || seq !== loadSeq || filter !== reqFilter) return;
-const resolvedName = botHosts().find((h) => (h.id ?? null) === hostId)?.name || hostName;
-const seen = new Set(items.map((x) => `${x._hostId ?? ""}:${x.uid}`));
-for (const item of res?.items || []) {
-const k = `${hostId ?? ""}:${item.uid}`;
-if (!seen.has(k)) {
-items.push(hostId ? { ...item, _hostId: hostId, _hostName: resolvedName } : { ...item });
-}
-}
-if (res?.next_cursor) {
-itemsCursors.set(hostId, { hostId, hostName: resolvedName, cursor: res.next_cursor });
-} else {
-itemsCursors.delete(hostId);
-}
-draw();
-}
-function renderWaitingSessionsSection(hosts) {
-const waiting = [];
-for (const h of hosts) {
-for (const s of h.snapshot?.sessions || []) {
-if (!s.exited && (s.state === "Waiting" || s.state === "Blocked")) {
-waiting.push({ host: h, session: s, key: s.worktree_key || (s.cwd ? `cwd:${s.cwd}` : `unknown:${s.id}`) });
-}
-}
-}
-waiting.sort((a, b) => (a.session.state === "Waiting" ? 0 : 1) - (b.session.state === "Waiting" ? 0 : 1));
-if (!waiting.length) return { count: 0, node: null };
-const sec = el("section", undefined, "bots-section todo-sessions-section");
-const head = el("div", undefined, "home-section-heading");
-head.append(el("h2", t("Waiting sessions"), "section-title"), el("small", String(waiting.length), "muted"));
-const box = el("div", undefined, "inset-group recent-session-list");
-const showDev = multiHost();
-for (const w of waiting) {
-const s = w.session;
-const agent = M.sessionAgent?.(s) ?? s.agent;
-const label =
-(M.cleanTitle?.(s.title) ?? s.title) ||
-M.sessionPathLabel?.(s, w.host.snapshot?.host?.platform || w.host.platform) ||
-`${t("Terminal")} #${s.id}`;
-const row = button(
-"",
-() => {
-if (w.host.id && ctx.openRecent) ctx.openRecent(w.host.id, { id: s.id, groupKey: w.key });
-else {
-const grp = ctx.state.groups?.get?.(w.key) || { key: w.key, sessions: [s] };
-ctx.go(ctx.groupRoute(grp, s.id));
-}
-},
-"recent-session-row",
-);
-row.dataset.session = String(s.id);
-if (w.host.id) row.dataset.host = w.host.id;
-row.disabled = w.host.connection?.phase !== "ready" || !!w.host.cached;
-row.setAttribute("aria-label", `${t("Open")}: ${label}`);
-const copy = el("span", undefined, "needs-copy");
-copy.append(
-el("strong", label),
-el("small", [showDev ? w.host.name : null, s.group_label, agent ? M.agentName?.(agent) || agent : null].filter(Boolean).join(" · ")),
-);
-const statePill = el("span", t(s.state === "Waiting" ? "Waiting for you" : "Blocked"), `bot-status-pill ${s.state === "Waiting" ? "waiting" : "blocked"}`);
-row.append(ctx.dot(s.state), copy, statePill, ctx.icon("chevronRight"));
-box.append(row);
-}
-sec.append(head, box);
-return { count: waiting.length, node: sec };
-}
-function renderOrchestrationSection(hosts) {
-const pending = [];
-for (const h of hosts) {
-const o = M.confirmationRequests ? M.confirmationRequests(h.snapshot?.orchestration) : { gates: [], questions: [], runs: [], tasks: [] };
-const runMap = new Map((o.runs || []).map((r) => [r.id, r]));
-const taskMap = new Map((o.tasks || []).map((tk) => [tk.id, tk]));
-for (const g of o.gates || []) pending.push({ kind: "gate", host: h, item: g, runMap, taskMap });
-for (const q of o.questions || []) pending.push({ kind: "question", host: h, item: q, runMap, taskMap });
-}
-if (!pending.length) {
-for (const [k, e] of orchEntries) if (!e.pending) orchEntries.delete(k);
-return { count: 0, node: null };
-}
-orchCountEl.textContent = String(pending.length);
-const showDev = multiHost();
-const liveKeys = new Set();
-const cardNodes = [];
-for (const p of pending) {
-const key = `${p.host.id || "local"}:${p.kind}:${p.item.id}`;
-liveKeys.add(key);
-const hostReady = () => p.host.connection?.phase === "ready" && !p.host.cached;
-let e = orchEntries.get(key);
-if (!e) {
-const card = el("article", undefined, "gate-card");
-card.dataset.orchestrationId = p.item.id;
-const top = el("div", undefined, "bot-item-head");
-const eyebrow = el("small", t(p.kind === "gate" ? "Approval requested" : "Reply requested"), "eyebrow");
-const hostBadge = el("span", undefined, "device-badge");
-top.append(eyebrow, hostBadge);
-const scope = el("p", undefined, "muted");
-const heading = el("h2");
-const body = el("p");
-const status = el("p", undefined, "muted action-status");
-status.setAttribute("role", "status");
-card.append(top, scope, heading, body);
-e = { key, kind: p.kind, id: p.item.id, host: p.host, card, hostBadge, scope, heading, body, status, pending: false, sent: false, message: "", options: new Map() };
-if (p.kind === "gate") {
-e.actions = el("div", undefined, "gate-options");
-card.append(e.actions, status);
-} else {
-const form = el("form");
-const input = el("textarea");
-const submit = el("button", t("Send reply"), "primary");
-input.placeholder = t("Your reply");
-input.setAttribute("aria-label", t("Your reply"));
-input.required = true;
-const dKey = `orch:${key}`;
-input.value = ctx.state.drafts?.get?.(dKey) || "";
-input.addEventListener("input", () => (input.value ? ctx.state.drafts?.set?.(dKey, input.value) : ctx.state.drafts?.delete?.(dKey)), { signal: ctx.signal });
-submit.type = "submit";
-form.append(input, submit);
-card.append(form, status);
-Object.assign(e, { input, submit, dKey });
-form.addEventListener("submit", (ev) => {
-ev.preventDefault();
-respondOrch(e);
-}, { signal: ctx.signal });
-}
-orchEntries.set(key, e);
-}
-e.host = p.host;
-e.hostBadge.hidden = !showDev || !p.host.name;
-if (!e.hostBadge.hidden) e.hostBadge.textContent = p.host.name;
-const task = p.taskMap.get(p.item.task_id);
-const run = p.runMap.get(p.item.run_id || task?.run_id);
-e.scope.textContent = [run?.title, task?.title].filter(Boolean).join(" · ");
-e.scope.hidden = !e.scope.textContent;
-e.heading.textContent = p.kind === "gate" ? p.item.question : p.item.summary;
-e.body.textContent = p.kind === "question" ? p.item.body || "" : "";
-e.body.hidden = !e.body.textContent;
-e.status.textContent = e.message || (!hostReady() ? t("Reconnect to reply.") : "");
-e.status.hidden = !e.status.textContent;
-if (p.kind === "gate") {
-const btns = [];
-for (const opt of p.item.options || []) {
-let b = e.options.get(opt);
-if (!b) {
-b = button(t(opt), () => respondOrch(e, opt), "secondary");
-e.options.set(opt, b);
-}
-b.disabled = e.pending || e.sent || !hostReady();
-btns.push(b);
-}
-sync(e.actions, btns);
-} else {
-e.submit.disabled = e.pending || e.sent || !hostReady();
-e.input.readOnly = e.sent;
-}
-cardNodes.push(e.card);
-}
-async function respondOrch(e, decision) {
-if (e.pending || e.sent) return;
-if (e.host.connection?.phase !== "ready" || e.host.cached) {
-e.message = t("Reconnect to reply.");
-draw();
-return;
-}
-const submitted = e.input?.value;
-if (e.kind === "question" && !submitted?.trim()) return;
-e.pending = true;
-e.message = t("Sending…");
-draw();
-try {
-await rpcHost(ctx, e.host.id, e.kind === "gate" ? { action: "gate_reply", id: e.id, decision } : { action: "question_reply", id: e.id, body: submitted });
-if (ctx.signal.aborted) return;
-e.sent = true;
-e.message = t(e.kind === "gate" ? "Decision sent." : "Reply sent.");
-if (e.input && e.input.value === submitted) {
-ctx.state.drafts?.delete?.(e.dKey);
-e.input.value = "";
-}
-draw();
-await refreshHost(ctx, e.host.id).catch(() => {});
-ctx.syncTabBar?.();
-} catch (err) {
-e.message = `${t("Could not send reply")}: ${safeMsg(err, t)}`;
-} finally {
-e.pending = false;
-if (!ctx.signal.aborted) draw();
-}
-}
-for (const [k, e] of orchEntries) if (!liveKeys.has(k) && !e.pending) orchEntries.delete(k);
-sync(orchWrap, cardNodes);
-return { count: pending.length, node: orchSec };
-}
-function renderFailedAutomationsNode() {
-if (!failedAutomations.length) return { count: 0, node: null };
-const wrap = el("div", undefined, "bots-items-list");
-const showDev = multiHost();
-for (const f of failedAutomations) {
-const card = el("article", undefined, "bot-decision-card blocked bot-automation-run-row");
-const head = el("div", undefined, "bot-decision-card-head");
-const left = el("div", undefined, "bot-title-line");
-left.append(el("span", t("Failed automation"), "bot-status-pill blocked"));
-if (showDev && f.hostName) left.append(el("span", f.hostName, "device-badge"));
-head.append(left, button(botDisplayName(bots, f.botId), () => openBotDetail(ctx, f.botId, f.hostId, "automations"), "text-button bot-owner-chip"));
-card.append(head, el("strong", f.title, "bot-decision-card-title"));
-if (f.detail) card.append(el("p", f.detail, "account-error bot-decision-card-sub"));
-const actions = el("div", undefined, "bot-decision-card-actions");
-let retryBusy = false;
-const retry = button(
-t("Run now"),
-async () => {
-if (retryBusy || !ready()) return;
-retryBusy = true;
-retry.disabled = true;
-try {
-await rpcHost(ctx, f.hostId, { action: "bots.schedule.run", bot_id: f.botId, schedule_id: f.scheduleId });
-ctx.toast?.(t("Schedule started"));
-await load(true);
-} catch (err) {
-ctx.toast?.(safeMsg(err, t));
-} finally {
-retryBusy = false;
-retry.disabled = !ready();
-}
-},
-"primary small",
-);
-retry.disabled = !ready();
-actions.append(retry);
-card.append(actions);
-wrap.append(card);
-}
-return { count: failedAutomations.length, node: wrap };
-}
-function draw() {
-if (ctx.signal.aborted) return;
-const hosts = filteredHosts();
-const hasBotsCap = botHosts().length > 0;
-refreshBtn.disabled = loading || !hosts.some((h) => h.connection?.phase === "ready");
-const nodes = [];
-if (failure) nodes.push(el("p", failure, "account-error"));
-if (hasBotsCap) {
-for (const btn of filterButtons) {
-btn.className = filter === btn.dataset.filter ? "filter-chip active" : "filter-chip";
-btn.disabled = !ready();
-}
-nodes.push(filterBar);
-}
-const now = Date.now();
-const visibleItems =
-filter === "needs_you"
-? items.filter((i) => i.status === "needs_you")
-: filter === "open"
-? items.filter((i) => i.status !== "done" && i.status !== "canceled" && !isActivelySnoozed(i, now))
-: filter === "waiting"
-? items.filter((i) => i.status === "waiting")
-: filter === "closed"
-? items.filter((i) => i.status === "done" || i.status === "canceled")
-: filter === "snoozed"
-? items.filter((i) => isActivelySnoozed(i, now))
-: items;
-if (filter === "needs_you") {
-const waitingSec = renderWaitingSessionsSection(hosts);
-const orchSecRes = renderOrchestrationSection(hosts);
-const autoFailRes = renderFailedAutomationsNode();
-const pendingAccess = requests.filter((r) => r.status === "pending");
-const sugNode = renderSuggestionsSection(ctx, t, suggestions, bots, ready, () => load(true), true, multiHost());
-const totalEverything =
-visibleItems.length +
-orchSecRes.count +
-pendingAccess.length +
-waitingSec.count +
-autoFailRes.count +
-suggestions.length;
-if (totalEverything === 0 && !loading) {
-nodes.push(clearCard);
-} else {
-// D-1: Choices needed (bot needs_you items with A-inline decision cards + C-detail sheet)
-if (hasBotsCap && (visibleItems.length || itemsCursors.size > 0)) {
-choicesCountEl.textContent = String(visibleItems.length);
-renderItemsList(ctx, t, {
-items: visibleItems,
-bots,
-showBot: true,
-ready,
-onReload: () => load(true),
-cardMap,
-multiHost: multiHost(),
-hideEmpty: true,
-sheetDetail: true,
-container: itemsWrap,
-});
-const cNodes = [choicesHead, itemsWrap];
-if (itemsCursors.size > 0) {
-moreBtn.disabled = !ready();
-cNodes.push(moreBtn);
-}
-sync(choicesSec, cNodes);
-nodes.push(choicesSec);
-}
-// D-2: Approvals needed (orchestration gates/questions + bot access requests)
-const approvalCount = orchSecRes.count + pendingAccess.length;
-if (approvalCount > 0) {
-approvalsCountEl.textContent = String(approvalCount);
-const aNodes = [approvalsHead];
-if (orchSecRes.node) aNodes.push(orchSecRes.node);
-if (pendingAccess.length) {
-aNodes.push(accessCtrl.update({ requests, bots, ready, reload: () => load(true), multiHost: multiHost(), targetHosts: botHosts() }));
-}
-sync(approvalsSec, aNodes);
-nodes.push(approvalsSec);
-}
-// D-3: Blocked & errors (waiting/blocked terminal sessions + failed automations)
-const blockedCount = waitingSec.count + autoFailRes.count;
-if (blockedCount > 0) {
-blockedCountEl.textContent = String(blockedCount);
-const bNodes = [blockedHead];
-if (waitingSec.node) bNodes.push(waitingSec.node);
-if (autoFailRes.node) bNodes.push(autoFailRes.node);
-sync(blockedSec, bNodes);
-nodes.push(blockedSec);
-}
-// D-4: Suggestions
-if (sugNode) nodes.push(sugNode);
-}
-} else if (hasBotsCap) {
-renderItemsList(ctx, t, {
-items: visibleItems,
-bots,
-showBot: true,
-ready,
-onReload: () => load(true),
-cardMap,
-multiHost: multiHost(),
-hideEmpty: false,
-sheetDetail: true,
-container: itemsWrap,
-});
-const fNodes = [itemsWrap];
-if (itemsCursors.size > 0) {
-moreBtn.disabled = !ready();
-fNodes.push(moreBtn);
-}
-sync(choicesSec, fNodes);
-nodes.push(choicesSec);
-} else {
-nodes.push(clearCard);
-}
-sync(list, nodes);
-}
-hydrateTodoFromCache();
-load(false);
-return {
-update() {
-const nextSig = hostSig();
-if (nextSig !== lastHostSig) {
-load(false);
-} else {
-draw();
-}
-},
-};
-};
-M.screens.todo = M.screens["up-next"];
 })();

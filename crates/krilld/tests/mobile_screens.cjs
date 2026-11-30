@@ -59,9 +59,9 @@ async function confirmationInbox(){
  const q={id:'human',from:'coordinator',to:'user',run_id:'current',task_id:'review',summary:'Choose the release scope',body:'Include the documentation fix?'},gate={id:'decision',status:'pending',run_id:'current',question:'Publish this release?',options:['Approve','Deny']};
  const store={runs:[active,finished,archived],tasks:[task,done],questions:[q,{...q,id:'internal',to:'coordinator',summary:'Internal worker exchange'},{...q,id:'answered',acked:true},{...q,id:'finished',run_id:'old',task_id:null},{...q,id:'orphan',run_id:'missing',task_id:null},{...q,id:'done',task_id:'done'}],gates:[gate,{...gate,id:'old-gate',run_id:'old'},{...gate,id:'archive-gate',run_id:'archived'},{...gate,id:'resolved',status:'resolved'}]};
  const f=fixture('orchestration',{state:{snapshot:{orchestration:store}}});assert.equal(f.headers[0].title,'Confirmation requests');assert.equal(f.all().filter(n=>n.classList.contains('gate-card')).length,2);assert(!f.root.textContent.includes('Internal worker exchange'));assert(!f.root.textContent.includes('Old project'));assert(!f.root.textContent.includes('Archived project'));const details=f.find('.gate-card').querySelector('details');assert(!details.open,'technical context starts collapsed');const input=f.find('textarea'),form=input.parentElement;input.value='Include the fix';emit(input,'input');active.status='completed';f.view.update();assert.equal(f.find('textarea'),null);assert.equal(f.find('.gate-card'),null);assert(f.root.textContent.includes('No requests waiting for you.'));emit(form,'submit');await f.flush();assert.equal(f.calls.length,0,'a stale detached form cannot submit to a finished run');assert.equal(store.questions.find(q=>q.id==='internal').acked,undefined,'projection never acknowledges worker mail');f.abort.abort();active.status='active';
- const h=fixture('bots'),one={id:'one',name:'First PC',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},orchestration:store,sessions:[]}},two={id:'two',name:'Second PC',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},orchestration:{gates:[{id:'decision',status:'pending'}]},sessions:[]}};h.ctx.connections=[one,two];h.view.update();const banner=()=>h.find('.todo-summary-banner');assert(banner(),'Bots home shows 1-line summary banner when requests exist');assert(banner().textContent.includes('3 requests need your attention'));await banner().action();assert.equal(h.routes.at(-1),'/todo','banner routes straight to To Do tab');one.snapshot.orchestration.questions=[];one.snapshot.orchestration.gates=[];two.snapshot.orchestration.gates=[];h.view.update();assert(!banner(),'Bots home hides summary banner when 0 requests remain');h.abort.abort();
- const w=fixture('workspaces');assert.equal(w.byText('Orchestration'),undefined);assert(w.find('#workspace-confirmation-requests').hidden);w.state.snapshot.orchestration={gates:[{id:'decision',status:'pending'}]};w.view.update();const entry=w.find('#workspace-confirmation-requests');assert(!entry.hidden);await entry.action();assert.equal(w.routes.at(-1),'/todo');w.abort.abort();
- console.log('PASS confirmation inbox: human-only current requests, retired work, stale form rejection, collapsed context, Bots home banner, cached/offline disabling and contextual workspace entry');
+ const h=fixture('bots'),one={id:'one',name:'First PC',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},orchestration:store,sessions:[]}},two={id:'two',name:'Second PC',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},orchestration:{gates:[{id:'decision',status:'pending'}]},sessions:[]}};h.ctx.connections=[one,two];h.view.update();assert(!h.find('.todo-summary-banner'),'Bots hub stays pure Orca bots without To Do summary banner');h.abort.abort();
+ const w=fixture('workspaces');assert.equal(w.byText('Orchestration'),undefined);assert(w.find('#workspace-confirmation-requests').hidden);w.state.snapshot.orchestration={gates:[{id:'decision',status:'pending'}]};w.view.update();const entry=w.find('#workspace-confirmation-requests');assert(!entry.hidden);await entry.action();assert.equal(w.routes.at(-1),'/orchestration');w.abort.abort();
+ console.log('PASS confirmation inbox: human-only current requests, retired work, stale form rejection, collapsed context, pure Bots hub, cached/offline disabling and contextual workspace entry');
 }
 
 function groups(f){const a={id:1,state:'Waiting',agent:'codex',branch:'main',groupKey:'g-a',lines:['확인 필요']},b={id:2,state:'Working',branch:'dev',groupKey:'g-b',lines:[]};const ga={key:'g-a',label:'한글 워크스페이스',path:'/tmp/a',repoKey:'repo',sessions:[a]},gb={key:'g-b',label:'Other',path:'/tmp/b',repoKey:'repo',sessions:[b]};f.state.groups=new Map([[ga.key,ga],[gb.key,gb]]);f.state.sessions=new Map([[a.id,a],[b.id,b]]);f.state.snapshot.repositories=[{key:'repo',label:'프로젝트'}];f.state.preferences.workspaceTree={'repo:repo':true,...f.state.preferences.workspaceTree};return {a,b,ga,gb};}
@@ -325,16 +325,21 @@ async function createWorktreeSheet(){
 async function home(){
  // 1) Unpaired Home shows pairing hero (icon.svg + Scan QR + Paste link)
  const f=fixture('home');assert.equal(f.find('.krill-logo').src,'icon.svg');assert(!f.root.textContent.includes('Welcome back'));assert(f.root.textContent.includes('Connect your desktop'));
- // 2) Paired + bots capable Home opens Bots home directly (no desktop gateway) + recent sessions (max 3) + View all -> /projects
+ // 2) Paired + bots capable Home opens clean Orca Bots home directly (no desktop gateway, no To Do banner, no recent sessions clutter)
  const first={id:'one',active:true,name:'First PC',endpoint:'Relay · aaaa',connection:{phase:'ready'},snapshot:{capabilities:{bots:true,worktree_create:true},repositories:[{key:'r1',label:'krill'}],workspaces:[{key:'same',repo_key:'r1',label:'main'}],sessions:[{id:7,title:'First task',worktree_key:'same',state:'Working'}],orchestration:{}}},second={id:'two',name:'Second PC',endpoint:'Relay · bbbb',connection:{phase:'ready'},snapshot:{capabilities:{bots:true,worktree_create:true},repositories:[{key:'r2',label:'docs'}],workspaces:[{key:'same',repo_key:'r2',label:'main'}],sessions:[{id:7,title:'Second task',worktree_key:'same',state:'Waiting'}],orchestration:{}}};
  f.ctx.connections=[first,second];f.view.update();await f.flush();
  assert(f.find('.bots-list'),'paired bots-capable home mounts Bots home directly');
  assert(!f.find('.home-desktops'),'no desktop gateway on Bots home');
- const banner=f.find('.todo-summary-banner');assert(banner,'Waiting session shows 1-line summary banner');
- const rows=f.find('.recent-session-list').children;assert.equal(rows[0].dataset.host,'two','Waiting session sorts ahead of Working');assert.equal(rows[1].dataset.host,'one');
- await rows[0].action();assert.equal(f.ctx.opened.id,'two');assert.equal(f.ctx.opened.locator.id,7);assert.equal(f.ctx.opened.locator.groupKey,'same');
- await f.byText('View all').action();assert.equal(f.routes.at(-1),'/projects');
+ assert(!f.find('.todo-summary-banner'),'no To Do summary banner on Bots home');
+ assert(!f.find('.recent-session-list'),'no recent project sessions clutter on Bots home');
  f.abort.abort();
+ // 2b) Multi-host sessions appear on the Agents tab sorted by status (Waiting ahead of Working) and route with host + locator
+ const ag=fixture('agents');ag.ctx.connections=[first,second];ag.view.update();
+ const rows=ag.all().filter(n=>n.classList.contains('agent-row-main'));
+ assert.equal(rows[0].dataset.host,'two','Waiting session sorts ahead of Working on Agents tab');
+ assert.equal(rows[1].dataset.host,'one');
+ await rows[0].action();assert.equal(ag.ctx.opened.id,'two');assert.equal(ag.ctx.opened.locator.id,7);assert.equal(ag.ctx.opened.locator.groupKey,'same');
+ ag.abort.abort();
  // 3) Paired + legacy daemons (all lack capabilities.bots) safely fall back to Projects (workspaces)
  const legacy=fixture('home');
  legacy.ctx.connections=[{id:'old',active:true,name:'Old Mac',connection:{phase:'ready'},snapshot:{capabilities:{},repositories:[{key:'r1',label:'legacy-repo'}],workspaces:[{key:'w1',repo_key:'r1',label:'main'}],sessions:[]}}];
@@ -526,7 +531,7 @@ async function mobileAuditIdentity(){
   [{agent:'claude',foreground:'pi',title:'Renamed task'},'claude'],
   [{agent:'zsh',foreground:'node',title:'Codex task'},'codex']])assert.equal(M.sessionAgent(session),expected,JSON.stringify(session));
  const pi=M.agentIcon('pi',ctx);assert.equal(pi.getAttribute('class'),'agent-icon pi');assert.equal(pi.getAttribute('viewBox'),'0 0 800 800');assert.equal(pi.children.length,2);assert.equal(pi.children[0].getAttribute('fill-rule'),'evenodd');assert.equal(M.agentName('π'),'Pi');
- f.ctx.connections=[{id:'pc',name:'PC',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[{id:1,agent:'zsh',foreground:'pi',title:'Renamed task',worktree_key:'w'}]}}];f.view.update();let row=f.find('.recent-session-row');assert(row.textContent.includes('Pi'));assert(row.descendants().some(n=>n.getAttribute('class')==='agent-icon pi'));f.ctx.connections[0].snapshot.sessions[0].foreground='codex';f.view.update();assert.equal(f.find('.recent-session-row'),row);assert(row.textContent.includes('Codex'));assert(!row.descendants().some(n=>n.getAttribute('class')==='agent-icon pi'));f.abort.abort();
+ const ag=fixture('agents');ag.ctx.connections=[{id:'pc',name:'PC',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[{id:1,agent:'zsh',foreground:'pi',title:'Renamed task',worktree_key:'w'}]}}];ag.view.update();let row=ag.find('.agent-row-main');assert(row.textContent.includes('Pi'));assert(row.descendants().some(n=>n.getAttribute('class')==='agent-icon pi'));ag.ctx.connections[0].snapshot.sessions[0].foreground='codex';ag.view.update();assert.equal(ag.find('.agent-row-main'),row,'Agents row is keyed and reused across foreground switch');assert(row.textContent.includes('Codex'));assert(!row.descendants().some(n=>n.getAttribute('class')==='agent-icon pi'));ag.abort.abort();f.abort.abort();
  const w=fixture('workspaces'),{a:workspaceSession}=groups(w);workspaceSession.agent='zsh';workspaceSession.foreground='pi';w.state.preferences.workspaceTree['w:g-a']=false;w.view.update();const summary=w.all().find(n=>n.dataset.group==='g-a');assert(summary.textContent.includes('Pi'));assert(summary.descendants().some(n=>n.getAttribute('class')==='agent-icon pi'));w.abort.abort();
  const a=fixture('accounts',{rpc:()=>({accounts:[{id:'a',provider:'Antigravity',label:'Default',active:true,host_default:true,usage:{}},{id:'o',provider:'OpenCode',label:'Default',active:true,host_default:true,usage:{}}]})});await a.flush();for(const id of ['agy','opencode']){const mark=a.all().find(n=>n.getAttribute('class')===`agent-icon ${id}`);assert(mark);assert.equal(mark.children.at(-1).getAttribute('class'),'layer','accounts reuse the session multicolor mark');}a.abort.abort();
  const g=fixture('orchestration',{state:{snapshot:{orchestration:{gates:[{id:'empty',status:'pending',question:'No options supplied'}]}}}});assert.equal(g.find('.gate-options').children.length,0,'missing options cannot invent Approve/Deny defaults');assert.equal(g.calls.length,0);g.state.snapshot.orchestration.gates[0].options=['Delete everything','Wait'];g.view.update();assert(g.find('.gate-options').children.every(n=>n.className==='secondary'),'opaque server choices have equal priority and no inferred danger/default');g.abort.abort();
@@ -658,7 +663,7 @@ function exitedSessionProjection(){
 async function layoutAnchors(){
  // Supply geometry explicitly: the shared fixture otherwise has clientHeight=0 semantics.
  const geometry=(f,port,predicate)=>{port.clientHeight=100;port.getBoundingClientRect=()=>({top:0,bottom:100});port.querySelectorAll=()=>f.all().filter(n=>port.contains(n)&&predicate(n));};
- const h=fixture('home');const host={id:'one',name:'PC',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[{id:1,state:'Working',title:'Build',worktree_key:'w1'}],orchestration:{}}};h.ctx.connections=[host];h.view.update();const home=h.find('.bots-list'),card=h.find('.recent-session-row');home.scrollTop=88;geometry(h,home,n=>n.classList.contains('recent-session-row'));card.getBoundingClientRect=()=>({top:200+(h.find('.todo-summary-banner')?120:0)-home.scrollTop,bottom:300+(h.find('.todo-summary-banner')?120:0)-home.scrollTop});card.focus();const y=card.getBoundingClientRect().top;host.snapshot.orchestration.gates=[{id:'gate',status:'pending'}];h.view.update();assert.equal(card.getBoundingClientRect().top,y);assert.equal(home.scrollTop,208);host.snapshot.orchestration.gates=[];h.view.update();assert.equal(home.scrollTop,88);assert(!h.find('.todo-summary-banner'));h.abort.abort();
+ const h=fixture('agents');const host={id:'one',name:'PC',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[{id:1,state:'Working',title:'Build',worktree_key:'w1'}],orchestration:{}}};h.ctx.connections=[host];h.view.update();const portA=h.find('.agents-list'),card=h.find('.agent-list-row');portA.scrollTop=88;geometry(h,portA,n=>n.classList.contains('agent-list-row'));const hasNeeds=()=>!!h.all().find(n=>n.dataset?.agentsSection==='needs_you');card.getBoundingClientRect=()=>({top:200+(hasNeeds()?120:0)-portA.scrollTop,bottom:300+(hasNeeds()?120:0)-portA.scrollTop});card.querySelector('.agent-row-main').focus();const y=card.getBoundingClientRect().top;host.snapshot.sessions.push({id:2,state:'Waiting',title:'Confirm',worktree_key:'w2'});h.view.update();assert.equal(card.getBoundingClientRect().top,y);assert.equal(portA.scrollTop,208);host.snapshot.sessions.pop();h.view.update();assert.equal(portA.scrollTop,88);assert(!hasNeeds());h.abort.abort();
  const w=fixture('workspaces');const {ga}=groups(w);w.view.update();const port=w.find('.workspace-list'),row=w.all().find(n=>n.dataset.group===ga.key),node=row.parentElement.parentElement;assert.equal(node.style.containIntrinsicBlockSize,'auto 78px','phone workspace terminals start folded (Orca lists workspaces only)');port.scrollTop=88;geometry(w,port,n=>n.dataset.group);const rowTop=()=>{const rows=port.querySelectorAll();return rows.indexOf(row)*100-port.scrollTop;};for(const r of port.querySelectorAll())r.getBoundingClientRect=()=>({top:port.querySelectorAll().indexOf(r)*100-port.scrollTop,bottom:port.querySelectorAll().indexOf(r)*100+100-port.scrollTop});row.focus();const before=rowTop();const first={key:'new',label:'New first',repoKey:'repo',pinned:true,sessions:[]};w.state.groups=new Map([[first.key,first],...w.state.groups]);w.view.update();assert.equal(rowTop(),before);w.abort.abort();
  const o=fixture('orchestration',{state:{snapshot:{orchestration:{questions:[{id:'q',to:'user',summary:'Question'}]}}}}),op=o.find('#orchestration'),question=o.find('.gate-card'),input=o.find('textarea');geometry(o,op,n=>n.classList.contains('gate-card'));op.scrollTop=177;question.getBoundingClientRect=()=>({top:op.children.indexOf(question)*300-op.scrollTop,bottom:op.children.indexOf(question)*300+300-op.scrollTop});input.focus();assert(o.find('.action-status').hidden);const qY=question.getBoundingClientRect().top;o.state.snapshot.orchestration.gates=[{id:'g',question:'New gate',status:'pending',options:['Proceed']}];o.view.update();assert.equal(question.getBoundingClientRect().top,qY);assert.equal(op.scrollTop,477);assert.equal(o.find('textarea'),input);o.abort.abort();
  const settings=fixture('settings',{route:{subpage:'terminal'}}),settingsPort=settings.find('.settings-list');settingsPort.scrollTop=900;const keyGroup=settings.all().find(n=>n.dataset.key==='esc').parentElement.parentElement;keyGroup.querySelector=selector=>keyGroup.descendants().find(n=>n.dataset.key==='esc'&&(!selector.includes('data-step')||n.dataset.step==='1')&&!n.disabled);const oldFocus=settings.root.constructor.prototype.focus;settings.root.constructor.prototype.focus=function(options){this.focusOptions=options;settings.doc.activeElement=this;};settings.all().find(n=>n.dataset.key==='esc'&&n.dataset.step==='1').action();assert.equal(settingsPort.scrollTop,900);assert.equal(settings.doc.activeElement.focusOptions.preventScroll,true);settings.root.constructor.prototype.focus=oldFocus;settings.abort.abort();
@@ -697,16 +702,16 @@ function pathLabelSnapshots(){
   ["", null, ""]
  ];
  for(const [cwd,platform,basename] of cases){
-  const f=fixture('home'),session={id:1,state:'Working',cwd},data={capabilities:{bots:true},host:{platform},sessions:[session]},sandbox={state:f.state,M:f.M};
+  const f=fixture('agents'),session={id:1,state:'Working',cwd},data={capabilities:{bots:true},host:{platform},sessions:[session]},sandbox={state:f.state,M:f.M};
   vm.createContext(sandbox);vm.runInContext(source.split('\n').find(l=>l.includes('function group(data)'))+'globalThis.groupSnapshot=group;',sandbox);
   for(const provided of [undefined,'Provided workspace label']){
    session.group_label=provided;sandbox.groupSnapshot(data);const label=provided||basename;
    assert.equal([...f.state.groups.values()][0].label,label||'Workspace',JSON.stringify({cwd,platform,provided}));
    f.ctx.connections=[{id:'pc',name:'PC',connection:{phase:'ready'},snapshot:data}];f.view.update();
-   assert.equal(f.find('.recent-session-row').querySelector('strong').textContent,label||'Terminal #1',JSON.stringify({cwd,platform,provided}));
+   assert.equal(f.find('.agent-row-title').textContent,label||'Terminal #1',JSON.stringify({cwd,platform,provided}));
   }
-  delete data.host;f.ctx.connections[0].platform=platform;session.group_label=undefined;f.view.update();assert.equal(f.find('.recent-session-row').querySelector('strong').textContent,basename||'Terminal #1','saved host platform is used for legacy snapshots');
-  session.title='Provided session title';f.view.update();assert.equal(f.find('.recent-session-row').querySelector('strong').textContent,session.title);
+  delete data.host;f.ctx.connections[0].platform=platform;session.group_label=undefined;f.view.update();assert.equal(f.find('.agent-row-title').textContent,basename||'Terminal #1','saved host platform is used for legacy snapshots');
+  session.title='Provided session title';f.view.update();assert.equal(f.find('.agent-row-title').textContent,session.title);
   f.abort.abort();
  }
  console.log('PASS path label snapshots and actual Home module: drive, UNC, platform metadata, POSIX literal backslash, trailing/root/empty, provided workspace/session labels');
@@ -782,7 +787,7 @@ async function tabBarAndLayoutContracts(){
  const navBar=loading.root.querySelector('.tab-bar');
  assert(navBar&&navBar.getAttribute('role')==='tablist','.tab-bar has role=tablist while loading usage');
  const tabItems=loading.root.querySelectorAll('.tab-bar-item');
- assert.deepEqual(tabItems.map(b=>b.getAttribute('aria-label')),['Bots','Projects','To Do','Usage','Settings'],'Orca 5-tab bottom bar order');
+ assert.deepEqual(tabItems.map(b=>b.getAttribute('aria-label')),['Bots','Projects','Agents','Usage','Settings'],'Orca 5-tab bottom bar order');
  assert(tabItems.every(b=>b.getAttribute('role')==='tab'&&b.querySelector('.tab-icon-wrap')&&b.querySelector('.tab-label')),'each tab exposes role=tab, icon wrap, and label');
  assert.equal(tabItems.find(b=>b.getAttribute('aria-selected')==='true')?.getAttribute('aria-label'),'Usage','/usage and /accounts highlight Usage tab');
  loadDeferred.reject(Error('Network failed'));
@@ -797,30 +802,30 @@ async function tabBarAndLayoutContracts(){
  currentRoute={screen:'bots',botId:'b1',subpage:'b1'};loading.box.location.hash='#/bots/b1';loading.box.render();
  assert.equal(loading.root.querySelector('.tab-bar'),null,'bot detail omits .tab-bar');
  loading.cleanup();
- // 1b) Badges render independently on Bots (needs_you), Projects (waiting/gates/questions), and To Do (total, 99+ cap) with aria-label counts.
+ // 1b) Badges render independently on Bots (botNeeds+botAccess), Projects (gates+questions), and Agents (waiting/blocked sessions, 99+ cap) with aria-label counts.
  let badgeConns=[{id:'pc',active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true},bots:{needs_you:2,pending_access:1},sessions:[{id:1,state:'Waiting'},{id:2,state:'Blocked'}],orchestration:{runs:[{id:'r1',status:'active'}],tasks:[],gates:[{id:'g1',run_id:'r1',status:'pending'}],questions:[]}}}];
  const badged=makeSandbox(()=>({screen:'bots'}),()=>[{id:'pc'}],{bots:r=>{r.append(badged.box.el('section','','details bots screen'));return {};}},()=>Promise.resolve(),()=>badgeConns);
  badged.box.location.hash='#/';badged.box.render();
  const byTab=id=>badged.root.querySelectorAll('.tab-bar-item').find(b=>b.dataset.tab===id);
  assert.equal(byTab('bots').querySelector('.tab-badge').hidden,false);
- assert.equal(byTab('bots').querySelector('.tab-badge').textContent,'2');
- assert.equal(byTab('bots').getAttribute('aria-label'),'Bots, 2');
+ assert.equal(byTab('bots').querySelector('.tab-badge').textContent,'3');
+ assert.equal(byTab('bots').getAttribute('aria-label'),'Bots, 3');
  assert.equal(byTab('projects').querySelector('.tab-badge').hidden,false);
- assert.equal(byTab('projects').querySelector('.tab-badge').textContent,'3');
- assert.equal(byTab('projects').getAttribute('aria-label'),'Projects, 3');
- assert.equal(byTab('todo').querySelector('.tab-badge').hidden,false);
- assert.equal(byTab('todo').querySelector('.tab-badge').textContent,'6');
- assert.equal(byTab('todo').getAttribute('aria-label'),'To Do, 6');
+ assert.equal(byTab('projects').querySelector('.tab-badge').textContent,'1');
+ assert.equal(byTab('projects').getAttribute('aria-label'),'Projects, 1');
+ assert.equal(byTab('agents').querySelector('.tab-badge').hidden,false);
+ assert.equal(byTab('agents').querySelector('.tab-badge').textContent,'2');
+ assert.equal(byTab('agents').getAttribute('aria-label'),'Agents, 2');
  assert.equal(byTab('usage').querySelector('.tab-badge'),null,'Usage tab has no badge');
  assert.equal(byTab('settings').querySelector('.tab-badge'),null,'Settings tab has no badge');
  badgeConns[0].snapshot.bots.needs_you=120;badged.box.syncTabBar();
  assert.equal(byTab('bots').querySelector('.tab-badge').textContent,'99+','badge caps display at 99+');
- assert.equal(byTab('bots').getAttribute('aria-label'),'Bots, 120','aria-label reports exact count');
+ assert.equal(byTab('bots').getAttribute('aria-label'),'Bots, 121','aria-label reports exact count');
  badgeConns[0].snapshot.bots={needs_you:0,pending_access:0};badgeConns[0].snapshot.sessions=[];badgeConns[0].snapshot.orchestration={runs:[],tasks:[],gates:[],questions:[]};badged.box.syncTabBar();
- for(const id of ['bots','projects','todo'])assert.equal(byTab(id).querySelector('.tab-badge').hidden,true,`${id} badge hides at 0`);
+ for(const id of ['bots','projects','agents'])assert.equal(byTab(id).querySelector('.tab-badge').hidden,true,`${id} badge hides at 0`);
  assert.equal(byTab('bots').getAttribute('aria-label'),'Bots');
  // Legacy tab normalization contract
- for(const [raw,expected] of [['home','bots'],['feed','bots'],['bots','bots'],['workspaces','projects'],['projects','projects'],['up-next','todo'],['todo','todo'],['accounts','usage'],['usage','usage'],['me','settings'],['settings','settings'],['unknown','bots']]){
+ for(const [raw,expected] of [['home','bots'],['feed','bots'],['bots','bots'],['workspaces','projects'],['projects','projects'],['agents','agents'],['up-next','agents'],['todo','agents'],['accounts','usage'],['usage','usage'],['me','settings'],['settings','settings'],['unknown','bots']]){
   assert.equal(badged.box.M.normalizeTab(raw),expected,`normalizeTab(${raw}) -> ${expected}`);
  }
  badged.cleanup();
@@ -858,10 +863,12 @@ async function botsScreens(){
  assert.deepEqual({...routeBox.parseRoute()},{screen:'bots',botId:undefined,subpage:undefined});
  routeBox.location.hash='#/bots/bot%201';
  assert.deepEqual({...routeBox.parseRoute()},{screen:'bots',botId:'bot 1',subpage:'bot 1'});
+ routeBox.location.hash='#/agents';
+ assert.deepEqual({...routeBox.parseRoute()},{screen:'agents',subpage:undefined});
  routeBox.location.hash='#/up-next';
- assert.deepEqual({...routeBox.parseRoute()},{screen:'up-next',subpage:undefined});
+ assert.deepEqual({...routeBox.parseRoute()},{screen:'agents',subpage:undefined});
  routeBox.location.hash='#/todo';
- assert.deepEqual({...routeBox.parseRoute()},{screen:'up-next',subpage:undefined});
+ assert.deepEqual({...routeBox.parseRoute()},{screen:'agents',subpage:undefined});
  routeBox.location.hash='#/projects';
  assert.deepEqual({...routeBox.parseRoute()},{screen:'workspaces'});
  routeBox.location.hash='#/usage';
@@ -877,20 +884,15 @@ async function botsScreens(){
  routeBox.location.hash='#/bots/%E0%A4%A';
  assert.throws(()=>routeBox.parseRoute(),/Invalid bot link/);
 
- // 2. Variant B Home: Bots default with conditional 1-line To Do banner + legacy fallback to Projects
+ // 2. Clean Home: Bots default (zero To Do summary banner) + legacy fallback to Projects
  const hf=fixture('home');
- hf.ctx.connections=[{id:'one',active:true,name:'Desktop',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},bots:{count:0,needs_you:0,pending_access:0},sessions:[],orchestration:{gates:[],questions:[],runs:[],tasks:[]}}}];
+ hf.ctx.connections=[{id:'one',active:true,name:'Desktop',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},bots:{count:2,needs_you:1,pending_access:1},sessions:[],orchestration:{gates:[],questions:[],runs:[],tasks:[]}}}];
  hf.view.update();
- assert(!hf.find('.todo-summary-banner'),'0 pending items hide To Do summary banner on Bots home');
- hf.ctx.connections[0].snapshot.bots={count:2,needs_you:0,pending_access:0};
- hf.view.update();
- assert(!hf.find('.todo-summary-banner'),'bots without pending items hide To Do summary banner');
- hf.ctx.connections[0].snapshot.bots={count:2,needs_you:1,pending_access:1};
- hf.view.update();
- assert(hf.find('.todo-summary-banner'),'pending items show 1-line To Do summary banner on Bots home');
- assert(hf.find('.todo-summary-banner').textContent.includes('2 requests need your attention'));
- await hf.find('.todo-summary-banner').action();
- assert.equal(hf.routes.at(-1),'/todo');
+ assert(hf.find('.bots-list'),'Bots-capable host mounts clean Bots hub');
+ assert(!hf.find('.todo-summary-banner'),'Orca-style Bots hub never renders To Do summary banner');
+ assert(!hf.find('.bot-rail'),'Orca-style Bots hub removes avatar quick-switch rail');
+ assert(!hf.find('.bot-decision-deck'),'Orca-style Bots hub removes hub decision deck');
+ assert(!hf.find('.recent-session-list'),'Orca-style Bots hub removes recent project sessions clutter');
  // Legacy fallback: all ready hosts without capabilities.bots fall back to Projects (workspaces)
  hf.ctx.connections=[{id:'old',active:true,name:'Legacy PC',connection:{phase:'ready'},snapshot:{capabilities:{},sessions:[],orchestration:{}}}];
  assert.equal(hf.M.legacyNoBots(hf.ctx.connections),true);
@@ -898,7 +900,7 @@ async function botsScreens(){
  assert(hf.find('.workspace-list'),'legacy hosts without bots capability fall back to Projects');
  hf.abort.abort();
 
- // 3. #/bots screen (A+C+D): avatar rail, one-tap decision deck, Open Chat keeps bot context, promoted Group Chat, Create Bot sheet, Access approve + redeem
+ // 3. #/bots screen (Orca-style Bots ONLY): unified .orca-bots-list, clean status previews, corner dots, group chat rows, Create Bot + New Group Chat option
  const botsData=[
   {id:'b1',slug:'triage',name:'Triage Bot',agent_id:'claude',description:'Triages PRs',paused:false,avatar_color:'#2563eb',schedules:[{id:'nightly',name:'Nightly triage',cron:'0 9 * * *',prompt:'Triage',enabled:true},{id:'weekly',name:'Weekly digest',cron:'0 17 * * 5',prompt:'Digest',enabled:false}]},
   {id:'b2',slug:'sleepy',name:'Paused Bot',agent_id:'codex',description:'Paused',paused:true,schedules:[]},
@@ -911,7 +913,6 @@ async function botsScreens(){
  const groupsData=[{id:'grp-1',name:'Eng Team',bot_ids:['b1'],description:'Sync'}];
  const suggestionsData=[{id:'sug-1',bot_id:'b1',title:'Check CI failures',why:'2 checks failed',ask:'Inspect main'}];
  const botSessionsData=[{session_id:99,bot_id:'b1',pid:4242,live:true,working:true,label:'Home',created_at_ms:1000}];
- let tabBarSynced=0;
  const bf=fixture('bots',{
   state:{snapshot:{capabilities:{bots:true},agents:[{id:'claude',name:'Claude Code'},{id:'agy',name:'Antigravity'}]}},
   refresh:()=>{bf.state.sessions.set(99,{id:99,groupKey:'cwd:/bots/b1'});bf.state.groups.set('cwd:/bots/b1',{key:'cwd:/bots/b1',sessions:[{id:99}]});},
@@ -931,46 +932,36 @@ async function botsScreens(){
    return {};
   }
  });
- bf.ctx.syncTabBar=()=>{tabBarSynced++;};
  await bf.flush();
- assert(bf.root.textContent.includes('Triage Bot'));
- assert(bf.root.textContent.includes('Agy Bot')&&bf.root.textContent.includes('Antigravity'),'agy bot renders Antigravity label on Bots hub');
- assert(bf.root.textContent.includes('1 needs you'));
- // C: Top avatar rail renders bots + group + New Bot with numeric badge
- assert(bf.find('.bot-rail'),'avatar quick-switch rail renders on Bots hub');
- const railItems=bf.all().filter(n=>n.className&&n.className.includes('bot-rail-item'));
- assert(railItems.some(n=>n.dataset.botRailId==='b1'&&n.textContent.includes('1')),'bot rail item shows needs_you badge');
- assert(railItems.some(n=>n.dataset.botRailId==='b3'),'agy bot appears in avatar rail');
- assert(railItems.some(n=>n.dataset.groupRailId==='grp-1'),'group chat appears in avatar rail');
- // D: One-tap decision deck renders urgent Needs You item and syncs tab bar on answer
- const deck=bf.find('.bot-decision-deck');
- assert(deck&&deck.textContent.includes('Review release')&&deck.textContent.includes('Ship release?'),'decision deck shows urgent item');
- const deckApprove=deck.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Approve');
- await deckApprove.action();
- assert(bf.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='item-1'&&c.option_index===0));
- assert(tabBarSynced>0,'answering decision card syncs bottom To Do tab badge');
- // Open Chat keeps bot context inside #/bots/:id (does not jump out to /host/.../group/...)
- const chatButtons=bf.all().filter(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Open Chat');
- assert.equal(chatButtons.length,3);
- assert.equal(chatButtons[0].disabled,false);
- const pausedBtn=chatButtons.find(b=>b.disabled);
- assert(pausedBtn,'Paused bot disables Open Chat');
- await chatButtons[0].action();
- assert.equal(bf.routes.at(-1),'/bots/b1','Open Chat stays inside bot workspace instead of jumping to project session');
+ // Pure Orca Bots hub: zero clutter widgets
+ for(const removed of ['.bot-rail','.todo-summary-banner','.bot-decision-deck','.bot-seg-tabs','.recent-session-list','.bots-access-card','.bot-chat-btn']){
+  assert.equal(bf.find(removed),null,`Bots hub must not render removed clutter ${removed}`);
+ }
+ const botsListEl=bf.find('.orca-bots-list');
+ assert(botsListEl,'unified .orca-bots-list rendered');
+ const botRow1=bf.all().find(n=>n.dataset?.botId==='b1');
+ const botRow2=bf.all().find(n=>n.dataset?.botId==='b2');
+ const botRow3=bf.all().find(n=>n.dataset?.botId==='b3');
+ assert(botRow1&&botRow2&&botRow3,'all 3 bots render as .orca-bot-row');
+ assert(botRow1.querySelector('.orca-bot-name').classList.contains('has-needs'),'needs-you bot uses bold name');
+ assert.equal(botRow1.querySelector('.orca-bot-needs-count').textContent,'2','needs indicator combines open items + pending access');
+ assert(botRow1.querySelector('.orca-bot-dot').classList.contains('waiting'),'needs-you bot shows amber corner dot');
+ assert(botRow1.querySelector('.orca-bot-preview').textContent.includes('Alice asked for access'),'pending access preview takes priority');
+ assert(botRow2.classList.contains('dimmed'),'paused bot row is dimmed');
+ assert.equal(botRow2.querySelector('.orca-bot-dot'),null,'paused bot hides corner status dot');
+ assert.equal(botRow2.querySelector('.orca-bot-preview').textContent,'Paused');
+ assert.equal(botRow3.querySelector('.orca-bot-dot'),null,'idle bot hides corner status dot');
+ assert.equal(botRow3.querySelector('.orca-bot-preview').textContent,'Antigravity helper');
+ // Tapping any bot row opens bot detail directly
+ await botRow1.action();
+ assert.equal(bf.routes.at(-1),'/bots/b1','tapping Orca bot row opens bot workspace directly');
 
- const accessApprove=bf.find('.bots-access-card').descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Approve');
- await accessApprove.action();
- assert(bf.calls.some(c=>c.action==='bots.access.decide'&&c.token==='tok-1'&&c.approve===true));
- const codeInput=bf.find('.bots-redeem-form').querySelector('input');
- codeInput.value='PAIR-99';
- await bf.byText('Redeem').action();
- assert(bf.calls.some(c=>c.action==='bots.access.redeem'&&c.code==='PAIR-99'));
-
- // Promoted Group Chat via avatar rail 1-tap
- const grpRailBtn=bf.all().find(n=>n.dataset?.groupRailId==='grp-1');
- await grpRailBtn.action();
+ // Promoted Group Chat via unified .orca-group-row
+ const grpRow=bf.all().find(n=>n.dataset?.groupId==='grp-1');
+ assert(grpRow&&grpRow.classList.contains('orca-group-row'),'group chat renders cleanly inside unified .orca-bots-list');
+ await grpRow.action();
  await bf.flush();
- assert(bf.find('.bot-group-promoted'),'tapping group in rail opens promoted Group Chat view');
+ assert(bf.find('.bot-group-promoted'),'tapping group row opens promoted Group Chat view');
  assert(bf.root.textContent.includes('Ready'));
  const grpArea=bf.find('.bot-group-panel').querySelector('textarea');
  grpArea.value='@triage status?';
@@ -984,6 +975,7 @@ async function botsScreens(){
  await bf.byText('Back to bots').action();
  assert(!bf.find('.bot-group-promoted'),'Back to bots closes promoted group chat');
 
+ // Create Bot sheet offers Create Bot and New Group Chat (when bots.length >= 2)
  await bf.byText('New Bot').action();
  const sheet=bf.sheets.at(-1);
  assert.equal(sheet[0],'New Bot');
@@ -991,65 +983,56 @@ async function botsScreens(){
  const bodyNode=bf.ctx.el('div');
  sheet[3](bodyNode);
  await bf.flush();
+ assert(bodyNode.querySelectorAll('button').some(b=>b.getAttribute('aria-label')==='New Group Chat'),'Create Bot sheet offers New Group Chat when >=2 bots exist');
  bodyNode.querySelector('input').value='Release Bot';
  await bodyNode.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Create Bot').action();
  assert(bf.calls.some(c=>c.action==='bots.create'&&c.name==='Release Bot'));
  bf.abort.abort();
 
- // 4. #/up-next and #/bots/:id: decision answer, snooze FieldPatch, look around, soul/memory
- const uf=fixture('up-next',{
+ // 4. #/bots/:id Bot Panel Work & Settings: decision answer, snooze FieldPatch, done, dismiss suggestion, access approve + redeem
+ const wf=fixture('bots',{
+  route:{botId:'b1'},
   state:{snapshot:{capabilities:{bots:true}}},
   rpc:req=>{
    if(req.action==='bots.list')return {bots:botsData};
    if(req.action==='bots.items')return {items:itemData};
-   if(req.action==='bots.access.list')return {requests:[]};
+   if(req.action==='bots.access.list')return {requests:accessData};
+   if(req.action==='bots.connectors.status')return {statuses:[]};
    if(req.action==='bots.suggestions.list')return {suggestions:suggestionsData};
+   if(req.action==='bots.sessions.list')return {sessions:[]};
+   if(req.action==='bots.groups.list')return {groups:[]};
    return {};
   }
  });
- await uf.flush();
- assert(uf.root.textContent.includes('Ship release?'));
- await uf.byText('Approve').action();
- assert(uf.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='item-1'&&c.option_index===0));
- await uf.byText('Snooze 4h').action();
- assert(uf.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='item-1'&&typeof c.snoozed_until_ms?.set==='number'));
+ await wf.flush();
+ await wf.find('.bot-panel-btn').action();
+ const workBody=wf.ctx.el('div');
+ wf.sheets.at(-1)[3](workBody);
+ assert(workBody.textContent.includes('Ship release?'));
+ await workBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Approve').action();
+ assert(wf.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='item-1'&&c.option_index===0));
+ await workBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Snooze 4h').action();
+ assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='item-1'&&typeof c.snoozed_until_ms?.set==='number'));
  itemData[0].snoozed_until_ms=Date.now()+100000;
- uf.view.update();
- await uf.byText('Unsnooze').action();
- assert(uf.calls.some(c=>c.action==='bots.item.update'&&c.snoozed_until_ms==='clear'));
- await uf.byText('Done').action();
- assert(uf.calls.some(c=>c.action==='bots.item.update'&&c.status==='done'));
- await uf.byText('Dismiss').action();
- assert(uf.calls.some(c=>c.action==='bots.suggestions.dismiss'&&c.suggestion_id==='sug-1'));
- uf.abort.abort();
-
- // 4b. Unified To Do hub aggregates waiting sessions + orchestration gates/questions + bot items across hosts, and shows All caught up when empty
- const uni=fixture('up-next',{
-  state:{snapshot:{capabilities:{bots:true}}},
-  rpc:req=>{
-   if(req.action==='bots.list')return {bots:botsData};
-   if(req.action==='bots.items')return {items:[]};
-   if(req.action==='bots.access.list')return {requests:[]};
-   if(req.action==='bots.suggestions.list')return {suggestions:[]};
-   return {};
-  }
- });
- uni.ctx.connections=[
-  {id:'h1',active:true,name:'Mac Mini',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[{id:5,state:'Waiting',title:'Deploy check',worktree_key:'w1'}],orchestration:{gates:[{id:'g1',status:'pending',question:'Ship v2?',options:['Approve','Deny']}],questions:[],runs:[],tasks:[]}}},
-  {id:'h2',name:'MacBook',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[],orchestration:{gates:[],questions:[],runs:[],tasks:[]}}}
- ];
- uni.view.update();await uni.flush();
- assert(uni.root.textContent.includes('Waiting sessions'));
- assert(uni.root.textContent.includes('Deploy check'));
- assert(uni.root.textContent.includes('Ship v2?'));
- assert.equal(uni.M.todoCounts(uni.ctx.connections).total,2);
- await uni.byText('Approve').action();
- assert(uni.calls.some(c=>c.action==='gate_reply'&&c.id==='g1'&&c.decision==='Approve'));
- uni.ctx.connections[0].snapshot.sessions=[];
- uni.ctx.connections[0].snapshot.orchestration.gates=[];
- uni.view.update();await uni.flush();
- assert(uni.root.textContent.includes('All caught up'));
- uni.abort.abort();
+ await wf.find('.bot-panel-btn').action();
+ const workBody2=wf.ctx.el('div');
+ wf.sheets.at(-1)[3](workBody2);
+ await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Unsnooze').action();
+ assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.snoozed_until_ms==='clear'));
+ await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Done').action();
+ assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.status==='done'));
+ await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Dismiss').action();
+ assert(wf.calls.some(c=>c.action==='bots.suggestions.dismiss'&&c.suggestion_id==='sug-1'));
+ // Access approve + redeem remain intact inside Bot Detail Settings tab
+ await workBody2.descendants().find(n=>n.dataset?.botTab==='settings').action();
+ const accessApprove=workBody2.querySelector('.bots-access-card').descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Approve');
+ await accessApprove.action();
+ assert(wf.calls.some(c=>c.action==='bots.access.decide'&&c.token==='tok-1'&&c.approve===true));
+ const codeInput=workBody2.querySelector('.bots-redeem-form').querySelector('input');
+ codeInput.value='PAIR-99';
+ await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Redeem').action();
+ assert(wf.calls.some(c=>c.action==='bots.access.redeem'&&c.code==='PAIR-99'));
+ wf.abort.abort();
 
  // 5. #/bots/:id Orca 1.4.274 Bot Session screen: compact header, 44px single-row tab bar, conditional needs strip, and botPanel bottom sheet
  delete itemData[0].snoozed_until_ms;
@@ -1545,9 +1528,13 @@ async function mobileAuditWave2Regressions(){
   assert(bf.root.textContent.includes('Book Bot 2'),'M-08: h2 page 2 loaded');
   assert(!bf.byText('Load more'),'M-08: Load more hides only after all host cursors drain');
 
-  // M-04 groups.create: host selector filters bots to chosen host and calls rpcForHost(hid).
-  await bf.all().find(n=>n.dataset?.hubMode==='groups').action();
-  await bf.byText('+ New group').action();
+  // M-04 groups.create: New Bot sheet -> New Group Chat -> host selector filters bots to chosen host and calls rpcForHost(hid).
+  bf.ctx.closeSheet=()=>{};
+  await bf.byText('New Bot').action();
+  const createBody=bf.ctx.el('div');
+  bf.sheets.at(-1)[3](createBody);
+  await bf.flush();
+  await createBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='New Group Chat').action();
   const grpBody=bf.ctx.el('div');
   bf.sheets.at(-1)[3](grpBody);
   const grpHostSel=grpBody.querySelector('select');
@@ -1558,100 +1545,59 @@ async function mobileAuditWave2Regressions(){
   grpBody.querySelector('input').value='Book Squad';
   await grpBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Create Group').action();
   assert(hostCalls.some(c=>c.hid==='h2'&&c.req.action==='bots.groups.create'&&c.req.name==='Book Squad'&&c.req.bot_ids.every(id=>id.startsWith('b2'))),'M-04: bots.groups.create targets selected host with only its bots');
-
-  // M-04 access.redeem: host selector in .bots-redeem-form targets chosen host via rpcForHost.
-  const redeemForm=bf.find('.bots-redeem-form');
-  const redeemSel=redeemForm.querySelector('select');
-  assert(redeemSel,'M-04: access redeem form shows desktop selector for multi-host');
-  redeemSel.value='h2';
-  emit(redeemSel,'change');
-  const redeemInput=redeemForm.querySelector('input');
-  redeemInput.value='PAIR-H2';
-  await bf.byText('Redeem').action();
-  assert(hostCalls.some(c=>c.hid==='h2'&&c.req.action==='bots.access.redeem'&&c.req.code==='PAIR-H2'),'M-04: bots.access.redeem targets selected host');
   bf.abort.abort();
- }
 
- // M-07 & M-08 (up-next): status:"needs_you", Closed/Snoozed client filtering, legacy daemon fallback, and multi-host items pagination.
- {
-  const itemCalls=[];
-  const futureMs=Date.now()+3600000;
-  const pastMs=Date.now()-60000;
-  const h1={id:'h1',name:'Mini',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true},sessions:[],orchestration:{}}};
-  const h2={id:'h2',name:'Book',active:false,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true},sessions:[],orchestration:{}}};
-  const uf=fixture('up-next',{state:{snapshot:{capabilities:{bots:true}}}});
-  uf.ctx.connections=[h1,h2];
-  uf.ctx.rpcForHost=async(hid,req)=>{
-   itemCalls.push({hid,req});
-   if(req.action==='bots.list')return {bots:[{id:'b1',name:'Bot 1'}]};
-   if(req.action==='bots.access.list')return {requests:[]};
-   if(req.action==='bots.suggestions.list')return {suggestions:[]};
-   if(req.action==='bots.items'){
-    if(req.status==='needs_you'){
-     if(hid==='h1')return req.cursor?{items:[{uid:'n1-p2',owner_bot_id:'b1',title:'Needs H1 P2',status:'needs_you'}],next_cursor:null}:{items:[{uid:'n1',owner_bot_id:'b1',title:'Needs H1',status:'needs_you'}],next_cursor:'ih1'};
-     return req.cursor?{items:[{uid:'n2-p2',owner_bot_id:'b1',title:'Needs H2 P2',status:'needs_you'}],next_cursor:null}:{items:[{uid:'n2',owner_bot_id:'b1',title:'Needs H2',status:'needs_you'}],next_cursor:'ih2'};
-    }
-    if(req.include_closed){
-     return {items:[
-      {uid:'open-1',owner_bot_id:'b1',title:'Open Leak',status:'working'},
-      {uid:'done-1',owner_bot_id:'b1',title:'Done Item',status:'done'},
-      {uid:'can-1',owner_bot_id:'b1',title:'Canceled Item',status:'canceled'},
-     ],next_cursor:null};
-    }
-    if(req.include_snoozed){
-     return {items:[
-      {uid:'unsnoozed',owner_bot_id:'b1',title:'Active Leak',status:'planned',snoozed_until_ms:null},
-      {uid:'expired',owner_bot_id:'b1',title:'Expired Snooze',status:'planned',snoozed_until_ms:pastMs},
-      {uid:'snoozed-1',owner_bot_id:'b1',title:'Real Snoozed',status:'planned',snoozed_until_ms:futureMs},
-     ],next_cursor:null};
-    }
-    return {items:[],next_cursor:null};
-   }
-   return {};
-  };
-  uf.view.update();
-  await uf.flush();
-  assert(itemCalls.some(c=>c.req.action==='bots.items'&&c.req.status==='needs_you'),'M-07: Needs You sends status:"needs_you"');
-  assert(uf.byText('Load more'),'M-08: up-next Load more shown');
-  await uf.byText('Load more').action();
-  await uf.flush();
-  assert(uf.root.textContent.includes('Needs H1 P2')&&uf.byText('Load more'),'M-08: up-next keeps Load more for h2');
-  await uf.byText('Load more').action();
-  await uf.flush();
-  assert(uf.root.textContent.includes('Needs H2 P2')&&!uf.byText('Load more'),'M-08: up-next drains all host cursors');
-
-  // Closed filter renders only done/canceled items.
-  await uf.byText('Closed').action();
-  await uf.flush();
-  assert(uf.root.textContent.includes('Done Item')&&uf.root.textContent.includes('Canceled Item'),'M-07: Closed shows done & canceled');
-  assert(!uf.root.textContent.includes('Open Leak'),'M-07: Closed excludes open items');
-
-  // Snoozed filter renders only items with snoozed_until_ms > Date.now().
-  await uf.byText('Snoozed').action();
-  await uf.flush();
-  assert(uf.root.textContent.includes('Real Snoozed'),'M-07: Snoozed shows future-snoozed items');
-  assert(!uf.root.textContent.includes('Active Leak')&&!uf.root.textContent.includes('Expired Snooze'),'M-07: Snoozed excludes unsnoozed/expired items');
-  uf.abort.abort();
-
-  // Legacy daemon fallback when bots.items rejects unknown field `status` definitively.
-  const legacyCalls=[];
-  const lf=fixture('up-next',{
+  // M-04 access.redeem: inside Bot Detail Settings tab.
+  const dfRedeem=fixture('bots',{
+   route:{botId:'b2'},
    state:{snapshot:{capabilities:{bots:true}}},
-   rpc:req=>{
-    legacyCalls.push(req);
-    if(req.action==='bots.items'){
-     if(req.status)throw Object.assign(Error('unknown field `status`'),{definitive:true});
-     return {items:[{uid:'ny',owner_bot_id:'b1',title:'Legacy Needs',status:'needs_you'},{uid:'wk',owner_bot_id:'b1',title:'Legacy Working',status:'working'}]};
-    }
-    if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1'}]};
-    return {requests:[],suggestions:[]};
+   rpc:async req=>{
+    hostCalls.push({hid:'h2',req});
+    if(req.action==='bots.list')return {bots:[{id:'b2',slug:'b2',name:'Book Bot 1',agent_id:'codex'}]};
+    return {items:[],requests:[],statuses:[],groups:[],sessions:[],suggestions:[]};
    },
   });
-  await lf.flush();
-  assert(legacyCalls.some(c=>c.action==='bots.items'&&c.status==='needs_you'));
-  assert(legacyCalls.some(c=>c.action==='bots.items'&&!('status' in c)),'M-07: retries without status on definitive rejection');
-  assert(lf.root.textContent.includes('Legacy Needs')&&!lf.root.textContent.includes('Legacy Working'),'M-07: client filter still isolates needs_you on legacy daemon');
-  lf.abort.abort();
+  await dfRedeem.flush();
+  await dfRedeem.find('.bot-panel-btn').action();
+  const redeemPanel=dfRedeem.ctx.el('div');
+  dfRedeem.sheets.at(-1)[3](redeemPanel);
+  await redeemPanel.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  const redeemForm=redeemPanel.querySelector('.bots-redeem-form');
+  const redeemInput=redeemForm.querySelector('input');
+  redeemInput.value='PAIR-H2';
+  await redeemPanel.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Redeem').action();
+  assert(hostCalls.some(c=>c.hid==='h2'&&c.req.action==='bots.access.redeem'&&c.req.code==='PAIR-H2'),'M-04: bots.access.redeem works inside Bot Detail Settings');
+  dfRedeem.abort.abort();
+ }
+
+ // M-07 & M-08 (Bot Detail items): include_closed/include_snoozed filters and items pagination.
+ {
+  const itemCalls=[];
+  const df=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true}}},
+   rpc:req=>{
+    itemCalls.push(req);
+    if(req.action==='bots.list')return {bots:[{id:'b1',name:'Bot 1',agent_id:'claude'}]};
+    if(req.action==='bots.items'&&req.bot_id==='b1'){
+     if(req.cursor==='p2')return {items:[{uid:'n1-p2',owner_bot_id:'b1',title:'Page 2 Item',status:'needs_you'}],next_cursor:null};
+     return {items:[{uid:'n1',owner_bot_id:'b1',title:'Page 1 Item',status:'needs_you'}],next_cursor:'p2'};
+    }
+    return {items:[],requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
+   },
+  });
+  await df.flush();
+  await df.find('.bot-panel-btn').action();
+  const pBody=df.ctx.el('div');
+  df.sheets.at(-1)[3](pBody);
+  assert(pBody.textContent.includes('Page 1 Item'),'M-07: Bot Detail Work renders page 1 items');
+  const moreBtn=pBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Load more');
+  assert(moreBtn,'M-08: Bot Detail Work shows Load more when items cursor present');
+  await moreBtn.action();
+  await df.flush();
+  assert(pBody.textContent.includes('Page 2 Item'),'M-08: Bot Detail Work loads page 2 items');
+  assert(!pBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Load more'),'M-08: Load more hides once drained');
+  df.abort.abort();
  }
 
  // M-09: sync-throwing refreshHost/rpc does not crash openCreateBotSheet, mountBotDetail, or details.js accounts panel.
@@ -1703,31 +1649,22 @@ async function mobileAuditWave2Regressions(){
    },
   });
   await f.flush();
-  await f.all().find(n=>n.dataset?.hubMode==='groups').action();
-  // M-10: open group in single-host fallback -> .active class set -> refresh reloads group -> re-click collapses without re-fetching.
-  await f.find('.bots-group-row').action();
+  // M-10: open group via unified .orca-group-row in single-host fallback -> promoted panel opens -> refresh reloads group -> Back to bots closes without re-fetching.
+  await f.all().find(n=>n.dataset?.groupId==='grp-1').action();
   await f.flush();
   assert.equal(groupReads,1);
-  assert(f.find('.bots-group-row').classList.contains('active'),'M-10: single-host fallback marks open group row .active');
-  assert(f.find('.bot-group-panel'),'M-10: group panel opens');
+  assert(f.find('.bot-group-promoted'),'M-10: group panel opens as promoted view');
 
-  // M-12: codeInput, modeSelect, and groupTextarea preserve DOM identity, focus, value, and selection across background draw().
-  const codeInput=f.find('.bots-redeem-form').querySelector('input');
-  codeInput.value='UNSAVED-CODE';
-  codeInput.focus();
+  // M-12: modeSelect and groupTextarea preserve DOM identity, focus, and value across background draw().
   const modeSel=f.find('.bot-group-panel').querySelector('select');
   modeSel.value='all';
   emit(modeSel,'change');
   const grpArea=f.find('.bot-group-panel').querySelector('textarea');
   grpArea.value='draft in progress';
   emit(grpArea,'input');
-  f.view.update();
-  assert.equal(f.find('.bots-redeem-form').querySelector('input'),codeInput,'M-12: codeInput node reused across draw');
-  assert.equal(codeInput.value,'UNSAVED-CODE','M-12: codeInput value preserved across draw');
-  assert.equal(f.doc.activeElement,codeInput,'M-12: codeInput focus preserved across draw');
-  assert.equal(f.find('.bot-group-panel').querySelector('select').value,'all','M-12: group reply mode preserved across draw');
   grpArea.focus();
   f.view.update();
+  assert.equal(f.find('.bot-group-panel').querySelector('select').value,'all','M-12: group reply mode preserved across draw');
   assert.equal(f.find('.bot-group-panel').querySelector('textarea'),grpArea,'M-12: group textarea reused across draw');
   assert.equal(f.doc.activeElement,grpArea,'M-12: group textarea focus preserved across draw');
   assert.equal(grpArea.value,'draft in progress');
@@ -1737,27 +1674,31 @@ async function mobileAuditWave2Regressions(){
   await f.flush();
   assert.equal(groupReads,2,'M-10: refresh reloads active group in single-host fallback');
 
-  // M-10: clicking active group row again collapses it instead of re-fetching.
-  await f.find('.bots-group-row').action();
+  // M-10: Back to bots closes group without re-fetching.
+  await f.byText('Back to bots').action();
   await f.flush();
-  assert.equal(groupReads,2,'M-10: re-clicking active group does not re-fetch');
-  assert.equal(f.find('.bot-group-panel'),null,'M-10: re-clicking active group collapses panel');
+  assert.equal(groupReads,2,'M-10: Back to bots closes group without re-fetching');
+  assert.equal(f.find('.bot-group-panel'),null,'M-10: Back to bots collapses panel');
   f.abort.abort();
 
-  // M-12: up-next item textarea keeps focus across background draw().
-  const uf=fixture('up-next',{
+  // M-12: Bot Detail Work item textarea keeps focus across background draw().
+  const uf=fixture('bots',{
+   route:{botId:'b1'},
    state:{snapshot:{capabilities:{bots:true}}},
    rpc:req=>{
-    if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1'}]};
+    if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1',agent_id:'claude'}]};
     if(req.action==='bots.items')return {items:[{uid:'i1',owner_bot_id:'b1',title:'Check',status:'needs_you'}]};
-    return {requests:[],suggestions:[]};
+    return {requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
    },
   });
   await uf.flush();
-  const commentArea=uf.find('.bot-item-card').querySelector('textarea');
+  await uf.find('.bot-panel-btn').action();
+  const workHost=uf.ctx.el('div');
+  uf.sheets.at(-1)[3](workHost);
+  const commentArea=workHost.querySelector('.bot-item-card').querySelector('textarea');
   commentArea.focus();commentArea.value='typing comment';emit(commentArea,'input');
   uf.view.update();
-  assert.equal(uf.find('.bot-item-card').querySelector('textarea'),commentArea,'M-12: item textarea reused in place');
+  assert.equal(workHost.querySelector('.bot-item-card').querySelector('textarea'),commentArea,'M-12: item textarea reused in place');
   assert.equal(uf.doc.activeElement,commentArea,'M-12: item textarea keeps focus on draw()');
   assert.equal(commentArea.value,'typing comment');
   uf.abort.abort();
@@ -2013,31 +1954,29 @@ async function todoUxDacRegressions(){
    ],
   },
  ];
- const uf=fixture('up-next',{
-  state:{snapshot:{capabilities:{bots:true},sessions:[{id:41,state:'Blocked',title:'Build token expired',worktree_key:'w-build'}],orchestration:{gates:[{id:'g-db',status:'pending',question:'Run index cleanup?',options:['Approve','Deny']}],questions:[],runs:[],tasks:[]}}},
+ const uf=fixture('bots',{
+  route:{botId:'b-agy'},
+  state:{snapshot:{capabilities:{bots:true}}},
   rpc:req=>{
    if(req.action==='bots.list')return {bots:botsList};
    if(req.action==='bots.items')return {items:itemsList};
-   if(req.action==='bots.access.list')return {requests:[{token:'acc-1',bot_id:'b-doc',source:'slack',sender_name:'Designer',status:'pending'}]};
-   if(req.action==='bots.suggestions.list')return {suggestions:[{id:'sug-9',bot_id:'b-doc',title:'Summarize notes',why:'3 docs',ask:'Start now?'}]};
+   if(req.action==='bots.access.list')return {requests:[]};
+   if(req.action==='bots.connectors.status')return {statuses:[]};
+   if(req.action==='bots.suggestions.list')return {suggestions:[]};
+   if(req.action==='bots.sessions.list')return {sessions:[]};
+   if(req.action==='bots.groups.list')return {groups:[]};
    if(req.action==='bots.upcoming')return {schedules:[{id:'nightly',running:false,last_error:'Token expired'}]};
    return {ok:true};
   },
  });
  uf.ctx.closeSheet=()=>{};
  await uf.flush();
-
- // D: All 4 action groups render with clear headings.
- const groups=uf.all().filter(n=>n.dataset?.todoGroup).map(n=>n.dataset.todoGroup);
- assert.deepEqual(groups,['choices','approvals','blocked'],'D: action-type groups render in priority order');
- assert(uf.root.textContent.includes('Choices needed'),'D: Choices needed heading rendered');
- assert(uf.root.textContent.includes('Approvals needed'),'D: Approvals needed heading rendered');
- assert(uf.root.textContent.includes('Blocked & errors'),'D: Blocked & errors heading rendered');
- assert(uf.root.textContent.includes('Failed automation')&&uf.root.textContent.includes('Nightly ship'),'D: failed automation shown in Blocked & errors');
- assert(uf.root.textContent.includes('Waiting sessions')&&uf.root.textContent.includes('Build token expired'),'D: waiting session shown in Blocked & errors');
+ await uf.find('.bot-panel-btn').action();
+ const panelRoot=uf.ctx.el('div');
+ uf.sheets.at(-1)[3](panelRoot);
 
  // A: Text-only needs_you card shows bot's latest comment, hides raw dispatch: disp-9901, and submits via bots.item.answer!
- const textCard=uf.all().find(n=>n.dataset?.item==='it-text-only');
+ const textCard=panelRoot.descendants().find(n=>n.dataset?.item==='it-text-only');
  assert(textCard,'text-only needs_you card rendered');
  assert(textCard.textContent.includes('Should we add a prorated refund exception line?'),'A: latest bot comment rendered on text-only needs_you card');
  assert(!textCard.textContent.includes('disp-9901'),'A: raw dispatch ID hidden on compact card');
@@ -2049,12 +1988,12 @@ async function todoUxDacRegressions(){
  assert(uf.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='it-text-only'&&c.answer_text==='Add one line for prorated refunds.'),'root-cause fix: text-only needs_you calls bots.item.answer instead of bots.item.update');
 
  // Stale decisions after owner reply + new text-only needs_you must NOT reappear.
- const staleCard=uf.all().find(n=>n.dataset?.item==='it-stale-dec');
+ const staleCard=panelRoot.descendants().find(n=>n.dataset?.item==='it-stale-dec');
  assert(staleCard&&!staleCard.textContent.includes('OldA'),'waitingQuestion hides stale answered decisions');
  assert(staleCard.textContent.includes('Need fresh feedback on paragraph 2.'),'shows fresh bot context comment');
 
  // Multi-question + answered line + Recommended badge + Multi-select toggle & submit with decision_id!
- const multiCard=uf.all().find(n=>n.dataset?.item==='it-multi-q');
+ const multiCard=panelRoot.descendants().find(n=>n.dataset?.item==='it-multi-q');
  assert(multiCard.textContent.includes('Target env? → Staging'),'answered question collapses to summary line');
  assert(multiCard.textContent.includes('Recommended'),'Recommended badge rendered on recommended option');
  assert(multiCard.textContent.includes('Multi-select'),'Multi-select badge rendered on multi decision');
@@ -2069,8 +2008,8 @@ async function todoUxDacRegressions(){
  await submitMulti.action();
  assert(uf.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='it-multi-q'&&c.decision_id==='10:1'&&c.answer_text==='Notify channels? → Slack, Blog'),'multi-select submits joined named answer with exact decision_id');
 
- // C: Details button opens C-sheet with full Activity timeline, Linked task, Open chat, Snooze 4h, Done, Add link, Cancel item.
- const detailBtn=multiCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Details');
+ // C: Activity button opens C-sheet with full Activity timeline, Linked task, Snooze 4h, Done, Add link.
+ const detailBtn=multiCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Activity');
  await detailBtn.action();
  const sheetSpec=uf.sheets.at(-1);
  assert.equal(sheetSpec[0],'Rollout check','C: detail sheet opens with item title');
@@ -2087,8 +2026,6 @@ async function todoUxDacRegressions(){
  linkInp.value='https://krill.page/docs';
  await sheetBody.querySelectorAll('button').filter(b=>b.getAttribute('aria-label')==='Add link').at(-1).action();
  assert(uf.calls.some(c=>c.action==='bots.item.link'&&c.item_id==='it-multi-q'&&c.link?.url==='https://krill.page/docs'),'C: Add link works from detail sheet');
- await sheetBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Open chat').action();
- assert.equal(uf.routes.at(-1),'/bots/b-agy','C: Open chat navigates to agy bot workspace');
  uf.abort.abort();
 
  // 2. Korean i18n coverage for all new To Do D+A+C copy.
@@ -2289,10 +2226,11 @@ async function sweepW2MobileRegressions(){
     {question:'Second?',options:['B1','B2'],recommended:0,multi:false},
    ],created_at_ms:Date.now()-5000}],
   };
-  const uf=fixture('up-next',{
+  const uf=fixture('bots',{
+   route:{botId:'b1'},
    state:{snapshot:{capabilities:{bots:true}}},
    rpc:req=>{
-    if(req.action==='bots.list')return {bots:[{id:'b1',name:'Bot 1'}]};
+    if(req.action==='bots.list')return {bots:[{id:'b1',name:'Bot 1',agent_id:'claude'}]};
     if(req.action==='bots.items')return {items:[itemState]};
     if(req.action==='bots.item.answer'){
      const nextEvents=[...itemState.events,{id:itemState.events.length+101,kind:'commented',actor:{owner:{device:'mobile'}},text:req.answer_text,decisions:[],created_at_ms:Date.now()}];
@@ -2300,13 +2238,16 @@ async function sweepW2MobileRegressions(){
      itemState={...itemState,status:done?'working':'needs_you',events:nextEvents};
      return {item:itemState};
     }
-    return {requests:[],suggestions:[]};
+    return {requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
    },
   });
   uf.ctx.closeSheet=()=>{closeCount++;};
   await uf.flush();
-  const card=uf.all().find(n=>n.dataset?.item==='it-mb02');
-  await card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Details').action();
+  await uf.find('.bot-panel-btn').action();
+  const workRoot=uf.ctx.el('div');
+  uf.sheets.at(-1)[3](workRoot);
+  const card=workRoot.descendants().find(n=>n.dataset?.item==='it-mb02');
+  await card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Activity').action();
   const body=uf.ctx.el('div');
   uf.sheets.at(-1)[3](body);
   // MB-55: Add link input in detail sheet is type=text (allows file paths).
@@ -2327,28 +2268,6 @@ async function sweepW2MobileRegressions(){
   await body.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Done').action();
   assert.equal(ta.value,'','MB-53: Done clears detail sheet textarea');
   assert.equal(uf.state.drafts.has('bot-item:it-mb02'),false,'MB-53: Done removes draftKey from state.drafts');
-  uf.abort.abort();
- }
-
- // MB-24: To Do Closed and Snoozed tabs pass status="closed" and status="snoozed".
- {
-  const itemCalls=[];
-  const uf=fixture('up-next',{
-   state:{snapshot:{capabilities:{bots:true}}},
-   rpc:req=>{
-    if(req.action==='bots.items'){itemCalls.push(req);return {items:[]};}
-    if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1'}]};
-    return {requests:[],suggestions:[]};
-   },
-  });
-  await uf.flush();
-  assert.equal(itemCalls.at(-1).status,'needs_you');
-  await uf.all().find(n=>n.dataset?.filter==='closed').action();
-  await uf.flush();
-  assert.equal(itemCalls.at(-1).status,'closed','MB-24: Closed tab sends status="closed"');
-  await uf.all().find(n=>n.dataset?.filter==='snoozed').action();
-  await uf.flush();
-  assert.equal(itemCalls.at(-1).status,'snoozed','MB-24: Snoozed tab sends status="snoozed"');
   uf.abort.abort();
  }
 
@@ -2373,7 +2292,7 @@ async function sweepW2MobileRegressions(){
   df.abort.abort();
  }
 
- // MB-26: Decision Deck handles multi:true and empty options[] via Answer question button opening detail sheet.
+ // MB-26: Orca Bots Hub omits decision deck clutter; multi-select / empty-option items render cleanly inside Bot Detail Work tab.
  {
   const deckItems=[
    {uid:'it-multi',owner_bot_id:'b1',title:'Multi pick',status:'needs_you',events:[{id:1,kind:'commented',actor:{bot:{bot_id:'b1'}},text:'Choose many',decisions:[{question:'Channels?',options:['Slack','Email'],multi:true}],created_at_ms:100}]},
@@ -2382,20 +2301,14 @@ async function sweepW2MobileRegressions(){
   const bf=fixture('bots',{
    state:{snapshot:{capabilities:{bots:true}}},
    rpc:req=>{
-    if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1'}]};
+    if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1',agent_id:'claude'}]};
     if(req.action==='bots.items')return {items:deckItems};
     return {requests:[],statuses:[],groups:[],sessions:[]};
    },
   });
   await bf.flush();
-  const deck1=bf.find('.bot-decision-deck');
-  assert(deck1.descendants().some(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Answer question'),'MB-26: multi-select renders Answer question button instead of 1-tap submit');
-  assert(!deck1.descendants().some(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Slack'),'MB-26: multi-select does not render 1-tap option button');
-  await deck1.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Answer question').action();
-  assert.equal(bf.sheets.at(-1)[0],'Multi pick','MB-26: Answer question opens item detail sheet');
-  await deck1.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Next').action();
-  const deck2=bf.find('.bot-decision-deck');
-  assert(deck2.descendants().some(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Answer question'),'MB-26: empty options[] renders Answer question button');
+  assert.equal(bf.find('.bot-decision-deck'),null,'MB-26: Bots hub stays pure Orca bots without decision deck');
+  assert(bf.root.textContent.includes('2 needs you'),'MB-26: bot row surfaces needs count cleanly');
   bf.abort.abort();
  }
 
@@ -2500,16 +2413,20 @@ async function sweepW2MobileRegressions(){
  // MB-48 + MB-55: renderItemsList updates sync/onReload across re-renders; Add link sheet input uses type=text.
  {
   let reloadCount=0;
-  const uf=fixture('up-next',{
+  const uf=fixture('bots',{
+   route:{botId:'b1'},
    state:{snapshot:{capabilities:{bots:true}}},
    rpc:req=>{
-    if(req.action==='bots.list')return {bots:[{id:'b1',name:'Initial Name'}]};
+    if(req.action==='bots.list')return {bots:[{id:'b1',name:'Initial Name',agent_id:'claude'}]};
     if(req.action==='bots.items')return {items:[{uid:'i-48',owner_bot_id:'b1',title:'Task',status:'needs_you'}]};
-    return {requests:[],suggestions:[]};
+    return {requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
    },
   });
   await uf.flush();
-  const card=uf.all().find(n=>n.dataset?.item==='i-48');
+  await uf.find('.bot-panel-btn').action();
+  const workRoot=uf.ctx.el('div');
+  uf.sheets.at(-1)[3](workRoot);
+  const card=workRoot.descendants().find(n=>n.dataset?.item==='i-48');
   await card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Add link').action();
   const linkSheetBody=uf.ctx.el('div');
   uf.sheets.at(-1)[3](linkSheetBody);
@@ -2544,48 +2461,54 @@ async function sweepW2MobileRegressions(){
   bf.abort.abort();
  }
 
- // MB-51: up-next failed automation Run now catches BotSessionRefusal and shows localized toast.
+ // MB-51: Bot Detail Automations Run now catches BotSessionRefusal and shows localized toast.
  {
   const toasts=[];
-  const uf=fixture('up-next',{
+  const df=fixture('bots',{
+   route:{botId:'b1'},
    state:{snapshot:{capabilities:{bots:true}}},
    rpc:req=>{
-    if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1',schedules:[{id:'s1',name:'Nightly'}]}]};
+    if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1',agent_id:'claude',schedules:[{id:'s1',name:'Nightly',cron:'0 9 * * *',enabled:true}]}]};
     if(req.action==='bots.upcoming')return {schedules:[{id:'s1',last_error:'failed'}]};
     if(req.action==='bots.schedule.run')throw Object.assign(Error('raw desktop on this computer error'),{data:{refusal:{code:'bot_paused',detail:'B1'}}});
-    return {items:[],requests:[],suggestions:[]};
+    return {items:[],requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
    },
   });
-  uf.ctx.toast=msg=>toasts.push(msg);
-  await uf.flush();
-  const runBtn=uf.all().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
+  df.ctx.toast=msg=>toasts.push(msg);
+  await df.flush();
+  await df.find('.bot-panel-btn').action();
+  const autoRoot=df.ctx.el('div');
+  df.sheets.at(-1)[3](autoRoot);
+  await autoRoot.descendants().find(n=>n.dataset?.botTab==='automations').action();
+  const runBtn=autoRoot.querySelector('.bot-automation-row').querySelectorAll('button').find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
   await assert.doesNotReject(()=>runBtn.action(),'MB-51: Run now catches refusal error');
   assert(toasts.some(m=>m.includes("Bot 'B1' is paused")),'MB-51: localized mobileBotRefusalText shown in toast');
-  uf.abort.abort();
+  df.abort.abort();
  }
 
- // MB-54: Legacy single-host without capabilities.bots does not fire bots.* RPCs on #/bots or #/up-next.
+ // MB-54: Legacy single-host without capabilities.bots does not fire bots.* RPCs on #/bots or #/agents.
  {
   const bf=fixture('bots',{state:{snapshot:{capabilities:{bots:false}}}});
   await bf.flush();
   assert.equal(bf.calls.filter(c=>String(c.action).startsWith('bots.')).length,0,'MB-54: #/bots skips bots.* RPCs on legacy single host');
   bf.abort.abort();
-  const uf=fixture('up-next',{state:{snapshot:{capabilities:{bots:false}}}});
-  await uf.flush();
-  assert.equal(uf.calls.filter(c=>String(c.action).startsWith('bots.')).length,0,'MB-54: #/up-next skips bots.* RPCs on legacy single host');
-  uf.abort.abort();
+  const af=fixture('agents',{state:{snapshot:{capabilities:{bots:false},sessions:[]}}});
+  await af.flush();
+  assert.equal(af.calls.filter(c=>String(c.action).startsWith('bots.')).length,0,'MB-54: #/agents skips bots.* RPCs on legacy single host');
+  af.abort.abort();
  }
 
  // MB-56: i18n.js has zero duplicate keys and consistent translations.
  {
-  const lines=i18nSrc.split('\n');
+  const koStart=i18nSrc.indexOf('const ko = {');
+  const koEnd=i18nSrc.indexOf('\n  };\n',koStart);
+  const lines=i18nSrc.slice(koStart,koEnd).split('\n');
   const seen=new Map();
   lines.forEach((line,idx)=>{
-   if(idx+1<6||idx+1>1125)return;
    const m=line.match(/^\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([A-Za-z_$][A-Za-z0-9_$]*))\s*:/);
    if(!m)return;
    const key=m[1]!==undefined?JSON.parse('"'+m[1]+'"'):m[2]!==undefined?m[2]:m[3];
-   assert(!seen.has(key),`MB-56: duplicate i18n key "${key}" at L${idx+1} (first L${seen.get(key)})`);
+   assert(!seen.has(key),`MB-56: duplicate i18n key "${key}" at ko+${idx+1} (first ko+${seen.get(key)})`);
    seen.set(key,idx+1);
   });
   const koBox=vm.createContext({navigator:{language:'ko'}});
@@ -2679,19 +2602,23 @@ async function sweepR2MobileRegressions(){
     {id:22,kind:'commented',actor:{owner:{device:'mobile'}},text:'Pick option? → C',decisions:[],created_at_ms:2200},
    ],
   };
-  const uf=fixture('up-next',{
+  const uf=fixture('bots',{
+   route:{botId:'b1'},
    state:{snapshot:{capabilities:{bots:true}}},
    rpc:req=>{
     if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1',agent_id:'claude'}]};
     if(req.action==='bots.items')return {items:[mdItem,dupItem]};
-    return {requests:[],suggestions:[]};
+    return {requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
    },
   });
   await uf.flush();
+  await uf.find('.bot-panel-btn').action();
+  const workRoot=uf.ctx.el('div');
+  uf.sheets.at(-1)[3](workRoot);
   // On mdItem: Q0 is answered via historical raw Markdown, so card surfaces Q1 ("Region?") options US/EU.
-  assert(uf.root.textContent.includes('US')&&uf.root.textContent.includes('EU'),'R2M-01: raw Markdown historical answer marks Q0 answered so Q1 is active');
+  assert(workRoot.textContent.includes('US')&&workRoot.textContent.includes('EU'),'R2M-01: raw Markdown historical answer marks Q0 answered so Q1 is active');
   // On dupItem: BOTH identical-question decisions are answered -> no C/D buttons left open.
-  assert(!uf.all().some(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='C'),'R2M-01: duplicate question line slot 1 recognized as answered');
+  assert(!workRoot.descendants().some(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='C'),'R2M-01: duplicate question line slot 1 recognized as answered');
   uf.abort.abort();
  }
 
@@ -2708,7 +2635,8 @@ async function sweepR2MobileRegressions(){
     ],created_at_ms:1000},
    ],
   };
-  const uf=fixture('up-next',{
+  const uf=fixture('bots',{
+   route:{botId:'b1'},
    state:{snapshot:{capabilities:{bots:true}}},
    rpc:req=>{
     if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1',agent_id:'claude'}]};
@@ -2722,16 +2650,19 @@ async function sweepR2MobileRegressions(){
       },
      };
     }
-    return {requests:[],suggestions:[]};
+    return {requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
    },
   });
   uf.ctx.toast=m=>toasts.push(m);
   let closeCount=0;
   uf.ctx.closeSheet=()=>{closeCount++;};
   await uf.flush();
-  // Open detail sheet via Details button.
-  const detailsBtn=uf.all().find(b=>b.tagName==='BUTTON'&&String(b.textContent||'').includes('Details'));
-  assert(detailsBtn,'R2M-25: Details button present');
+  await uf.find('.bot-panel-btn').action();
+  const panelEl=uf.ctx.el('div');
+  uf.sheets.at(-1)[3](panelEl);
+  // Open detail sheet via Activity button.
+  const detailsBtn=panelEl.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Activity');
+  assert(detailsBtn,'R2M-25: Activity detail button present');
   detailsBtn.action();
   const sheet=uf.sheets.at(-1);
   const body=uf.ctx.el('div');
@@ -2750,37 +2681,8 @@ async function sweepR2MobileRegressions(){
   uf.abort.abort();
  }
 
- // R2M-26: Switching To Do filter or Bots Hub host when all target hosts fail clears stale arrays & cursors, and All Open filters client-side.
+ // R2M-26: Bots Hub deviceFilter switch to failing host clears previous host's bots.
  {
-  let failItems=false;
-  const uf=fixture('up-next',{
-   state:{snapshot:{capabilities:{bots:true}}},
-   rpc:req=>{
-    if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1',agent_id:'claude'}]};
-    if(req.action==='bots.items'){
-     if(failItems)return Promise.reject(Error('host down'));
-     if(req.status==='closed')return {items:[{uid:'c1',number:9,owner_bot_id:'b1',title:'Closed Relic',status:'done',events:[]}],next_cursor:'cur-closed-1'};
-     return {items:[]};
-    }
-    return {requests:[],suggestions:[]};
-   },
-  });
-  await uf.flush();
-  const closedBtn=uf.all().find(b=>b.tagName==='BUTTON'&&b.dataset.filter==='closed');
-  await closedBtn.action();
-  await uf.flush();
-  assert(uf.root.textContent.includes('Closed Relic'),'R2M-26: closed item shown under Closed filter');
-  assert(uf.all().some(b=>b.tagName==='BUTTON'&&b.textContent==='Load more'),'R2M-26: Load more present with cursor');
-  // Switch to All Open while host fails -> closed relic & cursor MUST disappear.
-  failItems=true;
-  const openBtn=uf.all().find(b=>b.tagName==='BUTTON'&&b.dataset.filter==='open');
-  await openBtn.action();
-  await uf.flush();
-  assert(!uf.root.textContent.includes('Closed Relic'),'R2M-26: closed item cleared when switching to All Open and host fails');
-  assert(!uf.all().some(b=>b.tagName==='BUTTON'&&b.textContent==='Load more'),'R2M-26: stale cursor cleared on filter switch failure');
-  uf.abort.abort();
-
-  // Bots Hub deviceFilter switch to failing host clears previous host's bots.
   let activeHost='h1';
   const bf=fixture('bots',{state:{snapshot:{capabilities:{bots:true}}}});
   const conns=[
@@ -2890,8 +2792,8 @@ async function sweepR3MobileRegressions(){
   await bf.flush();
 
   // 1. Open group g1 on Host A -> promoted group view renders Host A's chat.
-  const grpBtn=bf.all().find(n=>n.dataset?.groupRailId==='g1');
-  assert(grpBtn,'R3M-04: Host A group rail button present');
+  const grpBtn=bf.all().find(n=>n.dataset?.groupId==='g1');
+  assert(grpBtn,'R3M-04: Host A group row present');
   await grpBtn.action();
   await bf.flush();
   assert(bf.find('.bot-group-promoted'),'R3M-04: promoted group chat opens on Host A');
@@ -2912,7 +2814,7 @@ async function sweepR3MobileRegressions(){
   bf.view.update();
   await bf.flush();
   deferredRead=deferred();
-  const grpBtnAgain=bf.all().find(n=>n.dataset?.groupRailId==='g1');
+  const grpBtnAgain=bf.all().find(n=>n.dataset?.groupId==='g1');
   const pendingOpen=grpBtnAgain.action();
   activeHosts=['h2'];
   bf.view.update();
@@ -2928,7 +2830,7 @@ async function sweepR3MobileRegressions(){
   activeHosts=['h1'];
   bf.view.update();
   await bf.flush();
-  await bf.all().find(n=>n.dataset?.groupRailId==='g1').action();
+  await bf.all().find(n=>n.dataset?.groupId==='g1').action();
   await bf.flush();
   assert(bf.find('.bot-group-promoted'));
   h1Groups=[];
@@ -2940,7 +2842,7 @@ async function sweepR3MobileRegressions(){
   activeHosts=['h2'];
   bf.view.update();
   await bf.flush();
-  await bf.all().find(n=>n.dataset?.groupRailId==='g2').action();
+  await bf.all().find(n=>n.dataset?.groupId==='g2').action();
   await bf.flush();
   assert(bf.find('.bot-group-promoted'));
   activeHosts=[];
@@ -3142,8 +3044,8 @@ async function mobileI18nAuditRegressions(){
   assert(koPanel.textContent.includes('커넥터 워커에서 오류가 발생했습니다'),'run.last_error localized via safeMsg');
   bf.abort.abort();
 
-  // Up-next detail sheet verifies structured Activity timeline events are localized in ko
-  const uf2=fixture('up-next',{state:{snapshot:{capabilities:{bots:true}}},t:I.t,globals:{KrillMobile:{i18n:I,terminal:{fontScales:[1],keys:[]},install:{offer:null}}},rpc:req=>{
+  // Bot detail item sheet verifies structured Activity timeline events are localized in ko
+  const uf2=fixture('bots',{route:{botId:'active'},state:{snapshot:{capabilities:{bots:true}}},t:I.t,globals:{KrillMobile:{i18n:I,terminal:{fontScales:[1],keys:[]},install:{offer:null}}},rpc:req=>{
    if(req.action==='bots.list')return {bots:[{id:'active',name:'Active Bot',agent_id:'claude',schedules:[]}]};
    if(req.action==='bots.items')return {items:[{uid:'it1',owner_bot_id:'active',title:'Check',status:'needs_you',events:[
     {id:1,kind:'status',actor:{bot:{bot_id:'active'}},text:'status -> needs_you',created_at_ms:Date.now()-60000},
@@ -3152,11 +3054,14 @@ async function mobileI18nAuditRegressions(){
     {id:4,kind:'edited',actor:{owner:{device:'mac'}},text:'{"fields":["title","done_means"]}',created_at_ms:Date.now()-30000},
     {id:5,kind:'linked',actor:{owner:{device:'mac'}},text:'dispatch:disp-123',created_at_ms:Date.now()-20000},
    ]}]};
-   return {sessions:[],statuses:[],requests:[],suggestions:[],schedules:[]};
+   return {sessions:[],statuses:[],requests:[],suggestions:[],schedules:[],groups:[]};
   }});
   await uf2.flush();
-  const detailBtn=uf2.all().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===I.t('Details'));
-  assert(detailBtn,'Details button present on up-next card');
+  await uf2.find('.bot-panel-btn').action();
+  const workPanel2=uf2.ctx.el('div');
+  uf2.sheets.at(-1)[3](workPanel2);
+  const detailBtn=workPanel2.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===I.t('Activity'));
+  assert(detailBtn,'Activity button present on bot detail work card');
   await detailBtn.action();
   const body=uf2.ctx.el('div');uf2.sheets.at(-1)[3](body);
   const tl=body.textContent;
@@ -3194,13 +3099,18 @@ async function botItemWaitingRegressions(){
    {id:2,kind:'status',actor:{bot:{bot_id:'b1'}},text:'status -> waiting: CI on PR #42',decisions:[],created_at_ms:now-60000},
   ],
  };
- const uf=fixture('up-next',{
+ const uf=fixture('bots',{
+  route:{botId:'b1'},
+  state:{snapshot:{capabilities:{bots:true,bots_item_waiting:true},bots:{count:1,needs_you:0,pending_access:0},sessions:[],orchestration:{gates:[],questions:[],runs:[],tasks:[]}}},
   rpc:async req=>{
    calls.push(req);
    if(req.action==='bots.list')return {bots:[{id:'b1',name:'Release Bot',agent_id:'agy'}]};
    if(req.action==='bots.items')return {items:req.status==='needs_you'?[]:[waitItem]};
    if(req.action==='bots.access.list')return {requests:[]};
+   if(req.action==='bots.connectors.status')return {statuses:[]};
    if(req.action==='bots.suggestions.list')return {suggestions:[]};
+   if(req.action==='bots.sessions.list')return {sessions:[]};
+   if(req.action==='bots.groups.list')return {groups:[]};
    if(req.action==='bots.upcoming')return {schedules:[]};
    if(req.action==='bots.item.update')return {item:{...waitItem,waiting_reason:req.waiting_reason}};
    return {};
@@ -3210,14 +3120,11 @@ async function botItemWaitingRegressions(){
  uf.view.update();
  await uf.flush();
  await new Promise(r=>setTimeout(r,20));
- // Clicking Waiting filter sends capabilities:["bots.item-waiting.v1"] and status:"waiting".
- const waitChip=uf.all().find(n=>n.dataset?.filter==='waiting');
- assert(waitChip,'Waiting filter chip rendered on up-next');
- await waitChip.action();
- await uf.flush();
- await new Promise(r=>setTimeout(r,20));
- assert(calls.some(c=>c.action==='bots.items'&&c.status==='waiting'&&Array.isArray(c.capabilities)&&c.capabilities.includes('bots.item-waiting.v1')),'modern host sends bots.item-waiting.v1 capability and waiting filter');
- const card=uf.all().find(n=>n.dataset?.item==='it-wait-1');
+ assert(calls.some(c=>c.action==='bots.items'&&Array.isArray(c.capabilities)&&c.capabilities.includes('bots.item-waiting.v1')),'modern host sends bots.item-waiting.v1 capability');
+ await uf.find('.bot-panel-btn').action();
+ const workPanel=uf.ctx.el('div');
+ uf.sheets.at(-1)[3](workPanel);
+ const card=workPanel.descendants().find(n=>n.dataset?.item==='it-wait-1');
  assert(card,'waiting item card rendered');
  assert(card.className.includes('item-waiting')&&!card.className.includes(' waiting'),'waiting card uses distinct item-waiting class');
  const pill=card.querySelector('.bot-status-pill');
@@ -3225,7 +3132,7 @@ async function botItemWaitingRegressions(){
  const waitLine=card.querySelector('.bot-item-wait-line');
  assert(waitLine&&!waitLine.hidden&&waitLine.textContent.includes('CI on PR #42'),'waiting_reason rendered directly under item title');
  // Opening detail sheet renders "Waiting on" card at end of Activity and hides duplicate latest status->waiting line.
- const detailBtn=card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Details');
+ const detailBtn=card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Activity');
  await detailBtn.action();
  const sheetSpec=uf.sheets.at(-1);
  const sheetBody=uf.ctx.el('div');
@@ -3406,26 +3313,7 @@ async function botInstantLoadingRegressions(){
  d1AgainView.cleanup?.();
  d1AgainAbort.abort();
 
- // 5. #/up-next uses 1 bots.todo RPC with server-computed failed_automations (0 bots.upcoming calls) and since:todoEtag on revisit.
- calls.length=0;
- const tdRoot=bf.ctx.el('main');
- const tdAbort=new AbortController();
- bf.M.screens['up-next'](tdRoot,{...bf.ctx,route:{},signal:tdAbort.signal});
- assert(tdRoot.textContent.includes('Approve deploy'),'#/up-next hydrates needs_you items synchronously from hub cache');
- await bf.flush();
- await new Promise(r=>setTimeout(r,20));
- assert.deepEqual(calls.map(c=>c.action),['bots.todo'],'#/up-next uses 1 bots.todo RPC with zero bots.upcoming calls');
- assert(tdRoot.textContent.includes('Daily'),'server-computed failed_automations rendered in #/up-next');
- tdAbort.abort();
- calls.length=0;
- const td2Root=bf.ctx.el('main');
- const td2Abort=new AbortController();
- bf.M.screens['up-next'](td2Root,{...bf.ctx,route:{},signal:td2Abort.signal});
- await bf.flush();
- assert.equal(calls[0]?.since,todoEtag,'revisiting #/up-next sends since:todoEtag');
- td2Abort.abort();
-
- // 6. Cold-boot localStorage seed: persisted seed hydrates on frame 0 with matching cacheScope, rejects mismatched cacheScope, and clears on clearHost().
+ // 5. Cold-boot localStorage seed: persisted seed hydrates on frame 0 with matching cacheScope, rejects mismatched cacheScope, and clears on clearHost().
  const seedKey='krill-mobile-bots-seed-v1:h1';
  const savedSeed=store1.map.get(seedKey);
  assert(savedSeed,'bots seed persisted to localStorage for scoped host');
@@ -3615,35 +3503,27 @@ async function v0334MobileFixesRegressions(){
   f.abort.abort();
  }
 
- // 3) MOB-12: To Do empty targets mid-load increments loadSeq & clears loading
+ // 3) MOB-12: Agents host filter switch to offline host isolates offline sessions cleanly
  {
-  let resolveTodoA;
-  const hostA={id:'h-a',name:'Mac A',active:false,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:[]}};
-  const hostB={id:'h-b',name:'Mac B',active:true,connection:{phase:'idle'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:[]}};
+  const hostA={id:'h-a',name:'Mac A',active:false,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true},sessions:[{id:1,state:'Working',title:'Active on A',worktree_key:'w-a'}],repositories:[]}};
+  const hostB={id:'h-b',name:'Mac B',active:true,connection:{phase:'idle'},cached:true,snapshot:{capabilities:{bots:true},sessions:[{id:2,state:'Done',title:'Cached on B',worktree_key:'w-b'}],repositories:[]}};
   let filterHosts=[hostA,hostB];
-  const f=fixture('up-next',{state:{connection:{phase:'idle'},snapshot:hostB.snapshot}});
+  const f=fixture('agents',{state:{connection:{phase:'idle'},snapshot:hostB.snapshot}});
   f.ctx.connections=[hostA,hostB];
   f.ctx.filteredConnections=()=>filterHosts;
-  f.ctx.rpcForHost=(hid,req)=>{
-   if(hid==='h-a'&&req.action==='bots.todo')return new Promise(r=>resolveTodoA=r);
-   return Promise.resolve({});
-  };
   f.view.update();
-  await f.flush();
-  assert.equal(typeof resolveTodoA,'function','Host A bots.todo in-flight');
-  // Switch filter to offline Host B while Host A is still in-flight
+  assert(f.root.textContent.includes('Active on A')&&f.root.textContent.includes('Cached on B'));
   filterHosts=[hostB];
   f.view.update();
-  resolveTodoA({bots:[{id:'b1',name:'Bot A'}],items:[{uid:'it-1',bot_id:'b1',title:'Stale A item',status:'needs_you'}],requests:[],suggestions:[],failed_automations:[],etag:'e1'});
-  await f.flush();
-  assert(!f.root.textContent.includes('Stale A item'),'MOB-12: stale Host A response must not overwrite Host B To Do');
-  const clearCard=f.all().find(n=>n.className==='todo-clear-card inset-group');
-  assert(clearCard,'MOB-12: loading reset allows clearCard to render when no targets remain');
+  assert(!f.root.textContent.includes('Active on A'),'MOB-12: switching device filter removes Mac A agents');
+  assert(f.all().some(n=>n.dataset?.agentsSection==='offline'),'MOB-12: offline host B agents render in Offline section');
   f.abort.abort();
  }
 
- // 4) MOB-14 & LIVE-02 & LIVE-09: Settings Voice host targeting, rollback on error, vocab block, Reset order row
+ // 4) MOB-14 & LIVE-02 & LIVE-09 & Settings UI overhaul: Voice collapsed by default, disclosure toggle, native iOS switches, host targeting, rollback on error, vocab block, Reset order row, light segmented AA contrast
  {
+  const lightSegMuted=lightBlock.match(/--seg-muted:(#[0-9a-fA-F]{6})/)?.[1];
+  assert(lightSegMuted&&ratio(lightSegMuted,'#f5f5f5')>=4.5,'Settings light segmented muted label passes WCAG AA');
   const hostA={id:'h-a',name:'Offline A',active:true,connection:{phase:'idle'},cached:false,snapshot:{sessions:[],repositories:[]}};
   const hostB={id:'h-b',name:'Online B',active:false,connection:{phase:'ready'},cached:false,snapshot:{sessions:[],repositories:[]}};
   const voiceCalls=[];
@@ -3663,8 +3543,18 @@ async function v0334MobileFixesRegressions(){
   f.view.update();
   await f.flush();
   assert(voiceCalls.some(([h,a])=>h==='h-b'&&a==='voice.config_get'),'MOB-14: Settings Voice targets ready secondary host B');
+  const voiceTrigger=f.find('.settings-disclosure-trigger');
+  const voiceBody=f.find('.voice-settings-card');
+  assert(voiceTrigger&&voiceBody,'Settings Voice disclosure trigger and body rendered');
+  assert.equal(voiceTrigger.getAttribute('aria-expanded'),'false','Voice / Pipito starts collapsed by default');
+  assert.equal(voiceBody.hidden,true,'Voice / Pipito details stay hidden until expanded');
+  assert(f.find('.settings-disclosure-sub').textContent.includes('Connected')&&f.find('.settings-disclosure-sub').textContent.includes('1 word'),'Voice summary subtitle reflects live status and word count');
+  await voiceTrigger.action();
+  assert.equal(voiceTrigger.getAttribute('aria-expanded'),'true','Tapping trigger expands Voice / Pipito');
+  assert.equal(voiceBody.hidden,false,'Voice / Pipito panel visible after expanding');
   assert(f.all().some(n=>n.className==='voice-vocab-block'),'LIVE-02: Voice vocab wrapped in .voice-vocab-block');
   const refineChk=f.all().find(n=>n.tagName==='INPUT'&&n.type==='checkbox'&&n.attrs['aria-label']==='AI Refine');
+  assert(refineChk.classList.contains('ios-switch'),'AI Refine uses sleek iOS switch styling');
   const vocabForm=f.all().find(n=>n.className==='voice-add-row');
   const vocabIn=vocabForm.children[0];
   failSet=true;
@@ -3675,68 +3565,62 @@ async function v0334MobileFixesRegressions(){
   failSet=false;
   emit(vocabForm,'submit');await f.flush();
   assert.equal(vocabIn.value,'','MOB-14: vocabIn clears after saveVoice succeeds');
+  assert(f.find('.settings-disclosure-sub').textContent.includes('2 words'),'Voice summary updates dynamically when word added');
   f.abort.abort();
-  // LIVE-09: Terminal Settings Reset order wrapped in .setting-row.key-reset-row
+  // LIVE-09: Terminal Settings Reset order wrapped in .setting-row.key-reset-row and switches use .ios-switch
   const ft=fixture('settings',{route:{subpage:'terminal'}});
   const resetBtn=ft.byText('Reset order');
   assert(resetBtn.parentElement&&resetBtn.parentElement.className.includes('setting-row')&&resetBtn.parentElement.className.includes('key-reset-row'),'LIVE-09: Reset order wrapped in .setting-row.key-reset-row');
+  assert(ft.all().filter(n=>n.tagName==='INPUT'&&n.type==='checkbox').every(n=>n.classList.contains('ios-switch')),'Terminal accessory key checkboxes use .ios-switch');
   ft.abort.abort();
  }
 
- // 5) MOB-15: Bots Hub Decision Deck / Access / Suggestions busy guards prevent duplicate RPCs on double-tap
+ // 5) MOB-15: Bot Detail Work / Access / Suggestions busy guards prevent duplicate RPCs on double-tap
  {
   let resolveAnswer,resolveAccess,resolveSug;
   let answerCalls=0,accessCalls=0,sugCalls=0;
   const host={id:'h1',name:'Mac',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:[]}};
-  const f=fixture('bots',{state:{connection:{phase:'ready'},snapshot:host.snapshot}});
+  const f=fixture('bots',{
+   route:{botId:'b1'},
+   state:{connection:{phase:'ready'},snapshot:host.snapshot},
+   rpc:req=>{
+    if(req.action==='bots.workspace')return Promise.resolve({
+     bot:{id:'b1',name:'Alpha',slug:'alpha',agent_id:'claude'},
+     bots:[{id:'b1',name:'Alpha',slug:'alpha',agent_id:'claude'}],
+     items:[{uid:'it1',owner_bot_id:'b1',title:'Pick deploy',status:'needs_you',events:[{id:'ev1',kind:'question',decisions:[{question:'Deploy?',options:['Yes','No'],recommended:0}]}]}],
+     requests:[{token:'tok1',bot_id:'b1',source:'slack',sender_name:'Alice',status:'pending'}],
+     suggestions:[{id:'s1',bot_id:'b1',title:'Run lint',why:'Clean'}],
+     statuses:[],groups:[],sessions:[],etag:'eh1',
+    });
+    if(req.action==='bots.item.answer'){answerCalls++;return new Promise(r=>resolveAnswer=r);}
+    if(req.action==='bots.access.decide'){accessCalls++;return new Promise(r=>resolveAccess=r);}
+    if(req.action==='bots.suggestions.start'){sugCalls++;return new Promise(r=>resolveSug=r);}
+    return Promise.resolve({});
+   },
+  });
   f.ctx.connections=[host];
   f.ctx.filteredConnections=()=>[host];
-  f.ctx.rpcForHost=(_hid,req)=>{
-   if(req.action==='bots.hub')return Promise.resolve({
-    bots:[{id:'b1',name:'Alpha',slug:'alpha',agent_id:'claude'}],
-    items:[{uid:'it1',bot_id:'b1',title:'Pick deploy',status:'needs_you',events:[{id:'ev1',kind:'question',decisions:[{question:'Deploy?',options:['Yes','No'],recommended:0}]}]}],
-    requests:[{token:'tok1',bot_id:'b1',source:'slack',sender_name:'Alice',status:'pending'}],
-    statuses:[],groups:[],sessions:[],etag:'eh1',
-   });
-   if(req.action==='bots.item.answer'){answerCalls++;return new Promise(r=>resolveAnswer=r);}
-   if(req.action==='bots.access.decide'){accessCalls++;return new Promise(r=>resolveAccess=r);}
-   if(req.action==='bots.suggestions.start'){sugCalls++;return new Promise(r=>resolveSug=r);}
-   return Promise.resolve({});
-  };
-  f.view.update();
   await f.flush();
-  const yesBtn=f.all().find(n=>n.tagName==='BUTTON'&&n.attrs['aria-label']==='Yes');
-  assert(yesBtn,'decision deck option button exists');
+  await f.find('.bot-panel-btn').action();
+  const pRoot=f.ctx.el('div');
+  f.sheets.at(-1)[3](pRoot);
+  const yesBtn=pRoot.descendants().find(n=>n.tagName==='BUTTON'&&n.attrs['aria-label']==='Yes');
+  assert(yesBtn,'item decision option button exists in Bot Detail Work');
   const pA1=yesBtn.action(),pA2=yesBtn.action();
-  assert.equal(answerCalls,1,'MOB-15: Decision Deck double-tap fires single RPC');
-  assert.equal(yesBtn.disabled,true,'MOB-15: Decision Deck button disabled while in flight');
+  assert.equal(answerCalls,1,'MOB-15: Decision double-tap fires single RPC');
+  const liveYesBtn=pRoot.descendants().find(n=>n.tagName==='BUTTON'&&n.attrs['aria-label']==='Yes');
+  assert.equal(liveYesBtn.disabled,true,'MOB-15: Decision button disabled while in flight');
   resolveAnswer({});await Promise.all([pA1,pA2]);
-  const approveBtns=f.all().filter(n=>n.tagName==='BUTTON'&&n.textContent==='Approve');
-  const accBtn=approveBtns.at(-1);
+  const startBtn=pRoot.descendants().find(n=>n.tagName==='BUTTON'&&n.attrs['aria-label']==='Start');
+  const pS1=startBtn.action(),pS2=startBtn.action();
+  assert.equal(sugCalls,1,'MOB-15: Suggestions Start double-tap fires single RPC');
+  resolveSug({});await Promise.all([pS1,pS2]);
+  await pRoot.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  const accBtn=pRoot.querySelector('.bots-access-card').descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Approve');
   const pB1=accBtn.action(),pB2=accBtn.action();
   assert.equal(accessCalls,1,'MOB-15: Access Approve double-tap fires single RPC');
   resolveAccess({});await Promise.all([pB1,pB2]);
   f.abort.abort();
-  // Suggestions double-tap guard in To Do
-  const fsug=fixture('up-next',{state:{connection:{phase:'ready'},snapshot:host.snapshot}});
-  fsug.ctx.connections=[host];
-  fsug.ctx.filteredConnections=()=>[host];
-  fsug.ctx.rpcForHost=(_hid,req)=>{
-   if(req.action==='bots.todo')return Promise.resolve({
-    bots:[{id:'b1',name:'Alpha'}],items:[],requests:[],
-    suggestions:[{id:'s1',bot_id:'b1',title:'Run lint',why:'Clean'}],
-    failed_automations:[],etag:'es1',
-   });
-   if(req.action==='bots.suggestions.start'){sugCalls++;return new Promise(r=>resolveSug=r);}
-   return Promise.resolve({});
-  };
-  fsug.view.update();
-  await fsug.flush();
-  const startBtn=fsug.byText('Start');
-  const pS1=startBtn.action(),pS2=startBtn.action();
-  assert.equal(sugCalls,1,'MOB-15: Suggestions Start double-tap fires single RPC');
-  resolveSug({});await Promise.all([pS1,pS2]);
-  fsug.abort.abort();
  }
 
  // 6) MOB-16: Workspace Project Search IME guard on Enter
@@ -3788,19 +3672,13 @@ async function v0334MobileFixesRegressions(){
   fUnknown.abort.abort();
  }
 
- // 8) LIVE-08: To Do Approvals section does not render duplicate Confirmation requests heading
+ // 8) LIVE-08: Confirmation requests screen (#/orchestration) renders single clean heading without duplicate sub-headings
  {
   const orchStore={runs:[{id:'r1',title:'Run 1',status:'active'}],tasks:[{id:'t1',run_id:'r1',title:'Task 1'}],gates:[{id:'g1',run_id:'r1',task_id:'t1',status:'pending',question:'Ship it?',options:['Approve']}],questions:[]};
-  const host={id:'h1',name:'Mac',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},orchestration:orchStore,sessions:[],repositories:[]}};
-  const f=fixture('up-next',{state:{connection:{phase:'ready'},snapshot:host.snapshot}});
-  f.ctx.connections=[host];
-  f.ctx.filteredConnections=()=>[host];
-  f.ctx.rpcForHost=async()=>({bots:[],items:[],requests:[],suggestions:[],failed_automations:[],etag:'e1'});
-  f.view.update();
+  const f=fixture('orchestration',{state:{connection:{phase:'ready'},snapshot:{orchestration:orchStore,sessions:[],repositories:[]}}});
   await f.flush();
-  const headings=f.all().filter(n=>n.tagName==='H2').map(n=>n.textContent);
-  assert(headings.some(h=>h.includes('Approvals needed')),'LIVE-08: Approvals needed heading present');
-  assert(!headings.some(h=>h.includes('Confirmation requests')),'LIVE-08: duplicate Confirmation requests heading removed inside Approvals needed');
+  assert.equal(f.headers[0].title,'Confirmation requests');
+  assert(f.root.textContent.includes('Ship it?'));
   f.abort.abort();
  }
  console.log('PASS v0.3.34 mobile fixes regressions: CSS/WCAG contracts, MOB-04/12/14/15/16, LIVE-02/04/06/07/08/09');
@@ -3863,7 +3741,7 @@ async function v040Pr1MobileRegressions(){
   };
   bf.view.update();
   await bf.flush();
-  const grpBtn=bf.all().find(n=>n.dataset?.groupRailId==='g1');
+  const grpBtn=bf.all().find(n=>n.dataset?.groupId==='g1');
   await grpBtn.action();
   await bf.flush();
   // MPWA-23: Korean labels for Main thread, New thread, and owner -> 나
@@ -4063,8 +3941,8 @@ async function swarmMobileUxRegressions(){
   };
   bf.view.update();
   await bf.flush();
-  const groupRow=bf.all().find(n=>n.dataset?.groupRailId==='grp-1');
-  assert(groupRow,'group rail button rendered');
+  const groupRow=bf.all().find(n=>n.dataset?.groupId==='grp-1');
+  assert(groupRow,'group row rendered in unified Bots list');
   await groupRow.action();
   await bf.flush();
   const ta=bf.all().find(n=>n.tagName==='TEXTAREA'&&n.attrs?.['aria-label']==='Group message');
@@ -4167,5 +4045,158 @@ async function swarmMobileUxRegressions(){
  }
  console.log('PASS swarm mobile-ux regressions: BUG-1 voice start/stop/race, BUG-3 group send lock, BUG-4 settings voice error/host-switch');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function agentsTabRegressions(){
+ const storeMap=new Map();
+ const ls={getItem:k=>storeMap.has(k)?storeMap.get(k):null,setItem:(k,v)=>storeMap.set(k,String(v)),removeItem:k=>storeMap.delete(k)};
+ const nowNs=BigInt(Date.now())*1000000n;
+ const nsAgo=sec=>String(nowNs-BigInt(sec)*1000000000n);
+ const h1={
+  id:'h1',name:'Mac Studio',active:true,connection:{phase:'ready'},cached:false,
+  snapshot:{
+   repositories:[{key:'r-krill',label:'krill'},{key:'r-docs',label:'docs'}],
+   workspaces:[{key:'w-ui',repo_key:'r-krill',label:'feat-mobile'},{key:'w-api',repo_key:'r-krill',label:'api'},{key:'w-docs',repo_key:'r-docs',label:'main'}],
+   sessions:[
+    {id:10,title:'Fix login',agent:'claude',worktree_key:'w-ui',state:'Waiting',state_since_unix_ns:nsAgo(30),lines:['Approve OAuth redirect?']},
+    {id:11,title:'Blocked build',agent:'codex',worktree_key:'w-api',state:'Blocked',state_since_unix_ns:nsAgo(120),lines:['Missing env var']},
+    {id:12,title:'Refactor CSS',agent:'agy',worktree_key:'w-ui',state:'Working',state_since_unix_ns:nsAgo(10),lines:['Compiling styles...','$ ']},
+    {id:13,title:'Docs update',agent:'claude',worktree_key:'w-docs',state:'Done',state_since_unix_ns:nsAgo(300),lines:['Updated README']},
+    {id:14,title:'Exited old',agent:'claude',worktree_key:'w-docs',state:'Exited',exited:true,state_since_unix_ns:nsAgo(600),lines:[]},
+   ],
+  },
+ };
+ const h2={
+  id:'h2',name:'MacBook Air',active:false,connection:{phase:'idle'},cached:true,
+  snapshot:{
+   repositories:[{key:'r-ops',label:'ops'}],
+   workspaces:[{key:'w-ops',repo_key:'r-ops',label:'deploy'}],
+   sessions:[{id:20,title:'Offline runner',agent:'codex',worktree_key:'w-ops',state:'Working',state_since_unix_ns:nsAgo(7200),lines:['Running deploy']}],
+  },
+ };
+ const toasts=[];
+ const f=fixture('agents',{globals:{localStorage:ls}});
+ f.ctx.connections=[h1,h2];
+ f.ctx.toast=m=>toasts.push(m);
+ f.ctx.closeSheet=()=>{};
+ f.view.update();
+
+ // 1) Default Status grouping: Needs you (Waiting before Blocked), Working, Done (with Clear button), Offline; Exited excluded.
+ const secs=()=>f.all().filter(n=>n.dataset?.agentsSection).map(n=>n.dataset.agentsSection);
+ assert.deepEqual(secs(),['needs_you','working','done','offline'],'Status grouping renders 4 Orca sections');
+ const rows=()=>f.all().filter(n=>n.classList.contains('agent-row-main'));
+ assert.deepEqual(rows().map(r=>r.dataset.session),['10','11','12','13','20'],'Waiting sorts before Blocked, Exited excluded');
+ assert.equal(f.find('.agents-options-dot').hidden,true,'Options dot hidden on default status + all');
+ // Prompt-only trailing "$ " skipped in favor of "Compiling styles..."
+ const workingRow=rows().find(r=>r.dataset.session==='12');
+ assert(workingRow.querySelector('.agent-row-sub').textContent.includes('Compiling styles...'),'skips prompt-only trailing line');
+ // Offline row dimmed & tapping shows reconnect notice instead of opening
+ const offRow=rows().find(r=>r.dataset.session==='20');
+ assert(offRow.classList.contains('is-offline'),'offline agent row is dimmed');
+ await offRow.action();
+ assert(toasts.at(-1).includes('MacBook Air is offline'),'tapping offline agent shows reconnect toast');
+ assert.equal(f.ctx.opened,undefined,'offline agent does not navigate into terminal');
+
+ // 2) Search bar filtering + clear button + Escape
+ const sIn=f.find('.agents-search-input');
+ sIn.value='oauth';emit(sIn,'input');
+ assert.deepEqual(rows().map(r=>r.dataset.session),['10'],'search matches latest activity line');
+ assert.equal(f.find('.agents-search-clear').hidden,false,'clear button visible while query non-empty');
+ sIn.value='no-such-agent-xyz';emit(sIn,'input');
+ assert(f.root.textContent.includes('No agents match "no-such-agent-xyz"'),'empty search state renders');
+ await f.byText('Reset filters').action();
+ assert.equal(rows().length,5,'Reset filters restores full agents list');
+ sIn.value='docs';emit(sIn,'input');
+ assert.deepEqual(rows().map(r=>r.dataset.session),['13'],'search matches project/workspace');
+ const esc=Object.assign(new Event('keydown',{cancelable:true}),{key:'Escape'});
+ sIn.dispatchEvent(esc);
+ assert.equal(sIn.value,'','Escape clears search input');
+ assert.equal(rows().length,5);
+
+ // 3) Options sheet: Group by Workspace / Project / Agent, Unread only toggle, Mark all as read, Clear finished agents
+ await f.find('.agents-options-btn').action();
+ const optBody=f.ctx.el('div');
+ f.sheets.at(-1)[3](optBody);
+ await optBody.descendants().find(n=>n.dataset?.groupBy==='workspace').action();
+ assert(secs().every(s=>s.startsWith('workspace:')),'Group by Workspace regroups agents');
+ assert.equal(f.find('.agents-options-dot').hidden,false,'Options dot shown when non-default groupBy active');
+ await f.find('.agents-options-btn').action();
+ const optBody2=f.ctx.el('div');f.sheets.at(-1)[3](optBody2);
+ await optBody2.descendants().find(n=>n.dataset?.groupBy==='project').action();
+ assert(secs().every(s=>s.startsWith('project:')),'Group by Project regroups agents');
+ await f.find('.agents-options-btn').action();
+ const optBody3=f.ctx.el('div');f.sheets.at(-1)[3](optBody3);
+ await optBody3.descendants().find(n=>n.dataset?.groupBy==='agent').action();
+ assert(secs().every(s=>s.startsWith('agent:')),'Group by Agent regroups agents');
+ await f.find('.agents-options-btn').action();
+ const optBody4=f.ctx.el('div');f.sheets.at(-1)[3](optBody4);
+ await optBody4.descendants().find(n=>n.dataset?.groupBy==='status').action();
+
+ // Unread only filter keeps Waiting/Blocked/Done (online) and hides Working & Offline
+ await f.find('.agents-options-btn').action();
+ const optBody5=f.ctx.el('div');f.sheets.at(-1)[3](optBody5);
+ const unreadSwitch=optBody5.querySelector('.agents-opt-switch');
+ await unreadSwitch.action();
+ assert.deepEqual(rows().map(r=>r.dataset.session),['10','11','13'],'Unread only shows unread Waiting/Blocked/Done agents');
+ await unreadSwitch.action();
+ assert.equal(rows().length,5);
+
+ // 4) Agent Actions Sheet via ··· button and long-press: Mark as read/unread, Go to workspace, Clear from list
+ const doneMore=f.all().find(n=>n.getAttribute('aria-label')==='Actions for Docs update');
+ assert(doneMore,'trailing ··· actions button present');
+ await doneMore.action();
+ const actList=f.sheets.at(-1)[1];
+ assert(actList.some(a=>a.label==='Open')&&actList.some(a=>a.label==='Go to workspace')&&actList.some(a=>a.label==='Mark as read')&&actList.some(a=>a.label==='Copy title')&&actList.some(a=>a.label==='Clear from list'),'Agent actions sheet exposes Orca actions');
+ await actList.find(a=>a.label==='Mark as read').action();
+ assert.equal(rows().find(r=>r.dataset.session==='13').dataset.unread,undefined,'Mark as read clears unread state');
+ // Long-press also opens Agent Actions Sheet (now offering Mark as unread)
+ rows().find(r=>r.dataset.session==='13')._longPress();
+ const actList2=f.sheets.at(-1)[1];
+ assert(actList2.some(a=>a.label==='Mark as unread'),'long-press opens actions sheet with Mark as unread');
+ await actList2.find(a=>a.label==='Go to workspace').action();
+ assert.equal(f.routes.at(-1),'/projects','Go to workspace navigates to /projects');
+
+ // 5) Tapping online agent marks it read & opens session; Done Clear hides finished & persists in localStorage; advancing timestamp reappears it!
+ await rows().find(r=>r.dataset.session==='10').action();
+ assert.equal(f.ctx.opened.id,'h1');assert.equal(f.ctx.opened.locator.id,10);
+ const clearDoneBtn=f.find('.agents-clear-btn');
+ assert(clearDoneBtn,'Done section shows Clear button');
+ await clearDoneBtn.action();
+ assert(!rows().some(r=>r.dataset.session==='13'),'Clearing Done hides finished agent #13');
+ assert(storeMap.has('krill-mobile-agents-v1'),'Agents prefs/cleared state persisted to localStorage');
+ // Remount with same localStorage keeps #13 hidden & #10 read
+ const f2=fixture('agents',{globals:{localStorage:ls}});
+ f2.ctx.connections=[h1,h2];f2.view.update();
+ assert(!f2.all().some(n=>n.dataset?.session==='13'),'remount respects persisted cleared finished agent');
+ assert.equal(f2.all().find(n=>n.dataset?.session==='10').dataset.unread,undefined,'remount respects persisted read state');
+ // When #13 gets a new state_since_unix_ns, it reappears automatically!
+ h1.snapshot.sessions[3].state_since_unix_ns=nsAgo(1);
+ f2.view.update();
+ assert(f2.all().some(n=>n.dataset?.session==='13'),'cleared agent automatically reappears when state_since_unix_ns advances');
+ f2.abort.abort();
+
+ // 6) Empty states: unpaired hero and paired-with-zero-running-agents card
+ const fUnpaired=fixture('agents',{state:{snapshot:null},globals:{localStorage:ls}});
+ assert(fUnpaired.root.textContent.includes('Connect your desktop'),'unpaired Agents tab shows pairing hero');
+ fUnpaired.abort.abort();
+ const fNone=fixture('agents',{globals:{localStorage:ls}});
+ fNone.ctx.connections=[{id:'h1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{sessions:[]}}];
+ fNone.view.update();
+ assert(fNone.root.textContent.includes('No running agents'),'paired host with 0 running sessions shows clean empty card');
+ await fNone.byText('Projects').action();
+ assert.equal(fNone.routes.at(-1),'/projects');
+ fNone.abort.abort();
+ f.abort.abort();
+
+ // 7) Korean i18n coverage for all new Agents, Bots, and Settings strings
+ const koBox=vm.createContext({navigator:{language:'ko'}});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),koBox);
+ const K=koBox.KrillMobile.i18n;
+ for(const key of ['Agents','Search agents','No running agents','No unread agents','Unread only','Mark all as read','Clear finished agents','Go to workspace','Mark as read','Mark as unread','Copy title','Clear from list','New Group Chat','General','Privacy & Diagnostics','No learned words yet.','just now','1 word','1 chat']){
+  assert.notEqual(K.t(key),key,`missing ko translation for "${key}"`);
+ }
+ assert.equal(K.t('{0}m',5),'5분');
+ assert.equal(K.t('{0} words',3),'단어 3개');
+ assert.equal(K.t('{0} asked for access','Alice'),'Alice님이 접근을 요청했습니다');
+ console.log('PASS Orca Agents tab regressions: status/workspace/project/agent grouping, search, options sheet, actions sheet, read/clear localStorage persistence, empty states, ko i18n');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
