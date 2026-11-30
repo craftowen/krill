@@ -13713,7 +13713,6 @@ impl Render for SettingsView {
                 }
                 if ev.keystroke.key == "escape"
                     && !ev.keystroke.modifiers.modified()
-                    && this.search_query(cx).is_empty()
                     && this.shortcuts.target.is_none()
                 {
                     cx.stop_propagation();
@@ -14074,6 +14073,70 @@ mod host_fence_tests {
                 }
             });
         });
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn escape_clears_settings_search_when_focus_outside_input_then_closes(cx: &mut TestAppContext) {
+        let dir =
+            std::env::temp_dir().join(format!("krill-settings-esc-search-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.clone();
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed_cb = std::sync::Arc::clone(&closed);
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init_at(Some(d), cx);
+            register_host(cx, move |cmd, _| {
+                if matches!(cmd, HostCommand::Close { .. }) {
+                    closed_cb.store(true, std::sync::atomic::Ordering::Release);
+                    return Some(true);
+                }
+                Some(false)
+            });
+        });
+        cx.run_until_parked();
+
+        let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+        vcx.run_until_parked();
+
+        // Populate search query, then move focus outside search_input onto the page root focus.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let search = v.search.as_ref().expect("settings search input").0.clone();
+                search.update(cx, |s, cx| s.set_value("theme", window, cx));
+                window.focus(&v.focus, cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.read_entity(&view, |v, cx| {
+            assert_eq!(v.search_query(cx), "theme");
+        });
+
+        // First Escape clears the non-empty search query without closing Settings.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read_entity(&view, |v, cx| {
+            assert!(
+                v.search_query(cx).is_empty(),
+                "first Escape with focus outside search_input must clear settings search query"
+            );
+        });
+        assert!(
+            !closed.load(std::sync::atomic::Ordering::Acquire),
+            "first Escape must not close Settings while clearing search"
+        );
+
+        // Second Escape closes Settings now that search is empty.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            closed.load(std::sync::atomic::Ordering::Acquire),
+            "second Escape must close Settings once search query is empty"
+        );
 
         std::fs::remove_dir_all(dir).ok();
     }

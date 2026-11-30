@@ -685,6 +685,10 @@ impl View {
     }
 
     pub fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        self.handle_escape_in(None, cx);
+    }
+
+    fn handle_escape_in(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.template_menu_open {
             self.template_menu_open = false;
             cx.notify();
@@ -696,7 +700,7 @@ impl View {
             return;
         }
         if self.modal.is_some() {
-            self.close_modal(cx);
+            self.close_modal_in(window, cx);
             return;
         }
         if self.armed_delete.take().is_some() {
@@ -867,6 +871,7 @@ impl View {
         self.form_generation = self.form_generation.wrapping_add(1);
         self.modal = None;
         self.template_menu_open = false;
+        self.error = None;
         if let Some(window) = window {
             self.restore_focus_pending = None;
             window.focus(&self.focus, cx);
@@ -3748,11 +3753,7 @@ impl Render for View {
                         if window.default_prevented() || this.input_is_composing(window, cx) {
                             return;
                         }
-                        if this.modal.is_some() {
-                            this.close_modal_in(Some(window), cx);
-                        } else {
-                            this.handle_escape(cx);
-                        }
+                        this.handle_escape_in(Some(window), cx);
                         cx.stop_propagation();
                     }
                 }))
@@ -4673,6 +4674,88 @@ mod tests {
                     tab: DetailTab::Overview,
                 },
                 "renaming the active Detail schedule must update Detail ID"
+            );
+        });
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn escape_closes_template_menu_before_modal_and_close_modal_clears_stale_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-automations-esc-template-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        cx.update(gpui_component::init);
+        let (view, visual) =
+            cx.add_window_view(|_, cx| View::new(Some(dir.clone()), Some(dir.clone()), cx));
+        visual.run_until_parked();
+
+        // Seed one automation `"dup"` so a duplicate create fails and populates both modal.error and page error.
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_editor_modal(None, window, cx);
+                let modal = v.modal.as_ref().unwrap();
+                modal.id.update(cx, |s, cx| s.set_value("dup", window, cx));
+                modal
+                    .cwd
+                    .update(cx, |s, cx| s.set_value(cwd.clone(), window, cx));
+                v.submit_modal(window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_editor_modal(None, window, cx);
+                let modal = v.modal.as_ref().unwrap();
+                modal.id.update(cx, |s, cx| s.set_value("dup", window, cx));
+                modal
+                    .cwd
+                    .update(cx, |s, cx| s.set_value(cwd.clone(), window, cx));
+                v.submit_modal(window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.modal.is_some(), "duplicate save must keep modal open");
+                assert!(v.error.is_some(), "failed save sets page error");
+                v.template_menu_open = true;
+                window.focus(&v.focus, cx);
+                cx.notify();
+            });
+        });
+        visual.run_until_parked();
+
+        // First Escape closes only the template menu while keeping the editor modal open.
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        visual.read_entity(&view, |v, _| {
+            assert!(
+                !v.template_menu_open,
+                "first Escape must close template menu"
+            );
+            assert!(
+                v.modal.is_some(),
+                "first Escape must not dismiss modal while template menu was open"
+            );
+        });
+
+        // Second Escape closes the modal and clears the stale page error banner.
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        visual.read_entity(&view, |v, _| {
+            assert!(v.modal.is_none(), "second Escape must close modal");
+            assert!(
+                v.error.is_none(),
+                "closing editor modal must clear stale save error banner"
             );
         });
 

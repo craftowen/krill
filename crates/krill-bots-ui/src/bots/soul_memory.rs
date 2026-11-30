@@ -114,21 +114,42 @@ impl SoulMemoryState {
         bot_id: &BotId,
         soul: Option<String>,
         memory: Option<String>,
+        app: &App,
     ) {
         if soul.is_none() && memory.is_none() {
             return;
         }
+        let same_bot = self.loaded_bot_id.as_ref() == Some(bot_id);
+        let soul_dirty = same_bot
+            && (self.saving_soul_content.is_some()
+                || self
+                    .soul_input
+                    .as_ref()
+                    .is_some_and(|i| i.read(app).value().as_str() != self.soul_loaded.as_str()));
+        let memory_dirty = same_bot
+            && self
+                .memory_input
+                .as_ref()
+                .is_some_and(|i| i.read(app).value().as_str() != self.memory_loaded.as_str());
         self.loaded_bot_id = Some(bot_id.clone());
-        self.deletion_violation = None;
-        self.armed_forget = None;
-        self.editing_fact = None;
+        if !memory_dirty {
+            self.deletion_violation = None;
+            self.armed_forget = None;
+            self.editing_fact = None;
+        }
         if let Some(s) = soul {
-            self.soul_loaded = s;
-            self.request_sync(SYNC_SOUL);
+            if !same_bot || self.saving_soul_content.is_none() {
+                self.soul_loaded = s;
+            }
+            if !soul_dirty {
+                self.request_sync(SYNC_SOUL);
+            }
         }
         if let Some(m) = memory {
             self.memory_loaded = m;
-            self.request_sync(SYNC_MEMORY);
+            if !memory_dirty {
+                self.request_sync(SYNC_MEMORY);
+            }
         }
     }
 
@@ -310,7 +331,6 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.soul_memory.busy = true;
         self.soul_memory.saving_soul_content = Some(content.clone());
@@ -326,7 +346,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -405,7 +424,6 @@ impl View {
         self.soul_memory.deletion_violation = None;
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.soul_memory.busy = true;
         self.error = None;
@@ -439,7 +457,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -524,7 +541,6 @@ impl View {
         self.soul_memory.deletion_violation = None;
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.soul_memory.busy = true;
         self.error = None;
@@ -569,7 +585,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -613,7 +628,6 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.soul_memory.busy = true;
         self.error = None;
@@ -658,7 +672,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -695,7 +708,6 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.soul_memory.busy = true;
         self.error = None;
@@ -738,7 +750,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -770,7 +781,6 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.soul_memory.tidy_running = true;
         self.error = None;
@@ -825,7 +835,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -896,7 +905,6 @@ impl View {
             .and_then(|st| st.last_tidy_id.clone());
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.soul_memory.tidy_running = true;
         self.error = None;
@@ -955,7 +963,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -998,7 +1005,6 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.soul_memory.busy = true;
         self.error = None;
@@ -1032,7 +1038,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -1060,7 +1065,6 @@ impl View {
     pub fn select_memory_topic(&mut self, bot_id: BotId, topic: &str, cx: &mut Context<Self>) {
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.error = None;
         self.notice = None;
@@ -1081,7 +1085,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -1123,7 +1126,6 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
-        let origin_detail_gen = self.detail_gen;
         let expected_bot = bot_id.clone();
         self.soul_memory.busy = true;
         self.error = None;
@@ -1154,7 +1156,6 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
-                    || this.detail_gen != origin_detail_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
                 {
                     return;
@@ -2593,6 +2594,194 @@ mod tests {
                 view.read(cx).settings.soul_editing,
                 Some(true),
                 "clicking Read while busy must not flip soul_editing to false"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn detail_reload_during_save_or_tidy_does_not_stick_busy_and_preserves_dirty_edits(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_a = make_bot("bot-a", "Alpha");
+        let bot_b = make_bot("bot-b", "Beta");
+        let id_a = bot_a.id.clone();
+        let id_b = bot_b.id.clone();
+        let bots_list = vec![bot_a, bot_b];
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots_list.clone())),
+            BotRpcRequest::GetSoul { .. } => Ok(BotRpcResponse::Text("Initial soul".to_owned())),
+            BotRpcRequest::GetMemory { .. } => {
+                Ok(BotRpcResponse::Text("# Memory\n\n- Fact 1\n".to_owned()))
+            }
+            BotRpcRequest::RunMemoryTidy { bot_id } => Ok(BotRpcResponse::MemoryTidyResult {
+                bot_id: bot_id.clone(),
+                summary: "Tidied 1".to_owned(),
+                changes: 1,
+            }),
+            BotRpcRequest::ListMemoryTopics { .. } => Ok(BotRpcResponse::MemoryTopics(Vec::new())),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.simulate_resize(gpui::size(gpui::px(400.), gpui::px(900.)));
+        vcx.run_until_parked();
+
+        // Load Bot A and initialize soul/memory inputs.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&id_a, DetailTab::Settings, cx);
+                v.open_settings_page(SettingsPage::Soul, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // 9a: Advancing detail_gen (tab switch / detail reload) while SetSoul is in flight must not
+        // permanently lock `busy` or leave `soul_loaded` stale.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.try_save_soul(id_a.clone(), "Saved during tab switch".to_owned(), cx));
+                assert!(v.soul_memory.busy);
+                v.detail_gen = v.detail_gen.wrapping_add(1);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(
+                !v.soul_memory.busy,
+                "SetSoul completion must clear busy even after detail_gen changes"
+            );
+            assert!(v.soul_memory.saving_soul_content.is_none());
+            assert_eq!(v.soul_memory.soul_loaded, "Saved during tab switch");
+        });
+
+        // 9a: Advancing detail_gen while RunMemoryTidy is in flight must not permanently stick `tidy_running`.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.run_memory_tidy(id_a.clone(), cx);
+                assert!(v.soul_memory.tidy_running);
+                v.detail_gen = v.detail_gen.wrapping_add(1);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(
+                !v.soul_memory.tidy_running,
+                "RunMemoryTidy completion must clear tidy_running even after detail_gen changes"
+            );
+            assert!(v.soul_memory.last_tidy_summary.is_some());
+        });
+
+        // 9b: Same-bot reload preserves unsaved edits in both soul_input and memory_input.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let soul_in = v.soul_memory.soul_input.clone().unwrap();
+                let mem_in = v.soul_memory.memory_input.clone().unwrap();
+                soul_in.update(cx, |s, cx| s.set_value("Unsaved soul draft", window, cx));
+                mem_in.update(cx, |s, cx| {
+                    s.set_value("# Memory\n\n- Fact 1\n- Unsaved fact\n", window, cx);
+                });
+                v.soul_memory.apply_loaded_sections(
+                    &id_a,
+                    Some("Server soul v2".to_owned()),
+                    Some("# Memory\n\n- Server fact\n".to_owned()),
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(
+                v.soul_memory.soul_input.as_ref().unwrap().read(cx).value(),
+                "Unsaved soul draft",
+                "same-bot reload must preserve unsaved SOUL edits"
+            );
+            assert_eq!(
+                v.soul_memory
+                    .memory_input
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .value(),
+                "# Memory\n\n- Fact 1\n- Unsaved fact\n",
+                "same-bot reload must preserve unsaved MEMORY edits"
+            );
+        });
+
+        // 9b: While saving_soul_content is in flight, same-bot reload must not clobber soul_loaded.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.soul_memory.soul_loaded = "In-flight baseline".to_owned();
+                v.soul_memory.saving_soul_content = Some("Saving new soul".to_owned());
+                v.soul_memory.apply_loaded_sections(
+                    &id_a,
+                    Some("Stale disk soul".to_owned()),
+                    None,
+                    cx,
+                );
+                assert_eq!(v.soul_memory.soul_loaded, "In-flight baseline");
+                v.soul_memory.saving_soul_content = None;
+            });
+        });
+
+        // 9b: Clean inputs on same-bot reload and bot switches still sync normally.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let soul_in = v.soul_memory.soul_input.clone().unwrap();
+                soul_in.update(cx, |s, cx| s.set_value("In-flight baseline", window, cx));
+                v.soul_memory.apply_loaded_sections(
+                    &id_a,
+                    Some("Synced clean soul".to_owned()),
+                    None,
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(
+                v.soul_memory.soul_input.as_ref().unwrap().read(cx).value(),
+                "Synced clean soul",
+                "clean soul_input must sync on same-bot reload"
+            );
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.soul_memory.reset_for_bot_switch();
+                v.soul_memory.apply_loaded_sections(
+                    &id_b,
+                    Some("Bot B soul".to_owned()),
+                    Some("- Bot B memory".to_owned()),
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(
+                v.soul_memory.soul_input.as_ref().unwrap().read(cx).value(),
+                "Bot B soul"
+            );
+            assert_eq!(
+                v.soul_memory
+                    .memory_input
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .value(),
+                "- Bot B memory"
             );
         });
     }

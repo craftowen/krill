@@ -3541,12 +3541,7 @@ impl Render for Sidebar {
                 }
             }
         }
-        let unread = self
-            .snapshot
-            .sessions
-            .iter()
-            .filter(|s| self.unread.contains(&s.id) || super::needs_you(&s.status))
-            .count();
+        let unread = self.attention_sessions().len();
         div()
             .id("sidebar")
             .when(

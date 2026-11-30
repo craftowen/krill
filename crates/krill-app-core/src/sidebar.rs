@@ -3076,33 +3076,56 @@ impl Sidebar {
         }
     }
 
-    /// The toolbar bell opens the next unread completion and reveals its project.
+    /// Local + connected remote host sessions that are unread or waiting for user attention.
+    pub(super) fn attention_sessions(&self) -> Vec<(HostId, SessionId)> {
+        let mut out = Vec::new();
+        for s in &self.snapshot.sessions {
+            if self.is_unread_on(&HostId::Local, s.id) || needs_you(&s.status) {
+                out.push((HostId::Local, s.id));
+            }
+        }
+        for remote in self.connected_remote_hosts() {
+            let host = HostId::Remote(remote.id.clone());
+            for s in &remote.snapshot.sessions {
+                if self.is_unread_on(&host, s.id) || needs_you(&s.status) {
+                    out.push((host.clone(), s.id));
+                }
+            }
+        }
+        out
+    }
+
+    /// The toolbar bell opens the next unread or attention-needed session (cycling across local and connected remote hosts) and reveals its project.
     fn open_next_unread(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self
-            .snapshot
-            .sessions
-            .iter()
-            .find(|s| self.unread.contains(&s.id) || needs_you(&s.status))
-            .map(|s| s.id)
-        else {
+        let list = self.attention_sessions();
+        if list.is_empty() {
             return;
-        };
-        let target_wt = self.folder_on(&HostId::Local, id).map(Path::to_path_buf);
-        if self.reveal_worktree_on(&HostId::Local, target_wt.as_deref()) {
+        }
+        let next_idx = self
+            .focused
+            .and_then(|focused_id| {
+                list.iter().position(|(h, id)| {
+                    *id == focused_id && self.same_machine_host(h, &self.focused_host)
+                })
+            })
+            .map_or(0, |pos| (pos + 1) % list.len());
+        let (host, id) = list[next_idx].clone();
+        let target_wt = self.folder_on(&host, id).map(Path::to_path_buf);
+        if self.reveal_worktree_on(&host, target_wt.as_deref()) {
             self.persist(cx);
         }
-        if let Some(index) = self.focused_row_index(&HostId::Local, id, target_wt.as_deref()) {
-            self.select_session_on(index, HostId::Local, id, cx);
+        if let Some(index) = self.focused_row_index(&host, id, target_wt.as_deref()) {
+            self.select_session_on(index, host, id, cx);
             self.scroll_row_into_view(index, ScrollStrategy::Nearest);
         } else {
-            self.mark_session_read(&HostId::Local, id, cx);
+            self.mark_session_read(&host, id, cx);
             if let Some(wt) = target_wt
                 && self.selected_worktree.as_ref() != Some(&wt)
             {
                 self.selected_worktree = Some(wt);
                 self.write_state(cx);
             }
-            self.action_host = Some(HostId::Local);
+            self.action_host = Some(host);
             cx.emit(Selected(id));
             cx.notify();
         }

@@ -1694,3 +1694,117 @@ fn apply_git_patch_handles_large_valid_and_rejected_patches_without_pipe_deadloc
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[gpui::test]
+fn file_row_context_menu_resolves_path_after_index_shift_and_omits_discard_on_remote(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let fake = Arc::new(Fake::default());
+    let (panel, cx) = cx.add_window_view(|_, cx| {
+        let mut p = Panel::unconnected("/repo".into(), cx);
+        p.visible = true;
+        p.loaded = true;
+        p.comparison = Comparison::Worktree;
+        p.editing.source = fake.clone();
+        p.changes = Changes {
+            files: vec![
+                ChangedFile {
+                    path: b"b.rs".into(),
+                    old_path: None,
+                    status: *b".M",
+                    staged: None,
+                    unstaged: None,
+                },
+                ChangedFile {
+                    path: b"c.rs".into(),
+                    old_path: None,
+                    status: *b".M",
+                    staged: None,
+                    unstaged: None,
+                },
+            ],
+            ..Changes::default()
+        };
+        p
+    });
+    cx.run_until_parked();
+
+    // Right-click row 0 (`b.rs`) to open its context menu.
+    let row0 = cx.debug_bounds("changed-file-0").expect("row 0 bounds");
+    cx.simulate_mouse_down(row0.center(), MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(row0.center(), MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+
+    // Refresh inserts `a.rs` at index 0, shifting `b.rs` from index 0 to index 1 while menu is open.
+    panel.update(cx, |p, cx| {
+        p.changes.files.insert(
+            0,
+            ChangedFile {
+                path: b"a.rs".into(),
+                old_path: None,
+                status: *b".M",
+                staged: None,
+                unstaged: None,
+            },
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // Move to the second item (Stage: index 0 is Open in Editor, index 1 is Stage) and activate.
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        *fake.edits.lock().unwrap(),
+        vec![Edit::Stage {
+            path: b"b.rs".into(),
+            old_path: None,
+        }],
+        "Stage from context menu must resolve b.rs by path after index shift, not stale index 0 (a.rs)"
+    );
+
+    // On a remote host, DISCARD must be omitted from the Worktree file-row context menu.
+    fake.edits.lock().unwrap().clear();
+    let opened: std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let opened_rx = opened.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&panel, move |_, ev: &super::super::OpenFile, _| {
+            opened_rx.borrow_mut().push(ev.0.clone());
+        })
+        .detach();
+    });
+    panel.update(cx, |p, cx| {
+        p.explorer.connect(crate::hosts::HostTarget::remote(
+            "studio",
+            "/tmp/studio.sock".into(),
+        ));
+        p.editing.busy = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let row0 = cx.debug_bounds("changed-file-0").expect("remote row 0");
+    cx.simulate_mouse_down(row0.center(), MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(row0.center(), MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+
+    // Menu has only 2 items on remote (Open in Editor, Stage — no Discard).
+    // Pressing down three times wraps from Open -> Stage -> Open, activating Open in Editor
+    // without triggering any discard prompt or edit.
+    cx.simulate_keystrokes("down down down enter");
+    cx.run_until_parked();
+    assert!(
+        !cx.has_pending_prompt(),
+        "remote file-row context menu must omit Discard and never open a discard prompt"
+    );
+    assert_eq!(
+        opened.borrow().as_slice(),
+        &[PathBuf::from("/repo/a.rs")],
+        "3rd down must wrap back to Open in Editor when Discard is omitted on remote"
+    );
+}

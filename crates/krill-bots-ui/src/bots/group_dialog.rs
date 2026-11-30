@@ -127,6 +127,7 @@ pub struct BotGroupMembersDialog {
     name_value: String,
     filter_input: Entity<InputState>,
     filter_value: String,
+    filter_sync_clear: bool,
     _subs: Vec<Subscription>,
     focus: FocusHandle,
 }
@@ -248,6 +249,7 @@ impl BotGroupMembersDialog {
             name_value: initial_name,
             filter_input,
             filter_value: String::new(),
+            filter_sync_clear: false,
             _subs: vec![sub_name, sub_filter],
             focus: cx.focus_handle(),
         }
@@ -282,6 +284,15 @@ impl BotGroupMembersDialog {
     }
 
     pub fn select_host(&mut self, host: &HostId, cx: &mut Context<Self>) {
+        self.select_host_in(host, None, cx);
+    }
+
+    fn select_host_in(
+        &mut self,
+        host: &HostId,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if &self.host == host {
             return;
         }
@@ -291,6 +302,14 @@ impl BotGroupMembersDialog {
             self.bots.clone_from(&found.bots);
             self.avatars.clone_from(&found.avatars);
             self.picked.clear();
+            self.filter_value.clear();
+            if let Some(window) = window {
+                self.filter_sync_clear = false;
+                self.filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            } else {
+                self.filter_sync_clear = true;
+            }
             cx.notify();
         }
     }
@@ -414,6 +433,11 @@ impl Render for BotGroupMembersDialog {
             window,
             cx,
         );
+        if self.filter_sync_clear {
+            self.filter_sync_clear = false;
+            self.filter_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         let p = ui::palette(cx);
         let is_create = self.is_create();
         let min_req = min_members(is_create);
@@ -444,7 +468,12 @@ impl Render for BotGroupMembersDialog {
             .is_empty()
             .then(|| self.suggested_name())
             .flatten();
-        let roster = filtered_roster(&self.bots, initial_members, &self.filter_value);
+        let active_filter = if self.bots.len() > FILTER_MIN_BOTS {
+            self.filter_value.as_str()
+        } else {
+            ""
+        };
+        let roster = filtered_roster(&self.bots, initial_members, active_filter);
         let can_submit = self.can_submit();
         let picked_count_label =
             text::GRP_PICKED_COUNT.format(&[("n", &self.picked.len().to_string())]);
@@ -567,9 +596,11 @@ impl Render for BotGroupMembersDialog {
                             choice.label.clone(),
                             active,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_host(&hid, cx);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.select_host_in(&hid, Some(window), cx);
+                            },
+                        )),
                     );
                 }
                 d.child(pills)
@@ -896,5 +927,89 @@ mod tests {
                 "Tab must keep focus inside BotGroupMembersDialog's modal_focus_scope"
             );
         });
+    }
+
+    #[gpui::test]
+    fn switching_host_clears_filter_and_small_host_ignores_hidden_filter(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let mk_bots = |prefix: &str, count: usize| {
+            let configs: Vec<krill_proto::bots::BotConfig> = (0..count)
+                .map(|i| {
+                    krill_proto::bots::BotConfig::new(
+                        BotId::new(format!("{prefix}-{i}")).unwrap(),
+                        format!("{prefix}-{i}"),
+                        "claude",
+                        1_700_000_000_000,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            super::super::rpc::sidebar_snapshot(&configs, &[], &[], &[]).bots
+        };
+        let local_bots = mk_bots("alpha", 12);
+        let remote_bots = mk_bots("beta", 2);
+        let remote_host = HostId::Remote("studio".into());
+        let choices = vec![
+            GroupDialogHost {
+                host: HostId::Local,
+                label: "Local".to_owned(),
+                bots: local_bots.clone(),
+                avatars: HashMap::new(),
+            },
+            GroupDialogHost {
+                host: remote_host.clone(),
+                label: "Studio".to_owned(),
+                bots: remote_bots,
+                avatars: HashMap::new(),
+            },
+        ];
+
+        let (dialog, vcx) = cx.add_window_view(|window, cx| {
+            BotGroupMembersDialog::new_group(local_bots, HashMap::new(), window, cx)
+                .with_hosts(HostId::Local, choices)
+        });
+        vcx.run_until_parked();
+
+        // Filter down to alpha-11 on the 12-bot local host via real input typing.
+        vcx.update(|window, cx| {
+            let filter_input = dialog.read(cx).filter_input.clone();
+            filter_input.update(cx, |s, cx| s.focus(window, cx));
+        });
+        vcx.simulate_input("alpha-11");
+        vcx.run_until_parked();
+        vcx.read_entity(&dialog, |d, _| {
+            assert_eq!(d.filter_value, "alpha-11");
+        });
+        assert!(vcx.debug_bounds("group-member-pick-alpha-11").is_some());
+        assert!(vcx.debug_bounds("group-member-pick-alpha-0").is_none());
+
+        // Switch to the 2-bot remote host: filter must clear and both remote bots must appear.
+        vcx.update(|_, cx| {
+            dialog.update(cx, |d, cx| d.select_host(&remote_host, cx));
+        });
+        vcx.run_until_parked();
+        vcx.read_entity(&dialog, |d, cx| {
+            assert!(d.filter_value.is_empty());
+            assert!(d.filter_input.read(cx).value().is_empty());
+        });
+        assert!(vcx.debug_bounds("group-member-pick-beta-0").is_some());
+        assert!(vcx.debug_bounds("group-member-pick-beta-1").is_some());
+
+        // Defensive guard: even if filter_value is somehow set while bots <= FILTER_MIN_BOTS
+        // (search box hidden), all bots remain visible.
+        vcx.update(|_, cx| {
+            dialog.update(cx, |d, cx| {
+                d.filter_value = "does-not-match".to_owned();
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("group-member-pick-beta-0").is_some());
+        assert!(vcx.debug_bounds("group-member-pick-beta-1").is_some());
     }
 }

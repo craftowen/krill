@@ -1418,10 +1418,11 @@ impl Palette {
         let mut idx = 0usize;
         if self.mode == Mode::Commands {
             if !self.action_matches.is_empty() {
+                idx += 1; // section header
                 if section == Section::Actions {
-                    return Some(idx);
+                    return Some(idx + pos);
                 }
-                idx += 1;
+                idx += self.action_matches.len();
             }
             if !self.quick_matches.is_empty() {
                 if section == Section::QuickCommands {
@@ -1461,10 +1462,11 @@ impl Palette {
         }
         if self.mode != Mode::Commands {
             if !self.action_matches.is_empty() {
+                idx += 1; // section header
                 if section == Section::Actions {
-                    return Some(idx);
+                    return Some(idx + pos);
                 }
-                idx += 1;
+                idx += self.action_matches.len();
             }
             if !self.quick_matches.is_empty() && section == Section::QuickCommands {
                 return Some(idx);
@@ -1798,6 +1800,7 @@ fn render_footer_key(label: &'static str, pal: &crate::ui::Palette) -> gpui::Div
 
 fn render_section_header(label: &str, pal: &crate::ui::Palette) -> gpui::Div {
     div()
+        .flex_shrink_0()
         .px_3()
         .pt_2()
         .pb_1()
@@ -2110,6 +2113,7 @@ impl Render for Palette {
                             gpui::StatefulInteractiveElement::aria_active_descendant,
                         )
                         .h(px(ROW_HEIGHT))
+                        .flex_shrink_0()
                         .px_3()
                         .rounded(crate::ui::RADIUS_XS)
                         .flex()
@@ -2130,13 +2134,7 @@ impl Render for Palette {
                 )
             })
             .collect();
-        let mut action_section = (!self.action_matches.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .child(render_section_header(text::SECTION_ACTIONS.get(), pal))
-                .children(action_rows)
-        });
+        let mut action_rows = (!self.action_matches.is_empty()).then_some(action_rows);
 
         let quick_base = self.section_base(Section::QuickCommands);
         let quick_rows: Vec<gpui::Stateful<gpui::Div>> = self
@@ -2158,6 +2156,7 @@ impl Render for Palette {
                             gpui::StatefulInteractiveElement::aria_active_descendant,
                         )
                         .h(px(ROW_HEIGHT))
+                        .flex_shrink_0()
                         .px_3()
                         .rounded(crate::ui::RADIUS_XS)
                         .flex()
@@ -2247,8 +2246,10 @@ impl Render for Palette {
         }
 
         if self.mode == Mode::Commands {
-            if let Some(sec) = action_section.take() {
-                list_body = list_body.child(sec);
+            if let Some(rows) = action_rows.take() {
+                list_body = list_body
+                    .child(render_section_header(text::SECTION_ACTIONS.get(), pal))
+                    .children(rows);
             }
             if let Some(sec) = quick_section.take() {
                 list_body = list_body.child(sec);
@@ -2818,8 +2819,10 @@ impl Render for Palette {
         }
 
         if self.mode != Mode::Commands {
-            if let Some(sec) = action_section {
-                list_body = list_body.child(sec);
+            if let Some(rows) = action_rows {
+                list_body = list_body
+                    .child(render_section_header(text::SECTION_ACTIONS.get(), pal))
+                    .children(rows);
             }
             if let Some(sec) = quick_section {
                 list_body = list_body.child(sec);

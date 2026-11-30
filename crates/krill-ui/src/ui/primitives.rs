@@ -382,12 +382,12 @@ pub fn format_short_time_ago_secs_in(
     if days < 7 {
         return ctext::SHORT_AGO_DAYS.format_in(lang, &[("n", &days.to_string())]);
     }
-    let weeks = days / 7;
-    if weeks < 4 {
+    if days < 30 {
+        let weeks = days / 7;
         return ctext::SHORT_AGO_WEEKS.format_in(lang, &[("n", &weeks.to_string())]);
     }
-    let months = days / 30;
-    if months < 12 {
+    if days < 365 {
+        let months = (days / 30).min(11);
         return ctext::SHORT_AGO_MONTHS.format_in(lang, &[("n", &months.to_string())]);
     }
     let years = days / 365;
@@ -1365,5 +1365,36 @@ mod tests {
             super::format_short_time_ago_secs_localized(now - 120, now),
             super::format_short_time_ago_secs_in(now - 120, now, crate::i18n::language())
         );
+    }
+
+    #[test]
+    fn short_time_ago_day_boundaries_never_render_zero_months_or_years() {
+        use crate::i18n::Language;
+        let now = 1_700_000_000_u64;
+        let cases: &[(u64, &str, &str)] = &[
+            (6, "6d", "6일"),
+            (7, "1w", "1주"),
+            (27, "3w", "3주"),
+            (28, "4w", "4주"),
+            (29, "4w", "4주"),
+            (30, "1mo", "1개월"),
+            (359, "11mo", "11개월"),
+            (360, "11mo", "11개월"),
+            (364, "11mo", "11개월"),
+            (365, "1y", "1년"),
+        ];
+        for &(days, en, ko) in cases {
+            let ts = now - days * 86_400;
+            assert_eq!(
+                super::format_short_time_ago_secs_in(ts, now, Language::En),
+                en,
+                "days={days} En"
+            );
+            assert_eq!(
+                super::format_short_time_ago_secs_in(ts, now, Language::Ko),
+                ko,
+                "days={days} Ko"
+            );
+        }
     }
 }

@@ -4144,6 +4144,8 @@ catalog! {
         RUNNING_NAMED => ("{name} 실행 중", "Running {name}"),
         IDLE_NEXT => ("대기 중 · 다음 {when} · {name}", "Idle · next {when} · {name}"),
         NEXT_AT => ("다음 {when}", "Next {when}"),
+        EVERY_MINUTE => ("1분마다", "every minute"),
+        EVERY_MINUTES => ("{n}분마다", "every {n} minutes"),
         EVERY_HOUR => ("1시간마다", "every hour"),
         EVERY_HOURS => ("{n}시간마다", "every {n} hours"),
         EVERY_DAY => ("매일", "every day"),
