@@ -792,6 +792,9 @@ impl Panel {
         if host_changed {
             // 같은 경로라도 호스트가 다르면 다른 저장소다. 이전 호스트의 변경 목록·패치·검색 결과·PR 체크·
             // 병합 확인·기록 범위를 남기지 않는다. 목록은 새 호스트의 첫 스냅샷이 올 때까지 비워 둔다.
+            self.review = comments::Review::default();
+            self.viewed.clear();
+            self.editing.reset_repo();
             self.watch_task = None;
             self.changes = Changes::default();
             self.loaded = false;
@@ -1889,6 +1892,107 @@ impl Panel {
             }))
     }
 
+    fn file_row_context_menu(
+        menu: gpui_component::menu::PopupMenu,
+        weak: gpui::WeakEntity<Self>,
+        full: PathBuf,
+        path: Vec<u8>,
+        comparison: Comparison,
+        remote: bool,
+        cx: &gpui::App,
+    ) -> gpui_component::menu::PopupMenu {
+        let (busy, generating, enabled) = weak.upgrade().map_or((false, false, false), |panel| {
+            let p = panel.read(cx);
+            let enabled = p
+                .changes
+                .files
+                .iter()
+                .any(|f| f.path == path && Self::matches_comparison(f, comparison));
+            (p.editing.busy, p.editing.generating, enabled)
+        });
+        let w_stage = weak.clone();
+        let w_discard = weak.clone();
+        let w_unstage = weak.clone();
+        let p_stage = path.clone();
+        let p_discard = path.clone();
+        let p_unstage = path;
+        let menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new(text::OPEN_IN_EDITOR.get()).on_click(
+                move |_, _, cx| {
+                    weak.update(cx, |this, cx| {
+                        this.open_file_preview = false;
+                        if this.split_center {
+                            this.clear_selection(cx);
+                        }
+                        cx.emit(OpenFile(full.clone()));
+                    })
+                    .ok();
+                },
+            ),
+        );
+        if comparison == Comparison::Worktree {
+            let menu = menu.separator().item(
+                gpui_component::menu::PopupMenuItem::new(
+                    crate::i18n::catalog::diff_edit::STAGE.get(),
+                )
+                .icon(IconName::Plus)
+                .disabled(busy || !enabled)
+                .on_click(move |_, _, cx| {
+                    w_stage
+                        .update(cx, |this, cx| {
+                            if let Some(idx) =
+                                this.changes.files.iter().position(|f| f.path == p_stage)
+                            {
+                                this.edit_file(idx, Comparison::Worktree, cx);
+                            }
+                        })
+                        .ok();
+                }),
+            );
+            if remote {
+                menu
+            } else {
+                menu.item(
+                    gpui_component::menu::PopupMenuItem::new(
+                        crate::i18n::catalog::diff_edit::DISCARD.get(),
+                    )
+                    .icon(Icon::default().data(crate::ui::icons::ROTATE_CCW_SVG))
+                    .disabled(busy || generating || !enabled)
+                    .on_click(move |_, window, cx| {
+                        w_discard
+                            .update(cx, |this, cx| {
+                                if let Some(idx) =
+                                    this.changes.files.iter().position(|f| f.path == p_discard)
+                                {
+                                    this.confirm_discard_file(idx, window, cx);
+                                }
+                            })
+                            .ok();
+                    }),
+                )
+            }
+        } else {
+            menu.separator().item(
+                gpui_component::menu::PopupMenuItem::new(
+                    crate::i18n::catalog::diff_edit::UNSTAGE.get(),
+                )
+                .icon(IconName::Minus)
+                .disabled(busy || !enabled)
+                .on_click(move |_, _, cx| {
+                    w_unstage
+                        .update(cx, |this, cx| {
+                            if let Some(idx) =
+                                this.changes.files.iter().position(|f| f.path == p_unstage)
+                            {
+                                this.edit_file(idx, Comparison::Index, cx);
+                            }
+                        })
+                        .ok();
+                }),
+            )
+        }
+    }
+
     fn render_file_row(
         &self,
         i: usize,
@@ -1899,70 +2003,20 @@ impl Panel {
     ) -> gpui::AnyElement {
         let row = self.render_file_row_content(i, file, pos, total, cx);
         let full = self.repo.join(OsStr::from_bytes(&file.path));
+        let path = file.path.clone();
+        let remote = self.remote_host();
         let weak = cx.weak_entity();
         let comparison = self.comparison;
-        row.context_menu(move |menu, _, _| {
-            let (weak, full) = (weak.clone(), full.clone());
-            let w_stage = weak.clone();
-            let w_discard = weak.clone();
-            let w_unstage = weak.clone();
-            let menu = menu.item(
-                gpui_component::menu::PopupMenuItem::new(text::OPEN_IN_EDITOR.get()).on_click(
-                    move |_, _, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.open_file_preview = false;
-                            if this.split_center {
-                                this.clear_selection(cx);
-                            }
-                            cx.emit(OpenFile(full.clone()));
-                        })
-                        .ok();
-                    },
-                ),
-            );
-            if comparison == Comparison::Worktree {
-                menu.separator()
-                    .item(
-                        gpui_component::menu::PopupMenuItem::new(
-                            crate::i18n::catalog::diff_edit::STAGE.get(),
-                        )
-                        .icon(IconName::Plus)
-                        .on_click(move |_, _, cx| {
-                            w_stage
-                                .update(cx, |this, cx| {
-                                    this.edit_file(i, Comparison::Worktree, cx);
-                                })
-                                .ok();
-                        }),
-                    )
-                    .item(
-                        gpui_component::menu::PopupMenuItem::new(
-                            crate::i18n::catalog::diff_edit::DISCARD.get(),
-                        )
-                        .icon(Icon::default().data(crate::ui::icons::ROTATE_CCW_SVG))
-                        .on_click(move |_, window, cx| {
-                            w_discard
-                                .update(cx, |this, cx| {
-                                    this.confirm_discard_file(i, window, cx);
-                                })
-                                .ok();
-                        }),
-                    )
-            } else {
-                menu.separator().item(
-                    gpui_component::menu::PopupMenuItem::new(
-                        crate::i18n::catalog::diff_edit::UNSTAGE.get(),
-                    )
-                    .icon(IconName::Minus)
-                    .on_click(move |_, _, cx| {
-                        w_unstage
-                            .update(cx, |this, cx| {
-                                this.edit_file(i, Comparison::Index, cx);
-                            })
-                            .ok();
-                    }),
-                )
-            }
+        row.context_menu(move |menu, _, cx| {
+            Self::file_row_context_menu(
+                menu,
+                weak.clone(),
+                full.clone(),
+                path.clone(),
+                comparison,
+                remote,
+                cx,
+            )
         })
         .into_any_element()
     }

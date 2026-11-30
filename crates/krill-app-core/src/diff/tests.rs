@@ -3314,3 +3314,97 @@ fn center_diff_header_wraps_keeping_open_editor_and_close_inside_560px_width(
     );
     let _ = panel;
 }
+
+#[gpui::test]
+fn switching_hosts_with_same_repo_path_clears_review_viewed_and_editing_state(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let repo_path = PathBuf::from("/workspace/shared-repo");
+    let (panel, cx) = cx.add_window_view(|window, cx| {
+        let mut p = Panel::unconnected(repo_path.clone(), cx);
+        p.visible = false;
+        p.connect_with(
+            HostTarget::remote("host-a", PathBuf::from("/tmp/host-a.sock")),
+            None,
+            cx,
+        );
+        // Populate review comment draft, viewed-file state, and editing repo state on Host A.
+        let range = gpui_component::diff::DiffLineRange::new(
+            "src/lib.rs",
+            gpui_component::diff::DiffSide::Modified,
+            1,
+            1,
+        );
+        p.begin_comment(range, window, cx);
+        p.viewed.insert(b"src/lib.rs".to_vec());
+        let commit_input = p.ensure_commit_input(window, cx);
+        commit_input.update(cx, |s, cx| s.set_value("host-a draft", window, cx));
+        p.editing.note = "commit draft note".into();
+        p.editing.failure = Some(edit::GitFailure {
+            kind: edit::FailureKind::Commit,
+            error: "hook failed".into(),
+        });
+        p.editing.busy = true;
+        p
+    });
+    cx.run_until_parked();
+
+    panel.read_with(cx, |p, _| {
+        assert!(p.review.has_active_ui());
+        assert!(!p.viewed.is_empty());
+        assert!(p.editing.failure.is_some());
+        assert!(!p.editing.note.is_empty());
+        assert!(p.editing.busy);
+    });
+
+    // Switch from Host A to Host B while keeping the exact same repository path.
+    panel.update(cx, |p, cx| {
+        p.connect_with(
+            HostTarget::remote("host-b", PathBuf::from("/tmp/host-b.sock")),
+            None,
+            cx,
+        );
+        assert_eq!(p.repo, repo_path);
+    });
+    cx.run_until_parked();
+
+    panel.read_with(cx, |p, _| {
+        assert!(
+            !p.review.has_active_ui(),
+            "host switch on identical repo path must clear review comments/draft"
+        );
+        assert!(
+            p.viewed.is_empty(),
+            "host switch on identical repo path must clear viewed-file set"
+        );
+        assert!(
+            p.editing.failure.is_none(),
+            "host switch on identical repo path must clear git recovery banner"
+        );
+        assert!(
+            p.editing.note.is_empty(),
+            "host switch on identical repo path must clear editing note"
+        );
+        assert!(
+            !p.editing.busy,
+            "host switch on identical repo path must reset editing busy state"
+        );
+        assert!(
+            p.editing.pr_dialog.is_none(),
+            "host switch on identical repo path must close PR dialog"
+        );
+    });
+    cx.update(|window, cx| {
+        let draft = panel.update(cx, |p, cx| {
+            p.ensure_commit_input(window, cx)
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        assert!(
+            draft.is_empty(),
+            "host switch on identical repo path must clear commit message draft, got {draft:?}"
+        );
+    });
+}

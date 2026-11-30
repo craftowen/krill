@@ -223,20 +223,32 @@ pub(super) fn quiet_line(
     )
 }
 
-/// "every 4 hours", "every day": how often an interval-run automation runs.
+/// "every 15 minutes", "every 4 hours", "every day": how often an interval-run automation runs.
 pub(super) fn every_text(interval_secs: u64) -> String {
+    every_text_in(interval_secs, language())
+}
+
+fn every_text_in(interval_secs: u64, lang: Language) -> String {
+    if interval_secs < 3_600 {
+        let mins = (interval_secs / 60).max(1);
+        return if mins == 1 {
+            text::EVERY_MINUTE.in_language(lang).to_owned()
+        } else {
+            text::EVERY_MINUTES.format_in(lang, &[("n", &mins.to_string())])
+        };
+    }
     let hours = (interval_secs / 3_600).max(1);
     if hours.is_multiple_of(24) {
         let days = hours / 24;
         if days == 1 {
-            text::EVERY_DAY.get().to_owned()
+            text::EVERY_DAY.in_language(lang).to_owned()
         } else {
-            text::EVERY_DAYS.format(&[("n", &days.to_string())])
+            text::EVERY_DAYS.format_in(lang, &[("n", &days.to_string())])
         }
     } else if hours == 1 {
-        text::EVERY_HOUR.get().to_owned()
+        text::EVERY_HOUR.in_language(lang).to_owned()
     } else {
-        text::EVERY_HOURS.format(&[("n", &hours.to_string())])
+        text::EVERY_HOURS.format_in(lang, &[("n", &hours.to_string())])
     }
 }
 
@@ -309,5 +321,25 @@ mod tests {
         assert_eq!(clock(&at(9, 30), false, Language::Ko), "오전 9:30");
         assert_eq!(clock(&at(12, 0), true, Language::Ko), "오후 12시");
         assert_eq!(clock(&at(20, 0), false, Language::Ko), "오후 8:00");
+    }
+
+    #[test]
+    fn every_text_handles_sub_hour_minutes_hours_and_days() {
+        let cases: &[(u64, &str, &str)] = &[
+            (0, "every minute", "1분마다"),
+            (60, "every minute", "1분마다"),
+            (300, "every 5 minutes", "5분마다"),
+            (900, "every 15 minutes", "15분마다"),
+            (1_800, "every 30 minutes", "30분마다"),
+            (3_540, "every 59 minutes", "59분마다"),
+            (3_600, "every hour", "1시간마다"),
+            (21_600, "every 6 hours", "6시간마다"),
+            (86_400, "every day", "매일"),
+            (172_800, "every 2 days", "2일마다"),
+        ];
+        for &(secs, en, ko) in cases {
+            assert_eq!(every_text_in(secs, Language::En), en, "secs={secs} En");
+            assert_eq!(every_text_in(secs, Language::Ko), ko, "secs={secs} Ko");
+        }
     }
 }

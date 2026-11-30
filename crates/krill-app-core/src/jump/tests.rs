@@ -1232,3 +1232,78 @@ fn jump_row_shortcut_uses_platform_modifier_and_label() {
     assert_eq!(super::row_shortcut_index_for(&ctrl_shift_3, false), None);
     assert_eq!(super::row_shortcut_index_for(&ctrl_0, false), None);
 }
+
+#[gpui::test]
+fn command_palette_actions_have_distinct_child_indices_and_scroll_into_view(
+    cx: &mut TestAppContext,
+) {
+    let actions: Vec<ActionEntry> = (0..15)
+        .map(|i| ActionEntry::new(ActionKind::OpenSettings, format!("Action {i:02}")))
+        .collect();
+    let (view, _events, cx) = open(cx, vec![item(1, "session-1", false)]);
+    cx.simulate_resize(gpui::size(px(800.), px(360.)));
+    cx.update(|_, cx| {
+        view.update(cx, |p, cx| {
+            p.set_mode(Mode::Commands, cx);
+            p.set_actions(actions, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // In Mode::Commands, Actions header is child 0 and actions 0..15 are direct children 1..=15.
+    let mut seen_indices = Vec::new();
+    for expected_pos in 0..15 {
+        let child_idx = cx.update(|_, cx| view.read(cx).selected_list_child_index());
+        assert_eq!(
+            child_idx,
+            Some(1 + expected_pos),
+            "Commands mode action {expected_pos} must map to direct child index {}",
+            1 + expected_pos
+        );
+        seen_indices.push(child_idx.unwrap());
+        if expected_pos + 1 < 15 {
+            cx.simulate_keystrokes("down");
+            cx.run_until_parked();
+        }
+    }
+    assert!(seen_indices.windows(2).all(|w| w[0] < w[1]));
+
+    // Stepping down to the 15th action must scroll the list viewport downward.
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+    });
+    cx.run_until_parked();
+    let (offset_y, max_offset_y) = cx.update(|_, cx| {
+        let scroll = &view.read(cx).scroll;
+        (
+            f32::from(scroll.offset().y),
+            f32::from(scroll.max_offset().y),
+        )
+    });
+    let first_bounds = cx.debug_bounds("jump-action-0").expect("1st action row");
+    let last_bounds = cx
+        .debug_bounds("jump-action-14")
+        .expect("15th action row bounds");
+    let palette_bounds = cx.debug_bounds("jump-palette").expect("palette bounds");
+    assert!(
+        offset_y < 0.0,
+        "expected jump-list scroll offset.y < 0 after stepping through 15 actions, got offset_y={offset_y}, max_offset_y={max_offset_y}, first={first_bounds:?}, last={last_bounds:?}, palette={palette_bounds:?}"
+    );
+    assert!(
+        last_bounds.bottom() <= palette_bounds.bottom(),
+        "15th action bottom {:?} must scroll into palette viewport {:?}",
+        last_bounds.bottom(),
+        palette_bounds.bottom()
+    );
+
+    // Also verify Mode::Jump places flattened Actions after Sessions (header + 1 session + actions header = 3).
+    cx.update(|_, cx| {
+        view.update(cx, |p, cx| {
+            p.set_mode(Mode::Jump, cx);
+            p.selected = p.section_base(Section::Actions);
+            assert_eq!(p.selected_list_child_index(), Some(3));
+            p.selected = p.section_base(Section::Actions) + 14;
+            assert_eq!(p.selected_list_child_index(), Some(17));
+        });
+    });
+}

@@ -1407,11 +1407,16 @@ impl Panel {
                     this.explorer.ignored.insert(rel);
                 }
                 this.explorer.dir_cache.insert(root, entries);
-                this.explorer.rebuild_rows();
+                let query = this.explorer.filter_query.clone();
+                if query.trim().is_empty() {
+                    this.explorer.rebuild_rows();
+                    cx.notify();
+                } else {
+                    this.apply_explorer_filter_now(query, cx);
+                }
                 if !this.explorer.expanded.is_empty() {
                     this.refresh_explorer_async(cx);
                 }
-                cx.notify();
             })
             .ok();
         }));
@@ -3601,5 +3606,54 @@ mod hardening_tests {
                 .iter()
                 .any(|r| r.relative_path == "src/nested" && r.is_dir && !r.expanded)
         );
+    }
+
+    #[gpui::test]
+    fn switching_repo_with_active_filter_rescans_new_repo(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let repo_a = TempDir::new("switch-filter-a");
+        fs::write(repo_a.0.join("alpha.rs"), "fn a() {}\n").unwrap();
+
+        let repo_b = TempDir::new("switch-filter-b");
+        fs::create_dir_all(repo_b.0.join("src")).unwrap();
+        fs::write(repo_b.0.join("src/beta_target.rs"), "fn b() {}\n").unwrap();
+        fs::write(repo_b.0.join("other.txt"), "other\n").unwrap();
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut panel = Panel::unconnected(repo_a.0.clone(), cx);
+            panel.set_tab(super::super::PanelTab::Files, cx);
+            panel
+        });
+        cx.run_until_parked();
+
+        // Apply a filter that matches nothing in repo_a, then switch to repo_b.
+        view.update(cx, |panel, cx| {
+            panel.apply_explorer_filter_now("beta_target".to_owned(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |panel, _| {
+            assert!(
+                panel.explorer.rows.is_empty(),
+                "repo_a should have no matching rows before switch"
+            );
+        });
+
+        view.update(cx, |panel, cx| {
+            panel.set_repo(repo_b.0.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |panel, _| {
+            assert_eq!(panel.explorer.filter_query, "beta_target");
+            assert!(
+                panel
+                    .explorer
+                    .rows
+                    .iter()
+                    .any(|r| r.relative_path == "src/beta_target.rs"),
+                "switching to repo_b with an active filter must populate matching files, got: {:?}",
+                panel.explorer.rows
+            );
+        });
     }
 }

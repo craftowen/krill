@@ -1825,7 +1825,7 @@ impl Panel {
     /// `⌘Enter`/`Ctrl+Enter` (`secondary-enter`) and `⇧⌘Enter`/`Ctrl+Shift+Enter`
     /// (`secondary-shift-enter`) emit `InputEvent::PressEnter` without inserting
     /// a newline and submit Commit / Commit & Push.
-    fn ensure_commit_input(
+    pub(super) fn ensure_commit_input(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

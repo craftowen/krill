@@ -8800,3 +8800,113 @@ fn toggle_card_sessions_expand_moves_cursor_to_focused_session(cx: &mut TestAppC
         );
     });
 }
+
+#[gpui::test]
+fn open_next_unread_cycles_waiting_sessions_and_reaches_remote_host(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    let picked: std::rc::Rc<std::cell::RefCell<Vec<(HostId, SessionId)>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let picked_sub = picked.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |sidebar, sel: &Selected, cx| {
+            let host = sidebar
+                .update(cx, |s, _| s.take_action_host())
+                .unwrap_or(HostId::Local);
+            picked_sub.borrow_mut().push((host.clone(), sel.0));
+            sidebar.update(cx, |s, cx| s.set_focused_on(host, Some(sel.0), cx));
+        })
+        .detach();
+    });
+
+    // 1. Two Waiting local sessions + one unread Done local session must cycle without trapping on the first.
+    view.update(vcx, |s, cx| {
+        let wt = PathBuf::from("/repo/a");
+        s.snapshot = Snapshot {
+            sessions: vec![
+                session(10, AgentState::Waiting, Some("/repo/a")),
+                session(20, AgentState::Waiting, Some("/repo/a")),
+                session(30, AgentState::Done, Some("/repo/a")),
+            ],
+            trees: BTreeMap::from([(PathBuf::from("/repo"), vec![wt])]),
+        };
+        s.unread.insert(SessionId(30));
+        s.rebuild(cx);
+        assert_eq!(
+            s.attention_sessions(),
+            vec![
+                (HostId::Local, SessionId(10)),
+                (HostId::Local, SessionId(20)),
+                (HostId::Local, SessionId(30)),
+            ]
+        );
+    });
+    for _ in 0..4 {
+        view.update(vcx, Sidebar::open_next_unread);
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        picked.borrow().as_slice(),
+        &[
+            (HostId::Local, SessionId(10)),
+            (HostId::Local, SessionId(20)),
+            (HostId::Local, SessionId(30)),
+            (HostId::Local, SessionId(10)),
+        ],
+        "bell must cycle across Waiting and unread local sessions instead of sticking on the first Waiting session"
+    );
+
+    // 2. When local has no attention sessions, bell enables and jumps to connected remote host attention sessions.
+    picked.borrow_mut().clear();
+    let studio = HostId::Remote("studio".into());
+    view.update(vcx, |s, cx| {
+        s.snapshot = Snapshot::default();
+        s.unread.clear();
+        s.focused = None;
+        s.focused_host = HostId::Local;
+        let r_repo = PathBuf::from("/remote/proj");
+        let r_wt = PathBuf::from("/remote/proj/wt-1");
+        s.set_remote_snapshot_for_test(
+            "studio",
+            HostStatus::Connected,
+            Snapshot {
+                sessions: vec![
+                    session(77, AgentState::Done, Some("/remote/proj/wt-1")),
+                    session(78, AgentState::Waiting, Some("/remote/proj/wt-1")),
+                ],
+                trees: BTreeMap::from([(r_repo, vec![r_wt])]),
+            },
+            cx,
+        );
+        s.remote_unread.insert(("studio".into(), SessionId(77)));
+        s.rebuild(cx);
+        assert_eq!(
+            s.attention_sessions(),
+            vec![
+                (studio.clone(), SessionId(77)),
+                (studio.clone(), SessionId(78)),
+            ]
+        );
+    });
+    vcx.run_until_parked();
+
+    let bell = vcx
+        .debug_bounds("sidebar-unread")
+        .expect("bell button bounds");
+    vcx.simulate_click(bell.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.simulate_click(bell.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        picked.borrow().as_slice(),
+        &[
+            (studio.clone(), SessionId(77)),
+            (studio.clone(), SessionId(78))
+        ],
+        "clicking toolbar bell when only remote host has unread/waiting sessions must jump across remote sessions"
+    );
+    view.read_with(vcx, |s, _| {
+        assert!(!s.is_unread_on(&studio, SessionId(77)));
+    });
+}

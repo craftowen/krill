@@ -64,6 +64,7 @@ pub(super) struct ImportDialog {
     pub typed: Option<String>,
     pub reply_input: Option<gpui::Entity<TextareaState>>,
     pub filter_input: Option<gpui::Entity<InputState>>,
+    pub clear_filter_pending: bool,
     pub folder: Option<PathBuf>,
     pub files: Vec<PathBuf>,
     pub copied: bool,
@@ -92,6 +93,7 @@ impl ImportDialog {
             typed: None,
             reply_input: None,
             filter_input: None,
+            clear_filter_pending: false,
             folder: None,
             files: Vec::new(),
             copied: false,
@@ -252,6 +254,10 @@ impl View {
     }
 
     fn scan_import_host(&mut self, cx: &mut Context<Self>) {
+        self.scan_import_host_in(None, cx);
+    }
+
+    fn scan_import_host_in(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let (rpc, host_id) = match &self.import_dialog.runs_on {
             Some(setup) => (setup.rpc.clone(), setup.host_id.clone()),
             None => (self.rpc.clone(), self.host.clone()),
@@ -263,6 +269,14 @@ impl View {
         self.import_dialog.candidates.clear();
         self.import_dialog.canonical_paths.clear();
         self.import_dialog.imported_sources.clear();
+        if let Some(window) = window {
+            self.import_dialog.clear_filter_pending = false;
+            if let Some(input) = &self.import_dialog.filter_input {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        } else {
+            self.import_dialog.clear_filter_pending = true;
+        }
         self.error = None;
         let active_host = self.host.clone();
         let active_bots = self.bots.clone();
@@ -334,19 +348,19 @@ impl View {
         }));
     }
 
-    fn ensure_runs_on_initialized(&mut self, cx: &mut Context<Self>) {
+    fn ensure_runs_on_initialized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.import_dialog.runs_on.is_none() {
             let choices = self.import_host_choices(cx);
             let setup = BotAgentSetup::from_hosts(choices, Self::import_runs_on_mut, cx);
             self.import_dialog.runs_on = Some(setup);
             self.import_dialog.host_bots = self.bots.clone();
             if self.import_dialog.scan_host.is_none() {
-                self.scan_import_host(cx);
+                self.scan_import_host_in(Some(window), cx);
             }
         } else if let Some(setup) = &self.import_dialog.runs_on
             && self.import_dialog.scan_host.as_ref() != Some(&setup.host_id)
         {
-            self.scan_import_host(cx);
+            self.scan_import_host_in(Some(window), cx);
         }
     }
 
@@ -437,6 +451,14 @@ impl View {
             let sub = cx.observe(&input, |_, _, cx| cx.notify());
             self.import_dialog.subs.push(sub);
             self.import_dialog.filter_input = Some(input);
+        }
+        if self.import_dialog.clear_filter_pending {
+            self.import_dialog.clear_filter_pending = false;
+            if let Some(input) = &self.import_dialog.filter_input
+                && !input.read(cx).value().is_empty()
+            {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+            }
         }
     }
 
@@ -746,7 +768,7 @@ impl View {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        self.ensure_runs_on_initialized(cx);
+        self.ensure_runs_on_initialized(window, cx);
         self.ensure_import_dialog_inputs(window, cx);
         self.sync_import_name(window, cx);
 
@@ -1143,12 +1165,15 @@ impl View {
     /// Orca's `ImportBotSourceList`: "Bring over", the bots found, "Another app…" last.
     fn render_import_sources(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::Div {
         let cands = &self.import_dialog.candidates;
-        let query = self
-            .import_dialog
-            .filter_input
-            .as_ref()
-            .map(|i| i.read(cx).value().trim().to_lowercase())
-            .unwrap_or_default();
+        let query = if cands.len() > FILTER_FROM {
+            self.import_dialog
+                .filter_input
+                .as_ref()
+                .map(|i| i.read(cx).value().trim().to_lowercase())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let picked = self.import_pick().map(pick_key);
         let row = |id: SharedString, debug_sel: String, on: bool| {
             div()
@@ -1721,5 +1746,130 @@ mod tests {
         assert_eq!(events[0].warning.as_deref(), Some("avatar upload rejected"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn switching_import_host_clears_filter_and_small_host_ignores_hidden_filter(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        let mk_cand = |name: &str| ExternalBotCandidate {
+            app: ExternalBotSourceApp::Hermes,
+            agent: "default".to_owned(),
+            name: name.to_owned(),
+            path: format!("/fake/{name}"),
+            soul_preview: None,
+        };
+        let local_cands: Vec<ExternalBotCandidate> =
+            (0..12).map(|i| mk_cand(&format!("Alpha{i}"))).collect();
+        let remote_cands = vec![mk_cand("BetaOne"), mk_cand("BetaTwo")];
+
+        let local_cands_rpc = local_cands.clone();
+        let local_rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(Vec::new())),
+            BotRpcRequest::ImportExternalBots { .. } => Ok(BotRpcResponse::ImportedExternalBots {
+                candidates: local_cands_rpc.clone(),
+                imported: Vec::new(),
+            }),
+            BotRpcRequest::ListImportedSources => Ok(BotRpcResponse::ImportedSources(Vec::new())),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+        let remote_cands_rpc = remote_cands.clone();
+        let remote_rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(Vec::new())),
+            BotRpcRequest::ImportExternalBots { .. } => Ok(BotRpcResponse::ImportedExternalBots {
+                candidates: remote_cands_rpc.clone(),
+                imported: Vec::new(),
+            }),
+            BotRpcRequest::ListImportedSources => Ok(BotRpcResponse::ImportedSources(Vec::new())),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let remote_host = HostId::Remote("studio".into());
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            let mut v = View::with_rpc(local_rpc.clone(), None, cx);
+            v.screen = super::super::Screen::Import;
+            let choices = vec![
+                HostChoice {
+                    id: HostId::Local,
+                    label: "Local".into(),
+                    rpc: local_rpc.clone(),
+                },
+                HostChoice {
+                    id: remote_host.clone(),
+                    label: "Studio".into(),
+                    rpc: remote_rpc.clone(),
+                },
+            ];
+            v.import_dialog.runs_on = Some(BotAgentSetup::from_hosts(
+                choices,
+                View::import_runs_on_mut,
+                cx,
+            ));
+            v
+        });
+        vcx.simulate_resize(gpui::size(px(900.), px(780.)));
+        vcx.run_until_parked();
+
+        // Filter on the 12-candidate local host so only Alpha11 matches.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let filter = v
+                    .import_dialog
+                    .filter_input
+                    .clone()
+                    .expect("filter_input initialized");
+                filter.update(cx, |s, cx| s.set_value("Alpha11", window, cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("bot-import-filter").is_some());
+        assert!(vcx.debug_bounds("bot-import-pick-Alpha11").is_some());
+        assert!(vcx.debug_bounds("bot-import-pick-Alpha0").is_none());
+
+        // Switch import host to Studio (2 candidates): scan_import_host must clear filter_input
+        // and show both remote candidates.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let setup = v.import_dialog.runs_on.as_mut().unwrap();
+                setup.host_id = remote_host.clone();
+                setup.host_is_local = false;
+                setup.rpc = remote_rpc.clone();
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.read_entity(&view, |v, cx| {
+            assert!(
+                v.import_dialog
+                    .filter_input
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .value()
+                    .is_empty(),
+                "switching import host must clear filter_input"
+            );
+        });
+        assert!(vcx.debug_bounds("bot-import-filter").is_none());
+        assert!(vcx.debug_bounds("bot-import-pick-BetaOne").is_some());
+        assert!(vcx.debug_bounds("bot-import-pick-BetaTwo").is_some());
+
+        // Defensive guard: even if filter_input is non-empty when candidates <= FILTER_FROM,
+        // the hidden filter must be ignored so candidates remain visible.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let filter = v.import_dialog.filter_input.clone().unwrap();
+                filter.update(cx, |s, cx| s.set_value("no-match", window, cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("bot-import-pick-BetaOne").is_some());
+        assert!(vcx.debug_bounds("bot-import-pick-BetaTwo").is_some());
     }
 }

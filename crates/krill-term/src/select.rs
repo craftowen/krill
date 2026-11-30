@@ -770,8 +770,8 @@ fn clean_block(mut lines: Vec<&str>, had_gutter: bool) -> String {
             }
         }
         let first_ends_block = stripped[0].trim_end().ends_with([':', '{', '}', ';']);
-        let looks_wrapped = open_breaks > 0
-            || (!first_ends_block && (uniform_hanging || !had_gutter || max_w >= 55));
+        let looks_wrapped =
+            open_breaks > 0 || (!first_ends_block && (uniform_hanging || max_w >= 55));
         if looks_wrapped {
             return join_wrapped_lines(&stripped);
         }
@@ -1277,6 +1277,44 @@ IFS=,;a='shortcuts,run';python3,-c,'import
         // 일반 들여쓰기 코드 블록은 줄바꿈과 들여쓰기를 유지한다.
         let py = "def hello():\n    print(\"world\")\n    return 42";
         assert_eq!(clean_text(py), py);
+    }
+
+    #[test]
+    fn clean_text_preserves_newlines_in_uniformly_indented_multiline_blocks() {
+        // 균일 들여쓰기 Python 본문
+        let py_body = "    x = 1\n    y = 2\n    return x + y";
+        assert_eq!(clean_text(py_body), "x = 1\ny = 2\nreturn x + y");
+
+        // 균일 들여쓰기 YAML 매핑
+        let yaml = "  host: localhost\n  port: 8080\n  debug: true";
+        assert_eq!(clean_text(yaml), "host: localhost\nport: 8080\ndebug: true");
+
+        // 균일 들여쓰기 셸 명령 목록
+        let shell = "  git status\n  cargo test\n  echo done";
+        assert_eq!(clean_text(shell), "git status\ncargo test\necho done");
+
+        // 균일 들여쓰기 한국어 여러 줄
+        let korean = "  첫 번째 줄입니다.\n  두 번째 줄입니다.\n  세 번째 줄입니다.";
+        assert_eq!(
+            clean_text(korean),
+            "첫 번째 줄입니다.\n두 번째 줄입니다.\n세 번째 줄입니다."
+        );
+
+        // 짧은 행잉 인덴트(첫 줄 0칸, 다음 줄 들여쓰기)는 계속 한 줄로 이어 붙인다.
+        let short_hanging = "short prefix\n  continuation";
+        assert_eq!(clean_text(short_hanging), "short prefix continuation");
+
+        // 긴 강제 줄바꿈(폭 >= 55) 균일 들여쓰기 문단은 여전히 한 줄로 이어 붙인다.
+        let long_word_wrapped = "  This is a uniformly indented paragraph that wraps cleanly\n  and continues smoothly across more than fifty-five columns here.";
+        assert_eq!(
+            clean_text(long_word_wrapped),
+            "This is a uniformly indented paragraph that wraps cleanly and continues smoothly across more than fifty-five columns here."
+        );
+        let long_midword_wrapped = "  This is a uniformly indented paragraph line that exceeds fifty-five col\n  umns and continues on the next line.";
+        assert_eq!(
+            clean_text(long_midword_wrapped),
+            "This is a uniformly indented paragraph line that exceeds fifty-five columns and continues on the next line."
+        );
     }
 
     #[test]

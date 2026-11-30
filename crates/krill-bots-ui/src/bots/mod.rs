@@ -1426,7 +1426,7 @@ impl View {
                     };
                     // Preserve existing SOUL/MEMORY text when either section failed to load.
                     this.soul_memory
-                        .apply_loaded_sections(&bot_id, soul_opt, mem_opt);
+                        .apply_loaded_sections(&bot_id, soul_opt, mem_opt, cx);
                 }
 
                 if let Some(res) = loaded.statuses_res {
