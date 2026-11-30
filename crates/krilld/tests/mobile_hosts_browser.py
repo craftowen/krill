@@ -102,6 +102,10 @@ server.listen(0,'127.0.0.1',()=>fs.writeFileSync(ready,String(server.address().p
                 evaluate("KrillMobile.app.navigate('/');true")
                 wait('!!document.querySelector(".bots-list,.home-list,.home-empty,.workspace-list")')
 
+            def agents():
+                evaluate("KrillMobile.app.navigate('/agents');true")
+                wait('!!document.querySelector(".agents-list")')
+
             def me():
                 evaluate("KrillMobile.app.navigate('/me');true")
                 wait('!!document.querySelector(".settings-list")')
@@ -168,20 +172,20 @@ server.listen(0,'127.0.0.1',()=>fs.writeFileSync(ready,String(server.address().p
             home()
             browser('reload')
             wait('KrillMobile.app.getConnections().length===2 && KrillMobile.app.getConnections().every(h=>h.connection.phase==="ready")')
-            home()
-            assert evaluate('document.querySelectorAll(".recent-session-row[data-session]").length') == 2
-            evaluate("[...document.querySelectorAll('.recent-session-row[data-session]')].find(n=>n.dataset.host==="+json.dumps(hosts[0]['id'])+").click();true")
+            agents()
+            assert evaluate('document.querySelectorAll(".agent-row-main[data-session]").length>=2')
+            evaluate("[...document.querySelectorAll('.agent-row-main[data-session]')].find(n=>n.dataset.host==="+json.dumps(hosts[0]['id'])+"&&Number(n.dataset.session)==="+str(hosts[0]['session'])+").click();true")
             wait('!!document.querySelector(".session-tabs")')
             assert evaluate('JSON.parse(localStorage.getItem("krill-mobile-hosts-v1")).active') == hosts[0]['id']
             assert evaluate('KrillMobile.store.sessions.get('+str(hosts[0]['session'])+').cwd') == hosts[0]['cwd']
-            home()
-            evaluate("[...document.querySelectorAll('.recent-session-row[data-session]')].find(n=>n.dataset.host==="+json.dumps(hosts[1]['id'])+").click();true")
+            agents()
+            evaluate("[...document.querySelectorAll('.agent-row-main[data-session]')].find(n=>n.dataset.host==="+json.dumps(hosts[1]['id'])+"&&Number(n.dataset.session)==="+str(hosts[1]['session'])+").click();true")
             wait('!!document.querySelector(".session-tabs")')
             assert evaluate('JSON.parse(localStorage.getItem("krill-mobile-hosts-v1")).active') == hosts[1]['id']
             assert evaluate('KrillMobile.store.sessions.get('+str(hosts[1]['session'])+').cwd') == hosts[1]['cwd']
             home()
             assert evaluate('document.querySelector(".tab-bar")?.getAttribute("role")==="tablist"')
-            assert evaluate('[...document.querySelectorAll(".tab-bar-item")].map(b=>b.dataset.tab)') == ['bots', 'projects', 'todo', 'usage', 'settings']
+            assert evaluate('[...document.querySelectorAll(".tab-bar-item")].map(b=>b.dataset.tab)') == ['bots', 'projects', 'agents', 'usage', 'settings']
             assert evaluate('document.querySelector(".tab-bar [aria-selected=true]")?.dataset.tab==="bots"')
             browser('screenshot', str(shots / 'home.png'))
             click_tab('Usage')
@@ -203,13 +207,13 @@ server.listen(0,'127.0.0.1',()=>fs.writeFileSync(ready,String(server.address().p
             evaluate("document.querySelector('.sheet-action').click();true")
             wait('!!document.querySelector(".account-row")')
             assert evaluate('JSON.parse(localStorage.getItem("krill-mobile-hosts-v1")).active') == hosts[0]['id']
-            home()
+            agents()
             # One unavailable PC must not disconnect the other or mislabel cached rows as live.
             evaluate("globalThis.offlineHost="+json.dumps(hosts[0]['id'])+";true")
             subprocess.check_output([str(krill), 'mobile', 'revoke', '--all'], env=dict(os.environ, KRILL_STATE_DIR=configs[0]['dir']), text=True)
             wait('KrillMobile.app.getConnections().find(h=>h.id===offlineHost).connection.phase!=="ready"')
             assert evaluate('KrillMobile.app.getConnections().find(h=>h.id!==offlineHost).connection.phase==="ready"')
-            assert evaluate('[...document.querySelectorAll(".recent-session-row[data-session]")].some(b=>b.disabled)')
+            assert evaluate('document.querySelectorAll(".agent-row-main.is-offline[data-session]").length>=1')
             evaluate("KrillMobile.store.preferences.language='ko';KrillMobile.i18n.configure('ko');KrillMobile.app.navigate('/accounts');true")
             wait('!!document.querySelector(".accounts")')
             # Choose the remaining connected PC, then inspect compact Korean UI with localized duration units.
