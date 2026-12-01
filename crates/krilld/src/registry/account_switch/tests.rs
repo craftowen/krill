@@ -4522,6 +4522,7 @@ fn bot_session_account_switch_rebinds_bot_runtime_and_preserves_instructions() {
         crate::bots::runtime::BotSessionBinding {
             bot_id: bot.id.clone(),
             link_id: None,
+            kind: krill_proto::bots::BotSessionKind::Home,
             memory_snapshot: MemorySnapshot::capture(""),
             chat_offset: 0,
             explicit_reply_posted: false,

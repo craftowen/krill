@@ -163,6 +163,10 @@ pub(crate) struct Control {
     account_retirements: Mutex<std::collections::HashSet<SessionId>>,
     /// In-memory mirror of `agent-launches/<id>.cleared.json` for fast polling lookups.
     cleared: Mutex<std::collections::HashMap<SessionId, ClearedBindings>>,
+    /// Non-authoritative CWD-fallback session IDs (`agent-launches/<id>.fallback.json`, `DAEMON-4`).
+    /// Used for chat history re-entry, `claimed_transcripts`, and `Registry::resume`, while
+    /// preserving account-switch authoritative identity invariants.
+    fallback_bindings: Mutex<std::collections::HashMap<SessionId, Option<String>>>,
 }
 
 impl Control {
@@ -176,6 +180,7 @@ impl Control {
             rate_limited: Mutex::default(),
             account_retirements: Mutex::default(),
             cleared: Mutex::default(),
+            fallback_bindings: Mutex::default(),
         }
     }
 
@@ -353,6 +358,60 @@ impl Control {
             .join(format!("{}.cleared.json", session.0)))
     }
 
+    fn fallback_path(&self, session: SessionId) -> io::Result<PathBuf> {
+        Ok(self
+            .dir
+            .as_ref()
+            .ok_or(io::ErrorKind::NotFound)?
+            .join("agent-launches")
+            .join(format!("{}.fallback.json", session.0)))
+    }
+
+    fn read_fallback_sid_locked(&self, session: SessionId) -> Option<String> {
+        if let Some(cached) = lock(&self.fallback_bindings).get(&session) {
+            return cached.clone();
+        }
+        let loaded = self
+            .fallback_path(session)
+            .ok()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
+            .filter(|s| !s.trim().is_empty());
+        lock(&self.fallback_bindings).insert(session, loaded.clone());
+        loaded
+    }
+
+    fn write_fallback_sid_locked(&self, session: SessionId, sid: Option<&str>) {
+        let normalized = sid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        lock(&self.fallback_bindings).insert(session, normalized.clone());
+        let Ok(path) = self.fallback_path(session) else {
+            return;
+        };
+        match normalized {
+            Some(ref id) => {
+                if let Ok(bytes) = serde_json::to_vec(id) {
+                    write_atomic_0600(&path, &bytes).ok();
+                }
+            }
+            None => {
+                fs::remove_file(path).ok();
+            }
+        }
+    }
+
+    /// Returns `true` when `session`'s current `StoredLaunch.session_id` was recorded only from
+    /// CWD/recency fallback discovery (`DAEMON-4`), never from a hook or live process handle.
+    pub(crate) fn is_fallback_binding(&self, session: SessionId, sid: Option<&str>) -> bool {
+        let _guard = lock(&self.config);
+        let Some(recorded) = self.read_fallback_sid_locked(session) else {
+            return false;
+        };
+        sid.is_none_or(|current| current == recorded)
+    }
+
     fn read_cleared_locked(&self, session: SessionId) -> ClearedBindings {
         if let Some(cached) = lock(&self.cleared).get(&session) {
             return cached.clone();
@@ -422,6 +481,7 @@ impl Control {
             self.write_stored_preserving_launched_at(session, &mut stored)?;
         }
         let cleared_at_ms = cleared.stamp_cleared_now();
+        self.write_fallback_sid_locked(session, None);
         self.write_cleared_locked(session, &cleared)?;
         Ok(cleared_at_ms)
     }
@@ -448,6 +508,7 @@ impl Control {
         account: Option<LaunchAccount>,
     ) -> io::Result<()> {
         let _guard = lock(&self.config);
+        self.write_fallback_sid_locked(session, None);
         let stored = StoredLaunch {
             profile: launch.profile.clone(),
             permission: launch.permission,
@@ -458,6 +519,45 @@ impl Control {
             account,
             bot_instructions: None,
             launched_at: now_epoch_secs(),
+        };
+        let bytes = serde_json::to_vec(&stored).map_err(io::Error::other)?;
+        write_atomic_0600(&self.launch_path(session)?, &bytes)
+    }
+
+    /// Persists a resumed session's launch metadata while preserving `old_launched_at` and
+    /// `old_transcript_path` from the predecessor session (`DAEMON-4`) so chat polling's
+    /// `min_birth` filter never hides pre-resume transcripts.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors remember_session plus predecessor metadata carried across Registry::resume"
+    )]
+    pub fn remember_resumed_session(
+        &self,
+        session: SessionId,
+        old_session: SessionId,
+        launch: &AgentLaunch,
+        session_id: Option<String>,
+        transcript_path: Option<String>,
+        cwd: Vec<u8>,
+        account: Option<LaunchAccount>,
+        old_launched_at: Option<u64>,
+    ) -> io::Result<()> {
+        let _guard = lock(&self.config);
+        let carried_fallback = self
+            .read_fallback_sid_locked(old_session)
+            .filter(|old_fb| session_id.as_deref() == Some(old_fb.as_str()));
+        self.write_fallback_sid_locked(session, carried_fallback.as_deref());
+        let valid_tp = transcript_path.filter(|p| valid_transcript_path(p));
+        let stored = StoredLaunch {
+            profile: launch.profile.clone(),
+            permission: launch.permission,
+            session_id,
+            transcript_path: valid_tp,
+            cwd,
+            hibernation_blocked: false,
+            account,
+            bot_instructions: None,
+            launched_at: old_launched_at.or_else(now_epoch_secs),
         };
         let bytes = serde_json::to_vec(&stored).map_err(io::Error::other)?;
         write_atomic_0600(&self.launch_path(session)?, &bytes)
@@ -514,13 +614,22 @@ impl Control {
     ) -> io::Result<StoredLaunch> {
         let _guard = lock(&self.config);
         let existing = self.read_stored(session)?;
+        let was_fallback = self.read_fallback_sid_locked(session).is_some_and(|fb| {
+            existing
+                .as_ref()
+                .and_then(|e| e.session_id.as_deref())
+                .is_some_and(|cur| cur == fb)
+        });
         let mut stored = existing.clone().unwrap_or_else(|| discovered.clone());
         if stored.profile != discovered.profile
-            || (stored.session_id.is_some() && stored.session_id != discovered.session_id)
+            || (!was_fallback
+                && stored.session_id.is_some()
+                && stored.session_id != discovered.session_id)
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
         stored.session_id.clone_from(&discovered.session_id);
+        self.write_fallback_sid_locked(session, None);
         let should_upgrade_db_path = stored
             .transcript_path
             .as_deref()
@@ -595,6 +704,16 @@ impl Control {
         let cleared = self.read_cleared_locked(session);
         if cleared.contains(Some(id), None) {
             return true;
+        }
+        let current_is_fallback = self.read_fallback_sid_locked(session).is_some_and(|fb| {
+            self.read_stored(session)
+                .ok()
+                .flatten()
+                .and_then(|s| s.session_id)
+                .is_some_and(|cur| cur == fb)
+        });
+        if current_is_fallback {
+            return false;
         }
         self.read_stored(session)
             .ok()
@@ -764,6 +883,9 @@ impl Control {
                 .or_else(|| ProviderKind::parse(&stored.profile))
                 .is_some_and(|existing| existing != incoming)
         });
+        let is_fallback_stored = self
+            .read_fallback_sid_locked(session)
+            .is_some_and(|fb| stored.session_id.as_deref() == Some(fb.as_str()));
         let identity_changed =
             id.is_some_and(|incoming| stored.session_id.as_deref() != Some(incoming));
         let legitimate_rotation = payload.as_ref().is_ok_and(|p| {
@@ -776,7 +898,10 @@ impl Control {
             && !explicit_subagent
             && id.is_some()
             && (provider_changed
-                || (stored.session_id.is_some() && identity_changed && !legitimate_rotation))
+                || (!is_fallback_stored
+                    && stored.session_id.is_some()
+                    && identity_changed
+                    && !legitimate_rotation))
             && event_name.is_some_and(|event| {
                 matches!(event, "SessionStart" | "sessionStart" | "PreInvocation")
             });
@@ -837,14 +962,18 @@ impl Control {
             self.block_hibernation(session);
             return true;
         }
-        let foreign_session_id = match (stored.session_id.as_deref(), id, payload.as_ref().ok()) {
-            (Some(existing), Some(incoming), Some(p)) if existing != incoming => {
-                match hook_event(p) {
-                    Some(event) => !is_legitimate_session_id_rotation(event, p),
-                    None => true,
+        let foreign_session_id = if is_fallback_stored {
+            false
+        } else {
+            match (stored.session_id.as_deref(), id, payload.as_ref().ok()) {
+                (Some(existing), Some(incoming), Some(p)) if existing != incoming => {
+                    match hook_event(p) {
+                        Some(event) => !is_legitimate_session_id_rotation(event, p),
+                        None => true,
+                    }
                 }
+                _ => false,
             }
-            _ => false,
         };
         let is_subagent_or_foreign = explicit_subagent || foreign_session_id;
         if !is_subagent_or_foreign
@@ -893,6 +1022,7 @@ impl Control {
             cleared.stamp_cleared_now();
             self.write_cleared_locked(session, &cleared).ok();
         }
+        let should_promote_fallback = !is_subagent_or_foreign && is_fallback_stored && id.is_some();
         let should_update_id = !is_subagent_or_foreign
             && id.is_some_and(|incoming| stored.session_id.as_deref() != Some(incoming));
         let should_clear_stale_id = is_terminal_clear_rotation && id.is_none();
@@ -907,14 +1037,19 @@ impl Control {
             && !should_clear_stale_id
             && !should_update_transcript
             && !should_clear_stale_transcript
+            && !should_promote_fallback
             && (!next_blocked || stored.hibernation_blocked)
         {
             return is_subagent_or_foreign;
         }
         if should_update_id && let Some(id) = id {
             stored.session_id = Some(id.to_owned());
+            self.write_fallback_sid_locked(session, None);
+        } else if should_promote_fallback {
+            self.write_fallback_sid_locked(session, None);
         } else if should_clear_stale_id {
             stored.session_id = None;
+            self.write_fallback_sid_locked(session, None);
         }
         if should_update_transcript && let Some(tp) = transcript_path {
             stored.transcript_path = Some(tp.to_owned());
@@ -946,17 +1081,26 @@ impl Control {
         let Ok(Some(mut stored)) = self.read_stored(session) else {
             return;
         };
-        if stored
-            .session_id
-            .as_deref()
-            .is_some_and(|existing| existing != session_id)
+        let was_fallback = self
+            .read_fallback_sid_locked(session)
+            .is_some_and(|fb| stored.session_id.as_deref() == Some(fb.as_str()));
+        if !was_fallback
+            && stored
+                .session_id
+                .as_deref()
+                .is_some_and(|existing| existing != session_id)
         {
             return;
         }
         let mut changed = false;
-        if stored.session_id.is_none() {
+        if stored.session_id.is_none()
+            || (was_fallback && stored.session_id.as_deref() != Some(session_id))
+        {
             stored.session_id = Some(session_id.to_owned());
             changed = true;
+        }
+        if was_fallback {
+            self.write_fallback_sid_locked(session, None);
         }
         if let Some(tp) = transcript_path
             .and_then(Path::to_str)
@@ -967,7 +1111,7 @@ impl Control {
                 .transcript_path
                 .as_deref()
                 .is_some_and(|old| should_upgrade_agy_transcript_path(old, tp));
-            if stored.transcript_path.is_none() || should_upgrade_db_path {
+            if stored.transcript_path.is_none() || should_upgrade_db_path || was_fallback {
                 stored.transcript_path = Some(tp.to_owned());
                 changed = true;
             }
@@ -975,6 +1119,44 @@ impl Control {
         if !changed {
             return;
         }
+        self.write_stored_preserving_launched_at(session, &mut stored)
+            .ok();
+    }
+
+    /// Records an unambiguous CWD/recency-discovered conversation `(session_id, transcript_path)`
+    /// for hookless runtimes (`opencode`, `pi`, hookless `codex`, `DAEMON-4`) ONLY while the
+    /// session has no existing `session_id`, tagging it as a non-authoritative fallback binding
+    /// so `claimed_transcripts`, chat re-entry, and `Registry::resume` work reliably while
+    /// account-switch retirement still requires authoritative hook/process-handle proof.
+    pub fn bind_fallback_session(
+        &self,
+        session: SessionId,
+        session_id: &str,
+        transcript_path: Option<&Path>,
+    ) {
+        if !valid_session_id(session_id) {
+            return;
+        }
+        let _guard = lock(&self.config);
+        let cleared = self.read_cleared_locked(session);
+        if cleared.contains(Some(session_id), transcript_path) {
+            return;
+        }
+        let Ok(Some(mut stored)) = self.read_stored(session) else {
+            return;
+        };
+        if stored.session_id.is_some() {
+            return;
+        }
+        stored.session_id = Some(session_id.to_owned());
+        if let Some(tp) = transcript_path
+            .and_then(Path::to_str)
+            .map(str::trim)
+            .filter(|p| valid_transcript_path(p))
+        {
+            stored.transcript_path = Some(tp.to_owned());
+        }
+        self.write_fallback_sid_locked(session, Some(session_id));
         self.write_stored_preserving_launched_at(session, &mut stored)
             .ok();
     }
@@ -1074,6 +1256,7 @@ impl Control {
                 .to_str()
                 .and_then(|name| {
                     name.strip_suffix(".cleared.json")
+                        .or_else(|| name.strip_suffix(".fallback.json"))
                         .or_else(|| name.strip_suffix(".json"))
                 })
                 .and_then(|name| name.parse::<u64>().ok())
@@ -1110,10 +1293,14 @@ impl Control {
         self.clear_rate_limited(session);
         let _guard = lock(&self.config);
         lock(&self.cleared).remove(&session);
+        lock(&self.fallback_bindings).remove(&session);
         if let Ok(path) = self.launch_path(session) {
             fs::remove_file(path).ok();
         }
         if let Ok(path) = self.cleared_path(session) {
+            fs::remove_file(path).ok();
+        }
+        if let Ok(path) = self.fallback_path(session) {
             fs::remove_file(path).ok();
         }
     }

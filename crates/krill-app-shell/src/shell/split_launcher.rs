@@ -1415,6 +1415,8 @@ mod tests {
                 working: false,
                 label: String::new(),
                 created_at_ms: 0,
+                kind: krill_proto::bots::BotSessionKind::Home,
+                last_error: None,
             }],
             updated_at_ms: 0,
             schedules: Vec::new(),

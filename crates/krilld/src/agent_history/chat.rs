@@ -148,18 +148,33 @@ pub(crate) fn poll_session_in(
 }
 
 /// Resolves a session's transcript identity (`agent`, `session_id`, `transcript_path`, `bound`)
-/// without reading or parsing 512 KiB of transcript content from offset 0.
-pub(crate) fn resolve_session_bounded(
+/// without reading or parsing 512 KiB of transcript content from offset 0, consulting the
+/// daemon-managed bot chat turn log (`<state_dir>/bots/chat-logs/<sid>.jsonl`, `DAEMON-3`)
+/// when `stored` has no native `VaultAgent`.
+pub(crate) fn resolve_session_bounded_for(
     state_dir: Option<&Path>,
+    krill_session_id: Option<krill_proto::SessionId>,
     stored: Option<&StoredLaunch>,
     fallback_cwd: &[u8],
     min_birth_secs: Option<u64>,
     claimed: &(BTreeSet<String>, BTreeSet<PathBuf>),
 ) -> (ChatPollSnapshot, Option<(PathBuf, String)>) {
+    let fallback_log = |agent_label: &str| {
+        let dir = state_dir?;
+        let sid = krill_session_id?;
+        let path = crate::bots::chat_log::log_path(dir, sid);
+        crate::bots::chat_log::resolve_bot_chat_log(agent_label, sid, &path)
+    };
     let Some(stored) = stored else {
+        if let Some(snap) = fallback_log("") {
+            return (snap, None);
+        }
         return (ChatPollSnapshot::default(), None);
     };
     let Some(agent) = agent_for_session(stored) else {
+        if let Some(snap) = fallback_log(&stored.profile) {
+            return (snap, None);
+        }
         return (
             ChatPollSnapshot {
                 agent: bounded(&stored.profile, MAX_TEXT),
@@ -209,14 +224,32 @@ pub(crate) fn resolve_session_bounded(
 
 /// 세션의 `StoredLaunch`, 시작 시각 하한(`min_birth_secs`), 다른 세션이 이미 점유한 트랜스크립트(`claimed`)를
 /// 바탕으로 트랜스크립트를 증분 폴링하고, 해석된 `(path, session_id)`도 함께 반환한다.
-pub(crate) fn poll_session_bounded(
+/// 네이티브 `VaultAgent`가 없는 봇 런타임(`cursor`, `grok`, `omp`, `gemini`, `openclaude`)은
+/// 데몬 관리 봇 채팅 턴 로그(`<state_dir>/bots/chat-logs/<sid>.jsonl`, `DAEMON-3`)를 폴백으로 읽는다.
+pub(crate) fn poll_session_bounded_for(
     state_dir: Option<&Path>,
+    krill_session_id: Option<krill_proto::SessionId>,
     stored: Option<&StoredLaunch>,
     fallback_cwd: &[u8],
     offset: u64,
     min_birth_secs: Option<u64>,
     claimed: &(BTreeSet<String>, BTreeSet<PathBuf>),
 ) -> (ChatPollSnapshot, Option<(PathBuf, String)>) {
+    let needs_fallback = stored.is_none_or(|s| agent_for_session(s).is_none());
+    if needs_fallback && let (Some(dir), Some(sid)) = (state_dir, krill_session_id) {
+        let agent_label = stored.map_or("", |s| s.profile.as_str());
+        let path = crate::bots::chat_log::log_path(dir, sid);
+        let synthetic_sid = crate::bots::chat_log::synthetic_session_id(sid);
+        if let Some(snap) = crate::bots::chat_log::poll_bot_chat_log(
+            agent_label,
+            &synthetic_sid,
+            &path,
+            offset,
+            None,
+        ) {
+            return (snap, None);
+        }
+    }
     let roots = collect_roots(state_dir);
     poll_session_in_bounded(
         &roots,
@@ -326,6 +359,20 @@ pub(crate) fn replay_page(
 ) -> std::io::Result<ChatPollSnapshot> {
     if snapshot.reset || !snapshot.bound {
         return Ok(snapshot);
+    }
+    if crate::bots::chat_log::is_bot_chat_log_session_id(&snapshot.session_id) {
+        if end_offset <= offset {
+            return Err(std::io::Error::other("invalid chat page boundary"));
+        }
+        let path = Path::new(&snapshot.transcript_path);
+        return crate::bots::chat_log::poll_bot_chat_log(
+            &snapshot.agent,
+            &snapshot.session_id,
+            path,
+            offset,
+            Some(end_offset),
+        )
+        .ok_or_else(|| std::io::Error::other("bot chat log unavailable"));
     }
     let agent = VaultAgent::parse(&snapshot.agent)
         .ok_or_else(|| std::io::Error::other("unknown chat transcript agent"))?;

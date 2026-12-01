@@ -51,6 +51,8 @@ fn chat(bot: &str, sid: u64, label: &str) -> BotSessionSummary {
         working: false,
         label: label.to_owned(),
         created_at_ms: 1_700_000_000_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     }
 }
 
@@ -1386,6 +1388,8 @@ fn sidebar_snapshot_drops_stale_pre_creation_chats_from_reused_bot_id() {
             working: false,
             label: "리서치봇".to_owned(),
             created_at_ms: 1_795_340_556_317, // 27h before cfg_new was created
+            kind: krill_proto::bots::BotSessionKind::Home,
+            last_error: None,
         },
         BotSessionSummary {
             session_id: SessionId(41801),
@@ -1396,6 +1400,8 @@ fn sidebar_snapshot_drops_stale_pre_creation_chats_from_reused_bot_id() {
             working: false,
             label: "크릴 에러 수정봇".to_owned(),
             created_at_ms: 1_795_438_259_692,
+            kind: krill_proto::bots::BotSessionKind::Home,
+            last_error: None,
         },
         BotSessionSummary {
             session_id: SessionId(41774),
@@ -1406,6 +1412,8 @@ fn sidebar_snapshot_drops_stale_pre_creation_chats_from_reused_bot_id() {
             working: false,
             label: "리서치봇".to_owned(),
             created_at_ms: 1_795_388_014_183,
+            kind: krill_proto::bots::BotSessionKind::Home,
+            last_error: None,
         },
     ];
 
@@ -1504,6 +1512,8 @@ fn opening_new_bot_from_existing_bot_tab_switches_right_panel_and_folder(cx: &mu
         working: false,
         label: "크릴".to_owned(),
         created_at_ms: 1_795_409_209_582,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     };
     let sess_fixer = BotSessionSummary {
         session_id: SessionId(41801),
@@ -1514,6 +1524,8 @@ fn opening_new_bot_from_existing_bot_tab_switches_right_panel_and_folder(cx: &mu
         working: false,
         label: "크릴 에러 수정봇".to_owned(),
         created_at_ms: 1_795_438_259_692,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     };
 
     let sb_bots = krill_bots_ui::bots::rpc::sidebar_snapshot(
@@ -1628,6 +1640,8 @@ fn remote_bots_load_and_open_while_launch_host_is_local_with_zero_local_bots(
         working: false,
         label: "쇼핑봇".to_owned(),
         created_at_ms: 1_700_000_001_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     };
 
     let local_rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(|req| match req {
@@ -2996,6 +3010,8 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
         working: false,
         label: "AI오웬 (로컬)".to_owned(),
         created_at_ms: 1_700_000_001_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     };
     let remote_session = BotSessionSummary {
         session_id: SessionId(501),
@@ -3006,6 +3022,8 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
         working: false,
         label: "AI오웬".to_owned(),
         created_at_ms: 1_700_000_001_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     };
     let remote_group = BotGroupSummary {
         group: BotGroupChat {

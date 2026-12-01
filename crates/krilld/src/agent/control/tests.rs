@@ -1350,3 +1350,80 @@ fn cleared_bindings_persists_ms_falls_back_from_legacy_secs_and_tracks_terminal_
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn daemon4_remember_resumed_and_fallback_binding_preserve_history_and_switch_invariants() {
+    let dir = std::env::temp_dir().join(format!("daemon4-control-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let control = Control::new(Some(&dir));
+
+    let old_sid = SessionId(701);
+    control
+        .remember_session(
+            old_sid,
+            &AgentLaunch {
+                profile: "opencode".into(),
+                permission: Permission::Manual,
+            },
+            None,
+            b"/work/bot-opencode".to_vec(),
+            None,
+        )
+        .unwrap();
+    let old_launched_at = control.launched_at(old_sid).unwrap();
+    let tp = Path::new("/tmp/opencode/ses_abc123.json");
+    control.bind_fallback_session(old_sid, "ses_abc123", Some(tp));
+
+    let stored = control.stored(old_sid).unwrap().unwrap();
+    assert_eq!(stored.session_id.as_deref(), Some("ses_abc123"));
+    assert_eq!(
+        stored.transcript_path.as_deref(),
+        Some("/tmp/opencode/ses_abc123.json")
+    );
+    assert!(control.is_fallback_binding(old_sid, Some("ses_abc123")));
+
+    let reloaded = Control::new(Some(&dir));
+    assert!(reloaded.is_fallback_binding(old_sid, Some("ses_abc123")));
+    let (claimed_ids, claimed_paths) = reloaded.claimed_transcripts(SessionId(999));
+    assert!(claimed_ids.contains("ses_abc123"));
+    assert!(claimed_paths.contains(tp));
+
+    let new_sid = SessionId(702);
+    reloaded
+        .remember_resumed_session(
+            new_sid,
+            old_sid,
+            &AgentLaunch {
+                profile: "opencode".into(),
+                permission: Permission::Manual,
+            },
+            Some("ses_abc123".into()),
+            Some("/tmp/opencode/ses_abc123.json".into()),
+            b"/work/bot-opencode".to_vec(),
+            None,
+            Some(old_launched_at.saturating_sub(3600)),
+        )
+        .unwrap();
+    let resumed = reloaded.stored(new_sid).unwrap().unwrap();
+    assert_eq!(
+        resumed.launched_at,
+        Some(old_launched_at.saturating_sub(3600))
+    );
+    assert_eq!(
+        resumed.transcript_path.as_deref(),
+        Some("/tmp/opencode/ses_abc123.json")
+    );
+    assert!(reloaded.is_fallback_binding(new_sid, Some("ses_abc123")));
+
+    let hook = br#"{"hook_event_name":"UserPromptSubmit","session_id":"ses_real_999","transcript_path":"/tmp/opencode/ses_real_999.json"}"#;
+    assert!(
+        !reloaded.record_hook_session_with_context(new_sid, hook, Some("opencode"), None),
+        "authoritative hook must upgrade fallback binding, never be treated as foreign"
+    );
+    let upgraded = reloaded.stored(new_sid).unwrap().unwrap();
+    assert_eq!(upgraded.session_id.as_deref(), Some("ses_real_999"));
+    assert!(!reloaded.is_fallback_binding(new_sid, Some("ses_real_999")));
+
+    fs::remove_dir_all(dir).ok();
+}

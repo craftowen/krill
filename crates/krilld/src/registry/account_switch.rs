@@ -1821,6 +1821,15 @@ impl Registry {
                     stored.permission = permission;
                 }
             }
+            // DAEMON-4: CWD/recency fallback bindings are valid for chat display and normal
+            // resumes, but must NEVER become authority to retire a live conversation on switch.
+            if self
+                .agents
+                .is_fallback_binding(old, stored.session_id.as_deref())
+            {
+                stored.session_id = None;
+                stored.transcript_path = None;
+            }
             let (raw_fg, exited) = {
                 let state = lock(&self.state);
                 let exited = state.exited.contains_key(&old);
@@ -2018,7 +2027,17 @@ impl Registry {
                 launch.env.push((k.clone(), v.clone()));
             }
         }
-        crate::agent::pre_trust_workspace(&effective_profile, &cwd, applied.as_ref());
+        let is_bot_home = bot_launch
+            .as_ref()
+            .and_then(|bl| bl.mcp_cfg.bot_home.as_deref())
+            .is_some_and(|h| crate::agent::same_workspace_dir(cwd_path, h));
+        crate::agent::pre_trust_workspace_with_state(
+            &effective_profile,
+            &cwd,
+            applied.as_ref(),
+            state_dir.as_deref(),
+            is_bot_home,
+        );
         self.agents
             .remember_session(
                 new,
@@ -2243,17 +2262,21 @@ impl Registry {
         let _retiring_binding = self.agents.retire_account_binding(old);
         drop(pending);
         drop(hook_commit);
+        // DAEMON-3: Carry over daemon-managed bot chat log across account-switch replacement.
+        if let Some(dir) = self.state_dir() {
+            crate::bots::chat_log::inherit_log(&dir, old, new).ok();
+        }
         // Transfer bot ownership before retiring `old` so `registry.remove(old)` never drops
         // the bot's runtime binding, active group turn, or cron entry.
         let new_bot_token = replacement.bot_grant_token.take();
-        let rebound_bot = self
-            .bots_if_initialized()
-            .and_then(|bots| bots.rebind_session(old, new, new_pid, new_bot_token.clone()));
+        let rebound_bot = self.bots_if_initialized().and_then(|bots| {
+            bots.rebind_session(self, old, new, new_pid, new_bot_token.clone(), true)
+        });
         if !self.account_original_ended(old)
             && let Err(error) = self.close(peer, old)
         {
             if let (Some(bots), Some(rebound)) = (self.bots_if_initialized(), rebound_bot) {
-                bots.rebind_session(new, old, old_pid, rebound.previous_token);
+                bots.rebind_session(self, new, old, old_pid, rebound.previous_token, false);
                 bots.revoke_launch_token(new_bot_token.as_ref());
             }
             // Do not leave two live agents consuming different accounts after a failed termination.
@@ -2487,9 +2510,14 @@ impl Drop for Replacement<'_> {
                     if let Some(bots) = self.registry.bots_if_initialized() {
                         let new_token = self.bot_grant_token.take();
                         let pid = self.registry.session_pid(self.session).unwrap_or(0);
-                        if let Some(rebound) =
-                            bots.rebind_session(self.original, self.session, pid, new_token)
-                        {
+                        if let Some(rebound) = bots.rebind_session(
+                            self.registry,
+                            self.original,
+                            self.session,
+                            pid,
+                            new_token,
+                            true,
+                        ) {
                             bots.revoke_launch_token(rebound.previous_token.as_ref());
                         }
                     }

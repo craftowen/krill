@@ -777,7 +777,13 @@ impl Registry {
                         super::os(&e)
                     })?;
                 }
-                crate::agent::pre_trust_workspace(&profile, &cwd, account.as_ref());
+                crate::agent::pre_trust_workspace_with_state(
+                    &profile,
+                    &cwd,
+                    account.as_ref(),
+                    state.as_deref(),
+                    false,
+                );
                 let agy_prewarm = if !cfg!(test) && canonical == "agy" {
                     Some(
                         account

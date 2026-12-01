@@ -277,8 +277,7 @@ fn custom_program_inherits_login_shell_rc_path() {
 
 #[test]
 fn failed_login_path_probe_is_not_repeated_within_retry_window() {
-    let cache = std::sync::OnceLock::new();
-    let failed = std::sync::Mutex::new(None);
+    let cache = std::sync::Mutex::new(PathCache::new());
     let calls = std::cell::Cell::new(0);
     let login = || {
         calls.set(calls.get() + 1);
@@ -289,7 +288,10 @@ fn failed_login_path_probe_is_not_repeated_within_retry_window() {
     };
     let window = std::time::Duration::from_secs(60);
     for _ in 0..3 {
-        assert_eq!(cached_path(&cache, &failed, window, login), LAUNCHD_PATH);
+        assert_eq!(
+            cached_path_with_ttl(&cache, window, window, false, login),
+            LAUNCHD_PATH
+        );
     }
     assert_eq!(calls.get(), 1);
 }
@@ -302,14 +304,14 @@ fn failed_login_path_probe_is_retried_and_success_is_cached() {
     let script = dir.join("shell");
     std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let cache = std::sync::OnceLock::new();
-    let failed = std::sync::Mutex::new(None);
+    let cache = std::sync::Mutex::new(PathCache::new());
     let login = || Launch {
         argv: vec![script.as_os_str().as_bytes().to_vec()],
         env: vec![],
     };
+    let ttl = std::time::Duration::from_secs(60);
     assert_eq!(
-        cached_path(&cache, &failed, std::time::Duration::ZERO, login),
+        cached_path_with_ttl(&cache, std::time::Duration::ZERO, ttl, false, login),
         LAUNCHD_PATH
     );
     std::fs::write(
@@ -318,15 +320,77 @@ fn failed_login_path_probe_is_retried_and_success_is_cached() {
     )
     .unwrap();
     assert_eq!(
-        cached_path(&cache, &failed, std::time::Duration::ZERO, login),
+        cached_path_with_ttl(&cache, std::time::Duration::ZERO, ttl, false, login),
         b"/recovered/bin:/usr/bin"
     );
     std::fs::remove_file(&script).unwrap();
     assert_eq!(
-        cached_path(&cache, &failed, std::time::Duration::ZERO, login),
+        cached_path_with_ttl(&cache, std::time::Duration::ZERO, ttl, false, login),
         b"/recovered/bin:/usr/bin"
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn login_path_refreshes_when_rc_fingerprint_or_ttl_expires() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = std::env::temp_dir().join(format!("daemon12-path-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("shell");
+    let rc_file = dir.join(".zshrc");
+    std::fs::write(&rc_file, "# v1\n").unwrap();
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '__MK_PATH__=/first/bin:/usr/bin\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cache = std::sync::Mutex::new(PathCache::new());
+    let login = || Launch {
+        argv: vec![script.as_os_str().as_bytes().to_vec()],
+        env: vec![(b"HOME".to_vec(), dir.as_os_str().as_bytes().to_vec())],
+    };
+    let long_ttl = std::time::Duration::from_secs(600);
+    assert_eq!(
+        cached_path_with_ttl(&cache, std::time::Duration::ZERO, long_ttl, false, login),
+        b"/first/bin:/usr/bin"
+    );
+
+    // Update probe output AND modify .zshrc (fingerprint change triggers immediate refresh).
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '__MK_PATH__=/newly-installed/bin:/first/bin:/usr/bin\\n'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &rc_file,
+        "# v2 with newly installed CLI\nexport PATH=\"/newly-installed/bin:$PATH\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        cached_path_with_ttl(&cache, std::time::Duration::ZERO, long_ttl, false, login),
+        b"/newly-installed/bin:/first/bin:/usr/bin"
+    );
+
+    // TTL=0 forces re-probe even with unchanged rc_fingerprint.
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '__MK_PATH__=/ttl-refreshed/bin:/usr/bin\\n'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        cached_path_with_ttl(
+            &cache,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            false,
+            login
+        ),
+        b"/ttl-refreshed/bin:/usr/bin"
+    );
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// OWE-657 감사: `Launch`의 `Debug`는 env 값을 가린다(프로필 env의 API 키 등 비밀값 로그 노출 방지).

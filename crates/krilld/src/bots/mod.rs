@@ -4,6 +4,7 @@
 //! local Google/GitHub/Linear/Composio integrations, group chats, session runtime hooks, and the
 //! [`connectors::ConnectorBridge`].
 
+pub mod chat_log;
 pub mod composio;
 pub mod connectors;
 pub mod google;
@@ -30,9 +31,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use krill_proto::SessionId;
 use krill_proto::bots::{
     ActsFor, BotAccessRequestStatus, BotConfig, BotConnectorStatus, BotId, BotItemActor,
-    BotItemDecision, BotItemStatus, BotRpcRequest, BotRpcResponse, BotSlug, ConnectorHealthState,
-    CreateBotItemParams, ExternalConversationLink, ExternalSource, FieldPatch, UpdateBotItemParams,
-    UpdateBotParams, client_supports_item_waiting, downgrade_response_for_legacy_client,
+    BotItemDecision, BotItemStatus, BotRpcRequest, BotRpcResponse, BotSessionKind, BotSlug,
+    ConnectorHealthState, CreateBotItemParams, ExternalConversationLink, ExternalSource,
+    FieldPatch, UpdateBotItemParams, UpdateBotParams, client_supports_item_waiting,
+    downgrade_response_for_legacy_client,
 };
 use krill_proto::hook::HookEvent;
 use krill_proto::orchestration::OrchestrationStore;
@@ -86,7 +88,7 @@ pub struct BotsManager {
     google_endpoints: GoogleEndpoints,
     tracker_endpoints: TrackerEndpoints,
     composio_base_url: String,
-    registry: Weak<Registry>,
+    registry: Mutex<Weak<Registry>>,
     self_weak: OnceLock<Weak<Self>>,
 }
 
@@ -158,12 +160,12 @@ impl BotsManager {
             google_endpoints,
             tracker_endpoints,
             composio_base_url,
-            registry: registry.clone(),
+            registry: Mutex::new(registry.clone()),
             self_weak: OnceLock::new(),
         });
         manager.self_weak.set(Arc::downgrade(&manager)).ok();
         manager.runtime.attach_callbacks(
-            manager.registry.clone(),
+            registry.clone(),
             Arc::downgrade(&manager.store),
             Arc::downgrade(&manager.groups),
         );
@@ -174,6 +176,24 @@ impl BotsManager {
                 manager: Arc::downgrade(&manager),
             }));
         manager
+    }
+
+    fn registry_weak(&self) -> Weak<Registry> {
+        lock(&self.registry).clone()
+    }
+
+    /// Patches the live `Weak<Registry>` reference once [`Registry::bind_self_arc`] runs
+    /// after synchronous startup rehydration (`DAEMON-8`).
+    pub(crate) fn bind_registry(&self, registry: Weak<Registry>) {
+        *lock(&self.registry) = registry.clone();
+        self.runtime.bind_registry(registry.clone());
+        if let Some(mgr_weak) = self.self_weak.get().cloned() {
+            self.tool_relay
+                .set_builtin_handler(Arc::new(DaemonBuiltinMcpHandler {
+                    registry,
+                    manager: mgr_weak,
+                }));
+        }
     }
 
     /// Rehydrates persisted bot session bindings once before any bot RPC or session resume runs.
@@ -305,7 +325,7 @@ impl BotsManager {
     pub fn connector_manager(&self) -> &Arc<ConnectorManager> {
         self.connectors.get_or_init(|| {
             let bridge: Arc<dyn ConnectorBridge> = Arc::new(DaemonConnectorBridge {
-                registry: self.registry.clone(),
+                registry: self.registry_weak(),
                 manager: self.self_weak.get().cloned().unwrap_or_default(),
             });
             let endpoints = ConnectorEndpoints {
@@ -332,7 +352,7 @@ impl BotsManager {
                 Arc::clone(&self.items),
                 self.google_endpoints.clone(),
             ));
-            let reg_w = self.registry.clone();
+            let reg_w = self.registry_weak();
             let mgr_w = self.self_weak.get().cloned().unwrap_or_default();
             checker.set_on_new_items(Arc::new(move |bot, count| {
                 if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
@@ -365,7 +385,7 @@ impl BotsManager {
                 Arc::clone(&self.items),
                 self.tracker_endpoints.clone(),
             ));
-            let reg_w = self.registry.clone();
+            let reg_w = self.registry_weak();
             let mgr_w = self.self_weak.get().cloned().unwrap_or_default();
             poller.set_on_new_items(Arc::new(move |bot, source, count| {
                 if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
@@ -462,11 +482,29 @@ impl BotsManager {
 
     /// Records a direct owner prompt submitted to a live bot session (`SendInput` / mobile `Prompt`).
     pub fn on_owner_prompt_submitted(&self, session_id: SessionId, prompt: &str) {
-        self.runtime.on_owner_prompt_submitted(session_id, prompt);
+        if let Some(reg) = self.registry_weak().upgrade() {
+            self.ensure_runtime_rehydrated(&reg);
+        }
+        self.runtime
+            .on_owner_prompt_submitted_with_store(Some(&self.store), session_id, prompt);
+    }
+
+    /// Registry-explicit variant of [`Self::on_owner_prompt_submitted`] so startup callers always
+    /// rehydrate before `bind_self_arc` (`DAEMON-8`).
+    pub(crate) fn on_owner_prompt_submitted_in(
+        &self,
+        registry: &Registry,
+        session_id: SessionId,
+        prompt: &str,
+    ) {
+        self.ensure_runtime_rehydrated(registry);
+        self.runtime
+            .on_owner_prompt_submitted_with_store(Some(&self.store), session_id, prompt);
     }
 
     /// Hook event notification forwarded from [`Registry`] (fast-paths out for non-bot sessions).
     pub fn on_hook_event(&self, registry: &Registry, session_id: SessionId, event: &HookEvent) {
+        self.ensure_runtime_rehydrated(registry);
         if !self.runtime.is_bot_session(session_id) {
             return;
         }
@@ -480,26 +518,76 @@ impl BotsManager {
                 event,
             );
             if let Some(err_text) = turn_err {
-                let matching_scheds: Vec<(BotId, String)> = lock(&self.active_cron_sessions)
-                    .iter()
-                    .filter(|(_, sid)| **sid == session_id)
-                    .map(|((bid, sched_id), _)| (bid.clone(), sched_id.clone()))
-                    .collect();
-                let ts = now_ms();
-                for (bid, sched_id) in matching_scheds {
-                    let refusal = self
-                        .store
-                        .get_bot(&bid)
-                        .ok()
-                        .flatten()
-                        .and_then(|bot| classify_turn_error_refusal(&bot.agent_id, &err_text));
-                    self.scheduler_state
-                        .record_schedule_error(&bid, &sched_id, err_text.clone(), refusal, ts)
-                        .ok();
-                }
+                self.record_active_cron_error(session_id, &err_text);
             }
         }))
         .ok();
+    }
+
+    /// Finalizes a hookless bot turn when `status::monitor` infers `Working -> Done` (`DAEMON-7`).
+    pub fn on_inferred_turn_done(&self, registry: &Registry, session_id: SessionId) {
+        self.ensure_runtime_rehydrated(registry);
+        if !self.runtime.is_bot_session(session_id) {
+            return;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.runtime.on_inferred_turn_done(
+                registry,
+                &self.store,
+                self.connectors.get().map(Arc::as_ref),
+                Some(self.groups.as_ref()),
+                session_id,
+            );
+        }))
+        .ok();
+    }
+
+    /// Finalizes/fails an in-flight bot turn when the session's agent exits (`agent_exited` or
+    /// non-closing `on_exited`, `DAEMON-7`).
+    pub fn on_session_exited(
+        &self,
+        registry: &Registry,
+        session_id: SessionId,
+        exit_code: Option<i32>,
+    ) {
+        self.ensure_runtime_rehydrated(registry);
+        if !self.runtime.is_bot_session(session_id) {
+            return;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let turn_err = self.runtime.on_session_exited(
+                registry,
+                &self.store,
+                self.connectors.get().map(Arc::as_ref),
+                Some(self.groups.as_ref()),
+                session_id,
+                exit_code,
+            );
+            if let Some(err_text) = turn_err {
+                self.record_active_cron_error(session_id, &err_text);
+            }
+        }))
+        .ok();
+    }
+
+    fn record_active_cron_error(&self, session_id: SessionId, err_text: &str) {
+        let matching_scheds: Vec<(BotId, String)> = lock(&self.active_cron_sessions)
+            .iter()
+            .filter(|(_, sid)| **sid == session_id)
+            .map(|((bid, sched_id), _)| (bid.clone(), sched_id.clone()))
+            .collect();
+        let ts = now_ms();
+        for (bid, sched_id) in matching_scheds {
+            let refusal = self
+                .store
+                .get_bot(&bid)
+                .ok()
+                .flatten()
+                .and_then(|bot| classify_turn_error_refusal(&bot.agent_id, err_text));
+            self.scheduler_state
+                .record_schedule_error(&bid, &sched_id, err_text.to_owned(), refusal, ts)
+                .ok();
+        }
     }
 
     /// Prepares bot launch inputs when `old` is a bot session switching accounts to `new`.
@@ -544,14 +632,27 @@ impl BotsManager {
 
     /// Rebinds a bot session across runtime bindings, active group turns, external links, and
     /// cron tracking. Returns `Some(ReboundBotSession)` if `old` was bound to a bot.
+    ///
+    /// Pass `wait_for_ready = true` when rebinding onto a freshly resumed session (`DAEMON-9`),
+    /// and `false` when rolling back to an already-running predecessor session.
     pub(crate) fn rebind_session(
         &self,
+        registry: &Registry,
         old: SessionId,
         new: SessionId,
         new_pid: u32,
         new_token: Option<zeroize::Zeroizing<String>>,
+        wait_for_ready: bool,
     ) -> Option<runtime::ReboundBotSession> {
-        let rebound = self.runtime.rebind_session(old, new, new_pid, new_token)?;
+        let rebound = self.runtime.rebind_session(
+            Some(registry),
+            Some(&self.store),
+            old,
+            new,
+            new_pid,
+            new_token,
+            wait_for_ready,
+        )?;
         if let Some(ref link_id) = rebound.link_id {
             self.store.bind_link_session(link_id, new, now_ms()).ok();
         }
@@ -570,6 +671,7 @@ impl BotsManager {
     /// Registers a resumed bot session whose prior binding was missing from disk.
     pub(crate) fn adopt_resumed_session(
         &self,
+        registry: &Registry,
         bot_id: BotId,
         session_id: SessionId,
         pid: u32,
@@ -577,6 +679,7 @@ impl BotsManager {
         created_at_ms: u64,
     ) {
         self.runtime.adopt_resumed_session(
+            Some(registry),
             &self.store,
             bot_id,
             session_id,
@@ -598,8 +701,10 @@ impl BotsManager {
         &self.runtime
     }
 
-    /// Session cleanup hook forwarded from [`Registry::remove`].
-    pub fn on_session_removed(&self, session_id: SessionId) {
+    /// Unified session removal cleanup helper (`DAEMON-11`): tears down runtime bindings,
+    /// tool relay token, active group turns, connector router state, cron session tracking,
+    /// external conversation link bindings, and daemon chat turn log.
+    pub(crate) fn cleanup_removed_session(&self, session_id: SessionId, ts: u64) {
         self.runtime
             .on_session_removed(&self.tool_relay, session_id);
         self.groups.on_session_removed(session_id);
@@ -607,6 +712,16 @@ impl BotsManager {
             connectors.on_session_removed(session_id);
         }
         lock(&self.active_cron_sessions).retain(|_, &mut sid| sid != session_id);
+        self.store.unbind_session_links(session_id, ts).ok();
+        chat_log::remove_log(&self.state_dir, session_id);
+    }
+
+    /// Session cleanup hook forwarded from [`Registry::remove`].
+    pub fn on_session_removed(&self, registry: Option<&Registry>, session_id: SessionId) {
+        if let Some(reg) = registry {
+            self.ensure_runtime_rehydrated(reg);
+        }
+        self.cleanup_removed_session(session_id, now_ms());
     }
 
     /// Periodic scheduler tick called on an independent bot scheduler loop ONLY when bots exist.
@@ -745,7 +860,7 @@ impl BotsManager {
             lock(&self.in_flight_composio).remove(&bot.id);
             return;
         };
-        let reg_w = self.registry.clone();
+        let reg_w = self.registry_weak();
         let bid = bot.id.clone();
         let bid_err = bid.clone();
         let spawned = std::thread::Builder::new()
@@ -818,7 +933,7 @@ impl BotsManager {
             lock(&self.in_flight_schedules).remove(&key);
             return;
         };
-        let reg_w = self.registry.clone();
+        let reg_w = self.registry_weak();
         let key_err = key.clone();
         let sched_thread_token: String = sched
             .id
@@ -936,7 +1051,7 @@ impl BotsManager {
                 }
             }
         }
-        match self.runtime.start_bot_session(
+        match self.runtime.start_bot_session_with_kind(
             registry,
             &self.store,
             &self.secrets,
@@ -946,6 +1061,7 @@ impl BotsManager {
             None,
             Some(&sched.prompt),
             None,
+            BotSessionKind::Schedule,
         ) {
             Ok((sid, _)) => {
                 lock(&self.active_cron_sessions).insert(key, sid);
@@ -1210,18 +1326,20 @@ impl BotsManager {
                         let next_agent = krill_proto::agent::canonical_id(&bot.agent_id);
                         if prev_agent.as_deref().is_some_and(|prev| prev != next_agent) {
                             // Main provider changed: retire old-provider live sessions, cron
-                            // sessions, and external link session bindings so the next turn
-                            // launches cleanly on the new runtime instead of reusing the old one.
-                            self.runtime
-                                .reset_chat(
-                                    registry,
-                                    &self.store,
-                                    &self.tool_relay,
-                                    &bot.id,
-                                    None,
-                                    ts,
-                                )
-                                .ok();
+                            // sessions, and external link session bindings via unified cleanup
+                            // (`DAEMON-11`) so the next turn launches cleanly on the new runtime.
+                            if let Ok(stopped) = self.runtime.reset_chat(
+                                registry,
+                                &self.store,
+                                &self.tool_relay,
+                                &bot.id,
+                                None,
+                                ts,
+                            ) {
+                                for sid in stopped {
+                                    self.cleanup_removed_session(sid, ts);
+                                }
+                            }
                             lock(&self.active_cron_sessions).retain(|(bid, _), _| bid != &bot.id);
                             self.store.unbind_bot_links(&bot.id, ts).ok();
                         }
@@ -1260,8 +1378,12 @@ impl BotsManager {
                     oauth.cancel_bot(&bot_id);
                 }
                 google::cancel_google_oauth(&bot_id);
-                self.runtime
+                let stopped = self
+                    .runtime
                     .stop_all_for_bot(registry, &self.tool_relay, &bot_id);
+                for sid in stopped {
+                    self.cleanup_removed_session(sid, ts);
+                }
                 google::cancel_google_oauth(&bot_id);
                 if let Some(oauth) = self.mcp_oauth.get() {
                     oauth.cancel_bot(&bot_id);
@@ -1303,22 +1425,116 @@ impl BotsManager {
                 bot_id,
                 cwd,
                 prompt,
-            } => match self.runtime.start_bot_session(
+            } => {
+                let bot_opt = match self.store.get_bot(&bot_id) {
+                    Ok(b) => b,
+                    Err(err) => return BotRpcResponse::Error(err.to_string()),
+                };
+                let bot_created_at_ms = bot_opt.as_ref().map_or(0, |b| b.created_at_ms);
+                // DAEMON-10: When starting a bot's Home chat (no custom cwd) and no live Home
+                // session exists, resume a dormant resumable Home binding instead of spawning a
+                // duplicate fresh session with empty history.
+                if cwd.is_none()
+                    && bot_opt.as_ref().is_some_and(|b| !b.paused)
+                    && self
+                        .runtime
+                        .live_session_for_bot_since(registry, &bot_id, bot_created_at_ms)
+                        .is_none()
+                    && let Some(dormant_sid) = self.runtime.dormant_home_session_for_bot_since(
+                        registry,
+                        &bot_id,
+                        bot_created_at_ms,
+                    )
+                    && let Ok((session_id, pid)) = registry.resume_bot_session(dormant_sid)
+                {
+                    if let Some(text) = prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                    {
+                        if let (Some(reg_arc), Some(mgr_arc)) = (
+                            self.registry_weak().upgrade(),
+                            self.self_weak.get().and_then(Weak::upgrade),
+                        ) {
+                            let bid_bg = bot_id.clone();
+                            std::thread::Builder::new()
+                                .name(format!("bot-resume-prompt-{}", session_id.0))
+                                .stack_size(128 * 1024)
+                                .spawn(move || {
+                                    mgr_arc
+                                        .runtime
+                                        .deliver_owner_prompt(
+                                            &reg_arc,
+                                            &mgr_arc.store,
+                                            &bid_bg,
+                                            session_id,
+                                            &text,
+                                        )
+                                        .ok();
+                                })
+                                .ok();
+                        } else {
+                            self.runtime
+                                .deliver_owner_prompt(
+                                    registry,
+                                    &self.store,
+                                    &bot_id,
+                                    session_id,
+                                    &text,
+                                )
+                                .ok();
+                        }
+                    }
+                    return BotRpcResponse::SessionStarted {
+                        bot_id,
+                        session_id,
+                        pid,
+                    };
+                }
+                // DAEMON-6: Tag secondary chats cleanly as `Chat` when a Home session already
+                // exists or a custom cwd was requested, so they never hijack Home Chat.
+                let kind = if cwd.is_none()
+                    && !self
+                        .runtime
+                        .has_home_session_since(registry, &bot_id, bot_created_at_ms)
+                {
+                    BotSessionKind::Home
+                } else {
+                    BotSessionKind::Chat
+                };
+                match self.runtime.start_bot_session_with_kind(
+                    registry,
+                    &self.store,
+                    &self.secrets,
+                    &self.tool_relay,
+                    &self.composio_base_url,
+                    &bot_id,
+                    cwd.as_deref(),
+                    prompt.as_deref(),
+                    None,
+                    kind,
+                ) {
+                    Ok((session_id, pid)) => BotRpcResponse::SessionStarted {
+                        bot_id,
+                        session_id,
+                        pid,
+                    },
+                    Err(err) => err.into_rpc_response(),
+                }
+            }
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id,
+                session_id,
+                prompt,
+            } => match self.runtime.deliver_owner_prompt(
                 registry,
                 &self.store,
-                &self.secrets,
-                &self.tool_relay,
-                &self.composio_base_url,
                 &bot_id,
-                cwd.as_deref(),
-                prompt.as_deref(),
-                None,
+                session_id,
+                &prompt,
             ) {
-                Ok((session_id, pid)) => BotRpcResponse::SessionStarted {
-                    bot_id,
-                    session_id,
-                    pid,
-                },
+                Ok(()) => BotRpcResponse::Ok,
                 Err(err) => err.into_rpc_response(),
             },
             BotRpcRequest::ListBotSessions { bot_id } => BotRpcResponse::BotSessions(
@@ -1334,17 +1550,31 @@ impl BotsManager {
                     session_id,
                     ts,
                 ) {
-                    Ok(()) => BotRpcResponse::Ok,
+                    Ok(stopped) => {
+                        for sid in stopped {
+                            self.cleanup_removed_session(sid, ts);
+                        }
+                        BotRpcResponse::Ok
+                    }
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
             BotRpcRequest::StopBotSession { bot_id, session_id } => {
+                let owned = self.runtime.session_belongs_to_bot(session_id, &bot_id);
                 match self
                     .runtime
                     .stop_session(registry, &self.tool_relay, &bot_id, session_id)
                 {
-                    Ok(()) => BotRpcResponse::Ok,
-                    Err(err) => BotRpcResponse::Error(err.to_string()),
+                    Ok(()) => {
+                        self.cleanup_removed_session(session_id, ts);
+                        BotRpcResponse::Ok
+                    }
+                    Err(err) => {
+                        if owned {
+                            self.cleanup_removed_session(session_id, ts);
+                        }
+                        BotRpcResponse::Error(err.to_string())
+                    }
                 }
             }
             BotRpcRequest::RetryBotKickoff { bot_id } => match self.runtime.retry_kickoff(
@@ -1605,7 +1835,7 @@ impl BotsManager {
                 suggestion_id,
             } => {
                 match look_around::preview_start_suggestion(&self.store, &bot_id, &suggestion_id) {
-                    Ok((_sugg, prompt)) => match self.runtime.start_bot_session(
+                    Ok((_sugg, prompt)) => match self.runtime.start_bot_session_with_kind(
                         registry,
                         &self.store,
                         &self.secrets,
@@ -1615,6 +1845,7 @@ impl BotsManager {
                         None,
                         Some(&prompt),
                         None,
+                        BotSessionKind::Suggestion,
                     ) {
                         Ok((session_id, pid)) => {
                             look_around::dismiss_suggestion(
@@ -1824,12 +2055,15 @@ impl BotsManager {
             BotRpcRequest::DeleteGroup { group_id } => {
                 match self.groups.delete_group(&self.store, &group_id) {
                     Ok(()) => {
-                        self.runtime.stop_sessions_for_group(
+                        let stopped = self.runtime.stop_sessions_for_group(
                             registry,
                             &self.tool_relay,
                             &group_id,
                             None,
                         );
+                        for sid in stopped {
+                            self.cleanup_removed_session(sid, ts);
+                        }
                         BotRpcResponse::Ok
                     }
                     Err(err) => BotRpcResponse::Error(err.to_string()),
@@ -2619,12 +2853,15 @@ impl BotsManager {
         {
             Ok((cleared_tid, room)) => {
                 if let Some(tid) = cleared_tid {
-                    self.runtime.stop_sessions_for_group(
+                    let stopped = self.runtime.stop_sessions_for_group(
                         registry,
                         &self.tool_relay,
                         group_id,
                         Some(&tid),
                     );
+                    for sid in stopped {
+                        self.cleanup_removed_session(sid, ts);
+                    }
                 }
                 BotRpcResponse::GroupRoom(room)
             }
@@ -3164,6 +3401,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::UpdateBotExtras(_)
         | BotRpcRequest::DeleteBot { .. }
         | BotRpcRequest::StartBotSession { .. }
+        | BotRpcRequest::SendBotChatPrompt { .. }
         | BotRpcRequest::StartSuggestion { .. }
         | BotRpcRequest::ResetBotChat { .. }
         | BotRpcRequest::StopBotSession { .. }
@@ -4761,6 +4999,7 @@ mod tests {
             BotSessionBinding {
                 bot_id: created.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: MemorySnapshot::capture(initial_mem),
                 chat_offset: 0,
                 explicit_reply_posted: false,
@@ -4790,6 +5029,7 @@ mod tests {
             BotSessionBinding {
                 bot_id: created.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: MemorySnapshot::capture(initial_mem),
                 chat_offset: 0,
                 explicit_reply_posted: false,
@@ -4953,6 +5193,7 @@ mod tests {
             BotSessionBinding {
                 bot_id: bot_a.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: MemorySnapshot::capture(""),
                 chat_offset: 0,
                 explicit_reply_posted: false,
@@ -5118,6 +5359,7 @@ mod tests {
             BotSessionBinding {
                 bot_id: bot_a.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: MemorySnapshot::capture(""),
                 chat_offset: 0,
                 explicit_reply_posted: false,
@@ -5259,6 +5501,7 @@ mod tests {
             BotSessionBinding {
                 bot_id: alpha.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: MemorySnapshot::capture(""),
                 chat_offset: 0,
                 explicit_reply_posted: false,
@@ -5667,6 +5910,7 @@ mod tests {
             crate::bots::runtime::BotSessionBinding {
                 bot_id: created.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
                 chat_offset: 0,
                 explicit_reply_posted: false,
@@ -5883,6 +6127,7 @@ mod tests {
             crate::bots::runtime::BotSessionBinding {
                 bot_id: created.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
                 chat_offset: 0,
                 explicit_reply_posted: false,
@@ -6062,6 +6307,7 @@ mod tests {
             crate::bots::runtime::BotSessionBinding {
                 bot_id: bot.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: krill_proto::bots::MemorySnapshot::capture(
                     &mgr.store.get_memory(&bot.id).unwrap(),
                 ),
@@ -6277,6 +6523,7 @@ mod tests {
             runtime::BotSessionBinding {
                 bot_id: bot_a.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
                 chat_offset: 0,
                 explicit_reply_posted: false,
@@ -6614,6 +6861,7 @@ mod tests {
             crate::bots::runtime::BotSessionBinding {
                 bot_id: bot_b.id.clone(),
                 link_id: None,
+                kind: BotSessionKind::Home,
                 memory_snapshot: krill_proto::bots::MemorySnapshot::capture(
                     &mgr.store.get_memory(&bot_b.id).unwrap(),
                 ),
@@ -7042,6 +7290,159 @@ mod tests {
         };
         assert_ne!(room2.active_thread_id, prev_tid);
         assert!(room2.messages.is_empty());
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon2_and_daemon11_send_bot_chat_prompt_auth_and_unified_cleanup() {
+        let state = std::env::temp_dir().join(format!("daemon211-bots-{}", std::process::id()));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(krill_proto::bots::CreateBotParams {
+                name: "Ops Bot".to_owned(),
+                agent_id: "cursor".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        let sid = SessionId(950);
+        let _term = reg
+            .insert_dummy_session_for_test(sid, state.clone())
+            .unwrap();
+        {
+            lock(mgr.runtime.sessions_for_test()).insert(
+                sid,
+                crate::bots::runtime::BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: Some("link-950".to_owned()),
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Ops Bot".to_owned(),
+                    created_at_ms: bot.created_at_ms + 10,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        // DAEMON-2: Bot sessions themselves are denied calling SendBotChatPrompt (owner-only).
+        let denied = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(sid),
+            false,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: sid,
+                prompt: "spoofed".to_owned(),
+            },
+        );
+        assert!(
+            matches!(denied, BotRpcResponse::Error(ref e) if e.contains("owner-only")),
+            "bot session peer must be denied SendBotChatPrompt: {denied:?}"
+        );
+
+        // DAEMON-11: Seed external link, active cron entry, and daemon chat log on a dormant bot
+        // session, then stop via StopBotSession and verify unified cleanup clears ALL of them.
+        let sid_stop = SessionId(951);
+        {
+            lock(mgr.runtime.sessions_for_test()).insert(
+                sid_stop,
+                crate::bots::runtime::BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 0,
+                    label: "Ops Bot Dormant".to_owned(),
+                    created_at_ms: bot.created_at_ms + 20,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        let link = mgr
+            .store
+            .lookup_or_create_link(
+                &bot.id,
+                ExternalSource::Slack,
+                Some("T950"),
+                "C950",
+                Some("ts950"),
+                ActsFor::Owner,
+                1_000,
+            )
+            .unwrap();
+        mgr.store
+            .bind_link_session(&link.id, sid_stop, 1_100)
+            .unwrap();
+        assert_eq!(
+            mgr.store.get_link(&link.id).unwrap().unwrap().session_id,
+            Some(sid_stop)
+        );
+        lock(&mgr.active_cron_sessions).insert((bot.id.clone(), "daily".to_owned()), sid_stop);
+        chat_log::record_turn_if_non_vault(
+            Some(&state.join("bots")),
+            "cursor",
+            sid_stop,
+            "user",
+            "log entry before stop",
+            1_200,
+        );
+        assert!(chat_log::log_path(&state, sid_stop).exists());
+
+        let resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::StopBotSession {
+                bot_id: bot.id.clone(),
+                session_id: sid_stop,
+            },
+        );
+        assert_eq!(resp, BotRpcResponse::Ok);
+        assert!(!mgr.runtime.is_bot_session(sid_stop));
+        assert_eq!(
+            mgr.store.get_link(&link.id).unwrap().unwrap().session_id,
+            None,
+            "StopBotSession must unbind external conversation links"
+        );
+        assert!(
+            !lock(&mgr.active_cron_sessions)
+                .values()
+                .any(|&s| s == sid_stop),
+            "StopBotSession must clear active_cron_sessions"
+        );
+        assert!(
+            !chat_log::log_path(&state, sid_stop).exists(),
+            "StopBotSession must remove daemon chat log"
+        );
 
         mgr.shutdown();
         fs::remove_dir_all(&state).ok();

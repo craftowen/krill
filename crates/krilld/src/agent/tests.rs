@@ -498,7 +498,15 @@ fn resume_in_builds_claude_and_codex_resume_commands() {
     )
     .unwrap();
     assert_eq!(sid_none, None);
-    assert_eq!(codex_plain.argv.last().unwrap().as_slice(), b"resume");
+    let tail: Vec<_> = codex_plain
+        .argv
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .map(Vec::as_slice)
+        .collect();
+    assert_eq!(tail, [b"resume".as_slice(), b"--last".as_slice()]);
 
     let mut claude_prof = agents.profiles["claude"].clone();
     claude_prof.launch = vec![claude_exe.to_str().unwrap().into()];
@@ -1196,7 +1204,7 @@ fn fork_in_builds_claude_and_codex_fork_argv() {
     assert_eq!(resumed_sid, None);
     assert_eq!(
         resumed_without_id.argv.last().map(Vec::as_slice),
-        Some(b"--resume".as_slice())
+        Some(b"--continue".as_slice())
     );
     assert_eq!(claude::session_id(&dir, krill_proto::SessionId(14)), None);
 
@@ -3187,6 +3195,88 @@ fn preflight_injects_host_gemini_dir_without_forcing_ssh_or_file_storage() {
         "unexpected stdout2={stdout2:?} stderr={:?}",
         String::from_utf8_lossy(&out2.stderr)
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn daemon1_bot_home_pre_trusted_unconditionally_while_external_workspace_stays_gated() {
+    let dir = std::env::temp_dir().join(format!("daemon1-pretrust-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let home = dir.join("home");
+    let state_dir = dir.join("state");
+    let bot_home = state_dir.join("bots").join("my-helper");
+    let ext_repo = dir.join("external-repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bot_home).unwrap();
+    std::fs::create_dir_all(&ext_repo).unwrap();
+
+    assert!(!super::is_trust_preset_enabled_in(Some(&state_dir)));
+
+    let bot_cwd = bot_home.as_os_str().as_bytes();
+    let ext_cwd = ext_repo.as_os_str().as_bytes();
+    let fake_krill = dir.join("fake-krill");
+    std::fs::write(&fake_krill, "#!/bin/sh\nexit 0\n").unwrap();
+
+    // 1. External user workspace with preset OFF must NOT pre-trust claude/codex/cursor.
+    for id in ["claude", "codex", "cursor"] {
+        let prof = profile(&[id]);
+        assert!(
+            !super::pre_trust_workspace_for_home(
+                Some(&home),
+                Some(&fake_krill),
+                &prof,
+                ext_cwd,
+                None,
+                Some(&state_dir),
+                false,
+            ),
+            "{id} must remain gated on external workspace when trust preset is off"
+        );
+    }
+    assert!(!home.join(".claude.json").exists());
+    assert!(!home.join(".codex/config.toml").exists());
+
+    // 2. Krill-owned bot home (`<state_dir>/bots/<slug>`) MUST pre-trust ALL four unconditionally
+    //    even with trust preset OFF.
+    for id in ["claude", "codex", "cursor", "agy"] {
+        let prof = profile(&[id]);
+        assert!(
+            super::pre_trust_workspace_for_home(
+                Some(&home),
+                Some(&fake_krill),
+                &prof,
+                bot_cwd,
+                None,
+                Some(&state_dir),
+                false,
+            ),
+            "{id} must unconditionally pre-trust Krill-owned bot home"
+        );
+    }
+    let claude_json = std::fs::read_to_string(home.join(".claude.json")).unwrap();
+    assert!(claude_json.contains("my-helper"), "{claude_json}");
+    let codex_toml = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert!(codex_toml.contains("my-helper"), "{codex_toml}");
+    let agy_settings =
+        std::fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json")).unwrap();
+    assert!(agy_settings.contains("my-helper"), "{agy_settings}");
+    // DAEMON-7: spawning an agy bot also auto-installs Krill's async agy hook bundle.
+    let agy_hooks = std::fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap();
+    assert!(
+        agy_hooks.contains("\"krill\"")
+            && agy_hooks.contains(krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER),
+        "agy bot spawn must auto-install Krill async hooks: {agy_hooks}"
+    );
+
+    // 3. Re-running ensure_agy_hooks_installed_in is idempotent and preserves user hooks.
+    let hooks_path = home.join(".gemini/config/hooks.json");
+    std::fs::write(&hooks_path, r#"{"userHook":{"Stop":[]}}"#).unwrap();
+    assert!(super::ensure_agy_hooks_installed_in(&home, &fake_krill).unwrap());
+    let merged = std::fs::read_to_string(&hooks_path).unwrap();
+    assert!(merged.contains("\"userHook\""), "{merged}");
+    assert!(merged.contains("\"krill\""), "{merged}");
+    assert!(!super::ensure_agy_hooks_installed_in(&home, &fake_krill).unwrap());
 
     std::fs::remove_dir_all(&dir).ok();
 }
