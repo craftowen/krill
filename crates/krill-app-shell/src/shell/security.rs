@@ -128,7 +128,7 @@ impl Shell {
         removed
     }
 
-    fn drop_policy_for(&self, pane: PaneId, cx: &App) -> DropPolicy {
+    pub(super) fn drop_policy_for(&self, pane: PaneId, cx: &App) -> DropPolicy {
         use krill_proto::control::Program;
         let family = |name: &str| {
             let name = name
@@ -157,6 +157,16 @@ impl Shell {
         });
         let foreground = status.and_then(|session| session.status.foreground.as_deref());
         let observed = status.and_then(|session| session.status.root_shell.as_deref());
+        let attachment_agent = |id: &str| {
+            let exe = krill_proto::agent::executable_id(id);
+            matches!(exe, "claude" | "codex") || exe.to_ascii_lowercase().starts_with("codex-")
+        };
+        let is_unix_agent = |name: &str| {
+            krill_proto::agent::is_known_agent_process(name)
+                || krill_proto::agent::executable_id(name).eq_ignore_ascii_case("gemini")
+        };
+        let unix_agent = foreground.is_some_and(is_unix_agent)
+            || observed.is_some_and(|root| is_unix_agent(&root.program));
         let shell = foreground
             .and_then(family)
             .or_else(|| observed.and_then(|root| family(&root.program)))
@@ -165,6 +175,7 @@ impl Shell {
                 if let Some(root) = observed {
                     match root.os {
                         krill_proto::control::ShellOs::Windows => ShellFamily::WindowsUnknown,
+                        krill_proto::control::ShellOs::Unix if unix_agent => ShellFamily::Posix,
                         krill_proto::control::ShellOs::Unix => ShellFamily::Unknown,
                     }
                 } else if self.layout.host(pane).is_remote() {
@@ -175,8 +186,6 @@ impl Shell {
                     ShellFamily::Posix
                 }
             });
-        let attachment_agent =
-            |id: &str| matches!(krill_proto::agent::executable_id(id), "claude" | "codex");
         let image_attachments = if foreground.and_then(family).is_some() {
             // An interactive tool shell owns the input while the provider waits.
             false
@@ -184,7 +193,10 @@ impl Shell {
             match launch {
                 Some(Program::Agent { id }) => krill_proto::agent::decode_agent_program_id(id)
                     .is_ok_and(|(id, _)| attachment_agent(id)),
-                _ => foreground.is_some_and(attachment_agent),
+                _ => {
+                    foreground.is_some_and(attachment_agent)
+                        || observed.is_some_and(|root| attachment_agent(&root.program))
+                }
             }
         };
         DropPolicy {
@@ -1707,24 +1719,62 @@ fn remote_payload_inner(
 }
 
 fn sanitize_remote_filename(name: &str) -> String {
+    const MAX_LEN: usize = 64;
+    const MAX_EXT_LEN: usize = 16;
+    const FALLBACK_STEM: &str = "pasted-file";
+
     let trimmed = name.trim();
-    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    let mut out = String::new();
-    for ch in base.chars() {
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+
+    let (raw_stem, raw_ext) = match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (base, None),
+    };
+
+    let mut stem = String::new();
+    for ch in raw_stem.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+') {
-            out.push(ch);
+            stem.push(ch);
         } else if ch == ' ' {
-            out.push('_');
+            stem.push('_');
         }
     }
-    let out = out.trim_matches('.').trim();
-    if out.is_empty() {
-        return "pasted-file".to_owned();
-    }
-    if out.len() > 64 {
-        out.chars().take(64).collect()
+    let trimmed_stem = stem.trim_matches('.').trim();
+    let stem =
+        if trimmed_stem.is_empty() || !trimmed_stem.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            FALLBACK_STEM
+        } else {
+            trimmed_stem
+        };
+
+    let ext: Option<String> = raw_ext.and_then(|raw| {
+        let sanitized: String = raw
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(MAX_EXT_LEN)
+            .collect();
+        (!sanitized.is_empty()).then_some(sanitized)
+    });
+
+    if let Some(ext) = ext {
+        let max_stem_len = MAX_LEN.saturating_sub(ext.len() + 1);
+        let truncated: String = stem.chars().take(max_stem_len).collect();
+        let truncated = truncated.trim_end_matches('.');
+        let final_stem =
+            if truncated.is_empty() || !truncated.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                FALLBACK_STEM
+            } else {
+                truncated
+            };
+        format!("{final_stem}.{ext}")
     } else {
-        out.to_owned()
+        let truncated: String = stem.chars().take(MAX_LEN).collect();
+        let truncated = truncated.trim_matches('.');
+        if truncated.is_empty() {
+            FALLBACK_STEM.to_owned()
+        } else {
+            truncated.to_owned()
+        }
     }
 }
 

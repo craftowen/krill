@@ -395,21 +395,21 @@ fn collect_walk_workspace_files(cwd: &Path) -> Vec<String> {
     files
 }
 
-fn file_match_rank(path: &str, query_lower: &str) -> Option<u8> {
-    if query_lower.is_empty() {
+fn file_match_rank(path: &str, query_folded: &str) -> Option<u8> {
+    if query_folded.is_empty() {
         return Some(0);
     }
-    let lower = path.to_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    if base == query_lower {
+    let folded = krill_app_core::jump::normalize_search_str(path);
+    let base = folded.rsplit('/').next().unwrap_or(folded.as_str());
+    if base == query_folded {
         Some(0)
-    } else if base.starts_with(query_lower) {
+    } else if base.starts_with(query_folded) {
         Some(1)
-    } else if lower.starts_with(query_lower) {
+    } else if folded.starts_with(query_folded) {
         Some(2)
-    } else if base.contains(query_lower) {
+    } else if base.contains(query_folded) {
         Some(3)
-    } else if lower.contains(query_lower) {
+    } else if folded.contains(query_folded) {
         Some(4)
     } else {
         None
@@ -449,11 +449,11 @@ pub(super) fn scan_workspace_files(cwd: &Path, query: &str) -> Vec<AutocompleteC
         return Vec::new();
     }
     let raw_files = load_or_collect_workspace_files(cwd);
-    let query_lower = query_clean.to_lowercase();
+    let query_folded = krill_app_core::jump::normalize_search_str(&query_clean);
     let mut ranked: Vec<(u8, usize, usize, String)> = raw_files
         .into_iter()
         .filter_map(|path| {
-            let rank = file_match_rank(&path, &query_lower)?;
+            let rank = file_match_rank(&path, &query_folded)?;
             let depth = path.bytes().filter(|&b| b == b'/').count();
             let len = path.len();
             Some((rank, depth, len, path))
@@ -1143,7 +1143,7 @@ pub(super) fn parse_remote_mention_items(
         return None;
     }
     let items = root.pointer("/data/items")?.as_array()?;
-    let query_lower = strip_control_chars(query).to_lowercase();
+    let query_folded = krill_app_core::jump::normalize_search_str(&strip_control_chars(query));
     let mut candidates = Vec::new();
     for entry in items {
         let raw_path = entry
@@ -1157,7 +1157,9 @@ pub(super) fn parse_remote_mention_items(
         {
             continue;
         }
-        if !query_lower.is_empty() && !clean.to_lowercase().contains(&query_lower) {
+        if !query_folded.is_empty()
+            && !krill_app_core::jump::normalize_search_str(&clean).contains(&query_folded)
+        {
             continue;
         }
         let insert_text = format_file_insert_text(&clean);
@@ -1439,5 +1441,79 @@ mod tests {
             normalize_local_slash_payload("agy", "hello world "),
             "hello world "
         );
+    }
+
+    #[test]
+    fn workspace_file_autocomplete_matches_macos_nfd_korean_pdf_and_hwp() {
+        let nfd_pdf = "docs/\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}.pdf";
+        let nfd_hwp = "docs/\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.hwp";
+        let nfd_hwpx = "\u{1100}\u{1169}\u{11BC}\u{1100}\u{1169}\u{1106}\u{116E}\u{11AB}.hwpx";
+
+        assert_eq!(
+            file_match_rank(
+                nfd_pdf,
+                &krill_app_core::jump::normalize_search_str("보고서.pdf")
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            file_match_rank(nfd_hwp, &krill_app_core::jump::normalize_search_str("한글")),
+            Some(1)
+        );
+        assert_eq!(
+            file_match_rank(
+                nfd_hwpx,
+                &krill_app_core::jump::normalize_search_str("공고문")
+            ),
+            Some(1)
+        );
+
+        let dir = temp_test_dir("nfd-korean");
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join(nfd_pdf), b"%PDF").unwrap();
+        fs::write(dir.join(nfd_hwp), b"HWP").unwrap();
+        fs::write(dir.join(nfd_hwpx), b"HWPX").unwrap();
+
+        let has_ext = |path: &str, expected: &str| {
+            Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+        };
+
+        let pdf_hits = scan_workspace_files(&dir, "보고서");
+        assert!(
+            pdf_hits.iter().any(|c| has_ext(&c.label, "pdf")),
+            "NFC query '보고서' must match NFD PDF: {pdf_hits:?}"
+        );
+        let hwp_hits = scan_workspace_files(&dir, "한글");
+        assert!(
+            hwp_hits.iter().any(|c| has_ext(&c.label, "hwp")),
+            "NFC query '한글' must match NFD HWP: {hwp_hits:?}"
+        );
+        let hwpx_hits = scan_workspace_files(&dir, "공고문");
+        assert!(
+            hwpx_hits.iter().any(|c| has_ext(&c.label, "hwpx")),
+            "NFC query '공고문' must match NFD HWPX: {hwpx_hits:?}"
+        );
+
+        // Remote daemon mention_files payload with macOS NFD paths must also match NFC queries.
+        let remote_json = serde_json::json!({
+            "ok": true,
+            "data": {
+                "items": [
+                    { "path": nfd_pdf },
+                    { "path": nfd_hwp }
+                ]
+            }
+        })
+        .to_string();
+        let remote_pdf = parse_remote_mention_items(&remote_json, "보고서").unwrap();
+        assert_eq!(remote_pdf.len(), 1);
+        assert!(has_ext(&remote_pdf[0].label, "pdf"));
+        let remote_hwp = parse_remote_mention_items(&remote_json, "한글.hwp").unwrap();
+        assert_eq!(remote_hwp.len(), 1);
+        assert!(has_ext(&remote_hwp[0].label, "hwp"));
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

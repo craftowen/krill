@@ -1,6 +1,8 @@
 // Krill 변경(OWE-927, Apache-2.0 §4(b)): macOS 스크린샷·CleanShot X 등이 NSFilenamesPboardType/String과
 // 이미지(PNG/TIFF)를 동시에 올릴 때 앞선 항목이 죽은 임시 경로이거나 공백 문자열이어도 이미지로 폴백할 수 있도록
 // Pasteboard::read에서 이미지 엔트리를 함께 수집한다.
+// Krill modification (Apache-2.0 §4(b)): fall back to modern `public.file-url`
+// (`NSPasteboardTypeFileURL`) items when legacy `NSFilenamesPboardType` yields no paths.
 use core::slice;
 use std::ffi::{CStr, c_void};
 use std::path::PathBuf;
@@ -13,7 +15,12 @@ use cocoa::{
     base::{id, nil},
     foundation::{NSArray, NSData, NSFastEnumeration, NSString},
 };
-use objc::{msg_send, rc::StrongPtr, runtime::Object, sel, sel_impl};
+use objc::{
+    class, msg_send,
+    rc::StrongPtr,
+    runtime::{BOOL, NO, Object},
+    sel, sel_impl,
+};
 use smallvec::SmallVec;
 use strum::IntoEnumIterator as _;
 
@@ -53,21 +60,14 @@ impl Pasteboard {
     }
 
     pub fn read(&self) -> Option<ClipboardItem> {
+        // SAFETY: `*self.inner` is a retained non-nil `NSPasteboard`.
         unsafe {
             let mut entries = Vec::new();
 
-            // Check for file paths first
-            let filenames = NSPasteboard::propertyListForType(*self.inner, NSFilenamesPboardType);
-            if filenames != nil && NSArray::count(filenames) > 0 {
-                let mut paths = SmallVec::new();
-                for file in filenames.iter() {
-                    let f = NSString::UTF8String(file);
-                    let path = CStr::from_ptr(f).to_string_lossy().into_owned();
-                    paths.push(PathBuf::from(path));
-                }
-                if !paths.is_empty() {
-                    entries.push(ClipboardEntry::ExternalPaths(ExternalPaths(paths)));
-                }
+            // Check for file paths first (NSFilenamesPboardType, then public.file-url fallback).
+            let paths = read_external_paths_from_pasteboard(*self.inner);
+            if !paths.is_empty() {
+                entries.push(ClipboardEntry::ExternalPaths(ExternalPaths(paths)));
             }
 
             // Include the string representation if present.
@@ -250,6 +250,201 @@ impl Pasteboard {
 unsafe extern "C" {
     /// [Apple's documentation](https://developer.apple.com/documentation/appkit/nspasteboardnamefind?language=objc)
     pub static NSPasteboardNameFind: id;
+}
+
+/// Reads local filesystem paths from an `NSPasteboard`, checking legacy `NSFilenamesPboardType`
+/// when directly declared and falling back to modern `public.file-url` (`NSPasteboardTypeFileURL`)
+/// items (including `file:///.file/id=...` file-reference URLs) without relying on AppKit's lossy
+/// `public.file-url` -> `NSFilenamesPboardType` bridge.
+///
+/// # Safety
+/// `pasteboard` must be `nil` or a valid Objective-C `NSPasteboard *`.
+pub(crate) unsafe fn read_external_paths_from_pasteboard(pasteboard: id) -> SmallVec<[PathBuf; 2]> {
+    let mut paths = SmallVec::new();
+    if pasteboard == nil {
+        return paths;
+    }
+
+    // SAFETY: `ns_string` creates a valid autoreleased `NSString *`.
+    let file_url_type = unsafe { ns_string("public.file-url") };
+    // SAFETY: `pasteboard` is a valid `NSPasteboard *`; `pasteboardItems` returns a nullable `NSArray *`.
+    let items: id = unsafe { msg_send![pasteboard, pasteboardItems] };
+
+    // Detect whether the pasteboard writer explicitly populated `NSFilenamesPboardType` or only
+    // modern `public.file-url`. When only `public.file-url` was written, calling
+    // `propertyListForType:NSFilenamesPboardType` triggers AppKit's legacy bridge, which strips
+    // non-file URL schemes (turning `https://host/foo.pdf` into `/foo.pdf`) and forces NFD.
+    let mut has_direct_filenames = false;
+    let mut has_direct_file_url = false;
+    let items_count = if items != nil {
+        // SAFETY: `items` is a non-nil `NSArray *` returned by `-[NSPasteboard pasteboardItems]`.
+        unsafe { NSArray::count(items) }
+    } else {
+        0
+    };
+    if items_count > 0 {
+        // SAFETY: `items` is a non-nil `NSArray *` of `NSPasteboardItem *`.
+        let item_iter = unsafe { items.iter() };
+        for item in item_iter {
+            if item == nil {
+                continue;
+            }
+            // SAFETY: `item` is a non-nil `NSPasteboardItem *`; `types` returns nullable `NSArray *`.
+            let item_types: id = unsafe { msg_send![item, types] };
+            if item_types == nil {
+                continue;
+            }
+            // SAFETY: `item_types` is a non-nil `NSArray *` of `NSString *` and `NSFilenamesPboardType` is a valid AppKit `NSString *`.
+            let has_fn: BOOL =
+                unsafe { msg_send![item_types, containsObject: NSFilenamesPboardType] };
+            // SAFETY: `item_types` is a non-nil `NSArray *` of `NSString *` and `file_url_type` is a valid `NSString *`.
+            let has_url: BOOL = unsafe { msg_send![item_types, containsObject: file_url_type] };
+            if has_fn != NO {
+                has_direct_filenames = true;
+            }
+            if has_url != NO {
+                has_direct_file_url = true;
+            }
+        }
+    }
+
+    if has_direct_file_url && !has_direct_filenames {
+        // SAFETY: `items` is a valid `NSArray *` of `NSPasteboardItem *` and `file_url_type` is valid.
+        unsafe { collect_file_url_items(items, file_url_type, &mut paths) };
+        return paths;
+    }
+
+    // SAFETY: Caller guarantees `pasteboard` is a valid `NSPasteboard *`.
+    let filenames = unsafe { NSPasteboard::propertyListForType(pasteboard, NSFilenamesPboardType) };
+    if filenames != nil {
+        // SAFETY: `filenames` is a non-nil Objective-C object returned by `propertyListForType:`.
+        let is_array: BOOL = unsafe { msg_send![filenames, isKindOfClass: class!(NSArray)] };
+        let filenames_count = if is_array != NO {
+            // SAFETY: `filenames` is verified to be an `NSArray *`.
+            unsafe { NSArray::count(filenames) }
+        } else {
+            0
+        };
+        if filenames_count > 0 {
+            // SAFETY: `filenames` is a non-nil `NSArray *` with `count > 0`.
+            let file_iter = unsafe { filenames.iter() };
+            for file in file_iter {
+                if file == nil {
+                    continue;
+                }
+                // SAFETY: `file` is a non-nil element of `filenames`; check `NSString` before calling `UTF8String`.
+                let is_str: BOOL = unsafe { msg_send![file, isKindOfClass: class!(NSString)] };
+                if is_str == NO {
+                    continue;
+                }
+                // SAFETY: `file` is verified to be an `NSString`.
+                let utf8 = unsafe { NSString::UTF8String(file) };
+                if !utf8.is_null() {
+                    // SAFETY: `utf8` is a non-null NUL-terminated C string from `NSString::UTF8String`.
+                    let path = unsafe { CStr::from_ptr(utf8) }
+                        .to_string_lossy()
+                        .into_owned();
+                    if !path.is_empty() {
+                        paths.push(PathBuf::from(path));
+                    }
+                }
+            }
+            if !paths.is_empty() {
+                return paths;
+            }
+        }
+    }
+
+    // Fallback: modern macOS apps (Preview, Mail, Safari, Hancom Office, etc.) populate
+    // `public.file-url` (`NSPasteboardTypeFileURL`) without legacy `NSFilenamesPboardType`.
+    if items_count > 0 {
+        // SAFETY: `items` is a non-nil `NSArray *` of `NSPasteboardItem *`.
+        unsafe { collect_file_url_items(items, file_url_type, &mut paths) };
+    }
+
+    if paths.is_empty() {
+        // Fallback for pasteboards populated via `setString:forType:` without `pasteboardItems`.
+        // SAFETY: `pasteboard` is a valid `NSPasteboard *`; `stringForType:` returns nullable `NSString *`.
+        let url_str: id = unsafe { msg_send![pasteboard, stringForType: file_url_type] };
+        // SAFETY: `url_str` is `nil` or a valid `NSString *`.
+        if let Some(path) = unsafe { file_url_nsstring_to_path(url_str) } {
+            paths.push(path);
+        }
+    }
+
+    paths
+}
+
+/// Collects local filesystem paths from `public.file-url` entries on `NSPasteboardItem`s.
+///
+/// # Safety
+/// `items` must be a valid non-nil `NSArray *` of `NSPasteboardItem *`, and `file_url_type` must
+/// be a valid `NSString *`.
+unsafe fn collect_file_url_items(
+    items: id,
+    file_url_type: id,
+    paths: &mut SmallVec<[PathBuf; 2]>,
+) {
+    // SAFETY: Caller guarantees `items` is a valid non-nil `NSArray *` of `NSPasteboardItem *`.
+    let item_iter = unsafe { items.iter() };
+    for item in item_iter {
+        if item == nil {
+            continue;
+        }
+        // SAFETY: `item` is a non-nil `NSPasteboardItem *`; `stringForType:` returns nullable `NSString *`.
+        let url_str: id = unsafe { msg_send![item, stringForType: file_url_type] };
+        // SAFETY: `url_str` is `nil` or a valid `NSString *`.
+        if let Some(path) = unsafe { file_url_nsstring_to_path(url_str) } {
+            paths.push(path);
+        }
+    }
+}
+
+/// Converts a `file://` `NSString *` (including macOS `file:///.file/id=...` file-reference URLs)
+/// into a local `PathBuf`, returning `None` on `nil`, non-file URLs, or unresolvable references.
+///
+/// # Safety
+/// `url_str` must be `nil` or a valid Objective-C `NSString *`.
+unsafe fn file_url_nsstring_to_path(url_str: id) -> Option<PathBuf> {
+    if url_str == nil {
+        return None;
+    }
+    // SAFETY: `NSURL` is a standard Foundation class and `url_str` is a valid `NSString *`.
+    let url: id = unsafe { msg_send![class!(NSURL), URLWithString: url_str] };
+    if url == nil {
+        return None;
+    }
+    // SAFETY: `url` is a non-nil `NSURL *`.
+    let is_file_url: BOOL = unsafe { msg_send![url, isFileURL] };
+    if is_file_url == NO {
+        return None;
+    }
+    // SAFETY: `url` is a non-nil file `NSURL *`. Resolve macOS file-reference URLs via `filePathURL`.
+    let is_file_ref: BOOL = unsafe { msg_send![url, isFileReferenceURL] };
+    let resolved: id = if is_file_ref != NO {
+        // SAFETY: `url` is a valid file-reference `NSURL *`; `filePathURL` returns nullable `NSURL *`.
+        unsafe { msg_send![url, filePathURL] }
+    } else {
+        url
+    };
+    if resolved == nil {
+        return None;
+    }
+    // SAFETY: `resolved` is a non-nil `NSURL *`; `path` returns a nullable `NSString *`.
+    let ns_path: id = unsafe { msg_send![resolved, path] };
+    if ns_path == nil {
+        return None;
+    }
+    // SAFETY: `ns_path` is a non-nil `NSString *`.
+    let utf8 = unsafe { NSString::UTF8String(ns_path) };
+    if utf8.is_null() {
+        return None;
+    }
+    // SAFETY: `utf8` is a non-null NUL-terminated C string from `NSString::UTF8String`.
+    let path = unsafe { CStr::from_ptr(utf8) }
+        .to_string_lossy()
+        .into_owned();
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 impl From<ImageFormat> for UTType {
@@ -531,5 +726,124 @@ mod tests {
             }
             other => panic!("expected Image, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_read_public_file_url_fallback_korean_pdf_and_hwp() {
+        let pasteboard = Pasteboard::unique();
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x62, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE5, 0x27, 0xDE, 0xFC, 0x00, 0x00,
+            0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        unsafe {
+            pasteboard.inner.clearContents();
+            let file_url_type = ns_string("public.file-url");
+
+            // Create two NSPasteboardItem instances carrying ONLY `public.file-url` (no legacy
+            // `NSFilenamesPboardType`), plus UTF-8 text and PNG on the first item to confirm
+            // entry ordering stays `[ExternalPaths, String, Image]`.
+            // UTF-8 percent-encoded `/tmp/보고서.pdf` and `/tmp/한글 문서.hwp`.
+            let pdf_url_str = ns_string("file:///tmp/%EB%B3%B4%EA%B3%A0%EC%84%9C.pdf");
+            let hwp_url_str =
+                ns_string("file:///tmp/%ED%95%9C%EA%B8%80%20%EB%AC%B8%EC%84%9C.hwp");
+
+            let item1: id = msg_send![class!(NSPasteboardItem), new];
+            let _: BOOL = msg_send![item1, setString: pdf_url_str forType: file_url_type];
+            let _: BOOL =
+                msg_send![item1, setString: ns_string("보고서.pdf") forType: NSPasteboardTypeString];
+            let png_data = NSData::dataWithBytes_length_(
+                nil,
+                png_bytes.as_ptr() as *const c_void,
+                png_bytes.len() as u64,
+            );
+            let _: BOOL = msg_send![item1, setData: png_data forType: NSPasteboardTypePNG];
+
+            let item2: id = msg_send![class!(NSPasteboardItem), new];
+            let _: BOOL = msg_send![item2, setString: hwp_url_str forType: file_url_type];
+
+            let items = NSArray::arrayWithObjects(nil, &[item1, item2]);
+            let _: BOOL = msg_send![*pasteboard.inner, writeObjects: items];
+            let _: () = msg_send![item1, release];
+            let _: () = msg_send![item2, release];
+        }
+
+        let item = pasteboard
+            .read()
+            .expect("should read public.file-url clipboard item");
+        assert_eq!(item.entries.len(), 3, "entries={:?}", item.entries);
+        match &item.entries[0] {
+            ClipboardEntry::ExternalPaths(ep) => {
+                assert_eq!(
+                    ep.paths(),
+                    &[
+                        PathBuf::from("/tmp/보고서.pdf"),
+                        PathBuf::from("/tmp/한글 문서.hwp"),
+                    ]
+                );
+            }
+            other => panic!("expected ExternalPaths first, got {:?}", other),
+        }
+        match &item.entries[1] {
+            ClipboardEntry::String(s) => assert_eq!(s.text(), "보고서.pdf"),
+            other => panic!("expected String second, got {:?}", other),
+        }
+        match &item.entries[2] {
+            ClipboardEntry::Image(img) => assert_eq!(img.format, ImageFormat::Png),
+            other => panic!("expected Image third, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_read_public_file_url_resolves_file_reference_url_and_ignores_http() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "krill-file-ref-{}-{}.hwpx",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&temp_path, b"HWPX").unwrap();
+        let canonical = std::fs::canonicalize(&temp_path).unwrap();
+
+        let pasteboard = Pasteboard::unique();
+        unsafe {
+            pasteboard.inner.clearContents();
+            let file_url_type = ns_string("public.file-url");
+            let file_url: id = msg_send![
+                class!(NSURL),
+                fileURLWithPath: ns_string(&temp_path.to_string_lossy())
+            ];
+            let file_ref: id = msg_send![file_url, fileReferenceURL];
+            assert_ne!(file_ref, nil, "existing file must produce a fileReferenceURL");
+            let file_ref_str: id = msg_send![file_ref, absoluteString];
+
+            let item_ref: id = msg_send![class!(NSPasteboardItem), new];
+            let _: BOOL = msg_send![item_ref, setString: file_ref_str forType: file_url_type];
+
+            let item_http: id = msg_send![class!(NSPasteboardItem), new];
+            let _: BOOL = msg_send![
+                item_http,
+                setString: ns_string("https://example.com/report.pdf")
+                forType: file_url_type
+            ];
+
+            let items = NSArray::arrayWithObjects(nil, &[item_ref, item_http]);
+            let _: BOOL = msg_send![*pasteboard.inner, writeObjects: items];
+            let _: () = msg_send![item_ref, release];
+            let _: () = msg_send![item_http, release];
+        }
+
+        let paths = unsafe { read_external_paths_from_pasteboard(*pasteboard.inner) };
+        let resolved = paths
+            .first()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_eq!(paths.len(), 1, "expected only resolved file path: {paths:?}");
+        assert_eq!(resolved.as_ref(), Some(&canonical));
     }
 }

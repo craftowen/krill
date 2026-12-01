@@ -2060,3 +2060,198 @@ fn remote_clipboard_rejects_a_local_upload_target() {
         "a remote paste must never create local daemon state"
     );
 }
+
+#[test]
+fn remote_filename_preserves_extensions_for_korean_and_long_names() {
+    assert_eq!(
+        super::sanitize_remote_filename("보고서.pdf"),
+        "pasted-file.pdf"
+    );
+    assert_eq!(
+        super::sanitize_remote_filename("한글문서.hwp"),
+        "pasted-file.hwp"
+    );
+    assert_eq!(
+        super::sanitize_remote_filename("공고문.hwpx"),
+        "pasted-file.hwpx"
+    );
+    assert_eq!(
+        super::sanitize_remote_filename("스크린샷.png"),
+        "pasted-file.png"
+    );
+    assert_eq!(
+        super::sanitize_remote_filename("한글 보고서 (최종).hwpx"),
+        "pasted-file.hwpx"
+    );
+    assert_eq!(
+        super::sanitize_remote_filename("2026_보고서.pdf"),
+        "2026_.pdf"
+    );
+    assert_eq!(
+        super::sanitize_remote_filename(r"C:\Users\owen\보고서.pdf"),
+        "pasted-file.pdf"
+    );
+    assert_eq!(super::sanitize_remote_filename(".gitignore"), "gitignore");
+    assert_eq!(super::sanitize_remote_filename("한글만"), "pasted-file");
+
+    let long_ascii = format!("{}.hwpx", "a".repeat(80));
+    let sanitized_long = super::sanitize_remote_filename(&long_ascii);
+    assert!(
+        sanitized_long.len() <= 64,
+        "sanitized name exceeded 64 bytes: {sanitized_long}"
+    );
+    assert!(
+        std::path::Path::new(&sanitized_long)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("hwpx")),
+        "long filename must retain extension: {sanitized_long}"
+    );
+
+    let long_ext = format!("report.{}", "x".repeat(40));
+    let sanitized_ext = super::sanitize_remote_filename(&long_ext);
+    assert!(sanitized_ext.len() <= 64);
+    assert_eq!(sanitized_ext, format!("report.{}", "x".repeat(16)));
+}
+
+#[gpui::test]
+fn unix_known_agent_fallback_uses_posix_while_unknown_shell_stays_restricted(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::hosts::{HostId, HostStatus};
+    use krill_proto::control::{AgentStatus, Create, Program, RootShell, ShellOs};
+    use krill_term::paste::{ShellFamily, dropped_with_policy};
+
+    let (view, cx) = open(cx, state_path("unix-agent-drop-fallback"));
+    let test_paths: [&[u8]; 4] = [
+        "/tmp/보고서.pdf".as_bytes(),
+        "/tmp/한글 문서.hwp".as_bytes(),
+        "/tmp/공고문.hwpx".as_bytes(),
+        "/tmp/스크린샷 (1).png".as_bytes(),
+    ];
+
+    for (launch, root_program, foreground, expected_shell, expected_images) in [
+        (
+            Program::Custom {
+                program: b"codex".to_vec(),
+                args: vec![],
+            },
+            "codex",
+            None,
+            ShellFamily::Posix,
+            true,
+        ),
+        (
+            Program::Custom {
+                program: b"codex".to_vec(),
+                args: vec![],
+            },
+            "codex",
+            Some("codex"),
+            ShellFamily::Posix,
+            true,
+        ),
+        (
+            Program::Agent { id: "codex".into() },
+            "nu",
+            Some("codex"),
+            ShellFamily::Posix,
+            true,
+        ),
+        (
+            Program::Login,
+            "nu",
+            Some("claude"),
+            ShellFamily::Posix,
+            true,
+        ),
+        (
+            Program::Login,
+            "nu",
+            Some("gemini"),
+            ShellFamily::Posix,
+            false,
+        ),
+        (Program::Login, "nu", Some("agy"), ShellFamily::Posix, false),
+        (
+            Program::Login,
+            "nu",
+            Some("opencode"),
+            ShellFamily::Posix,
+            false,
+        ),
+        (Program::Login, "nu", Some("pi"), ShellFamily::Posix, false),
+        (
+            Program::Agent { id: "codex".into() },
+            "nu",
+            None,
+            ShellFamily::Unknown,
+            true,
+        ),
+    ] {
+        view.update(cx, |shell, cx| {
+            let pane = shell.layout.focused().unwrap();
+            let session = krill_proto::SessionId(791);
+            shell.layout.set_session(pane, session);
+            shell
+                .layout
+                .set_host(pane, HostId::Remote("unix-agent-host".into()));
+            shell.layout.set_launch(
+                pane,
+                Create {
+                    program: launch,
+                    cwd: vec![],
+                    cols: 80,
+                    rows: 24,
+                    account: None,
+                },
+            );
+            shell.sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_remote_snapshot_for_test(
+                    "unix-agent-host",
+                    HostStatus::Connected,
+                    krill_app_core::sidebar::Snapshot {
+                        sessions: vec![krill_app_core::sidebar::Session {
+                            id: session,
+                            status: AgentStatus {
+                                foreground: foreground.map(str::to_owned),
+                                root_shell: Some(Box::new(RootShell {
+                                    os: ShellOs::Unix,
+                                    program: root_program.into(),
+                                })),
+                                ..AgentStatus::UNKNOWN
+                            },
+                            cwd: None,
+                            worktree: None,
+                            account: None,
+                        }],
+                        trees: std::collections::BTreeMap::default(),
+                    },
+                    cx,
+                );
+            });
+            let policy = shell.drop_policy_for(pane, cx);
+            assert_eq!(
+                policy.shell, expected_shell,
+                "root={root_program} fg={foreground:?}"
+            );
+            assert_eq!(
+                policy.image_attachments, expected_images,
+                "root={root_program} fg={foreground:?}"
+            );
+            if expected_shell == ShellFamily::Posix {
+                for path in test_paths {
+                    assert!(
+                        dropped_with_policy([path], policy).is_some(),
+                        "POSIX agent drop must accept Korean/spaced path: {}",
+                        String::from_utf8_lossy(path)
+                    );
+                }
+            } else {
+                assert!(
+                    dropped_with_policy([test_paths[0]], policy).is_none(),
+                    "unknown non-agent shell must still reject non-ASCII paths"
+                );
+            }
+        });
+    }
+}
