@@ -4336,6 +4336,8 @@ async function mobBotsScreensRegressions(){
   await sendP;
   await f6.flush();
   assert.equal(f6.state.chatCache.get(701)?.progress?.text,'Hello bot','MOB-6: optimistic progress seeded');
+  const d701=f6.state.chatCache.get(701)?.disclosures;
+  assert(Object.prototype.toString.call(d701)==='[object Map]'&&typeof d701.get==='function'&&typeof d701.set==='function','MOB-6: pre-seeded chatCache entry must use Map for disclosures');
   f6.abort.abort();
  }
 

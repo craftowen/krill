@@ -7671,6 +7671,99 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert(!f4.root.textContent.includes("Transcript changed"));
       f4.dispose();
 
+      // MOB-4(a): incremental poll sees desktop /clear followed immediately by a new bound turn (reset:true, cleared_at_ms > prev)
+      // -> fetches latest:true and MUST NOT drop the reply due to stale epoch/clearEpoch.
+      let mob4aStage = 0;
+      const f4a = fixture({
+        capabilities: { chat_tail: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            if (mob4aStage === 0) {
+              return {
+                generation: "g-old",
+                agent: "claude",
+                bound: true,
+                page_start: 0,
+                next_offset: 80,
+                items: [{ id: "0:0", kind: "assistant", text: "Old turn" }],
+              };
+            }
+            if (!req.latest) {
+              return {
+                generation: "g-new",
+                agent: "claude",
+                bound: true,
+                reset: true,
+                cleared_at_ms: 1700000500000,
+                page_start: 0,
+                next_offset: 60,
+                items: [{ id: "0:0", kind: "assistant", text: "Fresh post-clear turn" }],
+              };
+            }
+            return {
+              generation: "g-new",
+              agent: "claude",
+              bound: true,
+              reset: false,
+              cleared_at_ms: 1700000500000,
+              page_start: 0,
+              next_offset: 60,
+              items: [{ id: "0:0", kind: "assistant", text: "Fresh post-clear turn" }],
+            };
+          }
+          return {};
+        },
+      });
+      await flush();
+      assert.equal(f4a.entry.items[0]?.text, "Old turn");
+      mob4aStage = 1;
+      f4a.update();
+      await flush();
+      assert.equal(
+        f4a.entry.items.length,
+        1,
+        "MOB-4(a): latest:true reply after reset+cleared_at_ms must not be dropped by stale epoch",
+      );
+      assert.equal(f4a.entry.items[0].text, "Fresh post-clear turn");
+      f4a.dispose();
+
+      // MOB-4(b): fresh mount with pre-seeded optimistic progress (at > historical cleared_at_ms) preserves optimistic bubble.
+      const f4b = fixture({
+        capabilities: { chat_tail: true },
+        phase: "connecting",
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return {
+              bound: false,
+              items: [],
+              next_offset: 0,
+              cleared_at_ms: 1700000100000,
+            };
+          }
+          return {};
+        },
+      });
+      f4b.entry.progress = {
+        phase: "accepted",
+        text: "First prompt after historical clear",
+        photo: false,
+        at: 1700000900000,
+        canConfirm: false,
+        generation: "",
+        ids: new Set(),
+      };
+      f4b.state.connection.phase = "ready";
+      f4b.update();
+      await flush();
+      assert.equal(f4b.entry.clearedAtMs, 1700000100000);
+      assert.equal(
+        f4b.entry.progress?.text,
+        "First prompt after historical clear",
+        "MOB-4(b): historical cleared_at_ms on fresh mount must preserve newer optimistic progress",
+      );
+      assert(f4b.root.textContent.includes("First prompt after historical clear"));
+      f4b.dispose();
+
       // MOB-7: chat_stale push requests latest:true offset:0 (not old offset).
       const stalePolls = [];
       const f7 = fixture({
@@ -7701,15 +7794,17 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(staleReq.offset, 0, "MOB-7: chat_stale must request offset:0");
       f7.dispose();
 
-      // MOB-11: startup_stall / turn_error / last_error render in statusLine; custom profile_id accepts canonical chat_composer.
+      // MOB-11: startup_stall formatted with i18n template, turn_error / last_error render in statusLine;
+      // synthetic custom-profile bot session (no profile_id) accepts canonical chat_composer.
       const f11 = fixture({
+        lang: "en",
         session: {
           id: 7,
           agent: "my-claude-wrapper",
-          profile_id: "my-claude-wrapper",
           state: "Done",
           cwd: "/work",
           last_error: "Bot startup failed: missing API key",
+          _synthetic: true,
         },
         capabilities: { chat_tail: true, chat_composer: true, composer_models: true },
         handler: async (req) => {
@@ -7729,32 +7824,52 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(
         f11.entry.composerStatus?.model_label,
         "Opus 4.6",
-        "MOB-11: custom profile_id accepts canonical claude chat_composer payload",
+        "MOB-11: synthetic custom-profile agent accepts canonical claude chat_composer payload",
       );
       f11.state.sessions.get(7).last_error = null;
-      f11.state.sessions.get(7).startup_stall = "Waiting for CLI ready";
+      f11.state.sessions.get(7).startup_stall = "nvm";
       f11.update();
       assert.equal(stLine.hidden, false, "MOB-11: startup_stall keeps statusLine visible");
-      assert(stLine.textContent.includes("Waiting for CLI ready"));
+      assert(
+        stLine.textContent.includes("The agent has not started. A shell startup file is stuck at nvm."),
+        "MOB-11: startup_stall must be formatted with full localized message",
+      );
       f11.dispose();
 
-      // MOB-13: 80ms post-compositionend Enter guard blocks premature Safari WebKit submit; submit works after window.
+      // MOB-13: 80ms post-compositionend Enter guard blocks premature Safari WebKit submit AND suggestion select;
+      // submit works cleanly after 80ms window.
       let fakeNow = 10000;
       const FakeDate = class extends Date {
         static now() { return fakeNow; }
       };
       const f13 = fixture({
         Date: FakeDate,
-        capabilities: { chat_tail: true },
+        capabilities: { chat_tail: true, command_catalog: true },
         handler: async (req) => {
           if (req.action === "chat_poll") {
             return { generation: "g-mob13", agent: "claude", bound: true, page_start: 0, next_offset: 10, items: [] };
+          }
+          if (req.action === "command_catalog") {
+            return { items: [{ text: "/help", name: "help", description: "Help" }] };
           }
           return { sent: true };
         },
       });
       await flush();
       const inp13 = f13.find("chat-input");
+      // First verify Enter within 80ms of compositionend does NOT prematurely select an open suggestion.
+      inp13.dispatchEvent(new Event("compositionstart"));
+      inp13.value = "/";
+      inp13.selectionStart = inp13.selectionEnd = 1;
+      fakeNow = 10010;
+      inp13.dispatchEvent(new Event("compositionend"));
+      await flush();
+      assert.equal(f13.find("chat-composer-suggestions").hidden, false);
+      fakeNow = 10030;
+      const sugEnter = key(f13, "Enter");
+      assert.equal(sugEnter.defaultPrevented, false, "MOB-13: Enter within 80ms of compositionend must not prematurely select suggestion");
+      assert.equal(inp13.value, "/");
+      // Now verify form submit guard within 80ms vs after 80ms.
       inp13.dispatchEvent(new Event("compositionstart"));
       inp13.value = "안녕하세요";
       inp13.dispatchEvent(new Event("input"));

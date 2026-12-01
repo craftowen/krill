@@ -1508,7 +1508,14 @@ input.value
 : drafts.delete(sessionId);
 saveDrafts();
 }
-input.addEventListener("input", () => {
+input.addEventListener("input", (event) => {
+if (
+!composing &&
+!event?.isComposing &&
+event?.inputType !== "insertCompositionText"
+) {
+compositionEndedAt = 0;
+}
 entry.draftVersion = (entry.draftVersion || 0) + 1;
 input.value
 ? drafts.set(sessionId, input.value)
@@ -1848,10 +1855,10 @@ if (observed === cur) return true;
 const normObs = normScopeAgent(observed),
 normCur = normScopeAgent(cur);
 if (normObs && normObs === normCur) return true;
-const prof = state.sessions?.get(sessionId)?.profile_id;
+const custom = state.sessions?.get(sessionId)?.profile_id || normCur;
 if (
-prof &&
-!CANONICAL_AGENTS.has(normScopeAgent(prof)) &&
+custom &&
+!CANONICAL_AGENTS.has(normScopeAgent(custom)) &&
 CANONICAL_AGENTS.has(normObs)
 ) {
 return true;
@@ -2335,6 +2342,8 @@ if (picker?.kind !== "models") suggest();
 });
 input.addEventListener("keydown", (event) => {
 if (composing || event.isComposing || event.keyCode === 229) return;
+if (event.key === "Enter" && Date.now() - compositionEndedAt < 80) return;
+if (event.key !== "Enter") compositionEndedAt = 0;
 if (!suggestions.hidden) {
 if (event.key === "Escape") {
 event.preventDefault();
@@ -2367,7 +2376,6 @@ return;
 }
 }
 if (event.key === "Enter") {
-if (Date.now() - compositionEndedAt < 80) return;
 const modSubmit = Boolean(event.metaKey || event.ctrlKey),
 plainEnter = !event.shiftKey && !event.altKey && !modSubmit,
 desktopPointer =
@@ -5501,8 +5509,13 @@ item.text === progress.text,
 )
 )
 progress.confirmed = true;
-const sessionErr =
-sess?.turn_error || sess?.last_error || sess?.startup_stall || "";
+const stallMsg = sess?.startup_stall
+? t(
+"The agent has not started. A shell startup file is stuck at {0}.",
+sess.startup_stall,
+)
+: "";
+const sessionErr = sess?.turn_error || sess?.last_error || stallMsg;
 let status = sess?.state || "Unknown",
 message = sess?.lines?.at(-1) || "";
 if (state.connection?.phase !== "ready") {
@@ -5931,7 +5944,26 @@ incoming.some(
 syncChatSubscription();
 }
 function applyCrossClientClear(clearedAtMs) {
+const adoptHistorical =
+!entry.initialized &&
+!entry.items.length &&
+entry.clearedAtMs === undefined;
+const keepProgress = Boolean(
+entry.progress &&
+(adoptHistorical ||
+(typeof entry.progress.at === "number" &&
+entry.progress.at > clearedAtMs)),
+);
 entry.clearedAtMs = clearedAtMs;
+if (adoptHistorical) {
+entry.loaded = true;
+entry.latestRecovery = false;
+pollStatus.hidden = true;
+renderItems();
+updateStatus();
+syncChatSubscription();
+return;
+}
 entry.clearEpoch = (entry.clearEpoch || 0) + 1;
 earlierEpoch++;
 earlierQueued = false;
@@ -5948,7 +5980,7 @@ entry.generation = "";
 entry.initialized = false;
 entry.loaded = true;
 entry.latestRecovery = false;
-entry.progress = null;
+if (!keepProgress) entry.progress = null;
 subscribed = false;
 subscribedOffset = null;
 subscribedConn = null;
@@ -6023,9 +6055,9 @@ earlierPending ||
 state.connection?.phase !== "ready"
 )
 return;
-const epoch = earlierEpoch,
-clearEpoch = entry.clearEpoch || 0,
-prefetch = !visible,
+let epoch = earlierEpoch,
+clearEpoch = entry.clearEpoch || 0;
+const prefetch = !visible,
 owner = ctx.transport,
 linkEpoch = state.connection?.generation;
 const current = () =>
@@ -6063,6 +6095,8 @@ typeof res.cleared_at_ms === "number" &&
 res.cleared_at_ms > (entry.clearedAtMs || 0)
 ) {
 applyCrossClientClear(res.cleared_at_ms);
+epoch = earlierEpoch;
+clearEpoch = entry.clearEpoch || 0;
 start = 0;
 if (!res.bound && !(res.items || []).length) return;
 }
@@ -6110,6 +6144,9 @@ typeof res.cleared_at_ms === "number" &&
 res.cleared_at_ms > (entry.clearedAtMs || 0)
 ) {
 applyCrossClientClear(res.cleared_at_ms);
+epoch = earlierEpoch;
+clearEpoch = entry.clearEpoch || 0;
+start = 0;
 if (!res.bound && !(res.items || []).length) return;
 }
 latest = true;

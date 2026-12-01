@@ -3512,7 +3512,7 @@ pages: [],
 live: null,
 progress: null,
 sending: false,
-disclosures: new Set(),
+disclosures: new Map(),
 mounts: 0,
 lastUsed: Date.now(),
 };
