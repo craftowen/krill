@@ -63,11 +63,16 @@ impl View {
         let sessions: Vec<_> = self
             .bot_sessions
             .iter()
-            .filter(|s| s.bot_id == bot.id && s.live)
+            .filter(|s| {
+                s.bot_id == bot.id
+                    && s.live
+                    && krill_proto::bots::session_belongs_to_bot(bot.created_at_ms, s.created_at_ms)
+            })
             .collect();
         let home = sessions
             .iter()
-            .find(|s| s.link_id.is_none())
+            .filter(|s| super::rpc::is_home_chat_session(s))
+            .max_by_key(|s| (s.created_at_ms, s.session_id.0))
             .map(|s| s.session_id);
         for s in &sessions {
             let state = self.items.session_states.get(&s.session_id).copied();
@@ -132,9 +137,12 @@ impl View {
             .bot_access_requests
             .iter()
             .chain(self.all_access_requests.iter())
-            .filter(|r| r.bot_id == bot.id && r.status == BotAccessRequestStatus::Pending)
+            .filter(|r| r.bot_id == bot.id)
         {
             if !seen_tokens.insert(r.token.as_str()) {
+                continue;
+            }
+            if r.status != BotAccessRequestStatus::Pending {
                 continue;
             }
             let person = if r.sender_name.trim().is_empty() {
@@ -222,6 +230,7 @@ impl View {
                 hm::NEED_ACTION_FOR.format(&[("action", &need.action), ("title", &need.title)]),
             ))
             .tab_index(0)
+            .focus_visible(|d| d.border_1().border_color(p.ring))
             .relative()
             .min_w_0()
             .flex()

@@ -318,11 +318,15 @@ impl View {
         let sessions: Vec<&BotSessionSummary> = self
             .bot_sessions
             .iter()
-            .filter(|s| s.bot_id == bot.id)
+            .filter(|s| {
+                s.bot_id == bot.id
+                    && krill_proto::bots::session_belongs_to_bot(bot.created_at_ms, s.created_at_ms)
+            })
             .collect();
         let home = sessions
             .iter()
-            .find(|s| s.link_id.is_none())
+            .filter(|s| super::rpc::is_home_chat_session(s))
+            .max_by_key(|s| (s.live, s.created_at_ms, s.session_id.0))
             .map(|s| s.session_id);
         let made = item
             .events
@@ -372,18 +376,26 @@ impl View {
                         &filter.chat_scope,
                     )
                     && (!filter.needs_you_only
-                        || item.status == krill_proto::bots::BotItemStatus::NeedsYou)
+                        || (item.status == krill_proto::bots::BotItemStatus::NeedsYou
+                            && !super::home::is_snoozed(item, now)))
             });
-            return grouped(shown, |i| self.item_live(i), Some(5), now)
-                .iter()
-                .flat_map(|g| g.iter().map(|i| i.uid.clone()))
-                .collect();
+            return super::home::grouped_with_stale(
+                shown,
+                |i| self.item_live(i),
+                |i| self.settings_extras(&i.owner_bot_id).items_stale.days(),
+                now,
+            )
+            .iter()
+            .flat_map(|g| g.iter().map(|i| i.uid.clone()))
+            .collect();
         }
         let filter_on = self.items.needs_you_only;
         let selected_bot = self.selected_bot_id.as_ref();
         let shown = self.items.items.iter().filter(|i| {
             selected_bot.is_none_or(|id| &i.owner_bot_id == id)
-                && (!filter_on || i.status == krill_proto::bots::BotItemStatus::NeedsYou)
+                && (!filter_on
+                    || (i.status == krill_proto::bots::BotItemStatus::NeedsYou
+                        && !super::home::is_snoozed(i, now)))
         });
         let stale_days = self.selected_bot_id.as_ref().map_or_else(
             || krill_proto::bots::BotItemsStale::default().days(),
@@ -506,6 +518,10 @@ impl View {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        // Let open Waiting / Snooze modal dialogs handle Escape and navigation keys first.
+        if self.items.cancel_ask.is_some() || self.items.snooze_pick.is_some() {
+            return;
+        }
         let k = &ev.keystroke;
         let m = k.modifiers;
         let step = m.alt && m.platform && !m.shift && !m.control;
@@ -697,6 +713,11 @@ impl View {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(IconName::Square).size(px(10.)))
+                                    .disabled(
+                                        stop_sid.is_some_and(|s| {
+                                            self.items.stopping_sessions.contains(&s)
+                                        }),
+                                    )
                                     .tooltip(hm::STOP.get())
                                     .accessibility_label(SharedString::from(
                                         hm::STOP_NAMED.format(&[("name", &title)]),
@@ -861,20 +882,27 @@ impl View {
         sid: SessionId,
         cx: &mut Context<Self>,
     ) {
+        if !self.items.stopping_sessions.insert(sid) {
+            return;
+        }
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let host_name = self.refusal_host_name();
         self.error = None;
         self.notice = None;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    call_checked(
+                    super::rpc::call_checked_on(
                         &rpc,
                         &BotRpcRequest::StopBotSession {
                             bot_id,
                             session_id: sid,
                         },
+                        host_name.as_deref(),
                     )?;
                     let sessions = match call_checked(
                         &rpc,
@@ -887,9 +915,10 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.host != req_host {
+                if this.host_gen != origin_host_gen || this.host != req_host {
                     return;
                 }
+                this.items.stopping_sessions.remove(&sid);
                 match res {
                     Ok(Some(list)) => {
                         this.bot_sessions = list;
@@ -948,6 +977,8 @@ impl View {
                                 move || format!("bot-item-change-{key}")
                             })
                             .role(gpui::Role::Button)
+                            .tab_index(0)
+                            .focus_visible(|d| d.border_1().border_color(p.ring))
                             .aria_expanded(open)
                             .flex()
                             .items_center()
@@ -2348,15 +2379,15 @@ mod tests {
         assert!(vcx.debug_bounds("bot-item-comment-dictate").is_none());
         assert!(vcx.debug_bounds("bot-item-comment-send").is_some());
 
-        // Connectors tab shows Webhooks card with Copy URL (#47479).
+        // Fabricated `hooks.krill.local` webhooks card is removed (`BOTS-14`).
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.show_in_panel(&bot_id, super::super::DetailTab::Connectors, cx);
             });
         });
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("bot-webhooks-card").is_some());
-        assert!(vcx.debug_bounds("bot-webhook-copy-0").is_some());
+        assert!(vcx.debug_bounds("bot-webhooks-card").is_none());
+        assert!(vcx.debug_bounds("bot-webhook-copy-0").is_none());
     }
 
     #[test]

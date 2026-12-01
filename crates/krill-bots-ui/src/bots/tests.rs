@@ -1803,8 +1803,13 @@ fn new_bot_dialog_lists_the_agents_own_models_and_launches_the_pick(cx: &mut Tes
     vcx.update(|window, cx| {
         dialog.update(cx, |d, cx| {
             d.set_name_for_test("Agy Bot", window, cx);
+            // Bare/default model accepts effort, whereas effort-suffixed agy models reject
+            // duplicate separate effort (`BOTS-23`).
+            d.set_effort(Some("high".to_owned()), cx);
+            assert_eq!(d.setup().effort.as_deref(), Some("high"));
             d.set_model(Some("gemini-4-neon-high".to_owned()), cx);
             d.set_effort(Some("high".to_owned()), cx);
+            assert_eq!(d.setup().effort, None);
             d.set_permission(Some(Permission::Yolo), cx);
             d.submit(cx);
         });
@@ -1816,7 +1821,7 @@ fn new_bot_dialog_lists_the_agents_own_models_and_launches_the_pick(cx: &mut Tes
         BotRpcRequest::CreateBotV2(p)
             if p.base.agent_id == "agy"
                 && p.base.model.as_deref() == Some("gemini-4-neon-high")
-                && p.base.effort.as_deref() == Some("high")
+                && p.base.effort.is_none()
                 && p.base.permission_mode == Some(Permission::Yolo)
     )));
 }
@@ -2704,7 +2709,8 @@ fn import_dialog_supports_picture_picker_runs_on_copy_update_and_filter_threshol
         super::import_dialog::ImportView::Pick
     );
 
-    // Back in Pick, submit creates an imported copy via ImportExternalBotCopy.
+    // Back in Pick (still filtered to "Agent 11"), submit creates an imported copy of the visible
+    // filtered candidate `/tmp/external-bot-11` rather than the hidden `/tmp/external-bot-1` (`BOTS-5`).
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.import_dialog.typed = Some("Scout Two".to_owned());
@@ -2716,7 +2722,7 @@ fn import_dialog_supports_picture_picker_runs_on_copy_update_and_filter_threshol
     assert!(reqs.iter().any(|r| matches!(
         r,
         BotRpcRequest::ImportExternalBotCopy { path, params, .. }
-            if path == "/tmp/external-bot-1"
+            if path == "/tmp/external-bot-11"
                 && params.base.name == "Scout Two"
                 && params.avatar_color.as_deref() == Some("#1f2126")
     )));
@@ -4595,4 +4601,421 @@ fn modified_enter_does_not_submit_inline_rename_or_bot_dialogs(cx: &mut TestAppC
     });
     tpl_vcx.run_until_parked();
     assert!(!picked_tpl.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[gpui::test]
+fn bots_1_reconcile_runtime_and_block_uninstalled_submit(cx: &mut TestAppContext) {
+    use super::new_bot::{HostChoice, NewBot};
+    use crate::hosts::HostId;
+
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let rpc = make_mock_rpc(state.clone());
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        // Start with detection still pending (`None`), so NewBot initially picks default `claude`.
+        cx.set_global(crate::accounts::installed::InstalledAgents(None));
+    });
+    let (dialog, vcx) = cx.add_window_view(|window, cx| {
+        NewBot::new(
+            vec![HostChoice {
+                id: HostId::Local,
+                label: "Local".into(),
+                rpc,
+            }],
+            Vec::new(),
+            None,
+            window,
+            cx,
+        )
+    });
+    vcx.run_until_parked();
+
+    // Detection finishes asynchronously reporting ONLY `codex` -> must auto-switch & submit `codex`.
+    vcx.update(|_, cx| {
+        let mut only_codex = std::collections::BTreeSet::new();
+        only_codex.insert("codex".to_owned());
+        cx.set_global(crate::accounts::installed::InstalledAgents(Some(
+            only_codex,
+        )));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert_eq!(dialog.read(cx).setup().runtime, "codex");
+        dialog.update(cx, |d, cx| {
+            d.set_name_for_test("Codex Bot", window, cx);
+            d.submit(cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, BotRpcRequest::CreateBotV2(p) if p.base.agent_id == "codex")),
+        "async InstalledAgents update must reconcile NewBot to codex and submit agent_id=codex (BOTS-1)"
+    );
+
+    // When zero local runtimes are installed, submitting must be blocked with zero CreateBotV2 RPCs.
+    state.lock().unwrap().requests.clear();
+    let rpc2 = make_mock_rpc(state.clone());
+    let (blocked_dialog, blocked_vcx) = cx.add_window_view(|window, cx| {
+        cx.set_global(crate::accounts::installed::InstalledAgents(Some(
+            std::collections::BTreeSet::new(),
+        )));
+        NewBot::new(
+            vec![HostChoice {
+                id: HostId::Local,
+                label: "Local".into(),
+                rpc: rpc2,
+            }],
+            Vec::new(),
+            None,
+            window,
+            cx,
+        )
+    });
+    blocked_vcx.update(|window, cx| {
+        blocked_dialog.update(cx, |d, cx| {
+            d.set_name_for_test("Blocked Bot", window, cx);
+            d.submit(cx);
+        });
+    });
+    blocked_vcx.run_until_parked();
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, BotRpcRequest::CreateBotV2(_))),
+        "uninstalled local runtime must block CreateBotV2 submission (BOTS-1)"
+    );
+}
+
+#[gpui::test]
+fn bots_2_show_in_panel_during_loading_retriggers_reload(cx: &mut TestAppContext) {
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "Existing"));
+    let state = Arc::new(Mutex::new(mock));
+    let (view, vcx) = open_view(cx, state);
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.loading = true;
+            v.reload_needed = false;
+        });
+    });
+
+    let new_id = BotId::new("bot-new").unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let switched = v.show_in_panel(&new_id, DetailTab::Items, cx);
+            assert!(switched);
+            assert!(
+                v.reload_needed,
+                "show_in_panel for an unseen bot while loading must mark reload_needed (BOTS-2)"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn bots_3_import_dialog_repeated_renders_emit_zero_name_input_notifications(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut mock = MockState::default();
+    mock.candidates.push(ExternalBotCandidate {
+        app: ExternalBotSourceApp::OpenClaw,
+        agent: "claude".to_owned(),
+        name: "Scout".to_owned(),
+        path: "/tmp/external-scout".to_owned(),
+        soul_preview: Some("Helps with triage".to_owned()),
+    });
+    let state = Arc::new(Mutex::new(mock));
+    let (view, vcx) = open_view(cx, state);
+
+    vcx.update(|_, cx| view.update(cx, View::open_import));
+    vcx.run_until_parked();
+
+    let notifies = Arc::new(AtomicUsize::new(0));
+    let notifies_c = notifies.clone();
+    vcx.update(|_, cx| {
+        let name_inp = view
+            .read(cx)
+            .import_dialog
+            .name_input
+            .clone()
+            .expect("import name_input initialized");
+        cx.observe(&name_inp, move |_, _| {
+            notifies_c.fetch_add(1, Ordering::AcqRel);
+        })
+        .detach();
+    });
+
+    // Repeated renders with unchanged placeholder must emit zero redundant `name_input` notifies.
+    for _ in 0..5 {
+        vcx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        notifies.load(Ordering::Acquire),
+        0,
+        "sync_import_name must not notify name_input when placeholder is unchanged (BOTS-3)"
+    );
+}
+
+#[gpui::test]
+fn bots_4_and_23_korean_template_identity_long_template_edit_and_model_effort_alignment(
+    cx: &mut TestAppContext,
+) {
+    use super::new_bot::{HostChoice, NewBot};
+    use crate::hosts::HostId;
+    use crate::i18n::Language;
+
+    // BOTS-23: effort_options_for_model aligns protocol validation (Claude excludes xhigh),
+    // per-model caps (Haiku & GPT-5.4 Mini cap at high), and agy suffix handling.
+    let claude_opus = super::rpc::effort_options_for_model("claude", Some("opus"));
+    assert_eq!(claude_opus, vec!["", "low", "medium", "high", "max"]);
+    assert!(!claude_opus.contains(&"xhigh"));
+    let claude_haiku = super::rpc::effort_options_for_model("claude", Some("haiku"));
+    assert_eq!(claude_haiku, vec!["", "low", "medium", "high"]);
+    let codex_mini = super::rpc::effort_options_for_model("codex", Some("gpt-5.4-mini"));
+    assert_eq!(codex_mini, vec!["", "low", "medium", "high"]);
+    assert!(super::rpc::effort_options_for_model("agy", Some("gemini-4-neon")).len() > 1);
+    assert_eq!(
+        super::rpc::effort_options_for_model("agy", Some("gemini-4-neon-high")),
+        vec![""]
+    );
+    assert_eq!(
+        super::rpc::effort_options_for_model("agy", Some("gemini-3.8-flash-low")),
+        vec![""]
+    );
+
+    let prev = crate::i18n::language();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        crate::i18n::set_language(Language::Ko, cx);
+    });
+    // BOTS-4 (KO): localized_proposal_identity produces no English Watches/Reports prefixes.
+    for tpl in krill_proto::bots::BUILTIN_BOT_TEMPLATES {
+        let desc = super::templates::localized_template_description(tpl);
+        let identity = super::templates::localized_proposal_identity(
+            Some("GitHub PR"),
+            Some(desc),
+            Some("Slack"),
+        );
+        assert!(
+            !identity.starts_with("Watches "),
+            "Korean template identity must not start with English 'Watches ': {identity}"
+        );
+        assert!(
+            !identity.contains("Reports "),
+            "Korean template identity must not embed English 'Reports ': {identity}"
+        );
+    }
+
+    // BOTS-4 (EN): editing a >200-char prefilled template (e.g. pr-review) keeps
+    // `!identity_too_long()` and stays submittable.
+    cx.update(|cx| crate::i18n::set_language(Language::En, cx));
+    let long_tpl = krill_proto::bots::BUILTIN_BOT_TEMPLATES
+        .iter()
+        .find(|t| {
+            let prop = krill_proto::bots::template_proposal(t);
+            let identity = krill_proto::bots::proposal_identity(
+                prop.watches.as_deref(),
+                prop.does.as_deref(),
+                prop.reports.as_deref(),
+            );
+            identity.chars().count() > 200
+        })
+        .expect("at least one builtin EN template exceeds 200 chars");
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let rpc = make_mock_rpc(state.clone());
+    let (dialog, vcx) = cx.add_window_view(|window, cx| {
+        NewBot::new(
+            vec![HostChoice {
+                id: HostId::Remote("iroh:studio".into()),
+                label: "Studio".into(),
+                rpc,
+            }],
+            Vec::new(),
+            Some(long_tpl),
+            window,
+            cx,
+        )
+    });
+    vcx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            let cur = d.purpose_for_test(cx);
+            assert!(cur.chars().count() > 200);
+            d.set_purpose(format!("{cur} Extra note."), window, cx);
+            assert!(
+                !d.identity_too_long(cx),
+                "editing a >200-char prefilled template must remain within identity_max_chars (BOTS-4)"
+            );
+            d.submit(cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, BotRpcRequest::CreateBotV2(_))),
+        "edited >200-char template must submit cleanly (BOTS-4)"
+    );
+    cx.update(|cx| crate::i18n::set_language(prev, cx));
+}
+
+#[gpui::test]
+fn bots_19_initial_panel_open_fetches_items_and_upcoming_once(cx: &mut TestAppContext) {
+    let mut mock = MockState::default();
+    let bot = sample_bot("bot-1", "Ops");
+    let bot_id = bot.id.clone();
+    mock.bots.push(bot);
+    let state = Arc::new(Mutex::new(mock));
+    let rpc = make_mock_rpc(state.clone());
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&bot_id, DetailTab::Items, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let reqs = state.lock().unwrap().requests.clone();
+    let bot_items_calls = reqs
+        .iter()
+        .filter(|r| matches!(r, BotRpcRequest::ListItems { bot_id: Some(id), .. } if id == &bot_id))
+        .count();
+    let upcoming_calls = reqs
+        .iter()
+        .filter(|r| matches!(r, BotRpcRequest::GetBotUpcoming { bot_id: id } if id == &bot_id))
+        .count();
+    assert_eq!(
+        bot_items_calls, 1,
+        "initial panel open must fetch per-bot ListItems exactly once, not twice (BOTS-19)"
+    );
+    assert_eq!(
+        upcoming_calls, 1,
+        "initial panel open must fetch GetBotUpcoming exactly once, not twice (BOTS-19)"
+    );
+}
+
+#[gpui::test]
+fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppContext) {
+    let mut mock = MockState::default();
+    let bot = BotConfig::new(BotId::new("bot-1").unwrap(), "Ops", "claude", 5_000).unwrap();
+    let bot_id = bot.id.clone();
+    mock.bots.push(bot);
+    // 1. Dead session -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(1),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 100,
+        live: false,
+        working: false,
+        label: "Ops".to_owned(),
+        created_at_ms: 9_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
+    });
+    // 2. Worker / linked session -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(2),
+        bot_id: bot_id.clone(),
+        link_id: Some("item-1".to_owned()),
+        pid: 101,
+        live: true,
+        working: true,
+        label: "Ops worker".to_owned(),
+        created_at_ms: 9_500,
+        kind: krill_proto::bots::BotSessionKind::Schedule,
+        last_error: None,
+    });
+    // 3. Group session (typed Group kind and/or legacy "(group:" label) -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(3),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 102,
+        live: true,
+        working: false,
+        label: "Ops (group: design-room)".to_owned(),
+        created_at_ms: 9_800,
+        kind: krill_proto::bots::BotSessionKind::Group,
+        last_error: None,
+    });
+    // 3b. Secondary chat session (typed Chat kind) -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(30),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 105,
+        live: true,
+        working: false,
+        label: "Ops".to_owned(),
+        created_at_ms: 9_900,
+        kind: krill_proto::bots::BotSessionKind::Chat,
+        last_error: None,
+    });
+    // 4. Stale pre-creation session (created_at_ms < bot.created_at_ms) -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(4),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 103,
+        live: true,
+        working: false,
+        label: "Ops".to_owned(),
+        created_at_ms: 1_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
+    });
+    // 5. Real live Home Chat session -> MUST select!
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(42),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 104,
+        live: true,
+        working: false,
+        label: "Ops".to_owned(),
+        created_at_ms: 6_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
+    });
+
+    let state = Arc::new(Mutex::new(mock));
+    let (view, vcx) = open_view(cx, state);
+    let opened: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
+    let opened_c = opened.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &OpenSession, _| {
+            *opened_c.lock().unwrap() = Some(ev.session_id);
+        })
+        .detach();
+        view.update(cx, |v, cx| {
+            v.start_bot_chat(bot_id.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        *opened.lock().unwrap(),
+        Some(SessionId(42)),
+        "start_bot_chat must pick only live non-group non-linked current-generation Home Chat (BOTS-21)"
+    );
 }

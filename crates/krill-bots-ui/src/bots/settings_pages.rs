@@ -15,8 +15,8 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
 use krill_proto::agent::Permission;
 use krill_proto::bots::{
-    BotAgentModels, BotConfig, BotMember, BotRpcRequest, BotRpcResponse, ExternalSource,
-    LookAroundEvery, TidyEvery, UpdateBotParams,
+    BotConfig, BotMember, BotRpcRequest, BotRpcResponse, ExternalSource, LookAroundEvery,
+    TidyEvery, UpdateBotParams,
 };
 
 use crate::i18n::catalog::bots as text;
@@ -25,7 +25,7 @@ use crate::ui;
 
 use super::View;
 use super::rpc::{
-    BOT_RUNTIMES, call_checked, effort_label, effort_options_for_runtime, runtime_display_label,
+    BOT_RUNTIMES, call_checked, effort_label, effort_options_for_model, runtime_display_label,
     runtime_models,
 };
 use super::settings_root::{
@@ -317,6 +317,8 @@ impl View {
             if is_agy {
                 // `krilld` folds `agy` launch models into `(family, effort)` while
                 // `ListAgentModels` returns flat `<family>-<effort>` level IDs (`BOT-23`).
+                // Only match a suffixed choice when an explicit effort matches — never adopt
+                // an arbitrary `<family>-<effort>` level when `effort` is None (`BOTS-23`).
                 if let Some(eff) = current_effort.as_deref()
                     && let Some(by_pair) = choices.iter().find(|m| {
                         let (fam, lvl) = krill_proto::agent::strip_agy_effort_suffix(&m.id);
@@ -324,12 +326,6 @@ impl View {
                     })
                 {
                     return Some(by_pair.id.clone());
-                }
-                if let Some(by_fam) = choices
-                    .iter()
-                    .find(|m| krill_proto::agent::strip_agy_effort_suffix(&m.id).0 == id)
-                {
-                    return Some(by_fam.id.clone());
                 }
             }
             None
@@ -344,6 +340,8 @@ impl View {
                     .map_or_else(|| id.to_owned(), |m| m.label.clone())
             },
         );
+        let effort_options = effort_options_for_model(runtime_canon, current.as_deref());
+        let supports_effort = effort_options.len() > 1;
         let this = cx.weak_entity();
         let bot_id_model = bot.id.clone();
         let model_button = Button::new("bot-settings-agent-model")
@@ -362,16 +360,17 @@ impl View {
                         this.update(cx, |v, cx| {
                             let Some(params) =
                                 v.bots.iter().find(|b| b.id == bot_id).map(|current| {
-                                    // Antigravity launch model IDs encode effort (e.g. `gemini-4-neon-high`);
-                                    // clear any separate effort override so they stay consistent.
-                                    let clear_effort =
-                                        krill_proto::agent::canonical_id(&current.agent_id)
-                                            == "agy"
-                                            && choice.as_deref().is_some_and(|m| {
-                                                krill_proto::agent::strip_agy_effort_suffix(m)
-                                                    .1
-                                                    .is_some()
-                                            });
+                                    // Clear any separate effort override that is unsupported for
+                                    // the newly selected model (including suffixed `agy` models).
+                                    let canon = krill_proto::agent::canonical_id(&current.agent_id);
+                                    let valid_efforts =
+                                        effort_options_for_model(canon, choice.as_deref());
+                                    let clear_effort = current
+                                        .effort
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|e| !e.is_empty())
+                                        .is_some_and(|e| !valid_efforts.contains(&e));
                                     UpdateBotParams {
                                         model: choice.clone().map_or(
                                             krill_proto::bots::FieldPatch::Clear,
@@ -409,8 +408,6 @@ impl View {
                 }
                 menu
             });
-        let effort_options = effort_options_for_runtime(runtime_canon);
-        let supports_effort = effort_options.len() > 1;
         let effort = bot.effort.clone().unwrap_or_default();
         let bot_id_effort = bot.id.clone();
         let ent = cx.entity();
@@ -528,12 +525,18 @@ impl View {
     /// The agent's own model list, as the chat composer and New bot show it.
     pub(super) fn ensure_agent_models(&mut self, agent_id: &str, cx: &mut Context<Self>) {
         let canon = krill_proto::agent::canonical_id(agent_id);
+        let now = super::now_unix_ms();
         if self
             .settings
             .agent_models
             .as_ref()
             .is_some_and(|(a, _)| krill_proto::agent::canonical_id(a) == canon)
             || self.settings.models_loading_for.as_deref() == Some(canon)
+            || self
+                .settings
+                .models_retry_after
+                .get(canon)
+                .is_some_and(|&until| now < until)
         {
             return;
         }
@@ -557,11 +560,18 @@ impl View {
                 }
                 this.settings.models_loading_for = None;
                 this.settings.models_task = None;
-                let found = match reply {
-                    Ok(BotRpcResponse::AgentModels(models)) => models,
-                    _ => BotAgentModels::default(),
-                };
-                this.settings.agent_models = Some((agent, found));
+                match reply {
+                    Ok(BotRpcResponse::AgentModels(models)) => {
+                        this.settings.models_retry_after.remove(&agent);
+                        this.settings.agent_models = Some((agent, models));
+                    }
+                    _ => {
+                        // Back off briefly instead of permanently caching an empty list on transient errors.
+                        this.settings
+                            .models_retry_after
+                            .insert(agent, super::now_unix_ms().saturating_add(10_000));
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -861,7 +871,7 @@ impl View {
                 .into_iter()
                 .map(|e| (e, look_around_every_label(e).into()))
                 .collect(),
-            |b| b.small().w(px(256.)),
+            |b| b.small().w_full().max_w(px(256.)),
             move |every, _, cx| {
                 ent.update(cx, |this, cx| {
                     this.update_settings_extras(
@@ -1089,7 +1099,7 @@ impl View {
                     .into_iter()
                     .map(|e| (e, tidy_every_label(e).into()))
                     .collect(),
-                |b| b.small().w(px(256.)),
+                |b| b.small().w_full().max_w(px(256.)),
                 move |every, _, cx| {
                     ent.update(cx, |this, cx| {
                         this.update_settings_extras(
@@ -1376,9 +1386,43 @@ impl View {
     ) -> gpui::Stateful<gpui::Div> {
         self.ensure_connector_inputs(bot, window, cx);
         let mut screen = Self::settings_screen("bot-settings-who-can-ask-page");
-        if self.connectors.bot_access_requests.iter().any(|r| {
+        let has_pending = self.connectors.bot_access_requests.iter().any(|r| {
             r.bot_id == bot.id && r.status == krill_proto::bots::BotAccessRequestStatus::Pending
-        }) {
+        });
+        let refresh_bot = bot.id.clone();
+        screen = screen.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.muted_foreground)
+                        .when(!has_pending, |d| d.child(text::ACCESS_REQUESTS_EMPTY.get())),
+                )
+                .child(
+                    ui::ghost(
+                        "bot-who-can-ask-refresh",
+                        crate::i18n::catalog::bot_home::CONN_GITHUB_REFRESH.get(),
+                    )
+                    .debug_selector(|| "bot-who-can-ask-refresh".into())
+                    .xsmall()
+                    .disabled(self.connectors.busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_selected_bot_detail_scope(
+                            refresh_bot.clone(),
+                            super::DETAIL_SCOPE_CONNECTORS,
+                            cx,
+                        );
+                    })),
+                ),
+        );
+        if has_pending {
             screen = screen.child(self.render_access_requests_card(&bot.id, p, cx));
         }
         // One list per place people reach the bot: each Slack workspace, Telegram, Discord….
@@ -1874,7 +1918,7 @@ impl View {
                     .small()
                     .disabled(self.busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.export_bot_zip(export_bot.clone(), cx);
+                        this.export_bot_zip_with_options(export_bot.clone(), false, cx);
                     })),
             ),
         ];
@@ -1884,7 +1928,9 @@ impl View {
                 Some(ui::icons::DOWNLOAD_SVG),
                 text::SV_IMPORT_FILE.get(),
             )
-            .opens(Open::run(|this, _, cx| this.import_bot_zip_from_dialog(cx))),
+            .opens(Open::run(|this, _, cx| {
+                this.import_bot_zip_from_dialog_with_overrides(false, cx);
+            })),
             Row::new(
                 "bot-sharing-import-external",
                 Some(ui::icons::FOLDER_PLUS_SVG),

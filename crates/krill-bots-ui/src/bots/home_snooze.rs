@@ -235,14 +235,19 @@ impl View {
         self.items.busy = true;
         self.error = None;
         self.notice = None;
-        self.items.selected.clear();
         self.item_task = Some(cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move {
                     params
                         .into_iter()
-                        .map(|p| call_checked(&rpc, &BotRpcRequest::UpdateItem(Box::new(p))))
+                        .map(|p| {
+                            let uid = p.item_id.clone();
+                            (
+                                uid,
+                                call_checked(&rpc, &BotRpcRequest::UpdateItem(Box::new(p))),
+                            )
+                        })
                         .collect::<Vec<_>>()
                 })
                 .await;
@@ -251,17 +256,24 @@ impl View {
                     return;
                 }
                 this.items.busy = false;
-                for res in results {
+                let mut errors = Vec::new();
+                for (uid, res) in results {
                     match res {
                         Ok(BotRpcResponse::Item(updated)) => {
                             let owner_id = updated.owner_bot_id.clone();
+                            this.items.selected.remove(&uid);
                             this.upsert_item(*updated, &owner_id);
                         }
                         Ok(BotRpcResponse::Error(err)) | Err(err) => {
-                            this.error = Some(SharedString::from(err));
+                            errors.push(err);
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            errors.push(super::rpc::unexpected_response_error());
+                        }
                     }
+                }
+                if !errors.is_empty() {
+                    this.error = Some(SharedString::from(super::join_errors(&errors)));
                 }
                 this.emit_badge(cx);
                 cx.notify();
@@ -287,7 +299,7 @@ impl View {
         self.update_items_batch(bot_id, params, cx);
     }
 
-    /// Marks these items with `status` (clearing any `waiting:` note when moving off Waiting).
+    /// Marks these items with `status` (clearing any legacy `waiting:` `close_note` when moving off Waiting).
     pub(super) fn set_items_status(
         &mut self,
         bot_id: BotId,
@@ -298,14 +310,18 @@ impl View {
         let params = uids
             .iter()
             .map(|uid| {
-                let was_waiting = self
+                let has_legacy_waiting_note = self
                     .items
                     .items
                     .iter()
                     .find(|i| &i.uid == uid)
-                    .is_some_and(|i| super::home::waiting_note(i).is_some());
+                    .is_some_and(|i| {
+                        i.close_note
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with(super::home::WAITING_NOTE_PREFIX))
+                    });
                 let mut p = item_params(uid, Some(status), FieldPatch::Unchanged);
-                if was_waiting {
+                if has_legacy_waiting_note {
                     p.close_note = Some(String::new());
                 }
                 p
@@ -431,12 +447,17 @@ impl View {
                 )
                 .into_any_element()
         };
+        let viewport = window.viewport_size();
+        let dialog_w = px(340.).min((viewport.width - px(32.)).max(px(0.)));
+        let dialog_max_h = (viewport.height - px(32.)).max(px(0.));
         let dialog = div()
             .id("bot-snooze-pick")
             .debug_selector(|| "bot-snooze-pick".into())
             .role(gpui::Role::Dialog)
             .aria_label(hm::SNOOZE_UNTIL.get())
-            .w(px(340.))
+            .w(dialog_w)
+            .max_h(dialog_max_h)
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_4()
@@ -449,6 +470,27 @@ impl View {
             .font_family(ui::FONT_UI)
             .shadow_lg()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.modifiers.modified() {
+                    return;
+                }
+                let delta = match ev.keystroke.key.as_str() {
+                    "left" => -1,
+                    "right" => 1,
+                    "up" => -7,
+                    "down" => 7,
+                    _ => return,
+                };
+                if let Some(pick) = this.items.snooze_pick.as_mut()
+                    && pick.picking
+                {
+                    let (first, last) = day_range_local(now_unix_ms());
+                    pick.day = (pick.day + delta).clamp(first, last);
+                    pick.month_first = month_first(pick.day);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(header)
             .child(body);
         let backdrop = ui::modal_focus_scope(
@@ -675,10 +717,20 @@ impl View {
                         if this.items.busy {
                             return;
                         }
-                        if let Some(until) = until {
-                            this.items.snooze_pick = None;
-                            this.snooze_items(bot_id.clone(), &uids, Some(until), cx);
-                        }
+                        let Some(pick) = this.items.snooze_pick.as_ref() else {
+                            return;
+                        };
+                        let fresh_now = super::now_unix_ms();
+                        let (fresh_first, fresh_last) = day_range_local(fresh_now);
+                        let fresh_day = pick.day.clamp(fresh_first, fresh_last);
+                        let Some(fresh_slot) = slot_on_local(fresh_day, pick.minutes, fresh_now)
+                        else {
+                            cx.notify();
+                            return;
+                        };
+                        let fresh_until = at_local(fresh_day, fresh_slot);
+                        this.items.snooze_pick = None;
+                        this.snooze_items(bot_id.clone(), &uids, Some(fresh_until), cx);
                     })),
             );
         div()

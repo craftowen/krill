@@ -57,12 +57,16 @@ impl View {
                 }
             }
             self.select_bot(bot_id.clone(), cx);
-            // A bot newer than this view's list: fetch the list again (skip if a reload is already in flight).
+            // A bot newer than this view's list: fetch the list again (or queue a follow-up reload
+            // if a stale reload started before this bot was created).
             if self.selected_bot_id.as_ref() == Some(bot_id)
                 && !self.bots.iter().any(|b| &b.id == bot_id)
-                && !self.loading
             {
-                self.reload(cx);
+                if self.loading {
+                    self.reload_needed = true;
+                } else {
+                    self.reload(cx);
+                }
             }
             if tab == DetailTab::Items {
                 self.items.clear_seen_for(bot_id);

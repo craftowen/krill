@@ -20,10 +20,10 @@ use krill_proto::bots::BotAgentModel;
 #[cfg(test)]
 use krill_proto::bots::ExternalBotCandidate;
 use krill_proto::bots::{
-    BOT_PROPOSAL_PURPOSE_MAX, BotConfig, BotImportNudgeInfo, BotProposal, BotRpcRequest,
-    BotRpcResponse, BotSlug, BotTemplate, CreateBotParams, CreateBotV2Params, ExternalBotSourceApp,
-    bot_import_nudge, bot_slug_from_name, find_bot_skill, proposal_identity, proposal_soul,
-    template_proposal,
+    BOT_DESCRIPTION_MAX_BYTES, BOT_PROPOSAL_PURPOSE_MAX, BotConfig, BotImportNudgeInfo,
+    BotProposal, BotRpcRequest, BotRpcResponse, BotSlug, BotTemplate, CreateBotParams,
+    CreateBotV2Params, ExternalBotSourceApp, bot_import_nudge, bot_slug_from_name, find_bot_skill,
+    proposal_soul, template_proposal,
 };
 
 use super::avatar::{self, PictureError};
@@ -31,7 +31,7 @@ use super::pickers::{
     BotAgentSetup, PopoverTrigger, RunsOnVariant, available_runtimes, render_runs_on_picker,
 };
 use super::picture_picker::PictureState;
-use super::rpc::call_checked;
+use super::rpc::{call_checked, unexpected_response_error};
 use crate::hosts::HostId;
 use crate::i18n::catalog::bots as text;
 use crate::i18n::catalog::import_bot as itext;
@@ -203,7 +203,7 @@ impl NewBot {
 
         let prefilled_identity = proposal.as_ref().and_then(|p| {
             let _ = template?;
-            let id_text = proposal_identity(
+            let id_text = super::templates::localized_proposal_identity(
                 p.watches.as_deref(),
                 p.does.as_deref(),
                 p.reports.as_deref(),
@@ -267,6 +267,12 @@ impl NewBot {
             let sub = cx.observe(extra, |_, _, cx| cx.notify());
             subs.push(sub);
         }
+        subs.push(
+            cx.observe_global::<crate::accounts::installed::InstalledAgents>(|this, cx| {
+                this.setup.reconcile_runtime(Self::setup_mut, cx);
+                cx.notify();
+            }),
+        );
 
         let skills = template.map(|t| t.skills.to_vec()).unwrap_or_default();
 
@@ -466,12 +472,30 @@ impl NewBot {
             || self.picture.input_is_composing(window, cx)
     }
 
-    fn identity_too_long(&self, cx: &App) -> bool {
+    fn identity_max_chars(&self) -> usize {
+        self.prefilled_identity
+            .as_deref()
+            .map_or(PURPOSE_MAX, |pre| {
+                let pre_len = pre.chars().count();
+                if pre_len > PURPOSE_MAX {
+                    pre_len.saturating_add(100).min(340)
+                } else {
+                    PURPOSE_MAX
+                }
+            })
+    }
+
+    pub(super) fn identity_too_long(&self, cx: &App) -> bool {
         let Some(ref pre) = self.prefilled_identity else {
             return false;
         };
         let cur = self.purpose.read(cx).value().trim().to_owned();
-        cur != *pre && cur.chars().count() > PURPOSE_MAX
+        cur != *pre && cur.chars().count() > self.identity_max_chars()
+    }
+
+    #[cfg(test)]
+    pub(super) fn purpose_for_test(&self, cx: &App) -> String {
+        self.purpose.read(cx).value().to_string()
     }
 
     pub fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -615,10 +639,15 @@ impl NewBot {
             } else {
                 proposal_soul(&name, prop)
             };
-            (prop.purpose.clone(), Some(soul))
+            let desc = clip_bytes(&prop.purpose, BOT_DESCRIPTION_MAX_BYTES).to_owned();
+            (desc, Some(soul))
         } else {
             let raw_purpose = self.purpose.read(cx).value().trim().to_owned();
-            (clip_chars(&raw_purpose, PURPOSE_MAX).to_owned(), None)
+            let capped = clip_chars(&raw_purpose, PURPOSE_MAX);
+            (
+                clip_bytes(capped, BOT_DESCRIPTION_MAX_BYTES).to_owned(),
+                None,
+            )
         };
 
         let slug = template.and_then(|tpl| template_bot_slug(tpl, &name, &self.taken_names));
@@ -659,10 +688,12 @@ impl NewBot {
         if self.submitting {
             return;
         }
+        self.setup.reconcile_runtime(Self::setup_mut, cx);
         let name_missing = self.name.read(cx).value().trim().is_empty();
         let identity_too_long = self.identity_too_long(cx);
         let host_blocked = self.setup.is_blocked();
-        let no_agents = available_runtimes(self.setup.host_is_local, cx).is_empty();
+        let available = available_runtimes(self.setup.host_is_local, cx);
+        let no_agents = available.is_empty() || !available.contains(&self.setup.runtime);
         let picture_reading = self.picture.is_reading();
         if name_missing || identity_too_long || host_blocked || no_agents || picture_reading {
             self.submitted = true;
@@ -691,9 +722,8 @@ impl NewBot {
                 .background_executor()
                 .spawn(async move {
                     let req = BotRpcRequest::CreateBotV2(Box::new(params));
-                    let mut bot = match call_checked(&rpc, &req)? {
-                        BotRpcResponse::Bot(bot) => bot,
-                        other => return Err(format!("unexpected CreateBot response: {other:?}")),
+                    let BotRpcResponse::Bot(mut bot) = call_checked(&rpc, &req)? else {
+                        return Err(unexpected_response_error());
                     };
                     let mut warning = None;
                     if clear_skills {
@@ -720,9 +750,8 @@ impl NewBot {
                             Ok(BotRpcResponse::BotAvatar(_)) => {
                                 bot.avatar = Some(avatar::UPLOAD_AVATAR.to_owned());
                             }
-                            Ok(other) => {
-                                warning =
-                                    Some(format!("unexpected UploadBotAvatar response: {other:?}"));
+                            Ok(_) => {
+                                warning = Some(unexpected_response_error());
                             }
                             Err(err) => warning = Some(err),
                         }
@@ -761,6 +790,7 @@ impl NewBot {
             }
             "enter"
                 if !e.is_held
+                    && !self.picture.popover_input_is_focused(window, cx)
                     && keys.modifiers.secondary()
                     && !keys.modifiers.shift
                     && !keys.modifiers.alt =>
@@ -1306,24 +1336,31 @@ impl NewBot {
             })
             .child(
                 div().ml_auto().child(
-                    ui::primary("new-bot-create", text::NB_CREATE_SHORT.get())
-                        .debug_selector(|| "new-bot-create".into())
-                        .disabled(self.submitting)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.try_submit(Some(window), cx);
-                        }))
-                        .child(
-                            div()
-                                .ml_1()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(ui::RADIUS_XS)
-                                .border_1()
-                                .border_color(p.primary_foreground.opacity(0.2))
-                                .text_size(ui::TEXT_2XS)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(chord),
-                        ),
+                    ui::button_with_reserved_label(
+                        "new-bot-create",
+                        text::NB_CREATE_SHORT.get(),
+                        text::NB_CREATING_SHORT.get(),
+                        self.submitting,
+                    )
+                    .small()
+                    .primary()
+                    .debug_selector(|| "new-bot-create".into())
+                    .disabled(self.submitting)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.try_submit(Some(window), cx);
+                    }))
+                    .child(
+                        div()
+                            .ml_1()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(ui::RADIUS_XS)
+                            .border_1()
+                            .border_color(p.primary_foreground.opacity(0.2))
+                            .text_size(ui::TEXT_2XS)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(chord),
+                    ),
                 ),
             )
     }
@@ -1366,6 +1403,7 @@ impl Render for NewBot {
 
         let purpose_text = self.purpose.read(cx).value().to_string();
         let purpose_len = purpose_text.chars().count();
+        let purpose_max = self.identity_max_chars();
         let show_counter = purpose_len >= PURPOSE_COUNTER_FROM
             && self
                 .prefilled_identity
@@ -1472,7 +1510,7 @@ impl Render for NewBot {
                         .text_color(p.destructive)
                         .child(text::NB_VAL_TOO_LONG.format(&[
                             ("count", &purpose_len.to_string()),
-                            ("max", &PURPOSE_MAX.to_string()),
+                            ("max", &purpose_max.to_string()),
                         ])),
                 )
             })
@@ -1486,7 +1524,7 @@ impl Render for NewBot {
                         } else {
                             p.muted_foreground
                         })
-                        .child(format!("{purpose_len}/{PURPOSE_MAX}")),
+                        .child(format!("{purpose_len}/{purpose_max}")),
                 )
             });
 
@@ -1598,6 +1636,7 @@ impl Render for NewBot {
                         .icon(IconName::Close)
                         .accessibility_label(text::CLOSE.get())
                         .debug_selector(|| "new-bot-close".into())
+                        .disabled(self.submitting)
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                 ),
             )

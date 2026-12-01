@@ -354,7 +354,8 @@ impl View {
                 .child(t)
         };
         let chat = self.item_chat(bot, item);
-        let (open_bot, open_sid) = (bot.id.clone(), chat.session);
+        let (open_bot, open_sid, bot_paused) = (bot.id.clone(), chat.session, bot.paused);
+        let can_open_chat = open_sid.is_some() || !bot_paused;
         let mut grid = div()
             .debug_selector(|| "bot-item-fields".into())
             .flex()
@@ -371,14 +372,18 @@ impl View {
                         div()
                             .id("bot-item-chat")
                             .debug_selector(|| "bot-item-chat".into())
+                            .when(can_open_chat, |d| {
+                                d.role(gpui::Role::Button)
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .hover(gpui::Styled::underline)
+                            })
                             .h(px(24.))
                             .min_w_0()
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .text_color(p.foreground)
-                            .cursor_pointer()
-                            .hover(gpui::Styled::underline)
                             .child(
                                 Icon::new(if chat.home {
                                     IconName::House
@@ -389,17 +394,21 @@ impl View {
                                 .text_color(p.muted_foreground),
                             )
                             .child(div().min_w_0().truncate().child(chat.title))
-                            .child(
-                                Icon::new(IconName::ExternalLink)
-                                    .size(px(12.))
-                                    .text_color(p.muted_foreground),
-                            )
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .when(can_open_chat, |d| {
+                                d.child(
+                                    Icon::new(IconName::ExternalLink)
+                                        .size(px(12.))
+                                        .text_color(p.muted_foreground),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(session_id) = open_sid {
                                     cx.emit(OpenSession {
                                         bot_id: open_bot.clone(),
                                         session_id,
                                     });
+                                } else if !bot_paused {
+                                    this.start_bot_chat(open_bot.clone(), cx);
                                 }
                             })),
                     ),
@@ -921,13 +930,7 @@ impl View {
                                                 {
                                                     list.retain(|f| f.id != fid);
                                                 }
-                                                let clear_ta =
-                                                    this.items.comment_inputs.get(&uid).cloned();
-                                                let has_files = this
-                                                    .items
-                                                    .attachments
-                                                    .get(&uid)
-                                                    .is_some_and(|f| !f.is_empty());
+                                                // Never clear an unrelated draft or newly attached files when retrying a failed card.
                                                 if is_answer {
                                                     let retry_text = if option_index.is_some()
                                                         && !body_retry.contains(" → ")
@@ -942,8 +945,8 @@ impl View {
                                                         option_index,
                                                         decision_id.clone(),
                                                         None,
-                                                        clear_ta,
-                                                        has_files,
+                                                        None,
+                                                        false,
                                                         ask_step_key.clone(),
                                                         skip_remaining,
                                                         cx,
@@ -953,8 +956,8 @@ impl View {
                                                     this.submit_item_comment_with_attachments(
                                                         uid.clone(),
                                                         &body_retry,
-                                                        clear_ta,
-                                                        has_files,
+                                                        None,
+                                                        false,
                                                         cx,
                                                     );
                                                 }
@@ -1831,11 +1834,23 @@ impl View {
                             )
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .child(format!("{} ", hm::REPLYING_TO.get()))
-                                    .child(div().text_color(p.foreground).child(q))
-                                    .flex(),
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .child(format!("{} ", hm::REPLYING_TO.get())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(p.foreground)
+                                            .child(q),
+                                    ),
                             )
                             .tooltip(|w, cx| {
                                 ui::tooltip_view(
@@ -1965,6 +1980,8 @@ impl View {
             .id("bot-item-comment-send")
             .debug_selector(|| "bot-item-comment-send".into())
             .role(gpui::Role::Button)
+            .tab_index(0)
+            .focus_visible(|d| d.border_1().border_color(p.ring))
             .aria_label(text::HM_COMMENT.get())
             .size(px(28.))
             .flex_none()

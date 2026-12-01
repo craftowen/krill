@@ -279,9 +279,12 @@ impl View {
                         cx.propagate();
                     }
                 })
-                .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
                         this.settings.soul_editing = Some(true);
+                        if let Some(i) = &this.soul_memory.soul_input {
+                            i.update(cx, |s, cx| s.focus(window, cx));
+                        }
                         cx.notify();
                     }
                 }))
@@ -618,6 +621,16 @@ impl View {
                         .flex_col()
                         .gap_2()
                         .bg(p.background.opacity(0.8))
+                        .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                            if ev.keystroke.key == "escape"
+                                && !ev.keystroke.modifiers.modified()
+                                && !this.soul_memory.input_is_composing(window, cx)
+                            {
+                                this.soul_memory.editing_fact = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
                         .child(Input::new(input).small())
                         .child(
                             div()
@@ -674,6 +687,7 @@ impl View {
                 .collect();
             let group: SharedString = format!("bot-fact-{i}").into();
             let edit_text = fact.text.clone();
+            let edit_text_btn = fact.text.clone();
             let forget_text = fact.text.clone();
             let forget_bot = bot.id.clone();
             card = card.child(
@@ -720,6 +734,7 @@ impl View {
                             .group_hover(group, gpui::Styled::visible)
                             .child(
                                 Button::new(SharedString::from(format!("bot-fact-edit-{i}")))
+                                    .debug_selector(move || format!("bot-fact-edit-{i}"))
                                     .ghost()
                                     .xsmall()
                                     .icon(
@@ -728,7 +743,11 @@ impl View {
                                             .size(px(ui::ICON_XS)),
                                     )
                                     .tooltip(text::SV_EDIT.get())
-                                    .accessibility_label(text::SV_EDIT.get()),
+                                    .accessibility_label(text::SV_EDIT.get())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.start_fact_edit(i, &edit_text_btn, window, cx);
+                                    })),
                             )
                             .child(
                                 Button::new(SharedString::from(format!("bot-fact-forget-{i}")))
@@ -1054,6 +1073,12 @@ impl View {
                 .opens(Open::run(move |this, _, cx| {
                     if this.settings.topic_open.as_deref() == Some(topic.as_str()) {
                         this.settings.topic_open = None;
+                        this.soul_memory.selected_topic = None;
+                        this.soul_memory.topic_loaded_name = None;
+                        this.soul_memory.topic_loaded.clear();
+                        this.soul_memory.topic_loading = false;
+                        this.soul_memory.topic_load_error = None;
+                        this.topic_read_task = None;
                     } else {
                         this.settings.topic_open = Some(topic.clone());
                         this.select_memory_topic(bot_id.clone(), &topic, cx);
@@ -1087,38 +1112,63 @@ impl View {
                 cx,
             ));
         }
-        if let Some(topic) = self.settings.topic_open.clone()
-            && let Some(input) = &self.soul_memory.topic_content_input
-        {
-            let read = input.clone();
+        if let Some(topic) = self.settings.topic_open.clone() {
             let bot_id = bot.id.clone();
-            out.push(
+            let loading = self.soul_memory.topic_loading;
+            let loaded_matches =
+                !loading && self.soul_memory.topic_loaded_name.as_deref() == Some(topic.as_str());
+            let load_error = self.soul_memory.topic_load_error.clone();
+            let mut panel = div().w_full().flex().flex_col().gap_2().child(
                 div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_3()
-                            .font_family(ui::FONT_MONO)
-                            .text_size(ui::TEXT_2XS)
-                            .text_color(p.muted_foreground)
-                            .child(text::SV_TOPIC_FILE.format(&[("topic", &topic)])),
-                    )
-                    .child(Textarea::new(input).small())
-                    .child(
-                        div().flex().justify_end().child(
-                            ui::primary("bot-memory-topic-save", text::SV_SAVE.get())
-                                .xsmall()
-                                .disabled(self.soul_memory.busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let content = read.read(cx).value().to_string();
-                                    this.save_memory_topic(bot_id.clone(), &topic, content, cx);
-                                })),
-                        ),
-                    ),
+                    .px_3()
+                    .font_family(ui::FONT_MONO)
+                    .text_size(ui::TEXT_2XS)
+                    .text_color(p.muted_foreground)
+                    .child(text::SV_TOPIC_FILE.format(&[("topic", &topic)])),
             );
+            if loading {
+                panel = panel.child(
+                    div()
+                        .debug_selector(|| "bot-memory-topic-loading".into())
+                        .px_3()
+                        .py_2()
+                        .rounded(ui::RADIUS_SM)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.muted_foreground)
+                        .child(text::TOPIC_LOADING.get()),
+                );
+            } else if let Some(err) = load_error.filter(|_| !loaded_matches) {
+                panel = panel.child(
+                    div()
+                        .debug_selector(|| "bot-memory-topic-error".into())
+                        .px_3()
+                        .py_2()
+                        .rounded(ui::RADIUS_SM)
+                        .border_1()
+                        .border_color(p.destructive.opacity(0.35))
+                        .bg(p.destructive.opacity(0.08))
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.destructive)
+                        .child(err),
+                );
+            } else if let Some(input) = &self.soul_memory.topic_content_input {
+                let read = input.clone();
+                panel = panel.child(Textarea::new(input).small()).child(
+                    div().flex().justify_end().child(
+                        ui::primary("bot-memory-topic-save", text::SV_SAVE.get())
+                            .debug_selector(|| "bot-memory-topic-save".into())
+                            .xsmall()
+                            .disabled(self.soul_memory.busy || !loaded_matches)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let content = read.read(cx).value().to_string();
+                                this.save_memory_topic(bot_id.clone(), &topic, content, cx);
+                            })),
+                    ),
+                );
+            }
+            out.push(panel);
         }
         out
     }

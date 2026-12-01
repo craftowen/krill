@@ -58,6 +58,7 @@ struct GroupCacheKey {
     items_rev: u64,
     items_len: usize,
     bots_sig: Vec<(usize, BotId, String)>,
+    stale_days_sig: Vec<(BotId, Option<u64>)>,
     member_ids: Vec<BotId>,
     all_members_paused: bool,
     thread_ids: Vec<String>,
@@ -164,7 +165,17 @@ impl GroupPanelState {
         self.group_id = group_id;
         self.member_ids = member_ids;
         self.thread_ids = thread_ids;
-        if !same_group {
+        if same_group {
+            // Prune filters pointing at removed members or deleted threads (`BOTS-22`).
+            self.filter
+                .bot_ids
+                .retain(|id| self.member_ids.contains(id));
+            if let GroupChatScope::Thread(tid) = &self.filter.chat_scope
+                && !self.thread_ids.contains(tid)
+            {
+                self.filter.chat_scope = GroupChatScope::ThisGroup;
+            }
+        } else {
             self.filter = GroupItemsFilter::default();
             self.all_items.clear();
             self.closed_loaded_key = None;
@@ -403,11 +414,10 @@ impl View {
                         this.group_panel.closed_failed_key = None;
                         this.sync_group_items_backing();
                     }
-                    Ok(other) => {
+                    Ok(_) => {
                         this.group_panel.closed_failed_key = Some(scoped_key);
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected ListItems response: {other:?}"
-                        )));
+                        this.error =
+                            Some(SharedString::from(super::rpc::unexpected_response_error()));
                         this.notice = None;
                     }
                     Err(err) => {
@@ -424,7 +434,16 @@ impl View {
 
     fn resolved_group_items(&self) -> Vec<BotItem> {
         let members: BTreeSet<&BotId> = self.group_panel.member_ids.iter().collect();
-        if !self.group_panel.all_items.is_empty() {
+        let closed_loaded =
+            self.group_panel
+                .closed_loaded_key
+                .as_ref()
+                .is_some_and(|(gid, loaded_members)| {
+                    gid == &self.group_panel.group_id
+                        && loaded_members == &self.group_panel.member_ids
+                })
+                && self.group_panel.closed_loaded_host.as_ref() == Some(&self.host);
+        if closed_loaded || !self.group_panel.all_items.is_empty() {
             return self
                 .group_panel
                 .all_items
@@ -449,7 +468,8 @@ impl View {
                     .zip(&self.items.items)
                     .all(|(a, b)| a.uid == b.uid && a.version == b.version && a.status == b.status);
             if !same {
-                self.items.set_items(next);
+                // Keep group merged views out of per-bot `items_cache` (`BOTS-18`).
+                self.items.set_group_items(next);
             }
             if let Some(uid) = &self.items.open_uid
                 && let Some(item) = self.items.items.iter().find(|i| &i.uid == uid)
@@ -481,10 +501,23 @@ impl View {
             .filter(|(_, b)| self.group_panel.member_ids.contains(&b.id))
             .map(|(idx, b)| (idx, b.id.clone(), b.name.clone()))
             .collect();
+        let stale_days_sig: Vec<(BotId, Option<u64>)> = self
+            .group_panel
+            .member_ids
+            .iter()
+            .map(|bid| (bid.clone(), self.settings_extras(bid).items_stale.days()))
+            .collect();
         let live_working_sessions: Vec<krill_proto::SessionId> = self
             .bot_sessions
             .iter()
-            .filter(|s| self.group_panel.member_ids.contains(&s.bot_id) && s.live && s.working)
+            .filter(|s| {
+                self.group_panel.member_ids.contains(&s.bot_id)
+                    && s.live
+                    && s.working
+                    && self.bots.iter().find(|b| b.id == s.bot_id).is_none_or(|b| {
+                        krill_proto::bots::session_belongs_to_bot(b.created_at_ms, s.created_at_ms)
+                    })
+            })
             .map(|s| s.session_id)
             .collect();
         let all_members_paused = !active_bots.is_empty() && active_bots.iter().all(|b| b.paused);
@@ -493,6 +526,7 @@ impl View {
             items_rev: self.items.items_rev,
             items_len: self.items.items.len(),
             bots_sig,
+            stale_days_sig,
             member_ids: self.group_panel.member_ids.clone(),
             all_members_paused,
             thread_ids: self.group_panel.thread_ids.clone(),
@@ -549,7 +583,8 @@ impl View {
             }
             shown_count += 1;
             let live = self.item_live(item);
-            let bucket = group_of(item, live, Some(5), now);
+            let stale_days = self.settings_extras(&item.owner_bot_id).items_stale.days();
+            let bucket = group_of(item, live, stale_days, now);
             grouped_indices[bucket as usize].push(idx);
         }
         for (i, indices) in grouped_indices.iter_mut().enumerate() {
@@ -844,6 +879,8 @@ impl View {
                             .id(SharedString::from(format!("grp-more-{}", bucket.id())))
                             .debug_selector(move || format!("grp-more-{}", bucket.id()))
                             .role(gpui::Role::Button)
+                            .tab_index(0)
+                            .focus_visible(|d| d.border_1().border_color(p.ring))
                             .self_start()
                             .py_0p5()
                             .pl_8()
@@ -906,6 +943,11 @@ impl View {
 
         let list_state = self.group_panel.list_cache.list_state.clone();
         let number_chars = self.group_panel.list_cache.number_chars;
+        let bottom_pad = if self.items.selected.is_empty() {
+            px(12.)
+        } else {
+            px(64.)
+        };
         let list = gpui::list(
             list_state,
             cx.processor(move |this, ix: usize, _, cx| {
@@ -920,7 +962,7 @@ impl View {
         .pl(px(14.))
         .pr_2()
         .pt(px(10.))
-        .pb_3();
+        .pb(bottom_pad);
 
         let body = div()
             .id("bot-group-items-body")
@@ -961,9 +1003,14 @@ impl View {
             .size_full()
             .flex()
             .flex_col()
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && !this.items.selected.is_empty() {
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape"
+                    && !ev.keystroke.modifiers.modified()
+                    && !this.input_is_composing(window, cx)
+                    && !this.items.selected.is_empty()
+                {
                     this.items.selected.clear();
+                    cx.stop_propagation();
                     cx.notify();
                 }
             }))
@@ -1221,6 +1268,104 @@ mod tests {
                 );
                 assert_eq!(v.group_panel.list_cache.owner_index.get(&b), Some(&0));
                 assert_eq!(v.group_panel.list_cache.owner_index.get(&c), Some(&1));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn group_panel_prunes_filters_respects_empty_loaded_items_owner_stale_days_and_items_cache(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        let now = 20 * 86_400_000u64;
+        let b = BotId::new("member-b").unwrap();
+        let c = BotId::new("member-c").unwrap();
+        let cfg_b = BotConfig::new(b.clone(), "Bravo", "agy", 1_000).unwrap();
+        let cfg_c = BotConfig::new(c.clone(), "Charlie", "agy", 1_000).unwrap();
+
+        let rpc: super::super::BotRpcCall = Arc::new(|_| Ok(BotRpcResponse::Ok));
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.bots = vec![cfg_b, cfg_c];
+
+                // 1. reset_for_group prunes removed members and deleted threads (BOTS-22).
+                v.group_panel.reset_for_group(
+                    "grp-1".to_owned(),
+                    vec![b.clone(), c.clone()],
+                    vec!["thr-1".to_owned(), "thr-2".to_owned()],
+                );
+                v.group_panel.filter.bot_ids = vec![b.clone(), c.clone()];
+                v.group_panel.filter.chat_scope = GroupChatScope::Thread("thr-2".to_owned());
+                v.group_panel.reset_for_group(
+                    "grp-1".to_owned(),
+                    vec![b.clone()],
+                    vec!["thr-1".to_owned()],
+                );
+                assert_eq!(v.group_panel.filter.bot_ids, vec![b.clone()]);
+                assert_eq!(v.group_panel.filter.chat_scope, GroupChatScope::ThisGroup);
+
+                // 2. When closed items finished loading as empty, resolved_group_items must NOT
+                // fall back to stale `all_open_items` (BOTS-22).
+                let mut stale_open = sample_item("u-stale", Some("grp-1"));
+                stale_open.owner_bot_id = b.clone();
+                v.all_open_items = vec![stale_open.clone()];
+                v.group_panel.all_items.clear();
+                v.group_panel.closed_loaded_key = Some(("grp-1".to_owned(), vec![b.clone()]));
+                v.group_panel.closed_loaded_host = Some(v.host.clone());
+                assert!(v.resolved_group_items().is_empty());
+
+                // 3. sync_group_items_backing must NOT poison per-bot `items_cache` (BOTS-18).
+                v.items.items_cache.clear();
+                v.group_panel.all_items = vec![stale_open];
+                v.sync_group_items_backing();
+                assert!(
+                    v.items.items_cache.is_empty(),
+                    "group panel sync must not overwrite single-bot items_cache"
+                );
+
+                // 4. Per-owner stale days: setting ItemsStale::Never keeps old planned items out
+                // of Group::Stale instead of using hardcoded Some(5) (BOTS-22).
+                let mut old_planned = sample_item("u-old", Some("grp-1"));
+                old_planned.owner_bot_id = b.clone();
+                old_planned.status = BotItemStatus::Planned;
+                old_planned.last_activity_at_ms = 1_000;
+                old_planned.updated_at_ms = 1_000;
+                v.items.items = vec![old_planned];
+                v.items.items_rev += 1;
+                v.settings.extras.insert(
+                    b.clone(),
+                    krill_proto::bots::BotSettingsExtras {
+                        items_stale: krill_proto::bots::BotItemsStale::Never,
+                        ..Default::default()
+                    },
+                );
+                v.sync_group_list_cache(now);
+                assert!(
+                    v.group_panel.list_cache.rows.iter().any(|r| matches!(
+                        r,
+                        GroupListRow::BucketHeader {
+                            bucket: Group::Planned,
+                            count: 1,
+                            ..
+                        }
+                    )),
+                    "owner ItemsStale::Never must keep old item in Planned, not Stale (BOTS-22)"
+                );
+                assert!(
+                    !v.group_panel.list_cache.rows.iter().any(|r| matches!(
+                        r,
+                        GroupListRow::BucketHeader {
+                            bucket: Group::Stale,
+                            ..
+                        }
+                    )),
+                    "old item for ItemsStale::Never owner must not appear in Stale (BOTS-22)"
+                );
             });
         });
     }

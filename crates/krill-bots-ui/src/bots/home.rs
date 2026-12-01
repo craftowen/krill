@@ -471,6 +471,26 @@ pub(super) fn grouped<'a>(
     groups
 }
 
+pub(super) fn grouped_with_stale<'a>(
+    items: impl IntoIterator<Item = &'a BotItem>,
+    live: impl Fn(&BotItem) -> bool,
+    stale_days_for: impl Fn(&BotItem) -> Option<u64>,
+    now: u64,
+) -> [Vec<&'a BotItem>; 7] {
+    let mut groups: [Vec<&'a BotItem>; 7] = Default::default();
+    for item in items {
+        groups[group_of(item, live(item), stale_days_for(item), now) as usize].push(item);
+    }
+    for (i, rows) in groups.iter_mut().enumerate() {
+        if i == Group::Snoozed as usize {
+            rows.sort_by_key(|it| (it.snoozed_until_ms.unwrap_or(0), Reverse(it.number)));
+        } else {
+            rows.sort_by_key(|it| (Reverse(activity_at(it, now)), Reverse(it.number)));
+        }
+    }
+    groups
+}
+
 /// Orca's `formatShortTimeAgo`: now, 6m, 22h, 3d (shared Wave 1 formatter).
 pub(super) fn short_age(ts_ms: u64, now_ms: u64) -> String {
     ui::format_short_time_ago_secs(ts_ms / 1000, now_ms / 1000)
@@ -724,6 +744,10 @@ impl View {
         usage_limit_note: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.selected_bot_id.as_ref() != Some(&bot_id) && self.soul_memory.has_unsaved_edits(cx)
+        {
+            return;
+        }
         let next = HomeHeaderMeta {
             bot_id: Some(bot_id),
             narrow,
@@ -743,6 +767,9 @@ impl View {
     /// Immediately restores cached items for `bot_id` on bot switch/reopen (`#47162`) so Home
     /// paints with zero flash while the background refresh runs.
     pub fn hydrate_cached_items(&mut self, bot_id: &BotId, cx: &mut Context<Self>) {
+        if self.selected_bot_id.as_ref() != Some(bot_id) && self.soul_memory.has_unsaved_edits(cx) {
+            return;
+        }
         if self.items.restore_cached(bot_id) {
             cx.notify();
         }
@@ -751,7 +778,10 @@ impl View {
     /// True once `View` has loaded `bot_id` and renders `BotPanelHeader` inside Home's scroller.
     #[must_use]
     pub fn home_renders_header(&self, bot_id: &BotId) -> bool {
-        self.items.header_meta.is_some()
+        self.items
+            .header_meta
+            .as_ref()
+            .is_some_and(|m| m.bot_id.as_ref() == Some(bot_id))
             && self.selected_bot().is_some_and(|b| &b.id == bot_id)
             && !self.home_item_open()
     }
@@ -846,7 +876,12 @@ impl View {
         let live_working_sessions: Vec<SessionId> = self
             .bot_sessions
             .iter()
-            .filter(|s| s.bot_id == bot.id && s.live && s.working)
+            .filter(|s| {
+                s.bot_id == bot.id
+                    && s.live
+                    && s.working
+                    && krill_proto::bots::session_belongs_to_bot(bot.created_at_ms, s.created_at_ms)
+            })
             .map(|s| s.session_id)
             .collect();
         let seen_mark = self.seen_mark(bot);
@@ -1092,7 +1127,13 @@ impl View {
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let meta = self.items.header_meta.clone().unwrap_or_default();
+        let meta = self
+            .items
+            .header_meta
+            .as_ref()
+            .filter(|m| m.bot_id.as_ref() == Some(&bot.id))
+            .cloned()
+            .unwrap_or_default();
         let quiet_line = self.home_quiet_line();
         let automation_running = quiet_line.as_ref().is_some_and(|q| q.2);
         let quiet = !bot.paused && meta.needs_you_count == 0 && meta.working_count == 0;
@@ -1361,7 +1402,7 @@ impl View {
     }
 
     fn toggle_bot_paused(&mut self, bot_id: BotId, paused: bool, cx: &mut Context<Self>) {
-        use krill_proto::bots::{BotRpcRequest, FieldPatch, UpdateBotParams};
+        use krill_proto::bots::{FieldPatch, UpdateBotParams};
         let params = UpdateBotParams {
             bot_id,
             name: None,
@@ -1381,7 +1422,7 @@ impl View {
             memory_tidy: None,
             mcp_tools: None,
         };
-        self.home_rpc(BotRpcRequest::UpdateBot(Box::new(params)), None, cx);
+        self.patch_bot(params, cx);
     }
 
     fn render_home_virtual_row(
@@ -1603,7 +1644,11 @@ impl View {
         .pl(px(14.))
         .pr_2()
         .pt(px(14.))
-        .pb_3();
+        .pb(if self.items.selected.is_empty() {
+            px(12.)
+        } else {
+            px(64.)
+        });
 
         let body = div()
             .id("bots-tab-items-body")
@@ -1635,8 +1680,12 @@ impl View {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && !this.items.selected.is_empty() {
+                if ev.keystroke.key == "escape"
+                    && !ev.keystroke.modifiers.modified()
+                    && !this.items.selected.is_empty()
+                {
                     this.items.selected.clear();
+                    cx.stop_propagation();
                     cx.notify();
                 }
             }))
@@ -1668,6 +1717,9 @@ impl View {
         if newest > host_seen.max(seen) {
             if let Some(up) = self.items.upcoming.as_mut() {
                 up.items_seen_event_id = newest;
+            }
+            if let Some(cached) = self.items.upcoming_cache.get_mut(&bot.id) {
+                cached.items_seen_event_id = newest;
             }
             self.mark_bot_items_opened_silently(bot.id.clone(), cx);
         }
@@ -2242,6 +2294,8 @@ fn question_card(
                         el.child(div().mt_1p5().flex().flex_wrap().gap_1().children(
                             d.options.iter().enumerate().map(|(i, o)| {
                                 div()
+                                    .flex()
+                                    .items_center()
                                     .rounded(px(10.))
                                     .border_1()
                                     .border_color(p.border)

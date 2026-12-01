@@ -12,8 +12,8 @@ use gpui_component::{Disableable as _, Sizable as _};
 use krill_proto::bots::{
     BOT_MCP_APPS, BotConfig, BotId, BotMcpAuthKind, BotMcpOAuthState, BotMcpToolConfig,
     BotPackageExportOptions, BotRpcRequest, BotRpcResponse, BotSlug, BotToolRelayStatus,
-    ExternalBotCandidate, ExternalBotSourceApp, FieldPatch, MAX_RPC_ZIP_BYTES, UpdateBotParams,
-    bot_slug_from_name, validate_bot_slug,
+    BotToolServerStatus, ExternalBotCandidate, ExternalBotSourceApp, FieldPatch, MAX_RPC_ZIP_BYTES,
+    UpdateBotParams, bot_slug_from_name, validate_bot_slug,
 };
 
 use crate::i18n::catalog::bots as text;
@@ -144,6 +144,83 @@ fn auth_kind_label(kind: BotMcpAuthKind) -> &'static str {
     }
 }
 
+fn localized_mcp_app_desc(id: &str, fallback: &'static str) -> &'static str {
+    if crate::i18n::language() == crate::i18n::Language::Ko {
+        crate::i18n::bot_mcp_app_desc_ko(id).unwrap_or(fallback)
+    } else {
+        fallback
+    }
+}
+
+fn localized_oauth_status(status: &str) -> &str {
+    match status {
+        "connected" | "authorized" => text::OAUTH_STATUS_CONNECTED.get(),
+        "pending" | "authorizing" | "started" => text::OAUTH_STATUS_PENDING.get(),
+        "expired" => text::OAUTH_STATUS_EXPIRED.get(),
+        "failed" | "error" => text::OAUTH_STATUS_ERROR.get(),
+        "cancelled" | "canceled" | "not_connected" | "disconnected" | "" => {
+            text::OAUTH_STATUS_DISCONNECTED.get()
+        }
+        other => other,
+    }
+}
+
+/// Sanitizes a bot or tool ID segment using the same character rules as daemon `make_cred_id`.
+fn sanitize_cred_segment(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn is_12_lowercase_hex(s: &str) -> bool {
+    s.len() == 12 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Matches a daemon [`BotToolServerStatus`] against `(bot_id, tool_id)` (`BOTS-10`).
+///
+/// Prefers the typed `bot_id` / `tool_id` fields populated by the daemon, and falls back to
+/// matching legacy `"{sanitized_bot}-{sanitized_tool}-{12hex}"` route IDs or bare `tool_id`
+/// test fixtures when talking to older daemons.
+pub(super) fn matches_tool_status(
+    status: &BotToolServerStatus,
+    bot_id: &BotId,
+    tool_id: &str,
+) -> bool {
+    if status.bot_id.is_some() || status.tool_id.is_some() {
+        return status.bot_id.as_ref() == Some(bot_id)
+            && status.tool_id.as_deref() == Some(tool_id);
+    }
+    if status.id == tool_id {
+        return true;
+    }
+    let prefix = format!(
+        "{}-{}-",
+        sanitize_cred_segment(bot_id.as_str()),
+        sanitize_cred_segment(tool_id)
+    );
+    status
+        .id
+        .strip_prefix(&prefix)
+        .is_some_and(is_12_lowercase_hex)
+}
+
+/// Returns whether a relay [`BotToolServerStatus`] belongs to `bot` (`BOTS-10`).
+pub(super) fn tool_status_belongs_to_bot(status: &BotToolServerStatus, bot: &BotConfig) -> bool {
+    if let Some(owner) = status.bot_id.as_ref() {
+        return owner == &bot.id;
+    }
+    bot.mcp_tools
+        .iter()
+        .any(|t| matches_tool_status(status, &bot.id, &t.id))
+        || (bot.connectors.composio.enabled && matches_tool_status(status, &bot.id, "composio"))
+}
+
 /// Generates a unique custom MCP tool ID that never collides with existing tools on the bot
 /// or any curated [`BOT_MCP_APPS`] catalog entry.
 fn unique_custom_mcp_tool_id(name: &str, existing: &[BotMcpToolConfig]) -> String {
@@ -269,21 +346,25 @@ impl View {
 
     pub fn refresh_tool_relay_status(&mut self, cx: &mut Context<Self>) {
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.tools_status_task = Some(cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { call_checked(&rpc, &BotRpcRequest::ToolRelayStatus) })
                 .await;
             this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
                 match res {
                     Ok(BotRpcResponse::ToolRelayStatus(st)) => {
                         this.tools.relay_status = Some(st);
                     }
                     Ok(BotRpcResponse::Ok) => {}
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected ToolRelayStatus response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        this.error =
+                            Some(SharedString::from(super::rpc::unexpected_response_error()));
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
@@ -303,10 +384,50 @@ impl View {
         clear_inputs: Vec<Option<Entity<InputState>>>,
         cx: &mut Context<Self>,
     ) {
+        self.save_mcp_tools_inner(bot_id, tools, secret_to_store, None, clear_inputs, cx);
+    }
+
+    pub fn remove_custom_mcp_tool(&mut self, bot_id: BotId, tool_id: &str, cx: &mut Context<Self>) {
         if self.tools.busy {
             return;
         }
+        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id) else {
+            return;
+        };
+        let mut next = bot.mcp_tools.clone();
+        let orphan_secret = next
+            .iter()
+            .find(|t| t.id == tool_id)
+            .and_then(|t| t.secret_ref.clone());
+        next.retain(|t| t.id != tool_id);
+        self.save_mcp_tools_inner(bot_id, next, None, orphan_secret, Vec::new(), cx);
+    }
+
+    fn save_mcp_tools_inner(
+        &mut self,
+        bot_id: BotId,
+        tools: Vec<BotMcpToolConfig>,
+        secret_to_store: Option<(String, String)>,
+        secret_to_delete_after: Option<String>,
+        clear_inputs: Vec<Option<Entity<InputState>>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tools.busy {
+            return;
+        }
+        // Only roll back DeleteSecret if the secret_ref did NOT already exist on the bot, so failed
+        // rotation never wipes a working credential (`BOTS-12`).
+        let secret_existed = secret_to_store.as_ref().is_some_and(|(sref, _)| {
+            self.bots.iter().find(|b| b.id == bot_id).is_some_and(|b| {
+                b.mcp_tools
+                    .iter()
+                    .any(|t| t.secret_ref.as_deref() == Some(sref.as_str()))
+            })
+        });
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let bid_bg = bot_id.clone();
         self.tools.busy = true;
         self.error = None;
         self.notice = None;
@@ -325,7 +446,7 @@ impl View {
                         let update = call_checked(
                             &rpc,
                             &BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
-                                bot_id,
+                                bot_id: bid_bg,
                                 name: None,
                                 description: None,
                                 emoji: FieldPatch::Unchanged,
@@ -344,16 +465,19 @@ impl View {
                                 mcp_tools: Some(tools),
                             })),
                         );
-                        if let Err(err) = &update {
-                            drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));
-                            return Err(text::ROLLBACK_NOTICE.format(&[("err", err)]));
+                        if let Err(err) = update {
+                            if !secret_existed {
+                                drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));
+                                return Err(text::ROLLBACK_NOTICE.format(&[("err", &err)]));
+                            }
+                            return Err(err);
                         }
                         update
                     } else {
-                        call_checked(
+                        let resp = call_checked(
                             &rpc,
                             &BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
-                                bot_id,
+                                bot_id: bid_bg,
                                 name: None,
                                 description: None,
                                 emoji: FieldPatch::Unchanged,
@@ -371,32 +495,54 @@ impl View {
                                 memory_tidy: None,
                                 mcp_tools: Some(tools),
                             })),
-                        )
+                        )?;
+                        if let Some(secret_ref) = secret_to_delete_after {
+                            drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));
+                        }
+                        Ok(resp)
                     }
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.tools.busy = false;
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
+                if same_bot {
+                    this.tools.busy = false;
+                }
                 match res {
                     Ok(BotRpcResponse::Bot(updated)) => {
                         this.upsert_bot_config(*updated);
-                        for slot in clear_inputs.into_iter().flatten() {
-                            let mut s = Some(slot);
-                            clear_input_on_window(&mut s, this.window_handle, cx);
+                        if same_bot {
+                            for slot in clear_inputs.into_iter().flatten() {
+                                let mut s = Some(slot);
+                                clear_input_on_window(&mut s, this.window_handle, cx);
+                            }
+                            this.notice = Some(SharedString::from(text::SAVED.get()));
                         }
-                        this.notice = Some(SharedString::from(text::SAVED.get()));
+                        this.refresh_tool_relay_status(cx);
+                    }
+                    Ok(BotRpcResponse::Ok) => {
+                        if same_bot {
+                            for slot in clear_inputs.into_iter().flatten() {
+                                let mut s = Some(slot);
+                                clear_input_on_window(&mut s, this.window_handle, cx);
+                            }
+                            this.notice = Some(SharedString::from(text::SAVED.get()));
+                        }
                         this.refresh_tool_relay_status(cx);
                     }
                     Ok(_) => {
-                        for slot in clear_inputs.into_iter().flatten() {
-                            let mut s = Some(slot);
-                            clear_input_on_window(&mut s, this.window_handle, cx);
+                        if same_bot {
+                            this.error =
+                                Some(SharedString::from(super::rpc::unexpected_response_error()));
                         }
-                        this.notice = Some(SharedString::from(text::SAVED.get()));
-                        this.refresh_tool_relay_status(cx);
                     }
                     Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
@@ -421,17 +567,23 @@ impl View {
             slot.secret_ref = None;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let bid_bg = bot_id.clone();
         self.tools.busy = true;
         self.error = None;
+        self.notice = None;
         self.tools_task = Some(cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    call_checked(&rpc, &BotRpcRequest::DeleteSecret { secret_ref })?;
-                    call_checked(
+                    // Clear `secret_ref` from bot config BEFORE deleting the secret so a failed
+                    // `UpdateBot` never leaves a dangling reference pointing at a deleted secret
+                    // (`BOTS-12`).
+                    let resp = call_checked(
                         &rpc,
                         &BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
-                            bot_id,
+                            bot_id: bid_bg,
                             name: None,
                             description: None,
                             emoji: FieldPatch::Unchanged,
@@ -449,21 +601,44 @@ impl View {
                             memory_tidy: None,
                             mcp_tools: Some(tools),
                         })),
-                    )
+                    )?;
+                    drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));
+                    Ok::<_, String>(resp)
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.tools.busy = false;
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
+                if same_bot {
+                    this.tools.busy = false;
+                }
                 match res {
                     Ok(BotRpcResponse::Bot(updated)) => {
                         this.upsert_bot_config(*updated);
-                        this.notice = Some(SharedString::from(text::SECRET_DELETED.get()));
+                        if same_bot {
+                            this.notice = Some(SharedString::from(text::SECRET_DELETED.get()));
+                        }
+                        this.refresh_tool_relay_status(cx);
+                    }
+                    Ok(BotRpcResponse::Ok) => {
+                        if same_bot {
+                            this.notice = Some(SharedString::from(text::SECRET_DELETED.get()));
+                        }
                         this.refresh_tool_relay_status(cx);
                     }
                     Ok(_) => {
-                        this.notice = Some(SharedString::from(text::SECRET_DELETED.get()));
+                        if same_bot {
+                            this.error =
+                                Some(SharedString::from(super::rpc::unexpected_response_error()));
+                        }
                     }
-                    Err(err) => this.error = Some(SharedString::from(err)),
+                    Err(err) => {
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -477,6 +652,8 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.tools.busy = true;
         self.error = None;
         let bid_bg = bot_id.clone();
@@ -495,13 +672,22 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.tools.busy = false;
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
+                if same_bot {
+                    this.tools.busy = false;
+                }
                 match res {
                     Ok(BotRpcResponse::McpOAuth(st)) => {
-                        if let Some(clean) =
-                            st.auth_url.as_deref().and_then(super::sanitize_http_url)
-                        {
-                            cx.open_url(&clean);
+                        if let Some(raw_url) = st.auth_url.as_deref() {
+                            if let Some(clean) = super::sanitize_http_url(raw_url) {
+                                cx.open_url(&clean);
+                            } else if same_bot {
+                                this.error =
+                                    Some(SharedString::from(text::ERR_INVALID_OAUTH_URL.get()));
+                            }
                         }
                         let should_poll = !matches!(
                             st.status.as_str(),
@@ -510,16 +696,21 @@ impl View {
                         this.tools
                             .mcp_oauth_states
                             .insert((bot_id.clone(), tool_id.clone()), st);
-                        if should_poll {
+                        if should_poll && same_bot {
                             this.poll_mcp_oauth(bot_id, tool_id, cx);
                         }
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected StartMcpOAuth response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        if same_bot {
+                            this.error =
+                                Some(SharedString::from(super::rpc::unexpected_response_error()));
+                        }
                     }
-                    Err(err) => this.error = Some(SharedString::from(err)),
+                    Err(err) => {
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -535,9 +726,12 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         let bid_bg = bot_id.clone();
         let tid_bg = tool_id.clone();
-        self.tools_status_task = Some(cx.spawn(async move |this, cx| {
+        let key = (bot_id.clone(), tool_id.clone());
+        let task = cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -551,30 +745,43 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
                 match res {
                     Ok(BotRpcResponse::McpOAuth(st)) => {
                         this.tools.mcp_oauth_states.insert((bot_id, tool_id), st);
                         this.refresh_tool_relay_status(cx);
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected McpOAuthStatus response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        if same_bot {
+                            this.error =
+                                Some(SharedString::from(super::rpc::unexpected_response_error()));
+                        }
                     }
-                    Err(err) => this.error = Some(SharedString::from(err)),
+                    Err(err) => {
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
+                    }
                 }
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.oauth_check_tasks.insert(key, task);
     }
 
     pub fn cancel_mcp_oauth(&mut self, bot_id: BotId, tool_id: String, cx: &mut Context<Self>) {
-        self.oauth_poll_task = None;
+        let key = (bot_id.clone(), tool_id.clone());
+        self.oauth_poll_tasks.remove(&key);
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         let bid_bg = bot_id.clone();
         let tid_bg = tool_id.clone();
-        self.tools_cancel_oauth_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -588,6 +795,10 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
                 match res {
                     Ok(BotRpcResponse::McpOAuth(st)) => {
                         this.tools.mcp_oauth_states.insert((bot_id, tool_id), st);
@@ -595,19 +806,27 @@ impl View {
                     Ok(_) => {
                         this.tools.mcp_oauth_states.remove(&(bot_id, tool_id));
                     }
-                    Err(err) => this.error = Some(SharedString::from(err)),
+                    Err(err) => {
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
+                    }
                 }
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.oauth_cancel_tasks.insert(key, task);
     }
 
     fn poll_mcp_oauth(&mut self, bot_id: BotId, tool_id: String, cx: &mut Context<Self>) {
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         let bid_bg = bot_id.clone();
         let tid_bg = tool_id.clone();
-        self.oauth_poll_task = Some(cx.spawn(async move |this, cx| {
+        let key = (bot_id.clone(), tool_id.clone());
+        let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let res = cx
                 .background_executor()
@@ -622,42 +841,59 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
                 match res {
                     Ok(BotRpcResponse::McpOAuth(st)) => {
                         let keep_polling =
                             matches!(st.status.as_str(), "pending" | "authorizing" | "started");
-                        if let Some(err) = &st.error {
+                        if same_bot && let Some(err) = &st.error {
                             this.error = Some(SharedString::from(err.clone()));
                         }
                         this.tools
                             .mcp_oauth_states
                             .insert((bot_id.clone(), tool_id.clone()), st);
-                        if keep_polling && this.selected_bot_id.as_ref() == Some(&bot_id) {
+                        if keep_polling && same_bot {
                             this.poll_mcp_oauth(bot_id, tool_id, cx);
                         } else {
                             this.refresh_tool_relay_status(cx);
                         }
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected McpOAuthStatus response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        if same_bot {
+                            this.error =
+                                Some(SharedString::from(super::rpc::unexpected_response_error()));
+                        }
                     }
                     Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.oauth_poll_tasks.insert(key, task);
     }
 
     pub fn export_bot_zip(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        let include_memory = self.tools.export_include_memory;
+        self.export_bot_zip_with_options(bot_id, include_memory, cx);
+    }
+
+    pub(super) fn export_bot_zip_with_options(
+        &mut self,
+        bot_id: BotId,
+        include_memory: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
-        let include_memory = self.tools.export_include_memory;
         let default_name = self
             .bots
             .iter()
@@ -674,6 +910,8 @@ impl View {
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let save_dialog = cx.prompt_for_new_path(&start_dir, Some(&default_name));
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.busy = true;
         self.error = None;
         self.notice = None;
@@ -681,6 +919,9 @@ impl View {
             let chosen = save_dialog.await;
             let Ok(Ok(Some(dest_path))) = chosen else {
                 this.update(cx, |this, cx| {
+                    if this.host_gen != origin_host_gen || this.host != req_host {
+                        return;
+                    }
                     this.busy = false;
                     cx.notify();
                 })
@@ -705,11 +946,14 @@ impl View {
                             std::fs::write(&dest_path, &zip_bytes).map_err(|e| e.to_string())?;
                             Ok(dest_path.display().to_string())
                         }
-                        other => Err(format!("unexpected ExportBotZip response: {other:?}")),
+                        _ => Err(super::rpc::unexpected_response_error()),
                     }
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
                 this.busy = false;
                 match res {
                     Ok(path) => {
@@ -729,37 +973,50 @@ impl View {
     }
 
     pub fn import_bot_zip_from_dialog(&mut self, cx: &mut Context<Self>) {
+        self.import_bot_zip_from_dialog_with_overrides(true, cx);
+    }
+
+    pub(super) fn import_bot_zip_from_dialog_with_overrides(
+        &mut self,
+        use_overrides: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.import_state.scanning {
             return;
         }
-        let name_override = self
-            .import_state
-            .name_override_input
-            .as_ref()
-            .map(|i| i.read(cx).value().trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let raw_slug = self
-            .import_state
-            .slug_override_input
-            .as_ref()
-            .map(|i| i.read(cx).value().trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let slug_override = if let Some(raw) = raw_slug {
-            if validate_bot_slug(&raw).is_err() {
-                self.error = Some(SharedString::from(text::ERR_INVALID_SLUG.get()));
-                cx.notify();
-                return;
-            }
-            Some(BotSlug::from_name(&raw))
+        let (name_override, slug_override, agent_override) = if use_overrides {
+            let name_override = self
+                .import_state
+                .name_override_input
+                .as_ref()
+                .map(|i| i.read(cx).value().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let raw_slug = self
+                .import_state
+                .slug_override_input
+                .as_ref()
+                .map(|i| i.read(cx).value().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let slug_override = if let Some(raw) = raw_slug {
+                if validate_bot_slug(&raw).is_err() {
+                    self.error = Some(SharedString::from(text::ERR_INVALID_SLUG.get()));
+                    cx.notify();
+                    return;
+                }
+                Some(BotSlug::from_name(&raw))
+            } else {
+                None
+            };
+            let agent_override = self
+                .import_state
+                .agent_override_input
+                .as_ref()
+                .map(|i| i.read(cx).value().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            (name_override, slug_override, agent_override)
         } else {
-            None
+            (None, None, None)
         };
-        let agent_override = self
-            .import_state
-            .agent_override_input
-            .as_ref()
-            .map(|i| i.read(cx).value().trim().to_owned())
-            .filter(|s| !s.is_empty());
 
         let open_dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -768,12 +1025,17 @@ impl View {
             prompt: Some(text::IMPORT_ZIP_BTN.get().into()),
         });
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.import_state.scanning = true;
         self.error = None;
         self.notice = None;
         self.import_task = Some(cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = open_dialog.await else {
                 this.update(cx, |this, cx| {
+                    if this.host_gen != origin_host_gen || this.host != req_host {
+                        return;
+                    }
                     this.import_state.scanning = false;
                     cx.notify();
                 })
@@ -782,6 +1044,9 @@ impl View {
             };
             let Some(path) = paths.into_iter().next() else {
                 this.update(cx, |this, cx| {
+                    if this.host_gen != origin_host_gen || this.host != req_host {
+                        return;
+                    }
                     this.import_state.scanning = false;
                     cx.notify();
                 })
@@ -804,33 +1069,38 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
                 this.import_state.scanning = false;
                 match res {
                     Ok(BotRpcResponse::Bot(imported)) => {
                         let id = imported.id.clone();
-                        let handle = this.window_handle;
-                        clear_input_on_window(
-                            &mut this.import_state.name_override_input,
-                            handle,
-                            cx,
-                        );
-                        clear_input_on_window(
-                            &mut this.import_state.slug_override_input,
-                            handle,
-                            cx,
-                        );
-                        clear_input_on_window(
-                            &mut this.import_state.agent_override_input,
-                            handle,
-                            cx,
-                        );
+                        if use_overrides {
+                            let handle = this.window_handle;
+                            clear_input_on_window(
+                                &mut this.import_state.name_override_input,
+                                handle,
+                                cx,
+                            );
+                            clear_input_on_window(
+                                &mut this.import_state.slug_override_input,
+                                handle,
+                                cx,
+                            );
+                            clear_input_on_window(
+                                &mut this.import_state.agent_override_input,
+                                handle,
+                                cx,
+                            );
+                        }
                         this.upsert_bot_config(*imported);
                         this.emit_badge(cx);
                         if this.mode == super::Mode::Panel {
                             cx.emit(super::OpenBotHome {
                                 bot_id: id,
                                 kickoff: None,
-                                host: this.host.clone(),
+                                host: req_host.clone(),
                                 warning: None,
                             });
                         } else {
@@ -843,10 +1113,9 @@ impl View {
                             this.load_selected_bot_detail(id, cx);
                         }
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected ImportBotZipV2 response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        this.error =
+                            Some(SharedString::from(super::rpc::unexpected_response_error()));
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
@@ -885,6 +1154,8 @@ impl View {
             || selected_subset.len() == self.import_state.candidates.len();
 
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.import_state.scanning = true;
         self.error = None;
         self.notice = None;
@@ -901,36 +1172,57 @@ impl View {
                                 dry_run,
                             },
                         )
+                        .map(|resp| (resp, Vec::<String>::new()))
                     } else {
                         let mut all_imported = Vec::new();
+                        let mut partial_errors = Vec::new();
                         for cand in selected_subset {
-                            if let BotRpcResponse::ImportedExternalBots { imported, .. } =
-                                call_checked(
-                                    &rpc,
-                                    &BotRpcRequest::ImportExternalBots {
-                                        source: Some(cand.app),
-                                        path: Some(cand.path),
-                                        dry_run: false,
-                                    },
-                                )?
-                            {
-                                all_imported.extend(imported);
+                            match call_checked(
+                                &rpc,
+                                &BotRpcRequest::ImportExternalBots {
+                                    source: Some(cand.app),
+                                    path: Some(cand.path),
+                                    dry_run: false,
+                                },
+                            ) {
+                                Ok(BotRpcResponse::ImportedExternalBots { imported, .. }) => {
+                                    all_imported.extend(imported);
+                                }
+                                Ok(_) => {
+                                    partial_errors.push(super::rpc::unexpected_response_error());
+                                }
+                                Err(err) => {
+                                    partial_errors.push(err);
+                                }
                             }
                         }
-                        Ok(BotRpcResponse::ImportedExternalBots {
-                            candidates: Vec::new(),
-                            imported: all_imported,
-                        })
+                        if all_imported.is_empty() && !partial_errors.is_empty() {
+                            Err(super::join_errors(&partial_errors))
+                        } else {
+                            Ok((
+                                BotRpcResponse::ImportedExternalBots {
+                                    candidates: Vec::new(),
+                                    imported: all_imported,
+                                },
+                                partial_errors,
+                            ))
+                        }
                     }
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
                 this.import_state.scanning = false;
                 match res {
-                    Ok(BotRpcResponse::ImportedExternalBots {
-                        candidates,
-                        imported,
-                    }) => {
+                    Ok((
+                        BotRpcResponse::ImportedExternalBots {
+                            candidates,
+                            imported,
+                        },
+                        partial_errors,
+                    )) => {
                         if dry_run {
                             this.import_state.selected_paths =
                                 candidates.iter().map(|c| c.path.clone()).collect();
@@ -947,12 +1239,16 @@ impl View {
                             this.emit_badge(cx);
                             let msg = text::IMPORT_SUCCESS.format(&[("n", &count.to_string())]);
                             this.notice = Some(SharedString::from(msg));
+                            if !partial_errors.is_empty() {
+                                this.error =
+                                    Some(SharedString::from(super::join_errors(&partial_errors)));
+                            }
                             if let Some(id) = first_id {
                                 if this.mode == super::Mode::Panel {
                                     cx.emit(super::OpenBotHome {
                                         bot_id: id,
                                         kickoff: None,
-                                        host: this.host.clone(),
+                                        host: req_host.clone(),
                                         warning: None,
                                     });
                                 } else {
@@ -963,10 +1259,9 @@ impl View {
                             }
                         }
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected ImportExternalBots response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        this.error =
+                            Some(SharedString::from(super::rpc::unexpected_response_error()));
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
@@ -1017,6 +1312,12 @@ impl View {
         let busy = self.tools.busy;
         let relay = self.tools.relay_status.clone().unwrap_or_default();
 
+        let bot_tool_count = relay
+            .connected_tools
+            .iter()
+            .filter(|s| tool_status_belongs_to_bot(s, bot))
+            .count();
+
         let relay_card = ui::card(p)
             .id("bots-tool-relay-card")
             .debug_selector(|| "bots-tool-relay-card".into())
@@ -1027,6 +1328,7 @@ impl View {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -1074,8 +1376,7 @@ impl View {
                     .text_size(ui::TEXT_XS)
                     .text_color(p.muted_foreground)
                     .child(
-                        text::TOOL_RELAY_TOOLS_COUNT
-                            .format(&[("n", &relay.connected_tools.len().to_string())]),
+                        text::TOOL_RELAY_TOOLS_COUNT.format(&[("n", &bot_tool_count.to_string())]),
                     )
                     .when_some(relay.endpoint_url.clone(), |d, url| {
                         d.child(ui::badge(p, ui::BadgeTone::Neutral, url))
@@ -1113,7 +1414,7 @@ impl View {
             let srv_status = relay
                 .connected_tools
                 .iter()
-                .find(|s| s.id == app.id)
+                .find(|s| matches_tool_status(s, &bot_id, app.id))
                 .cloned();
             let oauth_state = self
                 .tools
@@ -1158,7 +1459,11 @@ impl View {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(ui::label(p, app.name, Some(app.description)))
+                            .child(ui::label(
+                                p,
+                                app.name,
+                                Some(localized_mcp_app_desc(app.id, app.description)),
+                            ))
                             .child(
                                 ui::controls()
                                     .child(ui::badge(
@@ -1207,28 +1512,36 @@ impl View {
                                             is_enabled,
                                             busy,
                                             move |next, _, cx| {
-                                                let mut tools = current_tools.clone();
-                                                if let Some(slot) =
-                                                    tools.iter_mut().find(|t| t.id == app_id)
-                                                {
-                                                    slot.enabled = next;
-                                                } else if next {
-                                                    tools.push(BotMcpToolConfig {
-                                                        id: app_id.to_owned(),
-                                                        name: app_name.to_owned(),
-                                                        endpoint_url: Some(app_url.to_owned()),
-                                                        command: Vec::new(),
-                                                        auth_kind: app_auth,
-                                                        header_names: app_header
-                                                            .into_iter()
-                                                            .map(ToOwned::to_owned)
-                                                            .collect(),
-                                                        secret_ref: None,
-                                                        enabled: true,
-                                                    });
-                                                }
                                                 let bid = bot_toggle.clone();
+                                                let fallback_tools = current_tools.clone();
                                                 entity.update(cx, |this, cx| {
+                                                    let mut tools = this
+                                                        .bots
+                                                        .iter()
+                                                        .find(|b| b.id == bid)
+                                                        .map_or_else(
+                                                            || fallback_tools.clone(),
+                                                            |b| b.mcp_tools.clone(),
+                                                        );
+                                                    if let Some(slot) =
+                                                        tools.iter_mut().find(|t| t.id == app_id)
+                                                    {
+                                                        slot.enabled = next;
+                                                    } else if next {
+                                                        tools.push(BotMcpToolConfig {
+                                                            id: app_id.to_owned(),
+                                                            name: app_name.to_owned(),
+                                                            endpoint_url: Some(app_url.to_owned()),
+                                                            command: Vec::new(),
+                                                            auth_kind: app_auth,
+                                                            header_names: app_header
+                                                                .into_iter()
+                                                                .map(ToOwned::to_owned)
+                                                                .collect(),
+                                                            secret_ref: None,
+                                                            enabled: true,
+                                                        });
+                                                    }
                                                     this.save_mcp_tools(
                                                         bid,
                                                         tools,
@@ -1254,10 +1567,15 @@ impl View {
                         |d| {
                             let status_text = oauth_state.as_ref().map_or_else(
                                 || {
-                                    text::MCP_OAUTH_STATUS
-                                        .format(&[("status", text::SECRET_NOT_SET.get())])
+                                    text::MCP_OAUTH_STATUS.format(&[(
+                                        "status",
+                                        text::OAUTH_STATUS_DISCONNECTED.get(),
+                                    )])
                                 },
-                                |st| text::MCP_OAUTH_STATUS.format(&[("status", &st.status)]),
+                                |st| {
+                                    text::MCP_OAUTH_STATUS
+                                        .format(&[("status", localized_oauth_status(&st.status))])
+                                },
                             );
                             let oauth_err = oauth_state.as_ref().and_then(|s| s.error.clone());
                             d.child(
@@ -1361,7 +1679,14 @@ impl View {
                                                     cx.notify();
                                                     return;
                                                 }
-                                                let mut tools = tools_secret.clone();
+                                                let mut tools = this
+                                                    .bots
+                                                    .iter()
+                                                    .find(|b| b.id == bot_secret)
+                                                    .map_or_else(
+                                                        || tools_secret.clone(),
+                                                        |b| b.mcp_tools.clone(),
+                                                    );
                                                 let sref =
                                                     mcp_secret_ref(bot_secret.as_str(), app_id);
                                                 if let Some(slot) =
@@ -1392,10 +1717,18 @@ impl View {
                                             .disabled(busy)
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
+                                                    let live_tools = this
+                                                        .bots
+                                                        .iter()
+                                                        .find(|b| b.id == bc)
+                                                        .map_or_else(
+                                                            || tc.clone(),
+                                                            |b| b.mcp_tools.clone(),
+                                                        );
                                                     this.delete_mcp_secret(
                                                         bc.clone(),
                                                         app_id,
-                                                        tc.clone(),
+                                                        live_tools,
                                                         sref.clone(),
                                                         cx,
                                                     );
@@ -1443,7 +1776,6 @@ impl View {
                 let toggle_id = ct.id.clone();
                 let bot_rem = bot_id.clone();
                 let bot_tog = bot_id.clone();
-                let tools_rem = bot.mcp_tools.clone();
                 let tools_tog = bot.mcp_tools.clone();
                 let entity_tog = cx.entity();
                 let desc = ct
@@ -1454,7 +1786,7 @@ impl View {
                 let srv = relay
                     .connected_tools
                     .iter()
-                    .find(|s| s.id == ct.id)
+                    .find(|s| matches_tool_status(s, &bot_id, &ct.id))
                     .cloned();
                 let btn_id = format!("bots-custom-mcp-rm-{}", ct.id);
                 let btn_sel = btn_id.clone();
@@ -1468,6 +1800,7 @@ impl View {
                             .border_1()
                             .border_color(p.border)
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -1493,14 +1826,23 @@ impl View {
                                             ct.enabled,
                                             busy,
                                             move |next, _, cx| {
-                                                let mut tools = tools_tog.clone();
-                                                if let Some(slot) =
-                                                    tools.iter_mut().find(|t| t.id == toggle_id)
-                                                {
-                                                    slot.enabled = next;
-                                                }
                                                 let bid = bot_tog.clone();
+                                                let tid = toggle_id.clone();
+                                                let fallback_tools = tools_tog.clone();
                                                 entity_tog.update(cx, |this, cx| {
+                                                    let mut tools = this
+                                                        .bots
+                                                        .iter()
+                                                        .find(|b| b.id == bid)
+                                                        .map_or_else(
+                                                            || fallback_tools.clone(),
+                                                            |b| b.mcp_tools.clone(),
+                                                        );
+                                                    if let Some(slot) =
+                                                        tools.iter_mut().find(|t| t.id == tid)
+                                                    {
+                                                        slot.enabled = next;
+                                                    }
                                                     this.save_mcp_tools(
                                                         bid,
                                                         tools,
@@ -1524,13 +1866,9 @@ impl View {
                                         .disabled(busy)
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
-                                                let mut next = tools_rem.clone();
-                                                next.retain(|t| t.id != remove_id);
-                                                this.save_mcp_tools(
+                                                this.remove_custom_mcp_tool(
                                                     bot_rem.clone(),
-                                                    next,
-                                                    None,
-                                                    Vec::new(),
+                                                    &remove_id,
                                                     cx,
                                                 );
                                             }),
@@ -1926,5 +2264,191 @@ mod tests {
                 assert!(slot.as_ref().is_none_or(|i| i.read(cx).value().is_empty()));
             }
         });
+    }
+
+    #[test]
+    fn matches_tool_status_and_belongs_to_bot_handle_daemon_cred_ids() {
+        let mk_status =
+            |id: &str, bot_id: Option<BotId>, tool_id: Option<&str>| BotToolServerStatus {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                endpoint_url: "https://example.test/mcp".to_owned(),
+                connected: true,
+                tool_count: 3,
+                last_error: None,
+                bot_id,
+                tool_id: tool_id.map(str::to_owned),
+            };
+        let bot1_id = BotId::new("bot-1").unwrap();
+        let bot2_id = BotId::new("bot-2").unwrap();
+        let mut bot1 = BotConfig::new(bot1_id.clone(), "Ops", "claude", 1_000).unwrap();
+        bot1.mcp_tools.push(dummy_tool("sentry", "Sentry"));
+        bot1.connectors.composio.enabled = true;
+
+        // Typed bot_id/tool_id fields from daemon (PR #303 / BOTS-10).
+        let typed_b1 = mk_status(
+            "bot-1-sentry-0123456789ab",
+            Some(bot1_id.clone()),
+            Some("sentry"),
+        );
+        let typed_b2 = mk_status(
+            "bot-2-sentry-0123456789ab",
+            Some(bot2_id.clone()),
+            Some("sentry"),
+        );
+        assert!(matches_tool_status(&typed_b1, &bot1_id, "sentry"));
+        assert!(!matches_tool_status(&typed_b2, &bot1_id, "sentry"));
+        assert!(tool_status_belongs_to_bot(&typed_b1, &bot1));
+        assert!(!tool_status_belongs_to_bot(&typed_b2, &bot1));
+
+        // Legacy N-1 daemon route IDs and bare fixture IDs.
+        let legacy_b1 = mk_status("bot-1-sentry-0123456789ab", None, None);
+        let legacy_b2 = mk_status("bot-2-sentry-0123456789ab", None, None);
+        let bad_hex = mk_status("bot-1-sentry-notvalidhex!", None, None);
+        let bare_sentry = mk_status("sentry", None, None);
+        let bare_notion = mk_status("notion", None, None);
+        let composio_b1 = mk_status("bot-1-composio-fedcba987654", None, None);
+
+        assert!(matches_tool_status(&legacy_b1, &bot1_id, "sentry"));
+        assert!(!matches_tool_status(&legacy_b2, &bot1_id, "sentry"));
+        assert!(!matches_tool_status(&bad_hex, &bot1_id, "sentry"));
+        assert!(matches_tool_status(&bare_sentry, &bot1_id, "sentry"));
+
+        assert!(tool_status_belongs_to_bot(&legacy_b1, &bot1));
+        assert!(tool_status_belongs_to_bot(&composio_b1, &bot1));
+        assert!(!tool_status_belongs_to_bot(&legacy_b2, &bot1));
+        assert!(
+            !tool_status_belongs_to_bot(&bare_notion, &bot1),
+            "unconfigured curated app ID must not count toward another bot's tool count (BOTS-10)"
+        );
+        assert!(!matches_tool_status(&legacy_b1, &bot2_id, "sentry"));
+    }
+
+    #[gpui::test]
+    fn save_mcp_tools_rotation_failure_preserves_existing_secret_and_delete_updates_before_delete(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_id = BotId::new("bot-1").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "Ops", "claude", 1_000).unwrap();
+        let existing_ref = mcp_secret_ref(bot_id.as_str(), "datadog");
+        let mut existing_tool = dummy_tool("datadog", "Datadog");
+        existing_tool.secret_ref = Some(existing_ref.clone());
+        let mut custom_tool = dummy_tool("my-custom", "My Custom");
+        let custom_ref = mcp_secret_ref(bot_id.as_str(), "my-custom");
+        custom_tool.secret_ref = Some(custom_ref.clone());
+        bot.mcp_tools = vec![existing_tool, custom_tool];
+
+        let fail_update = Arc::new(Mutex::new(true));
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let bot_state = Arc::new(Mutex::new(bot));
+
+        let fu = fail_update.clone();
+        let lg = log.clone();
+        let bs = bot_state.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bs.lock().unwrap().clone()])),
+            BotRpcRequest::SetSecret { .. } => {
+                lg.lock().unwrap().push("SetSecret");
+                Ok(BotRpcResponse::Ok)
+            }
+            BotRpcRequest::DeleteSecret { .. } => {
+                lg.lock().unwrap().push("DeleteSecret");
+                Ok(BotRpcResponse::Ok)
+            }
+            BotRpcRequest::UpdateBot(p) => {
+                lg.lock().unwrap().push("UpdateBot");
+                if *fu.lock().unwrap() {
+                    Err("simulated update failure".to_owned())
+                } else {
+                    let mut b = bs.lock().unwrap();
+                    if let Some(tools) = &p.mcp_tools {
+                        b.mcp_tools.clone_from(tools);
+                    }
+                    Ok(BotRpcResponse::Bot(Box::new(b.clone())))
+                }
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.run_until_parked();
+
+        // 1. Rotating an EXISTING secret_ref when UpdateBot fails must NOT delete the secret.
+        let tools_snap = bot_state.lock().unwrap().mcp_tools.clone();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.save_mcp_tools(
+                    bot_id.clone(),
+                    tools_snap,
+                    Some((existing_ref.clone(), "new-key".to_owned())),
+                    Vec::new(),
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["SetSecret", "UpdateBot"],
+            "rotation failure must not DeleteSecret an already-configured secret (BOTS-12)"
+        );
+
+        // 2. Saving a BRAND-NEW secret_ref when UpdateBot fails DOES roll back via DeleteSecret.
+        log.lock().unwrap().clear();
+        let new_ref = mcp_secret_ref(bot_id.as_str(), "linear");
+        let tools_snap = bot_state.lock().unwrap().mcp_tools.clone();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.save_mcp_tools(
+                    bot_id.clone(),
+                    tools_snap,
+                    Some((new_ref.clone(), "fresh-key".to_owned())),
+                    Vec::new(),
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["SetSecret", "UpdateBot", "DeleteSecret"],
+            "newly created secret_ref must roll back on UpdateBot failure (BOTS-12)"
+        );
+
+        // 3. delete_mcp_secret must UpdateBot FIRST, then DeleteSecret.
+        *fail_update.lock().unwrap() = false;
+        log.lock().unwrap().clear();
+        let tools_snap = bot_state.lock().unwrap().mcp_tools.clone();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.delete_mcp_secret(bot_id.clone(), "datadog", tools_snap, existing_ref, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["UpdateBot", "DeleteSecret"],
+            "delete_mcp_secret must clear config before DeleteSecret (BOTS-12)"
+        );
+
+        // 4. remove_custom_mcp_tool must UpdateBot FIRST, then DeleteSecret for its orphan secret.
+        log.lock().unwrap().clear();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.remove_custom_mcp_tool(bot_id.clone(), "my-custom", cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["UpdateBot", "DeleteSecret"],
+            "remove_custom_mcp_tool must clean up orphaned secret_ref after UpdateBot (BOTS-12)"
+        );
     }
 }
