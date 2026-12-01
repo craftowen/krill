@@ -1317,6 +1317,9 @@ impl Indexer {
                         let mut messages = Vec::new();
                         for value in session.messages {
                             let role = value.get("role").and_then(Value::as_str).unwrap_or("user");
+                            if matches!(role, "system" | "developer" | "agent-switched" | "idle") {
+                                continue;
+                            }
                             extract_content_messages(role, &value, &mut messages);
                             if let Some(parts) = value.get("parts").and_then(Value::as_array) {
                                 for part in parts {

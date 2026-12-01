@@ -492,6 +492,7 @@ fn title_indicates_agent_waiting(title: &str) -> bool {
         "gemini",
         "cursor",
         "opencode",
+        "pi",
         "copilot",
         "aider",
         "kimi",
@@ -536,7 +537,10 @@ fn screen_shows_active_work(screen: &str) -> bool {
         .any(|line| {
             contains_ascii_ci(line, b"esc to interrupt")
                 || contains_ascii_ci(line, b"esc to cancel")
+                || contains_ascii_ci(line, b"esc interrupt")
+                || contains_ascii_ci(line, b"esc again to interrupt")
                 || line.contains("• Working")
+                || contains_ascii_ci(line, b"working...")
                 || line.contains("Generating...")
                 || line.contains("Thinking...")
                 || line

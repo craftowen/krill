@@ -89,6 +89,7 @@ impl VaultAgent {
         {
             Some(Self::Agy)
         } else if trimmed.eq_ignore_ascii_case("opencode")
+            || trimmed.eq_ignore_ascii_case("opencode2")
             || trimmed.eq_ignore_ascii_case("open-code")
         {
             Some(Self::OpenCode)

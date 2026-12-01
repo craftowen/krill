@@ -666,10 +666,13 @@ impl Tap {
         ))
     }
 
-    /// Cell-aware idle composer check (dimmed placeholder prompts on Claude/Codex/Agy).
+    /// Cell-aware idle composer check (dimmed placeholder prompts on Claude/Codex/Agy/Pi/OpenCode).
     pub(crate) fn is_idle_composer(&self, agent: &str) -> bool {
         let canonical = krill_proto::agent::canonical_id(agent);
-        if !matches!(canonical, "claude" | "codex" | "agy") {
+        if !matches!(
+            canonical,
+            "claude" | "codex" | "agy" | "pi" | "opencode" | "opencode2"
+        ) {
             return false;
         }
         let screen = self.0.live().engine.screen();

@@ -309,8 +309,17 @@ fn collect(no_start: bool) -> Collected {
         .into_iter()
         .filter(|id| {
             state_dir.as_deref().is_some_and(|state| {
-                krill_proto::agent::hooks::Agent::parse(id)
-                    .is_some_and(|agent| krill_proto::agent::hooks::receipt(state, agent).exists())
+                krill_proto::agent::hooks::Agent::parse(id).is_some_and(|agent| {
+                    std::fs::read(krill_proto::agent::hooks::receipt(state, agent))
+                        .ok()
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<krill_proto::hook_install::Receipt>(&bytes)
+                                .ok()
+                        })
+                        .is_some_and(|receipt| {
+                            receipt.complete && receipt.agent == *id && !receipt.needs_upgrade()
+                        })
+                })
             })
         })
         .map(str::to_owned)
@@ -562,9 +571,17 @@ fn collect_agents(path: &OsString) -> Vec<AgentFact> {
     let user = file
         .as_deref()
         .and_then(|f| std::fs::read_to_string(f).ok());
-    let agents = Agents::load(user.as_deref())
+    let mut agents = Agents::load(user.as_deref())
         .or_else(|_| Agents::load(None))
         .unwrap_or_default();
+    if !agents.profiles.contains_key("pi")
+        && let Some(pi_profile) = agent::preset_profiles().get("pi")
+        && pi_profile
+            .program()
+            .is_some_and(|prog| agent::which(prog, path).is_some())
+    {
+        agents.profiles.insert("pi".to_owned(), pi_profile.clone());
+    }
     let mut rows: Vec<_> = agents.profiles.into_iter().collect();
     rows.sort_by(|(a, _), (b, _)| {
         agent::profile_rank(a)

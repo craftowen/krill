@@ -7,6 +7,13 @@ use krill_app_core::terminal::path_link::{Cache, PathLink};
 
 use super::*;
 
+/// 파일 칸이 미리볼 수 없는 PDF·미디어는 안내 칸 대신 기본 앱(미리보기 등)으로 바로 연다(채팅 링크와 같은 기대).
+/// 바이너리는 기본 앱이 실행할 수 있어(jar 등) 넣지 않는다.
+pub(super) fn opens_in_default_app(path: &std::path::Path) -> bool {
+    use krill_app_core::file_format::{Kind, classify};
+    matches!(classify(path, &[], 0), Kind::Pdf | Kind::Media)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum FileAction {
     Open,
@@ -22,6 +29,11 @@ impl Shell {
         action: FileAction,
         cx: &mut Context<Self>,
     ) {
+        let action = if matches!(action, FileAction::Open) && opens_in_default_app(&link.path) {
+            FileAction::OpenDefault
+        } else {
+            action
+        };
         let remote = match self
             .layout
             .focused()

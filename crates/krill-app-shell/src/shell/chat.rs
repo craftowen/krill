@@ -1022,6 +1022,14 @@ fn chat_tail_request(session: SessionId, before: Option<u64>) -> String {
     .to_string()
 }
 
+/// 세션 대화 기록의 마지막 쪽(블로킹, 백그라운드에서 부른다).
+pub(super) fn fetch_chat_tail(
+    call: &krill_app_core::agent_history::WorkflowCall,
+    session: SessionId,
+) -> Option<ChatPollSnapshot> {
+    Some(parse_chat_page(&call(&chat_tail_request(session, None)).ok()?)?.snapshot)
+}
+
 fn chat_incremental_poll_request(session: SessionId, offset: u64) -> String {
     serde_json::json!({
         "action": "chat_poll",
@@ -4102,7 +4110,7 @@ impl Shell {
             .is_some_and(|pane| self.send_to_chat_pane(pane, key.1, bytes, cx))
     }
 
-    fn workflow_call_for_key(
+    pub(super) fn workflow_call_for_key(
         &self,
         key: &ChatKey,
     ) -> Option<krill_app_core::agent_history::WorkflowCall> {

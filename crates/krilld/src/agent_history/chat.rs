@@ -1662,6 +1662,15 @@ fn claude_project_name_candidates(cwd: &str) -> (Vec<String>, bool) {
         return (Vec::new(), false);
     }
     let mut raw_variants = vec![trimmed.to_owned()];
+    if let Ok(canon) = fs::canonicalize(trimmed)
+        && let Some(canon_str) = canon.to_str()
+    {
+        let stripped_canon = strip_windows_verbatim(canon_str);
+        let trimmed_canon = stripped_canon.trim().trim_end_matches(['/', '\\']);
+        if !trimmed_canon.is_empty() && trimmed_canon != trimmed {
+            raw_variants.push(trimmed_canon.to_owned());
+        }
+    }
     let mut win_or_msys = false;
 
     if let Some((drive, rest)) = split_win_drive_path(trimmed) {
@@ -1746,6 +1755,15 @@ fn pi_project_name_candidates(cwd: &str) -> (Vec<String>, bool) {
         return (Vec::new(), false);
     }
     let mut raw_variants = vec![trimmed.to_owned()];
+    if let Ok(canon) = fs::canonicalize(trimmed)
+        && let Some(canon_str) = canon.to_str()
+    {
+        let stripped_canon = strip_windows_verbatim(canon_str);
+        let trimmed_canon = stripped_canon.trim().trim_end_matches(['/', '\\']);
+        if !trimmed_canon.is_empty() && trimmed_canon != trimmed {
+            raw_variants.push(trimmed_canon.to_owned());
+        }
+    }
     let mut win_or_msys = false;
 
     if let Some((drive, rest)) = split_win_drive_path(trimmed) {
@@ -2947,7 +2965,30 @@ fn parse_opencode_message_record(
     fingerprint: Option<&mut std::collections::hash_map::DefaultHasher>,
 ) {
     let role = v.get("role").and_then(Value::as_str).unwrap_or("user");
-    if role == "developer" || role == "system" {
+    if role == "developer" || role == "system" || role == "agent-switched" {
+        return;
+    }
+    if role == "idle" {
+        if v.get("outcome").and_then(Value::as_str) == Some("failed")
+            && let Some(err) = v
+                .get("error")
+                .and_then(|e| {
+                    e.as_str()
+                        .or_else(|| e.get("message").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            push_item(
+                out,
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: bounded(err, MAX_CHAT_TEXT),
+                    is_error: true,
+                    ..ChatItem::default()
+                },
+            );
+        }
         return;
     }
     let default_kind = if role == "assistant" {
@@ -2955,7 +2996,27 @@ fn parse_opencode_message_record(
     } else {
         ChatItemKind::User
     };
-    parse_content_blocks(default_kind, v, out);
+    if let Some(content_arr) = v.get("content").and_then(Value::as_array) {
+        for block in content_arr {
+            if block.is_object() {
+                parse_opencode_part(default_kind, block, out);
+            } else if let Some(s) = block.as_str() {
+                let cleaned = clean_user_or_assistant_text(default_kind, s);
+                if !cleaned.is_empty() {
+                    push_item(
+                        out,
+                        ChatItem {
+                            kind: default_kind,
+                            text: bounded(&cleaned, MAX_CHAT_TEXT),
+                            ..ChatItem::default()
+                        },
+                    );
+                }
+            }
+        }
+    } else {
+        parse_content_blocks(default_kind, v, out);
+    }
     if let Some(parts) = v.get("parts").and_then(Value::as_array) {
         for part in parts {
             parse_opencode_part(default_kind, part, out);
@@ -3017,9 +3078,23 @@ fn parse_opencode_part(default_kind: ChatItemKind, part: &Value, out: &mut Vec<C
                 .or_else(|| part.get("input"))
                 .unwrap_or(&Value::Null);
             emit_tool_or_special(name, id, input, out);
-            if let Some(output) = state.get("output").and_then(Value::as_str)
+            let result_text = state
+                .get("output")
+                .and_then(Value::as_str)
+                .or_else(|| state.get("content").and_then(Value::as_str))
+                .or_else(|| {
+                    state.get("error").and_then(|e| {
+                        e.as_str()
+                            .or_else(|| e.get("message").and_then(Value::as_str))
+                    })
+                });
+            if let Some(output) = result_text
                 && !output.trim().is_empty()
             {
+                let is_err = state.get("status").and_then(Value::as_str) == Some("error")
+                    || (state.get("output").is_none()
+                        && state.get("content").is_none()
+                        && state.get("error").is_some());
                 push_item(
                     out,
                     ChatItem {
@@ -3027,7 +3102,7 @@ fn parse_opencode_part(default_kind: ChatItemKind, part: &Value, out: &mut Vec<C
                         tool_name: bounded(name, MAX_TEXT),
                         tool_id: bounded(id, MAX_TEXT),
                         text: bounded(output.trim(), MAX_CHAT_TEXT),
-                        is_error: state.get("status").and_then(Value::as_str) == Some("error"),
+                        is_error: is_err,
                         ..ChatItem::default()
                     },
                 );

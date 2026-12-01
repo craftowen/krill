@@ -134,6 +134,32 @@ fn trim_snapshot_secondary_sections(data: &mut Value) {
     }
 }
 
+/// Orders sessions before applying the 64-card mobile snapshot cap (`MOB-11`):
+/// live sessions ahead of exited ones, bot sessions protected ahead of generic ones,
+/// active attention states (`Waiting`/`Blocked`/`Working`) ahead of idle, then newest first.
+fn prioritize_snapshot_sessions(
+    sessions: &mut [crate::registry::MobileSessionRow],
+    bot_session_ids: &HashSet<SessionId>,
+) {
+    sessions.sort_by_key(|row| {
+        let exited = row.info.status.is_some();
+        let is_bot = bot_session_ids.contains(&row.info.session);
+        let state_rank: u8 = match row.status.state {
+            control::AgentState::Waiting | control::AgentState::Blocked => 0,
+            control::AgentState::Working => 1,
+            control::AgentState::Done => 2,
+            control::AgentState::Unknown => 3,
+            control::AgentState::Exited => 4,
+        };
+        (
+            exited,
+            !is_bot,
+            state_rank,
+            std::cmp::Reverse(row.info.session.0),
+        )
+    });
+}
+
 pub(super) fn bound_snapshot_payload(data: &mut Value) {
     if json_byte_len(data) <= SNAPSHOT_MAX_DATA_BYTES {
         return;
@@ -540,7 +566,66 @@ fn quick_commands_json(dir: Option<&Path>) -> Value {
         .collect()
 }
 
-/// `create_terminal`이 받는 에이전트 프로필(`registry` create와 같은 출처) id·이름, 표준 순서. 설정을 못 읽으면 빈 목록.
+fn agent_profile_installed(profile: &krill_proto::agent::Profile) -> bool {
+    use krill_proto::os::ffi::OsStrExt as _;
+    let Some(program) = profile.program() else {
+        return false;
+    };
+    let path = Path::new(program);
+    if program.contains(std::path::is_separator) {
+        return krill_proto::agent::which(program, std::ffi::OsStr::new("")).is_some();
+    }
+    if path.components().count() > 1 {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        return krill_proto::agent::which(file_name, parent.as_os_str()).is_some();
+    }
+    if let Some(profile_path) = profile
+        .env
+        .iter()
+        .find(|(k, _)| {
+            #[cfg(windows)]
+            {
+                k.eq_ignore_ascii_case("PATH")
+            }
+            #[cfg(not(windows))]
+            {
+                k.as_str() == "PATH"
+            }
+        })
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+        && krill_proto::agent::which(program, std::ffi::OsStr::new(profile_path)).is_some()
+    {
+        return true;
+    }
+    let login_path = std::ffi::OsStr::from_bytes(crate::shell::login_path());
+    if krill_proto::agent::which(program, login_path).is_some() {
+        return true;
+    }
+    if let Some(env_path) = std::env::var_os("PATH")
+        && krill_proto::agent::which(program, &env_path).is_some()
+    {
+        return true;
+    }
+    krill_proto::os::home_dir()
+        .and_then(|home| {
+            #[cfg(unix)]
+            {
+                let fallback = crate::shell::fallback_agent_path(Some(home.as_os_str().as_bytes()));
+                krill_proto::agent::which(program, std::ffi::OsStr::from_bytes(&fallback))
+            }
+            #[cfg(not(unix))]
+            {
+                krill_proto::agent::which(program, home.join(".local/bin").as_os_str())
+            }
+        })
+        .is_some()
+}
+
+/// `create_terminal`이 받는 에이전트 프로필(`registry` create와 같은 출처) id·이름·설치 여부, 표준 순서. 설정을 못 읽으면 빈 목록.
 /// 미설치 CLI도 싣는다 — 띄우면 로그인 셸 preflight가 설치 안내를 보여 준다.
 fn format_agents_json(agents: Option<&krill_proto::agent::Agents>) -> Value {
     let Some(agents) = agents else {
@@ -552,7 +637,13 @@ fn format_agents_json(agents: Option<&krill_proto::agent::Agents>) -> Value {
     });
     entries
         .into_iter()
-        .map(|(id, p)| json!({"id":id,"name":p.name}))
+        .map(|(id, p)| {
+            json!({
+                "id": id,
+                "name": p.name,
+                "installed": agent_profile_installed(p),
+            })
+        })
         .collect()
 }
 
@@ -1224,6 +1315,72 @@ struct PreparedPhoto {
     data: String,
 }
 
+const CHAT_PAGE_MAX_BYTES: usize = ipc::MAX_FRAME.saturating_sub(1024);
+
+fn shrink_chat_item_strings(item: &mut Value, max_chars: usize) -> bool {
+    let Some(obj) = item.as_object_mut() else {
+        return false;
+    };
+    let mut shrank = false;
+    for (key, val) in obj.iter_mut() {
+        if matches!(key.as_str(), "id" | "kind" | "at" | "tool_name") {
+            continue;
+        }
+        if let Value::String(s) = val
+            && s.chars().count() > max_chars
+        {
+            truncate_string_value(val, max_chars);
+            shrank = true;
+        }
+    }
+    shrank
+}
+
+/// Ensures serialized `chat_poll` / `chat_delta` responses always stay strictly below
+/// `MAX_FRAME - 1024` so a burst of large tool outputs never overflows `Backend::request`
+/// into an infinite `"response unavailable"` retry storm (`MOB-7`).
+fn bound_chat_page_value(value: &mut Value) {
+    if wrapped_ok_len(value) <= CHAT_PAGE_MAX_BYTES {
+        return;
+    }
+    let mut dropped_front = false;
+    while wrapped_ok_len(value) > CHAT_PAGE_MAX_BYTES {
+        let len = value
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if len <= 1 {
+            break;
+        }
+        let drop_count = (len / 2).max(1).min(len - 1);
+        if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+            items.drain(..drop_count);
+            dropped_front = true;
+        }
+    }
+    if wrapped_ok_len(value) > CHAT_PAGE_MAX_BYTES {
+        for cap in [65_536usize, 16_384, 4_096, 1_024, 256] {
+            if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+                for item in items.iter_mut() {
+                    shrink_chat_item_strings(item, cap);
+                }
+            }
+            if wrapped_ok_len(value) <= CHAT_PAGE_MAX_BYTES {
+                break;
+            }
+        }
+    }
+    if wrapped_ok_len(value) > CHAT_PAGE_MAX_BYTES
+        && let Some(items) = value.get_mut("items").and_then(Value::as_array_mut)
+    {
+        items.clear();
+        dropped_front = true;
+    }
+    if dropped_front && let Some(obj) = value.as_object_mut() {
+        obj.insert("has_earlier".into(), Value::Bool(true));
+    }
+}
+
 fn chat_page_value(
     mut snapshot: krill_proto::agent_history::ChatPollSnapshot,
     offset: u64,
@@ -1266,6 +1423,7 @@ fn chat_page_value(
             }
         }
     }
+    bound_chat_page_value(&mut value);
     Ok(value)
 }
 
@@ -1772,7 +1930,33 @@ impl Backend {
                     None
                 };
                 let send_text = clear_cmd.as_deref().unwrap_or(&combined);
-                let result = self.send_prompt(session, send_text);
+                // MOB-1: Route non-clear prompts for bot-bound sessions through BotRuntime's
+                // serialized owner-prompt delivery (preamble gate + delivery lock + startup error check).
+                let bot_binding = if clear_cmd.is_none() && !send_text.trim().is_empty() {
+                    self.registry.upgrade().and_then(|reg| {
+                        let bots = Arc::clone(reg.bots_if_configured()?);
+                        let bot_id = bots.bot_id_for_session_in(&reg, SessionId(session))?;
+                        Some((reg, bots, bot_id))
+                    })
+                } else {
+                    None
+                };
+                let delivered_via_bot = bot_binding.is_some();
+                let result = if let Some((reg, bots, bot_id)) = bot_binding {
+                    self.ensure_not_agy_auth_screen(session).and_then(|()| {
+                        bots.deliver_owner_prompt_in(&reg, &bot_id, SessionId(session), send_text)
+                            .map_err(|err| match err {
+                                crate::bots::runtime::BotStartError::Refused(refusal) => {
+                                    io::Error::other(BotRefusedIoError(refusal))
+                                }
+                                crate::bots::runtime::BotStartError::Other(msg) => {
+                                    io::Error::other(msg)
+                                }
+                            })
+                    })
+                } else {
+                    self.send_prompt(session, send_text)
+                };
                 if result.is_err() {
                     for path in saved_paths {
                         fs::remove_file(path).ok();
@@ -1790,10 +1974,11 @@ impl Backend {
                     if let Some(baseline) = agy_steer_baseline {
                         self.promote_agy_steer_if_queued(session, send_text, baseline);
                     }
-                    if let Some(reg) = self.registry.upgrade()
-                        && let Some(bots) = reg.bots_if_initialized()
+                    if !delivered_via_bot
+                        && let Some(reg) = self.registry.upgrade()
+                        && let Some(bots) = reg.bots_if_configured()
                     {
-                        bots.on_owner_prompt_submitted(SessionId(session), send_text);
+                        bots.on_owner_prompt_submitted_in(&reg, SessionId(session), send_text);
                     }
                 }
                 if clear_cmd.is_some() {
@@ -1858,11 +2043,30 @@ impl Backend {
                 }
                 self.ensure_not_agy_auth_screen(session)?;
                 if trimmed_prompt.is_some() {
-                    self.input_paced(
-                        session,
-                        &[payload, b"\r".to_vec()],
-                        Duration::from_millis(60),
-                    )?;
+                    // MOB-14: Route bot session photo+prompt submissions through serialized bot
+                    // delivery so preamble gate, owner_turn_pending, and chat_log stay consistent.
+                    let bot_binding = self.registry.upgrade().and_then(|reg| {
+                        let bots = Arc::clone(reg.bots_if_configured()?);
+                        let bot_id = bots.bot_id_for_session_in(&reg, SessionId(session))?;
+                        Some((reg, bots, bot_id))
+                    });
+                    if let Some((reg, bots, bot_id)) = bot_binding {
+                        bots.deliver_owner_prompt_in(&reg, &bot_id, SessionId(session), &combined)
+                            .map_err(|err| match err {
+                                crate::bots::runtime::BotStartError::Refused(refusal) => {
+                                    io::Error::other(BotRefusedIoError(refusal))
+                                }
+                                crate::bots::runtime::BotStartError::Other(msg) => {
+                                    io::Error::other(msg)
+                                }
+                            })?;
+                    } else {
+                        self.input_paced(
+                            session,
+                            &[payload, b"\r".to_vec()],
+                            Duration::from_millis(60),
+                        )?;
+                    }
                 } else {
                     self.input(session, payload)?;
                 }
@@ -1882,7 +2086,14 @@ impl Backend {
                         crate::agent_history::chat::latest_page(resolved, end_offset)?;
                     let mut value = chat_page_value(snapshot, start)?;
                     if let Some(object) = value.as_object_mut() {
-                        object.insert("has_earlier".into(), (start > 0).into());
+                        let already_has_earlier = object
+                            .get("has_earlier")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        object.insert(
+                            "has_earlier".into(),
+                            (start > 0 || already_has_earlier).into(),
+                        );
                         if let Some(ms) = registry.chat_cleared_at_ms(SessionId(session)) {
                             object.insert("cleared_at_ms".into(), ms.into());
                         }
@@ -2239,7 +2450,11 @@ impl Backend {
                 self.ensure_bots_active()?;
                 let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
                 let name = name
-                    .map(|n| krill_proto::bots::validate_bot_name(&n).map_err(|_| invalid()))
+                    .map(|n| {
+                        krill_proto::bots::validate_bot_name(&n).map_err(|err| {
+                            io::Error::new(io::ErrorKind::InvalidInput, err.to_string())
+                        })
+                    })
                     .transpose()?;
                 let description = validate_opt_bot_text(
                     description.as_deref(),
@@ -2308,8 +2523,11 @@ impl Backend {
                 initial_soul,
                 skills,
             } => {
-                let name = krill_proto::bots::validate_bot_name(&name).map_err(|_| invalid())?;
-                let agent_id = validate_bot_token(&agent_id, 64)?;
+                let name = krill_proto::bots::validate_bot_name(&name)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+                let agent_id =
+                    krill_proto::agent::canonical_id(&validate_bot_token(&agent_id, 64)?)
+                        .to_owned();
                 let description = validate_bot_text(
                     &description,
                     krill_proto::bots::BOT_DESCRIPTION_MAX_BYTES,
@@ -2320,7 +2538,9 @@ impl Backend {
                     slug.as_deref(),
                     krill_proto::bots::BOT_SLUG_MAX_BYTES,
                 )? {
-                    Some(s) => Some(krill_proto::bots::BotSlug::new(&s).map_err(|_| invalid())?),
+                    Some(s) => Some(krill_proto::bots::BotSlug::new(&s).map_err(|err| {
+                        io::Error::new(io::ErrorKind::InvalidInput, err.to_string())
+                    })?),
                     None => None,
                 };
                 let avatar_color = validate_opt_bot_token(avatar_color.as_deref(), 32)?;
@@ -3404,6 +3624,7 @@ impl Backend {
                 "count": 0,
                 "needs_you": 0,
                 "pending_access": 0,
+                "live_sessions": 0,
             }));
         }
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
@@ -3416,10 +3637,17 @@ impl Backend {
             .iter()
             .filter(|req| req.status == krill_proto::bots::BotAccessRequestStatus::Pending)
             .count();
+        let live_sessions = mgr
+            .runtime()
+            .list_sessions_for_store(mgr.store(), &registry, None)
+            .into_iter()
+            .filter(|s| s.live)
+            .count();
         Ok(json!({
             "count": count,
             "needs_you": needs_you,
             "pending_access": pending_access,
+            "live_sessions": live_sessions,
         }))
     }
 
@@ -4448,9 +4676,22 @@ impl Backend {
         let dashboard = registry.mobile_dashboard_inputs_swr()?;
         let catalog = self.catalog(&dashboard.repositories);
         *catalog_used = Some(Arc::clone(&catalog));
-        let truncated = dashboard.sessions.len() > 64;
-        let rows: Vec<_> = dashboard
-            .sessions
+        let mut sessions = dashboard.sessions;
+        let truncated = sessions.len() > 64;
+        if truncated {
+            let bot_session_ids: HashSet<SessionId> = registry
+                .bots_if_configured()
+                .map(|mgr| {
+                    mgr.runtime()
+                        .list_sessions(&registry, None)
+                        .into_iter()
+                        .map(|s| s.session_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            prioritize_snapshot_sessions(&mut sessions, &bot_session_ids);
+        }
+        let rows: Vec<_> = sessions
             .into_iter()
             .take(64)
             .map(|row| {
@@ -5973,7 +6214,9 @@ mod tests {
                 .collect()
         };
         let builtin = agents_json(None);
-        assert_eq!(builtin[0], json!({"id":"claude","name":"Claude Code"}));
+        assert_eq!(builtin[0]["id"], "claude");
+        assert_eq!(builtin[0]["name"], "Claude Code");
+        assert!(builtin[0]["installed"].is_boolean());
         assert_eq!(
             ids(builtin),
             ["claude", "codex", "agy", "cursor", "opencode"]
@@ -5989,7 +6232,7 @@ mod tests {
         let user = agents_json(Some(&dir));
         assert_eq!(
             user.as_array().unwrap().last(),
-            Some(&json!({"id":"my-bot","name":"My Bot"}))
+            Some(&json!({"id":"my-bot","name":"My Bot","installed":false}))
         );
         fs::write(dir.join(krill_proto::agent::FILE_NAME), "not toml [").unwrap();
         assert_eq!(agents_json(Some(&dir)), json!([]));
@@ -6577,10 +6820,23 @@ mod tests {
 
         let agents = snap["data"]["agents"].as_array().unwrap();
         assert_eq!(
-            agents.first(),
-            Some(&json!({"id":"claude","name":"Claude Code"}))
+            agents.first().and_then(|a| a.get("id")),
+            Some(&json!("claude"))
         );
-        assert_eq!(agents.last(), Some(&json!({"id":"my-bot","name":"My Bot"})));
+        assert_eq!(
+            agents.first().and_then(|a| a.get("name")),
+            Some(&json!("Claude Code"))
+        );
+        assert!(
+            agents
+                .first()
+                .and_then(|a| a.get("installed"))
+                .is_some_and(Value::is_boolean)
+        );
+        assert_eq!(
+            agents.last(),
+            Some(&json!({"id":"my-bot","name":"My Bot","installed":false}))
+        );
 
         assert_eq!(backend.cwd(session_id).unwrap(), canonical_repo);
         assert_eq!(
@@ -7423,7 +7679,7 @@ mod revision_tests {
         assert_eq!(snap_empty["ok"], true, "{snap_empty}");
         assert_eq!(
             snap_empty["data"]["bots"],
-            json!({"count": 0, "needs_you": 0, "pending_access": 0})
+            json!({"count": 0, "needs_you": 0, "pending_access": 0, "live_sessions": 0})
         );
         let empty_bots: Value =
             serde_json::from_str(&backend.request(r#"{"action":"bots.list"}"#)).unwrap();
@@ -7563,7 +7819,7 @@ mod revision_tests {
         assert_eq!(snap_active["ok"], true, "{snap_active}");
         assert_eq!(
             snap_active["data"]["bots"],
-            json!({"count": 1, "needs_you": 1, "pending_access": 1})
+            json!({"count": 1, "needs_you": 1, "pending_access": 1, "live_sessions": 0})
         );
 
         // 1. bots.list
@@ -9576,5 +9832,430 @@ value = "{}"
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mob_1_and_mob_14_prompt_and_photo_route_bound_bot_sessions_through_serialized_delivery() {
+        use crate::bots::runtime::BotSessionBinding;
+        use krill_proto::bots::{
+            BotRpcRequest, BotRpcResponse, BotSessionKind, CreateBotParams, MemorySnapshot,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "mk-pwa-mob1-mob14-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        let mgr = registry.bots().unwrap();
+        let bot = match mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Serialized Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Tests MOB-1 & MOB-14".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => *b,
+            other => panic!("unexpected create bot reply: {other:?}"),
+        };
+
+        let sid = SessionId(777);
+        crate::session::lock(mgr.runtime().sessions_for_test()).insert(
+            sid,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 0,
+                label: "Home".to_owned(),
+                created_at_ms: unix_ms(),
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "mob1-test".into(),
+                instance_id: 1,
+            },
+        );
+
+        // MOB-1: Action::Prompt routes through BotRuntime::deliver_owner_prompt, returning
+        // the bot-specific actionable error instead of falling through to raw PTY/invalid.
+        let prompt_res: Value =
+            serde_json::from_str(&backend.request(
+                &json!({"action":"prompt","session":sid.0,"text":"hello bot"}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(prompt_res["ok"], false, "{prompt_res}");
+        assert!(
+            prompt_res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("bot session is not running")),
+            "MOB-1: expected serialized bot delivery error, got: {prompt_res}"
+        );
+
+        // MOB-14: Action::Photo with prompt ALSO routes through serialized bot delivery.
+        let tiny_png_b64 = crate::mobile::ws::base64(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82",
+            false,
+        );
+        let photo_res: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "photo",
+                    "session": sid.0,
+                    "mime": "image/png",
+                    "data": tiny_png_b64,
+                    "prompt": "inspect this"
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(photo_res["ok"], false, "{photo_res}");
+        assert!(
+            photo_res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("bot session is not running")),
+            "MOB-14: expected serialized bot delivery error for photo+prompt, got: {photo_res}"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mob_2_bots_sessions_rpc_exposes_kind_and_sorts_home_first() {
+        use crate::bots::runtime::BotSessionBinding;
+        use krill_proto::bots::{
+            BotRpcRequest, BotRpcResponse, BotSessionKind, CreateBotParams, MemorySnapshot,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("mk-pwa-mob2-{}-{}", std::process::id(), unix_ms()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        let mgr = registry.bots().unwrap();
+        let bot = match mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Kind Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Tests MOB-2".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => *b,
+            other => panic!("unexpected create bot reply: {other:?}"),
+        };
+
+        {
+            let now = unix_ms();
+            let mut map = crate::session::lock(mgr.runtime().sessions_for_test());
+            map.insert(
+                SessionId(201),
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Group,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 0,
+                    label: "Eng Group".to_owned(),
+                    created_at_ms: now.saturating_add(1_000),
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            map.insert(
+                SessionId(202),
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 0,
+                    label: "Home".to_owned(),
+                    created_at_ms: now,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "mob2-test".into(),
+                instance_id: 1,
+            },
+        );
+        let resp: Value =
+            serde_json::from_str(&backend.request(
+                &json!({"action":"bots.sessions.list","bot_id":bot.id.as_str()}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(resp["ok"], true, "{resp}");
+        let sessions = resp["data"]["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["session_id"], 202);
+        assert_eq!(sessions[0]["kind"], "home");
+        assert_eq!(sessions[1]["session_id"], 201);
+        assert_eq!(sessions[1]["kind"], "group");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mob_7_chat_page_value_stays_strictly_below_max_frame() {
+        use krill_proto::agent_history::{ChatItem, ChatItemKind, ChatPollSnapshot};
+
+        let make_item = |text: String| ChatItem {
+            kind: ChatItemKind::Assistant,
+            text,
+            ..Default::default()
+        };
+
+        // Case 1: Many items totaling > 1.5 MiB drop oldest items from front and mark has_earlier.
+        let mut many_items = Vec::new();
+        for i in 0..160 {
+            many_items.push(make_item(format!("msg-{i}: {}", "a".repeat(12_000))));
+        }
+        let val_many = chat_page_value(
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: "s-many".into(),
+                transcript_path: "/tmp/t.jsonl".into(),
+                next_offset: 2_000_000,
+                reset: false,
+                bound: true,
+                items: many_items,
+            },
+            0,
+        )
+        .unwrap();
+        assert!(
+            wrapped_ok_len(&val_many) <= CHAT_PAGE_MAX_BYTES,
+            "MOB-7: bounded multi-item page must fit below MAX_FRAME-1024, got {}",
+            wrapped_ok_len(&val_many)
+        );
+        assert_eq!(val_many["has_earlier"], true);
+        let kept = val_many["items"].as_array().unwrap();
+        assert!(!kept.is_empty());
+        assert!(
+            kept.last()
+                .and_then(|v| v["text"].as_str())
+                .is_some_and(|s| s.starts_with("msg-159:")),
+            "newest item must be preserved when trimming oldest front items"
+        );
+
+        // Case 2: Single giant 1.5 MiB item truncates strings safely below MAX_FRAME-1024.
+        let val_single = chat_page_value(
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: "s-one".into(),
+                transcript_path: "/tmp/t2.jsonl".into(),
+                next_offset: 1_600_000,
+                reset: false,
+                bound: true,
+                items: vec![make_item("z".repeat(1_500_000))],
+            },
+            0,
+        )
+        .unwrap();
+        assert!(
+            wrapped_ok_len(&val_single) <= CHAT_PAGE_MAX_BYTES,
+            "MOB-7: single giant item must truncate below MAX_FRAME-1024, got {}",
+            wrapped_ok_len(&val_single)
+        );
+        assert_eq!(val_single["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mob_9_bots_create_canonicalizes_agent_and_returns_readable_validation_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("mk-pwa-mob9-{}-{}", std::process::id(), unix_ms()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "mob9-test".into(),
+                instance_id: 1,
+            },
+        );
+
+        // Non-canonical agent_id alias ("antigravity") is canonicalized to "agy".
+        let created: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.create",
+                    "name": "Alias Bot",
+                    "agent_id": "antigravity",
+                    "description": ""
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["data"]["bot"]["agent_id"], "agy");
+
+        // Name exceeding 64 UTF-8 bytes returns readable BotValidationError, NOT generic framing error.
+        let long_name = "한".repeat(25); // 75 UTF-8 bytes > 64
+        let long_res: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.create",
+                    "name": long_name,
+                    "agent_id": "claude",
+                    "description": ""
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(long_res["ok"], false, "{long_res}");
+        let err = long_res["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("64 bytes"),
+            "MOB-9: expected readable 64-byte validation error, got: {err}"
+        );
+        assert!(!err.contains("invalid mobile authentication or frame"));
+
+        // Windows reserved slug returns readable validation error.
+        let reserved: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.create",
+                    "name": "Reserved",
+                    "slug": "con",
+                    "agent_id": "claude",
+                    "description": ""
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(reserved["ok"], false, "{reserved}");
+        assert!(
+            reserved["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("reserved")),
+            "MOB-9: expected reserved slug error, got: {reserved}"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mob_11_prioritize_snapshot_sessions_preserves_live_bot_sessions_beyond_64_cap() {
+        use crate::registry::MobileSessionRow;
+
+        let make_status = |state: control::AgentState| control::AgentStatus {
+            state,
+            source: None,
+            confidence: control::Confidence::Low,
+            agent: String::new(),
+            since_unix_ns: 0,
+            foreground: None,
+            title: None,
+            subagents: Vec::new(),
+            root_shell: None,
+            startup_stall: None,
+            turn_error: None,
+        };
+        let mut rows = Vec::new();
+        for i in 1..=65u64 {
+            rows.push(MobileSessionRow {
+                info: control::Info {
+                    session: SessionId(i),
+                    pid: 1000 + u32::try_from(i).unwrap(),
+                    status: Some(0),
+                },
+                cwd: b"/tmp/old".to_vec(),
+                status: make_status(control::AgentState::Exited),
+            });
+        }
+        for i in 66..=69u64 {
+            rows.push(MobileSessionRow {
+                info: control::Info {
+                    session: SessionId(i),
+                    pid: 1000 + u32::try_from(i).unwrap(),
+                    status: None,
+                },
+                cwd: b"/tmp/live".to_vec(),
+                status: make_status(control::AgentState::Done),
+            });
+        }
+        // Session 70: newly created live bot session.
+        rows.push(MobileSessionRow {
+            info: control::Info {
+                session: SessionId(70),
+                pid: 2070,
+                status: None,
+            },
+            cwd: b"/tmp/bot".to_vec(),
+            status: make_status(control::AgentState::Done),
+        });
+        let bot_ids: HashSet<SessionId> = [SessionId(70)].into_iter().collect();
+        prioritize_snapshot_sessions(&mut rows, &bot_ids);
+        let kept: Vec<u64> = rows
+            .into_iter()
+            .take(64)
+            .map(|r| r.info.session.0)
+            .collect();
+        assert_eq!(kept.len(), 64);
+        assert_eq!(kept[0], 70, "MOB-11: live bot session must rank first");
+        assert!(kept.contains(&69) && kept.contains(&66));
     }
 }

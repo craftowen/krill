@@ -995,6 +995,8 @@ impl SettingsView {
                                 | "cursor"
                                 | "cursor-agent"
                                 | "opencode"
+                                | "opencode2"
+                                | "pi"
                         )
                     });
                 let mut meta_line = format!("{} · {} · {}", sched.cron, cmd_str, sched.cwd);

@@ -155,9 +155,12 @@ const FALLBACK_SHELL_REMOVED_ENVS: &[&str] = &[
     "KRILL_ACCOUNT_PROVIDER",
     "KRILL_ACCOUNT_DIR",
     "KRILL_OPENCODE_INSTRUCTIONS_DIR",
+    "KRILL_OPENCODE_CONFIG_CONTENT",
+    "KRILL_PI_MCP_SERVERS",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "OPENCODE_CONFIG_DIR",
+    "OPENCODE_CONFIG_CONTENT",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "OPENCODE_DB",
@@ -196,6 +199,7 @@ pub(super) fn command(program: &OsStr, mut env: Vec<(Vec<u8>, Vec<u8>)>) -> Opti
         ProviderKind::parse(std::str::from_utf8(&value(b"KRILL_ACCOUNT_PROVIDER")).ok()?);
     let dir = value(b"KRILL_ACCOUNT_DIR");
     let opencode_instructions_dir = value(b"KRILL_OPENCODE_INSTRUCTIONS_DIR");
+    let opencode_config_content = value(b"KRILL_OPENCODE_CONFIG_CONTENT");
     if let Some(provider) = provider {
         env.retain(|(key, _)| {
             !key.eq_ignore_ascii_case(provider.env_var().as_bytes())
@@ -248,10 +252,17 @@ pub(super) fn command(program: &OsStr, mut env: Vec<(Vec<u8>, Vec<u8>)>) -> Opti
         env.retain(|(key, _)| !key.eq_ignore_ascii_case(b"OPENCODE_CONFIG_DIR"));
         env.push((b"OPENCODE_CONFIG_DIR".to_vec(), opencode_instructions_dir));
     }
+    if !opencode_config_content.is_empty()
+        && provider.is_none_or(|kind| kind == ProviderKind::OpenCode)
+    {
+        env.retain(|(key, _)| !key.eq_ignore_ascii_case(b"OPENCODE_CONFIG_CONTENT"));
+        env.push((b"OPENCODE_CONFIG_CONTENT".to_vec(), opencode_config_content));
+    }
     env.retain(|(key, _)| {
         !key.eq_ignore_ascii_case(b"KRILL_ACCOUNT_PROVIDER")
             && !key.eq_ignore_ascii_case(b"KRILL_ACCOUNT_DIR")
             && !key.eq_ignore_ascii_case(b"KRILL_OPENCODE_INSTRUCTIONS_DIR")
+            && !key.eq_ignore_ascii_case(b"KRILL_OPENCODE_CONFIG_CONTENT")
     });
     dedupe_env_ci(&mut env);
     let path = env

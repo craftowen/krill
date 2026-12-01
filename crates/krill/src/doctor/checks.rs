@@ -107,8 +107,8 @@ pub struct Facts {
     pub cli: CliPath,
 }
 
-/// hook 점검 대상 ID(OWE-689 고정). Claude는 krilld가 세션마다 주입한다.
-pub const HOOK_IDS: [&str; 3] = ["codex", "opencode", "cursor"];
+/// hook 점검 대상 ID(OWE-689 + Pi). Claude는 krilld가 세션마다 주입한다.
+pub const HOOK_IDS: [&str; 4] = ["codex", "opencode", "cursor", "pi"];
 
 fn fix(kind: FixKind, value: &str) -> Fix {
     Fix {

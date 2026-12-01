@@ -162,6 +162,7 @@ impl SettingsView {
             ("agy", "Antigravity"),
             ("opencode", "OpenCode"),
             ("cursor", "Cursor"),
+            ("pi", "Pi"),
         ]
         .into_iter()
         .map(|(id, label)| (id.to_owned(), label.to_owned()))

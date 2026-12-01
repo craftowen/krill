@@ -206,7 +206,7 @@ impl ProviderKind {
         match crate::agent::executable_id(s).to_ascii_lowercase().as_str() {
             "claude" | "claude-code" | "claudecode" => Some(Self::Claude),
             "codex" | "openai" => Some(Self::Codex),
-            "opencode" | "open-code" => Some(Self::OpenCode),
+            "opencode" | "opencode2" | "open-code" => Some(Self::OpenCode),
             "agy" | "antigravity" | "antigravity-cli" => Some(Self::Antigravity),
             _ => None,
         }
