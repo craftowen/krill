@@ -790,7 +790,7 @@ impl NewBot {
             }
             "enter"
                 if !e.is_held
-                    && !self.picture.popover_open
+                    && !self.picture.popover_input_is_focused(window, cx)
                     && keys.modifiers.secondary()
                     && !keys.modifiers.shift
                     && !keys.modifiers.alt =>

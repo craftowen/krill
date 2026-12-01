@@ -1426,15 +1426,23 @@ mod tests {
         if let Some(state_dir) = krill_proto::daemon::state_dir() {
             let expected_full = state_dir.join("bots").join("my-bot");
             let expected = expected_full.display().to_string();
-            let home_short = std::env::var_os("HOME").and_then(|home| {
+            #[cfg(not(windows))]
+            let short = std::env::var_os("HOME").and_then(|home| {
                 expected_full
                     .strip_prefix(std::path::Path::new(&home))
                     .ok()
                     .map(|rel| format!("~/{}", rel.display()))
             });
+            #[cfg(windows)]
+            let short = std::env::var_os("LOCALAPPDATA").and_then(|local_app_data| {
+                expected_full
+                    .strip_prefix(std::path::Path::new(&local_app_data))
+                    .ok()
+                    .map(|rel| format!("%LOCALAPPDATA%\\{}", rel.display()))
+            });
             assert!(
-                preview == expected || home_short.as_deref() == Some(preview.as_str()),
-                "local folder_preview ({preview}) must match daemon state_dir ({expected}, short={home_short:?}) (BOTS-14)"
+                preview == expected || short.as_deref() == Some(preview.as_str()),
+                "local folder_preview ({preview}) must match daemon state_dir ({expected}, short={short:?}) (BOTS-14)"
             );
             // Unless KRILL_STATE_DIR was explicitly pointed at ~/.krill, never emit fabricated ~/.krill/bots/.
             if !expected.contains("/.krill/") {

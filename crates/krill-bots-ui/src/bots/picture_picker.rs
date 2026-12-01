@@ -347,6 +347,20 @@ impl PictureState {
             || super::opt_textarea_composing(self.gen_input.as_ref(), window, app)
     }
 
+    /// Whether a text field inside the picture popover (`gen_input` or `hex_input`) currently holds
+    /// focus, so parent dialog shortcuts like `Cmd+Enter` do not hijack typing inside it (`BOTS-6`).
+    #[must_use]
+    pub fn popover_input_is_focused(&self, window: &Window, app: &App) -> bool {
+        use gpui::Focusable as _;
+        self.gen_input
+            .as_ref()
+            .is_some_and(|i| i.read(app).focus_handle(app).is_focused(window))
+            || self
+                .hex_input
+                .as_ref()
+                .is_some_and(|i| i.read(app).focus_handle(app).is_focused(window))
+    }
+
     /// Whether the active picture supports mascot look controls (background swatches/outfits).
     /// Orca #47301: uploaded and generated pictures hide color/outfit controls and mascot-only notes.
     #[must_use]
