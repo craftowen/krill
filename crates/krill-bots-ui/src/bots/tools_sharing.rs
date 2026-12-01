@@ -1094,6 +1094,7 @@ impl View {
                                 cx,
                             );
                         }
+                        let imported_box = imported.clone();
                         this.upsert_bot_config(*imported);
                         this.emit_badge(cx);
                         if this.mode == super::Mode::Panel {
@@ -1102,6 +1103,8 @@ impl View {
                                 kickoff: None,
                                 host: req_host.clone(),
                                 warning: None,
+                                bot: Some(imported_box),
+                                as_draft: false,
                             });
                         } else {
                             this.selected_bot_id = Some(id.clone());
@@ -1232,7 +1235,8 @@ impl View {
                             this.notice = Some(SharedString::from(msg));
                         } else {
                             let count = imported.len();
-                            let first_id = imported.first().map(|b| b.id.clone());
+                            let first_bot = imported.first().cloned();
+                            let first_id = first_bot.as_ref().map(|b| b.id.clone());
                             for b in imported {
                                 this.upsert_bot_config(b);
                             }
@@ -1250,6 +1254,8 @@ impl View {
                                         kickoff: None,
                                         host: req_host.clone(),
                                         warning: None,
+                                        bot: first_bot.map(Box::new),
+                                        as_draft: false,
                                     });
                                 } else {
                                     this.selected_bot_id = Some(id.clone());
