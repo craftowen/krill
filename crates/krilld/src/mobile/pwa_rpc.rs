@@ -35,6 +35,7 @@ mod composer_status;
 mod drops;
 pub(super) mod feed;
 mod mention_files;
+pub(crate) use mention_files::compose_hangul_nfc;
 mod requests;
 
 const SNAPSHOT_MAX_DATA_BYTES: usize = ipc::MAX_FRAME.saturating_sub(256);
@@ -761,6 +762,8 @@ enum Action {
         #[serde(default)]
         photos: Vec<PreparedPhoto>,
         #[serde(default)]
+        attachments: Vec<String>,
+        #[serde(default)]
         mode: PromptMode,
     },
     LivePromptReply {
@@ -792,6 +795,17 @@ enum Action {
         data: String,
         #[serde(default)]
         prompt: Option<String>,
+    },
+    AttachPut {
+        upload: String,
+        name: String,
+        size: u64,
+        offset: u64,
+        data: String,
+        #[serde(default)]
+        session: Option<u64>,
+        #[serde(default)]
+        insert: bool,
     },
     ChatPoll {
         session: u64,
@@ -1795,6 +1809,7 @@ impl Backend {
                 text,
                 photo,
                 photos,
+                attachments,
                 mode,
             } => {
                 if text.len() >= krill_proto::input::MAX_INPUT {
@@ -1815,11 +1830,21 @@ impl Backend {
                     );
                 }
                 let all_photos: Vec<PreparedPhoto> = photo.into_iter().chain(photos).collect();
-                if all_photos.len() > 4 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Maximum 4 photos per message.",
-                    ));
+                if all_photos.len().saturating_add(attachments.len()) > 4 {
+                    let message = if attachments.is_empty() {
+                        "Maximum 4 photos per message."
+                    } else {
+                        "Maximum 4 attachments per message."
+                    };
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+                }
+                let mut seen_attachments = HashSet::with_capacity(attachments.len());
+                let mut attachment_paths = Vec::with_capacity(attachments.len());
+                for id in &attachments {
+                    if !seen_attachments.insert(id.as_str()) {
+                        return Err(invalid());
+                    }
+                    attachment_paths.push(resolve_staged_attachment(id)?);
                 }
                 if let Some(reg) = self.registry.upgrade()
                     && let Some(status) = reg.mobile_session_status(SessionId(session))
@@ -1839,7 +1864,7 @@ impl Backend {
                         ));
                     }
                 }
-                // Prepare images before sending anything, then submit image paths and text in order.
+                // Prepare images before sending anything, then submit attachment paths and text in order.
                 let mut decoded_photos = Vec::with_capacity(all_photos.len());
                 let mut total_photo_bytes: usize = 0;
                 for item in all_photos {
@@ -1865,14 +1890,22 @@ impl Backend {
                         }
                     }
                 }
-                let combined = if saved_paths.is_empty() {
+                let mut all_paths =
+                    Vec::with_capacity(saved_paths.len().saturating_add(attachment_paths.len()));
+                all_paths.extend(saved_paths.iter().cloned());
+                all_paths.extend(attachment_paths);
+                let combined = if all_paths.is_empty() {
                     text
                 } else {
-                    let quoted: Vec<String> = saved_paths
+                    let quoted: Vec<String> = all_paths
                         .iter()
                         .map(|path| krill_proto::agent::hooks::shell_quote(&path.to_string_lossy()))
                         .collect();
-                    format!("{} {text}", quoted.join(" "))
+                    if text.trim().is_empty() {
+                        quoted.join(" ")
+                    } else {
+                        format!("{} {text}", quoted.join(" "))
+                    }
                 };
                 let agy_steer_baseline = if mode == PromptMode::Steer {
                     self.registry.upgrade().and_then(|reg| {
@@ -1892,7 +1925,7 @@ impl Backend {
                 } else {
                     None
                 };
-                let clear_cmd = if saved_paths.is_empty() {
+                let clear_cmd = if all_paths.is_empty() {
                     let trimmed = combined.trim();
                     let is_clear = trimmed.eq_ignore_ascii_case("/clear");
                     let is_new = trimmed.eq_ignore_ascii_case("/new");
@@ -2031,18 +2064,8 @@ impl Backend {
                     }
                     None => format!("{quoted} "),
                 };
-                let bracketed =
-                    self.session_bracketed_paste(session) || combined.contains(['\n', '\r']);
-                let payload = if bracketed {
-                    format_bracketed_paste(&combined)
-                } else {
-                    sanitize_plain_input(&combined)
-                };
-                if payload.len() > krill_proto::input::MAX_INPUT {
-                    return Err(invalid());
-                }
-                self.ensure_not_agy_auth_screen(session)?;
                 if trimmed_prompt.is_some() {
+                    self.ensure_not_agy_auth_screen(session)?;
                     // MOB-14: Route bot session photo+prompt submissions through serialized bot
                     // delivery so preamble gate, owner_turn_pending, and chat_log stay consistent.
                     let bot_binding = self.registry.upgrade().and_then(|reg| {
@@ -2061,17 +2084,81 @@ impl Backend {
                                 }
                             })?;
                     } else {
-                        self.input_paced(
-                            session,
-                            &[payload, b"\r".to_vec()],
-                            Duration::from_millis(60),
-                        )?;
+                        self.send_prompt(session, &combined)?;
                     }
                 } else {
+                    let bracketed =
+                        self.session_bracketed_paste(session) || combined.contains(['\n', '\r']);
+                    let payload = if bracketed {
+                        format_bracketed_paste(&combined)
+                    } else {
+                        sanitize_plain_input(&combined)
+                    };
+                    if payload.len() > krill_proto::input::MAX_INPUT {
+                        return Err(invalid());
+                    }
+                    self.ensure_not_agy_auth_screen(session)?;
                     self.input(session, payload)?;
                 }
                 guard.0 = None;
                 Ok(json!({"attached":true,"path":path.to_string_lossy()}))
+            }
+            Action::AttachPut {
+                upload,
+                name,
+                size,
+                offset,
+                data,
+                session,
+                insert,
+            } => {
+                if insert {
+                    let sid = session.ok_or_else(invalid)?;
+                    self.ensure_not_agy_auth_screen(sid)?;
+                }
+                let (received, published) =
+                    stage_attachment_chunk(&upload, &name, size, offset, &data)?;
+                if let Some(path) = published {
+                    if insert {
+                        struct StagedAttachmentDirGuard(Option<PathBuf>);
+                        impl Drop for StagedAttachmentDirGuard {
+                            fn drop(&mut self) {
+                                if let Some(dir) = self.0.take() {
+                                    fs::remove_dir_all(dir).ok();
+                                }
+                            }
+                        }
+                        let mut guard =
+                            StagedAttachmentDirGuard(path.parent().map(Path::to_path_buf));
+                        let sid = session.ok_or_else(invalid)?;
+                        let quoted =
+                            krill_proto::agent::hooks::shell_quote(&path.to_string_lossy());
+                        let combined = format!("{quoted} ");
+                        let bracketed =
+                            self.session_bracketed_paste(sid) || combined.contains(['\n', '\r']);
+                        let payload = if bracketed {
+                            format_bracketed_paste(&combined)
+                        } else {
+                            sanitize_plain_input(&combined)
+                        };
+                        if payload.len() > krill_proto::input::MAX_INPUT {
+                            return Err(invalid());
+                        }
+                        self.ensure_not_agy_auth_screen(sid)?;
+                        self.input(sid, payload)?;
+                        guard.0 = None;
+                        return Ok(json!({
+                            "received": received,
+                            "attachment_id": upload,
+                            "attached": true,
+                        }));
+                    }
+                    return Ok(json!({
+                        "received": received,
+                        "attachment_id": upload,
+                    }));
+                }
+                Ok(json!({"received": received}))
             }
             Action::ChatPoll {
                 session,
@@ -4386,6 +4473,11 @@ impl Backend {
         }
     }
     fn input(&self, session: u64, bytes: Vec<u8>) -> io::Result<()> {
+        if let Some(reg) = self.registry.upgrade()
+            && let Some(tap) = reg.session_tap(SessionId(session))
+        {
+            return tap.write_input(&bytes, None);
+        }
         self.input_paced(session, &[bytes], Duration::ZERO)
     }
     fn input_paced(&self, session: u64, chunks: &[Vec<u8>], delay: Duration) -> io::Result<()> {
@@ -4789,7 +4881,7 @@ impl Backend {
         let mut data = json!({"sessions":cards,"orchestration":self.orchestration()?,
             "bots":self.snapshot_bots_summary()?,
             "repositories":catalog.repositories_json_with_icons(&repo_icons),"workspaces":catalog.workspaces_json_with_icons(&workspace_titles, &ranks, &awake, &repo_icons),"truncated":truncated,
-            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"repo_icons":true},
+            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"file_attachments":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"repo_icons":true},
             "quick_commands":quick_commands_json(self.dir.as_deref()),
             "host":self.host,"agents":agents_value});
         bound_snapshot_payload(&mut data);
@@ -5083,6 +5175,20 @@ fn to_value(v: impl serde::Serialize) -> io::Result<Value> {
 }
 
 const MAX_PROMPT_PHOTO_BYTES: usize = 512 * 1024;
+const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+
+fn paste_dir() -> io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join("krill-paste");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let meta = fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() || !crate::os::private_to_me(&meta, 0o077) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(dir)
+}
 
 fn decode_photo(mime: &str, data: &str) -> io::Result<(&'static str, Vec<u8>)> {
     let extension = match mime {
@@ -5099,15 +5205,7 @@ fn decode_photo(mime: &str, data: &str) -> io::Result<(&'static str, Vec<u8>)> {
 }
 
 fn write_photo(extension: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join("krill-paste");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    let meta = fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || !crate::os::private_to_me(&meta, 0o077) {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    let dir = paste_dir()?;
     let path = dir.join(format!("mobile-{}.{extension}", hex(&random()?)));
     let mut file = crate::os::open_no_follow(
         OpenOptions::new().create_new(true).write(true).mode(0o600),
@@ -5115,6 +5213,224 @@ fn write_photo(extension: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     )?;
     file.write_all(bytes)?;
     Ok(path)
+}
+
+fn copy_new_0600(from: &Path, to: &Path) -> io::Result<()> {
+    let mut input = crate::os::open_no_follow(OpenOptions::new().read(true), from)?;
+    let mut out = crate::os::open_no_follow(
+        OpenOptions::new().create_new(true).write(true).mode(0o600),
+        to,
+    )?;
+    let copied = io::copy(&mut input, &mut out).and_then(|_| out.sync_all());
+    if copied.is_err() {
+        fs::remove_file(to).ok();
+    }
+    copied
+}
+
+fn resolve_staged_attachment_in(paste_root: &Path, id: &str) -> io::Result<PathBuf> {
+    if !krill_proto::drop::is_id(id) {
+        return Err(invalid());
+    }
+    let item_dir = paste_root.join(format!("mobile-{id}"));
+    let dir_meta = match fs::symlink_metadata(&item_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Attachment is no longer available.",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    if !dir_meta.is_dir()
+        || dir_meta.file_type().is_symlink()
+        || !crate::os::private_to_me(&dir_meta, 0o077)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut entries = fs::read_dir(&item_dir)?;
+    let first = entries.next().transpose()?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Attachment is no longer available.",
+        )
+    })?;
+    if entries.next().is_some() {
+        return Err(invalid());
+    }
+    let path = first.path();
+    let file_meta = fs::symlink_metadata(&path)?;
+    if !file_meta.is_file()
+        || file_meta.file_type().is_symlink()
+        || !crate::os::private_to_me(&file_meta, 0o077)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(path)
+}
+
+fn resolve_staged_attachment(id: &str) -> io::Result<PathBuf> {
+    if !krill_proto::drop::is_id(id) {
+        return Err(invalid());
+    }
+    let dir = paste_dir()?;
+    resolve_staged_attachment_in(&dir, id)
+}
+
+fn prune_stale_attachment_staging(
+    paste_root: &Path,
+    active_upload: &str,
+    max_age: Duration,
+    now: std::time::SystemTime,
+) {
+    let Ok(entries) = fs::read_dir(paste_root) else {
+        return;
+    };
+    let active_partial = format!("mobile-att-{active_upload}.partial");
+    let active_tmp = format!(".tmp-mobile-{active_upload}");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == active_partial || name_str == active_tmp {
+            continue;
+        }
+        let is_partial = name_str.starts_with("mobile-att-") && name_str.ends_with(".partial");
+        let is_tmp = name_str.starts_with(".tmp-mobile-");
+        if !is_partial && !is_tmp {
+            continue;
+        }
+        let entry_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if !now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+            continue;
+        }
+        if is_partial && meta.is_file() {
+            fs::remove_file(&entry_path).ok();
+        } else if is_tmp && meta.is_dir() {
+            fs::remove_dir_all(&entry_path).ok();
+        }
+    }
+}
+
+fn stage_attachment_chunk(
+    upload: &str,
+    name: &str,
+    size: u64,
+    offset: u64,
+    data: &str,
+) -> io::Result<(u64, Option<PathBuf>)> {
+    if !krill_proto::drop::is_id(upload) {
+        return Err(invalid());
+    }
+    if size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Attachment file is empty",
+        ));
+    }
+    if size > MAX_ATTACHMENT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "File must be smaller than 20 MB",
+        ));
+    }
+    let composed_name = mention_files::compose_hangul_nfc(name);
+    let clean_name = krill_proto::drop::sanitize_name(&composed_name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
+    let bytes = decode_base64(data)?;
+    let len = u64::try_from(bytes.len()).map_err(|_| invalid())?;
+    if bytes.len() > krill_proto::drop::CHUNK_BYTES
+        || offset.checked_add(len).is_none_or(|end| end > size)
+    {
+        return Err(invalid());
+    }
+    let dir = paste_dir()?;
+    if offset == 0 {
+        prune_stale_attachment_staging(
+            &dir,
+            upload,
+            krill_proto::drop::PARTIAL_TTL,
+            std::time::SystemTime::now(),
+        );
+    }
+    if let Ok(existing) = resolve_staged_attachment_in(&dir, upload) {
+        let existing_len = fs::symlink_metadata(&existing)?.len();
+        if existing_len != size {
+            return Err(invalid());
+        }
+        return Ok((size, Some(existing)));
+    }
+    let partial = dir.join(format!("mobile-att-{upload}.partial"));
+    let mut file = crate::os::open_no_follow(
+        OpenOptions::new().create(true).append(true).mode(0o600),
+        &partial,
+    )?;
+    let partial_meta = file.metadata()?;
+    if !partial_meta.is_file() || !crate::os::private_to_me(&partial_meta, 0o077) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut received = partial_meta.len();
+    if received > size {
+        return Err(invalid());
+    }
+    if offset == received && len > 0 {
+        file.write_all(&bytes)?;
+        received += len;
+    }
+    if received < size {
+        return Ok((received, None));
+    }
+    file.sync_all()?;
+    drop(file);
+
+    let stage_dir = dir.join(format!(".tmp-mobile-{upload}"));
+    if let Ok(meta) = fs::symlink_metadata(&stage_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        fs::remove_dir_all(&stage_dir)?;
+    }
+    fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+    let staged_file = stage_dir.join(&clean_name);
+    let linked = fs::hard_link(&partial, &staged_file).or_else(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            Err(err)
+        } else {
+            copy_new_0600(&partial, &staged_file)
+        }
+    });
+    if let Err(err) = linked {
+        fs::remove_dir_all(&stage_dir).ok();
+        return Err(err);
+    }
+    let final_dir = dir.join(format!("mobile-{upload}"));
+    match fs::rename(&stage_dir, &final_dir) {
+        Ok(()) => {
+            fs::remove_file(&partial).ok();
+            Ok((size, Some(final_dir.join(&clean_name))))
+        }
+        Err(err) => {
+            fs::remove_dir_all(&stage_dir).ok();
+            if let Ok(existing) = resolve_staged_attachment_in(&dir, upload)
+                && fs::symlink_metadata(&existing)?.len() == size
+            {
+                fs::remove_file(&partial).ok();
+                return Ok((size, Some(existing)));
+            }
+            Err(err)
+        }
+    }
 }
 
 fn save_photo(mime: &str, data: &str) -> io::Result<PathBuf> {
@@ -10257,5 +10573,375 @@ value = "{}"
         assert_eq!(kept.len(), 64);
         assert_eq!(kept[0], 70, "MOB-11: live bot session must rank first");
         assert!(kept.contains(&69) && kept.contains(&66));
+    }
+
+    #[test]
+    fn attach_put_stages_pdf_hwp_hwpx_normalizes_korean_and_validates_inputs() {
+        let backend = Backend::new(
+            Weak::new(),
+            None,
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "test".into(),
+                instance_id: 1,
+            },
+        );
+        let id = krill_proto::drop::new_id().unwrap();
+        let paste_root = paste_dir().unwrap();
+        let staged_dir = paste_root.join(format!("mobile-{id}"));
+        let partial_file = paste_root.join(format!("mobile-att-{id}.partial"));
+        fs::remove_dir_all(&staged_dir).ok();
+        fs::remove_file(&partial_file).ok();
+
+        let payload: Vec<u8> = (0..(krill_proto::drop::CHUNK_BYTES + 1234))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let nfd_name = "../../\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}.hwp";
+
+        // Chunk 1
+        let c1: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "attach_put",
+                    "upload": id,
+                    "name": nfd_name,
+                    "size": payload.len(),
+                    "offset": 0,
+                    "data": crate::mobile::ws::base64(&payload[..krill_proto::drop::CHUNK_BYTES], false),
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(c1["ok"], true, "{c1}");
+        assert_eq!(c1["data"]["received"], krill_proto::drop::CHUNK_BYTES);
+        assert!(c1["data"].get("attachment_id").is_none());
+
+        // Chunk 2 (final)
+        let c2: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "attach_put",
+                    "upload": id,
+                    "name": nfd_name,
+                    "size": payload.len(),
+                    "offset": krill_proto::drop::CHUNK_BYTES,
+                    "data": crate::mobile::ws::base64(&payload[krill_proto::drop::CHUNK_BYTES..], false),
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(c2["ok"], true, "{c2}");
+        assert_eq!(c2["data"]["received"], payload.len());
+        assert_eq!(c2["data"]["attachment_id"], id);
+        assert!(
+            !partial_file.exists(),
+            "partial file must be removed after publish"
+        );
+
+        let resolved = resolve_staged_attachment(&id).unwrap();
+        assert_eq!(
+            resolved.file_name().and_then(|n| n.to_str()),
+            Some("보고서.hwp")
+        );
+        assert_eq!(fs::read(&resolved).unwrap(), payload);
+
+        // Idempotent retry of final chunk returns the same result.
+        let replay: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "attach_put",
+                    "upload": id,
+                    "name": nfd_name,
+                    "size": payload.len(),
+                    "offset": krill_proto::drop::CHUNK_BYTES,
+                    "data": crate::mobile::ws::base64(&payload[krill_proto::drop::CHUNK_BYTES..], false),
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(replay["ok"], true, "{replay}");
+        assert_eq!(replay["data"]["received"], payload.len());
+        assert_eq!(replay["data"]["attachment_id"], id);
+
+        // Reject 0-byte, oversized (>20 MiB), bad ID, traversal-only filename, and insert without session.
+        let bad_id = krill_proto::drop::new_id().unwrap();
+        for bad in [
+            json!({"action":"attach_put","upload":bad_id,"name":"a.pdf","size":0,"offset":0,"data":""}),
+            json!({"action":"attach_put","upload":bad_id,"name":"a.pdf","size":MAX_ATTACHMENT_BYTES + 1,"offset":0,"data":"AA=="}),
+            json!({"action":"attach_put","upload":"../escape","name":"a.pdf","size":1,"offset":0,"data":"AA=="}),
+            json!({"action":"attach_put","upload":bad_id.to_uppercase(),"name":"a.pdf","size":1,"offset":0,"data":"AA=="}),
+            json!({"action":"attach_put","upload":bad_id,"name":"..","size":1,"offset":0,"data":"AA=="}),
+            json!({"action":"attach_put","upload":bad_id,"name":"a.hwpx","size":1,"offset":0,"data":"AA==","insert":true}),
+        ] {
+            let reply: Value = serde_json::from_str(&backend.request(&bad.to_string())).unwrap();
+            assert_eq!(reply["ok"], false, "must reject invalid attach_put: {bad}");
+        }
+
+        // Action::Prompt rejects bad attachment ID, missing ID, duplicate ID, and >4 total attachments.
+        for bad_prompt in [
+            json!({"action":"prompt","session":1,"text":"","attachments":["../bad"]}),
+            json!({"action":"prompt","session":1,"text":"","attachments":[krill_proto::drop::new_id().unwrap()]}),
+            json!({"action":"prompt","session":1,"text":"","attachments":[id, id]}),
+            json!({
+                "action":"prompt",
+                "session":1,
+                "text":"too many",
+                "photos":[
+                    {"mime":"image/png","data":"Zg=="},
+                    {"mime":"image/png","data":"Zg=="},
+                    {"mime":"image/png","data":"Zg=="},
+                    {"mime":"image/png","data":"Zg=="}
+                ],
+                "attachments":[id]
+            }),
+        ] {
+            let reply: Value =
+                serde_json::from_str(&backend.request(&bad_prompt.to_string())).unwrap();
+            assert_eq!(
+                reply["ok"], false,
+                "must reject bad prompt attachments: {bad_prompt}"
+            );
+        }
+
+        fs::remove_dir_all(&staged_dir).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn attach_put_insert_prompt_attachments_and_photo_prompt_deliver_to_pty() {
+        let dir = std::env::temp_dir().join(format!(
+            "mk-attach-pty-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        reg.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&reg),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "test".into(),
+                instance_id: 1,
+            },
+        );
+        let id = SessionId(789);
+        let mut peer = reg
+            .insert_mock_live_session_for_test(id, dir.clone())
+            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        let read_available = |sock: &mut krill_proto::os::net::UnixStream| -> String {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match sock.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        sock.set_read_timeout(Some(Duration::from_millis(60)))
+                            .unwrap();
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => panic!("unexpected peer read error: {e}"),
+                }
+            }
+            sock.set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        // 1. Mobile Terminal direct insert (`insert: true`) with Korean `.pdf`
+        let term_att_id = krill_proto::drop::new_id().unwrap();
+        let pdf_bytes = b"%PDF-1.4\n%test";
+        let ins_reply: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "attach_put",
+                    "upload": term_att_id,
+                    "name": "계약서.pdf",
+                    "size": pdf_bytes.len(),
+                    "offset": 0,
+                    "data": crate::mobile::ws::base64(pdf_bytes, false),
+                    "session": id.0,
+                    "insert": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ins_reply["ok"], true, "{ins_reply}");
+        assert_eq!(ins_reply["data"]["attached"], true);
+        assert_eq!(ins_reply["data"]["attachment_id"], term_att_id);
+        let term_got = read_available(&mut peer);
+        assert!(
+            term_got.contains(&format!("mobile-{term_att_id}/계약서.pdf"))
+                && term_got.ends_with(' '),
+            "expected quoted Korean PDF path + trailing space, got: {term_got:?}"
+        );
+
+        // 2. Mobile Chat staged `.hwpx` submitted with empty `text` via Action::Prompt
+        let chat_att_id = krill_proto::drop::new_id().unwrap();
+        let hwpx_bytes = b"PK\x03\x04hwpx-body";
+        let stage_reply: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "attach_put",
+                    "upload": chat_att_id,
+                    "name": "공고문.hwpx",
+                    "size": hwpx_bytes.len(),
+                    "offset": 0,
+                    "data": crate::mobile::ws::base64(hwpx_bytes, false),
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(stage_reply["ok"], true, "{stage_reply}");
+        let prompt_reply: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "prompt",
+                    "session": id.0,
+                    "text": "",
+                    "attachments": [chat_att_id],
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(prompt_reply["ok"], true, "{prompt_reply}");
+        let chat_got = read_available(&mut peer);
+        assert!(
+            chat_got.contains(&format!("mobile-{chat_att_id}/공고문.hwpx"))
+                && chat_got.ends_with('\r'),
+            "expected quoted Korean HWPX path + CR submit, got: {chat_got:?}"
+        );
+
+        // 3. Action::Photo with `prompt` delivers via `send_prompt` (quoted path + prompt + CR).
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let photo_reply: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "photo",
+                    "session": id.0,
+                    "mime": "image/png",
+                    "data": png_b64,
+                    "prompt": "스크린샷 확인해줘",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(photo_reply["ok"], true, "{photo_reply}");
+        let photo_path = photo_reply["data"]["path"].as_str().unwrap().to_owned();
+        let photo_got = read_available(&mut peer);
+        assert!(
+            photo_got.contains(&photo_path)
+                && photo_got.contains("스크린샷 확인해줘")
+                && photo_got.ends_with('\r'),
+            "expected photo path + prompt + CR via send_prompt, got: {photo_got:?}"
+        );
+
+        let paste_root = paste_dir().unwrap();
+        fs::remove_dir_all(paste_root.join(format!("mobile-{term_att_id}"))).ok();
+        fs::remove_dir_all(paste_root.join(format!("mobile-{chat_att_id}"))).ok();
+        fs::remove_file(&photo_path).ok();
+        drop(peer);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_stale_attachment_staging_removes_expired_and_preserves_fresh_and_active() {
+        let root = std::env::temp_dir().join(format!(
+            "krill-att-prune-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&root).ok();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+
+        let active_id = krill_proto::drop::new_id().unwrap();
+        let stale_id = krill_proto::drop::new_id().unwrap();
+        let published_id = krill_proto::drop::new_id().unwrap();
+
+        let active_partial = root.join(format!("mobile-att-{active_id}.partial"));
+        let active_tmp = root.join(format!(".tmp-mobile-{active_id}"));
+        let stale_partial = root.join(format!("mobile-att-{stale_id}.partial"));
+        let stale_tmp = root.join(format!(".tmp-mobile-{stale_id}"));
+        let published_dir = root.join(format!("mobile-{published_id}"));
+        let published_file = published_dir.join("보고서.pdf");
+
+        fs::write(&active_partial, b"active").unwrap();
+        fs::create_dir_all(&active_tmp).unwrap();
+        fs::write(&stale_partial, b"stale").unwrap();
+        fs::create_dir_all(&stale_tmp).unwrap();
+        fs::write(stale_tmp.join("partial.hwp"), b"stale-tmp").unwrap();
+        fs::create_dir_all(&published_dir).unwrap();
+        fs::write(&published_file, b"keep-published").unwrap();
+
+        #[cfg(unix)]
+        let symlink_target = {
+            let target = root.join("outside-target");
+            fs::write(&target, b"do-not-delete").unwrap();
+            let link = root.join(format!(
+                "mobile-att-{}.partial",
+                krill_proto::drop::new_id().unwrap()
+            ));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            target
+        };
+
+        // 1. Fresh entries are preserved when `now` is current time.
+        prune_stale_attachment_staging(
+            &root,
+            &active_id,
+            krill_proto::drop::PARTIAL_TTL,
+            std::time::SystemTime::now(),
+        );
+        assert!(stale_partial.exists(), "fresh partial must be preserved");
+        assert!(stale_tmp.exists(), "fresh temp dir must be preserved");
+
+        // 2. Once older than PARTIAL_TTL, stale partial & temp dirs are pruned while active,
+        // published, and symlink targets stay untouched.
+        let future =
+            std::time::SystemTime::now() + krill_proto::drop::PARTIAL_TTL + Duration::from_secs(60);
+        prune_stale_attachment_staging(&root, &active_id, krill_proto::drop::PARTIAL_TTL, future);
+        assert!(!stale_partial.exists(), "expired partial must be pruned");
+        assert!(!stale_tmp.exists(), "expired temp dir must be pruned");
+        assert!(
+            active_partial.exists(),
+            "active upload partial must survive"
+        );
+        assert!(active_tmp.exists(), "active upload temp dir must survive");
+        assert!(published_file.exists(), "published attachment must survive");
+        #[cfg(unix)]
+        assert!(
+            symlink_target.exists(),
+            "symlink targets must never be followed or deleted"
+        );
+
+        fs::remove_dir_all(&root).ok();
     }
 }

@@ -182,6 +182,7 @@ function fixture(options = {}) {
       return handler(request);
     },
     photo: (...args) => prepare(...args),
+    ...(options.attachFile ? { attachFile: (...args) => options.attachFile(...args) } : {}),
     error(e) {
       errors.push(e?.message || String(e));
     },
@@ -8010,6 +8011,193 @@ async function unboundEmptyAndVisibilityTransitions() {
       f14.dispose();
 
       console.log("PASS MOB-3/MOB-4/MOB-7/MOB-11/MOB-13/MOB-14 mobile_chat audit regressions");
+    }
+
+    // General file attachments (.pdf, .hwp, .hwpx, Korean filenames) + empty text send + mixed photo/file + Retry/Remove.
+    {
+      const uploaded = [];
+      let failOnce = true;
+      let attSeq = 0;
+      const fAtt = fixture({
+        capabilities: { file_attachments: true, chat_tail: true },
+        attachFile: async (sid, file, opts) => {
+          uploaded.push({ sid, name: file.name, opts });
+          if (failOnce && file.name === "실패.hwp") {
+            failOnce = false;
+            throw new Error("upload interrupted");
+          }
+          return {
+            kind: "file",
+            attachmentId: `${(++attSeq).toString(16).padStart(32, "a")}`,
+            name: file.name,
+            size: file.size || 100,
+          };
+        },
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? { generation: "g-att", agent: "codex", bound: true, page_start: 0, next_offset: 0, items: [] }
+            : { sent: true },
+      });
+      await flush();
+      const picker = fAtt.root
+        .descendants()
+        .find((n) => n.tag === "input" && n.type === "file");
+      assert.equal(picker.accept, "", "file_attachments capability must drop image/* restriction");
+
+      // Pick PDF + HWP + HWPX with Korean filenames and submit with EMPTY text.
+      picker.files = [
+        { name: "보고서.pdf", type: "application/pdf", size: 2048 },
+        { name: "공고문.hwp", type: "application/x-hwp", size: 4096 },
+        { name: "계약서.hwpx", type: "application/octet-stream", size: 8192 },
+      ];
+      picker.dispatchEvent(new Event("change"));
+      await flush();
+      assert.equal(uploaded.length, 3, "non-image files route to ctx.attachFile, not ctx.photo");
+      assert(uploaded.every((u) => u.sid === 7 && u.opts?.prepare === true));
+      const chips = fAtt.root
+        .descendants()
+        .filter((n) => String(n.className || "").includes("chat-file-chip"));
+      assert.equal(chips.length, 3, "renders 3 file chips");
+      assert(
+        !fAtt.root.descendants().some((n) => n.className === "chat-photo-thumb"),
+        "file chips must not render <img> photo thumbnails",
+      );
+      const sendBtn = fAtt.find("primary composer-send");
+      assert.equal(sendBtn.disabled, false, "Send must be enabled with ready file attachments and empty text");
+      fAtt.submit();
+      await flush();
+      const sentFilesOnly = fAtt.calls.find((c) => c.action === "prompt");
+      assert(sentFilesOnly, "empty-text file-only prompt must submit");
+      assert.equal(sentFilesOnly.text, "");
+      assert.equal(sentFilesOnly.photo, undefined);
+      assert.equal(sentFilesOnly.photos, undefined);
+      assert.equal(sentFilesOnly.attachments.length, 3);
+      assert.equal(fAtt.entry.attachments.length, 0, "attachments clear after successful submit");
+
+      // Retry/Remove on failed file upload + mixed photo + file submission + >4 combined cap.
+      picker.files = [{ name: "실패.hwp", type: "", size: 1024 }];
+      picker.dispatchEvent(new Event("change"));
+      await flush();
+      assert.equal(fAtt.entry.attachments[0].status, "error");
+      assert(fAtt.button("Retry file"), "failed file chip offers Retry file");
+      fAtt.button("Retry file").action();
+      await flush();
+      assert.equal(fAtt.entry.attachments[0].status, "ready");
+
+      const photoBudgetLog = [];
+      fAtt.prepare = async (_s, file, opts) => {
+        photoBudgetLog.push({ name: file.name, opts });
+        return { mime: "image/jpeg", data: "A".repeat(400000) };
+      };
+      picker.files = [{ name: "화면.png", type: "image/png", size: 1024 }];
+      picker.dispatchEvent(new Event("change"));
+      await flush();
+      assert.equal(
+        photoBudgetLog[0].opts.maxBytes,
+        undefined,
+        "staged file must not reduce inline photo raw-byte budget",
+      );
+      // Attempting 3 more when 2 already attached triggers 4-attachment limit.
+      picker.files = [
+        { name: "a.pdf", type: "application/pdf", size: 100 },
+        { name: "b.hwp", type: "", size: 100 },
+        { name: "c.hwpx", type: "", size: 100 },
+      ];
+      picker.dispatchEvent(new Event("change"));
+      await flush();
+      assert.equal(fAtt.entry.attachments.length, 4);
+      assert(
+        fAtt.errors.some((e) => String(e).includes("Maximum 4 attachments")),
+        "enforces combined 4-attachment limit",
+      );
+      fAtt.input("같이 검토해줘");
+      fAtt.submit();
+      await flush();
+      const mixedPrompt = fAtt.calls.filter((c) => c.action === "prompt").at(-1);
+      assert.equal(mixedPrompt.text, "같이 검토해줘");
+      assert.equal(mixedPrompt.photo.mime, "image/jpeg");
+      assert.equal(mixedPrompt.attachments.length, 3);
+      fAtt.dispose();
+
+      // Verify app.js attachFile chunked upload (384 KiB chunks), error validation, and host-switch guard.
+      const appLines = fs
+        .readFileSync(path.join(__dirname, "../src/mobile/assets/app.js"), "utf8")
+        .split("\n");
+      const attachLine = appLines.find((l) => l.includes("async function attachFile("));
+      assert(attachLine, "app.js must define attachFile");
+      const rpcLog = [];
+      let toasts = [];
+      let holds = 0;
+      const chunkPayload = new Uint8Array(384 * 1024 + 512).fill(0x41);
+      const fakeFile = {
+        name: "대용량 보고서.hwp",
+        size: chunkPayload.length,
+        slice(start, end) {
+          return {
+            async arrayBuffer() {
+              return chunkPayload.slice(start, end).buffer;
+            },
+          };
+        },
+      };
+      const tA = {
+        ready: true,
+        async rpc(req) {
+          rpcLog.push(req);
+          const chunkLen = Buffer.from(req.data, "base64").length;
+          const received = req.offset + chunkLen;
+          return received >= req.size
+            ? { received, attachment_id: req.upload, ...(req.insert ? { attached: true } : {}) }
+            : { received };
+        },
+      };
+      const attachCtx = vm.createContext({
+        transport: tA,
+        hostGeneration: 1,
+        state: { cached: false },
+        M: { update: { hold() { holds++; return () => holds--; } } },
+        crypto: { getRandomValues: (arr) => arr.fill(0xab) },
+        Uint8Array,
+        btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+        toast: (m) => toasts.push(m),
+      });
+      vm.runInContext(attachLine + ";globalThis.testAttach=attachFile;", attachCtx);
+      const staged = await attachCtx.testAttach(9, fakeFile, { insert: true });
+      assert.equal(holds, 0, "update hold released after attachFile");
+      assert.equal(rpcLog.length, 2, "splits >384 KiB file into 2 attach_put chunks");
+      assert.equal(rpcLog[0].action, "attach_put");
+      assert.equal(rpcLog[0].offset, 0);
+      assert.equal(rpcLog[1].offset, 384 * 1024);
+      assert.equal(rpcLog[1].insert, true);
+      assert.equal(rpcLog[1].session, 9);
+      assert.equal(staged.attachmentId, "ab".repeat(16));
+      assert(toasts.includes("File attached to selected session"));
+      await assert.rejects(attachCtx.testAttach(9, { name: "empty.pdf", size: 0 }), /empty/);
+      await assert.rejects(
+        attachCtx.testAttach(9, { name: "huge.pdf", size: 20 * 1024 * 1024 + 1 }),
+        /20 MB/,
+      );
+      // Host switch mid-upload must abort before next chunk RPC.
+      let releaseSlice;
+      const slowFile = {
+        name: "switch.pdf",
+        size: 10,
+        slice() {
+          return {
+            arrayBuffer() {
+              return new Promise((r) => {
+                releaseSlice = () => r(new Uint8Array(10).buffer);
+              });
+            },
+          };
+        },
+      };
+      const inFlight = attachCtx.testAttach(9, slowFile, { prepare: true });
+      attachCtx.hostGeneration = 2;
+      releaseSlice();
+      await assert.rejects(inFlight, /target changed/);
+      assert.equal(holds, 0);
+      console.log("PASS general file attachments: .pdf/.hwp/.hwpx Korean filenames, empty-text send, mixed photo+file, chunking and host guard");
     }
   }
 }

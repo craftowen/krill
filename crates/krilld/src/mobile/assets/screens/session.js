@@ -1722,6 +1722,10 @@
           if (status.error) ctx.error(status.error);
         },
         onPhoto: (file) => ctx.photo(target.id, file),
+        onFile:
+          state.snapshot?.capabilities?.file_attachments && ctx.attachFile
+            ? (file) => ctx.attachFile(target.id, file, { insert: true })
+            : undefined,
         onEditKeys: () => go("/settings/terminal"),
         onTitle: (title) => {
           if (disposed || self.dead) return;
@@ -2035,6 +2039,10 @@
           else ctx.savePreferences(patch);
         },
         onPhoto: (file) => ctx.photo(target.id, file),
+        onFile:
+          state.snapshot?.capabilities?.file_attachments && ctx.attachFile
+            ? (file) => ctx.attachFile(target.id, file, { insert: true })
+            : undefined,
         onEditKeys: () => go("/settings/terminal"),
         onStatus: (status) => {
           if (disposed || generation !== secondaryGeneration) return;

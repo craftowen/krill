@@ -925,6 +925,18 @@ if (!data) return 0;
 const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
 return Math.max(0, Math.floor((data.length * 3) / 4) - pad);
 }
+function isImageAttachmentFile(file) {
+const type = String(file?.type || "").toLowerCase(),
+name = String(file?.name || "");
+return Boolean(
+type.startsWith("image/") ||
+((!type || type === "application/octet-stream") &&
+(!name || /\.(?:jpe?g|png|gif|webp|heic|heif|avif|bmp)$/i.test(name))),
+);
+}
+function isFileAttachment(att) {
+return att?.kind === "file" || att?.prepared?.kind === "file";
+}
 const isEntryPinned = (e) =>
 e.mounts > 0 ||
 e.sending ||
@@ -1574,35 +1586,49 @@ searchCloseBtn,
 );
 actionsDialog.setAttribute("aria-modal", "true");
 actionsDialog.setAttribute("aria-label", t("Actions"));
+const supportsFileAttachments = () =>
+capability("file_attachments") && typeof ctx.attachFile === "function";
 const photoPicker = el("input");
 photoPicker.type = "file";
-photoPicker.accept = "image/*";
+photoPicker.accept = capability("file_attachments") ? "" : "image/*";
 photoPicker.multiple = true;
 photoPicker.hidden = true;
 photoPicker.addEventListener("change", () => {
 const files = [...(photoPicker.files || [])];
 photoPicker.value = "";
 if (!files.length) return;
+const canFiles = supportsFileAttachments();
 const room = Math.max(0, MAX_PHOTOS - currentAttachments().length);
 if (files.length > room)
-ctx.error?.(Error(t("Maximum 4 photos per message.")));
+ctx.error?.(
+Error(
+t(
+canFiles
+? "Maximum 4 attachments per message."
+: "Maximum 4 photos per message.",
+),
+),
+);
 const picked = files.slice(0, room);
 if (!picked.length) return;
 entry.attachments ||= [];
 const added = picked.map((f) => {
+const kind = canFiles && !isImageAttachmentFile(f) ? "file" : "photo";
 const att = {
 file: f,
-name: f.name || t("Photo"),
+kind,
+name: f.name || t(kind === "file" ? "File" : "Photo"),
 status: "pending",
 version: ++entry.photoVersion,
 };
 entry.attachments.push(att);
 return att;
 });
-const count = Math.max(1, entry.attachments.length);
+const photoAtts = entry.attachments.filter((a) => !isFileAttachment(a));
+const count = Math.max(1, photoAtts.length);
 const perPhotoMax = Math.floor(MAX_PROMPT_PHOTO_RAW_BYTES / count);
 if (count > 1) {
-for (const other of entry.attachments) {
+for (const other of photoAtts) {
 if (added.includes(other) || !other.file) continue;
 const overBudget =
 (other.status === "ready" &&
@@ -1612,7 +1638,10 @@ estimatedPhotoBytes(other.prepared) > perPhotoMax) ||
 if (overBudget) void preparePhoto(other.file, other);
 }
 }
-for (const att of added) void preparePhoto(att.file, att);
+for (const att of added) {
+if (isFileAttachment(att)) void prepareFile(att.file, att);
+else void preparePhoto(att.file, att);
+}
 });
 const attachBtn = button(
 t("Photo"),
@@ -3215,8 +3244,11 @@ entry.sending ||
 !!entry.modelPending ||
 state.connection?.phase !== "ready";
 for (const [idx, item] of items.entries()) {
-const row = el("div", undefined, "chat-queued-item"),
-preview = String(item.text || "").trim() || t("Photo");
+const firstAtt = item.attachments?.[0] || item.photo,
+row = el("div", undefined, "chat-queued-item"),
+preview =
+String(item.text || "").trim() ||
+(isFileAttachment(firstAtt) ? firstAtt.name || t("File") : t("Photo"));
 row.append(el("span", preview, "chat-queued-label"));
 if (idx === 0 && entry.queuePaused) {
 row.append(
@@ -3386,10 +3418,13 @@ return;
 if (!String(text || "").trim() && !attList.length) return;
 const hadLive = !!entry.live;
 followLatest();
+const photoAtts = attList.filter((a) => !isFileAttachment(a));
+const fileAtts = attList.filter((a) => isFileAttachment(a));
 const progress = {
 phase: "sending",
 text,
-photo: attList.length > 0,
+photo: photoAtts.length > 0,
+fileLabel: fileAtts.length ? fileAtts.map((a) => a.name || t("File")).join(", ") : "",
 at: Date.now(),
 canConfirm: entry.loaded && entry.bound,
 generation: entry.generation,
@@ -3407,10 +3442,13 @@ run(async () => {
 try {
 if (!active()) return;
 const photoFields =
-attList.length > 1
-? { photos: attList.map((a) => a.prepared) }
-: attList.length === 1
-? { photo: attList[0].prepared }
+photoAtts.length > 1
+? { photos: photoAtts.map((a) => a.prepared) }
+: photoAtts.length === 1
+? { photo: photoAtts[0].prepared }
+: {};
+const attachmentFields = fileAtts.length
+? { attachments: fileAtts.map((a) => a.prepared.attachmentId) }
 : {};
 const rpcPayload = {
 action: "prompt",
@@ -3418,9 +3456,10 @@ session: sessionId,
 text,
 ...(steer && capability("prompt_steer") ? { mode: "steer" } : {}),
 ...photoFields,
+...attachmentFields,
 };
 if (attList.length > 0) {
-const totalRawBytes = attList.reduce(
+const totalRawBytes = photoAtts.reduce(
 (sum, a) => sum + estimatedPhotoBytes(a.prepared),
 0,
 );
@@ -3556,6 +3595,12 @@ input.disabled = !!liveQuestion;
 modelBtn.disabled =
 !!entry.modelPending ||
 state.connection?.phase !== "ready";
+const nextAccept = capability("file_attachments") ? "" : "image/*";
+if (photoPicker.accept !== nextAccept) photoPicker.accept = nextAccept;
+attachBtn.setAttribute?.(
+"aria-label",
+t(capability("file_attachments") ? "Attach file or photo" : "Photo"),
+);
 const atts = currentAttachments();
 attachBtn.disabled =
 !!liveQuestion || entry.sending || atts.length >= MAX_PHOTOS;
@@ -3567,8 +3612,13 @@ if (!disposed) flushQueued();
 attachment.replaceChildren();
 if (!atts.length) return;
 for (const att of atts) {
-const chip = el("div", undefined, "chat-attachment-chip");
-if (att.status === "ready" && att.prepared?.data) {
+const isFile = isFileAttachment(att);
+const chip = el(
+"div",
+undefined,
+isFile ? "chat-attachment-chip chat-file-chip" : "chat-attachment-chip",
+);
+if (!isFile && att.status === "ready" && att.prepared?.data) {
 const img = el("img", undefined, "chat-photo-thumb"),
 src = `data:${att.prepared.mime || "image/jpeg"};base64,${att.prepared.data}`;
 img.alt = "";
@@ -3579,10 +3629,19 @@ chip.append(img);
 }
 const text =
 att.status === "pending"
-? t("Preparing photo…")
+? t(isFile ? "Uploading file…" : "Preparing photo…")
 : att.status === "error"
-? att.error || t("Photo preparation failed. Retry or remove it.")
-: t("Photo ready. It will be sent with this message.");
+? att.error ||
+t(
+isFile
+? "File upload failed. Retry or remove it."
+: "Photo preparation failed. Retry or remove it.",
+)
+: t(
+isFile
+? "File ready. It will be sent with this message."
+: "Photo ready. It will be sent with this message.",
+);
 chip.append(
 el(
 "span",
@@ -3591,20 +3650,21 @@ att.status === "error" ? "danger" : "muted",
 ),
 );
 if (att.status === "error") {
-const retryPhotoBtn = button(
-t("Retry photo"),
+const retryAttBtn = button(
+t(isFile ? "Retry file" : "Retry photo"),
 () => {
 if (entry.sending) return;
-preparePhoto(att.file, att);
+if (isFile) prepareFile(att.file, att);
+else preparePhoto(att.file, att);
 },
 "ghost small",
 );
-retryPhotoBtn.disabled = !!entry.sending;
-chip.append(retryPhotoBtn);
+retryAttBtn.disabled = !!entry.sending;
+chip.append(retryAttBtn);
 }
 chip.append(
 button(
-t("Remove photo"),
+t(isFile ? "Remove file" : "Remove photo"),
 () => {
 if (entry.sending) return;
 entry.photoVersion++;
@@ -3620,23 +3680,58 @@ updateComposer();
 attachment.append(chip);
 }
 }
+async function prepareFile(file, targetAtt = null) {
+entry.attachments ||= [];
+if (!targetAtt && entry.attachments.length >= MAX_PHOTOS) return;
+const version = ++entry.photoVersion;
+const att = targetAtt || {
+file,
+kind: "file",
+name: file.name || t("File"),
+};
+att.kind = "file";
+att.status = "pending";
+att.version = version;
+delete att.error;
+if (!targetAtt) entry.attachments.push(att);
+syncEntryPhoto();
+updateComposer();
+try {
+const prepared = await ctx.attachFile?.(sessionId, file, { prepare: true });
+if (att.version !== version || !entry.attachments.includes(att)) return;
+if (!prepared?.attachmentId)
+throw new Error(t("File upload unavailable"));
+att.status = "ready";
+att.prepared = { kind: "file", attachmentId: prepared.attachmentId };
+} catch (error) {
+if (att.version === version && entry.attachments.includes(att)) {
+att.status = "error";
+att.error = cleanRpcError(error, t);
+}
+}
+syncEntryPhoto();
+entry.notifyComposer?.();
+}
 async function preparePhoto(file, targetAtt = null) {
 entry.attachments ||= [];
 if (!targetAtt && entry.attachments.length >= MAX_PHOTOS) return;
 const version = ++entry.photoVersion;
 const att = targetAtt || {
 file,
+kind: "photo",
 name: file.name || t("Photo"),
 };
+att.kind = "photo";
 att.status = "pending";
 att.version = version;
 delete att.error;
 if (!targetAtt) entry.attachments.push(att);
-const count = Math.max(1, entry.attachments.length);
+const photoAtts = entry.attachments.filter((a) => !isFileAttachment(a));
+const count = Math.max(1, photoAtts.length);
 const perPhotoMax = Math.floor(MAX_PROMPT_PHOTO_RAW_BYTES / count);
 att.budgetBytes = count > 1 ? perPhotoMax : MAX_PROMPT_PHOTO_RAW_BYTES;
 if (!targetAtt && count > 1) {
-for (const other of entry.attachments) {
+for (const other of photoAtts) {
 if (other === att || !other.file) continue;
 const overBudget =
 (other.status === "ready" &&
@@ -3657,7 +3752,10 @@ const prepared = await ctx.photo?.(sessionId, file, photoOpts);
 if (att.version !== version || !entry.attachments.includes(att)) return;
 if (!prepared?.mime || !prepared?.data)
 throw new Error(t("Photo preparation unavailable"));
-const finalCount = Math.max(1, entry.attachments.length);
+const finalCount = Math.max(
+1,
+entry.attachments.filter((a) => !isFileAttachment(a)).length,
+);
 const finalCap = Math.floor(MAX_PROMPT_PHOTO_RAW_BYTES / finalCount);
 if (
 finalCount > 1 &&
@@ -4469,7 +4567,7 @@ item.kind === "assistant" &&
 p.rendered = true;
 return "";
 }
-return p.text || (p.photo ? t("Photo") : "");
+return p.text || (p.fileLabel ? p.fileLabel : p.photo ? t("Photo") : "");
 }
 function syncOptimistic() {
 const text = optimisticText(),

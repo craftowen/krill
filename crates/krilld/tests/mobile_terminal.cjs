@@ -1055,6 +1055,20 @@ async function testFailurePaths(){
  assert.equal(errCount,0,'MOB-21: repeatable key disconnect does not raise error toast');
  handle.unmount();
  console.log('PASS MOB-21: repeatable accessory keys treat transport disconnect as recoverable disconnected phase');}
+ {const pickedPhotos=[],pickedFiles=[];
+ ({root,handle,socket}=await mount(713,{preferences:{inputMode:'direct'},onPhoto:f=>pickedPhotos.push(f.name),onFile:f=>pickedFiles.push(f.name)}));
+ assert.equal(find(root,'photo-picker').accept,'image/*','quick photo picker keeps image/*');
+ assert.equal(find(root,'file-picker').accept,'','general file picker drops image/* restriction when onFile is provided');
+ const filePicker=find(root,'file-picker');
+ for(const f of [{name:'보고서.pdf',type:'application/pdf',size:128},{name:'공고문.hwp',type:'',size:256},{name:'계약서.hwpx',type:'application/octet-stream',size:512}]){
+  filePicker.files=[f];event(filePicker,'change');
+ }
+ filePicker.files=[{name:'shot.png',type:'image/png',size:64}];event(filePicker,'change');
+ await flush();
+ assert.deepEqual(pickedFiles,['보고서.pdf','공고문.hwp','계약서.hwpx'],'non-image files route to onFile');
+ assert.deepEqual(pickedPhotos,['shot.png'],'image files still route to onPhoto');
+ handle.unmount();
+ console.log('PASS terminal general file picker: .pdf/.hwp/.hwpx Korean files route to onFile and images to onPhoto');}
 }
 // These layout rules complement the real-browser port geometry probe.
 function stableStatusLayout(){const css=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.css'),'utf8');

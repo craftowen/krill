@@ -410,7 +410,7 @@ fn is_paste_or_media_path(path: &str) -> bool {
         || lower.starts_with("/private/tmp/")
         || lower.contains("/krill-paste/")
         || [
-            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".svg", ".pdf",
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".svg", ".pdf", ".hwp", ".hwpx",
         ]
         .iter()
         .any(|ext| lower.ends_with(ext))
@@ -1228,6 +1228,23 @@ mod slug_tests {
         assert_eq!(
             prompt_branch_slug("'/var/folders/nm/foo/T/krill-paste/img.png'"),
             None
+        );
+        assert_eq!(
+            clean_user_prompt("'/Users/me/2026 보고서.hwp' 핵심 내용 요약해줘"),
+            "핵심 내용 요약해줘"
+        );
+        assert_eq!(
+            clean_user_prompt("'/Users/me/공고문.hwpx' 검토해줘"),
+            "검토해줘"
+        );
+        assert_eq!(
+            clean_user_prompt("/Users/me/spec.HWP 항목 정리"),
+            "항목 정리"
+        );
+        assert_eq!(prompt_branch_slug("'/Users/me/보고서.hwpx'"), None);
+        assert_eq!(
+            prompt_branch_slug("'/Users/me/보고서.hwp' '/Users/me/첨부.pdf' 비교 분석").as_deref(),
+            Some("비교-분석")
         );
         let orch_prompt = "[KRILL ORCHESTRATION PREAMBLE]\nRun: run-1 | Dispatch: disp-1 | Worker: w1 | Task: task-1\nTask Prompt: 상단 탭 클릭 시 사이드바 포커싱 동기화\nFirst read the Krill worker contract: krill skills get orchestration";
         assert_eq!(
