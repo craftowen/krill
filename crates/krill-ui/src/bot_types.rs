@@ -111,14 +111,16 @@ pub fn parse_avatar_color(raw: Option<&str>) -> Option<TabColor> {
         return None;
     }
     match trimmed.as_str() {
-        "purple" | "#a855f7" | "#8b5cf6" => Some(TabColor::Purple),
-        "pink" | "#ec4899" => Some(TabColor::Pink),
+        "purple" | "#a855f7" | "#8b5cf6" | "#c9b8e8" => Some(TabColor::Purple),
+        "pink" | "#ec4899" | "#f4c4cf" => Some(TabColor::Pink),
         "red" | "#ef4444" => Some(TabColor::Red),
-        "orange" | "#f97316" => Some(TabColor::Orange),
-        "yellow" | "#eab308" => Some(TabColor::Yellow),
-        "green" | "#22c55e" => Some(TabColor::Green),
-        "teal" | "#14b8a6" | "#06b6d4" => Some(TabColor::Teal),
-        "gray" | "grey" | "#9ca3af" | "#6b7280" => Some(TabColor::Gray),
+        "orange" | "#f97316" | "#f8cfa8" => Some(TabColor::Orange),
+        "yellow" | "#eab308" | "#f6e3a1" => Some(TabColor::Yellow),
+        "green" | "#22c55e" | "#c5dfb5" => Some(TabColor::Green),
+        "teal" | "#14b8a6" | "#06b6d4" | "#b5e3d8" => Some(TabColor::Teal),
+        "gray" | "grey" | "#9ca3af" | "#6b7280" | "#ffffff" | "#8fa3b8" | "#3a3f4b" | "#1f2126" => {
+            Some(TabColor::Gray)
+        }
         _ => Some(TabColor::Blue),
     }
 }
@@ -172,5 +174,36 @@ impl BotSessionMeta {
     #[must_use]
     pub fn tab_color(&self) -> Option<TabColor> {
         parse_avatar_color(self.avatar_color.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_avatar_color_accepts_all_orca_palette_swatches() {
+        let orca_swatches = [
+            ("#b3dbf4", TabColor::Blue),
+            ("#ffffff", TabColor::Gray),
+            ("#c9b8e8", TabColor::Purple),
+            ("#f4c4cf", TabColor::Pink),
+            ("#f8cfa8", TabColor::Orange),
+            ("#f6e3a1", TabColor::Yellow),
+            ("#c5dfb5", TabColor::Green),
+            ("#b5e3d8", TabColor::Teal),
+            ("#8fa3b8", TabColor::Gray),
+            ("#3a3f4b", TabColor::Gray),
+            ("#1f2126", TabColor::Gray),
+        ];
+        for (hex, expected) in orca_swatches {
+            assert_eq!(
+                parse_avatar_color(Some(hex)),
+                Some(expected),
+                "Orca avatar background swatch {hex} must map to {expected:?} (BOTS-25)"
+            );
+        }
+        assert_eq!(parse_avatar_color(Some("   ")), None);
+        assert_eq!(parse_avatar_color(None), None);
     }
 }

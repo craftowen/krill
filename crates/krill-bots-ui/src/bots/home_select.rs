@@ -278,7 +278,10 @@ impl View {
         any_snoozed: bool,
     ) -> gpui_component::menu::PopupMenu {
         let now = now_unix_ms();
-        for (label, at) in super::home::snooze_presets_local(now) {
+        for (idx, (label, at)) in super::home::snooze_presets_local(now)
+            .into_iter()
+            .enumerate()
+        {
             let (this, bot, uids) = (this.clone(), bot_id.clone(), uids.to_vec());
             menu = menu.item(
                 PopupMenuItem::new(format!(
@@ -286,8 +289,15 @@ impl View {
                     super::home_time::snooze_time(at, now)
                 ))
                 .on_click(move |_, _, cx| {
-                    this.update(cx, |v, cx| v.snooze_items(bot.clone(), &uids, Some(at), cx))
-                        .ok();
+                    let fresh_now = now_unix_ms();
+                    let fresh_at = super::home::snooze_presets_local(fresh_now)
+                        .get(idx)
+                        .map_or(at, |(_, ts)| *ts)
+                        .max(fresh_now.saturating_add(60_000));
+                    this.update(cx, |v, cx| {
+                        v.snooze_items(bot.clone(), &uids, Some(fresh_at), cx);
+                    })
+                    .ok();
                 }),
             );
         }
@@ -454,6 +464,10 @@ impl View {
         };
         let current_val = input.read(cx).value().to_string();
         let ready = krill_proto::bots::validate_waiting_reason(&current_val).is_ok();
+        let invalid_non_empty = !current_val.trim().is_empty() && !ready;
+        let viewport = window.viewport_size();
+        let dialog_w = px(384.).min((viewport.width - px(32.)).max(px(0.)));
+        let dialog_max_h = (viewport.height - px(32.)).max(px(0.));
         let close = cx.listener(|this, _, _, cx| {
             this.items.cancel_ask = None;
             cx.notify();
@@ -463,7 +477,9 @@ impl View {
             .debug_selector(|| "bot-wait-ask".into())
             .role(gpui::Role::Dialog)
             .aria_label(SharedString::from(title.clone()))
-            .w(px(384.))
+            .w(dialog_w)
+            .max_h(dialog_max_h)
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_4()
@@ -490,6 +506,20 @@ impl View {
                     .child(title),
             )
             .child(Input::new(&input))
+            .when(invalid_non_empty, |d| {
+                d.child(
+                    div()
+                        .id("bot-wait-ask-error")
+                        .debug_selector(|| "bot-wait-ask-error".into())
+                        .role(gpui::Role::Alert)
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.destructive)
+                        .child(text::ERR_WAIT_REASON_INVALID.format(&[(
+                            "max",
+                            &krill_proto::bots::BOT_ITEM_WAITING_REASON_MAX_CHARS.to_string(),
+                        )])),
+                )
+            })
             .child(
                 div()
                     .flex()

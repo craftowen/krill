@@ -27,7 +27,7 @@ use super::pickers::{
     render_bot_name_suggestion, render_runs_on_picker,
 };
 use super::picture_picker::PictureState;
-use super::rpc::{BotRpcCall, call_checked};
+use super::rpc::{BotRpcCall, call_checked, unexpected_response_error};
 use super::{OpenBotHome, View, avatar};
 use crate::hosts::HostId;
 use crate::i18n::catalog::import_bot as text;
@@ -235,6 +235,14 @@ impl View {
         let setup = BotAgentSetup::from_hosts(choices, Self::import_runs_on_mut, cx);
         next.runs_on = Some(setup);
         next.host_bots.clone_from(&self.bots);
+        next.subs.push(
+            cx.observe_global::<crate::accounts::installed::InstalledAgents>(|this, cx| {
+                if let Some(setup) = this.import_dialog.runs_on.as_mut() {
+                    setup.reconcile_runtime(Self::import_runs_on_mut, cx);
+                }
+                cx.notify();
+            }),
+        );
         self.import_dialog = next;
         self.import_state.candidates.clear();
         self.import_state.source_filter = None;
@@ -285,20 +293,18 @@ impl View {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let cands = match call_checked(
+                    let BotRpcResponse::ImportedExternalBots {
+                        candidates: cands, ..
+                    } = call_checked(
                         &rpc,
                         &BotRpcRequest::ImportExternalBots {
                             source: None,
                             path: None,
                             dry_run: true,
                         },
-                    )? {
-                        BotRpcResponse::ImportedExternalBots { candidates, .. } => candidates,
-                        other => {
-                            return Err(format!(
-                                "unexpected ImportExternalBots response: {other:?}"
-                            ));
-                        }
+                    )?
+                    else {
+                        return Err(unexpected_response_error());
                     };
                     let mut canonical_paths = std::collections::HashMap::new();
                     if is_local {
@@ -364,13 +370,34 @@ impl View {
         }
     }
 
-    fn import_pick(&self) -> Option<&ExternalBotCandidate> {
-        let cands = &self.import_dialog.candidates;
+    fn import_filter_query(&self, cx: &gpui::App) -> String {
+        if self.import_dialog.candidates.len() > FILTER_FROM {
+            self.import_dialog
+                .filter_input
+                .as_ref()
+                .map(|i| i.read(cx).value().trim().to_lowercase())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    }
+
+    fn filtered_import_candidates(&self, cx: &gpui::App) -> Vec<&ExternalBotCandidate> {
+        let query = self.import_filter_query(cx);
+        self.import_dialog
+            .candidates
+            .iter()
+            .filter(|c| query.is_empty() || c.name.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    fn import_pick(&self, cx: &gpui::App) -> Option<&ExternalBotCandidate> {
+        let visible = self.filtered_import_candidates(cx);
         self.import_dialog
             .picked
             .as_ref()
-            .and_then(|key| cands.iter().find(|c| &pick_key(c) == key))
-            .or_else(|| cands.first())
+            .and_then(|key| visible.iter().copied().find(|c| &pick_key(c) == key))
+            .or_else(|| visible.first().copied())
     }
 
     fn import_exporting(&self) -> bool {
@@ -393,14 +420,14 @@ impl View {
         )
     }
 
-    fn import_name(&self) -> String {
+    fn import_name(&self, cx: &gpui::App) -> String {
         if let Some(t) = &self.import_dialog.typed {
             return t.clone();
         }
         if self.import_exporting() {
             return String::new();
         }
-        let pick = self.import_pick();
+        let pick = self.import_pick(cx);
         if self.imported_before(pick).is_some() {
             String::new()
         } else {
@@ -459,6 +486,9 @@ impl View {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(text::FILTER.get()));
             let sub = cx.observe(&input, |_, _, cx| cx.notify());
             self.import_dialog.subs.push(sub);
+            if let Some(setup) = self.import_dialog.runs_on.as_mut() {
+                setup.reconcile_runtime(Self::import_runs_on_mut, cx);
+            }
             self.import_dialog.filter_input = Some(input);
         }
         if self.import_dialog.clear_filter_pending {
@@ -485,22 +515,33 @@ impl View {
     /// Syncs the heading name input when picking a row, and swaps placeholder when re-importing.
     fn sync_import_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pick = (!self.import_exporting())
-            .then(|| self.import_pick().cloned())
+            .then(|| self.import_pick(cx).cloned())
             .flatten();
         let again =
-            self.imported_before(pick.as_ref()).is_some() && self.import_name().trim().is_empty();
+            self.imported_before(pick.as_ref()).is_some() && self.import_name(cx).trim().is_empty();
         let wanted_placeholder = if again {
             text::NAME_ANOTHER.get()
         } else {
             text::NAME_PLACEHOLDER.get()
         };
-        if let Some(input) = &self.import_dialog.name_input {
-            crate::i18n::sync_input_placeholder(input, wanted_placeholder, window, cx);
+        if let Some(input) = self.import_dialog.name_input.clone() {
+            crate::i18n::sync_input_placeholder(&input, wanted_placeholder, window, cx);
+        }
+        if let Some(reply) = self.import_dialog.reply_input.clone() {
+            crate::i18n::sync_textarea_placeholder(
+                &reply,
+                text::REPLY_PLACEHOLDER.get(),
+                window,
+                cx,
+            );
+        }
+        if let Some(filter) = self.import_dialog.filter_input.clone() {
+            crate::i18n::sync_input_placeholder(&filter, text::FILTER.get(), window, cx);
         }
         if self.import_dialog.typed.is_some() {
             return;
         }
-        let target = self.import_name();
+        let target = self.import_name(cx);
         if let Some(input) = &self.import_dialog.name_input
             && input.read(cx).value().as_ref() != target
         {
@@ -511,11 +552,22 @@ impl View {
     }
 
     pub(super) fn submit_import_or_update(&mut self, cx: &mut Context<Self>) {
+        if self.import_dialog.creating {
+            return;
+        }
+        if self
+            .import_dialog
+            .runs_on
+            .as_ref()
+            .is_some_and(BotAgentSetup::is_blocked)
+        {
+            return;
+        }
         if !self.import_exporting() {
-            let trimmed = self.import_name().trim().to_owned();
+            let trimmed = self.import_name(cx).trim().to_owned();
             if trimmed.is_empty()
-                && let Some(existing) = self.imported_before(self.import_pick()).cloned()
-                && let Some(pick) = self.import_pick().cloned()
+                && let Some(existing) = self.imported_before(self.import_pick(cx)).cloned()
+                && let Some(pick) = self.import_pick(cx).cloned()
             {
                 let host = self
                     .import_dialog
@@ -549,7 +601,7 @@ impl View {
         if self.import_dialog.creating {
             return;
         }
-        let name = self.import_name().trim().to_owned();
+        let name = self.import_name(cx).trim().to_owned();
         if name.is_empty() {
             return;
         }
@@ -558,10 +610,14 @@ impl View {
             cx.notify();
             return;
         }
+        if let Some(setup) = self.import_dialog.runs_on.as_mut() {
+            setup.reconcile_runtime(Self::import_runs_on_mut, cx);
+        }
         let Some(setup) = &self.import_dialog.runs_on else {
             return;
         };
-        if setup.is_blocked() || available_runtimes(setup.host_is_local, cx).is_empty() {
+        let available = available_runtimes(setup.host_is_local, cx);
+        if setup.is_blocked() || available.is_empty() || !available.contains(&setup.runtime) {
             return;
         }
         let rpc: BotRpcCall = setup.rpc.clone();
@@ -601,7 +657,7 @@ impl View {
                 .unwrap_or_default();
             Err(export_kickoff(&name, &folder, &files, &reply))
         } else {
-            let Some(pick) = self.import_pick().cloned() else {
+            let Some(pick) = self.import_pick(cx).cloned() else {
                 return;
             };
             Ok(pick)
@@ -648,11 +704,7 @@ impl View {
                             )?;
                             match res {
                                 BotRpcResponse::Bot(b) => (*b, None),
-                                other => {
-                                    return Err(format!(
-                                        "unexpected ImportExternalBotCopy response: {other:?}"
-                                    ));
-                                }
+                                _ => return Err(unexpected_response_error()),
                             }
                         }
                         Err(kickoff) => {
@@ -660,11 +712,7 @@ impl View {
                                 call_checked(&rpc, &BotRpcRequest::CreateBotV2(Box::new(params)))?;
                             match res {
                                 BotRpcResponse::Bot(b) => (*b, Some(kickoff)),
-                                other => {
-                                    return Err(format!(
-                                        "unexpected CreateBotV2 response: {other:?}"
-                                    ));
-                                }
+                                _ => return Err(unexpected_response_error()),
                             }
                         }
                     };
@@ -680,9 +728,8 @@ impl View {
                             Ok(BotRpcResponse::BotAvatar(_)) => {
                                 bot.avatar = Some(avatar::UPLOAD_AVATAR.to_owned());
                             }
-                            Ok(other) => {
-                                avatar_warning =
-                                    Some(format!("unexpected UploadBotAvatar response: {other:?}"));
+                            Ok(_) => {
+                                avatar_warning = Some(unexpected_response_error());
                             }
                             Err(err) => {
                                 avatar_warning = Some(err);
@@ -780,9 +827,11 @@ impl View {
         self.sync_import_name(window, cx);
 
         let exporting = self.import_exporting();
-        let name = self.import_name();
+        let name = self.import_name(cx);
         let trimmed = name.trim().to_owned();
-        let pick_opt = (!exporting).then(|| self.import_pick().cloned()).flatten();
+        let pick_opt = (!exporting)
+            .then(|| self.import_pick(cx).cloned())
+            .flatten();
         let existing_match = pick_opt
             .as_ref()
             .and_then(|p| {
@@ -813,11 +862,14 @@ impl View {
             .flatten();
 
         let (setup_local, setup_blocked, has_agents) = match &self.import_dialog.runs_on {
-            Some(setup) => (
-                setup.host_is_local,
-                setup.is_blocked(),
-                !available_runtimes(setup.host_is_local, cx).is_empty(),
-            ),
+            Some(setup) => {
+                let available = available_runtimes(setup.host_is_local, cx);
+                (
+                    setup.host_is_local,
+                    setup.is_blocked(),
+                    !available.is_empty() && available.contains(&setup.runtime),
+                )
+            }
             None => (self.host.is_local(), false, true),
         };
         let missing: Option<String> = if exporting && !setup_local {
@@ -1067,18 +1119,21 @@ impl View {
                 )
                 .debug_selector(|| "bot-import-update".into())
                 .small()
+                .disabled(self.import_dialog.creating || setup_blocked)
                 .on_click(cx.listener(|this, _, _, cx| this.submit_import_or_update(cx)))
             } else {
-                ui::primary(
+                let idle_label = if trimmed.is_empty() {
+                    text::CREATE.get().to_owned()
+                } else {
+                    text::CREATE_NAMED.format(&[("name", &trimmed)])
+                };
+                ui::button_with_reserved_label(
                     "bot-import-create",
-                    if self.import_dialog.creating {
-                        text::CREATING.get().to_owned()
-                    } else if trimmed.is_empty() {
-                        text::CREATE.get().to_owned()
-                    } else {
-                        text::CREATE_NAMED.format(&[("name", &trimmed)])
-                    },
+                    idle_label,
+                    text::CREATING.get(),
+                    self.import_dialog.creating,
                 )
+                .primary()
                 .debug_selector(|| "bot-import-create".into())
                 .small()
                 .disabled(!can_create)
@@ -1172,16 +1227,8 @@ impl View {
     /// Orca's `ImportBotSourceList`: "Bring over", the bots found, "Another app…" last.
     fn render_import_sources(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::Div {
         let cands = &self.import_dialog.candidates;
-        let query = if cands.len() > FILTER_FROM {
-            self.import_dialog
-                .filter_input
-                .as_ref()
-                .map(|i| i.read(cx).value().trim().to_lowercase())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let picked = self.import_pick().map(pick_key);
+        let visible = self.filtered_import_candidates(cx);
+        let picked = self.import_pick(cx).map(pick_key);
         let row = |id: SharedString, debug_sel: String, on: bool| {
             div()
                 .id(id)
@@ -1241,11 +1288,20 @@ impl View {
             .border_1()
             .border_color(p.border)
             .p_1();
-        for (idx, c) in cands
-            .iter()
-            .filter(|c| query.is_empty() || c.name.to_lowercase().contains(&query))
-            .enumerate()
-        {
+        if visible.is_empty() && !cands.is_empty() {
+            rows = rows.child(
+                div()
+                    .id("bot-import-no-match")
+                    .debug_selector(|| "bot-import-no-match".into())
+                    .px_2()
+                    .py_3()
+                    .text_center()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .child(text::NO_MATCH.get()),
+            );
+        }
+        for (idx, c) in visible.into_iter().enumerate() {
             let key = pick_key(c);
             let on = picked.as_deref() == Some(key.as_str());
             let existing = find_imported_bot(
@@ -1721,7 +1777,7 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|_, cx| {
             assert_eq!(
-                view.read(cx).import_name(),
+                view.read(cx).import_name(cx),
                 "Sage",
                 "Tab on Import screen must accept the suggested export-folder name"
             );

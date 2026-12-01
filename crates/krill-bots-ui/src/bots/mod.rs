@@ -164,6 +164,10 @@ struct ChatsState {
     opening: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent view lifecycle and reload state flags"
+)]
 pub struct View {
     focus: FocusHandle,
     window_handle: Option<AnyWindowHandle>,
@@ -182,6 +186,7 @@ pub struct View {
     screen: Screen,
     detail_tab: DetailTab,
     loading: bool,
+    reload_needed: bool,
     busy: bool,
     chats: ChatsState,
     error: Option<SharedString>,
@@ -227,8 +232,9 @@ pub struct View {
     oauth_file_task: Option<Task<()>>,
     tools_task: Option<Task<()>>,
     tools_status_task: Option<Task<()>>,
-    tools_cancel_oauth_task: Option<Task<()>>,
-    oauth_poll_task: Option<Task<()>>,
+    oauth_check_tasks: std::collections::HashMap<(BotId, String), Task<()>>,
+    oauth_cancel_tasks: std::collections::HashMap<(BotId, String), Task<()>>,
+    oauth_poll_tasks: std::collections::HashMap<(BotId, String), Task<()>>,
     avatar_task: Option<Task<()>>,
     language: crate::i18n::Language,
     /// Drawn as the modal or as a bot page's right-sidebar body (see `panel.rs`).
@@ -336,6 +342,7 @@ impl View {
             screen: Screen::Detail,
             detail_tab: DetailTab::Items,
             loading: false,
+            reload_needed: false,
             busy: false,
             chats: ChatsState::default(),
             error: None,
@@ -380,8 +387,9 @@ impl View {
             oauth_file_task: None,
             tools_task: None,
             tools_status_task: None,
-            tools_cancel_oauth_task: None,
-            oauth_poll_task: None,
+            oauth_check_tasks: std::collections::HashMap::new(),
+            oauth_cancel_tasks: std::collections::HashMap::new(),
+            oauth_poll_tasks: std::collections::HashMap::new(),
             avatar_task: None,
             language: crate::i18n::language(),
             mode: Mode::Modal,
@@ -485,9 +493,12 @@ impl View {
             self.settings_save_task = None;
             self.patch_task = None;
             self.settings.patch_queue.clear();
+            self.settings.extras_queue.clear();
+            self.settings.extras_retry_after.clear();
             self.settings.extras_task = None;
             self.settings.models_task = None;
             self.settings.models_loading_for = None;
+            self.settings.models_retry_after.clear();
             self.settings.agent_models = None;
             self.sessions_task = None;
             self.item_task = None;
@@ -498,13 +509,15 @@ impl View {
             self.oauth_file_task = None;
             self.tools_task = None;
             self.tools_status_task = None;
-            self.tools_cancel_oauth_task = None;
-            self.oauth_poll_task = None;
+            self.oauth_check_tasks.clear();
+            self.oauth_cancel_tasks.clear();
+            self.oauth_poll_tasks.clear();
             self.avatar_task = None;
             self.busy = false;
             self.chats.opening = false;
             self.chats.loading = false;
             self.items.cancel_tasks_on_switch();
+            self.items.stopping_sessions.clear();
             self.items.clear_all_seen();
             self.items.items_cache.clear();
             self.items.upcoming_cache.clear();
@@ -529,6 +542,8 @@ impl View {
             self.all_access_requests.clear();
             self.items.clear_items();
             self.items.open_uid = None;
+            self.items.editing_item_uid = None;
+            self.items.expanded_item_uid = None;
             self.items.look_error = None;
             self.items.snooze_pick = None;
             self.items.cancel_ask = None;
@@ -537,6 +552,11 @@ impl View {
             self.items.upcoming = None;
             self.connectors.bot_statuses.clear();
             self.connectors.bot_access_requests.clear();
+            self.connectors.composio_connections.clear();
+            self.connectors.default_tracker_bots = krill_proto::bots::DefaultTrackerBots::default();
+            self.tools.relay_status = None;
+            self.tools.mcp_oauth_states.clear();
+            self.reload_needed = false;
             self.connectors.page = None;
             self.connectors.adding = None;
             self.connectors.add_rail = 0;
@@ -592,7 +612,7 @@ impl View {
         self.soul_memory.armed_forget = None;
         self.pending_switch_bot = None;
         self.panel_switch_dismissed_for = None;
-        self.oauth_poll_task = None;
+        self.oauth_poll_tasks.clear();
         self.import_dialog.picture.cancel_running_generation();
         cx.notify();
     }
@@ -696,6 +716,9 @@ impl View {
             .flatten();
         let host_name = self.host_label();
         self.loading = true;
+        self.reload_needed = false;
+        self.settings.extras_retry_after.clear();
+        self.settings.models_retry_after.clear();
         self.error = None;
         self.notice = None;
         self.load_task = Some(cx.spawn(async move |this, cx| {
@@ -716,48 +739,47 @@ impl View {
                     let mut replies =
                         call_checked_batch_on(target.as_ref(), &rpc, &reqs, Some(&host_name))?
                             .into_iter();
-                    let bots = match replies
+                    let BotRpcResponse::Bots(bots) = replies
                         .next()
-                        .unwrap_or_else(|| Err("missing ListBots".into()))?
-                    {
-                        BotRpcResponse::Bots(list) => list,
-                        other => return Err(format!("unexpected ListBots response: {other:?}")),
+                        .unwrap_or_else(|| Err(rpc::unexpected_response_error()))?
+                    else {
+                        return Err(rpc::unexpected_response_error());
                     };
                     let mut warnings = Vec::new();
                     let open_items = match replies.next().unwrap_or(Ok(BotRpcResponse::Ok)) {
-                        Ok(BotRpcResponse::Items(list)) => list,
-                        Ok(BotRpcResponse::Ok) => Vec::new(),
-                        Ok(other) => {
-                            warnings.push(format!("ListItems: {other:?}"));
-                            Vec::new()
+                        Ok(BotRpcResponse::Items(list)) => Some(list),
+                        Ok(BotRpcResponse::Ok) => Some(Vec::new()),
+                        Ok(_) => {
+                            warnings.push(rpc::unexpected_response_error());
+                            None
                         }
                         Err(e) => {
                             warnings.push(e);
-                            Vec::new()
+                            None
                         }
                     };
                     let statuses = match replies.next().unwrap_or(Ok(BotRpcResponse::Ok)) {
-                        Ok(BotRpcResponse::ConnectorStatuses(list)) => list,
-                        Ok(BotRpcResponse::Ok) => Vec::new(),
-                        Ok(other) => {
-                            warnings.push(format!("ConnectorStatus: {other:?}"));
-                            Vec::new()
+                        Ok(BotRpcResponse::ConnectorStatuses(list)) => Some(list),
+                        Ok(BotRpcResponse::Ok) => Some(Vec::new()),
+                        Ok(_) => {
+                            warnings.push(rpc::unexpected_response_error());
+                            None
                         }
                         Err(e) => {
                             warnings.push(e);
-                            Vec::new()
+                            None
                         }
                     };
                     let access = match replies.next().unwrap_or(Ok(BotRpcResponse::Ok)) {
-                        Ok(BotRpcResponse::AccessRequests(list)) => list,
-                        Ok(BotRpcResponse::Ok) => Vec::new(),
-                        Ok(other) => {
-                            warnings.push(format!("ListAccessRequests: {other:?}"));
-                            Vec::new()
+                        Ok(BotRpcResponse::AccessRequests(list)) => Some(list),
+                        Ok(BotRpcResponse::Ok) => Some(Vec::new()),
+                        Ok(_) => {
+                            warnings.push(rpc::unexpected_response_error());
+                            None
                         }
                         Err(e) => {
                             warnings.push(e);
-                            Vec::new()
+                            None
                         }
                     };
                     let relay = match replies.next().unwrap_or(Ok(BotRpcResponse::Ok)) {
@@ -793,9 +815,15 @@ impl View {
                         this.unsupported = None;
                         this.bots = bots;
                         this.bots_loaded_at_ms = Some(now_unix_ms());
-                        this.all_open_items = open_items;
-                        this.all_connector_statuses = statuses;
-                        this.all_access_requests = access;
+                        if let Some(list) = open_items {
+                            this.all_open_items = list;
+                        }
+                        if let Some(list) = statuses {
+                            this.all_connector_statuses = list;
+                        }
+                        if let Some(list) = access {
+                            this.all_access_requests = list;
+                        }
                         if let Some(st) = relay {
                             this.tools.relay_status = Some(st);
                         }
@@ -813,14 +841,23 @@ impl View {
                         if !still_valid && this.mode == Mode::Modal {
                             this.selected_bot_id = this.bots.first().map(|b| b.id.clone());
                         }
+                        let effective_valid = this
+                            .selected_bot_id
+                            .as_ref()
+                            .is_some_and(|id| this.bots.iter().any(|b| &b.id == id));
                         this.emit_badge(cx);
                         this.emit_sessions_changed(cx);
-                        if let Some(bot_id) = this.selected_bot_id.clone() {
+                        if effective_valid && let Some(bot_id) = this.selected_bot_id.clone() {
                             if let Some(cfg) = this.bots.iter().find(|b| b.id == bot_id).cloned() {
-                                this.soul_memory.sync_config_from_bot(&cfg);
-                                this.settings.sync_from_bot(&cfg);
+                                this.soul_memory.sync_config_from_bot_if_clean(&cfg, cx);
+                                this.settings.sync_from_bot_if_clean(&cfg, cx);
                             }
-                            let want = this.detail_scope_for_tab(this.detail_tab);
+                            let mut want = this.detail_scope_for_tab(this.detail_tab);
+                            if (want & DETAIL_SCOPE_AVATAR) != 0
+                                && !this.needs_avatar_fetch(&bot_id)
+                            {
+                                want &= !DETAIL_SCOPE_AVATAR;
+                            }
                             let active_or_done = this
                                 .detail_in_flight
                                 .as_ref()
@@ -837,12 +874,8 @@ impl View {
                                 // detail batch before ListBots returned; only fetch newly discovered
                                 // avatar or missing scopes instead of duplicating the full batch.
                                 let missing = want & !active_or_done;
-                                let need_avatar = (want & DETAIL_SCOPE_AVATAR) != 0
-                                    && this.needs_avatar_fetch(&bot_id);
-                                let fetch_scope =
-                                    missing | if need_avatar { DETAIL_SCOPE_AVATAR } else { 0 };
-                                if fetch_scope != 0 {
-                                    let merged = fetch_scope
+                                if missing != 0 {
+                                    let merged = missing
                                         | this
                                             .detail_in_flight
                                             .as_ref()
@@ -854,16 +887,25 @@ impl View {
                                 this.detail_loaded_scopes = None;
                                 this.load_selected_bot_detail(bot_id, cx);
                             }
+                        } else if std::mem::take(&mut this.reload_needed)
+                            && this.selected_bot_id.is_some()
+                            && this.unsupported.is_none()
+                        {
+                            this.reload(cx);
+                            return;
                         }
                     }
                     // An older krilld without bots is a state to explain, not an error.
-                    Err(err) => match unsupported_version(&err) {
-                        Some(version) => {
-                            this.unsupported = Some(version.to_owned().into());
-                            this.bots.clear();
+                    Err(err) => {
+                        this.reload_needed = false;
+                        match unsupported_version(&err) {
+                            Some(version) => {
+                                this.unsupported = Some(version.to_owned().into());
+                                this.bots.clear();
+                            }
+                            None => this.error = Some(this.load_error(&[err])),
                         }
-                        None => this.error = Some(this.load_error(&[err])),
-                    },
+                    }
                 }
                 cx.notify();
             })
@@ -883,25 +925,24 @@ impl View {
         self.confirm_select_bot(bot_id, cx);
     }
 
-    /// Tears down per-bot UI state, secret/draft inputs, in-flight per-bot tasks, and subpages
-    /// when switching away from `prev_id` (or deleting it), then hydrates SWR caches for `next_id`.
-    fn reset_state_for_bot_switch(
+    fn reset_per_bot_state_for_switch(
         &mut self,
-        prev_id: Option<&BotId>,
-        next_id: Option<&BotId>,
+        leaving: Option<&BotId>,
+        entering: Option<&BotId>,
         cx: &mut Context<Self>,
     ) {
         self.armed_delete_bot = None;
         self.soul_memory.armed_forget = None;
         self.soul_memory.discard_unsaved_edits();
+        self.soul_memory.selected_topic = None;
         self.soul_memory.reset_for_bot_switch();
         self.pending_switch_bot = None;
         self.panel_switch_dismissed_for = None;
-        if let Some(prev) = prev_id {
-            self.items.clear_seen_for(prev);
+        if let Some(prev_id) = leaving {
+            self.items.clear_seen_for(prev_id);
         }
-        if let Some(next) = next_id {
-            self.items.clear_seen_for(next);
+        if let Some(next_id) = entering {
+            self.items.clear_seen_for(next_id);
         }
         // Cancel in-flight per-bot tasks so late responses from the previous bot cannot
         // overwrite the newly selected bot's state (UB-20, UB-29).
@@ -917,6 +958,7 @@ impl View {
         self.sessions_task = None;
         self.mark_items_seen_task = None;
         self.connector_task = None;
+        self.oauth_file_task = None;
         self.tools_task = None;
         self.avatar_task = None;
         self.chats.loading = false;
@@ -929,10 +971,41 @@ impl View {
         self.items.cancel_tasks_on_switch();
         // Home's items, open item, filter, folds, dialogs and look error belong to the last bot.
         // Hydrate per-bot SWR caches immediately on switch; clear stale previous-bot data on cache miss.
-        if !next_id.is_some_and(|id| self.items.restore_cached(id)) {
+        if let Some(next_id) = entering {
+            if !self.items.restore_cached(next_id) {
+                self.items.clear_items();
+            }
+            self.items.upcoming = self.items.upcoming_cache.get(next_id).cloned();
+            self.soul_memory.suggestions = self
+                .soul_memory
+                .suggestions_cache
+                .get(next_id)
+                .cloned()
+                .unwrap_or_default();
+            self.connectors.bot_statuses = self
+                .connectors
+                .statuses_cache
+                .get(next_id)
+                .cloned()
+                .unwrap_or_default();
+            self.connectors.bot_access_requests = self
+                .connectors
+                .access_requests_cache
+                .get(next_id)
+                .cloned()
+                .unwrap_or_default();
+        } else {
             self.items.clear_items();
+            self.items.upcoming = None;
+            self.soul_memory.set_loaded(String::new(), String::new());
+            self.soul_memory.suggestions.clear();
+            self.connectors.bot_statuses.clear();
+            self.connectors.bot_access_requests.clear();
         }
+        self.connectors.composio_connections.clear();
         self.items.open_uid = None;
+        self.items.editing_item_uid = None;
+        self.items.expanded_item_uid = None;
         self.items.needs_you_only = false;
         self.items.folds.clear();
         self.items.group_shown.clear();
@@ -941,16 +1014,6 @@ impl View {
         self.items.cancel_ask = None;
         self.items.stale_confirm = None;
         self.items.selected.clear();
-        self.items.upcoming = next_id.and_then(|id| self.items.upcoming_cache.get(id).cloned());
-        self.soul_memory.suggestions = next_id
-            .and_then(|id| self.soul_memory.suggestions_cache.get(id).cloned())
-            .unwrap_or_default();
-        self.connectors.bot_statuses = next_id
-            .and_then(|id| self.connectors.statuses_cache.get(id).cloned())
-            .unwrap_or_default();
-        self.connectors.bot_access_requests = next_id
-            .and_then(|id| self.connectors.access_requests_cache.get(id).cloned())
-            .unwrap_or_default();
         self.detail_in_flight = None;
         self.detail_loaded_scopes = None;
         self.connectors.page = None;
@@ -964,8 +1027,6 @@ impl View {
         // so switching bots never leaks previous-bot state or renames the new bot.
         self.settings.reset_pages();
         self.settings.extras_task = None;
-        self.connectors.needs_sync_from_bot = true;
-        self.settings.needs_sync_from_bot = true;
     }
 
     pub fn confirm_select_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
@@ -979,7 +1040,7 @@ impl View {
         self.notice = None;
         if self.selected_bot_id.as_ref() != Some(&bot_id) {
             let prev_id = self.selected_bot_id.clone();
-            self.reset_state_for_bot_switch(prev_id.as_ref(), Some(&bot_id), cx);
+            self.reset_per_bot_state_for_switch(prev_id.as_ref(), Some(&bot_id), cx);
         }
         self.selected_bot_id = Some(bot_id.clone());
         self.screen = Screen::Detail;
@@ -1005,7 +1066,10 @@ impl View {
         if tab == DetailTab::ToolsSharing {
             self.refresh_tool_relay_status(cx);
         } else if let Some(bot_id) = self.selected_bot_id.clone() {
-            let need = self.detail_scope_for_tab(tab);
+            let mut need = self.detail_scope_for_tab(tab);
+            if (need & DETAIL_SCOPE_AVATAR) != 0 && !self.needs_avatar_fetch(&bot_id) {
+                need &= !DETAIL_SCOPE_AVATAR;
+            }
             let loaded = self
                 .detail_loaded_scopes
                 .as_ref()
@@ -1086,7 +1150,12 @@ impl View {
         self.load_selected_bot_detail_scope(bot_id, scope, cx);
     }
 
-    fn load_selected_bot_detail_scope(&mut self, bot_id: BotId, scope: u8, cx: &mut Context<Self>) {
+    pub(super) fn load_selected_bot_detail_scope(
+        &mut self,
+        bot_id: BotId,
+        scope: u8,
+        cx: &mut Context<Self>,
+    ) {
         if self.unsupported.is_some() {
             return;
         }
@@ -1119,8 +1188,8 @@ impl View {
         let host_name = self.host_label();
 
         if let Some(cfg) = &bot_cfg {
-            self.soul_memory.sync_config_from_bot(cfg);
-            self.settings.sync_from_bot(cfg);
+            self.soul_memory.sync_config_from_bot_if_clean(cfg, cx);
+            self.settings.sync_from_bot_if_clean(cfg, cx);
         }
 
         self.detail_in_flight = Some((bot_id.clone(), effective_scope));
@@ -1252,7 +1321,7 @@ impl View {
                         };
                     let mut take = |idx: usize| -> Result<BotRpcResponse, String> {
                         slots.get_mut(idx).map_or_else(
-                            || Err("missing response".into()),
+                            || Err(rpc::unexpected_response_error()),
                             |slot| std::mem::replace(slot, Ok(BotRpcResponse::Ok)),
                         )
                     };
@@ -1260,31 +1329,31 @@ impl View {
                     let items_res = items_idx.map(|idx| match take(idx) {
                         Ok(BotRpcResponse::Items(list)) => Ok(list),
                         Ok(BotRpcResponse::Ok) => Ok(Vec::new()),
-                        Ok(other) => Err(format!("unexpected ListItems: {other:?}")),
+                        Ok(_) => Err(rpc::unexpected_response_error()),
                         Err(e) => Err(e),
                     });
                     let soul_res = soul_idx.map(|idx| match take(idx) {
                         Ok(BotRpcResponse::Text(t)) => Ok(Some(t)),
                         Ok(BotRpcResponse::Ok) => Ok(None),
-                        Ok(other) => Err(format!("unexpected GetSoul: {other:?}")),
+                        Ok(_) => Err(rpc::unexpected_response_error()),
                         Err(e) => Err(e),
                     });
                     let memory_res = memory_idx.map(|idx| match take(idx) {
                         Ok(BotRpcResponse::Text(t)) => Ok(Some(t)),
                         Ok(BotRpcResponse::Ok) => Ok(None),
-                        Ok(other) => Err(format!("unexpected GetMemory: {other:?}")),
+                        Ok(_) => Err(rpc::unexpected_response_error()),
                         Err(e) => Err(e),
                     });
                     let statuses_res = statuses_idx.map(|idx| match take(idx) {
                         Ok(BotRpcResponse::ConnectorStatuses(list)) => Ok(list),
                         Ok(BotRpcResponse::Ok) => Ok(Vec::new()),
-                        Ok(other) => Err(format!("unexpected ConnectorStatus: {other:?}")),
+                        Ok(_) => Err(rpc::unexpected_response_error()),
                         Err(e) => Err(e),
                     });
                     let access_res = access_idx.map(|idx| match take(idx) {
                         Ok(BotRpcResponse::AccessRequests(list)) => Ok(list),
                         Ok(BotRpcResponse::Ok) => Ok(Vec::new()),
-                        Ok(other) => Err(format!("unexpected ListAccessRequests: {other:?}")),
+                        Ok(_) => Err(rpc::unexpected_response_error()),
                         Err(e) => Err(e),
                     });
                     let relay_res = relay_idx.map(|idx| match take(idx) {
@@ -1406,6 +1475,9 @@ impl View {
                 {
                     succeeded_scopes |= DETAIL_SCOPE_TOOLS;
                 }
+                if (effective_scope & DETAIL_SCOPE_AVATAR) != 0 && loaded.avatar_img.is_some() {
+                    succeeded_scopes |= DETAIL_SCOPE_AVATAR;
+                }
                 this.detail_loaded_scopes = Some((bot_id.clone(), prev_scopes | succeeded_scopes));
 
                 let mut errors = Vec::new();
@@ -1442,6 +1514,7 @@ impl View {
                         .apply_loaded_sections(&bot_id, soul_opt, mem_opt, cx);
                 }
 
+                let mut statuses_ok = false;
                 if let Some(res) = loaded.statuses_res {
                     match res {
                         Ok(statuses) => {
@@ -1449,10 +1522,12 @@ impl View {
                                 .statuses_cache
                                 .insert(bot_id.clone(), statuses.clone());
                             this.connectors.bot_statuses = statuses;
+                            statuses_ok = true;
                         }
                         Err(e) => errors.push(e),
                     }
                 }
+                let mut access_ok = false;
                 if let Some(res) = loaded.access_res {
                     match res {
                         Ok(access) => {
@@ -1460,6 +1535,7 @@ impl View {
                                 .access_requests_cache
                                 .insert(bot_id.clone(), access.clone());
                             this.connectors.bot_access_requests = access;
+                            access_ok = true;
                         }
                         Err(e) => errors.push(e),
                     }
@@ -1554,6 +1630,12 @@ impl View {
                 if items_ok {
                     this.sync_open_items_for_bot(&bot_id);
                 }
+                if statuses_ok {
+                    this.sync_connector_statuses_for_bot(&bot_id);
+                }
+                if access_ok {
+                    this.sync_access_requests_for_bot(&bot_id);
+                }
                 this.emit_badge(cx);
                 cx.notify();
             })
@@ -1566,6 +1648,24 @@ impl View {
         for item in &self.items.items {
             if &item.owner_bot_id == bot_id && item.status.is_open() {
                 self.all_open_items.push(item.clone());
+            }
+        }
+    }
+
+    pub(super) fn sync_connector_statuses_for_bot(&mut self, bot_id: &BotId) {
+        self.all_connector_statuses.retain(|s| &s.bot_id != bot_id);
+        for status in &self.connectors.bot_statuses {
+            if &status.bot_id == bot_id {
+                self.all_connector_statuses.push(status.clone());
+            }
+        }
+    }
+
+    pub(super) fn sync_access_requests_for_bot(&mut self, bot_id: &BotId) {
+        self.all_access_requests.retain(|r| &r.bot_id != bot_id);
+        for req in &self.connectors.bot_access_requests {
+            if &req.bot_id == bot_id {
+                self.all_access_requests.push(req.clone());
             }
         }
     }
@@ -1603,11 +1703,10 @@ impl View {
             .filter(|s| {
                 s.bot_id == bot_id
                     && s.live
+                    && rpc::is_home_chat_session(s)
                     && krill_proto::bots::session_belongs_to_bot(bot_created, s.created_at_ms)
             })
-            // Match `rpc::sidebar_snapshot_on`: prefer live Home Chat (`link_id.is_none()`) over
-            // linked/side threads, then newest session.
-            .min_by_key(|s| (s.link_id.is_some(), std::cmp::Reverse(s.created_at_ms)))
+            .max_by_key(|s| (s.created_at_ms, s.session_id.0))
         {
             cx.emit(OpenSession {
                 bot_id,
@@ -1679,11 +1778,9 @@ impl View {
                             cx.emit(OpenSession { bot_id, session_id });
                         }
                     }
-                    Ok(other) => {
+                    Ok(_) => {
                         if still_selected {
-                            this.error = Some(SharedString::from(format!(
-                                "unexpected StartBotSession response: {other:?}"
-                            )));
+                            this.error = Some(SharedString::from(rpc::unexpected_response_error()));
                         }
                     }
                     Err(err) => {
@@ -1725,11 +1822,9 @@ impl View {
                         this.bot_sessions = list;
                         this.emit_sessions_changed(cx);
                     }
-                    Ok(other) => {
+                    Ok(_) => {
                         if still_selected {
-                            this.error = Some(SharedString::from(format!(
-                                "unexpected ListBotSessions response: {other:?}"
-                            )));
+                            this.error = Some(SharedString::from(rpc::unexpected_response_error()));
                         }
                     }
                     Err(err) => {
@@ -1933,10 +2028,8 @@ impl View {
                         this.notice = Some(SharedString::from(text::SAVED.get()));
                         this.emit_badge(cx);
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected UpdateBot response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        this.error = Some(SharedString::from(rpc::unexpected_response_error()));
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
@@ -2017,8 +2110,14 @@ impl View {
                             } else {
                                 this.bots.first().map(|b| b.id.clone())
                             };
-                            this.reset_state_for_bot_switch(Some(&bot_id), next_id.as_ref(), cx);
+                            this.reset_per_bot_state_for_switch(
+                                Some(&bot_id),
+                                next_id.as_ref(),
+                                cx,
+                            );
                             this.selected_bot_id.clone_from(&next_id);
+                            this.connectors.needs_sync_from_bot = true;
+                            this.settings.needs_sync_from_bot = true;
                             if let Some(next_id) = next_id {
                                 this.load_selected_bot_detail(next_id, cx);
                             }
@@ -2026,10 +2125,8 @@ impl View {
                         this.emit_badge(cx);
                         this.emit_sessions_changed(cx);
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected DeleteBot response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        this.error = Some(SharedString::from(rpc::unexpected_response_error()));
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
@@ -2071,6 +2168,19 @@ impl View {
             cx.notify();
             return;
         }
+        if self.items.editing_item_uid.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if !self.items.selected.is_empty() {
+            self.items.selected.clear();
+            cx.notify();
+            return;
+        }
+        if self.soul_memory.editing_fact.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.connectors.adding.take().is_some() {
             self.connectors.add_rail = 0;
             clear_input_on_window(&mut self.connectors.add_search, self.window_handle, cx);
@@ -2079,10 +2189,6 @@ impl View {
         }
         if self.settings.inline_name_editing {
             self.cancel_inline_name_edit(cx);
-            return;
-        }
-        if self.soul_memory.editing_fact.take().is_some() {
-            cx.notify();
             return;
         }
         if let Some(declined) = self.pending_switch_bot.take() {
@@ -2237,6 +2343,9 @@ impl View {
                 div()
                     .id(SharedString::from(row_id))
                     .debug_selector(move || row_sel.clone())
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .focus_visible(|d| d.border_1().border_color(p.ring))
                     .w_full()
                     .px_2p5()
                     .py_2()
@@ -2785,7 +2894,7 @@ impl View {
                                         SharedString::from(format!("bots-chat-again-{idx}")),
                                         text::CHAT_RUN_AGAIN_BTN.get(),
                                     )
-                                    .disabled(self.chats.loading)
+                                    .disabled(self.chats.loading || bot.paused)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.send_bot_run_again(bid_again.clone(), sid, cx);
@@ -2797,7 +2906,7 @@ impl View {
                                         SharedString::from(format!("bots-chat-takeover-{idx}")),
                                         text::CHAT_TAKEOVER_BTN.get(),
                                     )
-                                    .disabled(self.chats.loading)
+                                    .disabled(self.chats.loading || bot.paused)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.take_over_workspace(bid_take.clone(), sid, cx);
@@ -2809,7 +2918,7 @@ impl View {
                                         SharedString::from(format!("bots-chat-reset-{idx}")),
                                         text::CHAT_RESET_BTN.get(),
                                     )
-                                    .disabled(self.chats.loading)
+                                    .disabled(self.chats.loading || bot.paused)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.reset_bot_chat(bid_reset.clone(), Some(sid), cx);

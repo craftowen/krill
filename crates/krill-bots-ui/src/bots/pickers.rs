@@ -14,7 +14,7 @@ use krill_proto::bots::{
 };
 
 use super::rpc::{
-    BOT_RUNTIMES, BotRpcCall, call_checked, effort_label, effort_options_for_runtime,
+    BOT_RUNTIMES, BotRpcCall, call_checked, effort_label, effort_options_for_model,
     runtime_display_label, runtime_models,
 };
 use crate::hosts::HostId;
@@ -249,6 +249,37 @@ impl BotAgentSetup {
         cx.notify();
     }
 
+    /// Reconciles `self.runtime` when `InstalledAgents` finishes probing after dialog open (`BOTS-1`).
+    /// Returns `true` if the selected runtime changed.
+    pub fn reconcile_runtime<E: 'static>(
+        &mut self,
+        lens: fn(&mut E) -> Option<&mut Self>,
+        cx: &mut Context<E>,
+    ) -> bool {
+        let runtimes = available_runtimes(self.host_is_local, cx);
+        if runtimes.contains(&self.runtime) {
+            return false;
+        }
+        let default_agent = crate::settings::current(cx).default_agent;
+        let preferred = krill_proto::agent::canonical_id(&default_agent);
+        if let Some(next) = runtimes
+            .iter()
+            .copied()
+            .find(|id| *id == preferred)
+            .or_else(|| runtimes.first().copied())
+        {
+            self.set_runtime(next, lens, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Whether `self.runtime` is currently available on the target host.
+    #[must_use]
+    pub fn is_runtime_available(&self, cx: &App) -> bool {
+        available_runtimes(self.host_is_local, cx).contains(&self.runtime)
+    }
+
     pub fn set_runtime<E: 'static>(
         &mut self,
         runtime: &'static str,
@@ -265,19 +296,22 @@ impl BotAgentSetup {
     }
 
     pub fn set_model<E: 'static>(&mut self, model: Option<String>, cx: &mut Context<E>) {
-        if krill_proto::agent::canonical_id(self.runtime) == "agy"
-            && model
-                .as_deref()
-                .is_some_and(|m| krill_proto::agent::strip_agy_effort_suffix(m).1.is_some())
+        self.model = model;
+        let valid_efforts = effort_options_for_model(self.runtime, self.model.as_deref());
+        if self
+            .effort
+            .as_deref()
+            .is_some_and(|e| !valid_efforts.contains(&e))
         {
             self.effort = None;
         }
-        self.model = model;
         cx.notify();
     }
 
     pub fn set_effort<E: 'static>(&mut self, effort: Option<String>, cx: &mut Context<E>) {
-        self.effort = effort.filter(|e| !e.trim().is_empty());
+        let valid_efforts = effort_options_for_model(self.runtime, self.model.as_deref());
+        self.effort =
+            effort.filter(|e| !e.trim().is_empty() && valid_efforts.contains(&e.as_str()));
         cx.notify();
     }
 
@@ -346,13 +380,18 @@ impl BotAgentSetup {
 
     #[must_use]
     pub fn model_notice(&self) -> Option<SharedString> {
+        if !crate::agent_models::prefers_discovered(self.runtime)
+            && !runtime_models(self.runtime).is_empty()
+        {
+            return None;
+        }
         let Some(found) = &self.discovered else {
             return Some(text::MODELS_LOADING.get().into());
         };
         found
             .reason
             .clone()
-            .filter(|_| found.models.is_empty())
+            .filter(|_| found.models.is_empty() && self.model_choices().is_empty())
             .map(Into::into)
     }
 
@@ -366,7 +405,7 @@ impl BotAgentSetup {
 
     #[must_use]
     pub fn supports_effort(&self) -> bool {
-        super::rpc::effort_options_for_runtime(self.runtime).len() > 1
+        effort_options_for_model(self.runtime, self.model.as_deref()).len() > 1
     }
 
     #[must_use]
@@ -405,7 +444,7 @@ fn permission_label(mode: Option<Permission>) -> &'static str {
 }
 
 #[must_use]
-fn folder_preview(name: &str, taken_names: &[String], host_id: &HostId) -> String {
+pub(super) fn folder_preview(name: &str, taken_names: &[String], host_id: &HostId) -> String {
     let base = if name.trim().is_empty() {
         text::NB_DEFAULT_NAME.get()
     } else {
@@ -423,11 +462,41 @@ fn folder_preview(name: &str, taken_names: &[String], host_id: &HostId) -> Strin
         }
     }
     let slug = bot_slug_from_name(&candidate);
-    if cfg!(windows) && host_id.is_local() {
-        format!("~\\.krill\\bots\\{}", slug.as_str())
-    } else {
-        format!("~/.krill/bots/{}", slug.as_str())
+    if host_id.is_local() {
+        if let Some(state_dir) = krill_proto::daemon::state_dir() {
+            let full = state_dir.join("bots").join(slug.as_str());
+            #[cfg(not(windows))]
+            if let Some(home) = std::env::var_os("HOME")
+                && let Ok(rel) = full.strip_prefix(std::path::Path::new(&home))
+            {
+                return format!("~/{}", rel.display());
+            }
+            #[cfg(windows)]
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+                && let Ok(rel) = full.strip_prefix(std::path::Path::new(&local_app_data))
+            {
+                return format!("%LOCALAPPDATA%\\{}", rel.display());
+            }
+            return full.display().to_string();
+        }
+        if cfg!(windows) {
+            return format!("%LOCALAPPDATA%\\Krill\\bots\\{}", slug.as_str());
+        }
+        if cfg!(target_os = "macos") {
+            return format!(
+                "~/Library/Application Support/{}/bots/{}",
+                krill_proto::daemon::BUNDLE_ID,
+                slug.as_str()
+            );
+        }
+        return format!(
+            "~/{}/{}/bots/{}",
+            krill_proto::daemon::LINUX_STATE_PARENT,
+            krill_proto::daemon::BUNDLE_ID,
+            slug.as_str()
+        );
     }
+    format!("bots/{}", slug.as_str())
 }
 
 /// Computer row that cannot take a new bot (greyed out with reason + Update link when outdated).
@@ -695,6 +764,7 @@ pub fn render_agent_launch_picker<E: 'static>(
     let has_overrides = setup.has_overrides();
     let reset_id: SharedString = format!("{prefix}-use-chat-defaults").into();
     let err_sel = format!("{prefix}-agent-error");
+    let err_sel_unavail = err_sel.clone();
 
     div()
         .min_w_0()
@@ -738,15 +808,30 @@ pub fn render_agent_launch_picker<E: 'static>(
             })
         })
         .when(!no_agents, |d| {
+            let runtime_unavailable = invalid && !available.contains(&runtime);
             d.child(picker)
-                .when(show_chat_default_hint && !has_overrides, |d| {
+                .when(runtime_unavailable, |d| {
                     d.child(
                         div()
+                            .id(SharedString::from(err_sel_unavail.clone()))
+                            .debug_selector(move || err_sel_unavail.clone())
+                            .role(gpui::Role::Alert)
                             .text_size(ui::TEXT_XS)
-                            .text_color(p.muted_foreground)
-                            .child(text::NB_USING_CHAT_DEFAULT.get()),
+                            .text_color(p.destructive)
+                            .child(text::NB_VAL_AGENT_UNAVAILABLE.get()),
                     )
                 })
+                .when(
+                    !runtime_unavailable && show_chat_default_hint && !has_overrides,
+                    |d| {
+                        d.child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(p.muted_foreground)
+                                .child(text::NB_USING_CHAT_DEFAULT.get()),
+                        )
+                    },
+                )
                 .when(has_overrides, |d| {
                     d.child(
                         div()
@@ -906,7 +991,7 @@ fn render_agent_popover_body<E: 'static>(
 
     let effort_row = if supports_effort {
         let mut segs = Vec::new();
-        for &eff in effort_options_for_runtime(current_runtime) {
+        for eff in effort_options_for_model(current_runtime, current_model.as_deref()) {
             let active = if eff.is_empty() {
                 current_effort.is_none()
             } else {
@@ -1051,8 +1136,9 @@ pub fn render_runs_on_picker<E: 'static>(
     let computer_error = show_submit_feedback
         .then(|| blocked_computer_error(setup.current_blocked()))
         .flatten();
-    let agent_invalid =
-        show_submit_feedback && available_runtimes(setup.host_is_local, cx).is_empty();
+    let agent_invalid = show_submit_feedback
+        && (available_runtimes(setup.host_is_local, cx).is_empty()
+            || !setup.is_runtime_available(cx));
     let computer_hint = if fields || computer_error.is_some() {
         None
     } else {
@@ -1256,6 +1342,7 @@ pub fn render_bot_name_suggestion<E: 'static>(
     p: &ui::Palette,
     cx: &mut Context<E>,
 ) -> gpui::Div {
+    let has_suggestion = suggestion.is_some();
     div()
         .mt_1p5()
         .h(px(16.))
@@ -1293,7 +1380,7 @@ pub fn render_bot_name_suggestion<E: 'static>(
                         .child(itext::TAB_KEY.get()),
                 )
         }))
-        .when(fallback.is_some(), |d| d.children(fallback))
+        .when(!has_suggestion, |d| d.children(fallback))
 }
 
 /// Matches a picked external bot path against `ListImportedSources` (`(canonical_path, BotId)`) rows
@@ -1322,5 +1409,55 @@ impl std::fmt::Debug for BotAgentSetup {
             .field("model", &self.model)
             .field("effort", &self.effort)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_preview_uses_real_state_dir_bots_path() {
+        let preview = folder_preview("My Bot", &[], &HostId::Local);
+        assert!(
+            preview.ends_with("/bots/my-bot") || preview.ends_with("\\bots\\my-bot"),
+            "folder preview must end with bots/<slug>: {preview}"
+        );
+        if let Some(state_dir) = krill_proto::daemon::state_dir() {
+            let expected_full = state_dir.join("bots").join("my-bot");
+            let expected = expected_full.display().to_string();
+            #[cfg(not(windows))]
+            let short = std::env::var_os("HOME").and_then(|home| {
+                expected_full
+                    .strip_prefix(std::path::Path::new(&home))
+                    .ok()
+                    .map(|rel| format!("~/{}", rel.display()))
+            });
+            #[cfg(windows)]
+            let short = std::env::var_os("LOCALAPPDATA").and_then(|local_app_data| {
+                expected_full
+                    .strip_prefix(std::path::Path::new(&local_app_data))
+                    .ok()
+                    .map(|rel| format!("%LOCALAPPDATA%\\{}", rel.display()))
+            });
+            assert!(
+                preview == expected || short.as_deref() == Some(preview.as_str()),
+                "local folder_preview ({preview}) must match daemon state_dir ({expected}, short={short:?}) (BOTS-14)"
+            );
+            // Unless KRILL_STATE_DIR was explicitly pointed at ~/.krill, never emit fabricated ~/.krill/bots/.
+            if !expected.contains("/.krill/") {
+                assert!(
+                    !preview.starts_with("~/.krill/bots/"),
+                    "must not fabricate ~/.krill/bots/ path: {preview}"
+                );
+            }
+        }
+        // Duplicate names get a numeric suffix matching bot_slug_from_name.
+        let taken = vec!["My Bot".to_owned()];
+        let deduped = folder_preview("My Bot", &taken, &HostId::Local);
+        assert!(
+            deduped.ends_with("/bots/my-bot-2") || deduped.ends_with("\\bots\\my-bot-2"),
+            "taken name must deduplicate folder slug: {deduped}"
+        );
     }
 }

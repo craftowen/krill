@@ -73,15 +73,15 @@ pub fn filtered_roster<'a>(
             ordered.push(bot);
         }
     }
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return ordered;
     }
     ordered
         .into_iter()
         .filter(|bot| {
-            bot.name.to_ascii_lowercase().contains(&needle)
-                || bot.description.to_ascii_lowercase().contains(&needle)
+            bot.name.to_lowercase().contains(&needle)
+                || bot.description.to_lowercase().contains(&needle)
         })
         .collect()
 }
@@ -484,6 +484,9 @@ impl Render for BotGroupMembersDialog {
                 text::GRP_PICK_ONE.get()
             }
         });
+        let single_name_hint =
+            (!is_create && self.picked.len() == 1 && self.name_value.trim().is_empty())
+                .then(|| text::GRP_SINGLE_NAME_REQUIRED.get());
         let removal_warn = self
             .removing_default_reply_bot()
             .map(|b| text::GRP_REMOVE_REPLY_WARN.format(&[("name", &b.name)]));
@@ -492,93 +495,18 @@ impl Render for BotGroupMembersDialog {
             Mode::Edit { group, .. } => Some(group.clone()),
         };
 
-        let mut card = div()
-            .id("bot-group-members-dialog")
-            .debug_selector(|| "bot-group-members-dialog".into())
-            .role(gpui::Role::Dialog)
-            .aria_label(title)
-            .occlude()
-            .w(px(460.))
-            .max_w(ui::DIALOG_WIDTH)
-            .p_6()
-            .rounded(ui::RADIUS_XL)
-            .bg(p.popover)
-            .text_color(p.popover_foreground)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .font_family(ui::FONT_UI)
+        let viewport = window.viewport_size();
+        let max_w = (viewport.width - ui::SPACE_4 * 2.).max(px(0.));
+        let max_h = (viewport.height - ui::SPACE_4 * 2.).max(px(0.));
+
+        let body = div()
+            .id("group-dialog-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_4()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.input_is_composing(window, cx) {
-                    return;
-                }
-                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
-                    cx.stop_propagation();
-                    cx.emit(Event::Close);
-                }
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(ui::TEXT_LG)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(title),
-                                    )
-                                    .when_some(
-                                        (!self.host.is_local() && self.host_choices.len() <= 1)
-                                            .then(|| self.host_label.clone())
-                                            .flatten(),
-                                        |d, label| {
-                                            d.child(
-                                                div()
-                                                    .debug_selector(|| {
-                                                        "group-dialog-host-badge".into()
-                                                    })
-                                                    .child(ui::badge(
-                                                        p,
-                                                        ui::BadgeTone::Neutral,
-                                                        label,
-                                                    )),
-                                            )
-                                        },
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(ui::TEXT_SM)
-                                    .text_color(p.muted_foreground)
-                                    .child(text::GRP_SHARED_ROOM_DESC.get()),
-                            ),
-                    )
-                    .child(
-                        Button::new("group-dialog-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .accessibility_label(text::CLOSE.get())
-                            .tooltip(text::CLOSE.get())
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Close))),
-                    ),
-            )
             .when(is_create && self.host_choices.len() > 1, |d| {
                 let mut pills = div()
                     .debug_selector(|| "group-dialog-host-picker".into())
@@ -665,6 +593,13 @@ impl Render for BotGroupMembersDialog {
                     .text_color(p.muted_foreground)
                     .child(msg)
             }))
+            .children(single_name_hint.map(|msg| {
+                div()
+                    .debug_selector(|| "group-dialog-single-name-hint".into())
+                    .text_size(ui::TEXT_SM)
+                    .text_color(p.muted_foreground)
+                    .child(msg)
+            }))
             .children(removal_warn.map(|msg| {
                 div()
                     .px_3()
@@ -676,9 +611,106 @@ impl Render for BotGroupMembersDialog {
                     .child(msg)
             }));
 
+        let mut card = div()
+            .id("bot-group-members-dialog")
+            .debug_selector(|| "bot-group-members-dialog".into())
+            .role(gpui::Role::Dialog)
+            .aria_label(title)
+            .occlude()
+            .w(px(460.).min(max_w))
+            .max_w(ui::DIALOG_WIDTH.min(max_w))
+            .max_h(max_h)
+            .overflow_hidden()
+            .p_6()
+            .rounded(ui::RADIUS_XL)
+            .bg(p.popover)
+            .text_color(p.popover_foreground)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .font_family(ui::FONT_UI)
+            .flex()
+            .flex_col()
+            .gap_4()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.input_is_composing(window, cx) {
+                    return;
+                }
+                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    cx.emit(Event::Close);
+                }
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(ui::TEXT_LG)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(title),
+                                    )
+                                    .when_some(
+                                        (!self.host.is_local() && self.host_choices.len() <= 1)
+                                            .then(|| self.host_label.clone())
+                                            .flatten(),
+                                        |d, label| {
+                                            d.child(
+                                                div()
+                                                    .debug_selector(|| {
+                                                        "group-dialog-host-badge".into()
+                                                    })
+                                                    .child(ui::badge(
+                                                        p,
+                                                        ui::BadgeTone::Neutral,
+                                                        label,
+                                                    )),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui::TEXT_SM)
+                                    .text_color(p.muted_foreground)
+                                    .child(text::GRP_SHARED_ROOM_DESC.get()),
+                            ),
+                    )
+                    .child(
+                        Button::new("group-dialog-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .accessibility_label(text::CLOSE.get())
+                            .tooltip(text::CLOSE.get())
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Close))),
+                    ),
+            )
+            .child(body);
+
         let footer = div()
+            .flex_none()
             .w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
@@ -730,6 +762,7 @@ impl Render for BotGroupMembersDialog {
                     if ev.keystroke.key == "tab"
                         && !ev.keystroke.modifiers.modified()
                         && !this.input_is_composing(window, cx)
+                        && this.name_input.read(cx).focus_handle(cx).is_focused(window)
                         && this.apply_suggested_name(window, cx)
                     {
                         cx.stop_propagation();
@@ -815,6 +848,10 @@ impl BotGroupMembersDialog {
                     let id = bot.id.as_str().to_owned();
                     move || format!("group-member-pick-{id}")
                 })
+                .role(gpui::Role::Button)
+                .aria_selected(selected)
+                .tab_index(0)
+                .focus_visible(|d| d.border_1().border_color(p.ring))
                 .w_full()
                 .px_2p5()
                 .py_1p5()

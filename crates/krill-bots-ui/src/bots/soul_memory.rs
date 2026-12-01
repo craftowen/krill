@@ -51,6 +51,9 @@ pub(super) struct SoulMemoryState {
     pub(super) memory_history: Vec<BotMemoryHistoryEntry>,
     pub(super) memory_topics: Vec<BotMemoryTopicInfo>,
     pub(super) selected_topic: Option<String>,
+    pub(super) topic_loaded_name: Option<String>,
+    pub(super) topic_loading: bool,
+    pub(super) topic_load_error: Option<SharedString>,
     pub(super) topic_loaded: String,
     pub(super) topic_name_input: Option<Entity<InputState>>,
     pub(super) topic_content_input: Option<Entity<TextareaState>>,
@@ -58,8 +61,11 @@ pub(super) struct SoulMemoryState {
     pub(super) last_tidy_summary: Option<SharedString>,
     pub(super) tidy_status: Option<BotMemoryTidyStatus>,
     pub(super) tidy_config: BotMemoryTidyConfig,
+    pub(super) loaded_tidy_config: BotMemoryTidyConfig,
     pub(super) look_around_running: HashSet<BotId>,
     pub(super) look_around_config: BotLookAroundConfig,
+    pub(super) loaded_look_around_config: BotLookAroundConfig,
+    pub(super) config_bot_id: Option<BotId>,
     pub(super) look_around_focus_input: Option<Entity<InputState>>,
     pub(super) suggestions: Vec<BotSuggestion>,
     /// Per-bot cached suggestions for instant SWR paint on bot switch.
@@ -93,6 +99,7 @@ impl SoulMemoryState {
 
     pub(super) fn reset_for_bot_switch(&mut self) {
         self.loaded_bot_id = None;
+        self.config_bot_id = None;
         self.soul_loaded.clear();
         self.memory_loaded.clear();
         self.saving_soul_content = None;
@@ -100,10 +107,15 @@ impl SoulMemoryState {
         self.memory_history.clear();
         self.memory_topics.clear();
         self.selected_topic = None;
+        self.topic_loaded_name = None;
+        self.topic_loading = false;
+        self.topic_load_error = None;
         self.topic_loaded.clear();
         self.tidy_status = None;
         self.last_tidy_summary = None;
         self.editing_fact = None;
+        self.fact_edit_input = None;
+        self.fact_edit_sub = None;
         self.deletion_violation = None;
         self.armed_forget = None;
         self.request_sync(SYNC_SOUL | SYNC_MEMORY | SYNC_TOPIC);
@@ -131,8 +143,9 @@ impl SoulMemoryState {
                 .memory_input
                 .as_ref()
                 .is_some_and(|i| i.read(app).value().as_str() != self.memory_loaded.as_str());
+        let editing_fact_active = same_bot && self.editing_fact.is_some();
         self.loaded_bot_id = Some(bot_id.clone());
-        if !memory_dirty {
+        if !memory_dirty && !editing_fact_active {
             self.deletion_violation = None;
             self.armed_forget = None;
             self.editing_fact = None;
@@ -153,9 +166,32 @@ impl SoulMemoryState {
         }
     }
 
+    pub(super) fn sync_config_from_bot_if_clean(&mut self, bot: &BotConfig, app: &App) {
+        let same_bot = self.config_bot_id.as_ref() == Some(&bot.id);
+        let look_dirty = same_bot
+            && (self.look_around_config != self.loaded_look_around_config
+                || self.look_around_focus_input.as_ref().is_some_and(|i| {
+                    i.read(app).value().as_str() != self.loaded_look_around_config.focus.as_str()
+                }));
+        let tidy_dirty = same_bot && self.tidy_config != self.loaded_tidy_config;
+        self.config_bot_id = Some(bot.id.clone());
+        self.loaded_look_around_config = bot.look_around.clone();
+        self.loaded_tidy_config = bot.memory_tidy;
+        if !look_dirty {
+            self.look_around_config = bot.look_around.clone();
+            self.request_sync(SYNC_BOT_CONFIG);
+        }
+        if !tidy_dirty {
+            self.tidy_config = bot.memory_tidy;
+        }
+    }
+
     pub(super) fn sync_config_from_bot(&mut self, bot: &BotConfig) {
+        self.config_bot_id = Some(bot.id.clone());
         self.look_around_config = bot.look_around.clone();
+        self.loaded_look_around_config = bot.look_around.clone();
         self.tidy_config = bot.memory_tidy;
+        self.loaded_tidy_config = bot.memory_tidy;
         self.request_sync(SYNC_BOT_CONFIG);
     }
 
@@ -168,20 +204,35 @@ impl SoulMemoryState {
             || opt_input_composing(self.look_around_focus_input.as_ref(), window, app)
     }
 
+    pub(super) fn has_unsaved_soul_edits(&self, app: &App) -> bool {
+        self.soul_input
+            .as_ref()
+            .is_some_and(|i| i.read(app).value().as_str() != self.soul_loaded.as_str())
+    }
+
+    pub(super) fn has_unsaved_memory_edits(&self, app: &App) -> bool {
+        self.memory_input
+            .as_ref()
+            .is_some_and(|i| i.read(app).value().as_str() != self.memory_loaded.as_str())
+    }
+
+    pub(super) fn has_unsaved_topic_edits(&self, app: &App) -> bool {
+        !self.topic_loading
+            && self.topic_loaded_name.is_some()
+            && self
+                .topic_content_input
+                .as_ref()
+                .is_some_and(|i| i.read(app).value().as_str() != self.topic_loaded.as_str())
+    }
+
     pub(super) fn has_unsaved_edits(&self, app: &App) -> bool {
-        let soul_dirty = self
-            .soul_input
-            .as_ref()
-            .is_some_and(|i| i.read(app).value().as_str() != self.soul_loaded.as_str());
-        let memory_dirty = self
-            .memory_input
-            .as_ref()
-            .is_some_and(|i| i.read(app).value().as_str() != self.memory_loaded.as_str());
-        soul_dirty || memory_dirty
+        self.has_unsaved_soul_edits(app)
+            || self.has_unsaved_memory_edits(app)
+            || self.has_unsaved_topic_edits(app)
     }
 
     pub(super) fn discard_unsaved_edits(&mut self) {
-        self.request_sync(SYNC_SOUL | SYNC_MEMORY);
+        self.request_sync(SYNC_SOUL | SYNC_MEMORY | SYNC_TOPIC);
     }
 
     pub(super) fn refresh_placeholders(&self, window: &mut Window, cx: &mut Context<View>) {
@@ -312,6 +363,59 @@ impl View {
         }
     }
 
+    /// Finishes an exclusive `soul_memory.busy` operation and immediately drains any queued
+    /// `pending_soul_save` captured while busy (`BOTS-9`). Returns `true` if a follow-up save started.
+    fn finish_soul_memory_op(&mut self, expected_bot: &BotId, cx: &mut Context<Self>) -> bool {
+        self.soul_memory.busy = false;
+        if let Some((next_bot, next_content)) = self.soul_memory.pending_soul_save.take()
+            && &next_bot == expected_bot
+            && next_content != self.soul_memory.soul_loaded
+        {
+            let _ = self.try_save_soul(next_bot, next_content, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn refresh_bot_suggestions(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        let rpc = self.rpc.clone();
+        let origin_host_gen = self.host_gen;
+        let req_host = self.host.clone();
+        let req_bot = bot_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    call_checked(
+                        &rpc,
+                        &BotRpcRequest::ListSuggestions {
+                            bot_id: Some(bot_id),
+                            include_dismissed: false,
+                        },
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                if let Ok(BotRpcResponse::Suggestions(list)) = res {
+                    let filtered: Vec<_> =
+                        list.into_iter().filter(|s| s.bot_id == req_bot).collect();
+                    this.soul_memory
+                        .suggestions_cache
+                        .insert(req_bot.clone(), filtered.clone());
+                    if this.selected_bot_id.as_ref() == Some(&req_bot) {
+                        this.soul_memory.suggestions = filtered;
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn save_soul(&mut self, bot_id: BotId, content: String, cx: &mut Context<Self>) {
         let _ = self.try_save_soul(bot_id, content, cx);
     }
@@ -350,24 +454,19 @@ impl View {
                 {
                     return;
                 }
-                this.soul_memory.busy = false;
                 this.soul_memory.saving_soul_content = None;
                 match res {
                     Ok(_) => {
                         this.soul_memory.soul_loaded = saved_copy;
                         this.panel_switch_dismissed_for = None;
                         this.notice = Some(SharedString::from(text::SOUL_SAVED.get()));
-                        if let Some((next_bot, next_content)) =
-                            this.soul_memory.pending_soul_save.take()
-                            && next_bot == expected_bot
-                            && next_content != this.soul_memory.soul_loaded
-                        {
-                            let _ = this.try_save_soul(next_bot, next_content, cx);
+                        if this.finish_soul_memory_op(&expected_bot, cx) {
                             return;
                         }
                     }
                     Err(err) => {
                         this.soul_memory.pending_soul_save = None;
+                        this.soul_memory.busy = false;
                         this.error = Some(SharedString::from(err));
                     }
                 }
@@ -518,11 +617,7 @@ impl View {
                         this.error = Some(SharedString::from(err));
                     }
                 }
-                if let Some((next_bot, next_content)) = this.soul_memory.pending_soul_save.take()
-                    && next_bot == expected_bot
-                    && next_content != this.soul_memory.soul_loaded
-                {
-                    let _ = this.try_save_soul(next_bot, next_content, cx);
+                if this.finish_soul_memory_op(&expected_bot, cx) {
                     return;
                 }
                 cx.notify();
@@ -567,7 +662,7 @@ impl View {
                         ) {
                             Ok(BotRpcResponse::Text(t)) => t,
                             Err(err) => return Err(err),
-                            Ok(_) => String::new(),
+                            Ok(_) => return Err(super::rpc::unexpected_response_error()),
                         },
                     };
                     let hist = match call_checked(
@@ -589,7 +684,6 @@ impl View {
                 {
                     return;
                 }
-                this.soul_memory.busy = false;
                 match res {
                     Ok((next_memory, hist)) => {
                         this.soul_memory.memory_loaded = next_memory;
@@ -602,6 +696,9 @@ impl View {
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
                     }
+                }
+                if this.finish_soul_memory_op(&expected_bot, cx) {
+                    return;
                 }
                 cx.notify();
             })
@@ -676,7 +773,6 @@ impl View {
                 {
                     return;
                 }
-                this.soul_memory.busy = false;
                 match res {
                     Ok((mem, hist)) => {
                         this.soul_memory.editing_fact = None;
@@ -694,6 +790,9 @@ impl View {
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
                     }
+                }
+                if this.finish_soul_memory_op(&expected_bot, cx) {
+                    return;
                 }
                 cx.notify();
             })
@@ -754,7 +853,6 @@ impl View {
                 {
                     return;
                 }
-                this.soul_memory.busy = false;
                 match res {
                     Ok((mem, hist)) => {
                         if let Some(m) = mem {
@@ -767,6 +865,9 @@ impl View {
                         this.notice = Some(SharedString::from(text::MEMORY_SAVED.get()));
                     }
                     Err(err) => this.error = Some(SharedString::from(err)),
+                }
+                if this.finish_soul_memory_op(&expected_bot, cx) {
+                    return;
                 }
                 cx.notify();
             })
@@ -1042,18 +1143,22 @@ impl View {
                 {
                     return;
                 }
-                this.soul_memory.busy = false;
                 match res {
                     Ok(BotRpcResponse::Bot(updated)) => {
                         this.soul_memory.tidy_config = updated.memory_tidy;
+                        this.soul_memory.loaded_tidy_config = updated.memory_tidy;
                         this.upsert_bot_config(*updated);
                         this.notice = Some(SharedString::from(text::SAVED.get()));
                     }
                     Ok(_) => {
                         this.soul_memory.tidy_config = cfg;
+                        this.soul_memory.loaded_tidy_config = cfg;
                         this.notice = Some(SharedString::from(text::SAVED.get()));
                     }
                     Err(err) => this.error = Some(SharedString::from(err)),
+                }
+                if this.finish_soul_memory_op(&expected_bot, cx) {
+                    return;
                 }
                 cx.notify();
             })
@@ -1069,6 +1174,16 @@ impl View {
         self.error = None;
         self.notice = None;
         let topic_owned = topic.to_owned();
+        let switching_topic = self.soul_memory.topic_loaded_name.as_deref() != Some(topic);
+        self.soul_memory.selected_topic = Some(topic_owned.clone());
+        self.soul_memory.topic_loading = true;
+        self.soul_memory.topic_load_error = None;
+        if switching_topic {
+            self.soul_memory.topic_loaded_name = None;
+            self.soul_memory.topic_loaded.clear();
+            self.soul_memory.request_sync(SYNC_TOPIC);
+        }
+        cx.notify();
         self.topic_read_task = Some(cx.spawn(async move |this, cx| {
             let topic_bg = topic_owned.clone();
             let res = cx
@@ -1086,21 +1201,27 @@ impl View {
             this.update(cx, |this, cx| {
                 if this.host_gen != origin_host_gen
                     || this.selected_bot_id.as_ref() != Some(&expected_bot)
+                    || this.soul_memory.selected_topic.as_deref() != Some(topic_owned.as_str())
                 {
                     return;
                 }
+                this.soul_memory.topic_loading = false;
                 match res {
                     Ok(BotRpcResponse::Text(content)) => {
-                        this.soul_memory.selected_topic = Some(topic_owned);
+                        this.soul_memory.topic_loaded_name = Some(topic_owned);
+                        this.soul_memory.topic_load_error = None;
                         this.soul_memory.topic_loaded = content;
                         this.soul_memory.request_sync(SYNC_TOPIC);
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected GetMemoryTopic response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        let msg = super::rpc::unexpected_response_error();
+                        this.soul_memory.topic_load_error = Some(SharedString::from(msg.clone()));
+                        this.error = Some(SharedString::from(msg));
                     }
-                    Err(err) => this.error = Some(SharedString::from(err)),
+                    Err(err) => {
+                        this.soul_memory.topic_load_error = Some(SharedString::from(err.clone()));
+                        this.error = Some(SharedString::from(err));
+                    }
                 }
                 cx.notify();
             })
@@ -1160,10 +1281,12 @@ impl View {
                 {
                     return;
                 }
-                this.soul_memory.busy = false;
                 match res {
                     Ok(topics) => {
-                        this.soul_memory.selected_topic = Some(topic);
+                        this.soul_memory.selected_topic = Some(topic.clone());
+                        this.soul_memory.topic_loaded_name = Some(topic);
+                        this.soul_memory.topic_loading = false;
+                        this.soul_memory.topic_load_error = None;
                         this.soul_memory.topic_loaded = content;
                         if let Some(list) = topics {
                             this.soul_memory.memory_topics = list;
@@ -1171,6 +1294,9 @@ impl View {
                         this.notice = Some(SharedString::from(text::SAVED.get()));
                     }
                     Err(err) => this.error = Some(SharedString::from(err)),
+                }
+                if this.finish_soul_memory_op(&expected_bot, cx) {
+                    return;
                 }
                 cx.notify();
             })
@@ -1209,7 +1335,7 @@ impl View {
                         BotRpcResponse::LookAroundResult { suggestions, .. }
                         | BotRpcResponse::Suggestions(suggestions),
                     ) => {
-                        let filtered: Vec<BotSuggestion> = suggestions
+                        let filtered: Vec<_> = suggestions
                             .into_iter()
                             .filter(|s| s.bot_id == bot_id)
                             .collect();
@@ -1220,15 +1346,17 @@ impl View {
                             this.soul_memory.suggestions = filtered;
                         }
                     }
-                    Ok(other) if same_bot => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected RunLookAround response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        if same_bot {
+                            this.error =
+                                Some(SharedString::from(super::rpc::unexpected_response_error()));
+                        }
                     }
-                    Err(err) if same_bot => {
-                        this.error = Some(SharedString::from(err));
+                    Err(err) => {
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
-                    Ok(_) | Err(_) => {}
                 }
                 cx.notify();
             })
@@ -1290,23 +1418,26 @@ impl View {
                     return;
                 }
                 let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id_check);
-                if same_bot {
-                    this.soul_memory.busy = false;
-                }
                 match res {
                     Ok(BotRpcResponse::Bot(updated)) => {
                         if same_bot {
                             this.soul_memory.look_around_config = updated.look_around.clone();
+                            this.soul_memory.loaded_look_around_config =
+                                updated.look_around.clone();
                             this.notice = Some(SharedString::from(text::SAVED.get()));
                         }
                         this.upsert_bot_config(*updated);
                     }
                     Ok(_) if same_bot => {
-                        this.soul_memory.look_around_config = cfg;
+                        this.soul_memory.look_around_config = cfg.clone();
+                        this.soul_memory.loaded_look_around_config = cfg;
                         this.notice = Some(SharedString::from(text::SAVED.get()));
                     }
                     Err(err) if same_bot => this.error = Some(SharedString::from(err)),
                     Ok(_) | Err(_) => {}
+                }
+                if same_bot && this.finish_soul_memory_op(&bot_id_check, cx) {
+                    return;
                 }
                 cx.notify();
             })
@@ -1353,7 +1484,6 @@ impl View {
                 {
                     return;
                 }
-                this.soul_memory.busy = false;
                 match res {
                     Ok(BotRpcResponse::SessionStarted {
                         bot_id: started_bot,
@@ -1391,6 +1521,9 @@ impl View {
                             .insert(bot_id.clone(), this.soul_memory.suggestions.clone());
                     }
                     Err(err) => this.error = Some(SharedString::from(err)),
+                }
+                if this.finish_soul_memory_op(&bot_id, cx) {
+                    return;
                 }
                 cx.notify();
             })
@@ -1435,7 +1568,6 @@ impl View {
                 {
                     return;
                 }
-                this.soul_memory.busy = false;
                 match res {
                     Ok(_) => {
                         this.soul_memory
@@ -1443,9 +1575,12 @@ impl View {
                             .retain(|s| s.id != suggestion_id);
                         this.soul_memory
                             .suggestions_cache
-                            .insert(bot_id_check, this.soul_memory.suggestions.clone());
+                            .insert(bot_id_check.clone(), this.soul_memory.suggestions.clone());
                     }
                     Err(err) => this.error = Some(SharedString::from(err)),
+                }
+                if this.finish_soul_memory_op(&bot_id_check, cx) {
+                    return;
                 }
                 cx.notify();
             })
@@ -1485,7 +1620,8 @@ impl View {
         let facts_heading = text::MEMORY_FACTS_HEADING.format(&[("n", &facts.len().to_string())]);
         let suggestions_heading = text::SUGGESTIONS_HEADING
             .format(&[("n", &self.soul_memory.suggestions.len().to_string())]);
-        let is_dirty = self.soul_memory.has_unsaved_edits(cx);
+        let soul_is_dirty = self.soul_memory.has_unsaved_soul_edits(cx);
+        let memory_is_dirty = self.soul_memory.has_unsaved_memory_edits(cx);
 
         let soul_card = ui::card(p)
             .flex()
@@ -1515,7 +1651,7 @@ impl View {
                                             .text_color(p.foreground)
                                             .child(text::SOUL_SECTION.get()),
                                     )
-                                    .when(is_dirty, |d| {
+                                    .when(soul_is_dirty, |d| {
                                         d.child(ui::badge(
                                             p,
                                             ui::BadgeTone::Warning,
@@ -1599,7 +1735,14 @@ impl View {
                                             ui::BadgeTone::Neutral
                                         },
                                         line_badge,
-                                    )),
+                                    ))
+                                    .when(memory_is_dirty, |d| {
+                                        d.child(ui::badge(
+                                            p,
+                                            ui::BadgeTone::Warning,
+                                            text::DIRTY_UNSAVED_BADGE.get(),
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
@@ -1729,7 +1872,6 @@ impl View {
                                                     this.soul_memory.editing_fact = None;
                                                 } else {
                                                     let cur = fact_for_edit_start.clone();
-                                                    let bot_submit = this.selected_bot_id.clone();
                                                     let old_submit = cur.clone();
                                                     let inp = cx.new(|cx| {
                                                         let mut s = InputState::new(window, cx);
@@ -1753,13 +1895,15 @@ impl View {
                                                                     }
                                                                 ) && !crate::jump::entity_input_is_composing(
                                                                     ent, window, cx,
-                                                                ) && let Some(bid) = &bot_submit {
+                                                                ) && let Some(bid) =
+                                                                    this.selected_bot_id.clone()
+                                                                {
                                                                     let val = ent
                                                                         .read(cx)
                                                                         .value()
                                                                         .to_string();
                                                                     this.edit_memory_fact(
-                                                                        bid.clone(),
+                                                                        bid,
                                                                         old_submit.clone(),
                                                                         &val,
                                                                         cx,
@@ -1811,6 +1955,18 @@ impl View {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .on_key_down(cx.listener(
+                                |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key == "escape"
+                                        && !ev.keystroke.modifiers.modified()
+                                        && !this.soul_memory.input_is_composing(window, cx)
+                                    {
+                                        this.soul_memory.editing_fact = None;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                             .child(div().flex_1().min_w_0().child(Input::new(inp).small()))
                             .child(
                                 ui::primary(
@@ -1862,13 +2018,7 @@ impl View {
             for (hidx, entry) in self.soul_memory.memory_history.iter().take(10).enumerate() {
                 let entry_id = entry.entry_id.clone();
                 let bot_undo = bot.id.clone();
-                let summary = format!(
-                    "{} ({}) +{} / -{}",
-                    entry.action,
-                    entry.actor,
-                    entry.added.len(),
-                    entry.removed.len()
-                );
+                let summary = super::settings_soul::history_summary(entry);
                 history_card = history_card.child(
                     div()
                         .w_full()
@@ -1972,7 +2122,7 @@ impl View {
                                     self.soul_memory.tidy_running,
                                 )
                                 .debug_selector(|| "bots-run-memory-tidy".into())
-                                .disabled(self.soul_memory.tidy_running)
+                                .disabled(self.soul_memory.tidy_running || bot.paused)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.run_memory_tidy(tidy_bot_id.clone(), cx);
@@ -2108,7 +2258,7 @@ impl View {
                     )
                     .child(
                         ui::secondary("bots-memory-topic-save", text::MEMORY_TOPIC_SAVE_BTN.get())
-                            .disabled(self.soul_memory.busy)
+                            .disabled(self.soul_memory.busy || self.soul_memory.topic_loading)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let name = this
                                     .soul_memory
@@ -2126,12 +2276,22 @@ impl View {
                             })),
                     ),
             )
-            .children(
-                self.soul_memory
-                    .topic_content_input
-                    .as_ref()
-                    .map(|i| Textarea::new(i).small()),
-            );
+            .child(if self.soul_memory.topic_loading {
+                div()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .child(text::TOPIC_LOADING.get())
+                    .into_any_element()
+            } else {
+                div()
+                    .children(
+                        self.soul_memory
+                            .topic_content_input
+                            .as_ref()
+                            .map(|i| Textarea::new(i).small()),
+                    )
+                    .into_any_element()
+            });
 
         // Look Around config + proactive suggestions
         let look_cfg = self.soul_memory.look_around_config.clone();
@@ -2177,7 +2337,7 @@ impl View {
                             look_running,
                         )
                         .debug_selector(|| "bots-run-look-around".into())
-                        .disabled(look_running)
+                        .disabled(look_running || bot.paused)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.run_look_around(look_bot_id.clone(), cx);
                         }))
@@ -2376,7 +2536,7 @@ impl View {
                                                     )),
                                                     text::SUGGESTION_TRACK_BTN.get(),
                                                 )
-                                                .disabled(self.busy)
+                                                .disabled(self.busy || self.items.busy)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.create_bot_item(
                                                         bot_track.clone(),
@@ -2809,5 +2969,74 @@ mod tests {
                 "- Bot B memory"
             );
         });
+    }
+
+    #[gpui::test]
+    fn bots_8_and_9_topic_dirty_guard_and_pending_soul_save_drain(cx: &mut gpui::TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_id = BotId::new("bot-1").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "Ops", "claude", 1_000).unwrap();
+        let saved_souls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ss = saved_souls.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot.clone()])),
+            BotRpcRequest::GetSoul { .. } => Ok(BotRpcResponse::Text("# Ops\n".to_owned())),
+            BotRpcRequest::GetMemory { .. } => {
+                Ok(BotRpcResponse::Text("# Memory\n\n- Old fact\n".to_owned()))
+            }
+            BotRpcRequest::SetSoul { content, .. } => {
+                ss.lock().unwrap().push(content.clone());
+                Ok(BotRpcResponse::Ok)
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&bot_id, super::super::DetailTab::Settings, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // BOTS-8: unsaved topic edits count toward `has_unsaved_edits` and topic_loading resets on load.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.soul_memory.selected_topic = Some("deploy.md".to_owned());
+                v.soul_memory.topic_loaded_name = Some("deploy.md".to_owned());
+                v.soul_memory.topic_loaded = "original".to_owned();
+                let topic_inp = cx.new(|cx| {
+                    let mut s = TextareaState::new(window, cx);
+                    s.set_value("edited topic text", window, cx);
+                    s
+                });
+                v.soul_memory.topic_content_input = Some(topic_inp);
+                assert!(
+                    v.soul_memory.has_unsaved_edits(cx),
+                    "unsaved Memory Topic edits must be detected by has_unsaved_edits (BOTS-8)"
+                );
+            });
+        });
+
+        // BOTS-9: queuing a Soul save while ForgetMemoryFact holds `soul_memory.busy` must drain
+        // automatically once ForgetMemoryFact finishes via `finish_soul_memory_op`.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.forget_memory_fact(bot_id.clone(), "- Old fact".to_owned(), cx);
+                v.save_soul(bot_id.clone(), "# Updated Soul".to_owned(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *saved_souls.lock().unwrap(),
+            vec!["# Updated Soul".to_owned()],
+            "pending_soul_save queued during ForgetMemoryFact must drain on completion (BOTS-9)"
+        );
     }
 }

@@ -4,13 +4,13 @@
 //! connected as; a click opens the connector's page in the list's place), or, with none, their
 //! logos, what they are for and "Add a connector". Add opens "Add to {bot}" (`AddConnectorDialog`).
 
-use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, SharedString, Window, div, prelude::*, px,
-};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName;
-use krill_proto::bots::{BotConfig, BotErrorCategory, ConnectorHealthState, ExternalSource};
+use krill_proto::bots::{
+    BotAccessRequestStatus, BotConfig, BotErrorCategory, ConnectorHealthState, ExternalSource,
+};
 
 use super::View;
 use super::connector_logos as logo;
@@ -141,12 +141,13 @@ impl View {
         }
         let host_notice = (!self.host.is_local()).then(|| self.render_host_notice(p));
         let reconnect_notice = self.render_reconnect_notice(bot, p, cx);
-        let webhooks = self.render_webhooks_card(bot, p, cx);
+        let access_banner = self.render_access_requests_banner(bot, p, cx);
         let added = Self::added_connectors(bot);
         if added.is_empty() {
             return body
                 .children(host_notice)
                 .children(reconnect_notice)
+                .children(access_banner)
                 .child(
                     div()
                         .debug_selector(|| "bot-connectors-empty".into())
@@ -185,7 +186,6 @@ impl View {
                                 })),
                         ),
                 )
-                .child(webhooks)
                 .children(add);
         }
         let mut list = div()
@@ -202,6 +202,7 @@ impl View {
         }
         body.children(host_notice)
             .children(reconnect_notice)
+            .children(access_banner)
             .child(
                 div()
                     .flex()
@@ -230,7 +231,6 @@ impl View {
                     ),
             )
             .child(list)
-            .child(webhooks)
             .children(add)
     }
 
@@ -329,7 +329,7 @@ impl View {
                                     .text_size(ui::TEXT_XS)
                                     .line_height(px(16.))
                                     .text_color(p.muted_foreground)
-                                    .child(err),
+                                    .child(crate::i18n::cached_notice(&err)),
                             )
                         }),
                 )
@@ -348,71 +348,52 @@ impl View {
         )
     }
 
-    /// Orca `BotWebhooksCard` (`#47479`): lists bot webhooks with one-click Copy URL and an
-    /// "Add in chat" action that drafts a webhook setup prompt in Home Chat.
-    fn render_webhooks_card(
+    /// Surfaces pending access requests in the Panel Connectors tab with a shortcut into
+    /// Settings › Who can ask (replaces the non-existent `hooks.krill.local` webhooks card,
+    /// `BOTS-14`/`BOTS-26`).
+    fn render_access_requests_banner(
         &self,
         bot: &BotConfig,
         p: &ui::Palette,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let draft_bot_id = bot.id.clone();
-        let hooks: Vec<(String, String, String)> = bot
-            .schedules
+    ) -> Option<gpui::Div> {
+        let mut seen_tokens = std::collections::BTreeSet::new();
+        let pending = self
+            .connectors
+            .bot_access_requests
             .iter()
-            .filter(|s| {
-                s.id.to_ascii_lowercase().contains("webhook")
-                    || s.name.to_ascii_lowercase().contains("webhook")
-            })
-            .map(|s| {
-                (
-                    s.id.clone(),
-                    s.name.clone(),
-                    format!(
-                        "https://hooks.krill.local/bots/{}/{}",
-                        bot.slug.as_str(),
-                        s.id
-                    ),
-                )
-            })
-            .collect();
-        let hook_count = hooks.len();
-        let mut card = div()
-            .debug_selector(|| "bot-webhooks-card".into())
-            .rounded(px(10.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.card)
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2();
-        if hooks.is_empty() {
-            card = card.child(
-                div()
-                    .text_size(ui::TEXT_XS)
-                    .line_height(px(18.))
-                    .text_color(p.muted_foreground)
-                    .child(hm::WEBHOOKS_HOOK_COUNT.format(&[("n", "0")])),
-            );
-        } else {
-            for (idx, (id, name, url)) in hooks.into_iter().enumerate() {
-                let copied = self.items.copied_webhook_id.as_deref() == Some(id.as_str());
-                let copy_id = id.clone();
-                let copy_url = url.clone();
-                card = card.child(
+            .chain(self.all_access_requests.iter())
+            .filter(|r| r.bot_id == bot.id)
+            .filter(|r| seen_tokens.insert(r.token.as_str()))
+            .filter(|r| r.status == BotAccessRequestStatus::Pending)
+            .count();
+        if pending == 0 {
+            return None;
+        }
+        Some(
+            div()
+                .debug_selector(|| "bot-connectors-access-banner".into())
+                .mb_2()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.notice_surface())
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
                     div()
-                        .id(("bot-webhook-row", idx))
-                        .debug_selector(move || format!("bot-webhook-row-{idx}"))
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .rounded(ui::RADIUS_SM)
-                        .px_2()
-                        .py_1p5()
-                        .bg(p.muted.opacity(0.45))
                         .child(
-                            Icon::new(IconName::Webhook)
+                            Icon::new(IconName::Users)
                                 .size(px(14.))
                                 .flex_none()
                                 .text_color(p.muted_foreground),
@@ -421,101 +402,31 @@ impl View {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .flex()
-                                .flex_col()
+                                .truncate()
+                                .text_size(ui::TEXT_XS)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.foreground)
                                 .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(ui::TEXT_XS)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.foreground)
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(ui::TEXT_2XS)
-                                        .text_color(p.muted_foreground)
-                                        .child(url),
+                                    text::ACCESS_REQUESTS_PENDING_BANNER
+                                        .format(&[("n", &pending.to_string())]),
                                 ),
-                        )
-                        .child(
-                            Button::new(("bot-webhook-copy", idx))
-                                .debug_selector(move || format!("bot-webhook-copy-{idx}"))
-                                .ghost()
-                                .xsmall()
-                                .icon(
-                                    Icon::new(if copied {
-                                        IconName::Check
-                                    } else {
-                                        IconName::Copy
-                                    })
-                                    .size(px(12.)),
-                                )
-                                .label(if copied {
-                                    hm::WEBHOOKS_COPIED.get()
-                                } else {
-                                    hm::WEBHOOKS_COPY_URL.get()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_url.clone(),
-                                    ));
-                                    this.items.copied_webhook_id = Some(copy_id.clone());
-                                    cx.notify();
-                                })),
                         ),
-                );
-            }
-        }
-        div()
-            .pt_4()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .pr_1()
-                    .pl(px(13.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(ui::TEXT_SM)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(hm::WEBHOOKS_NAME.get()),
-                    )
-                    .child(
-                        Button::new("bot-webhooks-add-in-chat")
-                            .debug_selector(|| "bot-webhooks-add-in-chat".into())
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Plus).size(px(14.)))
-                            .label(hm::WEBHOOKS_ADD_IN_CHAT.get())
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(super::DraftInHomeChat {
-                                    bot_id: draft_bot_id.clone(),
-                                    text: hm::WEBHOOKS_ADD_DRAFT.get().to_owned(),
-                                });
-                            })),
-                    ),
-            )
-            .when(hook_count > 0, |d| {
-                d.child(
-                    div()
-                        .pl(px(13.))
-                        .pb_1()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(p.muted_foreground)
-                        .child(hm::WEBHOOKS_HOOK_COUNT.format(&[("n", &hook_count.to_string())])),
                 )
-            })
-            .child(card)
+                .child(
+                    Button::new("bot-connectors-access-open")
+                        .debug_selector(|| "bot-connectors-access-open".into())
+                        .ghost()
+                        .xsmall()
+                        .label(text::SV_WHO_CAN_ASK.get())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings_page(
+                                super::settings_root::SettingsPage::WhoCanAsk,
+                                cx,
+                            );
+                            cx.emit(super::OpenSettingsPage(super::DetailTab::Settings));
+                        })),
+                ),
+        )
     }
 
     /// Orca's `BotConnectorPageRow`: logo, name and what it is connected as; its state only when
@@ -540,10 +451,10 @@ impl View {
                 .clone()
                 .unwrap_or_else(|| text::HEALTH_CONNECTED.get().to_owned()),
             (ConnectorHealthState::Connecting, _) => text::HEALTH_CONNECTING.get().to_owned(),
-            (ConnectorHealthState::Error, Some(s)) => s
-                .last_error
-                .clone()
-                .unwrap_or_else(|| text::HEALTH_ERROR.get().to_owned()),
+            (ConnectorHealthState::Error, Some(s)) => s.last_error.as_deref().map_or_else(
+                || text::HEALTH_ERROR.get().to_owned(),
+                crate::i18n::cached_notice,
+            ),
             _ => text::HEALTH_DISCONNECTED.get().to_owned(),
         };
         let trouble = state == ConnectorHealthState::Error;
@@ -555,6 +466,7 @@ impl View {
             .role(gpui::Role::Button)
             .aria_label(Self::source_label(source))
             .tab_index(0)
+            .focus_visible(|d| d.border_1().border_color(p.ring))
             .flex()
             .items_center()
             .gap_3()
@@ -695,6 +607,8 @@ impl View {
                 .debug_selector(move || format!("bot-apps-rail-{idx}"))
                 .role(gpui::Role::Button)
                 .aria_selected(pressed)
+                .tab_index(0)
+                .focus_visible(|d| d.border_1().border_color(p.ring))
                 .h(px(28.))
                 .w_full()
                 .flex_none()
