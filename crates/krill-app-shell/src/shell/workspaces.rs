@@ -357,11 +357,13 @@ impl Shell {
             .flat_map(|i| self.layout.tab_panes(i))
             .filter(|p| self.layout.host(*p).is_local() && self.layout.file(*p).is_none())
             .filter_map(|p| self.layout.session(p).map(|id| (p, id)))
-            .filter(|(_, id)| {
+            .filter(|(p, id)| {
                 !visible_sessions.contains(id)
                     && !self.observed_sessions.contains(&(HostId::Local, *id))
                     && !self.workspace_closing.contains(&(HostId::Local, *id))
                     && !self.restore_attempted.contains(id)
+                    && !self.is_bot_bound_session(&HostId::Local, *id, cx)
+                    && self.bot_for_pane(*p).is_none()
                     && self
                         .sidebar
                         .read(cx)
@@ -455,8 +457,24 @@ impl Shell {
                         Ok(Some(new)) => {
                             this.observed_sessions.insert((HostId::Local, new));
                             if new != old {
-                                for rebound in this.layout.rebind_session(&HostId::Local, old, new)
-                                {
+                                let _ = this.sidebar.update(cx, |sidebar, cx| {
+                                    sidebar.rebind_bot_session(&HostId::Local, old, new, cx)
+                                });
+                                this.rebind_bot_session_ui(&HostId::Local, old, new);
+                                let rebound_panes =
+                                    this.layout.rebind_session(&HostId::Local, old, new);
+                                if !rebound_panes.is_empty() {
+                                    // CHAT-5: Migrate chat logs, drafts, cutoffs, and pending
+                                    // prompts so hidden chat tabs never wipe on re-entry.
+                                    this.rebind_chat_session(
+                                        &HostId::Local,
+                                        old,
+                                        new,
+                                        &rebound_panes,
+                                    );
+                                    this.on_chat_session_rebound(&HostId::Local, old, new, cx);
+                                }
+                                for rebound in rebound_panes {
                                     this.drop_stale_pastes_for_pane(rebound, Some(new), cx);
                                     if this
                                         .live

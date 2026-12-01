@@ -901,6 +901,7 @@ impl Shell {
                     .when(bot.paused, |d| d.opacity(0.6))
                     .child(self.bot_avatar(bot, super::rows::AVATAR, ui::RADIUS_SM, p))
                     .children(super::rows::avatar_badge(
+                        &format!("search-{}-{}", bot.host.as_key(), bot.id.as_str()),
                         badge_status,
                         stop_tip,
                         p.worktree_sidebar,

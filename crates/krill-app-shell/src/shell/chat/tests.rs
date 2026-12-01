@@ -950,7 +950,6 @@ fn composer_primary_action_respects_sending_working_cooldown_and_draft_state() {
         AgentState::Waiting,
         AgentState::Blocked,
         AgentState::Done,
-        AgentState::Exited,
         AgentState::Unknown,
     ] {
         assert_eq!(
@@ -980,7 +979,27 @@ fn composer_primary_action_respects_sending_working_cooldown_and_draft_state() {
             }),
             ComposerPrimaryAction::Send { enabled: false },
         );
+        assert_eq!(
+            composer_primary_action(ComposerPrimaryInput {
+                agent_state: state,
+                submission: ComposerSubmissionState::Blocked,
+                draft_empty: false,
+                stop_cooling_down: false,
+            }),
+            ComposerPrimaryAction::Send { enabled: false },
+        );
     }
+
+    // CHAT-8: Exited sessions always keep Send disabled even when a draft is present.
+    assert_eq!(
+        composer_primary_action(ComposerPrimaryInput {
+            agent_state: AgentState::Exited,
+            submission: ComposerSubmissionState::Ready,
+            draft_empty: false,
+            stop_cooling_down: false,
+        }),
+        ComposerPrimaryAction::Send { enabled: false },
+    );
 }
 
 #[test]

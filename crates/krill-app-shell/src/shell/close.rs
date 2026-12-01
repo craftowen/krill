@@ -56,6 +56,28 @@ pub(super) fn send(
 }
 
 impl Shell {
+    /// Returns whether `(host, session)` is bound to a bot (Home Chat, secondary chat, or
+    /// cached bot session). Closing a tab/pane for a bound bot session detaches the UI pane
+    /// without sending `Request::Close` so `krilld` preserves the live bot session (`DAEMON-5`);
+    /// explicit `delete_bot_chat_on` / `StopBotSession` / `ResetBotChat` / `DeleteBot` still
+    /// terminate sessions through Bot RPC.
+    pub(super) fn is_bot_bound_session(
+        &self,
+        host: &krill_app_core::hosts::HostId,
+        session: krill_proto::SessionId,
+        cx: &gpui::App,
+    ) -> bool {
+        self.sidebar_bots
+            .iter()
+            .any(|b| &b.host == host && b.sessions.iter().any(|s| s.session_id == session))
+            || self
+                .sidebar
+                .read(cx)
+                .bot_session_meta_on(host, session)
+                .is_some()
+            || self.chat.cached_bots.contains_key(&(host.clone(), session))
+    }
+
     pub(super) fn close_layout(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Layout)) {
         self.close_with_policy(Policy::Terminate, cx, f);
     }
@@ -112,6 +134,7 @@ impl Shell {
                 for session in before.session(pane).into_iter().chain(pending) {
                     if self.layout.sessions_for_host(&host).contains(&session)
                         || closing.contains(&(host.clone(), session))
+                        || self.is_bot_bound_session(&host, session, cx)
                     {
                         continue;
                     }

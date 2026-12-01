@@ -2491,6 +2491,16 @@ impl WorkRunTimingState {
         self.runs.retain(|&key, _| key >= new_base);
     }
 
+    pub(super) fn rebase(&mut self, delta: usize) {
+        if delta == 0 || self.runs.is_empty() {
+            return;
+        }
+        self.runs = std::mem::take(&mut self.runs)
+            .into_iter()
+            .map(|(k, v)| (k.saturating_add(delta), v))
+            .collect();
+    }
+
     pub(super) fn elapsed_secs(&self, run_start: usize, now: Instant) -> Option<u64> {
         let timing = self.runs.get(&run_start)?;
         let end = timing.completed_at.unwrap_or(now);

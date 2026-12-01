@@ -530,6 +530,64 @@ impl SessionChatLog {
         self.unread_from = None;
     }
 
+    /// Shifts every absolute-index-keyed collection by `+delta` when `base_index` moves up to
+    /// `CHAT_BASE_ORIGIN` (`CHAT-9`).
+    pub(super) fn rebase_by(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        self.consumed_user_indices = std::mem::take(&mut self.consumed_user_indices)
+            .into_iter()
+            .map(|idx| idx.saturating_add(delta))
+            .collect();
+        self.observed_user_at_ms = std::mem::take(&mut self.observed_user_at_ms)
+            .into_iter()
+            .map(|(idx, ts)| (idx.saturating_add(delta), ts))
+            .collect();
+        self.answered = std::mem::take(&mut self.answered)
+            .into_iter()
+            .map(|k| rebase_tool_key(&k, delta))
+            .collect();
+        self.submissions = std::mem::take(&mut self.submissions)
+            .into_iter()
+            .map(|(k, v)| (rebase_tool_key(&k, delta), v))
+            .collect();
+        self.multi_selected = std::mem::take(&mut self.multi_selected)
+            .into_iter()
+            .map(|(k, v)| (rebase_tool_key(&k, delta), v))
+            .collect();
+        self.expanded_runs = std::mem::take(&mut self.expanded_runs)
+            .into_iter()
+            .map(|idx| idx.saturating_add(delta))
+            .collect();
+        self.expanded_steps = std::mem::take(&mut self.expanded_steps)
+            .into_iter()
+            .map(|idx| idx.saturating_add(delta))
+            .collect();
+        self.expanded_user_messages = std::mem::take(&mut self.expanded_user_messages)
+            .into_iter()
+            .map(|idx| idx.saturating_add(delta))
+            .collect();
+        self.expanded_notices = std::mem::take(&mut self.expanded_notices)
+            .into_iter()
+            .map(|idx| idx.saturating_add(delta))
+            .collect();
+        self.wrapped_code = std::mem::take(&mut self.wrapped_code)
+            .into_iter()
+            .map(|(idx, code)| (idx.saturating_add(delta), code))
+            .collect();
+        if let Some(unread) = self.unread_from.as_mut() {
+            *unread = unread.saturating_add(delta);
+        }
+        if let Some(fold) = self.turn_fold.as_mut() {
+            fold.expanded = std::mem::take(&mut fold.expanded)
+                .into_iter()
+                .map(|idx| idx.saturating_add(delta))
+                .collect();
+        }
+        self.timing.rebase(delta);
+    }
+
     pub(super) fn prepend_earlier(&mut self, older: Vec<ChatItem>, next_earlier: Option<u64>) {
         let count = older.len();
         self.items.splice(0..0, older.into_iter().map(Arc::new));
@@ -715,7 +773,7 @@ impl ChatList {
     }
 }
 
-enum ChatFocus {
+pub(super) enum ChatFocus {
     Composer(ChatKey),
     Terminal(ChatKey),
 }
@@ -745,8 +803,8 @@ pub(crate) struct ChatState {
     pub(super) creating_offers: BTreeSet<String>,
     /// Last known bot metadata for open bot chats so host switches don't strip open chat chrome.
     pub(super) cached_bots: BTreeMap<ChatKey, krill_bots_ui::bots::SidebarBot>,
-    /// Memory receipts the reader opened, by their time (Orca's memory note disclosure).
-    pub(super) open_memory_notes: BTreeSet<u64>,
+    /// Memory receipts the reader opened, scoped per `(ChatKey, at_ms)` (`CHAT-19`).
+    pub(super) open_memory_notes: BTreeSet<(ChatKey, u64)>,
     /// Images whose chip was put in each composer's text (Orca's inline image reference).
     pub(super) image_tokens: std::collections::HashMap<ChatKey, BTreeSet<std::path::PathBuf>>,
     /// When a bot's remote host was first seen down (Orca's outage card counts from there).
@@ -755,7 +813,7 @@ pub(crate) struct ChatState {
     poll_failed: BTreeSet<ChatKey>,
     poll_failure_reasons: BTreeMap<ChatKey, String>,
     lists: BTreeMap<(PaneId, SessionId), ChatList>,
-    focus_pending: Option<ChatFocus>,
+    pub(super) focus_pending: Option<ChatFocus>,
     pub logs: BTreeMap<ChatKey, SessionChatLog>,
     pub inputs: BTreeMap<ChatKey, (gpui::Entity<TextareaState>, Subscription)>,
     pub last_poll: Option<std::time::Instant>,
@@ -768,6 +826,9 @@ pub(crate) struct ChatState {
     copied_item_timer: Option<Task<()>>,
     pub(super) copied_code: Option<(ChatKey, CopiedCodeTarget)>,
     copied_code_timer: Option<Task<()>>,
+    /// Brief "Copied" feedback for scheduled-run `Copy instructions` (`CHAT-21`).
+    pub(super) copied_scheduled: Option<(ChatKey, usize)>,
+    copied_scheduled_timer: Option<Task<()>>,
     pub quick_menu: BTreeSet<ChatKey>,
     pub composer_popover: BTreeMap<ChatKey, ModelPickerState>,
     composer_models_in_flight: BTreeSet<ChatKey>,
@@ -785,7 +846,13 @@ pub(crate) struct ChatState {
     pub workflow_call: Option<krill_app_core::agent_history::WorkflowCall>,
     request_tasks: BTreeMap<ChatKey, Task<()>>,
     prompt_failed: BTreeSet<ChatKey>,
-    prompt_tasks: BTreeMap<ChatKey, Task<()>>,
+    /// Detailed error text for failed prompt delivery (e.g. `BotRpcResponse::SessionRefused` /
+    /// `Error` from `SendBotChatPrompt`, `DAEMON-2` / `CHAT-3`).
+    pub(super) prompt_error_messages: BTreeMap<ChatKey, String>,
+    /// Last dismissed `BotSessionSummary.last_error` text per chat so a new distinct error
+    /// re-surfaces cleanly (`DAEMON-2`).
+    pub(super) dismissed_bot_session_errors: BTreeMap<ChatKey, String>,
+    pub(super) prompt_tasks: BTreeMap<ChatKey, Task<()>>,
     prompt_review: BTreeSet<ChatKey>,
     multiline_blocked: BTreeSet<ChatKey>,
     pub(super) stop_cooldown: BTreeMap<ChatKey, StopCooldown>,
@@ -1968,7 +2035,9 @@ impl Shell {
             for note in &log.item_notes.0 {
                 if note.at_ms <= cutoff_ms && matches!(note.action, work_run::NoteAction::Memory(_))
                 {
-                    self.chat.open_memory_notes.remove(&note.at_ms);
+                    self.chat
+                        .open_memory_notes
+                        .remove(&(key.clone(), note.at_ms));
                 }
             }
         }
@@ -1983,7 +2052,7 @@ impl Shell {
         let cached_max = self
             .chat_bot(key)
             .and_then(|bot| {
-                let home = bot.home_session().is_some_and(|h| h.session_id == key.1);
+                let home = super::bot_section::is_bot_home_session_record(bot, key.1);
                 let bot_key: BotKey = (key.0.clone(), bot.id.clone());
                 self.chat.bot_notes.get(&bot_key).and_then(|(_, notes)| {
                     notes
@@ -2014,7 +2083,7 @@ impl Shell {
         };
         let bot_id = bot.id.clone();
         let bot_key: BotKey = (key.0.clone(), bot_id.clone());
-        let home = bot.home_session().is_some_and(|h| h.session_id == key.1);
+        let home = super::bot_section::is_bot_home_session_record(&bot, key.1);
         let created_at_ms = bot
             .sessions
             .iter()
@@ -2192,6 +2261,82 @@ impl Shell {
             .iter()
             .find(|b| b.host == key.0 && b.sessions.iter().any(|s| s.session_id == key.1))
             .or_else(|| self.chat.cached_bots.get(key))
+    }
+
+    /// Returns the bot ID bound to `(host, session)` if this chat belongs to a bot (`DAEMON-2`).
+    pub(super) fn bound_bot_id_for_chat(
+        &self,
+        key: &ChatKey,
+        cx: &gpui::App,
+    ) -> Option<krill_proto::bots::BotId> {
+        self.chat_bot(key).map(|b| b.id.clone()).or_else(|| {
+            self.sidebar
+                .read(cx)
+                .bot_session_meta_on(&key.0, key.1)
+                .map(|m| m.bot_id.clone())
+        })
+    }
+
+    /// Returns the latest `BotSessionSummary` for `(host, session)` if known.
+    pub(super) fn chat_bot_session_summary(
+        &self,
+        key: &ChatKey,
+    ) -> Option<&krill_proto::bots::BotSessionSummary> {
+        self.chat_bot(key)
+            .and_then(|b| b.sessions.iter().find(|s| s.session_id == key.1))
+    }
+
+    /// Returns why prompt submission is currently blocked without dropping the user's draft
+    /// (`CHAT-3` startup/linking guard and `CHAT-8` paused/exited guard).
+    pub(super) fn chat_submit_blocked_reason(
+        &self,
+        key: &ChatKey,
+        cx: &gpui::App,
+    ) -> Option<ChatSubmitBlock> {
+        if let Some(bot) = self.chat_bot(key) {
+            if bot.paused {
+                return Some(ChatSubmitBlock::PausedBot);
+            }
+            if self
+                .bot_ui
+                .opening
+                .contains(&(key.0.clone(), bot.id.clone()))
+            {
+                return Some(ChatSubmitBlock::Starting);
+            }
+            if bot
+                .sessions
+                .iter()
+                .find(|s| s.session_id == key.1)
+                .is_some_and(|s| !s.live)
+            {
+                return Some(ChatSubmitBlock::ExitedSession);
+            }
+        }
+        if self.session_agent_state(&key.0, key.1, cx) == krill_proto::control::AgentState::Exited {
+            return Some(ChatSubmitBlock::ExitedSession);
+        }
+        // When routing via daemon Bot RPC (`SendBotChatPrompt`), `krilld` awaits `preamble_gate`
+        // server-side even before the desktop PTY viewer finishes attaching. Otherwise, guard a
+        // freshly attaching unlinked pane so Enter never clears & drops the draft (`CHAT-3`).
+        let has_bot_rpc =
+            self.bound_bot_id_for_chat(key, cx).is_some() && self.bot_rpc_on(&key.0).is_some();
+        if !has_bot_rpc
+            && let Some(pane) = self.chat_pane(key)
+            && let Some(live) = self.live.get(&pane)
+            && !live.pane.is_linked()
+            && !live.pane.is_closed()
+            && !live.pane.is_cold()
+            && !live.suspended
+            && live.error.is_none()
+        {
+            #[cfg(test)]
+            if self.chat.send_input.is_some() {
+                return None;
+            }
+            return Some(ChatSubmitBlock::Starting);
+        }
+        None
     }
 
     pub(super) fn chat_host_label(
@@ -2630,6 +2775,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.chat_submit_blocked_reason(key, cx).is_some() {
+            return;
+        }
         let prompt_text = self.chat.logs.get(key).and_then(|log| {
             let rel = abs_idx.checked_sub(log.base_index)?;
             log.items[..rel.min(log.items.len())]
@@ -2641,8 +2789,17 @@ impl Shell {
         let Some(prompt_text) = prompt_text else {
             return;
         };
+        // CHAT-11: Clear transient composer modes and staged attachments before re-sending so
+        // unrelated files, `/btw` prefix, or queued-edit state cannot leak into the retried turn.
+        self.chat.side_chat_mode.remove(key);
+        self.chat.editing_queued.remove(key);
+        self.chat.editing_queued_pos.remove(key);
+        self.chat.editing_queued_saved_draft.remove(key);
+        self.chat.draft_attachments.remove(key);
+        self.chat.image_tokens.remove(key);
         let input = self.ensure_chat_input(key.clone(), window, cx);
         input.update(cx, |state, cx| {
+            state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
             state.set_value(prompt_text, window, cx);
         });
         self.submit_chat_prompt(key, window, cx);
@@ -2828,6 +2985,25 @@ impl Shell {
         }
         if chat.prompt_failed.remove(&old_key) {
             chat.prompt_failed.insert(new_key.clone());
+        }
+        if let Some(err) = chat.prompt_error_messages.remove(&old_key) {
+            chat.prompt_error_messages
+                .entry(new_key.clone())
+                .or_insert(err);
+        }
+        if let Some(err) = chat.dismissed_bot_session_errors.remove(&old_key) {
+            chat.dismissed_bot_session_errors
+                .entry(new_key.clone())
+                .or_insert(err);
+        }
+        let moved_memory_notes: Vec<u64> = chat
+            .open_memory_notes
+            .iter()
+            .filter_map(|(k, at_ms)| (k == &old_key).then_some(*at_ms))
+            .collect();
+        for at_ms in moved_memory_notes {
+            chat.open_memory_notes.remove(&(old_key.clone(), at_ms));
+            chat.open_memory_notes.insert((new_key.clone(), at_ms));
         }
         if chat.multiline_blocked.remove(&old_key) {
             chat.multiline_blocked.insert(new_key.clone());
@@ -3076,6 +3252,9 @@ impl Shell {
         chat.last_composer_poll.retain(|key, _| keep(key));
         chat.request_tasks.retain(|key, _| keep(key));
         chat.prompt_failed.retain(keep);
+        chat.prompt_error_messages.retain(|key, _| keep(key));
+        chat.dismissed_bot_session_errors.retain(|key, _| keep(key));
+        chat.open_memory_notes.retain(|(key, _)| keep(key));
         chat.multiline_blocked.retain(keep);
         chat.stop_cooldown.retain(|key, _| keep(key));
         chat.stop_cooldown_timers.retain(|key, _| keep(key));
@@ -3115,6 +3294,14 @@ impl Shell {
         if chat.copied_code.as_ref().is_some_and(|(key, _)| !keep(key)) {
             chat.copied_code = None;
             chat.copied_code_timer = None;
+        }
+        if chat
+            .copied_scheduled
+            .as_ref()
+            .is_some_and(|(key, _)| !keep(key))
+        {
+            chat.copied_scheduled = None;
+            chat.copied_scheduled_timer = None;
         }
         if chat
             .copied_pending
@@ -3200,14 +3387,53 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn copy_chat_scheduled_instructions(
+        &mut self,
+        key: ChatKey,
+        abs_idx: usize,
+        instructions: &str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(instructions.to_owned()));
+        self.chat.copied_scheduled = Some((key.clone(), abs_idx));
+        self.chat.copied_scheduled_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            this.update(cx, |this, cx| {
+                if this
+                    .chat
+                    .copied_scheduled
+                    .as_ref()
+                    .is_some_and(|(k, idx)| *k == key && *idx == abs_idx)
+                {
+                    this.chat.copied_scheduled = None;
+                    this.chat.copied_scheduled_timer = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     pub(super) fn set_pane_chat_view(&mut self, pane: PaneId, chat: bool, cx: &mut Context<Self>) {
-        if self.layout.session(pane).is_none() {
+        let Some(session) = self.layout.session(pane) else {
             return;
-        }
+        };
         if chat {
             self.pane_views.remove(&pane);
         }
         self.layout.set_chat_view(pane, chat);
+        // CHAT-7: Entering or re-entering Chat view on the focused pane focuses the composer
+        // (instead of leaving focus on hidden terminal `self.focus`) and triggers an immediate poll.
+        if chat {
+            if self.layout.focused() == Some(pane) {
+                let key = (self.layout.host(pane).clone(), session);
+                self.chat.focus_pending = Some(ChatFocus::Composer(key));
+            }
+            self.poll_session_chat(pane, session, cx);
+        }
         self.save();
         cx.notify();
     }
@@ -3764,7 +3990,50 @@ impl Shell {
         let cutoff_changed = page
             .cleared_at_ms
             .is_some_and(|server_ms| self.observe_chat_poll_cleared_at(&key, server_ms));
-        self.chat.logs.entry(key.clone()).or_default().binding = Default::default();
+        let incoming_bound = page.snapshot.bound;
+        let incoming_binding = (
+            page.snapshot.session_id.clone(),
+            page.snapshot.transcript_path.clone(),
+        );
+        // CHAT-9: Only force a binding reset when not already bound to the exact same transcript
+        // (or when explicitly resetting/replacing). When `log.items` is already populated on the
+        // same binding, preserve `queued_prompts` across the tail refresh without duplicating rows.
+        let (need_binding_clear, preserve_queued) = {
+            let log = self.chat.logs.entry(key.clone()).or_default();
+            let same_bound = log.bound
+                && log.binding == incoming_binding
+                && !page.snapshot.reset
+                && !log.replace_on_next_poll;
+            (!same_bound || !log.items.is_empty(), same_bound)
+        };
+        let saved_queued = if preserve_queued && incoming_bound {
+            self.chat
+                .logs
+                .get_mut(&key)
+                .map(|log| std::mem::take(&mut log.queued_prompts))
+                .unwrap_or_default()
+        } else {
+            VecDeque::new()
+        };
+        if need_binding_clear && incoming_bound {
+            let log = self.chat.logs.entry(key.clone()).or_default();
+            log.binding = Default::default();
+            if log.items.is_empty() && log.base_index < CHAT_BASE_ORIGIN {
+                let delta = CHAT_BASE_ORIGIN - log.base_index;
+                log.base_index = CHAT_BASE_ORIGIN;
+                log.rebase_by(delta);
+                let epoch = log.epoch;
+                if let Some(pending) = self.chat.pending_prompts.get_mut(&key) {
+                    for entry in pending.iter_mut() {
+                        if self.chat.pending_epochs.get(&(key.clone(), entry.id)) == Some(&epoch)
+                            && entry.origin_item < CHAT_BASE_ORIGIN
+                        {
+                            entry.origin_item = entry.origin_item.saturating_add(delta);
+                        }
+                    }
+                }
+            }
+        }
         self.apply_chat_poll_for_host_with_state(
             session,
             host,
@@ -3774,44 +4043,32 @@ impl Shell {
             now,
         );
         let log = self.chat.logs.entry(key.clone()).or_default();
-        let old_base = log.base_index;
-        log.base_index = CHAT_BASE_ORIGIN;
-        log.seeded = true;
-        log.earlier = page.has_earlier.then_some(page.start);
-        log.cached_feed = None;
-        log.sync_timing(agent_state, now);
-        if old_base < CHAT_BASE_ORIGIN {
-            let delta = CHAT_BASE_ORIGIN - old_base;
-            let epoch = log.epoch;
-            log.consumed_user_indices = std::mem::take(&mut log.consumed_user_indices)
-                .into_iter()
-                .map(|idx| idx.saturating_add(delta))
-                .collect();
-            log.observed_user_at_ms = std::mem::take(&mut log.observed_user_at_ms)
-                .into_iter()
-                .map(|(idx, ts)| (idx.saturating_add(delta), ts))
-                .collect();
-            log.answered = std::mem::take(&mut log.answered)
-                .into_iter()
-                .map(|k| rebase_tool_key(&k, delta))
-                .collect();
-            log.submissions = std::mem::take(&mut log.submissions)
-                .into_iter()
-                .map(|(k, v)| (rebase_tool_key(&k, delta), v))
-                .collect();
-            log.multi_selected = std::mem::take(&mut log.multi_selected)
-                .into_iter()
-                .map(|(k, v)| (rebase_tool_key(&k, delta), v))
-                .collect();
-            if let Some(pending) = self.chat.pending_prompts.get_mut(&key) {
-                for entry in pending.iter_mut() {
-                    if self.chat.pending_epochs.get(&(key.clone(), entry.id)) == Some(&epoch)
-                        && entry.origin_item < CHAT_BASE_ORIGIN
-                    {
-                        entry.origin_item = entry.origin_item.saturating_add(delta);
+        if !saved_queued.is_empty() && log.queued_prompts.is_empty() {
+            log.queued_prompts = saved_queued;
+        }
+        if incoming_bound {
+            let old_base = log.base_index;
+            log.base_index = CHAT_BASE_ORIGIN;
+            log.seeded = true;
+            log.earlier = page.has_earlier.then_some(page.start);
+            log.cached_feed = None;
+            if old_base < CHAT_BASE_ORIGIN {
+                let delta = CHAT_BASE_ORIGIN - old_base;
+                let epoch = log.epoch;
+                log.rebase_by(delta);
+                if let Some(pending) = self.chat.pending_prompts.get_mut(&key) {
+                    for entry in pending.iter_mut() {
+                        if self.chat.pending_epochs.get(&(key.clone(), entry.id)) == Some(&epoch)
+                            && entry.origin_item < CHAT_BASE_ORIGIN
+                        {
+                            entry.origin_item = entry.origin_item.saturating_add(delta);
+                        }
                     }
                 }
             }
+            log.sync_timing(agent_state, now);
+        } else if page.cleared_at_ms.is_some() {
+            log.seeded = true;
         }
         cutoff_changed
     }
@@ -3974,7 +4231,21 @@ impl Shell {
         let prev_binding = log.binding.clone();
         let binding = (snap.session_id.clone(), snap.transcript_path.clone());
         let same_host = log.host.is_none() || log.host == host;
-        let initial_bind = !log.bound && snap.bound && !snap.reset && same_host;
+        // CHAT-4: Keep the loaded transcript intact across a transient `bound == false` poll
+        // (e.g., daemon scan budget timeout or atomic file rotation) when no explicit `reset`
+        // occurred on the same host.
+        if log.bound && !snap.bound && !snap.reset && same_host && !replace_carried {
+            if !snap.agent.is_empty() {
+                log.agent = snap.agent;
+            }
+            log.sync_timing(agent_state, now);
+            return log.agent != prev_agent || log.timing.is_active() != prev_timing_active;
+        }
+        // CHAT-6: Treat the first bind from an empty unbound log as `initial_bind` even when
+        // `snap.reset == true` so `log.epoch` does not jump and orphan `pending_epochs` submitted
+        // while unbound.
+        let initial_bind =
+            !log.bound && snap.bound && same_host && (!snap.reset || log.items.is_empty());
         let stay_unbound = !log.bound && !snap.bound && !snap.reset && same_host;
         let reset = replace_carried
             || (!initial_bind
@@ -3989,6 +4260,7 @@ impl Shell {
         }
         if reset {
             log.reset_transcript();
+            self.chat.open_memory_notes.retain(|(k, _)| k != &key);
             let new_epoch = log.epoch;
             let same_binding = prev_binding == binding;
             if snap.bound
@@ -4923,6 +5195,7 @@ impl Shell {
                     InputEvent::Change => {
                         this.chat.prompt_review.remove(&focus_key);
                         this.chat.prompt_failed.remove(&focus_key);
+                        this.chat.prompt_error_messages.remove(&focus_key);
                         this.chat.multiline_blocked.remove(&focus_key);
                         this.chat.history_cursor.remove(&focus_key);
                         this.chat.history_saved_draft.remove(&focus_key);
@@ -5296,6 +5569,13 @@ impl Shell {
             }
         }
         let agent_state = self.session_agent_state(&key.0, key.1, cx);
+        // CHAT-8 / CHAT-3: Never clear/drop the draft when the bot is paused, the session has
+        // exited, or the session is still starting/linking. Paused and exited bot chats already
+        // render dedicated top banners with Resume CTAs; avoid popping a top-right toast that
+        // slides over those banner buttons.
+        if self.chat_submit_blocked_reason(key, cx).is_some() {
+            return;
+        }
         let working = agent_state == krill_proto::control::AgentState::Working;
         if working && matches!(mode, ChatSubmitMode::Auto | ChatSubmitMode::Queue) {
             let Some((input, _)) = self.chat.inputs.get(key) else {
@@ -5449,22 +5729,31 @@ impl Shell {
             .live
             .get(&pane)
             .map_or_else(Default::default, |live| live.pane.modes());
-        // Use the terminal consumer's paste plan, then submit separately.
-        // Unknown unbracketed consumers retain the multiline draft for review.
-        let krill_app_core::security::PastePlan::Immediate(bytes) =
-            self.plan_terminal_paste(pane, submitted_payload.as_bytes(), modes, cx)
-        else {
-            self.chat.multiline_blocked.insert(key.clone());
-            cx.notify();
-            return;
+        let (origin_epoch, origin_item, opens_terminal, local_slash) =
+            self.pending_prompt_meta(key, &submitted_payload, attachments.is_empty(), cx);
+        // DAEMON-2 / CHAT-3: When routing via `BotRpcRequest::SendBotChatPrompt`, `krilld`
+        // handles bracketed paste and submit confirmation server-side, so do not block multiline
+        // bot prompts before desktop PTY links or receives `TERM_MODES`. Local PTY fallback still
+        // enforces `plan_terminal_paste`.
+        let bytes = if self.will_use_bot_chat_prompt_rpc(key, opens_terminal, local_slash, cx) {
+            submitted_payload.as_bytes().to_vec()
+        } else {
+            // Use the terminal consumer's paste plan, then submit separately.
+            // Unknown unbracketed consumers retain the multiline draft for review.
+            let krill_app_core::security::PastePlan::Immediate(bytes) =
+                self.plan_terminal_paste(pane, submitted_payload.as_bytes(), modes, cx)
+            else {
+                self.chat.multiline_blocked.insert(key.clone());
+                cx.notify();
+                return;
+            };
+            bytes
         };
         self.chat.multiline_blocked.remove(key);
         self.chat.side_chat_mode.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         let saved_draft = self.chat.editing_queued_saved_draft.remove(key);
-        let (origin_epoch, origin_item, opens_terminal, local_slash) =
-            self.pending_prompt_meta(key, &submitted_payload, attachments.is_empty(), cx);
         self.cancel_auto_continue(key, cx);
         self.mark_auto_continue_resolved_by_user(key, cx);
         self.chat.next_pending_id = self.chat.next_pending_id.wrapping_add(1);
@@ -5574,10 +5863,18 @@ enum ChatSubmitMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChatSubmitBlock {
+    PausedBot,
+    ExitedSession,
+    Starting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerSubmissionState {
     Ready,
     InFlight,
     ReviewRequired,
+    Blocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5606,6 +5903,8 @@ pub(super) enum ComposerPrimaryAction {
 pub(super) fn composer_primary_action(input: ComposerPrimaryInput) -> ComposerPrimaryAction {
     if input.submission == ComposerSubmissionState::InFlight {
         ComposerPrimaryAction::Sending
+    } else if input.agent_state == krill_proto::control::AgentState::Exited {
+        ComposerPrimaryAction::Send { enabled: false }
     } else if input.agent_state == krill_proto::control::AgentState::Working {
         if !input.draft_empty && input.submission == ComposerSubmissionState::Ready {
             ComposerPrimaryAction::SendAndStop {
@@ -6259,17 +6558,17 @@ fn format_chat_quote(text: &str) -> Option<String> {
     selection_quote::format_selection_quote(text)
 }
 
-struct PendingDispatch {
-    key: ChatKey,
-    pane: super::PaneId,
-    session: SessionId,
-    pending_id: u64,
-    submitted_payload: String,
-    bytes: Vec<u8>,
-    modes: krill_proto::term_modes::Modes,
-    opens_terminal: bool,
-    local_slash: bool,
-    steer: bool,
+pub(super) struct PendingDispatch {
+    pub(super) key: ChatKey,
+    pub(super) pane: super::PaneId,
+    pub(super) session: SessionId,
+    pub(super) pending_id: u64,
+    pub(super) submitted_payload: String,
+    pub(super) bytes: Vec<u8>,
+    pub(super) modes: krill_proto::term_modes::Modes,
+    pub(super) opens_terminal: bool,
+    pub(super) local_slash: bool,
+    pub(super) steer: bool,
 }
 
 struct UnbracketedWatch {
@@ -6506,9 +6805,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // CHAT-11: Clear transient side-chat / queued-edit composer modes so reusing a prior
+        // prompt never silently sends under `/btw` or overwrites an unrelated queued item.
+        self.chat.side_chat_mode.remove(key);
+        self.chat.editing_queued.remove(key);
+        self.chat.editing_queued_pos.remove(key);
+        self.chat.editing_queued_saved_draft.remove(key);
         let input = self.ensure_chat_input(key.clone(), window, cx);
         let text = text.to_owned();
         input.update(cx, |state, cx| {
+            state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
             state.set_value(text, window, cx);
             state.focus(window, cx);
         });
@@ -6594,12 +6900,86 @@ impl Shell {
             .is_some_and(|s| krill_proto::agent::canonical_id(&s.status.agent) == "agy")
     }
 
+    fn will_use_bot_chat_prompt_rpc(
+        &self,
+        key: &ChatKey,
+        opens_terminal: bool,
+        local_slash: bool,
+        cx: &gpui::App,
+    ) -> bool {
+        if opens_terminal || local_slash {
+            return false;
+        }
+        #[cfg(test)]
+        if self.chat.send_input.is_some() {
+            return false;
+        }
+        self.bound_bot_id_for_chat(key, cx).is_some() && self.bot_rpc_on(&key.0).is_some()
+    }
+
     fn dispatch_pending_chat_prompt(
+        &mut self,
+        dispatch: PendingDispatch,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        // DAEMON-2 / CHAT-3: Route regular chat prompts for bound bot sessions through
+        // `BotRpcRequest::SendBotChatPrompt` so `krilld` serializes behind `preamble_gate` and
+        // `delivery_lock`, confirms submit, and tracks turn/error state. Leave `/clear`,
+        // TUI/local slash commands, non-bot sessions, and raw Terminal View untouched.
+        if self.will_use_bot_chat_prompt_rpc(
+            &dispatch.key,
+            dispatch.opens_terminal,
+            dispatch.local_slash,
+            cx,
+        ) && let Some(bot_id) = self.bound_bot_id_for_chat(&dispatch.key, cx)
+            && let Some(rpc) = self.bot_rpc_on(&dispatch.key.0)
+        {
+            self.start_bot_chat_prompt_rpc(bot_id, rpc, dispatch, window.as_deref(), cx);
+            return;
+        }
+        self.dispatch_pending_chat_prompt_via_pty(dispatch, window, cx);
+    }
+
+    pub(super) fn dispatch_pending_chat_prompt_via_pty(
         &mut self,
         mut dispatch: PendingDispatch,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // Re-check paste safety here when falling back from `SendBotChatPrompt` (older daemon)
+        // since upfront `plan_terminal_paste` was intentionally bypassed for Bot RPC routing.
+        let live_modes = self
+            .live
+            .get(&dispatch.pane)
+            .map_or(dispatch.modes, |live| live.pane.modes());
+        dispatch.modes = live_modes;
+        if dispatch.submitted_payload.contains(['\n', '\r'])
+            && !dispatch.bytes.starts_with(b"\x1b[200~")
+        {
+            if let krill_app_core::security::PastePlan::Immediate(planned) = self
+                .plan_terminal_paste(
+                    dispatch.pane,
+                    dispatch.submitted_payload.as_bytes(),
+                    dispatch.modes,
+                    cx,
+                )
+            {
+                dispatch.bytes = planned;
+            } else {
+                self.chat.multiline_blocked.insert(dispatch.key.clone());
+                self.transition_pending_to_review_required(
+                    PendingReview {
+                        key: &dispatch.key,
+                        pending_id: dispatch.pending_id,
+                        immediate_send_failure: true,
+                    },
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
         let is_agy = self.chat_is_agy(&dispatch.key, cx);
         if dispatch
             .modes
@@ -6644,6 +7024,7 @@ impl Shell {
         dispatch.bytes.push(b'\r');
         if self.send_to_session(&dispatch.key, &dispatch.bytes, cx) {
             self.chat.prompt_failed.remove(&dispatch.key);
+            self.chat.prompt_error_messages.remove(&dispatch.key);
             if dispatch.opens_terminal || dispatch.local_slash {
                 let origin = prompt::Origin {
                     pane: dispatch.pane,
@@ -6841,6 +7222,7 @@ impl Shell {
             enum Outcome {
                 Confirmed,
                 AgyQueued { send_immediately_hint: bool },
+                Hidden,
                 Detached,
                 Failed,
                 Wait,
@@ -6881,6 +7263,9 @@ impl Shell {
                     if this.chat_prompt_view_detached(&origin, cx) {
                         return Outcome::Detached;
                     }
+                    if this.chat_prompt_pane_hidden(&origin, cx) {
+                        return Outcome::Hidden;
+                    }
                     if !transport_current {
                         return Outcome::Failed;
                     }
@@ -6896,6 +7281,13 @@ impl Shell {
                         this.update(cx, |this, cx| {
                             this.confirm_pending_prompt(&task_key, pending_id);
                             cx.notify();
+                        })
+                        .ok();
+                        return;
+                    }
+                    Outcome::Hidden => {
+                        this.update(cx, |this, cx| {
+                            this.mark_pending_prompt_queued(&task_key, pending_id, cx);
                         })
                         .ok();
                         return;
@@ -6966,6 +7358,7 @@ impl Shell {
         self.chat.prompt_tasks.remove(key);
         self.chat.turn_tasks.remove(&(key.clone(), pending_id));
         self.chat.prompt_failed.remove(key);
+        self.chat.prompt_error_messages.remove(key);
         if let Some(entries) = self.chat.pending_prompts.get_mut(key)
             && let Some(entry) = entries.iter_mut().find(|p| p.id == pending_id)
             && entry.status != PendingStatus::Queued
@@ -7277,6 +7670,7 @@ impl Shell {
             if !any_review {
                 self.chat.prompt_review.remove(key);
                 self.chat.prompt_failed.remove(key);
+                self.chat.prompt_error_messages.remove(key);
             }
             self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
             cx.notify();
@@ -7290,7 +7684,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat.prompt_tasks.contains_key(key) {
+        if self.chat.prompt_tasks.contains_key(key)
+            || self.chat_submit_blocked_reason(key, cx).is_some()
+        {
             return;
         }
         let Some((submitted_payload, no_attachments)) =
@@ -7333,6 +7729,7 @@ impl Shell {
                     .rebased_pending_prompts
                     .remove(&(key.clone(), pending_id));
                 self.chat.prompt_failed.remove(key);
+                self.chat.prompt_error_messages.remove(key);
                 self.chat.prompt_review.remove(key);
                 self.chat
                     .logs
@@ -7355,16 +7752,21 @@ impl Shell {
             .live
             .get(&pane)
             .map_or_else(Default::default, |live| live.pane.modes());
-        let krill_app_core::security::PastePlan::Immediate(bytes) =
-            self.plan_terminal_paste(pane, submitted_payload.as_bytes(), modes, cx)
-        else {
-            self.chat.multiline_blocked.insert(key.clone());
-            cx.notify();
-            return;
-        };
-        self.chat.multiline_blocked.remove(key);
         let (origin_epoch, origin_item, opens_terminal, local_slash) =
             self.pending_prompt_meta(key, &submitted_payload, no_attachments, cx);
+        let bytes = if self.will_use_bot_chat_prompt_rpc(key, opens_terminal, local_slash, cx) {
+            submitted_payload.as_bytes().to_vec()
+        } else {
+            let krill_app_core::security::PastePlan::Immediate(bytes) =
+                self.plan_terminal_paste(pane, submitted_payload.as_bytes(), modes, cx)
+            else {
+                self.chat.multiline_blocked.insert(key.clone());
+                cx.notify();
+                return;
+            };
+            bytes
+        };
+        self.chat.multiline_blocked.remove(key);
         if let Some(entries) = self.chat.pending_prompts.get_mut(key)
             && let Some(entry) = entries.iter_mut().find(|p| p.id == pending_id)
         {
@@ -7376,6 +7778,7 @@ impl Shell {
             .insert((key.clone(), pending_id), origin_epoch);
         self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
         self.chat.prompt_failed.remove(key);
+        self.chat.prompt_error_messages.remove(key);
         self.chat.prompt_review.remove(key);
         self.dispatch_pending_chat_prompt(
             PendingDispatch {
@@ -8026,7 +8429,7 @@ impl Shell {
     /// Executes `/clear` end-to-end: resets local chat UI immediately, retires the session's
     /// bound conversation in `krilld` via `chat_clear` (preventing stale polls/hooks from
     /// resurrecting pre-clear messages), and delivers the provider's native clear command to PTY.
-    fn execute_chat_clear(
+    pub(super) fn execute_chat_clear(
         &mut self,
         key: &ChatKey,
         pane: PaneId,
@@ -8050,6 +8453,8 @@ impl Shell {
         self.chat.multiline_blocked.remove(key);
         self.chat.side_chat_mode.remove(key);
         self.chat.editing_queued.remove(key);
+        self.chat.editing_queued_pos.remove(key);
+        self.chat.editing_queued_saved_draft.remove(key);
         self.cancel_auto_continue(key, cx);
         self.mark_auto_continue_resolved_by_user(key, cx);
         self.record_chat_prompt_history(key, "/clear");
@@ -8071,6 +8476,7 @@ impl Shell {
         }
         self.chat.prompt_review.remove(key);
         self.chat.prompt_failed.remove(key);
+        self.chat.prompt_error_messages.remove(key);
         self.chat.pending_prompts.remove(key);
         self.chat.pending_epochs.retain(|(k, _), _| k != key);
         self.chat.rebased_pending_prompts.retain(|(k, _)| k != key);

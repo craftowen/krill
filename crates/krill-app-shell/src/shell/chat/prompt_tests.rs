@@ -1711,6 +1711,456 @@ fn clear_command_translates_to_new_for_codex_and_runs_from_autocomplete_and_quic
     assert_eq!(payloads[1], b"\r");
 }
 
+/// CHAT-2: Switching away to another tab while a chat prompt is in flight must keep
+/// `PendingChatPrompt` alive (transitioning to `Queued` instead of calling `confirm_pending_prompt`
+/// and deleting it), and reconcile cleanly once the transcript item arrives; switching the pane
+/// itself to Terminal view still detaches.
+#[gpui::test]
+fn chat2_hiding_chat_tab_preserves_pending_prompt_while_terminal_switch_detaches(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::layout::Layout;
+
+    let (view, cx, _, sent) = fixture(cx, "chat2-hide-tab-pending", &permission(), "ready");
+    let key = local_key(SESSION);
+
+    cx.update(|window, cx| {
+        view.update(cx, |shell, cx| {
+            let pane = shell.layout.focused().unwrap();
+            // Disable the test shortcut that auto-confirms when `poll_call.is_none()` so the
+            // real hidden-tab vs Terminal-switch delivery watch loop runs.
+            shell.chat.prompt_confirmed = Some(false);
+            shell.on_frame(
+                pane,
+                krill_proto::term_modes::TERM_MODES,
+                &postcard::to_stdvec(&Modes {
+                    flags: Modes::BRACKETED_PASTE,
+                    kitty: 0,
+                })
+                .unwrap(),
+                cx,
+            );
+            let input = shell.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| {
+                state.set_value("keep me across tab switch", window, cx);
+            });
+            shell.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    // Immediately switch to a new tab while the delayed Enter is still in flight.
+    view.update(cx, |shell, cx| {
+        shell.change(true, cx, Layout::new_tab);
+    });
+    cx.executor()
+        .advance_clock(krill_proto::input::PASTE_SUBMIT_DELAY + Duration::from_millis(80));
+    cx.run_until_parked();
+
+    view.read_with(cx, |shell, _| {
+        let pending = shell
+            .chat
+            .pending_prompts
+            .get(&key)
+            .expect("pending prompt must NOT be deleted when tab is temporarily hidden");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].display_text, "keep me across tab switch");
+        assert!(
+            !shell.chat.prompt_review.contains(&key),
+            "hiding a chat tab must not trigger false ReviewRequired"
+        );
+    });
+
+    // When the user transcript item lands on poll, the preserved pending prompt reconciles cleanly.
+    view.update(cx, |shell, _| {
+        shell.chat.prompt_confirmed = None;
+        let (sid, path, next_offset) = shell.chat.logs.get(&key).map_or_else(
+            || ("s-chat2".into(), "/tmp/chat2.jsonl".into(), 120),
+            |l| (l.binding.0.clone(), l.binding.1.clone(), l.offset + 120),
+        );
+        shell.apply_chat_poll_for_host(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: sid,
+                transcript_path: path,
+                next_offset,
+                reset: false,
+                bound: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "keep me across tab switch".into(),
+                    ..Default::default()
+                }],
+            },
+            None,
+        );
+    });
+    view.read_with(cx, |shell, _| {
+        assert!(
+            shell
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_none_or(Vec::is_empty),
+            "preserved pending prompt must reconcile cleanly once transcript echoes it"
+        );
+    });
+
+    // Contrast: switching back to the tab and switching the pane to Terminal view detaches.
+    cx.update(|window, cx| {
+        view.update(cx, |shell, cx| {
+            shell.chat.prompt_confirmed = Some(false);
+            shell.change(true, cx, |l| l.activate(0));
+            let input = shell.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| {
+                state.set_value("detached on terminal switch", window, cx);
+            });
+            shell.submit_chat_prompt(&key, window, cx);
+            let pane = shell.layout.focused().unwrap();
+            shell.set_pane_chat_view(pane, false, cx);
+        });
+    });
+    cx.executor()
+        .advance_clock(krill_proto::input::PASTE_SUBMIT_DELAY + Duration::from_millis(80));
+    cx.run_until_parked();
+    view.read_with(cx, |shell, _| {
+        assert!(
+            shell
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_none_or(Vec::is_empty),
+            "switching the pane to Terminal view must detach the pending prompt"
+        );
+    });
+}
+
+/// DAEMON-2 + CHAT-3: Bound bot chat prompts route through `BotRpcRequest::SendBotChatPrompt`
+/// (never raw PTY keystrokes when RPC is available), surface `SessionRefused`/`Error` cleanly
+/// while restoring the draft, fall back to PTY only for older daemons lacking the RPC, skip RPC
+/// for `/clear`, render dismissible `BotSessionSummary.last_error`, and block submission while
+/// starting (`!is_linked()`) without losing the draft.
+#[gpui::test]
+fn daemon2_and_chat3_bot_chat_prompt_rpc_errors_fallback_and_starting_guard(
+    cx: &mut TestAppContext,
+) {
+    use crate::shell::Live;
+    use krill_proto::bots::{
+        BotConfig, BotId, BotRefusalCode, BotRpcRequest, BotRpcResponse, BotSessionKind,
+        BotSessionRefusal, BotSessionSummary,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let (view, cx, _, sent) = fixture(cx, "daemon2-chat3-bot-rpc", &permission(), "ready");
+    let key = local_key(SESSION);
+    let rpc_prompts: Arc<Mutex<Vec<(String, SessionId, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=ok, 1=refused, 2=unsupported-rpc
+    let rpc_prompts_ref = Arc::clone(&rpc_prompts);
+    let mode_ref = Arc::clone(&mode);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::SendBotChatPrompt {
+            bot_id,
+            session_id,
+            prompt,
+        } => {
+            rpc_prompts_ref.lock().unwrap().push((
+                bot_id.as_str().to_owned(),
+                *session_id,
+                prompt.clone(),
+            ));
+            match mode_ref.load(Ordering::SeqCst) {
+                0 => Ok(BotRpcResponse::Ok),
+                1 => Ok(BotRpcResponse::SessionRefused(Box::new(
+                    BotSessionRefusal {
+                        code: BotRefusalCode::SpawnFailed,
+                        agent: Some("claude".into()),
+                        installed_version: None,
+                        minimum_version: None,
+                        detail: Some("bot session still initializing".into()),
+                    },
+                ))),
+                _ => Ok(BotRpcResponse::Error("bad request".into())),
+            }
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let cfg = BotConfig::new(
+        BotId::new("krill-bot").unwrap(),
+        "Krill Bot",
+        "claude",
+        1_700_000_000_000,
+    )
+    .unwrap();
+    let summary = BotSessionSummary {
+        session_id: SESSION,
+        bot_id: cfg.id.clone(),
+        link_id: None,
+        pid: 5100,
+        live: true,
+        working: false,
+        label: "Home".into(),
+        created_at_ms: 1_700_000_000_001,
+        kind: BotSessionKind::Home,
+        last_error: Some("Claude auth expired".into()),
+    };
+    let row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &[summary])
+        .bots
+        .remove(0);
+
+    // 1. Setup bot session, clear test `send_input` override initially so real RPC routing runs,
+    //    and verify `BotSessionSummary.last_error` renders a dismissible notice.
+    view.update(cx, |shell, cx| {
+        shell.bot_rpc_override = Some(rpc.clone());
+        shell.chat.send_input = None;
+        shell.apply_sidebar_state(0, vec![row], Vec::new(), cx);
+        let pane = shell.layout.focused().unwrap();
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        shell.attach_test(pane, SESSION, ours, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-bot-session-error").is_some(),
+        "BotSessionSummary.last_error must render a visible banner in Chat UI"
+    );
+
+    // 2. Starting guard (CHAT-3):
+    //    (a) When bot startup is in flight (`bot_ui.opening`), submit blocks without clearing draft.
+    //    (b) When no Bot RPC is available and `!live.pane.is_linked()`, submit also blocks without
+    //        clearing draft.
+    cx.update(|window, cx| {
+        view.update(cx, |shell, cx| {
+            let pane = shell.layout.focused().unwrap();
+            let bot_key = (
+                krill_app_core::hosts::HostId::Local,
+                BotId::new("krill-bot").unwrap(),
+            );
+            shell.bot_ui.opening.insert(bot_key.clone());
+            let input = shell.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |s, cx| s.set_value("do not lose me", window, cx));
+            shell.submit_chat_prompt(&key, window, cx);
+            assert_eq!(
+                input.read(cx).value().as_ref(),
+                "do not lose me",
+                "CHAT-3: bot startup in flight must NOT clear or drop composer draft"
+            );
+            assert!(
+                !shell.chat.prompt_failed.contains(&key),
+                "starting guard must not show a false send-failed error"
+            );
+            shell.bot_ui.opening.remove(&bot_key);
+
+            let saved_rpc = shell.bot_rpc_override.take();
+            shell.live.insert(pane, Live::new(Task::ready(())));
+            shell.submit_chat_prompt(&key, window, cx);
+            assert_eq!(
+                input.read(cx).value().as_ref(),
+                "do not lose me",
+                "CHAT-3: unlinked non-RPC session must NOT clear or drop composer draft"
+            );
+            shell.bot_rpc_override = saved_rpc;
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            shell.attach_test(pane, SESSION, ours, cx);
+            let live = shell.live.get_mut(&pane).unwrap();
+            live.sock = Some(theirs);
+            live.target = Some(krill_app_core::hosts::HostTarget::local(
+                krill_proto::daemon::Paths {
+                    socket: "/fake/socket".into(),
+                    holder: "/fake/holder".into(),
+                    krilld: "/fake/krilld".into(),
+                },
+            ));
+        });
+    });
+
+    // 3. Normal bound bot prompt (including multiline with `Modes::default()`, i.e. before
+    //    desktop PTY receives `BRACKETED_PASTE`) routes via `SendBotChatPrompt` RPC without
+    //    tripping `multiline_blocked`.
+    cx.update(|window, cx| {
+        view.update(cx, |shell, cx| {
+            let input = shell.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |s, cx| {
+                s.set_value("hello bot via rpc\nsecond line", window, cx);
+            });
+            shell.submit_chat_prompt(&key, window, cx);
+            assert!(
+                !shell.chat.multiline_blocked.contains(&key),
+                "multiline bot prompt routed via SendBotChatPrompt must bypass upfront PTY multiline_blocked"
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        *rpc_prompts.lock().unwrap(),
+        vec![(
+            "krill-bot".to_owned(),
+            SESSION,
+            "hello bot via rpc\nsecond line".to_owned()
+        )]
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "bound bot prompt delivered via RPC must not double-send raw PTY bytes"
+    );
+
+    // 4. `SessionRefused` surfaces exact error message in `prompt_error_messages` and restores draft.
+    mode.store(1, Ordering::SeqCst);
+    cx.update(|window, cx| {
+        view.update(cx, |shell, cx| {
+            let input = shell.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |s, cx| s.set_value("refused draft", window, cx));
+            shell.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |shell, cx| {
+        assert!(
+            shell
+                .chat
+                .prompt_error_messages
+                .get(&key)
+                .is_some_and(|m| m.contains("bot session still initializing")),
+            "SessionRefused detail must surface in prompt_error_messages, got {:?}",
+            shell.chat.prompt_error_messages.get(&key)
+        );
+        assert!(shell.chat.prompt_failed.contains(&key));
+        assert_eq!(
+            shell.chat.inputs[&key].0.read(cx).value().as_ref(),
+            "refused draft",
+            "failed SendBotChatPrompt must restore the draft cleanly"
+        );
+    });
+
+    // 5. Unsupported daemon RPC falls back cleanly to PTY delivery.
+    mode.store(2, Ordering::SeqCst);
+    let pty_captured = Arc::clone(&sent);
+    cx.update(|window, cx| {
+        view.update(cx, |shell, cx| {
+            shell.chat.send_input = Some(Box::new(move |bytes| {
+                pty_captured.lock().unwrap().push(bytes);
+                true
+            }));
+            let pane = shell.layout.focused().unwrap();
+            let pending_id = 777;
+            shell
+                .chat
+                .pending_prompts
+                .entry(key.clone())
+                .or_default()
+                .push(PendingChatPrompt {
+                    id: pending_id,
+                    origin_item: 0,
+                    submitted_payload: "fallback to pty".into(),
+                    display_text: "fallback to pty".into(),
+                    attachments: Vec::new(),
+                    status: PendingStatus::Sending,
+                    submitted_at_ms: 0,
+                });
+            let dispatch = PendingDispatch {
+                key: key.clone(),
+                pane,
+                session: SESSION,
+                pending_id,
+                submitted_payload: "fallback to pty".into(),
+                bytes: b"fallback to pty".to_vec(),
+                modes: Modes::default(),
+                opens_terminal: false,
+                local_slash: false,
+                steer: false,
+            };
+            shell.start_bot_chat_prompt_rpc(
+                BotId::new("krill-bot").unwrap(),
+                rpc.clone(),
+                dispatch,
+                Some(&*window),
+                cx,
+            );
+        });
+    });
+    cx.executor()
+        .advance_clock(krill_proto::input::PASTE_SUBMIT_DELAY + Duration::from_millis(80));
+    cx.run_until_parked();
+    assert!(
+        !sent.lock().unwrap().is_empty(),
+        "unsupported SendBotChatPrompt error must fall back cleanly to PTY delivery"
+    );
+}
+
+/// CHAT-6: First transcript bind from an empty unbound log with `snap.reset == true` must be
+/// treated as `initial_bind` (no epoch bump, no `ReviewRequired`, pending prompt reconciles).
+#[gpui::test]
+fn chat6_initial_bind_with_reset_true_preserves_pending_epoch_and_reconciles(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, _, _) = fixture(cx, "chat6-initial-bind-reset", &permission(), "ready");
+    let key = local_key(SESSION);
+
+    view.update(cx, |shell, _| {
+        let log = shell.chat.logs.entry(key.clone()).or_default();
+        log.bound = false;
+        log.items.clear();
+        let initial_epoch = log.epoch;
+        let id = 888;
+        shell
+            .chat
+            .pending_prompts
+            .entry(key.clone())
+            .or_default()
+            .push(PendingChatPrompt {
+                id,
+                origin_item: 0,
+                submitted_payload: "first message before bind".into(),
+                display_text: "first message before bind".into(),
+                attachments: Vec::new(),
+                status: PendingStatus::Queued,
+                submitted_at_ms: 0,
+            });
+        shell
+            .chat
+            .pending_epochs
+            .insert((key.clone(), id), initial_epoch);
+
+        // First bound poll arrives with `reset: true` (as krilld emits when binding first transcript).
+        shell.apply_chat_poll_for_host(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: "sid-first".into(),
+                transcript_path: "/tmp/first.jsonl".into(),
+                next_offset: 64,
+                reset: true,
+                bound: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "first message before bind".into(),
+                    ..Default::default()
+                }],
+            },
+            None,
+        );
+        assert_eq!(
+            shell.chat.logs[&key].epoch, initial_epoch,
+            "CHAT-6: initial bind with reset=true on empty unbound log must not bump epoch"
+        );
+        assert!(
+            shell
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_none_or(Vec::is_empty),
+            "pending prompt submitted while unbound must reconcile cleanly on first bind"
+        );
+        assert!(!shell.chat.prompt_review.contains(&key));
+    });
+}
+
 #[gpui::test]
 fn queued_pending_prompt_reconciles_after_transcript_rebind_and_escalates_on_exit(
     cx: &mut TestAppContext,
