@@ -430,6 +430,11 @@ async function testMobtRegressions(){
   capture.value='나';event(capture,'input',{inputType:'insertText'});event(key(root,'shift'),'click');
   capture.value='나\n';event(capture,'input',{inputType:'insertLineBreak'});await flush();
   assert.deepEqual(inputs(socket).slice(-2),['나','\x1b[13;2u'],'MOBT-2: Shift+Enter applies Shift to Enter after flushing held Hangul');
+  // Armed Alt + held Hangul + non-cancelable Enter (bracketed paste ON): flushes Hangul plain, then sends \x1b\r without paste().
+  event(key(root,'alt'),'click');capture.value='다';event(capture,'input',{inputType:'insertText'});
+  capture.value='다\n';event(capture,'input',{inputType:'insertLineBreak'});await flush();
+  assert.deepEqual(inputs(socket).slice(-2),['다','\x1b\r'],'MOBT-2: Alt + held Hangul + non-cancelable Enter (bracketed ON) sends plain Hangul then ESC+CR');
+  assert.equal(key(root,'alt').getAttribute('aria-pressed'),'false');
   // Bracketed paste OFF: non-cancelable insertParagraph sends \r without opening paste-review modal.
   const dock=root.children.at(-1),dockBase=dock.children.length;
   socket.frame(0x2b,Uint8Array.of(0),T.v(0));
@@ -437,11 +442,16 @@ async function testMobtRegressions(){
   capture.value='ls\n';event(capture,'input',{inputType:'insertParagraph'});await flush();
   assert.equal(inputs(socket).at(-1),'\r','MOBT-2: non-cancelable insertParagraph sends \\r');
   assert.equal(dock.children.length,dockBase,'MOBT-2: non-cancelable Enter never opens paste-review modal');
+  // Armed Alt + held Hangul + non-cancelable Enter (bracketed paste OFF): sends plain Hangul then \x1b\r without opening paste-review.
+  event(key(root,'alt'),'click');capture.value='라';event(capture,'input',{inputType:'insertText'});
+  capture.value='라\n';event(capture,'input',{inputType:'insertLineBreak'});await flush();
+  assert.deepEqual(inputs(socket).slice(-2),['라','\x1b\r'],'MOBT-2: Alt + held Hangul + non-cancelable Enter (bracketed OFF) sends plain Hangul then ESC+CR');
+  assert.equal(dock.children.length,dockBase,'MOBT-2: Alt + held Hangul + non-cancelable Enter never opens paste-review');
   // Multi-newline payload still triggers paste review for safety.
   capture.value='a\nb\n';event(capture,'input',{inputType:'insertLineBreak'});await flush();
   assert.equal(dock.children.length,dockBase+1,'MOBT-2: multi-newline text still triggers paste-review');
   event(dock.children.at(-1).children[2],'click');
-  // beforeinput deleteContentBackward honors armed Ctrl and Alt even when capture.value is non-empty.
+  // beforeinput deleteContentBackward honors armed Ctrl and Alt even when capture.value is non-empty (and does not double-consume Alt on held Hangul).
   handle.focus();capture.value='abc';event(capture,'input',{inputType:'insertText'});await flush();
   event(key(root,'ctrl'),'click');
   let bi=event(capture,'beforeinput',{inputType:'deleteContentBackward'});await flush();
@@ -453,6 +463,11 @@ async function testMobtRegressions(){
   bi=event(capture,'beforeinput',{inputType:'deleteContentBackward'});await flush();
   assert.equal(bi.defaultPrevented,true,'MOBT-2: Alt+beforeinput Backspace intercepts non-empty capture');
   assert.equal(inputs(socket).at(-1),'\x1b\x7f','MOBT-2: Alt+Backspace sends \\x1b\\x7f');
+  assert.equal(key(root,'alt').getAttribute('aria-pressed'),'false');
+  event(key(root,'alt'),'click');capture.value='가';event(capture,'input',{inputType:'insertText'});
+  bi=event(capture,'beforeinput',{inputType:'deleteContentBackward'});await flush();
+  assert.equal(bi.defaultPrevented,true,'MOBT-2: Alt + held Hangul + beforeinput Backspace intercepts');
+  assert.deepEqual(inputs(socket).slice(-2),['가','\x1b\x7f'],'MOBT-2: Alt + held Hangul + beforeinput Backspace flushes plain Hangul then sends ESC+DEL');
   assert.equal(key(root,'alt').getAttribute('aria-pressed'),'false');
   handle.unmount();
  }

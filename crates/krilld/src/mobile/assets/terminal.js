@@ -2234,8 +2234,8 @@ globalThis.MkTerminalCodec = (() => {
           this.capture.value.endsWith("\n") &&
           !this.capture.value.slice(0, -1).includes("\n")
         ) {
-          const bytes = this.consumeShift("\r", true);
           this.capture.value = this.capture.value.slice(0, -1);
+          const bytes = this.consumeShift("\r", true);
           this.syncCapture();
           this.guard(() => this.controlInput(bytes));
           return;
@@ -2926,9 +2926,10 @@ globalThis.MkTerminalCodec = (() => {
     }
 
     toggleModifier(name, force) {
-      if (name !== "shift") this.flushHeld();
-      const mods = (this.modifiers ||= {});
-      mods[name] = typeof force === "boolean" ? force : !mods[name];
+      const mods = (this.modifiers ||= {}),
+        next = typeof force === "boolean" ? force : !mods[name];
+      if (name !== "shift" && next) this.flushHeld();
+      mods[name] = next;
       if (name === "shift") this.shiftArmed = mods.shift;
       this.modifierButtons?.[name]?.setAttribute(
         "aria-pressed",
