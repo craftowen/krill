@@ -290,7 +290,7 @@ fn retention_selection_keeps_control_bounds_and_persists_the_default(cx: &mut Te
 }
 
 #[gpui::test]
-fn escape_clears_query_then_closes_drawer_then_emits_close_and_delete_removes_item(
+fn escape_closes_detail_before_clearing_search_then_emits_close_and_delete_removes_item(
     cx: &mut TestAppContext,
 ) {
     let deleted = Arc::new(Mutex::new(Vec::new()));
@@ -316,17 +316,18 @@ fn escape_clears_query_then_closes_drawer_then_emits_close_and_delete_removes_it
         v.query = "계획".into();
         v.select_slug(Some("one".into()), cx);
     });
-    // First Escape clears search query while keeping drawer open.
+    // First Escape leaves full-page detail view while preserving the hidden search query.
     view.update(cx, |v, cx| v.handle_escape(None, cx));
     view.read_with(cx, |v, _| {
-        assert!(v.query.is_empty());
-        assert_eq!(v.selected_slug(), Some("one"));
+        assert_eq!(v.selected_slug(), None);
+        assert_eq!(v.query, "계획");
     });
     assert_eq!(*closed.lock().unwrap(), 0);
 
-    // Second Escape closes detail drawer without closing page.
+    // Second Escape clears search query on the list view without closing the modal.
     view.update(cx, |v, cx| v.handle_escape(None, cx));
     view.read_with(cx, |v, _| {
+        assert!(v.query.is_empty());
         assert_eq!(v.selected_slug(), None);
     });
     assert_eq!(*closed.lock().unwrap(), 0);
@@ -343,7 +344,7 @@ fn escape_clears_query_then_closes_drawer_then_emits_close_and_delete_removes_it
     });
     assert_eq!(deleted.lock().unwrap().as_slice(), &["one"]);
 
-    // Third Escape when drawer is closed emits Close.
+    // Third Escape when detail is closed and search is empty emits Close.
     view.update(cx, |v, cx| v.handle_escape(None, cx));
     assert_eq!(*closed.lock().unwrap(), 1);
 }

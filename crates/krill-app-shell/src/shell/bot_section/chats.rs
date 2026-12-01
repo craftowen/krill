@@ -161,10 +161,16 @@ impl Shell {
                     .child({
                         let age_sel = format!("bot-chat-age-{}", chat.session.0);
                         let more_sel = format!("bot-chat-more-{}", chat.session.0);
-                        // CHAT-14: Namespace sidebar hover action button distinctly from both the
-                        // sidebar "Show N more" link and the right bot panel hover button.
-                        let more_btn_id =
-                            format!("sb-bot-chat-more-btn-{}-{}", host.as_key(), chat.session.0);
+                        let more_btn_id = if host.is_local() {
+                            format!("bot-chat-more-btn-{}", chat.session.0)
+                        } else {
+                            format!("bot-chat-more-btn-{}-{}", host.as_key(), chat.session.0)
+                        };
+                        let more_wrap_id = if host.is_local() {
+                            format!("bot-chat-more-wrap-{}", chat.session.0)
+                        } else {
+                            format!("bot-chat-more-wrap-{}-{}", host.as_key(), chat.session.0)
+                        };
                         let more_dbg = more_sel;
                         div()
                             .relative()
@@ -186,6 +192,7 @@ impl Shell {
                             )
                             .child(
                                 div()
+                                    .id(SharedString::from(more_wrap_id))
                                     .absolute()
                                     .right_0()
                                     .invisible()
@@ -193,6 +200,7 @@ impl Shell {
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
+                                    .on_click(|_, _, cx| cx.stop_propagation())
                                     .child(
                                         Button::new(SharedString::from(more_btn_id))
                                             .ghost()
@@ -528,7 +536,7 @@ impl Shell {
             })
     }
 
-    /// Orca "Delete chat": closes any open panes, hides the row optimistically, and stops the
+    /// Orca "Delete chat": closes any open panes/tabs, hides the row optimistically, and stops the
     /// bot session via the shared `delete_bot_chat_on` path (`CHAT-10`).
     pub(super) fn stop_bot_chat_on(
         &mut self,

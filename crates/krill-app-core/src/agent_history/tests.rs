@@ -815,3 +815,40 @@ fn ime_preedit_escape_does_not_toggle_history_panel(cx: &mut TestAppContext) {
         "IME preedit Escape must not toggle agent history panel"
     );
 }
+
+#[gpui::test]
+fn external_set_query_syncs_existing_input_and_never_reverts_on_focus(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (panel, visual) = cx.add_window_view(|_, _| {
+        let mut p = Panel::new(Arc::new(|_| {
+            Ok(Reply::AgentHistory(Response::Searched(
+                SearchSnapshot::default(),
+            )))
+        }));
+        p.open = true;
+        p
+    });
+    visual.run_until_parked();
+
+    // Input is now mounted with "". Externally updating query (e.g. from jump::Palette) must
+    // sync the InputState text on render and must not revert when the input is focused.
+    visual.update(|_, cx| {
+        panel.update(cx, |p, cx| p.set_query("oauth2", cx));
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let input = panel.read(cx).input.clone().expect("mounted input");
+        assert_eq!(input.read(cx).value().as_ref(), "oauth2");
+        assert_eq!(panel.read(cx).query(), "oauth2");
+        input.update(cx, |s, cx| s.focus(window, cx));
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let p = panel.read(cx);
+        assert_eq!(p.query(), "oauth2");
+        assert_eq!(
+            p.input.as_ref().unwrap().read(cx).value().as_ref(),
+            "oauth2"
+        );
+    });
+}

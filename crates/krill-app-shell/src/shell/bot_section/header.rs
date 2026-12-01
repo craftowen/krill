@@ -516,13 +516,51 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let (input, _) = self.bot_ui.search.as_ref()?;
-        let field = div().px_2().pt_1().pb_1p5().child(
-            Input::new(input).small().cleanable(true).prefix(
-                gpui_component::Icon::new(IconName::Search)
-                    .size(px(14.))
-                    .text_color(p.muted_foreground),
-            ),
-        );
+        let esc_action_input = input.clone();
+        let esc_key_input = input.clone();
+        let field = div()
+            .px_2()
+            .pt_1()
+            .pb_1p5()
+            .capture_action(cx.listener(
+                move |this, _: &gpui_component::input::Escape, window, cx| {
+                    if krill_app_core::jump::entity_input_is_composing(
+                        &esc_action_input,
+                        window,
+                        cx,
+                    ) {
+                        window.prevent_default();
+                        return;
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.toggle_bot_search(window, cx);
+                },
+            ))
+            .on_key_down(
+                cx.listener(move |this, e: &gpui::KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape"
+                        && !e.keystroke.modifiers.modified()
+                        && !window.default_prevented()
+                        && !krill_app_core::jump::entity_input_is_composing(
+                            &esc_key_input,
+                            window,
+                            cx,
+                        )
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.toggle_bot_search(window, cx);
+                    }
+                }),
+            )
+            .child(
+                Input::new(input).small().cleanable(true).prefix(
+                    gpui_component::Icon::new(IconName::Search)
+                        .size(px(14.))
+                        .text_color(p.muted_foreground),
+                ),
+            );
         let query = self.bot_ui.query.trim();
         if query.is_empty() {
             return Some(field);

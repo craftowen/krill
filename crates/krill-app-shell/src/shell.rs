@@ -9541,7 +9541,34 @@ impl Render for Shell {
         self.sync_notifications(window, cx);
         // OWE-903: 라이브러리에서 들어온 온보딩·페어링 모달 요청을 엔티티로 만든다.
         self.open_pending_overlays(window, cx);
+        let pre_bot_dialog_focus = self
+            .bot_ui
+            .dialog_restore_focus
+            .is_none()
+            .then(|| window.focused(cx));
         self.open_pending_bot_dialogs(window, cx);
+        let bot_dialog_open = self.bot_ui.new_bot.is_some()
+            || self.bot_ui.templates.is_some()
+            || self.bot_ui.group_dialog.is_some()
+            || self.bot_ui.delete.is_some()
+            || self.bot_ui.delete_group.is_some();
+        if bot_dialog_open && self.bot_ui.dialog_restore_focus.is_none() {
+            self.bot_ui.dialog_restore_focus = Some(
+                pre_bot_dialog_focus
+                    .flatten()
+                    .unwrap_or_else(|| self.focus.clone()),
+            );
+        } else if !bot_dialog_open && let Some(previous) = self.bot_ui.dialog_restore_focus.take() {
+            let focus_detached = window.focused(cx).is_none()
+                || self
+                    .bot_ui
+                    .delete_focus
+                    .as_ref()
+                    .is_some_and(|h| h.contains_focused(window, cx));
+            if focus_detached {
+                previous.focus(window, cx);
+            }
+        }
         let bot_dialogs = self.bot_dialogs(window, cx);
         let chat_image_viewer = self.render_chat_image_viewer(window, cx);
         // OWE-855: 인앱 설정(SettingsView::render)이 메인 창 제목을 "설정"으로 덮은 뒤,

@@ -1022,6 +1022,7 @@ impl View {
         self.items.selected.clear();
         self.detail_in_flight = None;
         self.detail_loaded_scopes = None;
+        self.connectors.page = None;
         self.connectors.adding = None;
         self.connectors.add_rail = 0;
         clear_input_on_window(&mut self.connectors.add_search, self.window_handle, cx);
@@ -1029,7 +1030,7 @@ impl View {
         self.clear_connector_inputs_on_bot_switch(cx);
         self.clear_tool_inputs_on_bot_switch(cx);
         // Reset per-bot settings pages, inline rename, quick-add drafts, and in-flight extras
-        // so switching bots in the modal never leaks previous-bot state or renames the new bot.
+        // so switching bots never leaks previous-bot state or renames the new bot.
         self.settings.reset_pages();
         self.settings.extras_task = None;
     }
@@ -2101,8 +2102,12 @@ impl View {
                         this.settings.avatar_cache.remove(&bot_id);
                         this.settings.avatar_stamp_cache.remove(&bot_id);
                         this.settings.extras.remove(&bot_id);
+                        this.settings.patch_queue.retain(|p| p.bot_id() != &bot_id);
                         this.look_tasks.remove(&bot_id);
                         this.soul_memory.look_around_running.remove(&bot_id);
+                        this.tools
+                            .mcp_oauth_states
+                            .retain(|(id, _), _| id != &bot_id);
                         if this.selected_bot_id.as_ref() == Some(&bot_id) {
                             // In Mode::Panel a bot page keeps its own bot identity rather than
                             // silently switching the inspector to an unrelated bot.
@@ -2186,6 +2191,10 @@ impl View {
             self.connectors.add_rail = 0;
             clear_input_on_window(&mut self.connectors.add_search, self.window_handle, cx);
             cx.notify();
+            return;
+        }
+        if self.settings.inline_name_editing {
+            self.cancel_inline_name_edit(cx);
             return;
         }
         if let Some(declined) = self.pending_switch_bot.take() {

@@ -49,18 +49,21 @@ M.screens.settings=(root,ctx)=>{
   const refineRow=el('label',undefined,'setting-row'),refineChk=el('input',undefined,'ios-switch');
   refineChk.type='checkbox';refineChk.setAttribute('aria-label',t('AI Refine'));
   refineRow.append(el('span',t('AI Refine')),refineChk);
-  const vocabBlock=el('div',undefined,'voice-vocab-block'),vocabHead=el('p','','setting-label'),vocabAdd=el('form',undefined,'voice-add-row'),vocabIn=el('input'),vocabBtn=button(t('Add'),()=>{},'primary small voice-add-btn'),vocabChips=el('div',undefined,'voice-chips'),vocabEmpty=el('p',t('No learned words yet.'),'muted voice-empty-hint');
+  const vocabBlock=el('div',undefined,'voice-vocab-block'),vocabHead=el('p',t('Learned words ({0})',0),'setting-label'),vocabAdd=el('form',undefined,'voice-add-row'),vocabIn=el('input'),vocabBtn=button(t('Add'),()=>{},'primary small voice-add-btn'),vocabChips=el('div',undefined,'voice-chips'),vocabEmpty=el('p',t('No learned words yet.'),'muted voice-empty-hint');
   vocabIn.placeholder=t('Add word…');vocabIn.setAttribute('aria-label',t('Add word…'));vocabBtn.type='submit';vocabAdd.append(vocabIn,vocabBtn);
   vocabBlock.append(vocabHead,vocabAdd,vocabChips,vocabEmpty);
   voiceBox.append(voiceStatusRow,refineRow,vocabBlock);
   voiceSec.append(voiceTrigger,voiceBox);
 
   const syncVoiceDisclosure=()=>{voiceTrigger.setAttribute('aria-expanded',String(voiceOpen));voiceSec.classList.toggle('is-open',voiceOpen);voiceBox.hidden=!voiceOpen;};
-  let voiceLoaded=false,voiceBusy=false,voiceTargetId=null,voiceGen=0;
+  let voiceLoaded=false,voiceBusy=false,voiceSaving=false,vocabComposing=false,voiceTargetId=null,voiceGen=0;
   const voiceHost=()=>{const hosts=readyHosts();return hosts.find(h=>h.active)||hosts[0]||null;};
   const voiceRpcFor=(h,req)=>{if(!h)return Promise.reject(Error('Reconnect to desktop first'));return h.id&&ctx.rpcForHost?ctx.rpcForHost(h.id,req):ctx.rpc(req);};
   const statusLabels={ready:'Connected',loading:'Loading…',not_running:'Pipito not running',not_installed:'Pipito not installed'};
   const statusDotKind=s=>s==='ready'?'connected':s==='loading'?'working':s==='not_running'||s==='not_installed'?'blocked':'unknown';
+  const syncVoiceControls=()=>{const dis=!lastCfg||voiceSaving||lastSt?.status==='not_installed';refineChk.disabled=dis;vocabIn.disabled=dis;vocabBtn.disabled=dis;for(const x of vocabChips.querySelectorAll?.('.voice-chip-x')||[])x.disabled=dis;};
+  const clearVoiceBody=()=>{refineChk.checked=false;text(vocabHead,t('Learned words ({0})',0));vocabChips.replaceChildren?.();vocabEmpty.hidden=false;syncVoiceControls();};
+  clearVoiceBody();
   const updateVoiceSummary=()=>{
    const stCode=lastSt?.status||'';
    const base=t(statusLabels[stCode]||'Not connected');
@@ -82,13 +85,17 @@ M.screens.settings=(root,ctx)=>{
     for(const w of pinned){const chip=el('span',w,'voice-chip pinned'),rm=button(t('Remove'),()=>saveVoice({remove_pinned:w}),'voice-chip-x');rm.textContent='×';chip.append(rm);vocabChips.append(chip);}
     for(const e of auto.slice(0,12)){const chip=el('span',`${e.word} (${e.count})`,'voice-chip'),rm=button(t('Remove'),()=>saveVoice({ignore_word:e.word}),'voice-chip-x');rm.textContent='×';chip.append(rm);vocabChips.append(chip);}
    }
+   syncVoiceControls();
    updateVoiceSummary();
   };
-  const loadVoice=async(force=false)=>{const h=voiceHost();if(!h)return;const targetId=h.id??null,hk=h.id??'local';if(voiceBusy&&!force&&targetId===voiceTargetId)return;const gen=++voiceGen;voiceBusy=true;voiceTargetId=targetId;voiceReload.disabled=true;const cached=voiceCache.get(hk);if(cached)drawVoice(cached.st,cached.cfg);else{lastSt={status:'loading'};lastCfg=null;text(voiceBadge,t('Loading…'));voiceBadge.dataset.status='loading';voiceDot.className='status-dot working';updateVoiceSummary();}try{const [st,cfg]=await Promise.all([voiceRpcFor(h,{action:'voice.status'}),voiceRpcFor(h,{action:'voice.config_get'})]);if(ctx.signal.aborted||gen!==voiceGen)return;voiceLoaded=true;voiceCache.set(hk,{st,cfg});drawVoice(st,cfg);}catch{if(ctx.signal.aborted||gen!==voiceGen)return;voiceLoaded=true;if(!cached){lastSt={status:''};lastCfg=null;text(voiceBadge,t('Not connected'));voiceBadge.dataset.status='';voiceDot.className='status-dot unknown';updateVoiceSummary();}}finally{if(gen===voiceGen){voiceBusy=false;voiceReload.disabled=false;}}};
-  const saveVoice=async patch=>{const h=voiceHost();if(!h)throw Error('Reconnect to desktop first');const targetId=h.id??null,hk=h.id??'local',gen=voiceGen;const cfg=await voiceRpcFor(h,{action:'voice.config_set',...patch});if(ctx.signal.aborted)return;const prev=voiceCache.get(hk);if(prev)voiceCache.set(hk,{...prev,cfg});if(gen===voiceGen&&(voiceHost()?.id??null)===targetId)drawVoice(null,cfg);};
-  refineChk.addEventListener('change',()=>{const next=refineChk.checked;ctx.act(async()=>{try{await saveVoice({refine_enabled:next});}catch(e){refineChk.checked=!next;throw e;}});},{signal:ctx.signal});
-  vocabAdd.addEventListener('submit',ev=>{ev.preventDefault();const w=vocabIn.value.trim();if(!w)return;ctx.act(async()=>{await saveVoice({add_pinned:w});if(!ctx.signal.aborted&&vocabIn.value.trim()===w)vocabIn.value='';});},{signal:ctx.signal});
-  function ensureVoice(){const h=voiceHost(),ok=!!h;voiceSec.hidden=!ok;if(ok){if(!voiceLoaded||voiceTargetId!==(h.id??null))loadVoice();}else{voiceGen++;voiceBusy=false;voiceLoaded=false;voiceTargetId=null;voiceReload.disabled=false;}}
+  const loadVoice=async(force=false)=>{const h=voiceHost();if(!h)return;const targetId=h.id??null,hk=h.id??'local';if(voiceBusy&&!force&&targetId===voiceTargetId)return;const gen=++voiceGen;voiceBusy=true;voiceTargetId=targetId;voiceReload.disabled=true;const cached=voiceCache.get(hk);if(cached)drawVoice(cached.st,cached.cfg);else{lastSt={status:'loading'};lastCfg=null;text(voiceBadge,t('Loading…'));voiceBadge.dataset.status='loading';voiceDot.className='status-dot working';clearVoiceBody();updateVoiceSummary();}try{const [st,cfg]=await Promise.all([voiceRpcFor(h,{action:'voice.status'}),voiceRpcFor(h,{action:'voice.config_get'})]);if(ctx.signal.aborted||gen!==voiceGen)return;voiceLoaded=true;voiceCache.set(hk,{st,cfg});drawVoice(st,cfg);}catch{if(ctx.signal.aborted||gen!==voiceGen)return;voiceLoaded=true;if(!cached){lastSt={status:''};lastCfg=null;text(voiceBadge,t('Not connected'));voiceBadge.dataset.status='';voiceDot.className='status-dot unknown';clearVoiceBody();updateVoiceSummary();}}finally{if(gen===voiceGen){voiceBusy=false;voiceReload.disabled=false;}}};
+  const saveVoice=async patch=>{if(voiceSaving||!lastCfg||lastSt?.status==='not_installed')return;const h=voiceHost();if(!h)throw Error('Reconnect to desktop first');const targetId=h.id??null,hk=h.id??'local',gen=voiceGen;voiceSaving=true;syncVoiceControls();try{const cfg=await voiceRpcFor(h,{action:'voice.config_set',...patch});if(ctx.signal.aborted)return;const prev=voiceCache.get(hk);if(prev)voiceCache.set(hk,{...prev,cfg});if(gen===voiceGen&&(voiceHost()?.id??null)===targetId)drawVoice(null,cfg);}finally{voiceSaving=false;if(!ctx.signal.aborted)syncVoiceControls();}};
+  refineChk.addEventListener('change',()=>{if(voiceSaving||!lastCfg||lastSt?.status==='not_installed'){refineChk.checked=!!lastCfg?.refine_enabled;return;}const next=refineChk.checked;ctx.act(async()=>{try{await saveVoice({refine_enabled:next});}catch(e){refineChk.checked=!next;throw e;}});},{signal:ctx.signal});
+  vocabIn.addEventListener('compositionstart',()=>{vocabComposing=true;},{signal:ctx.signal});
+  vocabIn.addEventListener('compositionend',()=>{vocabComposing=false;},{signal:ctx.signal});
+  vocabIn.addEventListener('keydown',ev=>{if(ev.key==='Enter'&&(ev.isComposing||vocabComposing||ev.keyCode===229))ev.preventDefault();},{signal:ctx.signal});
+  vocabAdd.addEventListener('submit',ev=>{ev.preventDefault();if(vocabComposing||voiceSaving||!lastCfg||lastSt?.status==='not_installed')return;const w=vocabIn.value.trim();if(!w)return;ctx.act(async()=>{await saveVoice({add_pinned:w});if(!ctx.signal.aborted&&vocabIn.value.trim()===w)vocabIn.value='';});},{signal:ctx.signal});
+  function ensureVoice(){const h=voiceHost(),ok=!!h;voiceSec.hidden=!ok;if(ok){if(!voiceLoaded||voiceTargetId!==(h.id??null))loadVoice();}else{voiceGen++;voiceBusy=false;voiceSaving=false;voiceLoaded=false;voiceTargetId=null;lastSt=null;lastCfg=null;voiceReload.disabled=false;clearVoiceBody();}}
 
   function syncSettings(){const hosts=ctx.getConnections?.()||[];text(deskCount,hosts.length?`${hosts.filter(h=>h.connection?.phase==='ready').length}/${hosts.length}`:'0');deskEmpty.hidden=hosts.length>0;sync(deskCards,hosts.map(hostRow));for(const [id,e] of hostRows)if(!hosts.some(h=>h.id===id)){e.card.remove();hostRows.delete(id);}ensureVoice();}
   syncSettings();updateSettings=syncSettings;list.append(voiceSec);

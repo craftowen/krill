@@ -41,6 +41,9 @@ impl Panel {
             cx.notify();
             return;
         };
+        if self.checks.merge_return_focus.is_none() {
+            self.checks.merge_return_focus = window.focused(cx);
+        }
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         self.checks.pending_merge = Some(Confirmation {
@@ -158,7 +161,8 @@ impl Panel {
             .id("pr-merge-confirmation")
             .debug_selector(|| "pr-merge-confirmation".into())
             .occlude()
-            .track_focus(&confirmation.focus)
+            .role(gpui::Role::Dialog)
+            .aria_label(text::MERGE_CONFIRM_TITLE.get())
             .w(crate::ui::DIALOG_WIDTH)
             .max_w((window.viewport_size().width - crate::ui::SPACE_4 * 2.).max(gpui::px(0.)))
             .max_h((window.viewport_size().height - crate::ui::SPACE_4 * 2.).max(gpui::px(0.)))
@@ -276,7 +280,13 @@ impl Panel {
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_merge(cx))),
                     ),
             );
-        Some(crate::ui::modal_backdrop(window.viewport_size(), card).into_any_element())
+        Some(
+            crate::ui::modal_backdrop(
+                window.viewport_size(),
+                crate::ui::modal_focus_scope(card, &confirmation.focus),
+            )
+            .into_any_element(),
+        )
     }
 }
 

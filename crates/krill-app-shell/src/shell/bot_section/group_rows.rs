@@ -249,6 +249,7 @@ impl Shell {
                                 cx.stop_propagation();
                                 window.prevent_default();
                                 this.bot_ui.renaming_group = None;
+                                this.focus.focus(window, cx);
                                 cx.notify();
                             }
                         }
@@ -1070,6 +1071,8 @@ impl Shell {
             .aria_label(text::GRP_DELETE_TITLE.format(&[("name", &group.name)]))
             .occlude()
             .w(ui::DIALOG_WIDTH)
+            .max_w((window.viewport_size().width - ui::SPACE_4 * 2.).max(px(0.)))
+            .max_h((window.viewport_size().height - ui::SPACE_4 * 2.).max(px(0.)))
             .p_6()
             .rounded(ui::RADIUS_LG)
             .bg(p.popover)

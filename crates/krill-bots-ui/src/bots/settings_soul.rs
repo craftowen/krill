@@ -616,6 +616,7 @@ impl View {
                 let read = input.clone();
                 card = card.child(
                     div()
+                        .id(SharedString::from(format!("bot-memory-edit-row-{i}")))
                         .p(px(10.))
                         .flex()
                         .flex_col()
@@ -1375,5 +1376,82 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn escape_cancels_panel_inline_memory_fact_edit_and_respects_ime(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot = BotConfig::new(
+            BotId::new("bot-esc-mem").unwrap(),
+            "Memo",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let bot_id = bot.id.clone();
+        let bots = vec![bot];
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots.clone())),
+            BotRpcRequest::GetMemory { .. } => Ok(BotRpcResponse::Text(
+                "# Memory\n\n- 2026-11-20 Remember dark mode\n".to_owned(),
+            )),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.simulate_resize(gpui::size(gpui::px(400.), gpui::px(900.)));
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&bot_id, DetailTab::Settings, cx);
+                v.open_settings_page(SettingsPage::Memory, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.start_fact_edit(0, "Remember dark mode", window, cx);
+                let inp = v.soul_memory.fact_edit_input.clone().unwrap();
+                inp.update(cx, |st, cx| {
+                    st.replace_and_mark_text_in_range(None, "한", None, window, cx);
+                });
+                assert!(v.input_is_composing(window, cx));
+            });
+        });
+        vcx.run_until_parked();
+
+        // First Escape during IME composition must only unmark preedit, keeping inline edit open.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(
+                    v.soul_memory.editing_fact.is_some(),
+                    "Escape while IME is composing must keep panel memory fact edit open"
+                );
+                assert!(
+                    !v.input_is_composing(window, cx),
+                    "Escape while IME is composing must clear marked preedit"
+                );
+            });
+        });
+
+        // Second Escape with no active IME composition cancels inline fact editing.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(
+                v.soul_memory.editing_fact.is_none(),
+                "plain Escape must cancel panel memory inline fact edit"
+            );
+        });
     }
 }

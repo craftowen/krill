@@ -30,6 +30,7 @@ pub(super) struct VoicePanel {
     pub(super) capturing_shortcut: bool,
     pub(super) capture_intercept: Option<Subscription>,
     pub(super) word_input: Option<Entity<InputState>>,
+    pub(super) word_input_sub: Option<Subscription>,
     pub(super) load_task: Option<Task<()>>,
     pub(super) save_task: Option<Task<()>>,
 }
@@ -262,15 +263,32 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let p = ui::palette(cx);
-        let word_input = self
-            .voice
-            .word_input
-            .get_or_insert_with(|| {
-                cx.new(|cx| {
-                    InputState::new(window, cx).placeholder(text::VOICE_ADD_WORD_PLACEHOLDER.get())
-                })
-            })
-            .clone();
+        let word_input = if let Some(input) = self.voice.word_input.clone() {
+            input
+        } else {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(text::VOICE_ADD_WORD_PLACEHOLDER.get())
+            });
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                |this, input, event: &gpui_component::input::InputEvent, window, cx| {
+                    if matches!(
+                        event,
+                        gpui_component::input::InputEvent::PressEnter {
+                            secondary: false,
+                            shift: false,
+                        }
+                    ) && !crate::jump::entity_input_is_composing(input, window, cx)
+                    {
+                        this.submit_voice_vocab_word(window, cx);
+                    }
+                },
+            );
+            self.voice.word_input = Some(input.clone());
+            self.voice.word_input_sub = Some(sub);
+            input
+        };
         crate::i18n::sync_input_placeholder(
             &word_input,
             text::VOICE_ADD_WORD_PLACEHOLDER.get(),
@@ -791,6 +809,98 @@ mod tests {
                 v.voice.word_input.as_ref().unwrap().read(cx).value(),
                 "",
                 "successful vocab save must clear word_input"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn voice_vocab_word_input_submits_on_enter_and_ignores_ime_preedit(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        cx.update(gpui_component::init);
+        let added = Arc::new(Mutex::new(Vec::<String>::new()));
+        let added_bg = Arc::clone(&added);
+        let call: crate::voice::VoiceCall = Arc::new(move |req| match req {
+            VoiceRequest::Status => Ok(VoiceReply::Status(VoiceStatusInfo {
+                available: true,
+                status: VoiceConnectionStatus::Ready,
+                app_version: Some("1.5.0".to_owned()),
+                engine_ready: true,
+                engine_error: None,
+                refine_available: true,
+                refine_enabled: false,
+                vocab_count: 0,
+            })),
+            VoiceRequest::ConfigGet => Ok(VoiceReply::Config(VoiceConfig::default())),
+            VoiceRequest::ConfigSet(patch) => {
+                let mut pinned = added_bg.lock().unwrap();
+                if let Some(word) = &patch.add_pinned {
+                    pinned.push(word.clone());
+                }
+                Ok(VoiceReply::Config(VoiceConfig {
+                    pinned_vocab: pinned.clone(),
+                    ..VoiceConfig::default()
+                }))
+            }
+            _ => Ok(VoiceReply::Warmed { ok: true }),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            let mut v = SettingsView::new(cx);
+            v.set_voice_call_for_test(call);
+            v.set_tab(AdminTab::Voice, cx);
+            v
+        });
+        vcx.run_until_parked();
+
+        // Enter during IME preedit must not submit.
+        vcx.update(|window, cx| {
+            let input = view
+                .read(cx)
+                .voice
+                .word_input
+                .clone()
+                .expect("word_input mounted");
+            input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.replace_and_mark_text_in_range(None, "크", None, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(
+            added.lock().unwrap().is_empty(),
+            "Enter during IME preedit must not add vocabulary word"
+        );
+
+        // Once committed, pressing Enter submits and clears the input.
+        vcx.update(|window, cx| {
+            let input = view
+                .read(cx)
+                .voice
+                .word_input
+                .clone()
+                .expect("word_input mounted");
+            input.update(cx, |s, cx| {
+                s.unmark_text(window, cx);
+                s.set_value("KrillTerm", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(added.lock().unwrap().as_slice(), &["KrillTerm"]);
+        vcx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx)
+                    .voice
+                    .word_input
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .value(),
+                ""
             );
         });
     }

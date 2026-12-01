@@ -1491,18 +1491,27 @@ impl Shell {
                                     )
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!(
+                                                "bot-panel-chat-more-wrap-{}-{}",
+                                                bot.host.as_key(),
+                                                session.0
+                                            )))
                                             .absolute()
                                             .right_0()
                                             .invisible()
                                             .group_hover(group.clone(), gpui::Styled::visible)
+                                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(|_, _, cx| cx.stop_propagation())
                                             .child(
                                                 Button::new(SharedString::from(format!(
-                                                    "bp-bot-chat-more-{}-{}",
+                                                    "bot-panel-chat-more-{}-{}",
                                                     bot.host.as_key(),
                                                     session.0
                                                 )))
                                                 .debug_selector(move || {
-                                                    format!("bp-bot-chat-more-{}", session.0)
+                                                    format!("bot-panel-chat-more-{}", session.0)
                                                 })
                                                 .ghost()
                                                 .xsmall()
@@ -2091,6 +2100,9 @@ impl Shell {
         session_id: krill_proto::SessionId,
         cx: &mut Context<Self>,
     ) {
+        if self.bot_rpc_on(host).is_none() {
+            return;
+        }
         self.bot_ui
             .panel
             .deleted_chats

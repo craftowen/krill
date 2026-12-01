@@ -679,6 +679,7 @@ impl Shell {
                                     cx.stop_propagation();
                                     window.prevent_default();
                                     this.bot_ui.renaming = None;
+                                    this.focus.focus(window, cx);
                                     cx.notify();
                                 }
                             }

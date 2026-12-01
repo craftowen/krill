@@ -89,16 +89,21 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let p = crate::ui::palette(cx);
-        let input = self
-            .feedback_input
-            .get_or_insert_with(|| {
-                cx.new(|cx| {
-                    TextareaState::new(window, cx)
-                        .auto_grow(6, 14)
-                        .placeholder(text::FEEDBACK_PLACEHOLDER.get())
-                })
-            })
-            .clone();
+        let input = if let Some(input) = self.feedback_input.clone() {
+            if self.feedback_input_sub.is_none() {
+                self.feedback_input_sub = Some(cx.observe(&input, |_, _, cx| cx.notify()));
+            }
+            input
+        } else {
+            let input = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(6, 14)
+                    .placeholder(text::FEEDBACK_PLACEHOLDER.get())
+            });
+            self.feedback_input_sub = Some(cx.observe(&input, |_, _, cx| cx.notify()));
+            self.feedback_input = Some(input.clone());
+            input
+        };
         crate::i18n::sync_textarea_placeholder(
             &input,
             text::FEEDBACK_PLACEHOLDER.get(),
@@ -163,6 +168,7 @@ impl SettingsView {
                 this.feedback_status = Some(if result.is_ok() {
                     // 보낸 글은 지운다. 다음에 그릴 때 빈 입력을 새로 만든다.
                     this.feedback_input = None;
+                    this.feedback_input_sub = None;
                     Status::Sent
                 } else {
                     Status::Failed
@@ -200,5 +206,62 @@ mod tests {
         assert_eq!(object["message"], "@hi \"q\"");
         assert_eq!(object["release"], krill_proto::release_version());
         assert!(["macos", "windows", "linux"].contains(&object["os"].as_str().unwrap()));
+    }
+
+    #[gpui::test]
+    fn feedback_send_enables_when_typing_inside_child_settings_view(cx: &mut gpui::TestAppContext) {
+        struct Host(gpui::Entity<SettingsView>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+        cx.update(gpui_component::init);
+        let (host, vcx) = cx.add_window_view(|_, cx| {
+            let view = cx.new(|cx| {
+                let mut v = SettingsView::new(cx);
+                v.set_tab(super::super::AdminTab::Feedback, cx);
+                v
+            });
+            Host(view)
+        });
+        let view = vcx.update(|_, cx| host.read(cx).0.clone());
+        vcx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+        vcx.run_until_parked();
+
+        // Clicking Send while empty must remain disabled and do nothing.
+        let send = vcx
+            .debug_bounds("admin-feedback-send")
+            .expect("missing admin-feedback-send");
+        vcx.simulate_click(send.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| assert_eq!(v.feedback_status, None));
+
+        // Focus textarea and type directly without touching SettingsView — observer must notify
+        // SettingsView so Send enables immediately.
+        vcx.update(|window, cx| {
+            let input = view
+                .read(cx)
+                .feedback_input
+                .clone()
+                .expect("feedback_input");
+            input.update(cx, |s, cx| s.focus(window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("키보드 입력이 전송 버튼을 켜야 합니다");
+        vcx.run_until_parked();
+
+        let send = vcx
+            .debug_bounds("admin-feedback-send")
+            .expect("missing admin-feedback-send");
+        vcx.simulate_click(send.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(
+                v.feedback_status,
+                Some(Status::Failed),
+                "typing into feedback textarea inside a child SettingsView must enable Send"
+            );
+        });
     }
 }

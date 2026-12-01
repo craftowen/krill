@@ -426,9 +426,8 @@ impl SettingsView {
             .debug_selector(|| "admin-schedule-modal".into())
             .occlude()
             .on_click(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.close_schedule_modal(cx);
-                window.focus(&this.focus, cx);
                 cx.stop_propagation();
             }))
             .role(gpui::Role::Dialog)
@@ -469,9 +468,8 @@ impl SettingsView {
                     .child(
                         layout::ghost("admin-schedule-modal-cancel", text::SCHEDULE_CANCEL.get())
                             .debug_selector(|| "admin-schedule-modal-cancel".into())
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_schedule_modal(cx);
-                                window.focus(&this.focus, cx);
                             })),
                     )
                     .child(
@@ -483,6 +481,9 @@ impl SettingsView {
                             })),
                     ),
             );
-        Some(ui::modal_backdrop(window.viewport_size(), dialog))
+        Some(ui::modal_backdrop(
+            window.viewport_size(),
+            ui::modal_focus_scope(dialog, &self.modal_focus),
+        ))
     }
 }

@@ -515,6 +515,9 @@ pub fn notify_bell(id: SessionId, label: &str, cx: &mut App) {
         },
         cx,
     );
+    if should_play_sound(&cfg, 1) {
+        play_notification_sound(cx);
+    }
 }
 
 /// 유휴 잠자기 방지를 요청 중인지 돌려준다. OS 적용·해제는 전용 작업자가 순서대로 처리한다.

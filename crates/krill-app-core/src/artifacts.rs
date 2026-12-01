@@ -608,12 +608,14 @@ impl View {
             cx.notify();
             return;
         }
-        if !self.query.is_empty() {
-            self.clear_search(window, cx);
-            return;
-        }
+        // Detail view replaces the list and hides the search bar, so Escape must leave detail first
+        // while keeping the user's search filter intact.
         if self.selected_slug.is_some() {
             self.select_slug(None, cx);
+            return;
+        }
+        if !self.query.is_empty() {
+            self.clear_search(window, cx);
             return;
         }
         cx.emit(Close);

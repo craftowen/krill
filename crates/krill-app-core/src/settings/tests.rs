@@ -12690,3 +12690,241 @@ fn resume_work_on_restart_defaults_off_and_roundtrips() {
     let from_json: Settings = serde_json::from_str(r#"{"resume_work_on_restart":true}"#).unwrap();
     assert!(from_json.resume_work_on_restart);
 }
+
+#[gpui::test]
+fn shortcut_conflict_overwrite_displaces_default_and_recording_restores_focus(
+    cx: &mut TestAppContext,
+) {
+    let d = dir("shortcut-conflict-displace-focus");
+    init(cx, &d);
+
+    // 1. Rebinding a global action (ZoomIn) onto a narrower-context default key (Probe on cmd-j
+    //    in Shell context) must displace the default binding so Probe neither shows a stale keycap
+    //    nor shadows ZoomIn, and resetting ZoomIn restores Probe's default.
+    cx.update(|cx| {
+        let mut all = own_bindings();
+        all.extend(defaults());
+        let keys = Keys::parse("[bindings]\n\"cmd-j\" = \"settings::ZoomIn\"\n").unwrap();
+        let b = bindings(all, &keys, cx).unwrap();
+        let typed = [Keystroke::parse("cmd-j").unwrap()];
+        let on_cmd_j: Vec<_> = b
+            .iter()
+            .filter(|binding| binding.match_keystrokes(&typed) == Some(false))
+            .map(|binding| binding.action().name())
+            .collect();
+        assert_eq!(
+            on_cmd_j,
+            [ZoomIn.name()],
+            "user binding must displace conflicting narrower-context default binding"
+        );
+    });
+
+    // 2. Recording cancel (Escape), invalid modifier error, non-conflict save, conflict cancel
+    //    button, and conflict save button must all restore the pre-recording focus handle.
+    let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+    vcx.simulate_resize(size(px(1400.), px(3000.)));
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.set_tab(AdminTab::Shortcuts, cx)));
+    vcx.run_until_parked();
+
+    let focus_search = |vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let input = v.shortcut_search_input(window, cx);
+                input.update(cx, |s, cx| s.focus(window, cx));
+            });
+        });
+        vcx.run_until_parked();
+    };
+    let search_is_focused = |vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let input = v.shortcut_search_input(window, cx);
+                input.read(cx).focus_handle(cx).is_focused(window)
+            })
+        })
+    };
+    let click = |vcx: &mut gpui::VisualTestContext, selector: &'static str| {
+        let b = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        vcx.simulate_click(b.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+    };
+
+    // Escape cancels recording and restores focus.
+    focus_search(vcx);
+    assert!(search_is_focused(vcx));
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_recording("settings::ZoomIn", Some("cmd-=".into()), window, cx);
+        });
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(search_is_focused(vcx), "Escape must restore prior focus");
+
+    // Unmodified key error restores focus.
+    focus_search(vcx);
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_recording("settings::ZoomIn", Some("cmd-=".into()), window, cx);
+        });
+    });
+    vcx.simulate_keystrokes("a");
+    vcx.run_until_parked();
+    assert!(
+        search_is_focused(vcx),
+        "needs_modifier error must restore prior focus"
+    );
+
+    // Non-conflict save restores focus.
+    focus_search(vcx);
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_recording("settings::ZoomIn", Some("cmd-=".into()), window, cx);
+        });
+    });
+    vcx.simulate_keystrokes("cmd-y");
+    vcx.run_until_parked();
+    assert!(
+        search_is_focused(vcx),
+        "non-conflict shortcut save must restore prior focus"
+    );
+
+    // Conflict cancel button restores focus.
+    focus_search(vcx);
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_recording("settings::ZoomIn", Some("cmd-y".into()), window, cx);
+        });
+    });
+    vcx.simulate_keystrokes("cmd-0");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sc-conflict").is_some());
+    click(vcx, "sc-conflict-cancel");
+    assert!(
+        search_is_focused(vcx),
+        "sc-conflict-cancel button must restore prior focus"
+    );
+
+    // Conflict save button displaces ZoomReset's cmd-0 binding and restores focus.
+    focus_search(vcx);
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_recording("settings::ZoomIn", Some("cmd-y".into()), window, cx);
+        });
+    });
+    vcx.simulate_keystrokes("cmd-0");
+    vcx.run_until_parked();
+    click(vcx, "sc-conflict-save");
+    assert!(
+        search_is_focused(vcx),
+        "sc-conflict-save button must restore prior focus"
+    );
+    vcx.update(|_, cx| {
+        let typed = [Keystroke::parse("cmd-0").unwrap()];
+        let all: Vec<_> = cx
+            .all_bindings_for_input(&typed)
+            .into_iter()
+            .map(|b| b.action().name())
+            .collect();
+        assert_eq!(
+            all,
+            [ZoomIn.name()],
+            "displaced ZoomReset default must not remain bound on cmd-0"
+        );
+    });
+
+    fs::remove_dir_all(d).ok();
+}
+
+#[gpui::test]
+fn schedule_editor_modal_traps_tab_prioritizes_escape_and_restores_focus(cx: &mut TestAppContext) {
+    let d = dir("schedule-modal-focus-trap");
+    init(cx, &d);
+    let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    vcx.run_until_parked();
+
+    // Focus the global settings search box before opening the schedule modal so we can verify
+    // Tab stays inside the modal and Escape / Cancel restores focus back to that exact control.
+    let prior_focus = vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let input = v.search_input(window, cx);
+            input.update(cx, |s, cx| s.focus(window, cx));
+            input.read(cx).focus_handle(cx)
+        })
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| assert!(prior_focus.is_focused(window)));
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.workspace_trust_confirm_pending = true;
+            v.open_schedule_modal(None, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // Cycle Tab many times — focus must never escape modal_focus back to the background settings UI.
+    for _ in 0..25 {
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let modal_scope = view.read(cx).modal_focus.clone();
+            assert!(
+                modal_scope.contains_focused(window, cx),
+                "Tab must stay trapped inside schedule editor modal_focus_scope"
+            );
+            assert!(
+                !prior_focus.is_focused(window),
+                "Tab must not escape schedule modal onto background settings search"
+            );
+        });
+    }
+
+    // Pressing Escape while focus is on a non-input modal button (via on_key_down) must close the
+    // foreground schedule modal first (not clear background workspace_trust_confirm_pending) and
+    // restore prior_focus.
+    vcx.update(|window, cx| {
+        let modal_scope = view.read(cx).modal_focus.clone();
+        window.focus(&modal_scope, cx);
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let v = view.read(cx);
+        assert!(
+            v.schedule_modal.is_none(),
+            "Escape must close schedule modal"
+        );
+        assert!(
+            v.workspace_trust_confirm_pending,
+            "foreground schedule modal must take Escape precedence over background inline states"
+        );
+        assert!(
+            prior_focus.is_focused(window),
+            "closing schedule modal must restore modal_return_focus"
+        );
+    });
+
+    // Clicking Cancel also restores prior_focus instead of hardcoding self.focus.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.open_schedule_modal(None, window, cx));
+    });
+    vcx.run_until_parked();
+    let cancel = vcx
+        .debug_bounds("admin-schedule-modal-cancel")
+        .expect("missing admin-schedule-modal-cancel");
+    vcx.simulate_click(cancel.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert!(view.read(cx).schedule_modal.is_none());
+        assert!(
+            prior_focus.is_focused(window),
+            "Cancel button must restore modal_return_focus"
+        );
+    });
+
+    fs::remove_dir_all(d).ok();
+}

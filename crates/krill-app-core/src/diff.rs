@@ -2380,6 +2380,11 @@ impl Render for Panel {
         {
             self.renders += 1;
         }
+        if !self.checks.has_pending_merge()
+            && let Some(focus) = self.checks.merge_return_focus.take()
+        {
+            window.focus(&focus, cx);
+        }
         let p = crate::ui::palette(cx);
         let top_bar = self.render_top_bar(cx);
 

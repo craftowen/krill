@@ -165,6 +165,7 @@ impl ChecksEmptyState {
 pub(super) struct State {
     pub branch_override: Option<String>,
     pending_merge: Option<merge::Confirmation>,
+    pub(super) merge_return_focus: Option<gpui::FocusHandle>,
     pub merging: bool,
     merge_task: Option<Task<()>>,
     pub action_error: Option<String>,
@@ -188,8 +189,10 @@ impl State {
         // Changing repositories cannot cancel an already running synchronous mutation.
         let merge_task = self.merge_task.take();
         let merging = self.merging;
+        let merge_return_focus = self.merge_return_focus.take();
         *self = Self {
             branch_override,
+            merge_return_focus,
             generation,
             merge_task,
             merging,
@@ -200,6 +203,10 @@ impl State {
 
     pub fn selected_total(&self) -> usize {
         self.selected_checks.len() + self.selected_comments.len()
+    }
+
+    pub fn has_pending_merge(&self) -> bool {
+        self.pending_merge.is_some()
     }
 }
 

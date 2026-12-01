@@ -4604,6 +4604,364 @@ fn modified_enter_does_not_submit_inline_rename_or_bot_dialogs(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn delete_selected_bot_resets_per_bot_secrets_drafts_subpages_and_busy_flags(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let bot_a = sample_bot("del-alpha", "Alpha");
+    let bot_b = sample_bot("del-beta", "Beta");
+    let item_a = sample_item("del-alpha", "item-a", 1, BotItemStatus::NeedsYou);
+    let item_b = sample_item("del-beta", "item-b", 2, BotItemStatus::Planned);
+    let state = Arc::new(Mutex::new(MockState {
+        bots: vec![bot_a.clone(), bot_b.clone()],
+        items: vec![item_a, item_b],
+        soul: "Shared soul".to_owned(),
+        memory: "Shared memory".to_owned(),
+        ..MockState::default()
+    }));
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+    vcx.run_until_parked();
+
+    // Populate Bot A's secrets, unsaved soul draft, settings/connectors subpages, and busy flags.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.confirm_select_bot(bot_a.id.clone(), cx);
+            v.set_detail_tab(DetailTab::Connectors, cx);
+            v.ensure_connector_inputs(&bot_a, window, cx);
+            if let Some(tok) = v.connectors.slack_bot_token.clone() {
+                tok.update(cx, |st, cx| {
+                    st.set_value("xoxb-secret-alpha".to_owned(), window, cx);
+                });
+            }
+            v.connectors.page = Some(ExternalSource::Slack);
+            v.settings.page = super::settings_root::SettingsPage::Memory;
+            v.ensure_soul_memory_inputs(&bot_a, window, cx);
+            if let Some(soul) = v.soul_memory.soul_input.clone() {
+                soul.update(cx, |st, cx| {
+                    st.set_value("Unsaved alpha soul draft".to_owned(), window, cx);
+                });
+            }
+            v.soul_memory.busy = true;
+            v.connectors.busy = true;
+            v.tools.busy = true;
+            v.soul_memory.look_around_running.insert(bot_a.id.clone());
+            v.tools.mcp_oauth_states.insert(
+                (bot_a.id.clone(), "github".to_owned()),
+                BotMcpOAuthState {
+                    bot_id: bot_a.id.clone(),
+                    tool_id: "github".to_owned(),
+                    status: "connected".to_owned(),
+                    auth_url: None,
+                    error: None,
+                    updated_at_ms: 1_700_000_000_000,
+                },
+            );
+            v.delete_bot(bot_a.id.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.selected_bot_id, Some(bot_b.id.clone()));
+        assert_eq!(v.settings.page, super::settings_root::SettingsPage::Root);
+        assert!(v.connectors.page.is_none());
+        assert!(!v.soul_memory.busy);
+        assert!(!v.connectors.busy);
+        assert!(!v.tools.busy);
+        assert!(!v.soul_memory.look_around_running.contains(&bot_a.id));
+        assert!(
+            v.tools
+                .mcp_oauth_states
+                .keys()
+                .all(|(bid, _)| bid != &bot_a.id),
+            "deleted bot OAuth state must be purged"
+        );
+        if let Some(tok) = &v.connectors.slack_bot_token {
+            assert!(
+                tok.read(cx).value().is_empty(),
+                "deleted bot secret token input must be cleared before showing next bot"
+            );
+        }
+        assert!(
+            v.items.items.iter().all(|i| i.owner_bot_id == bot_b.id),
+            "deleted bot items must not leak into next selected bot"
+        );
+    });
+}
+
+#[gpui::test]
+fn modal_escape_cancels_inline_fact_edit_and_stale_confirm_before_closing(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let bot = sample_bot("esc-bot", "Esc Bot");
+    let state = Arc::new(Mutex::new(MockState {
+        bots: vec![bot.clone()],
+        memory: "# Memory\n\n- 2026-11-20 Fact one\n".to_owned(),
+        ..MockState::default()
+    }));
+    let rpc = make_mock_rpc(state);
+    let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closed_c = Arc::clone(&closed);
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, _: &Close, _| {
+            closed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+    });
+    vcx.run_until_parked();
+
+    // 1. Stale confirmation dialog is dismissed by handle_escape before emitting Close.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.items.stale_confirm = Some(());
+            v.handle_escape(cx);
+            assert!(v.items.stale_confirm.is_none());
+        });
+    });
+    assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. Inline rename is dismissed by handle_escape before emitting Close.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_inline_name_edit(&bot, window, cx);
+            assert!(v.settings.inline_name_editing);
+            v.handle_escape(cx);
+            assert!(!v.settings.inline_name_editing);
+        });
+    });
+    assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 3. Inline memory fact editing is dismissed by handle_escape before emitting Close.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.soul_memory.editing_fact = Some((0, "Fact one".to_owned()));
+            v.handle_escape(cx);
+            assert!(v.soul_memory.editing_fact.is_none());
+        });
+    });
+    assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 4. With all sub-states cleared, Escape emits Close.
+    vcx.update(|_, cx| {
+        view.update(cx, View::handle_escape);
+    });
+    assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let bot = sample_bot("chat-pref", "ChatBot");
+    let linked_session = BotSessionSummary {
+        session_id: SessionId(101),
+        bot_id: bot.id.clone(),
+        link_id: Some("slack:C123:1700.01".to_owned()),
+        pid: 1111,
+        live: true,
+        working: false,
+        label: "Slack Thread".to_owned(),
+        created_at_ms: 1_700_000_001_000,
+        kind: krill_proto::bots::BotSessionKind::External,
+        last_error: None,
+    };
+    let older_home_session = BotSessionSummary {
+        session_id: SessionId(202),
+        bot_id: bot.id.clone(),
+        link_id: None,
+        pid: 2222,
+        live: true,
+        working: false,
+        label: "Older Home Chat".to_owned(),
+        created_at_ms: 1_700_000_002_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
+    };
+    let newest_home_session = BotSessionSummary {
+        session_id: SessionId(303),
+        bot_id: bot.id.clone(),
+        link_id: None,
+        pid: 3333,
+        live: true,
+        working: false,
+        label: "Newest Home Chat".to_owned(),
+        created_at_ms: 1_700_000_005_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
+    };
+    let state = Arc::new(Mutex::new(MockState {
+        bots: vec![bot.clone()],
+        // Place linked session BEFORE home chats so a naive `.find()` would pick SessionId(101).
+        sessions: vec![linked_session, older_home_session, newest_home_session],
+        ..MockState::default()
+    }));
+    let rpc = make_mock_rpc(state);
+    let opened = Arc::new(Mutex::new(Vec::<SessionId>::new()));
+    let opened_c = Arc::clone(&opened);
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &OpenSession, _| {
+            opened_c.lock().unwrap().push(ev.session_id);
+        })
+        .detach();
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.start_bot_chat(bot.id.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    assert_eq!(
+        opened.lock().unwrap().as_slice(),
+        &[SessionId(303)],
+        "start_bot_chat must open the newest live Home Chat (link_id: None) rather than an earlier linked thread"
+    );
+}
+
+#[gpui::test]
+fn swr_caches_stay_in_sync_after_suggestion_dismiss_look_around_and_connector_updates(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let bot_a = sample_bot("swr-a", "Alpha");
+    let bot_b = sample_bot("swr-b", "Beta");
+    let sug_a = BotSuggestion {
+        id: "sug-a-1".to_owned(),
+        bot_id: bot_a.id.clone(),
+        title: "Investigate flaky test".to_owned(),
+        why: "CI failed twice".to_owned(),
+        ask: "Check test".to_owned(),
+        source: None,
+        link: None,
+        created_at_ms: 1_700_000_000_000,
+        dismissed: false,
+    };
+    let req_a = BotAccessRequest {
+        token: "tok-a-1".to_owned(),
+        bot_id: bot_a.id.clone(),
+        source: ExternalSource::Slack,
+        sender_id: "U1".to_owned(),
+        sender_name: "Alice".to_owned(),
+        channel_id: "C1".to_owned(),
+        status: BotAccessRequestStatus::Pending,
+        created_at: 1_700_000_000_000,
+        decided_at: None,
+    };
+    let status_a = BotConnectorStatus {
+        bot_id: bot_a.id.clone(),
+        source: ExternalSource::Slack,
+        enabled: true,
+        connected: true,
+        state: ConnectorHealthState::Connected,
+        account_label: Some("@alpha".to_owned()),
+        last_sync_ms: Some(1_700_000_000_000),
+        last_error: None,
+        error_category: None,
+    };
+    let state = Arc::new(Mutex::new(MockState {
+        bots: vec![bot_a.clone(), bot_b.clone()],
+        suggestions: vec![sug_a.clone()],
+        access_requests: vec![req_a],
+        statuses: vec![status_a],
+        ..MockState::default()
+    }));
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.run_until_parked();
+
+    // Load Bot A Home & Connectors so caches populate.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&bot_a.id, DetailTab::Items, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_detail_tab(DetailTab::Connectors, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // Dismiss suggestion and approve access request on Bot A.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.dismiss_suggestion(bot_a.id.clone(), "sug-a-1".to_owned(), cx);
+            v.decide_access_request("tok-a-1".to_owned(), true, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // Switch to Bot B and immediately back to Bot A (BEFORE background refresh settles):
+    // hydrated SWR caches must already reflect the dismissed suggestion & approved request.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&bot_b.id, DetailTab::Items, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.confirm_select_bot(bot_a.id.clone(), cx);
+            assert!(
+                v.soul_memory.suggestions.is_empty(),
+                "dismissed suggestion must not flash back from stale suggestions_cache"
+            );
+            assert!(
+                v.connectors
+                    .bot_access_requests
+                    .iter()
+                    .all(|r| r.status != BotAccessRequestStatus::Pending),
+                "decided access request must not flash back as Pending from stale cache"
+            );
+        });
+    });
+    vcx.run_until_parked();
+
+    // Now add a fresh suggestion in MockState and trigger RunLookAround on Bot A,
+    // then immediately check that suggestions_cache updated too.
+    let fresh_sug = BotSuggestion {
+        id: "sug-a-2".to_owned(),
+        ..sug_a
+    };
+    state.lock().unwrap().suggestions = vec![fresh_sug];
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.run_look_around(bot_a.id.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let cached = v
+            .soul_memory
+            .suggestions_cache
+            .get(&bot_a.id)
+            .expect("suggestions_cache should contain Bot A after run_look_around");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].id, "sug-a-2");
+    });
+}
+
+#[gpui::test]
 fn bots_1_reconcile_runtime_and_block_uninstalled_submit(cx: &mut TestAppContext) {
     use super::new_bot::{HostChoice, NewBot};
     use crate::hosts::HostId;
