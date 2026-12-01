@@ -1434,3 +1434,331 @@ fn daemon4_remember_resumed_and_fallback_binding_preserve_history_and_switch_inv
 
     fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn agy_swarm_worker_and_subagent_preinvocation_never_hijacks_parent_or_poisons_cleared() {
+    let dir = std::env::temp_dir().join(format!(
+        "krill-agy-swarm-guard-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let agy_root = dir.join("antigravity-cli");
+    fs::create_dir_all(agy_root.join("presence")).unwrap();
+
+    let make_transcript = |conv_id: &str, lines: &[&str]| {
+        let p = agy_root
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, format!("{}\n", lines.join("\n"))).unwrap();
+        p
+    };
+
+    let parent_tp = make_transcript(
+        "conv-parent",
+        &[r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hello"}"#],
+    );
+    fs::write(agy_root.join("presence/conv-parent.lock"), b"").unwrap();
+    let worker_tp = make_transcript(
+        "conv-worker-1",
+        &[
+            r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>swarm brief</SYSTEM_MESSAGE>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":""}"#,
+        ],
+    );
+    let session_start_user_tp = make_transcript(
+        "conv-injected-user",
+        &[
+            r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"SessionStart banner"}"#,
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"real turn"}"#,
+        ],
+    );
+    assert_eq!(inspect_agy_transcript(&parent_tp), AgyTranscriptKind::User);
+    assert_eq!(
+        inspect_agy_transcript(&worker_tp),
+        AgyTranscriptKind::SystemOnly
+    );
+    assert_eq!(
+        inspect_agy_transcript(&session_start_user_tp),
+        AgyTranscriptKind::User,
+        "SessionStart system banner followed by USER_EXPLICIT must not be treated as SystemOnly"
+    );
+
+    let control = Control::new(Some(&dir));
+    let session = SessionId(42104);
+    control
+        .remember_session(
+            session,
+            &AgentLaunch {
+                profile: "agy".into(),
+                permission: Permission::Yolo,
+            },
+            Some("conv-parent".into()),
+            b"/bots/bot-3".to_vec(),
+            None,
+        )
+        .unwrap();
+    control.bind_discovered_session(session, "conv-parent", Some(&parent_tp));
+
+    // 1. Live presence lock proves conv-parent is still foreground -> swarm worker PreInvocation
+    //    must be rejected as subagent, never rotate session_id or poison `<id>.cleared.json`.
+    let worker_hook = serde_json::json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-worker-1",
+        "transcriptPath": worker_tp.to_string_lossy(),
+    })
+    .to_string();
+    assert!(
+        control.record_foreground_hook_session_with_live_agy(
+            session,
+            worker_hook.as_bytes(),
+            "agy",
+            None,
+            Some("conv-parent"),
+        ),
+        "swarm worker PreInvocation must be rejected when live presence still holds parent"
+    );
+    let after_live = control.stored(session).unwrap().unwrap();
+    assert_eq!(after_live.session_id.as_deref(), Some("conv-parent"));
+    assert_eq!(
+        after_live.transcript_path.as_deref(),
+        Some(parent_tp.to_string_lossy().as_ref())
+    );
+    assert!(
+        control.cleared_bindings(session).is_empty(),
+        "swarm worker hook must not add parent to cleared.json"
+    );
+    assert!(after_live.hibernation_blocked);
+
+    // 2. Cross-platform (Windows / no live_agy_presence): SYSTEM-only transcript still rejected.
+    assert!(
+        control.record_foreground_hook_session_with_live_agy(
+            session,
+            worker_hook.as_bytes(),
+            "agy",
+            None,
+            None,
+        ),
+        "SYSTEM-only transcript must be rejected even without live presence lock"
+    );
+    assert!(control.is_subagent_or_foreign_hook(session, worker_hook.as_bytes()));
+    assert_eq!(
+        control
+            .stored(session)
+            .unwrap()
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("conv-parent")
+    );
+    assert!(control.cleared_bindings(session).is_empty());
+
+    // 3. Cross-platform sibling presence check: before worker transcript even exists on disk,
+    //    missing `presence/<worker>.lock` while `presence/<parent>.lock` exists rejects hijack.
+    let unflushed_worker_tp = agy_root
+        .join("brain")
+        .join("conv-worker-unflushed")
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let unflushed_hook = serde_json::json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-worker-unflushed",
+        "transcriptPath": unflushed_worker_tp.to_string_lossy(),
+    })
+    .to_string();
+    assert!(
+        control.record_foreground_hook_session_with_live_agy(
+            session,
+            unflushed_hook.as_bytes(),
+            "agy",
+            None,
+            None,
+        ),
+        "unflushed worker lacking sibling presence lock must not hijack parent"
+    );
+    assert_eq!(
+        control
+            .stored(session)
+            .unwrap()
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("conv-parent")
+    );
+    assert!(control.cleared_bindings(session).is_empty());
+
+    // 4. Empty `lastUserInput` on PreInvocation rotation is rejected even without presence dir.
+    let empty_input_hook = br#"{"hookEventName":"PreInvocation","conversationId":"conv-empty-in","lastUserInput":"   "}"#;
+    assert!(
+        control.record_foreground_hook_session_with_live_agy(
+            session,
+            empty_input_hook,
+            "agy",
+            None,
+            None,
+        ),
+        "empty lastUserInput PreInvocation must not hijack bound agy conversation"
+    );
+    assert_eq!(
+        control
+            .stored(session)
+            .unwrap()
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("conv-parent")
+    );
+
+    // 5. Genuine in-process `/clear` rotation (live presence moved to new conversation) succeeds.
+    let cleared_new_tp = make_transcript(
+        "conv-after-clear",
+        &[r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"fresh"}"#],
+    );
+    fs::write(agy_root.join("presence/conv-after-clear.lock"), b"").unwrap();
+    let real_clear_hook = serde_json::json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-after-clear",
+        "transcriptPath": cleared_new_tp.to_string_lossy(),
+        "lastUserInput": "fresh",
+    })
+    .to_string();
+    assert!(
+        !control.record_foreground_hook_session_with_live_agy(
+            session,
+            real_clear_hook.as_bytes(),
+            "agy",
+            None,
+            Some("conv-after-clear"),
+        ),
+        "genuine /clear rotation confirmed by live presence must succeed"
+    );
+    assert_eq!(
+        control
+            .stored(session)
+            .unwrap()
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("conv-after-clear")
+    );
+    assert!(
+        control
+            .cleared_bindings(session)
+            .session_ids
+            .iter()
+            .any(|id| id == "conv-parent")
+    );
+
+    // 6. After explicit `/clear` leaves session unbound, lingering background worker hook must
+    //    still be rejected instead of binding the cleared session to a worker.
+    control.clear_chat_binding(session, &[], &[]).unwrap();
+    assert!(
+        control.record_foreground_hook_session_with_live_agy(
+            session,
+            worker_hook.as_bytes(),
+            "agy",
+            None,
+            None,
+        ),
+        "background SYSTEM-only worker must not bind an unbound post-clear session"
+    );
+    assert_eq!(control.stored(session).unwrap().unwrap().session_id, None);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn repair_agy_hijacked_binding_restores_parent_and_prunes_poisoned_cleared() {
+    let dir = std::env::temp_dir().join(format!(
+        "krill-agy-hijack-repair-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let agy_root = dir.join("antigravity-cli");
+    let make_transcript = |conv_id: &str, line: &str| {
+        let p = agy_root
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, format!("{line}\n")).unwrap();
+        p
+    };
+
+    let parent_tp = make_transcript(
+        "conv-parent-real",
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"real bot prompt"}"#,
+    );
+    let worker1_tp = make_transcript(
+        "conv-worker-a",
+        r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"worker a"}"#,
+    );
+    let worker2_tp = make_transcript(
+        "conv-worker-b",
+        r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"worker b"}"#,
+    );
+
+    let control = Control::new(Some(&dir));
+    let session = SessionId(42104);
+    control
+        .remember_session(
+            session,
+            &AgentLaunch {
+                profile: "agy".into(),
+                permission: Permission::Yolo,
+            },
+            Some("conv-worker-b".into()),
+            b"/bots/bot-3".to_vec(),
+            None,
+        )
+        .unwrap();
+    control
+        .remember_bot_instructions(session, "krill bot soul")
+        .unwrap();
+    control.bind_discovered_session(session, "conv-worker-b", Some(&worker2_tp));
+
+    // Seed poisoned `<id>.cleared.json` containing the real parent + an earlier swarm worker.
+    let poisoned = ClearedBindings {
+        session_ids: vec!["conv-parent-real".into(), "conv-worker-a".into()],
+        transcript_paths: vec![
+            parent_tp.to_string_lossy().into_owned(),
+            worker1_tp.to_string_lossy().into_owned(),
+        ],
+        cleared_at: Some(1_796_103_722),
+        cleared_at_ms: Some(1_796_103_722_680),
+    };
+    fs::write(
+        dir.join("agent-launches/42104.cleared.json"),
+        serde_json::to_vec(&poisoned).unwrap(),
+    )
+    .unwrap();
+    let reloaded = Control::new(Some(&dir));
+
+    // Must refuse repairing to another SystemOnly worker.
+    assert!(!reloaded.repair_agy_hijacked_binding(session, "conv-worker-a", &worker1_tp));
+
+    // Repairing to the real presence-locked parent succeeds, restores metadata, and deletes the
+    // fully-poisoned cleared sidecar.
+    assert!(reloaded.repair_agy_hijacked_binding(session, "conv-parent-real", &parent_tp));
+    let restored = reloaded.stored(session).unwrap().unwrap();
+    assert_eq!(restored.session_id.as_deref(), Some("conv-parent-real"));
+    assert_eq!(
+        restored.transcript_path.as_deref(),
+        Some(parent_tp.to_string_lossy().as_ref())
+    );
+    assert_eq!(restored.permission, Permission::Yolo);
+    assert_eq!(restored.bot_instructions.as_deref(), Some("krill bot soul"));
+    assert!(reloaded.cleared_bindings(session).is_empty());
+    assert!(!dir.join("agent-launches/42104.cleared.json").exists());
+
+    // Once bound to a real user transcript, repair_agy_hijacked_binding must refuse further changes.
+    assert!(!reloaded.repair_agy_hijacked_binding(session, "conv-other", &parent_tp));
+
+    fs::remove_dir_all(dir).ok();
+}

@@ -1710,3 +1710,157 @@ fn clear_command_translates_to_new_for_codex_and_runs_from_autocomplete_and_quic
     );
     assert_eq!(payloads[1], b"\r");
 }
+
+#[gpui::test]
+fn queued_pending_prompt_reconciles_after_transcript_rebind_and_escalates_on_exit(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::agent_history::{ChatItem, ChatItemKind, ChatPollSnapshot};
+    use krill_proto::control::AgentState;
+
+    const PROMPT: &str = "매일 크릴 오류 확인해서 릴리즈해줘";
+    let (view, cx, _, _) = fixture(cx, "chat-queued-rebind", &permission(), "ready");
+    let key = local_key(SESSION);
+
+    // 1. Start bound to hijacked worker transcript and enqueue a `PendingStatus::Queued` prompt.
+    view.update(cx, |shell, _| {
+        shell.apply_chat_poll(
+            SESSION,
+            ChatPollSnapshot {
+                agent: "agy".into(),
+                session_id: "worker-conv".into(),
+                transcript_path: "/fake/brain/worker-conv/transcript_full.jsonl".into(),
+                bound: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "worker status".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let epoch = shell.chat.logs[&key].epoch;
+        shell.chat.pending_prompts.insert(
+            key.clone(),
+            vec![super::PendingChatPrompt {
+                id: 77,
+                origin_item: 5,
+                submitted_payload: PROMPT.into(),
+                display_text: PROMPT.into(),
+                attachments: Vec::new(),
+                status: super::PendingStatus::Queued,
+                submitted_at_ms: 1_796_109_413_000, // 2026-12-01T07:16:53Z
+            }],
+        );
+        shell.chat.pending_epochs.insert((key.clone(), 77), epoch);
+    });
+
+    // 2. Daemon repairs binding to the real parent transcript. An older identical prompt (before
+    //    submitted_at_ms) must NOT falsely reconcile, while the post-submission prompt DOES.
+    view.update(cx, |shell, _| {
+        shell.apply_chat_poll_for_host_with_state(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "agy".into(),
+                session_id: "parent-conv".into(),
+                transcript_path: "/fake/brain/parent-conv/transcript_full.jsonl".into(),
+                bound: true,
+                reset: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::User,
+                    text: PROMPT.into(),
+                    at: "2026-12-01T05:00:00Z".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            None,
+            AgentState::Working,
+            std::time::Instant::now(),
+        );
+    });
+    view.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.chat.pending_prompts.get(&key).map_or(0, Vec::len),
+            1,
+            "rebased queued prompt must not match an older pre-submission user turn"
+        );
+    });
+
+    view.update(cx, |shell, _| {
+        shell.apply_chat_poll_for_host_with_state(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "agy".into(),
+                session_id: "parent-conv".into(),
+                transcript_path: "/fake/brain/parent-conv/transcript_full.jsonl".into(),
+                bound: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::User,
+                    text: PROMPT.into(),
+                    at: "2026-12-01T07:16:53Z".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            None,
+            AgentState::Done,
+            std::time::Instant::now(),
+        );
+    });
+    view.read_with(cx, |shell, _| {
+        assert!(
+            shell
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_none_or(Vec::is_empty),
+            "rebased queued prompt must reconcile once matching post-submission turn arrives"
+        );
+    });
+
+    // 3. Same-binding reset preserves reconciliation, and Exited escalates remaining Queued to ReviewRequired.
+    view.update(cx, |shell, _| {
+        let epoch = shell.chat.logs[&key].epoch;
+        shell.chat.pending_prompts.insert(
+            key.clone(),
+            vec![super::PendingChatPrompt {
+                id: 78,
+                origin_item: 2,
+                submitted_payload: "dropped on exit".into(),
+                display_text: "dropped on exit".into(),
+                attachments: Vec::new(),
+                status: super::PendingStatus::Queued,
+                submitted_at_ms: 1_796_109_500_000,
+            }],
+        );
+        shell.chat.pending_epochs.insert((key.clone(), 78), epoch);
+        shell.apply_chat_poll_for_host_with_state(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "agy".into(),
+                session_id: "parent-conv".into(),
+                transcript_path: "/fake/brain/parent-conv/transcript_full.jsonl".into(),
+                bound: true,
+                reset: true,
+                ..Default::default()
+            },
+            None,
+            AgentState::Exited,
+            std::time::Instant::now(),
+        );
+    });
+    view.read_with(cx, |shell, _| {
+        let pending = &shell.chat.pending_prompts[&key];
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].status,
+            super::PendingStatus::ReviewRequired,
+            "queued prompt must escalate to ReviewRequired once the agent exits"
+        );
+        assert!(shell.chat.prompt_review.contains(&key));
+    });
+}

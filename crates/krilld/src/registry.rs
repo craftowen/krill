@@ -3130,20 +3130,51 @@ impl Registry {
             .ok()
             .flatten()
             .and_then(|s| s.session_id);
+        let live_agy_presence = if krill_proto::usage::ProviderKind::parse(&e.agent)
+            == Some(krill_proto::usage::ProviderKind::Antigravity)
+        {
+            let needs_check = prev_session_id.is_none()
+                || self
+                    .agents
+                    .is_fallback_binding(id, prev_session_id.as_deref())
+                || crate::agent::control::hook_payload_session_id(&e.payload)
+                    .is_some_and(|incoming| prev_session_id.as_deref() != Some(incoming.as_str()));
+            if needs_check {
+                let start_pid = (e.ppid > 1)
+                    .then_some(e.ppid)
+                    .or_else(|| tap.and_then(Tap::foreground));
+                root.and_then(|root_pid| {
+                    crate::agent_history::vault::agy_presence_id_for_ancestry(root_pid, start_pid)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let is_subagent_or_foreign = match origin {
-            hook_identity::Origin::Foreground => self
-                .agents
-                .record_foreground_hook_session(id, &e.payload, &e.agent, cwd_hint),
+            hook_identity::Origin::Foreground => {
+                self.agents.record_foreground_hook_session_with_live_agy(
+                    id,
+                    &e.payload,
+                    &e.agent,
+                    cwd_hint,
+                    live_agy_presence.as_deref(),
+                )
+            }
             hook_identity::Origin::Auxiliary => {
                 self.agents.block_hibernation(id);
                 true
             }
-            hook_identity::Origin::Unverified => self.agents.record_hook_session_with_context(
-                id,
-                &e.payload,
-                Some(&e.agent),
-                cwd_hint,
-            ),
+            hook_identity::Origin::Unverified => {
+                self.agents.record_hook_session_with_context_and_live_agy(
+                    id,
+                    &e.payload,
+                    Some(&e.agent),
+                    cwd_hint,
+                    live_agy_presence.as_deref(),
+                )
+            }
         };
         if !is_subagent_or_foreign && let Ok(Some(stored)) = self.agents.stored(id) {
             if prev_session_id.is_some() && stored.session_id != prev_session_id {
@@ -4125,7 +4156,7 @@ impl Registry {
             .session_cwd(id)
             .map(|p| p.as_os_str().as_bytes().to_vec())
             .unwrap_or_default();
-        let cleared = self.agents.cleared_bindings(id);
+        let mut cleared = self.agents.cleared_bindings(id);
         let mut stored = self.agents.stored(id).ok().flatten().or_else(|| {
             let mut status_agent = self.status.get(id).agent;
             if status_agent.is_empty()
@@ -4159,6 +4190,48 @@ impl Registry {
         let stored_is_fallback = stored
             .as_ref()
             .is_some_and(|s| self.agents.is_fallback_binding(id, s.session_id.as_deref()));
+        let mut effective_offset = offset;
+        let mut repaired_agy_hijack = false;
+        if provider == Some(krill_proto::usage::ProviderKind::Antigravity)
+            && !exited
+            && root_pid > 0
+            && !stored_is_fallback
+            && let Some((bound_sid, bound_tp)) = stored.as_ref().and_then(|s| {
+                Some((
+                    s.session_id.as_deref()?.to_owned(),
+                    s.transcript_path.as_deref()?.to_owned(),
+                ))
+            })
+            && !self.agents.is_verified_agy_user_transcript(&bound_tp)
+        {
+            match crate::agent::control::inspect_agy_transcript(Path::new(&bound_tp)) {
+                crate::agent::control::AgyTranscriptKind::User => {
+                    self.agents.mark_verified_agy_user_transcript(&bound_tp);
+                }
+                crate::agent::control::AgyTranscriptKind::SystemOnly => {
+                    if let Some((_, live_id, live_path)) =
+                        crate::agent_history::vault::discover_live_agy_identity(root_pid, fg_pid)
+                        && live_id != bound_sid
+                        && self
+                            .agents
+                            .repair_agy_hijacked_binding(id, &live_id, &live_path)
+                    {
+                        crate::agent_history::vault::clear_live_agy_cache(id);
+                        stored = self.agents.stored(id).ok().flatten();
+                        cleared = self.agents.cleared_bindings(id);
+                        effective_offset = 0;
+                        repaired_agy_hijack = true;
+                        tracing::warn!(
+                            session = id.0,
+                            old_sid = %bound_sid,
+                            repaired_sid = %live_id,
+                            "repaired agy session hijacked by subagent or swarm worker transcript"
+                        );
+                    }
+                }
+                crate::agent::control::AgyTranscriptKind::Unknown => {}
+            }
+        }
         if let Some(provider) = provider
             && !exited
             && root_pid > 0
@@ -4253,7 +4326,7 @@ impl Registry {
         for old_path in &cleared.transcript_paths {
             claimed.1.insert(PathBuf::from(old_path));
         }
-        let (snapshot, resolved) = if resolve_only {
+        let (mut snapshot, resolved) = if resolve_only {
             crate::agent_history::chat::resolve_session_bounded_for(
                 self.state_dir().as_deref(),
                 Some(id),
@@ -4268,11 +4341,14 @@ impl Registry {
                 Some(id),
                 stored.as_ref(),
                 &cwd,
-                offset,
+                effective_offset,
                 min_birth,
                 &claimed,
             )
         };
+        if repaired_agy_hijack && !resolve_only && offset > 0 {
+            snapshot.reset = true;
+        }
         if let Some((path, sid)) = resolved {
             let stored_is_fallback = self
                 .agents
