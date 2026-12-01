@@ -165,8 +165,23 @@ impl Shell {
             krill_proto::agent::is_known_agent_process(name)
                 || krill_proto::agent::executable_id(name).eq_ignore_ascii_case("gemini")
         };
+        let is_script_runtime = |name: &str| {
+            matches!(
+                krill_proto::agent::executable_id(name)
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "node" | "nodejs" | "bun" | "deno"
+            )
+        };
+        let active_agent = status
+            .map(|session| session.status.agent.as_str())
+            .filter(|agent| !agent.is_empty());
+        let runtime_foreground = foreground.is_some_and(is_script_runtime)
+            || (foreground.is_none()
+                && observed.is_some_and(|root| is_script_runtime(&root.program)));
         let unix_agent = foreground.is_some_and(is_unix_agent)
-            || observed.is_some_and(|root| is_unix_agent(&root.program));
+            || observed.is_some_and(|root| is_unix_agent(&root.program))
+            || (runtime_foreground && active_agent.is_some_and(is_unix_agent));
         let shell = foreground
             .and_then(family)
             .or_else(|| observed.and_then(|root| family(&root.program)))
@@ -196,6 +211,7 @@ impl Shell {
                 _ => {
                     foreground.is_some_and(attachment_agent)
                         || observed.is_some_and(|root| attachment_agent(&root.program))
+                        || (runtime_foreground && active_agent.is_some_and(attachment_agent))
                 }
             }
         };

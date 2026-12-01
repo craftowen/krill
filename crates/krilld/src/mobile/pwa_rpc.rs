@@ -1899,7 +1899,7 @@ impl Backend {
                 } else {
                     let quoted: Vec<String> = all_paths
                         .iter()
-                        .map(|path| krill_proto::agent::hooks::shell_quote(&path.to_string_lossy()))
+                        .map(|path| quote_mobile_attachment_path(path, cfg!(windows)))
                         .collect();
                     if text.trim().is_empty() {
                         quoted.join(" ")
@@ -2053,7 +2053,7 @@ impl Backend {
                 self.ensure_not_agy_auth_screen(session)?;
                 let path = save_photo(&mime, &data)?;
                 let mut guard = TempPhotoGuard(Some(path.clone()));
-                let quoted = krill_proto::agent::hooks::shell_quote(&path.to_string_lossy());
+                let quoted = quote_mobile_attachment_path(&path, cfg!(windows));
                 let trimmed_prompt = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let combined = match trimmed_prompt {
                     Some(p) => {
@@ -2131,8 +2131,7 @@ impl Backend {
                         let mut guard =
                             StagedAttachmentDirGuard(path.parent().map(Path::to_path_buf));
                         let sid = session.ok_or_else(invalid)?;
-                        let quoted =
-                            krill_proto::agent::hooks::shell_quote(&path.to_string_lossy());
+                        let quoted = quote_mobile_attachment_path(&path, cfg!(windows));
                         let combined = format!("{quoted} ");
                         let bracketed =
                             self.session_bracketed_paste(sid) || combined.contains(['\n', '\r']);
@@ -5431,6 +5430,22 @@ fn stage_attachment_chunk(
             Err(err)
         }
     }
+}
+
+/// Format a staged mobile attachment path for the host OS shell/agent composer.
+///
+/// Unix targets use POSIX single-quoting; Windows targets use double quotes matching
+/// desktop `format_chat_attachment_path` so cmd.exe, PowerShell, and native Windows
+/// agents handle spaces, Korean filenames, and apostrophes cleanly.
+fn quote_mobile_attachment_path(path: &Path, is_windows: bool) -> String {
+    let raw = path.to_string_lossy();
+    if is_windows {
+        if !raw.is_empty() && !raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'"') {
+            return format!("\"{raw}\"");
+        }
+        return format!("'{}'", raw.replace('\'', "''"));
+    }
+    krill_proto::agent::hooks::shell_quote(&raw)
 }
 
 fn save_photo(mime: &str, data: &str) -> io::Result<PathBuf> {
@@ -10943,5 +10958,32 @@ value = "{}"
         );
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn quote_mobile_attachment_path_uses_windows_double_quotes_and_posix_single_quotes() {
+        let win_korean = Path::new(r"C:\Users\owen\Temp\krill-paste\mobile-1\한글 문서.hwp");
+        assert_eq!(
+            quote_mobile_attachment_path(win_korean, true),
+            r#""C:\Users\owen\Temp\krill-paste\mobile-1\한글 문서.hwp""#
+        );
+
+        let win_apostrophe = Path::new(r"C:\Users\O'Brien\Temp\보고서 (최종) 100%.pdf");
+        assert_eq!(
+            quote_mobile_attachment_path(win_apostrophe, true),
+            r#""C:\Users\O'Brien\Temp\보고서 (최종) 100%.pdf""#
+        );
+
+        let unix_korean = Path::new("/tmp/krill-paste/mobile-1/한글 문서.hwp");
+        assert_eq!(
+            quote_mobile_attachment_path(unix_korean, false),
+            "'/tmp/krill-paste/mobile-1/한글 문서.hwp'"
+        );
+
+        let unix_apostrophe = Path::new("/tmp/krill-paste/O'Brien/보고서.pdf");
+        assert_eq!(
+            quote_mobile_attachment_path(unix_apostrophe, false),
+            r#"'/tmp/krill-paste/O'"'"'Brien/보고서.pdf'"#
+        );
     }
 }
