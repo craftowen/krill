@@ -3069,6 +3069,40 @@ fn agy_root_and_id_from_vnodes_excluding(
     found
 }
 
+/// Fast open-vnode `presence/<id>.lock` lookup restricted to the direct caller ancestry
+/// (`start_pid` -> `root_pid`, max 16 steps, never scans `all_pids()`). Used on `agy` hooks when
+/// `conversationId` differs from the bound session so in-process subagent and native `/swarm`
+/// worker hooks never trigger false `/clear` rotation.
+pub(crate) fn agy_presence_id_for_ancestry(
+    root_pid: u32,
+    start_pid: Option<u32>,
+) -> Option<String> {
+    let mut seen = Vec::new();
+    let mut paths = Vec::new();
+    let mut cur = start_pid.filter(|&p| p > 1).unwrap_or(root_pid);
+    for _ in 0..16 {
+        if cur <= 1 || seen.contains(&cur) {
+            break;
+        }
+        seen.push(cur);
+        paths.extend(crate::sys::open_vnode_paths(cur));
+        if cur == root_pid {
+            break;
+        }
+        let Ok(parent) = crate::sys::parent_pid(cur) else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    if root_pid > 1 && !seen.contains(&root_pid) {
+        paths.extend(crate::sys::open_vnode_paths(root_pid));
+    }
+    agy_root_and_id_from_vnodes_excluding(&paths, &[]).map(|(_, id)| id)
+}
+
 fn discover_agy_from_pids_excluding(
     root_pid: u32,
     fg_pid: Option<u32>,

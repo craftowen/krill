@@ -167,6 +167,9 @@ pub(crate) struct Control {
     /// Used for chat history re-entry, `claimed_transcripts`, and `Registry::resume`, while
     /// preserving account-switch authoritative identity invariants.
     fallback_bindings: Mutex<std::collections::HashMap<SessionId, Option<String>>>,
+    /// Bounded cache of `agy` transcript paths verified to contain a real user turn (`USER_EXPLICIT`),
+    /// avoiding repeated disk reads during steady-state chat polling.
+    verified_agy_user_transcripts: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Control {
@@ -181,7 +184,20 @@ impl Control {
             account_retirements: Mutex::default(),
             cleared: Mutex::default(),
             fallback_bindings: Mutex::default(),
+            verified_agy_user_transcripts: Mutex::default(),
         }
+    }
+
+    pub(crate) fn is_verified_agy_user_transcript(&self, path: &str) -> bool {
+        lock(&self.verified_agy_user_transcripts).contains(path)
+    }
+
+    pub(crate) fn mark_verified_agy_user_transcript(&self, path: &str) {
+        let mut cache = lock(&self.verified_agy_user_transcripts);
+        if cache.len() >= 256 && !cache.contains(path) {
+            cache.clear();
+        }
+        cache.insert(path.to_owned());
     }
 
     pub fn mark_rate_limited(&self, session: SessionId) {
@@ -694,6 +710,11 @@ impl Control {
         if is_explicit_subagent_payload(&p) {
             return true;
         }
+        if extract_hook_transcript_path(&p)
+            .is_some_and(|tp| is_agy_system_only_transcript(Path::new(tp)))
+        {
+            return true;
+        }
         let Some(id) = extract_hook_session_id(&p) else {
             return false;
         };
@@ -741,16 +762,37 @@ impl Control {
         agent_hint: Option<&str>,
         cwd_hint: Option<&[u8]>,
     ) -> bool {
+        self.record_hook_session_with_context_and_live_agy(
+            session, payload, agent_hint, cwd_hint, None,
+        )
+    }
+
+    pub(crate) fn record_hook_session_with_context_and_live_agy(
+        &self,
+        session: SessionId,
+        payload: &[u8],
+        agent_hint: Option<&str>,
+        cwd_hint: Option<&[u8]>,
+        live_agy_presence: Option<&str>,
+    ) -> bool {
         self.record_hook_identity(
             session,
             payload,
             agent_hint,
             cwd_hint,
             HookBinding::Existing,
+            live_agy_presence,
         )
     }
 
     /// Only the registry's live foreground/caller ancestry check grants this authority.
+    #[cfg_attr(
+        not(all(test, unix)),
+        expect(
+            dead_code,
+            reason = "unix unit-test wrapper without live agy presence lock"
+        )
+    )]
     pub(crate) fn record_foreground_hook_session(
         &self,
         session: SessionId,
@@ -758,12 +800,29 @@ impl Control {
         agent_hint: &str,
         cwd_hint: Option<&[u8]>,
     ) -> bool {
+        self.record_foreground_hook_session_with_live_agy(
+            session, payload, agent_hint, cwd_hint, None,
+        )
+    }
+
+    /// Foreground hook recording with optional live `agy` `presence/<id>.lock` evidence so
+    /// in-process subagent and native `/swarm` worker `PreInvocation` hooks never hijack the
+    /// parent conversation or poison `<id>.cleared.json`.
+    pub(crate) fn record_foreground_hook_session_with_live_agy(
+        &self,
+        session: SessionId,
+        payload: &[u8],
+        agent_hint: &str,
+        cwd_hint: Option<&[u8]>,
+        live_agy_presence: Option<&str>,
+    ) -> bool {
         self.record_hook_identity(
             session,
             payload,
             Some(agent_hint),
             cwd_hint,
             HookBinding::Foreground,
+            live_agy_presence,
         )
     }
 
@@ -774,6 +833,7 @@ impl Control {
         agent_hint: Option<&str>,
         cwd_hint: Option<&[u8]>,
         binding: HookBinding,
+        live_agy_presence: Option<&str>,
     ) -> bool {
         if lock(&self.account_retirements).contains(&session) {
             return true;
@@ -781,7 +841,22 @@ impl Control {
         let payload = serde_json::from_slice::<serde_json::Value>(payload);
         let id = payload.as_ref().ok().and_then(extract_hook_session_id);
         let transcript_path = payload.as_ref().ok().and_then(extract_hook_transcript_path);
-        let explicit_subagent = payload.as_ref().is_ok_and(is_explicit_subagent_payload);
+        let mut explicit_subagent = payload.as_ref().is_ok_and(is_explicit_subagent_payload);
+        let incoming_provider = agent_hint.and_then(ProviderKind::parse);
+        let is_agy_hint = incoming_provider == Some(ProviderKind::Antigravity)
+            || infer_profile_from_transcript(transcript_path) == Some("agy");
+        if !explicit_subagent
+            && is_agy_hint
+            && is_agy_in_process_subagent_hook(
+                live_agy_presence,
+                None,
+                id,
+                transcript_path,
+                payload.as_ref().ok(),
+            )
+        {
+            explicit_subagent = true;
+        }
         // provider 내부 roster는 종료를 추정하지 않는다. 한 번 사용하면 이 프로세스 수명 동안 veto한다.
         let blocked = payload.as_ref().map_or(true, |p| {
             let tool: String = p
@@ -871,7 +946,6 @@ impl Control {
             }
             Err(_) => return explicit_subagent,
         };
-        let incoming_provider = agent_hint.and_then(ProviderKind::parse);
         let incoming_canon = agent_hint
             .map(str::trim)
             .filter(|s| valid_session_id(s))
@@ -896,6 +970,22 @@ impl Control {
         } else {
             false
         };
+        let is_agy_session =
+            is_agy_hint || ProviderKind::parse(&stored_canon) == Some(ProviderKind::Antigravity);
+        if !explicit_subagent
+            && !provider_changed
+            && is_agy_session
+            && is_agy_in_process_subagent_hook(
+                live_agy_presence,
+                stored.session_id.as_deref(),
+                id,
+                transcript_path,
+                payload.as_ref().ok(),
+            )
+        {
+            explicit_subagent = true;
+            self.block_hibernation(session);
+        }
         let is_fallback_stored = self
             .read_fallback_sid_locked(session)
             .is_some_and(|fb| stored.session_id.as_deref() == Some(fb.as_str()));
@@ -1014,7 +1104,7 @@ impl Control {
         if foreign_session_id {
             self.block_hibernation(session);
         }
-        let next_blocked = blocked || foreign_session_id;
+        let next_blocked = blocked || explicit_subagent || foreign_session_id;
         let had_session_id = stored.session_id.is_some();
         let is_terminal_clear_rotation = !is_subagent_or_foreign
             && event_name.is_some_and(|event| matches!(event, "SessionStart" | "sessionStart"))
@@ -1249,6 +1339,83 @@ impl Control {
         (sids, paths)
     }
 
+    /// Self-heals an `agy` session whose stored binding was hijacked by an in-process subagent or
+    /// native `/swarm` worker transcript (`SYSTEM`-only) while the live `agy` process still holds
+    /// `presence/<live_id>.lock` for the real interactive conversation.
+    pub(crate) fn repair_agy_hijacked_binding(
+        &self,
+        session: SessionId,
+        live_id: &str,
+        live_path: &Path,
+    ) -> bool {
+        if !valid_session_id(live_id) {
+            return false;
+        }
+        let Some(live_path_str) = live_path.to_str().filter(|p| valid_transcript_path(p)) else {
+            return false;
+        };
+        if is_agy_system_only_transcript(live_path) {
+            return false;
+        }
+        let _guard = lock(&self.config);
+        let Ok(Some(mut stored)) = self.read_stored(session) else {
+            return false;
+        };
+        if stored.session_id.as_deref() == Some(live_id) {
+            return false;
+        }
+        let hijacked_by_system_only = stored
+            .transcript_path
+            .as_deref()
+            .is_some_and(|tp| is_agy_system_only_transcript(Path::new(tp)));
+        if !hijacked_by_system_only {
+            return false;
+        }
+
+        let mut cleared = self.read_cleared_locked(session);
+        let mut system_only_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for tp in &cleared.transcript_paths {
+            let p = Path::new(tp);
+            if is_agy_system_only_transcript(p)
+                && let Some((_, cid)) = crate::agent_history::vault::agy_root_and_id_from_path(p)
+            {
+                system_only_ids.insert(cid);
+            }
+        }
+        cleared.unrecord(Some(live_id), Some(live_path_str));
+        cleared
+            .session_ids
+            .retain(|sid| sid != live_id && !system_only_ids.contains(sid));
+        cleared.transcript_paths.retain(|tp| {
+            let p = Path::new(tp);
+            if is_agy_system_only_transcript(p) {
+                return false;
+            }
+            crate::agent_history::vault::agy_root_and_id_from_path(p)
+                .is_none_or(|(_, cid)| cid != live_id)
+        });
+        if cleared.session_ids.is_empty() && cleared.transcript_paths.is_empty() {
+            cleared.cleared_at = None;
+            cleared.cleared_at_ms = None;
+        }
+        self.write_cleared_locked(session, &cleared).ok();
+
+        stored.session_id = Some(live_id.to_owned());
+        stored.transcript_path = Some(live_path_str.to_owned());
+        self.write_fallback_sid_locked(session, None);
+        if self
+            .write_stored_preserving_launched_at(session, &mut stored)
+            .is_err()
+        {
+            return false;
+        }
+        if matches!(inspect_agy_transcript(live_path), AgyTranscriptKind::User) {
+            self.mark_verified_agy_user_transcript(live_path_str);
+        }
+        true
+    }
+
     pub fn block_hibernation(&self, session: SessionId) {
         lock(&self.veto).insert(session);
     }
@@ -1384,12 +1551,171 @@ fn file_launched_at(path: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
+pub(crate) fn hook_payload_session_id(payload: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
+    extract_hook_session_id(&value).map(str::to_owned)
+}
+
 fn extract_hook_session_id(p: &serde_json::Value) -> Option<&str> {
     p.get("session_id")
         .or_else(|| p.get("conversation_id"))
         .or_else(|| p.get("conversationId"))
         .and_then(serde_json::Value::as_str)
         .filter(|id| valid_session_id(id))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgyTranscriptKind {
+    User,
+    SystemOnly,
+    Unknown,
+}
+
+fn inspect_agy_jsonl_file(path: &Path) -> AgyTranscriptKind {
+    use std::io::{BufRead, Read};
+    let Ok(file) = fs::File::open(path) else {
+        return AgyTranscriptKind::Unknown;
+    };
+    let mut reader = std::io::BufReader::with_capacity(8192, file.take(64 * 1024));
+    let mut line = Vec::new();
+    let mut saw_system = false;
+    let mut parsed_records = 0usize;
+    for _ in 0..64 {
+        line.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            // A huge user prompt line truncated at the 64 KiB cap still carries its source/type
+            // keys near the start of the JSON object; never misclassify it as SystemOnly.
+            let prefix = line
+                .get(..line.len().min(512))
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .unwrap_or("");
+            if prefix.contains("\"USER_EXPLICIT\"")
+                || prefix.contains("\"USER_INPUT\"")
+                || prefix.contains("\"role\":\"user\"")
+                || prefix.contains("\"role\": \"user\"")
+            {
+                return AgyTranscriptKind::User;
+            }
+            continue;
+        };
+        parsed_records += 1;
+        let source = v
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let rec_type = v
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let role = v
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if matches!(source, "USER_EXPLICIT" | "USER") || rec_type == "USER_INPUT" || role == "user"
+        {
+            return AgyTranscriptKind::User;
+        }
+        if source == "SYSTEM" || rec_type == "SYSTEM_MESSAGE" || role == "system" {
+            saw_system = true;
+        }
+    }
+    if parsed_records > 0 && saw_system {
+        AgyTranscriptKind::SystemOnly
+    } else {
+        AgyTranscriptKind::Unknown
+    }
+}
+
+/// Inspects an `agy` transcript `.jsonl` file (bounded to 64 KiB / 64 lines) to distinguish real
+/// user-initiated conversations (`USER_EXPLICIT`) from in-process subagents and native `/swarm`
+/// workers (`SYSTEM` / `SYSTEM_MESSAGE` with zero user turns).
+pub(crate) fn inspect_agy_transcript(path: &Path) -> AgyTranscriptKind {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+    {
+        return AgyTranscriptKind::Unknown;
+    }
+    let kind = inspect_agy_jsonl_file(path);
+    if kind != AgyTranscriptKind::Unknown {
+        return kind;
+    }
+    if path.file_name().and_then(|n| n.to_str()) == Some("transcript_full.jsonl")
+        && let Some(compact) = path.parent().map(|d| d.join("transcript.jsonl"))
+    {
+        return inspect_agy_jsonl_file(&compact);
+    }
+    AgyTranscriptKind::Unknown
+}
+
+pub(crate) fn is_agy_system_only_transcript(path: &Path) -> bool {
+    inspect_agy_transcript(path) == AgyTranscriptKind::SystemOnly
+}
+
+fn agy_sibling_presence_lacks_incoming(
+    existing_id: &str,
+    incoming_id: &str,
+    transcript_path: Option<&str>,
+) -> bool {
+    let Some(tp) = transcript_path else {
+        return false;
+    };
+    let Some((agy_root, conv_id)) =
+        crate::agent_history::vault::agy_root_and_id_from_path(Path::new(tp))
+    else {
+        return false;
+    };
+    if conv_id != incoming_id {
+        return false;
+    }
+    let presence = agy_root.join("presence");
+    presence.is_dir()
+        && presence.join(format!("{existing_id}.lock")).is_file()
+        && !presence.join(format!("{incoming_id}.lock")).exists()
+}
+
+fn is_agy_in_process_subagent_hook(
+    live_agy_presence: Option<&str>,
+    stored_sid: Option<&str>,
+    incoming_id: Option<&str>,
+    transcript_path: Option<&str>,
+    payload: Option<&serde_json::Value>,
+) -> bool {
+    if let Some(live_id) = live_agy_presence {
+        if let Some(incoming) = incoming_id {
+            return incoming != live_id;
+        }
+        return false;
+    }
+    if transcript_path.is_some_and(|tp| is_agy_system_only_transcript(Path::new(tp))) {
+        return true;
+    }
+    if let (Some(existing), Some(incoming)) = (stored_sid, incoming_id)
+        && existing != incoming
+    {
+        if agy_sibling_presence_lacks_incoming(existing, incoming, transcript_path) {
+            return true;
+        }
+        if payload.is_some_and(|p| {
+            hook_event(p) == Some("PreInvocation")
+                && p.get("lastUserInput")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.trim().is_empty())
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn is_agy_conversation_db_path(path: &str) -> bool {

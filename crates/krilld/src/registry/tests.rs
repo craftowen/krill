@@ -5160,3 +5160,149 @@ fn daemon8_registry_new_rehydrates_bots_before_draining_spooled_stop_hook() {
     drop(reg);
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn chat_poll_self_heals_agy_session_hijacked_by_swarm_worker() {
+    use krill_proto::holder::{FromHolder, VERSION};
+    use std::os::fd::OwnedFd;
+
+    let dir = std::env::temp_dir().join(format!(
+        "krill-registry-agy-self-heal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let state_dir = dir.join("state");
+    let agy_root = dir.join("agy-home/.gemini/antigravity-cli");
+    let work_cwd = dir.join("bot-3");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&work_cwd).unwrap();
+    fs::create_dir_all(agy_root.join("presence")).unwrap();
+
+    let parent_id = "conv-parent-live-1111";
+    let worker_id = "conv-swarm-worker-2222";
+    let parent_tp = agy_root
+        .join("brain")
+        .join(parent_id)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let worker_tp = agy_root
+        .join("brain")
+        .join(worker_id)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    fs::create_dir_all(parent_tp.parent().unwrap()).unwrap();
+    fs::create_dir_all(worker_tp.parent().unwrap()).unwrap();
+    fs::write(
+        &parent_tp,
+        format!(
+            "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"cwd\":{},\"content\":\"daily audit schedule please\"}}\n\
+             {{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"scheduled at 02:00 KST\"}}\n",
+            serde_json::to_string(&work_cwd.to_string_lossy()).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &worker_tp,
+        r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>swarm worker brief</SYSTEM_MESSAGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"worker output"}
+"#,
+    )
+    .unwrap();
+
+    let presence_lock = agy_root.join("presence").join(format!("{parent_id}.lock"));
+    fs::write(&presence_lock, b"").unwrap();
+    let mut holder_proc = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec 3<\"$1\"; exec /bin/sleep 30", "--"])
+        .arg(&presence_lock)
+        .spawn()
+        .expect("spawn presence lock holder");
+    let pid = holder_proc.id();
+    // Wait briefly until the child opens fd 3 on `presence_lock`.
+    for _ in 0..50 {
+        if crate::agent_history::vault::agy_presence_id_for_ancestry(pid, None).as_deref()
+            == Some(parent_id)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let (krilld_end, mut holder_end) = UnixStream::pair().unwrap();
+    for m in [
+        FromHolder::Hello {
+            version: VERSION,
+            holder_pid: 1,
+            inbox: false,
+        },
+        FromHolder::Ready,
+    ] {
+        holder_end.write_all(&m.encode().unwrap()).unwrap();
+    }
+    let (holder, _link, _, _) = Holder::connect(OwnedFd::from(krilld_end)).unwrap();
+    let (master, _pty) = UnixStream::pair().unwrap();
+    let session = SessionId(42104);
+    let kept = Kept {
+        id: session,
+        pid,
+        status: None,
+        size: None,
+        master: OwnedFd::from(master),
+    };
+    let reg = Registry::new(Some((holder, vec![kept])), Some(&state_dir));
+    reg.agents
+        .remember_session(
+            session,
+            &krill_proto::control::AgentLaunch {
+                profile: "agy".into(),
+                permission: krill_proto::agent::Permission::Yolo,
+            },
+            Some(worker_id.into()),
+            work_cwd.to_string_lossy().as_bytes().to_vec(),
+            None,
+        )
+        .unwrap();
+    reg.agents
+        .bind_discovered_session(session, worker_id, Some(&worker_tp));
+
+    // Poison `<id>.cleared.json` with the real parent conversation, mirroring the pre-fix bug.
+    fs::write(
+        state_dir.join("agent-launches/42104.cleared.json"),
+        serde_json::json!({
+            "session_ids": [parent_id],
+            "transcript_paths": [parent_tp.to_string_lossy()],
+            "cleared_at": 1_796_103_722u64,
+            "cleared_at_ms": 1_796_103_722_680u64,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // First chat_poll detects the SYSTEM-only worker binding, checks the live presence lock,
+    // repairs stored identity & cleared sidecar, resets offset, and returns the parent items.
+    let healed = reg.chat_poll(session, 128);
+    assert!(healed.bound, "repaired session must be bound: {healed:?}");
+    assert!(
+        healed.reset,
+        "repaired incremental poll with offset > 0 must signal reset"
+    );
+    assert_eq!(healed.session_id, parent_id);
+    assert!(
+        healed
+            .items
+            .iter()
+            .any(|item| item.text.contains("daily audit schedule please")),
+        "repaired poll must return real parent user turn: {:?}",
+        healed.items
+    );
+    assert!(
+        reg.agents.cleared_bindings(session).is_empty(),
+        "poisoned cleared sidecar must be removed after self-heal"
+    );
+
+    holder_proc.kill().ok();
+    holder_proc.wait().ok();
+    drop(reg);
+    fs::remove_dir_all(&dir).ok();
+}

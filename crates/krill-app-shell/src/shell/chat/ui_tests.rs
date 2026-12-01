@@ -8557,3 +8557,44 @@ fn model_picker_enter_escape_and_ime_do_not_submit_draft_or_strand_focus(cx: &mu
         );
     });
 }
+
+#[gpui::test]
+fn queued_pending_card_renders_dismiss_button_and_dismisses_cleanly(cx: &mut TestAppContext) {
+    let (shell, cx) = fixture(cx, "chat-queued-dismiss-ui", vec![]);
+    let key = local_key(SESSION);
+
+    cx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.chat.pending_prompts.insert(
+                key.clone(),
+                vec![super::PendingChatPrompt {
+                    id: 91,
+                    origin_item: 0,
+                    submitted_payload: "stuck queued prompt".into(),
+                    display_text: "stuck queued prompt".into(),
+                    attachments: Vec::new(),
+                    status: super::PendingStatus::Queued,
+                    submitted_at_ms: 1_796_109_413_000,
+                }],
+            );
+            s.chat.pending_revision = s.chat.pending_revision.wrapping_add(1);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("chat-pending-card").is_some());
+    let dismiss_btn = cx
+        .debug_bounds("chat-pending-dismiss")
+        .expect("queued pending card must expose a dismiss button");
+    cx.simulate_click(dismiss_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("chat-pending-card").is_none());
+    shell.read_with(cx, |s, _| {
+        assert!(
+            !s.chat.pending_prompts.contains_key(&key),
+            "clicking dismiss on queued pending card must clear it cleanly"
+        );
+    });
+}
