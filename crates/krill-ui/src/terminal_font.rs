@@ -40,17 +40,17 @@ const PROBE_TOLERANCE_PX: f32 = 0.01;
 /// 판정용 크기. advance는 크기에 비례하므로 값은 판정 결과에 영향이 없다.
 const PROBE_SIZE: gpui::Pixels = px(12.);
 
-/// advance 균일성(고정폭) 판정. 유한하지 않거나 차이가 허용치를 넘으면 거짓이다.
+/// advance 균일성(고정폭) 판정. 유한한 양수가 아니거나 차이가 허용치를 넘으면 거짓이다.
 #[must_use]
 pub fn uniform(widths: &[f32; PROBE_LEN]) -> bool {
     let mut iter = widths.iter();
     let Some(first) = iter.next() else {
         return false;
     };
-    if !first.is_finite() {
+    if !first.is_finite() || *first <= 0.0 {
         return false;
     }
-    iter.all(|w| w.is_finite() && (w - first).abs() <= PROBE_TOLERANCE_PX)
+    iter.all(|w| w.is_finite() && *w > 0.0 && (w - first).abs() <= PROBE_TOLERANCE_PX)
 }
 
 /// 실제로 그릴 글꼴(OWE-899).
@@ -188,11 +188,16 @@ mod tests {
     }
 
     #[test]
-    fn uniform_accepts_only_equal_finite_advances() {
+    fn uniform_accepts_only_equal_positive_finite_advances() {
         assert!(uniform(&MONO));
         assert!(!uniform(&PROPORTIONAL));
+        assert!(!uniform(&[0.0; PROBE_LEN]));
+        assert!(!uniform(&[-7.2; PROBE_LEN]));
         assert!(!uniform(&[7.2, 7.2, 7.2, 7.2, 7.2, 7.2, f32::NAN]));
         assert!(!uniform(&[7.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.25]));
+        let eff = effective_font_with("ZeroWidthFont", |_| Some([0.0; PROBE_LEN]));
+        assert_eq!(eff.family.as_ref(), FALLBACK_FAMILY);
+        assert!(eff.replaced);
     }
 
     #[test]
