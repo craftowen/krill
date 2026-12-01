@@ -8822,6 +8822,10 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
                 s.chat_submit_blocked_reason(&key, cx),
                 Some(ChatSubmitBlock::PausedBot)
             );
+            assert!(
+                s.notice.is_none(),
+                "blocked paused submit must rely on the paused banner instead of popping a top-right toast over its Resume CTA"
+            );
             s.chat.side_chat_mode.remove(&key);
             s.chat.pending_prompts.remove(&key);
             pane
@@ -8870,6 +8874,10 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
         });
     });
     cx.run_until_parked();
+    assert!(
+        !shell.read_with(cx, Shell::has_notifications),
+        "no top-right toast should occlude chat-bot-exited-resume"
+    );
     assert!(
         cx.debug_bounds("chat-bot-exited-banner").is_some(),
         "exited bot session must render chat-bot-exited-banner"

@@ -5528,16 +5528,10 @@ impl Shell {
         }
         let agent_state = self.session_agent_state(&key.0, key.1, cx);
         // CHAT-8 / CHAT-3: Never clear/drop the draft when the bot is paused, the session has
-        // exited, or the session is still starting/linking.
-        if let Some(block) = self.chat_submit_blocked_reason(key, cx) {
-            if block == ChatSubmitBlock::PausedBot {
-                self.notice = Some(
-                    krill_app_core::i18n::catalog::bots::OPEN_CHAT_PAUSED_TOOLTIP
-                        .get()
-                        .to_owned(),
-                );
-                cx.notify();
-            }
+        // exited, or the session is still starting/linking. Paused and exited bot chats already
+        // render dedicated top banners with Resume CTAs; avoid popping a top-right toast that
+        // slides over those banner buttons.
+        if self.chat_submit_blocked_reason(key, cx).is_some() {
             return;
         }
         let working = agent_state == krill_proto::control::AgentState::Working;

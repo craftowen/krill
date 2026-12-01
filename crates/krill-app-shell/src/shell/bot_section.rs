@@ -916,6 +916,9 @@ impl Shell {
             b.paused = paused;
         }
         self.set_cached_bot_paused(&host_owned, &bot_id, paused);
+        if !paused && self.notice.as_deref() == Some(text::OPEN_CHAT_PAUSED_TOOLTIP.get()) {
+            self.notice = None;
+        }
         cx.notify();
         let revert_id = bot_id.clone();
         cx.spawn(async move |this, cx| {

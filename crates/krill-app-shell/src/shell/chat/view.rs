@@ -3049,6 +3049,7 @@ impl Shell {
                         .outline()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.set_bot_paused_on(&bot_host, bot_id.clone(), false, cx);
                         })),
                 )
@@ -3127,6 +3128,7 @@ impl Shell {
                         .outline()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.start_bot_session_in_on(
                                 &bot_host,
                                 bot_id.clone(),
