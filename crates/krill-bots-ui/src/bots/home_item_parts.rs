@@ -372,7 +372,8 @@ impl View {
                         &filter.chat_scope,
                     )
                     && (!filter.needs_you_only
-                        || item.status == krill_proto::bots::BotItemStatus::NeedsYou)
+                        || (item.status == krill_proto::bots::BotItemStatus::NeedsYou
+                            && !super::home::is_snoozed(item, now)))
             });
             return grouped(shown, |i| self.item_live(i), Some(5), now)
                 .iter()
@@ -383,7 +384,9 @@ impl View {
         let selected_bot = self.selected_bot_id.as_ref();
         let shown = self.items.items.iter().filter(|i| {
             selected_bot.is_none_or(|id| &i.owner_bot_id == id)
-                && (!filter_on || i.status == krill_proto::bots::BotItemStatus::NeedsYou)
+                && (!filter_on
+                    || (i.status == krill_proto::bots::BotItemStatus::NeedsYou
+                        && !super::home::is_snoozed(i, now)))
         });
         let stale_days = self.selected_bot_id.as_ref().map_or_else(
             || krill_proto::bots::BotItemsStale::default().days(),
@@ -506,6 +509,11 @@ impl View {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        // Yield all pane-level chords while an overlay modal (Snooze picker or Waiting note dialog)
+        // is mounted inside `bot-item-pane`, so Escape closes the modal rather than the item below it.
+        if self.items.snooze_pick.is_some() || self.items.cancel_ask.is_some() {
+            return;
+        }
         let k = &ev.keystroke;
         let m = k.modifiers;
         let step = m.alt && m.platform && !m.shift && !m.control;
@@ -2642,6 +2650,240 @@ mod tests {
                 v.toggle_group_filter_bot(b2.clone(), cx);
                 assert_eq!(v.walk_order(), vec!["u-need-2"]);
             });
+        });
+    }
+
+    #[gpui::test]
+    fn walk_order_excludes_snoozed_needs_you_items_when_needs_you_filter_is_active(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::bots::{BotId, BotItemStatus, BotRpcResponse};
+        use std::sync::Arc;
+        let now = now_unix_ms();
+        let b1 = BotId::new("walk-snooze-a").unwrap();
+        let b2 = BotId::new("walk-snooze-b").unwrap();
+        let cfg1 = BotConfig::new(b1.clone(), "Alpha", "agy", now).unwrap();
+        let cfg2 = BotConfig::new(b2.clone(), "Beta", "agy", now).unwrap();
+
+        let mk = |owner: &BotId, uid: &str, n: u64, snoozed: bool| BotItem {
+            uid: uid.to_owned(),
+            number: n,
+            owner_bot_id: owner.clone(),
+            title: format!("Item {uid}"),
+            description: Some("grp-snooze".to_owned()),
+            done_means: None,
+            status: BotItemStatus::NeedsYou,
+            links: vec![],
+            events: vec![],
+            close_note: None,
+            snoozed_until_ms: snoozed.then_some(now + n * 3_600_000),
+            version: 1,
+            last_activity_at_ms: now - n * 1_000,
+            created_at_ms: now - n * 1_000,
+            updated_at_ms: now - n * 1_000,
+            closed_at_ms: None,
+            waiting_reason: None,
+            waiting_since_ms: None,
+        };
+        let items = vec![
+            mk(&b1, "u-active-1", 1, false),
+            mk(&b1, "u-snoozed-1", 2, true),
+            mk(&b2, "u-active-2", 3, false),
+            mk(&b2, "u-snoozed-2", 4, true),
+        ];
+        let bots_rpc = vec![cfg1, cfg2];
+        let items_rpc = items.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots_rpc.clone())),
+            BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(items_rpc.clone())),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.run_until_parked();
+
+        // Single-bot Home: `needs_you_only` excludes snoozed NeedsYou items from walk_order.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&b1, super::super::DetailTab::Items, cx);
+                v.items.set_items(items.clone());
+                v.items.needs_you_only = true;
+                assert_eq!(v.walk_order(), vec!["u-active-1"]);
+                v.items.needs_you_only = false;
+                assert_eq!(v.walk_order(), vec!["u-active-1", "u-snoozed-1"]);
+            });
+        });
+
+        // Group panel: `filter.needs_you_only` excludes snoozed NeedsYou items from walk_order.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_group_in_panel("grp-snooze", &[b1.clone(), b2.clone()], &[], cx);
+                v.items.set_items_uncached(items.clone());
+                v.group_panel.filter.needs_you_only = true;
+                assert_eq!(v.walk_order(), vec!["u-active-1", "u-active-2"]);
+                v.group_panel.filter.needs_you_only = false;
+                assert_eq!(
+                    v.walk_order(),
+                    vec!["u-active-1", "u-active-2", "u-snoozed-1", "u-snoozed-2"]
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn item_key_yields_escape_and_nav_chords_while_snooze_or_waiting_modal_is_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::bots::{BotId, BotItemStatus, BotRpcResponse};
+        use std::sync::Arc;
+        let now = now_unix_ms();
+        let b1 = BotId::new("item-modal-esc").unwrap();
+        let cfg1 = BotConfig::new(b1.clone(), "Alpha", "agy", now).unwrap();
+        let mk = |uid: &str, n: u64| BotItem {
+            uid: uid.to_owned(),
+            number: n,
+            owner_bot_id: b1.clone(),
+            title: format!("Item {uid}"),
+            description: None,
+            done_means: None,
+            status: BotItemStatus::Planned,
+            links: vec![],
+            events: vec![],
+            close_note: None,
+            snoozed_until_ms: None,
+            version: 1,
+            last_activity_at_ms: now - n * 1_000,
+            created_at_ms: now - n * 1_000,
+            updated_at_ms: now - n * 1_000,
+            closed_at_ms: None,
+            waiting_reason: None,
+            waiting_since_ms: None,
+        };
+        let items = vec![mk("u-1", 1), mk("u-2", 2)];
+        let bots_rpc = vec![cfg1];
+        let items_rpc = items.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots_rpc.clone())),
+            BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(items_rpc.clone())),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.simulate_resize(gpui::size(px(460.), px(900.)));
+        vcx.run_until_parked();
+
+        // Open item u-1 and then open Snooze picker from inside bot-item-pane.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&b1, super::super::DetailTab::Items, cx);
+                v.items.set_items_for_bot(&b1, items.clone());
+                v.open_home_item("u-1".to_owned(), cx);
+                v.open_snooze_pick_in(b1.clone(), vec!["u-1".to_owned()], window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("bot-item-pane").is_some());
+        assert!(vcx.debug_bounds("bot-snooze-pick").is_some());
+
+        // Navigation chords must NOT switch/close the item underneath the open Snooze modal.
+        for chord in ["alt-cmd-down", "cmd-[", "alt-left"] {
+            vcx.simulate_keystrokes(chord);
+            vcx.run_until_parked();
+            view.read_with(vcx, |v, _| {
+                assert_eq!(
+                    v.items.open_uid.as_deref(),
+                    Some("u-1"),
+                    "{chord} must not navigate item while Snooze picker is open"
+                );
+                assert!(v.items.snooze_pick.is_some());
+            });
+        }
+
+        // Escape must dismiss ONLY the Snooze modal and keep the item detail pane open.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(
+                v.items.snooze_pick.is_none(),
+                "Escape must close Snooze modal"
+            );
+            assert_eq!(
+                v.items.open_uid.as_deref(),
+                Some("u-1"),
+                "Escape while Snooze modal is open must NOT close bot-item-pane underneath"
+            );
+        });
+
+        // Open Waiting note dialog from inside bot-item-pane.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.ask_waiting(
+                    b1.clone(),
+                    vec![("u-1".to_owned(), "Item u-1".to_owned())],
+                    None,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("bot-wait-ask").is_some());
+
+        // Navigation chords must NOT switch/close the item underneath Waiting dialog.
+        for chord in ["alt-cmd-down", "cmd-["] {
+            vcx.simulate_keystrokes(chord);
+            vcx.run_until_parked();
+            view.read_with(vcx, |v, _| {
+                assert_eq!(
+                    v.items.open_uid.as_deref(),
+                    Some("u-1"),
+                    "{chord} must not navigate item while Waiting dialog is open"
+                );
+                assert!(v.items.cancel_ask.is_some());
+            });
+        }
+
+        // Escape must dismiss ONLY the Waiting dialog and keep bot-item-pane open.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(
+                v.items.cancel_ask.is_none(),
+                "Escape must close Waiting dialog"
+            );
+            assert_eq!(
+                v.items.open_uid.as_deref(),
+                Some("u-1"),
+                "Escape while Waiting dialog is open must NOT close bot-item-pane underneath"
+            );
+        });
+
+        // Subsequent Escape (no overlay open) with focus inside bot-item-pane closes it as expected.
+        vcx.update(|window, cx| {
+            let inp = view
+                .read(cx)
+                .items
+                .comment_inputs
+                .get("u-1")
+                .expect("comment input mounted inside bot-item-pane")
+                .clone();
+            inp.update(cx, |st, cx| st.focus(window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(
+                v.items.open_uid.is_none(),
+                "Escape with no overlay must close bot-item-pane"
+            );
         });
     }
 }

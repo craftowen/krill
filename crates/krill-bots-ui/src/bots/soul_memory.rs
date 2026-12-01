@@ -1203,25 +1203,32 @@ impl View {
                 }
                 this.soul_memory.look_around_running.remove(&bot_id);
                 this.look_tasks.remove(&bot_id);
-                if this.selected_bot_id.as_ref() != Some(&bot_id) {
-                    cx.notify();
-                    return;
-                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
                 match res {
                     Ok(
                         BotRpcResponse::LookAroundResult { suggestions, .. }
                         | BotRpcResponse::Suggestions(suggestions),
                     ) => {
-                        this.soul_memory.suggestions = suggestions;
+                        let filtered: Vec<BotSuggestion> = suggestions
+                            .into_iter()
+                            .filter(|s| s.bot_id == bot_id)
+                            .collect();
+                        this.soul_memory
+                            .suggestions_cache
+                            .insert(bot_id.clone(), filtered.clone());
+                        if same_bot {
+                            this.soul_memory.suggestions = filtered;
+                        }
                     }
-                    Ok(other) => {
+                    Ok(other) if same_bot => {
                         this.error = Some(SharedString::from(format!(
                             "unexpected RunLookAround response: {other:?}"
                         )));
                     }
-                    Err(err) => {
+                    Err(err) if same_bot => {
                         this.error = Some(SharedString::from(err));
                     }
+                    Ok(_) | Err(_) => {}
                 }
                 cx.notify();
             })
@@ -1349,17 +1356,28 @@ impl View {
                 this.soul_memory.busy = false;
                 match res {
                     Ok(BotRpcResponse::SessionStarted {
-                        bot_id, session_id, ..
+                        bot_id: started_bot,
+                        session_id,
+                        ..
                     }) => {
                         this.soul_memory
                             .suggestions
                             .retain(|s| s.id != suggestion_id);
-                        cx.emit(OpenSession { bot_id, session_id });
+                        this.soul_memory
+                            .suggestions_cache
+                            .insert(bot_id.clone(), this.soul_memory.suggestions.clone());
+                        cx.emit(OpenSession {
+                            bot_id: started_bot,
+                            session_id,
+                        });
                     }
                     Ok(BotRpcResponse::Item(item)) => {
                         this.soul_memory
                             .suggestions
                             .retain(|s| s.id != suggestion_id);
+                        this.soul_memory
+                            .suggestions_cache
+                            .insert(bot_id.clone(), this.soul_memory.suggestions.clone());
                         this.items.push_front_item(*item);
                         this.sync_open_items_for_bot(&bot_id);
                         this.emit_badge(cx);
@@ -1368,6 +1386,9 @@ impl View {
                         this.soul_memory
                             .suggestions
                             .retain(|s| s.id != suggestion_id);
+                        this.soul_memory
+                            .suggestions_cache
+                            .insert(bot_id.clone(), this.soul_memory.suggestions.clone());
                     }
                     Err(err) => this.error = Some(SharedString::from(err)),
                 }
@@ -1420,6 +1441,9 @@ impl View {
                         this.soul_memory
                             .suggestions
                             .retain(|s| s.id != suggestion_id);
+                        this.soul_memory
+                            .suggestions_cache
+                            .insert(bot_id_check, this.soul_memory.suggestions.clone());
                     }
                     Err(err) => this.error = Some(SharedString::from(err)),
                 }
@@ -1744,6 +1768,7 @@ impl View {
                                                             },
                                                         ),
                                                     );
+                                                    inp.update(cx, |s, cx| s.focus(window, cx));
                                                     this.soul_memory.fact_edit_input = Some(inp);
                                                     this.soul_memory.editing_fact =
                                                         Some((idx, fact_for_edit_start.clone()));

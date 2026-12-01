@@ -883,6 +883,91 @@ impl View {
         self.confirm_select_bot(bot_id, cx);
     }
 
+    /// Tears down per-bot UI state, secret/draft inputs, in-flight per-bot tasks, and subpages
+    /// when switching away from `prev_id` (or deleting it), then hydrates SWR caches for `next_id`.
+    fn reset_state_for_bot_switch(
+        &mut self,
+        prev_id: Option<&BotId>,
+        next_id: Option<&BotId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.armed_delete_bot = None;
+        self.soul_memory.armed_forget = None;
+        self.soul_memory.discard_unsaved_edits();
+        self.soul_memory.reset_for_bot_switch();
+        self.pending_switch_bot = None;
+        self.panel_switch_dismissed_for = None;
+        if let Some(prev) = prev_id {
+            self.items.clear_seen_for(prev);
+        }
+        if let Some(next) = next_id {
+            self.items.clear_seen_for(next);
+        }
+        // Cancel in-flight per-bot tasks so late responses from the previous bot cannot
+        // overwrite the newly selected bot's state (UB-20, UB-29).
+        self.memory_task = None;
+        self.tidy_task = None;
+        self.topic_read_task = None;
+        self.settings_save_task = None;
+        // Keep `self.patch_task` alive across bot switches so rapid queued patches in
+        // `settings.patch_queue` still finish persisting (`start_patch_update` and
+        // `start_remove_members` gate UI sync by `same_bot` and `req_host`).
+        self.item_task = None;
+        self.open_chat_task = None;
+        self.sessions_task = None;
+        self.mark_items_seen_task = None;
+        self.connector_task = None;
+        self.tools_task = None;
+        self.avatar_task = None;
+        self.chats.loading = false;
+        self.chats.opening = false;
+        self.soul_memory.busy = false;
+        self.soul_memory.tidy_running = false;
+        self.settings.saving = false;
+        self.connectors.busy = false;
+        self.tools.busy = false;
+        self.items.cancel_tasks_on_switch();
+        // Home's items, open item, filter, folds, dialogs and look error belong to the last bot.
+        // Hydrate per-bot SWR caches immediately on switch; clear stale previous-bot data on cache miss.
+        if !next_id.is_some_and(|id| self.items.restore_cached(id)) {
+            self.items.clear_items();
+        }
+        self.items.open_uid = None;
+        self.items.needs_you_only = false;
+        self.items.folds.clear();
+        self.items.group_shown.clear();
+        self.items.look_error = None;
+        self.items.snooze_pick = None;
+        self.items.cancel_ask = None;
+        self.items.stale_confirm = None;
+        self.items.selected.clear();
+        self.items.upcoming = next_id.and_then(|id| self.items.upcoming_cache.get(id).cloned());
+        self.soul_memory.suggestions = next_id
+            .and_then(|id| self.soul_memory.suggestions_cache.get(id).cloned())
+            .unwrap_or_default();
+        self.connectors.bot_statuses = next_id
+            .and_then(|id| self.connectors.statuses_cache.get(id).cloned())
+            .unwrap_or_default();
+        self.connectors.bot_access_requests = next_id
+            .and_then(|id| self.connectors.access_requests_cache.get(id).cloned())
+            .unwrap_or_default();
+        self.detail_in_flight = None;
+        self.detail_loaded_scopes = None;
+        self.connectors.page = None;
+        self.connectors.adding = None;
+        self.connectors.add_rail = 0;
+        clear_input_on_window(&mut self.connectors.add_search, self.window_handle, cx);
+        // Clear unsaved secret/credential inputs across bot switches (UB-47).
+        self.clear_connector_inputs_on_bot_switch(cx);
+        self.clear_tool_inputs_on_bot_switch(cx);
+        // Reset per-bot settings pages, inline rename, quick-add drafts, and in-flight extras
+        // so switching bots never leaks previous-bot state or renames the new bot.
+        self.settings.reset_pages();
+        self.settings.extras_task = None;
+        self.connectors.needs_sync_from_bot = true;
+        self.settings.needs_sync_from_bot = true;
+    }
+
     pub fn confirm_select_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
         self.armed_delete_bot = None;
         self.soul_memory.armed_forget = None;
@@ -893,80 +978,8 @@ impl View {
         self.error = None;
         self.notice = None;
         if self.selected_bot_id.as_ref() != Some(&bot_id) {
-            self.soul_memory.reset_for_bot_switch();
-            if let Some(prev_id) = self.selected_bot_id.clone() {
-                self.items.clear_seen_for(&prev_id);
-            }
-            self.items.clear_seen_for(&bot_id);
-            // Cancel in-flight per-bot tasks so late responses from the previous bot cannot
-            // overwrite the newly selected bot's state (UB-20, UB-29).
-            self.memory_task = None;
-            self.tidy_task = None;
-            self.topic_read_task = None;
-            self.settings_save_task = None;
-            // Keep `self.patch_task` alive across bot switches so rapid queued patches in
-            // `settings.patch_queue` still finish persisting (`start_patch_update` and
-            // `start_remove_members` gate UI sync by `same_bot` and `req_host`).
-            self.item_task = None;
-            self.open_chat_task = None;
-            self.sessions_task = None;
-            self.mark_items_seen_task = None;
-            self.connector_task = None;
-            self.tools_task = None;
-            self.avatar_task = None;
-            self.chats.loading = false;
-            self.chats.opening = false;
-            self.soul_memory.busy = false;
-            self.soul_memory.tidy_running = false;
-            self.settings.saving = false;
-            self.connectors.busy = false;
-            self.tools.busy = false;
-            self.items.cancel_tasks_on_switch();
-            // Home's items, open item, filter, folds, dialogs and look error belong to the last bot.
-            // Hydrate per-bot SWR caches immediately on switch; clear stale previous-bot data on cache miss.
-            if !self.items.restore_cached(&bot_id) {
-                self.items.clear_items();
-            }
-            self.items.open_uid = None;
-            self.items.needs_you_only = false;
-            self.items.folds.clear();
-            self.items.group_shown.clear();
-            self.items.look_error = None;
-            self.items.snooze_pick = None;
-            self.items.cancel_ask = None;
-            self.items.stale_confirm = None;
-            self.items.selected.clear();
-            self.items.upcoming = self.items.upcoming_cache.get(&bot_id).cloned();
-            self.soul_memory.suggestions = self
-                .soul_memory
-                .suggestions_cache
-                .get(&bot_id)
-                .cloned()
-                .unwrap_or_default();
-            self.connectors.bot_statuses = self
-                .connectors
-                .statuses_cache
-                .get(&bot_id)
-                .cloned()
-                .unwrap_or_default();
-            self.connectors.bot_access_requests = self
-                .connectors
-                .access_requests_cache
-                .get(&bot_id)
-                .cloned()
-                .unwrap_or_default();
-            self.detail_in_flight = None;
-            self.detail_loaded_scopes = None;
-            self.connectors.adding = None;
-            self.connectors.add_rail = 0;
-            clear_input_on_window(&mut self.connectors.add_search, self.window_handle, cx);
-            // Clear unsaved secret/credential inputs across bot switches (UB-47).
-            self.clear_connector_inputs_on_bot_switch(cx);
-            self.clear_tool_inputs_on_bot_switch(cx);
-            // Reset per-bot settings pages, inline rename, quick-add drafts, and in-flight extras
-            // so switching bots in the modal never leaks previous-bot state or renames the new bot.
-            self.settings.reset_pages();
-            self.settings.extras_task = None;
+            let prev_id = self.selected_bot_id.clone();
+            self.reset_state_for_bot_switch(prev_id.as_ref(), Some(&bot_id), cx);
         }
         self.selected_bot_id = Some(bot_id.clone());
         self.screen = Screen::Detail;
@@ -1584,11 +1597,18 @@ impl View {
             .iter()
             .find(|b| b.id == bot_id)
             .map_or(0, |b| b.created_at_ms);
-        if let Some(live) = self.bot_sessions.iter().find(|s| {
-            s.bot_id == bot_id
-                && s.live
-                && krill_proto::bots::session_belongs_to_bot(bot_created, s.created_at_ms)
-        }) {
+        if let Some(live) = self
+            .bot_sessions
+            .iter()
+            .filter(|s| {
+                s.bot_id == bot_id
+                    && s.live
+                    && krill_proto::bots::session_belongs_to_bot(bot_created, s.created_at_ms)
+            })
+            // Match `rpc::sidebar_snapshot_on`: prefer live Home Chat (`link_id.is_none()`) over
+            // linked/side threads, then newest session.
+            .min_by_key(|s| (s.link_id.is_some(), std::cmp::Reverse(s.created_at_ms)))
+        {
             cx.emit(OpenSession {
                 bot_id,
                 session_id: live.session_id,
@@ -1983,36 +2003,24 @@ impl View {
                         this.settings.avatar_cache.remove(&bot_id);
                         this.settings.avatar_stamp_cache.remove(&bot_id);
                         this.settings.extras.remove(&bot_id);
+                        this.settings.patch_queue.retain(|p| p.bot_id() != &bot_id);
+                        this.look_tasks.remove(&bot_id);
+                        this.soul_memory.look_around_running.remove(&bot_id);
+                        this.tools
+                            .mcp_oauth_states
+                            .retain(|(id, _), _| id != &bot_id);
                         if this.selected_bot_id.as_ref() == Some(&bot_id) {
-                            this.items.open_uid = None;
-                            this.items.look_error = None;
-                            this.items.snooze_pick = None;
-                            this.items.cancel_ask = None;
-                            this.items.stale_confirm = None;
-                            this.items.selected.clear();
-                            this.items.upcoming = None;
-                            this.connectors.adding = None;
-                            this.connectors.add_rail = 0;
-                            clear_input_on_window(
-                                &mut this.connectors.add_search,
-                                this.window_handle,
-                                cx,
-                            );
                             // In Mode::Panel a bot page keeps its own bot identity rather than
                             // silently switching the inspector to an unrelated bot.
-                            this.selected_bot_id = if this.mode == Mode::Panel {
+                            let next_id = if this.mode == Mode::Panel {
                                 None
                             } else {
                                 this.bots.first().map(|b| b.id.clone())
                             };
-                            if let Some(next_id) = this.selected_bot_id.clone() {
+                            this.reset_state_for_bot_switch(Some(&bot_id), next_id.as_ref(), cx);
+                            this.selected_bot_id.clone_from(&next_id);
+                            if let Some(next_id) = next_id {
                                 this.load_selected_bot_detail(next_id, cx);
-                            } else {
-                                this.items.clear_items();
-                                this.soul_memory.set_loaded(String::new(), String::new());
-                                this.soul_memory.suggestions.clear();
-                                this.connectors.bot_statuses.clear();
-                                this.connectors.bot_access_requests.clear();
                             }
                         }
                         this.emit_badge(cx);
@@ -2059,9 +2067,21 @@ impl View {
             cx.notify();
             return;
         }
+        if self.items.stale_confirm.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.connectors.adding.take().is_some() {
             self.connectors.add_rail = 0;
             clear_input_on_window(&mut self.connectors.add_search, self.window_handle, cx);
+            cx.notify();
+            return;
+        }
+        if self.settings.inline_name_editing {
+            self.cancel_inline_name_edit(cx);
+            return;
+        }
+        if self.soul_memory.editing_fact.take().is_some() {
             cx.notify();
             return;
         }

@@ -571,6 +571,9 @@ impl View {
     fn sync_bot_connector_statuses(&mut self, bot_id: &BotId, statuses: Vec<BotConnectorStatus>) {
         self.all_connector_statuses.retain(|s| &s.bot_id != bot_id);
         self.all_connector_statuses.extend(statuses.iter().cloned());
+        self.connectors
+            .statuses_cache
+            .insert(bot_id.clone(), statuses.clone());
         if self.selected_bot_id.as_ref().is_none_or(|id| id == bot_id) {
             self.connectors.bot_statuses = statuses;
         }
@@ -1206,6 +1209,14 @@ impl View {
                                 *slot = decided.clone();
                             }
                         }
+                        if let Some(cached) = this
+                            .connectors
+                            .access_requests_cache
+                            .get_mut(&decided.bot_id)
+                            && let Some(slot) = cached.iter_mut().find(|r| r.token == decided.token)
+                        {
+                            *slot = decided;
+                        }
                         if let Some(updated) = updated_bot {
                             this.upsert_bot_config(updated);
                         }
@@ -1300,6 +1311,19 @@ impl View {
                             } else {
                                 this.all_access_requests.push(decided.clone());
                             }
+                            if let Some(cached) = this
+                                .connectors
+                                .access_requests_cache
+                                .get_mut(&decided.bot_id)
+                            {
+                                if let Some(slot) =
+                                    cached.iter_mut().find(|r| r.token == decided.token)
+                                {
+                                    *slot = decided.clone();
+                                } else {
+                                    cached.push(decided.clone());
+                                }
+                            }
                             if this.selected_bot_id.as_ref() == Some(&decided.bot_id) {
                                 if let Some(slot) = this
                                     .connectors
@@ -1315,9 +1339,17 @@ impl View {
                         }
                         if let Some(all) = all_req {
                             this.all_access_requests.clone_from(&all);
+                            for (bid, cached) in &mut this.connectors.access_requests_cache {
+                                *cached =
+                                    all.iter().filter(|r| &r.bot_id == bid).cloned().collect();
+                            }
                             if let Some(bid) = &this.selected_bot_id {
-                                this.connectors.bot_access_requests =
+                                let for_bot: Vec<_> =
                                     all.into_iter().filter(|r| &r.bot_id == bid).collect();
+                                this.connectors
+                                    .access_requests_cache
+                                    .insert(bid.clone(), for_bot.clone());
+                                this.connectors.bot_access_requests = for_bot;
                             }
                         }
                         if let Some(updated) = updated_bot {

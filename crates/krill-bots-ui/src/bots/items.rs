@@ -226,10 +226,19 @@ impl ItemsState {
         self.items_rev = self.items_rev.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub(super) fn set_items(&mut self, items: Vec<BotItem>) {
-        if let Some(bot_id) = items.first().map(|i| i.owner_bot_id.clone()) {
+        if let Some(bot_id) = items.first().map(|i| i.owner_bot_id.clone())
+            && items.iter().all(|i| i.owner_bot_id == bot_id)
+        {
             self.items_cache.insert(bot_id, items.clone());
         }
+        self.items = items;
+        self.bump_items_rev();
+    }
+
+    /// Replaces `self.items` without touching per-bot SWR `items_cache` (used for multi-bot group panels).
+    pub(super) fn set_items_uncached(&mut self, items: Vec<BotItem>) {
         self.items = items;
         self.bump_items_rev();
     }
@@ -258,7 +267,13 @@ impl ItemsState {
     pub(super) fn push_front_item(&mut self, item: BotItem) {
         let bot_id = item.owner_bot_id.clone();
         self.items.insert(0, item);
-        self.items_cache.insert(bot_id, self.items.clone());
+        let owned: Vec<BotItem> = self
+            .items
+            .iter()
+            .filter(|i| i.owner_bot_id == bot_id)
+            .cloned()
+            .collect();
+        self.items_cache.insert(bot_id, owned);
         self.bump_items_rev();
     }
 
@@ -1910,57 +1925,60 @@ impl View {
                                         })),
                                 )
                             })
-                            .child({
+                            .when(item.status.is_open(), |d| {
                                 let bid = format!("bots-item-snooze-{uid_snooze}");
                                 let sel = bid.clone();
-                                ui::ghost(
-                                    SharedString::from(bid),
-                                    if is_snoozed {
-                                        text::ACT_UNSNOOZE.get()
-                                    } else {
-                                        text::ACT_SNOOZE_1H.get()
-                                    },
-                                )
-                                .debug_selector(move || sel.clone())
-                                .disabled(self.items.busy)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let target = if is_snoozed {
-                                            None
-                                        } else {
-                                            Some(now_unix_ms().saturating_add(3_600_000))
-                                        };
-                                        this.snooze_item(
-                                            bot_snooze.clone(),
-                                            uid_snooze.clone(),
-                                            target,
-                                            cx,
-                                        );
-                                    },
-                                ))
-                            })
-                            .when(!is_snoozed, |d| {
+                                let bid24 = format!("bots-item-snooze24-{uid_snooze24}");
+                                let sel24 = bid24.clone();
                                 d.child(
                                     ui::ghost(
-                                        SharedString::from(format!(
-                                            "bots-item-snooze24-{uid_snooze24}"
-                                        )),
-                                        text::ACT_SNOOZE_24H.get(),
+                                        SharedString::from(bid),
+                                        if is_snoozed {
+                                            text::ACT_UNSNOOZE.get()
+                                        } else {
+                                            text::ACT_SNOOZE_1H.get()
+                                        },
                                     )
+                                    .debug_selector(move || sel.clone())
                                     .disabled(self.items.busy)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            let target =
-                                                Some(now_unix_ms().saturating_add(86_400_000));
+                                            let target = if is_snoozed {
+                                                None
+                                            } else {
+                                                Some(now_unix_ms().saturating_add(3_600_000))
+                                            };
                                             this.snooze_item(
-                                                bot_snooze24.clone(),
-                                                uid_snooze24.clone(),
+                                                bot_snooze.clone(),
+                                                uid_snooze.clone(),
                                                 target,
                                                 cx,
                                             );
                                         },
                                     )),
                                 )
+                                .when(!is_snoozed, |dd| {
+                                    dd.child(
+                                        ui::ghost(
+                                            SharedString::from(bid24),
+                                            text::ACT_SNOOZE_24H.get(),
+                                        )
+                                        .debug_selector(move || sel24.clone())
+                                        .disabled(self.items.busy)
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let target =
+                                                    Some(now_unix_ms().saturating_add(86_400_000));
+                                                this.snooze_item(
+                                                    bot_snooze24.clone(),
+                                                    uid_snooze24.clone(),
+                                                    target,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                })
                             }),
                     ),
             );
@@ -2818,6 +2836,86 @@ mod tests {
             vcx.debug_bounds("bots-item-decision-u-partial-1-0")
                 .is_some(),
             "remaining unanswered decision slot must stay interactive"
+        );
+    }
+
+    #[gpui::test]
+    fn modal_items_tab_hides_snooze_buttons_on_closed_items(cx: &mut gpui::TestAppContext) {
+        let now = now_unix_ms();
+        let bot_id = BotId::new("modal-snooze-bot").unwrap();
+        let cfg = BotConfig::new(bot_id.clone(), "Alpha", "agy", now).unwrap();
+
+        let mk = |uid: &str, number: u64, status: BotItemStatus| BotItem {
+            uid: uid.to_owned(),
+            number,
+            owner_bot_id: bot_id.clone(),
+            title: format!("Item {uid}"),
+            description: None,
+            done_means: None,
+            status,
+            links: vec![],
+            events: vec![],
+            close_note: None,
+            snoozed_until_ms: None,
+            version: 1,
+            last_activity_at_ms: now - 1_000,
+            created_at_ms: now - 2_000,
+            updated_at_ms: now - 1_000,
+            closed_at_ms: (!status.is_open()).then_some(now - 500),
+            waiting_reason: None,
+            waiting_since_ms: None,
+        };
+
+        let open_item = mk("u-open", 1, BotItemStatus::Planned);
+        let done_item = mk("u-done", 2, BotItemStatus::Done);
+        let canceled_item = mk("u-canceled", 3, BotItemStatus::Canceled);
+        let bots_rpc = vec![cfg];
+        let items_rpc = vec![open_item, done_item, canceled_item];
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots_rpc.clone())),
+            BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(items_rpc.clone())),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.simulate_resize(gpui::size(px(1000.), px(900.)));
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.items.filter = ItemFilter::All;
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("bots-item-snooze-u-open").is_some(),
+            "open item must show Snooze 1h button"
+        );
+        assert!(
+            vcx.debug_bounds("bots-item-snooze24-u-open").is_some(),
+            "open item must show Snooze 24h button"
+        );
+        assert!(
+            vcx.debug_bounds("bots-item-snooze-u-done").is_none(),
+            "Done item must not show Snooze 1h button"
+        );
+        assert!(
+            vcx.debug_bounds("bots-item-snooze24-u-done").is_none(),
+            "Done item must not show Snooze 24h button"
+        );
+        assert!(
+            vcx.debug_bounds("bots-item-snooze-u-canceled").is_none(),
+            "Canceled item must not show Snooze 1h button"
+        );
+        assert!(
+            vcx.debug_bounds("bots-item-snooze24-u-canceled").is_none(),
+            "Canceled item must not show Snooze 24h button"
         );
     }
 }

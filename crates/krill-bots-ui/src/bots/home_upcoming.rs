@@ -422,8 +422,13 @@ impl View {
                         }
                     }
                 }
-                if same_bot && up.is_some() {
-                    this.items.upcoming = up;
+                if let Some(up) = up {
+                    this.items
+                        .upcoming_cache
+                        .insert(req_bot.clone(), up.clone());
+                    if same_bot {
+                        this.items.upcoming = Some(up);
+                    }
                 }
                 cx.notify();
             })
@@ -491,25 +496,34 @@ impl View {
                 }
                 this.soul_memory.look_around_running.remove(&req_bot);
                 this.look_tasks.remove(&req_bot);
-                if this.selected_bot_id.as_ref() != Some(&req_bot) {
-                    cx.notify();
-                    return;
-                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
                 match res {
                     Ok(
                         BotRpcResponse::LookAroundResult { suggestions, .. }
                         | BotRpcResponse::Suggestions(suggestions),
                     ) => {
-                        this.soul_memory.suggestions = suggestions
+                        let filtered: Vec<_> = suggestions
                             .into_iter()
                             .filter(|s| s.bot_id == req_bot)
                             .collect();
+                        this.soul_memory
+                            .suggestions_cache
+                            .insert(req_bot.clone(), filtered.clone());
+                        if same_bot {
+                            this.soul_memory.suggestions = filtered;
+                        }
                     }
-                    Ok(BotRpcResponse::Error(err)) | Err(err) => this.items.look_error = Some(err),
-                    Ok(other) => this.items.look_error = Some(format!("{other:?}")),
+                    Ok(BotRpcResponse::Error(err)) | Err(err) if same_bot => {
+                        this.items.look_error = Some(err);
+                    }
+                    Ok(other) if same_bot => this.items.look_error = Some(format!("{other:?}")),
+                    Ok(_) | Err(_) => {}
                 }
-                if up.is_some() {
-                    this.items.upcoming = up;
+                if let Some(up) = up {
+                    this.items.upcoming_cache.insert(req_bot, up.clone());
+                    if same_bot {
+                        this.items.upcoming = Some(up);
+                    }
                 }
                 cx.notify();
             })
@@ -576,8 +590,9 @@ impl View {
                         {
                             return;
                         }
-                        if up.is_some() {
-                            this.items.upcoming = up;
+                        if let Some(up) = up {
+                            this.items.upcoming_cache.insert(req_bot, up.clone());
+                            this.items.upcoming = Some(up);
                         }
                         // The ages and times move on even when nothing was read.
                         cx.notify();

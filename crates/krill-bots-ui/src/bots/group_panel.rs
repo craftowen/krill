@@ -424,7 +424,15 @@ impl View {
 
     fn resolved_group_items(&self) -> Vec<BotItem> {
         let members: BTreeSet<&BotId> = self.group_panel.member_ids.iter().collect();
-        if !self.group_panel.all_items.is_empty() {
+        let loaded_for_current = self.group_panel.closed_loaded_host.as_ref() == Some(&self.host)
+            && self
+                .group_panel
+                .closed_loaded_key
+                .as_ref()
+                .is_some_and(|(gid, mids)| {
+                    gid == &self.group_panel.group_id && mids == &self.group_panel.member_ids
+                });
+        if loaded_for_current || !self.group_panel.all_items.is_empty() {
             return self
                 .group_panel
                 .all_items
@@ -443,13 +451,9 @@ impl View {
     fn sync_group_items_backing(&mut self) {
         if self.group_panel.active {
             let next = self.resolved_group_items();
-            let same = next.len() == self.items.items.len()
-                && next
-                    .iter()
-                    .zip(&self.items.items)
-                    .all(|(a, b)| a.uid == b.uid && a.version == b.version && a.status == b.status);
-            if !same {
-                self.items.set_items(next);
+            if self.items.items != next {
+                // Multi-bot group items must not overwrite any single bot's per-bot SWR `items_cache`.
+                self.items.set_items_uncached(next);
             }
             if let Some(uid) = &self.items.open_uid
                 && let Some(item) = self.items.items.iter().find(|i| &i.uid == uid)
@@ -1222,6 +1226,90 @@ mod tests {
                 assert_eq!(v.group_panel.list_cache.owner_index.get(&b), Some(&0));
                 assert_eq!(v.group_panel.list_cache.owner_index.get(&c), Some(&1));
             });
+        });
+    }
+
+    #[gpui::test]
+    fn group_panel_backing_does_not_pollute_per_bot_cache_and_respects_empty_group_load(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        let now = now_unix_ms();
+        let bot_a = BotId::new("grp-cache-a").unwrap();
+        let bot_b = BotId::new("grp-cache-b").unwrap();
+        let cfg_a = BotConfig::new(bot_a.clone(), "Alpha", "agy", now).unwrap();
+        let cfg_b = BotConfig::new(bot_b.clone(), "Beta", "agy", now).unwrap();
+
+        let mut item_a = sample_item("u-a", Some("grp-cache"));
+        item_a.owner_bot_id = bot_a.clone();
+        let mut item_b = sample_item("u-b", Some("grp-cache"));
+        item_b.owner_bot_id = bot_b.clone();
+        item_b.number = 2;
+
+        let server_items = Arc::new(Mutex::new(vec![item_a.clone(), item_b.clone()]));
+        let items_rpc = Arc::clone(&server_items);
+        let bots_rpc = vec![cfg_a, cfg_b];
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots_rpc.clone())),
+            BotRpcRequest::ListItems {
+                bot_id: Some(bid), ..
+            } => Ok(BotRpcResponse::Items(
+                items_rpc
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|i| &i.owner_bot_id == bid)
+                    .cloned()
+                    .collect(),
+            )),
+            BotRpcRequest::ListItems { bot_id: None, .. } => {
+                Ok(BotRpcResponse::Items(items_rpc.lock().unwrap().clone()))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.simulate_resize(gpui::size(px(460.), px(900.)));
+        vcx.run_until_parked();
+
+        // Seed Bot A's per-bot cache with only Bot A's item, then open the 2-bot group panel.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.items.set_items_for_bot(&bot_a, vec![item_a.clone()]);
+                v.show_group_in_panel("grp-cache", &[bot_a.clone(), bot_b.clone()], &[], cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        view.read_with(vcx, |v, _| {
+            assert_eq!(v.items.items.len(), 2);
+            let cached_a = v.items.items_cache.get(&bot_a).unwrap();
+            assert!(
+                cached_a.iter().all(|i| i.owner_bot_id == bot_a),
+                "group panel backing must NOT pollute bot_a's per-bot items_cache with bot_b's items: {cached_a:?}"
+            );
+        });
+
+        // Now server returns empty items for the group while stale `all_open_items` still has `item_a`.
+        server_items.lock().unwrap().clear();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.all_open_items = vec![item_a.clone()];
+                v.retry_group_panel_items(cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        view.read_with(vcx, |v, _| {
+            assert!(
+                v.items.items.is_empty(),
+                "authoritative empty group ListItems response must not fall back to stale all_open_items"
+            );
         });
     }
 }
