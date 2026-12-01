@@ -1020,6 +1020,10 @@ pub fn bindings(
             &gpui::DummyKeyboardMapper,
         )
         .map_err(|e| format!("{KEYS_FILE}: \"{key}\": {e}"))?;
+        // Displace any default binding on this exact keystroke so the overridden default action
+        // neither keeps showing a stale duplicate keycap nor shadows this binding via a narrower
+        // context; resetting the user binding later restores the default automatically.
+        out.retain(|b| b.match_keystrokes(&typed) != Some(false));
         user.push(binding);
     }
     out.extend(user);
@@ -3509,6 +3513,7 @@ pub struct SettingsView {
     agent_edits: std::collections::BTreeMap<String, AgentEdit>,
     /// 피드백 입력. 창이 필요해 처음 그릴 때 만들고, 보내고 나면 비운다.
     feedback_input: Option<gpui::Entity<gpui_component::input::TextareaState>>,
+    feedback_input_sub: Option<Subscription>,
     feedback_status: Option<feedback::Status>,
     /// 에이전트 탭에서 명령어·인자·환경변수 편집기를 펼친 에이전트 id 집합(OWE-796). 기본 접힘.
     agent_expanded: std::collections::BTreeSet<String>,
@@ -3994,6 +3999,7 @@ impl SettingsView {
             identities: Default::default(),
             agent_edits: std::collections::BTreeMap::new(),
             feedback_input: None,
+            feedback_input_sub: None,
             feedback_status: None,
             agent_expanded: std::collections::BTreeSet::new(),
             agent_preset_search: None,
@@ -13625,6 +13631,19 @@ impl Render for SettingsView {
                     return;
                 }
                 if ev.keystroke.key == "escape" {
+                    // Foreground modals always take Escape precedence over background inline states.
+                    if this.schedule_modal.is_some() {
+                        this.close_schedule_modal(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    // 계정 제거 확인 대화상자가 열려 있으면 Esc는 그것만 닫는다(OWE-719).
+                    if this.removing.is_some() {
+                        this.removing = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if this.antigravity.has_own_running_sign_in() || this.antigravity.sign_in_busy {
                         this.cancel_antigravity_sign_in(cx);
                         window.focus(&this.focus, cx);
@@ -13661,19 +13680,6 @@ impl Render for SettingsView {
                         cx.notify();
                         return;
                     }
-                }
-                if this.schedule_modal.is_some() && ev.keystroke.key == "escape" {
-                    this.close_schedule_modal(cx);
-                    window.focus(&this.focus, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                // 계정 제거 확인 대화상자가 열려 있으면 Esc는 그것만 닫는다(OWE-719).
-                if this.removing.is_some() && ev.keystroke.key == "escape" {
-                    this.removing = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
                 }
                 // 포커스 이동(Tab)·Esc는 무장한 파괴적 버튼을 먼저 푼다(Esc는 창을 닫지 않고 해제만).
                 if this.armed.is_some() && matches!(ev.keystroke.key.as_str(), "tab" | "escape") {

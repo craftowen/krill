@@ -1307,3 +1307,64 @@ fn command_palette_actions_have_distinct_child_indices_and_scroll_into_view(
         });
     });
 }
+
+#[gpui::test]
+fn set_mode_recomputes_matches_and_vault_rows_show_remote_host_badge(cx: &mut TestAppContext) {
+    let mut path_only = item(1, "lib/src/foo.rs", false);
+    path_only.is_file = true;
+    let mut filename_match = item(2, "a/b/foo_bar.rs", false);
+    filename_match.is_file = true;
+    let mut spaced = item(3, "foo bar", false);
+    spaced.host = HostId::Remote("studio".to_owned());
+    spaced.host_label = "Mac Studio".into();
+
+    let (view, _, vcx) = open(cx, vec![path_only, filename_match, spaced]);
+    vcx.simulate_input("foo bar");
+    vcx.run_until_parked();
+
+    // In Jump mode, whitespace is stripped from the query, so "foo bar" matches "foo_bar.rs" too.
+    let jump_matches: Vec<SessionId> =
+        vcx.update(|_, cx| view.read(cx).matches().map(|i| i.id).collect());
+    assert!(
+        jump_matches.contains(&SessionId(2)),
+        "Jump mode ignores query spaces: {jump_matches:?}"
+    );
+
+    // Switching to Files mode while the query is already typed must immediately recompute matches
+    // with file-mode whitespace preservation ("foo bar" no longer matches "foo_bar.rs").
+    vcx.update(|_, cx| view.update(cx, |p, cx| p.set_mode(Mode::Files, cx)));
+    vcx.run_until_parked();
+    let files_matches: Vec<SessionId> =
+        vcx.update(|_, cx| view.read(cx).matches().map(|i| i.id).collect());
+    assert!(
+        !files_matches.contains(&SessionId(2)),
+        "set_mode(Mode::Files) must recompute matches with file query rules: {files_matches:?}"
+    );
+    assert_eq!(files_matches, [SessionId(3)]);
+
+    // Switching back to Jump mode with a remote history_context renders the remote host label on
+    // Vault rows rather than hardcoding LOCAL_MAC.
+    let remote_hit = VaultHit {
+        id: "remote-1".into(),
+        agent: VaultAgent::Claude,
+        title: "foo bar remote session".into(),
+        summary: String::new(),
+        snippet: String::new(),
+        role: String::new(),
+        cwd: "/srv/krill".into(),
+        modified: 1_700_000_000,
+        score: 1,
+    };
+    vcx.update(|_, cx| {
+        view.update(cx, |p, cx| {
+            p.set_mode(Mode::Jump, cx);
+            p.history_context = Some((HostId::Remote("studio".to_owned()), 1));
+            p.set_vault_hits(vec![remote_hit], cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("jump-vault-host-0:Mac Studio").is_some(),
+        "remote Vault hit must display resolved remote host badge rather than LOCAL_MAC"
+    );
+}

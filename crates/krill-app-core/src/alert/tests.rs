@@ -800,3 +800,38 @@ fn muted_sessions_worktrees_and_orchestration_workers_suppress_notifications(
     assert_eq!(cx.read(dock_badge), None);
     fs::remove_dir_all(dir).ok();
 }
+
+#[gpui::test]
+fn notify_bell_plays_notification_sound_when_enabled(cx: &mut TestAppContext) {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = temp_dir("bell-sound");
+    fs::write(
+        dir.join("settings.toml"),
+        "notifications = true\nnotification_sound = true\nnotify_on_bell = true\nkeep_awake = \"off\"\n",
+    )
+    .unwrap();
+    init_settings(cx, &dir);
+    cx.update(|cx| {
+        assert_eq!(beep_count(cx), 0);
+        notify_bell(SessionId(91), "wt-bell", cx);
+        assert_eq!(beep_count(cx), 1);
+        // Suppressed duplicate bell for the same session must not play again.
+        notify_bell(SessionId(91), "wt-bell", cx);
+        assert_eq!(beep_count(cx), 1);
+    });
+    fs::write(
+        dir.join("settings.toml"),
+        "notifications = true\nnotification_sound = false\nnotify_on_bell = true\nkeep_awake = \"off\"\n",
+    )
+    .unwrap();
+    cx.update(settings::reload);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        notify_bell(SessionId(92), "wt-bell-muted", cx);
+        assert_eq!(beep_count(cx), 1);
+    });
+    assert_eq!(cx.shown_system_notifications().len(), 2);
+    fs::remove_dir_all(dir).ok();
+}

@@ -1323,8 +1323,27 @@ impl Palette {
             self.chat_expanded_limit = 0;
             self.worktree_expanded_limit = 0;
             self.selected = 0;
+            self.recompute_all_matches(cx);
             self.scroll_to_top();
             cx.notify();
+        }
+    }
+
+    fn vault_host_badge_label(&self) -> String {
+        match self.history_context.as_ref().map(|(host, _)| host) {
+            Some(host @ HostId::Remote(id)) => self
+                .items
+                .iter()
+                .find(|item| &item.host == host && !item.host_label.is_empty())
+                .map(|item| item.host_label.clone())
+                .or_else(|| {
+                    self.worktrees
+                        .iter()
+                        .find(|wt| &wt.host == host && !wt.host_label.is_empty())
+                        .map(|wt| wt.host_label.clone())
+                })
+                .unwrap_or_else(|| id.clone()),
+            _ => text::LOCAL_MAC.get().to_owned(),
         }
     }
 
@@ -2482,12 +2501,12 @@ impl Render for Palette {
                         );
                     }
 
-                    let mut right_meta = div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(render_host_badge(text::LOCAL_MAC.get(), pal));
+                    let host_badge = self.vault_host_badge_label();
+                    let host_badge_selector = format!("jump-vault-host-{hit_idx}:{host_badge}");
+                    let mut right_meta = div().flex_none().flex().items_center().gap_1p5().child(
+                        render_host_badge(&host_badge, pal)
+                            .debug_selector(move || host_badge_selector.clone()),
+                    );
                     if let Some(chip) = render_location_chip(&repo_name, &worktree_name, pal) {
                         right_meta = right_meta.child(chip);
                     }
