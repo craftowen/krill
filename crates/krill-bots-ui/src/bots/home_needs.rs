@@ -230,6 +230,7 @@ impl View {
                 hm::NEED_ACTION_FOR.format(&[("action", &need.action), ("title", &need.title)]),
             ))
             .tab_index(0)
+            .focus_visible(|d| d.border_1().border_color(p.ring))
             .relative()
             .min_w_0()
             .flex()

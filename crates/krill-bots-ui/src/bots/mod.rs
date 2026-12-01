@@ -517,6 +517,7 @@ impl View {
             self.chats.opening = false;
             self.chats.loading = false;
             self.items.cancel_tasks_on_switch();
+            self.items.stopping_sessions.clear();
             self.items.clear_all_seen();
             self.items.items_cache.clear();
             self.items.upcoming_cache.clear();

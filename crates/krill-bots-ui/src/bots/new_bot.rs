@@ -485,12 +485,17 @@ impl NewBot {
             })
     }
 
-    fn identity_too_long(&self, cx: &App) -> bool {
+    pub(super) fn identity_too_long(&self, cx: &App) -> bool {
         let Some(ref pre) = self.prefilled_identity else {
             return false;
         };
         let cur = self.purpose.read(cx).value().trim().to_owned();
         cur != *pre && cur.chars().count() > self.identity_max_chars()
+    }
+
+    #[cfg(test)]
+    pub(super) fn purpose_for_test(&self, cx: &App) -> String {
+        self.purpose.read(cx).value().to_string()
     }
 
     pub fn step(&mut self, delta: isize, cx: &mut Context<Self>) {

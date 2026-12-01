@@ -309,7 +309,9 @@ impl BotAgentSetup {
     }
 
     pub fn set_effort<E: 'static>(&mut self, effort: Option<String>, cx: &mut Context<E>) {
-        self.effort = effort.filter(|s| !s.trim().is_empty());
+        let valid_efforts = effort_options_for_model(self.runtime, self.model.as_deref());
+        self.effort =
+            effort.filter(|e| !e.trim().is_empty() && valid_efforts.contains(&e.as_str()));
         cx.notify();
     }
 
@@ -1407,5 +1409,47 @@ impl std::fmt::Debug for BotAgentSetup {
             .field("model", &self.model)
             .field("effort", &self.effort)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_preview_uses_real_state_dir_bots_path() {
+        let preview = folder_preview("My Bot", &[], &HostId::Local);
+        assert!(
+            preview.ends_with("/bots/my-bot") || preview.ends_with("\\bots\\my-bot"),
+            "folder preview must end with bots/<slug>: {preview}"
+        );
+        if let Some(state_dir) = krill_proto::daemon::state_dir() {
+            let expected_full = state_dir.join("bots").join("my-bot");
+            let expected = expected_full.display().to_string();
+            let home_short = std::env::var_os("HOME").and_then(|home| {
+                expected_full
+                    .strip_prefix(std::path::Path::new(&home))
+                    .ok()
+                    .map(|rel| format!("~/{}", rel.display()))
+            });
+            assert!(
+                preview == expected || home_short.as_deref() == Some(preview.as_str()),
+                "local folder_preview ({preview}) must match daemon state_dir ({expected}, short={home_short:?}) (BOTS-14)"
+            );
+            // Unless KRILL_STATE_DIR was explicitly pointed at ~/.krill, never emit fabricated ~/.krill/bots/.
+            if !expected.contains("/.krill/") {
+                assert!(
+                    !preview.starts_with("~/.krill/bots/"),
+                    "must not fabricate ~/.krill/bots/ path: {preview}"
+                );
+            }
+        }
+        // Duplicate names get a numeric suffix matching bot_slug_from_name.
+        let taken = vec!["My Bot".to_owned()];
+        let deduped = folder_preview("My Bot", &taken, &HostId::Local);
+        assert!(
+            deduped.ends_with("/bots/my-bot-2") || deduped.ends_with("\\bots\\my-bot-2"),
+            "taken name must deduplicate folder slug: {deduped}"
+        );
     }
 }

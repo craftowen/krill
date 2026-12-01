@@ -456,7 +456,7 @@ impl View {
             ),
             RowAction::LookNow => self.look_now(bot.id.clone(), cx),
             RowAction::Settings(page) => {
-                self.settings.page = page;
+                self.open_settings_page(page, cx);
                 cx.emit(OpenSettingsPage(DetailTab::Settings));
             }
         }
@@ -738,6 +738,7 @@ impl View {
                     .debug_selector(|| "bot-home-automations-all".into())
                     .role(gpui::Role::Button)
                     .tab_index(0)
+                    .focus_visible(|d| d.border_1().border_color(p.ring))
                     .min_h(px(28.))
                     .w_full()
                     .flex()
@@ -754,7 +755,7 @@ impl View {
                     .child(div().min_w_0().truncate().child(label))
                     .child(Icon::new(IconName::ChevronRight).size(px(14.)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.page = SettingsPage::Schedules;
+                        this.open_settings_page(SettingsPage::Schedules, cx);
                         cx.emit(OpenSettingsPage(DetailTab::Settings));
                     })),
             );

@@ -182,12 +182,6 @@ fn is_12_lowercase_hex(s: &str) -> bool {
     s.len() == 12 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn has_12_hex_suffix(status_id: &str) -> bool {
-    status_id
-        .rsplit_once('-')
-        .is_some_and(|(_, suffix)| is_12_lowercase_hex(suffix))
-}
-
 /// Matches a daemon [`krill_proto::bots::BotToolServerStatus::id`] against `(bot_id, tool_id)`.
 ///
 /// The daemon formats credential route IDs as `"{sanitized_bot}-{sanitized_tool}-{12hex}"` while
@@ -208,17 +202,10 @@ pub(super) fn matches_tool_status(status_id: &str, bot_id: &BotId, tool_id: &str
 
 /// Returns whether a relay `BotToolServerStatus::id` belongs to `bot` (`BOTS-10`).
 pub(super) fn tool_status_belongs_to_bot(status_id: &str, bot: &BotConfig) -> bool {
-    if bot
-        .mcp_tools
+    bot.mcp_tools
         .iter()
         .any(|t| matches_tool_status(status_id, &bot.id, &t.id))
-    {
-        return true;
-    }
-    if bot.connectors.composio.enabled && matches_tool_status(status_id, &bot.id, "composio") {
-        return true;
-    }
-    !has_12_hex_suffix(status_id) && BOT_MCP_APPS.iter().any(|app| app.id == status_id)
+        || (bot.connectors.composio.enabled && matches_tool_status(status_id, &bot.id, "composio"))
 }
 
 /// Generates a unique custom MCP tool ID that never collides with existing tools on the bot
@@ -465,11 +452,12 @@ impl View {
                                 mcp_tools: Some(tools),
                             })),
                         );
-                        if let Err(err) = &update {
+                        if let Err(err) = update {
                             if !secret_existed {
                                 drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));
+                                return Err(text::ROLLBACK_NOTICE.format(&[("err", &err)]));
                             }
-                            return Err(text::ROLLBACK_NOTICE.format(&[("err", err)]));
+                            return Err(err);
                         }
                         update
                     } else {
@@ -2302,6 +2290,10 @@ mod tests {
             "bot-2-sentry-0123456789ab",
             &bot1
         ));
+        assert!(
+            !tool_status_belongs_to_bot("notion", &bot1),
+            "unconfigured curated app ID must not count toward another bot's tool count (BOTS-10)"
+        );
         assert!(!matches_tool_status(
             "bot-1-sentry-0123456789ab",
             &bot2_id,

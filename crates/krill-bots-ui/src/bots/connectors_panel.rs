@@ -357,20 +357,16 @@ impl View {
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        let pending_bot = self
+        let mut seen_tokens = std::collections::BTreeSet::new();
+        let pending = self
             .connectors
             .bot_access_requests
             .iter()
-            .filter(|r| r.bot_id == bot.id && r.status == BotAccessRequestStatus::Pending)
+            .chain(self.all_access_requests.iter())
+            .filter(|r| r.bot_id == bot.id)
+            .filter(|r| seen_tokens.insert(r.token.as_str()))
+            .filter(|r| r.status == BotAccessRequestStatus::Pending)
             .count();
-        let pending = if pending_bot > 0 {
-            pending_bot
-        } else {
-            self.all_access_requests
-                .iter()
-                .filter(|r| r.bot_id == bot.id && r.status == BotAccessRequestStatus::Pending)
-                .count()
-        };
         if pending == 0 {
             return None;
         }

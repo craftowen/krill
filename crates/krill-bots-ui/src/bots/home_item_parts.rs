@@ -713,6 +713,11 @@ impl View {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(IconName::Square).size(px(10.)))
+                                    .disabled(
+                                        stop_sid.is_some_and(|s| {
+                                            self.items.stopping_sessions.contains(&s)
+                                        }),
+                                    )
                                     .tooltip(hm::STOP.get())
                                     .accessibility_label(SharedString::from(
                                         hm::STOP_NAMED.format(&[("name", &title)]),
@@ -877,12 +882,16 @@ impl View {
         sid: SessionId,
         cx: &mut Context<Self>,
     ) {
+        if !self.items.stopping_sessions.insert(sid) {
+            return;
+        }
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
         let origin_host_gen = self.host_gen;
         let host_name = self.refusal_host_name();
         self.error = None;
         self.notice = None;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -909,6 +918,7 @@ impl View {
                 if this.host_gen != origin_host_gen || this.host != req_host {
                     return;
                 }
+                this.items.stopping_sessions.remove(&sid);
                 match res {
                     Ok(Some(list)) => {
                         this.bot_sessions = list;

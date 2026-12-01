@@ -235,6 +235,14 @@ impl View {
         let setup = BotAgentSetup::from_hosts(choices, Self::import_runs_on_mut, cx);
         next.runs_on = Some(setup);
         next.host_bots.clone_from(&self.bots);
+        next.subs.push(
+            cx.observe_global::<crate::accounts::installed::InstalledAgents>(|this, cx| {
+                if let Some(setup) = this.import_dialog.runs_on.as_mut() {
+                    setup.reconcile_runtime(Self::import_runs_on_mut, cx);
+                }
+                cx.notify();
+            }),
+        );
         self.import_dialog = next;
         self.import_state.candidates.clear();
         self.import_state.source_filter = None;
@@ -469,14 +477,9 @@ impl View {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(text::FILTER.get()));
             let sub = cx.observe(&input, |_, _, cx| cx.notify());
             self.import_dialog.subs.push(sub);
-            self.import_dialog.subs.push(
-                cx.observe_global::<crate::accounts::installed::InstalledAgents>(|this, cx| {
-                    if let Some(setup) = this.import_dialog.runs_on.as_mut() {
-                        setup.reconcile_runtime(Self::import_runs_on_mut, cx);
-                    }
-                    cx.notify();
-                }),
-            );
+            if let Some(setup) = self.import_dialog.runs_on.as_mut() {
+                setup.reconcile_runtime(Self::import_runs_on_mut, cx);
+            }
             self.import_dialog.filter_input = Some(input);
         }
         if self.import_dialog.clear_filter_pending {

@@ -1402,7 +1402,7 @@ impl View {
     }
 
     fn toggle_bot_paused(&mut self, bot_id: BotId, paused: bool, cx: &mut Context<Self>) {
-        use krill_proto::bots::{BotRpcRequest, FieldPatch, UpdateBotParams};
+        use krill_proto::bots::{FieldPatch, UpdateBotParams};
         let params = UpdateBotParams {
             bot_id,
             name: None,
@@ -1422,7 +1422,7 @@ impl View {
             memory_tidy: None,
             mcp_tools: None,
         };
-        self.home_rpc(BotRpcRequest::UpdateBot(Box::new(params)), None, cx);
+        self.patch_bot(params, cx);
     }
 
     fn render_home_virtual_row(

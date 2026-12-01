@@ -1073,6 +1073,12 @@ impl View {
                 .opens(Open::run(move |this, _, cx| {
                     if this.settings.topic_open.as_deref() == Some(topic.as_str()) {
                         this.settings.topic_open = None;
+                        this.soul_memory.selected_topic = None;
+                        this.soul_memory.topic_loaded_name = None;
+                        this.soul_memory.topic_loaded.clear();
+                        this.soul_memory.topic_loading = false;
+                        this.soul_memory.topic_load_error = None;
+                        this.topic_read_task = None;
                     } else {
                         this.settings.topic_open = Some(topic.clone());
                         this.select_memory_topic(bot_id.clone(), &topic, cx);

@@ -838,8 +838,9 @@ impl View {
                         Err(err) => {
                             if !secret_existed {
                                 drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));
+                                return Err(text::ROLLBACK_NOTICE.format(&[("err", &err)]));
                             }
-                            return Err(text::ROLLBACK_NOTICE.format(&[("err", &err)]));
+                            return Err(err);
                         }
                     };
                     let statuses = match call_checked(
@@ -1304,8 +1305,9 @@ impl View {
                         Err(err) => {
                             if !secret_existed {
                                 drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref: sref }));
+                                return Err(text::ROLLBACK_NOTICE.format(&[("err", &err)]));
                             }
-                            return Err(text::ROLLBACK_NOTICE.format(&[("err", &err)]));
+                            return Err(err);
                         }
                     };
                     let statuses = match call_checked(
@@ -4272,6 +4274,13 @@ mod tests {
             vec!["SetSecret", "SetConnectorConfig"],
             "failed rotation of existing secret must not call DeleteSecret (BOTS-12)"
         );
+        vcx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).error.as_deref(),
+                Some("simulated config error"),
+                "skipped rollback must report raw error without false ROLLBACK_NOTICE (BOTS-12)"
+            );
+        });
 
         // 3. delete_connector_secret clears config BEFORE DeleteSecret (BOTS-12).
         *fail_cfg.lock().unwrap() = false;

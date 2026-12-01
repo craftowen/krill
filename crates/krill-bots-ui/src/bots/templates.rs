@@ -442,11 +442,21 @@ impl Templates {
                 cx.stop_propagation();
                 self.step(1, cx);
             }
-            "enter" if !self.search.read(cx).focus_handle(cx).is_focused(window) => {
-                cx.stop_propagation();
-                self.use_selected(cx);
-            }
             _ => {}
+        }
+    }
+
+    fn on_bubble_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::jump::entity_input_is_composing(&self.search, window, cx)
+            || event.keystroke.modifiers.modified()
+        {
+            return;
+        }
+        if event.keystroke.key == "enter"
+            && !self.search.read(cx).focus_handle(cx).is_focused(window)
+        {
+            cx.stop_propagation();
+            self.use_selected(cx);
         }
     }
 
@@ -1099,6 +1109,9 @@ impl Render for Templates {
             .flex_col()
             .capture_key_down(
                 cx.listener(|this, e: &KeyDownEvent, window, cx| this.on_key(e, window, cx)),
+            )
+            .on_key_down(
+                cx.listener(|this, e: &KeyDownEvent, window, cx| this.on_bubble_key(e, window, cx)),
             )
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(

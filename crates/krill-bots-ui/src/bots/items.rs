@@ -217,6 +217,8 @@ pub(super) struct ItemsState {
     pub(super) reply_hidden: BTreeMap<String, u64>,
     /// Home: each bot session's agent state, from the shell (its waiting chats are asks).
     pub(super) session_states: BTreeMap<SessionId, krill_proto::control::AgentState>,
+    /// Home: worker sessions currently being stopped via `StopBotSession` (prevents duplicate clicks).
+    pub(super) stopping_sessions: std::collections::BTreeSet<SessionId>,
 }
 
 impl ItemsState {
@@ -1012,13 +1014,8 @@ impl View {
                     Ok(_) => {
                         this.error =
                             Some(SharedString::from(super::rpc::unexpected_response_error()));
-                        if clear_attachments {
-                            this.items.attachments.remove(&uid_for_clear);
-                        }
-                        if let Some(inp) = clear_input {
-                            let mut slot = Some(inp);
-                            clear_textarea_on_window(&mut slot, this.window_handle, cx);
-                        }
+                        // Keep draft text & attachments intact on failure so Modal (which does
+                        // not render `failed_comments`) and Panel Retry never lose user input (`BOTS-20`).
                         this.record_failed_comment(
                             &uid_for_clear,
                             body_for_retry,
@@ -1032,13 +1029,6 @@ impl View {
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
-                        if clear_attachments {
-                            this.items.attachments.remove(&uid_for_clear);
-                        }
-                        if let Some(inp) = clear_input {
-                            let mut slot = Some(inp);
-                            clear_textarea_on_window(&mut slot, this.window_handle, cx);
-                        }
                         this.record_failed_comment(
                             &uid_for_clear,
                             body_for_retry,
