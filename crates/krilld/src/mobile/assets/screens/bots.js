@@ -23,6 +23,10 @@ p.scrollTop = top;
 p.scrollLeft = left;
 }
 };
+const text = (n, v) => {
+const s = String(v ?? "");
+if (n.textContent !== s) n.textContent = s;
+};
 function captureAnchor(port, selector) {
 if (!(port.clientHeight > 0)) return null;
 const nodes = Array.from(port.querySelectorAll(selector));
@@ -760,7 +764,7 @@ if (ctx.state?.ui) {
 ctx.state.ui.botPendingTab = tab || "chat";
 ctx.state.ui.activeBotGroup = null;
 }
-ctx.go(`/bots/${encodeURIComponent(botId)}`, hostChanged);
+ctx.go(`/bots/${encodeURIComponent(botId)}`, hostChanged || Boolean(ctx.route?.botId));
 };
 /** Ensures a bot's Home Chat starts after an agent switch; resolves with the worded refusal, or null (`5fba3d89`). */
 async function ensureBotHomeChat(ctx, t, botId, hostId) {
@@ -1830,9 +1834,15 @@ emojiInput.type = "text";
 emojiInput.placeholder = t("Emoji (optional)");
 emojiInput.setAttribute("aria-label", t("Emoji"));
 let templates = [];
-rpcHost(ctx, pickedHostId, { action: "bots.templates" })
+let tplSeq = 0;
+const loadTemplates = (hid) => {
+const seq = ++tplSeq;
+templates = [];
+tplSelect.replaceChildren(blankOpt);
+tplSelect.value = "";
+rpcHost(ctx, hid, { action: "bots.templates" })
 .then((res) => {
-if (ctx.signal.aborted || sheetSignal?.aborted) return;
+if (ctx.signal.aborted || sheetSignal?.aborted || seq !== tplSeq) return;
 templates = res?.templates || [];
 for (const tpl of templates) {
 const opt = el("option", tpl.name);
@@ -1841,6 +1851,13 @@ tplSelect.append(opt);
 }
 })
 .catch(() => {});
+};
+if (targetHosts.length > 1) {
+hostSelect.addEventListener("change", () => {
+loadTemplates(pickedHostId);
+});
+}
+loadTemplates(pickedHostId);
 tplSelect.addEventListener("change", () => {
 const chosen = templates.find((x) => x.id === tplSelect.value);
 if (!chosen) return;
@@ -1848,9 +1865,15 @@ if (!nameInput.value.trim()) nameInput.value = chosen.name;
 if (!descInput.value.trim()) descInput.value = chosen.description || "";
 if (!emojiInput.value.trim() && chosen.mascot) emojiInput.value = chosen.mascot;
 });
+let creating = false;
+let createBtn = null;
 const create = async () => {
+if (creating) return;
 const name = nameInput.value.trim();
 if (!name) throw Error(t("Bot name is required"));
+creating = true;
+if (createBtn) createBtn.disabled = true;
+try {
 await rpcHost(ctx, pickedHostId, {
 action: "bots.create",
 name,
@@ -1865,7 +1888,12 @@ try {
 await refreshHost(ctx, pickedHostId);
 } catch {}
 await reload();
+} finally {
+creating = false;
+if (createBtn) createBtn.disabled = false;
+}
 };
+createBtn = button(t("Create Bot"), create, "primary");
 if (targetHosts.length > 1) {
 body.append(el("label", t("Desktop"), "sheet-field-label"), hostSelect);
 }
@@ -1880,7 +1908,7 @@ el("label", t("Description"), "sheet-field-label"),
 descInput,
 el("label", t("Emoji"), "sheet-field-label"),
 emojiInput,
-button(t("Create Bot"), create, "primary"),
+createBtn,
 );
 if (Array.isArray(opts.bots) && opts.bots.length >= 2) {
 body.append(
@@ -1951,10 +1979,16 @@ renderPicks();
 });
 }
 renderPicks();
+let creatingGroup = false;
+let submitBtn = null;
 const submit = async () => {
+if (creatingGroup) return;
 const name = nameInput.value.trim();
 if (!name) throw Error(t("Group name is required"));
 if (!selected.size) throw Error(t("Select at least one bot"));
+creatingGroup = true;
+if (submitBtn) submitBtn.disabled = true;
+try {
 await rpcHost(ctx, pickedHostId, {
 action: "bots.groups.create",
 name,
@@ -1964,7 +1998,12 @@ description: descInput.value.trim(),
 if (!sheetSignal?.aborted) ctx.closeSheet?.();
 ctx.toast?.(t("Group created"));
 await reload();
+} finally {
+creatingGroup = false;
+if (submitBtn) submitBtn.disabled = false;
+}
 };
+submitBtn = button(t("Create Group"), submit, "primary");
 if (targetHosts.length > 1) {
 body.append(el("label", t("Desktop"), "sheet-field-label"), hostSelect);
 }
@@ -1973,7 +2012,7 @@ nameInput,
 descInput,
 el("label", t("Bots"), "sheet-field-label"),
 picks,
-button(t("Create Group"), submit, "primary"),
+submitBtn,
 );
 });
 }
@@ -2634,6 +2673,9 @@ if (groupModeSelect.value !== groupReplyMode) groupModeSelect.value = groupReply
 syncGroupControls();
 return groupPanel;
 }
+const hubGroupBox = el("div", undefined, "inset-group orca-bots-list");
+const hubBotRows = new Map();
+const hubGroupRows = new Map();
 function draw() {
 if (ctx.signal.aborted) return;
 const anchor = captureAnchor(list, ".orca-bot-row,.bots-section");
@@ -2664,10 +2706,14 @@ nodes.push(emptyBox);
 } else {
 const now = Date.now();
 const sortedBots = sortBotsForDisplay(bots, items, botSessions);
-const groupBox = el("div", undefined, "inset-group orca-bots-list");
 const showDev = multiHost();
+const rowNodes = [];
+const liveBotKeys = new Set();
+const liveGroupKeys = new Set();
 for (const bot of sortedBots) {
 const botHost = bot._hostId ?? null;
+const rowKey = `${botHost ?? ""}\0${bot.id}`;
+liveBotKeys.add(rowKey);
 const openItems = items.filter((i) => i.owner_bot_id === bot.id && (i._hostId ?? null) === botHost && i.status === "needs_you" && !isActivelySnoozed(i, now)).length;
 const pendingAccess = requests.filter((r) => r.bot_id === bot.id && (r._hostId ?? null) === botHost && r.status === "pending");
 const needsCount = openItems + pendingAccess.length;
@@ -2675,31 +2721,77 @@ const botErrors = statuses.filter((s) => s.bot_id === bot.id && (s._hostId ?? nu
 const liveSessions = botSessions.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === botHost && s.live);
 const workingCount = liveSessions.filter((s) => s.working).length;
 const avKey = bot._hostId ? `${bot._hostId}:${bot.id}` : bot.id;
-const row = button("", () => openBotDetail(ctx, bot.id, bot._hostId, "chat"), `orca-bot-row${bot.paused ? " dimmed" : ""}`);
-row.dataset.botId = bot.id;
-if (bot._hostId) row.dataset.host = bot._hostId;
+const avInfo = avatars.get(avKey);
+const avSig = JSON.stringify([
+bot.avatar_color || "",
+avInfo?.mime || "",
+avInfo?.data_base64 || "",
+bot.emoji || "",
+String(bot.name || "B").slice(0, 1).toUpperCase(),
+]);
+let entry = hubBotRows.get(rowKey);
+if (!entry) {
+const row = button("", () => openBotDetail(ctx, entry.bot.id, entry.bot._hostId, "chat"), "orca-bot-row");
 const avWrap = el("span", undefined, "orca-bot-avatar-wrap");
-const avatar = renderAvatar(el, bot, avatars.get(avKey));
-avatar.classList.add("orca-bot-avatar");
-avWrap.append(avatar);
-if (!bot.paused) {
-const dotKind = botErrors > 0 ? "blocked" : needsCount > 0 ? "waiting" : workingCount > 0 ? "working" : null;
-if (dotKind) avWrap.append(el("span", undefined, `orca-bot-dot ${dotKind}`));
-}
+const dotEl = el("span", undefined, "orca-bot-dot");
 const main = el("span", undefined, "orca-bot-main");
 const titleRow = el("span", undefined, "orca-bot-title-row");
-const nameEl = el("span", bot.name, `orca-bot-name${needsCount > 0 ? " has-needs" : ""}`);
+const nameEl = el("span", "", "orca-bot-name");
 const trailing = el("span", undefined, "orca-bot-trailing");
-if (needsCount > 0) {
 const needsInd = el("span", undefined, "orca-bot-needs");
 needsInd.setAttribute("aria-hidden", "true");
-needsInd.append(el("span", undefined, "orca-bot-needs-dot"), el("span", needsCount > 99 ? "99+" : String(needsCount), "orca-bot-needs-count"));
-trailing.append(needsInd);
-}
-if (showDev && bot._hostName) trailing.append(el("span", bot._hostName, "device-badge"));
-trailing.append(ctx.icon("chevronRight"));
+const needsCountEl = el("span", "", "orca-bot-needs-count");
+needsInd.append(el("span", undefined, "orca-bot-needs-dot"), needsCountEl);
+const devBadge = el("span", "", "device-badge");
+const chevron = ctx.icon("chevronRight");
 titleRow.append(nameEl, trailing);
 const subRow = el("span", undefined, "orca-bot-sub-row");
+const previewEl = el("span", "", "orca-bot-preview");
+const hintEl = el("span", "", "orca-bot-hint");
+main.append(titleRow, subRow);
+row.append(avWrap, main);
+entry = { bot, row, avWrap, avatarNode: null, avatarSig: null, dotEl, nameEl, trailing, needsInd, needsCountEl, devBadge, chevron, subRow, previewEl, hintEl };
+hubBotRows.set(rowKey, entry);
+}
+entry.bot = bot;
+const rowCls = `orca-bot-row${bot.paused ? " dimmed" : ""}`;
+if (entry.row.className !== rowCls) entry.row.className = rowCls;
+if (entry.row.dataset.botId !== bot.id) entry.row.dataset.botId = bot.id;
+if (bot._hostId) {
+if (entry.row.dataset.host !== bot._hostId) entry.row.dataset.host = bot._hostId;
+} else if (entry.row.dataset.host !== undefined) {
+delete entry.row.dataset.host;
+}
+if (entry.avatarSig !== avSig) {
+const avatar = renderAvatar(el, bot, avInfo);
+avatar.classList.add("orca-bot-avatar");
+entry.avatarNode = avatar;
+entry.avatarSig = avSig;
+}
+const dotKind = !bot.paused
+? (botErrors > 0 ? "blocked" : needsCount > 0 ? "waiting" : workingCount > 0 ? "working" : null)
+: null;
+if (dotKind) {
+const dotCls = `orca-bot-dot ${dotKind}`;
+if (entry.dotEl.className !== dotCls) entry.dotEl.className = dotCls;
+sync(entry.avWrap, [entry.avatarNode, entry.dotEl]);
+} else {
+sync(entry.avWrap, [entry.avatarNode]);
+}
+text(entry.nameEl, bot.name);
+const nameCls = `orca-bot-name${needsCount > 0 ? " has-needs" : ""}`;
+if (entry.nameEl.className !== nameCls) entry.nameEl.className = nameCls;
+const trailingNodes = [];
+if (needsCount > 0) {
+text(entry.needsCountEl, needsCount > 99 ? "99+" : String(needsCount));
+trailingNodes.push(entry.needsInd);
+}
+if (showDev && bot._hostName) {
+text(entry.devBadge, bot._hostName);
+trailingNodes.push(entry.devBadge);
+}
+trailingNodes.push(entry.chevron);
+sync(entry.trailing, trailingNodes);
 let previewText;
 let previewTone = "";
 if (bot.paused) {
@@ -2719,38 +2811,80 @@ previewText = workingCount === 1 ? t("Working") : t("{0} working", workingCount)
 } else {
 previewText = bot.description || t("Idle");
 }
-subRow.append(el("span", previewText, `orca-bot-preview${previewTone}`));
-if (!bot.paused && workingCount === 0 && liveSessions.length > 0) {
-subRow.append(el("span", liveSessions.length === 1 ? t("1 chat") : t("{0} chats", liveSessions.length), "orca-bot-hint"));
+text(entry.previewEl, previewText);
+const prevCls = `orca-bot-preview${previewTone}`;
+if (entry.previewEl.className !== prevCls) entry.previewEl.className = prevCls;
+const showHint = !bot.paused && workingCount === 0 && liveSessions.length > 0;
+if (showHint) {
+text(entry.hintEl, liveSessions.length === 1 ? t("1 chat") : t("{0} chats", liveSessions.length));
+sync(entry.subRow, [entry.previewEl, entry.hintEl]);
+} else {
+sync(entry.subRow, [entry.previewEl]);
 }
-main.append(titleRow, subRow);
-row.append(avWrap, main);
-row.setAttribute("aria-label", [bot.name, previewText, showDev && bot._hostName ? bot._hostName : null].filter(Boolean).join(" · "));
-groupBox.append(row);
+const aria = [bot.name, previewText, showDev && bot._hostName ? bot._hostName : null].filter(Boolean).join(" · ");
+if (entry.row.getAttribute("aria-label") !== aria) entry.row.setAttribute("aria-label", aria);
+rowNodes.push(entry.row);
 }
 for (const g of groups) {
-const row = button("", () => loadGroup(g.id, null, g._hostId ?? null), "orca-bot-row orca-group-row");
-row.dataset.groupId = g.id;
-if (g._hostId) row.dataset.host = g._hostId;
+const gKey = `${g._hostId ?? ""}\0${g.id}`;
+liveGroupKeys.add(gKey);
+let entry = hubGroupRows.get(gKey);
+if (!entry) {
+const row = button("", () => loadGroup(entry.group.id, null, entry.group._hostId ?? null), "orca-bot-row orca-group-row");
 const avWrap = el("span", undefined, "orca-bot-avatar-wrap");
 const av = el("span", undefined, "bot-avatar orca-bot-avatar bot-group-avatar");
 av.append(ctx.icon("chat"));
 avWrap.append(av);
 const main = el("span", undefined, "orca-bot-main");
 const titleRow = el("span", undefined, "orca-bot-title-row");
+const nameEl = el("span", "", "orca-bot-name");
 const trailing = el("span", undefined, "orca-bot-trailing");
-if (showDev && g._hostName) trailing.append(el("span", g._hostName, "device-badge"));
-trailing.append(ctx.icon("chevronRight"));
-titleRow.append(el("span", g.name, "orca-bot-name"), trailing);
-const sub = (g.bot_ids || []).map((id) => botDisplayName(bots, id)).join(", ") || g.description || t("Group chats");
+const devBadge = el("span", "", "device-badge");
+const chevron = ctx.icon("chevronRight");
+titleRow.append(nameEl, trailing);
 const subRow = el("span", undefined, "orca-bot-sub-row");
-subRow.append(el("span", sub, "orca-bot-preview"));
+const previewEl = el("span", "", "orca-bot-preview");
+subRow.append(previewEl);
 main.append(titleRow, subRow);
 row.append(avWrap, main);
-row.setAttribute("aria-label", [g.name, sub, showDev && g._hostName ? g._hostName : null].filter(Boolean).join(" · "));
-groupBox.append(row);
+entry = { group: g, row, nameEl, trailing, devBadge, chevron, previewEl };
+hubGroupRows.set(gKey, entry);
 }
-nodes.push(groupBox);
+entry.group = g;
+if (entry.row.dataset.groupId !== g.id) entry.row.dataset.groupId = g.id;
+if (g._hostId) {
+if (entry.row.dataset.host !== g._hostId) entry.row.dataset.host = g._hostId;
+} else if (entry.row.dataset.host !== undefined) {
+delete entry.row.dataset.host;
+}
+text(entry.nameEl, g.name);
+const gTrailing = [];
+if (showDev && g._hostName) {
+text(entry.devBadge, g._hostName);
+gTrailing.push(entry.devBadge);
+}
+gTrailing.push(entry.chevron);
+sync(entry.trailing, gTrailing);
+const sub = (g.bot_ids || []).map((id) => botDisplayName(bots, id)).join(", ") || g.description || t("Group chats");
+text(entry.previewEl, sub);
+const aria = [g.name, sub, showDev && g._hostName ? g._hostName : null].filter(Boolean).join(" · ");
+if (entry.row.getAttribute("aria-label") !== aria) entry.row.setAttribute("aria-label", aria);
+rowNodes.push(entry.row);
+}
+sync(hubGroupBox, rowNodes);
+for (const [k, entry] of hubBotRows) {
+if (!liveBotKeys.has(k)) {
+entry.row.remove();
+hubBotRows.delete(k);
+}
+}
+for (const [k, entry] of hubGroupRows) {
+if (!liveGroupKeys.has(k)) {
+entry.row.remove();
+hubGroupRows.delete(k);
+}
+}
+nodes.push(hubGroupBox);
 if (botsCursors.size > 0) {
 const more = button(t("Load more"), loadMoreBots, "secondary");
 more.disabled = !ready();
@@ -2976,7 +3110,10 @@ for (const [id, lbl, isErr] of [
 const b = button(
 "",
 () => {
+if (panelTab !== id) {
 panelTab = id;
+panelBody.scrollTop = 0;
+}
 if (id === "settings" && !soulLoaded && !soulLoading) loadDocs().catch(() => {});
 renderBotPanel();
 },
@@ -3644,9 +3781,15 @@ const descInput = el("textarea");
 descInput.rows = 3;
 descInput.placeholder = t("Details (optional)");
 descInput.setAttribute("aria-label", t("Details"));
+let creatingItem = false;
+let createItemBtn = null;
 const create = async () => {
+if (creatingItem) return;
 const title = titleInput.value.trim();
 if (!title) throw Error(t("Title is required"));
+creatingItem = true;
+if (createItemBtn) createItemBtn.disabled = true;
+try {
 await ctx.rpc({
 action: "bots.item.create",
 bot_id: botId,
@@ -3657,8 +3800,13 @@ status: "planned",
 if (!sheetSignal?.aborted) ctx.closeSheet?.();
 ctx.toast?.(t("Item created"));
 await load(true);
+} finally {
+creatingItem = false;
+if (createItemBtn) createItemBtn.disabled = false;
+}
 };
-body.append(titleInput, descInput, button(t("Create Item"), create, "primary"));
+createItemBtn = button(t("Create Item"), create, "primary");
+body.append(titleInput, descInput, createItemBtn);
 });
 }
 function openEditAgentSheet() {
@@ -3767,11 +3915,17 @@ const next = agentSelect.value || "claude";
 fillModels(next, "");
 fillEfforts(next, "");
 });
+let savingAgent = false;
+let saveAgentBtn = null;
 const save = async () => {
+if (savingAgent) return;
 const nextAgent = agentSelect.value || "claude";
 const nextModel = modelSelect.value || "";
 const nextEffort = effortSelect.value || "";
 const agentChanged = nextAgent !== curAgent;
+savingAgent = true;
+if (saveAgentBtn) saveAgentBtn.disabled = true;
+try {
 const res = await ctx.rpc({
 action: "bots.update",
 bot_id: botId,
@@ -3789,7 +3943,12 @@ ctx.toast?.(t("Saved"));
 }
 await refreshHost(ctx, null).catch(() => {});
 await load(true);
+} finally {
+savingAgent = false;
+if (saveAgentBtn) saveAgentBtn.disabled = false;
+}
 };
+saveAgentBtn = button(t("Save"), save, "primary");
 body.append(
 el("label", t("Agent"), "sheet-field-label"),
 agentSelect,
@@ -3797,7 +3956,7 @@ el("label", t("Model"), "sheet-field-label"),
 modelSelect,
 el("label", t("Effort"), "sheet-field-label"),
 effortSelect,
-button(t("Save"), save, "primary"),
+saveAgentBtn,
 );
 });
 }
@@ -3882,7 +4041,7 @@ const newBotRow = button(
 t("New Bot"),
 () => {
 ctx.closeSheet?.();
-openCreateBotSheet(ctx, t, () => load(), []);
+openCreateBotSheet(ctx, t, () => load(true), []);
 },
 "sheet-action provider",
 "plus",
@@ -4087,6 +4246,7 @@ if (panelTab === "settings" && !soulLoaded && !soulLoading) loadDocs().catch(() 
 ctx.sheet(bot?.name || botId, [], "", (body, sheetSignal) => {
 body.append(panelWrap);
 renderBotPanel();
+panelBody.scrollTop = 0;
 sheetSignal?.addEventListener?.(
 "abort",
 () => {

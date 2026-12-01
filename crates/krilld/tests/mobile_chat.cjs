@@ -7549,6 +7549,105 @@ async function unboundEmptyAndVisibilityTransitions() {
       fWork.dispose();
       console.log("PASS Working-mode composer controls stay synced across insertText and openModelCommand");
     }
+
+    // Bug 7: Chat search preserves scroll on background polls, Message Actions Copy toasts & restores focus, task-list file:// chip triggers onFileChip.
+    {
+      const toasts = [];
+      let pollStep = 0;
+      const f7 = fixture({
+        capabilities: { chat_tail: true, chat_composer: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            pollStep++;
+            if (pollStep === 1) {
+              return {
+                generation: "g-bug7",
+                agent: "claude",
+                bound: true,
+                page_start: 0,
+                next_offset: 2,
+                items: [
+                  { id: "m1", kind: "assistant", text: "alpha first match\n- [x] [main.rs](file:///repo/src/main.rs)" },
+                  { id: "m2", kind: "assistant", text: "alpha second match" },
+                ],
+              };
+            }
+            return {
+              generation: "g-bug7",
+              agent: "claude",
+              bound: true,
+              page_start: 2,
+              next_offset: 3,
+              items: [{ id: "m3", kind: "assistant", text: "alpha streamed third match" }],
+            };
+          }
+          return { sent: true };
+        },
+      });
+      f7.ctx.toast = (msg) => toasts.push(msg);
+      await flush();
+
+      // Instrument scrollIntoView on rendered chat cards.
+      let scrollCalls = 0;
+      const instrumentCards = () => {
+        for (const c of f7.root.descendants().filter((n) => String(n.className || "").includes("chat-card"))) {
+          if (!c._scrollInstrumented) {
+            c._scrollInstrumented = true;
+            c.scrollIntoView = () => { scrollCalls++; };
+          }
+        }
+      };
+      instrumentCards();
+
+      // 7a. Search input & Next step scroll to match, but background poll updates count WITHOUT hijacking scroll.
+      f7.find("icon-button composer-icon chat-search-toggle").action();
+      const searchIn = f7.find("chat-search-input");
+      searchIn.value = "alpha";
+      searchIn.dispatchEvent(new Event("input"));
+      assert.equal(f7.find("chat-search-count muted").textContent, "1 / 2");
+      assert.equal(scrollCalls, 1, "Bug 7a: typing in search scrolls to active hit");
+      f7.button("Next").action();
+      assert.equal(f7.find("chat-search-count muted").textContent, "2 / 2");
+      assert.equal(scrollCalls, 2, "Bug 7a: stepping Next scrolls to active hit");
+      f7.update();
+      await flush();
+      instrumentCards();
+      assert.equal(f7.find("chat-search-count muted").textContent, "2 / 3", "Bug 7a: streaming poll updates search hit count");
+      assert.equal(scrollCalls, 2, "Bug 7a: streaming poll must NOT hijack scroll via scrollIntoView");
+
+      // 7b. Message Actions Copy gives Copied toast & restores focus to trigger button; Close also restores focus.
+      const moreBtn = f7.root.descendants().find((n) => n.className === "icon-button chat-msg-more");
+      assert(moreBtn, "assistant card has Actions trigger button");
+      let focusCount = 0;
+      moreBtn.isConnected = true;
+      moreBtn.focus = () => { focusCount++; f7.doc.activeElement = moreBtn; };
+      moreBtn.action();
+      const dialog = f7.find("chat-actions-sheet");
+      assert.equal(dialog.open, true);
+      const copyAction = dialog.descendants().find((n) => n.tag === "button" && n.textContent === "Copy");
+      assert(copyAction, "Message Actions sheet renders Copy button");
+      copyAction.action();
+      await flush();
+      assert.equal(dialog.open, false);
+      assert(toasts.includes("Copied"), "Bug 7b: Message Actions Copy shows Copied toast");
+      assert(f7.copied.at(-1)?.includes("alpha first match"), "Bug 7b: Message Actions Copy writes clipboard");
+      assert.equal(focusCount, 1, "Bug 7b: closing Message Actions after Copy restores focus to trigger");
+      moreBtn.action();
+      const closeAction = dialog.descendants().find((n) => n.tag === "button" && n.textContent === "Close");
+      closeAction.action();
+      assert.equal(focusCount, 2, "Bug 7b: closing Message Actions via Close restores focus to trigger");
+
+      // 7c. Task-list markdown file:// chip invokes onFileChip (copies path & shows Path copied toast).
+      const fileChip = f7.root.descendants().find((n) => n.className === "chat-file-chip");
+      assert(fileChip, "Bug 7c: task-list markdown renders .chat-file-chip");
+      fileChip.dispatchEvent(new Event("click", { cancelable: true }));
+      await flush();
+      assert.equal(f7.copied.at(-1), "/repo/src/main.rs", "Bug 7c: clicking task-list file:// chip copies file path");
+      assert(toasts.includes("Path copied"), "Bug 7c: clicking task-list file:// chip shows Path copied toast");
+
+      f7.dispose();
+      console.log("PASS Bug 7 chat regressions: poll search scroll lock, Message Actions Copy toast + focus restore, task-list file:// chip");
+    }
   }
 }
 main().catch((error) => {
