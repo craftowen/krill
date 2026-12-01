@@ -1693,6 +1693,13 @@ mod tests {
     #[test]
     fn mixed_v1_and_v2_sqlite_reads_session_v2_messages_parts_inline_content_and_meta() {
         let (root, path, db) = fixture("v2-mixed");
+        let ws_v1 = root.join("ws-v1").to_string_lossy().into_owned();
+        let ws_v2 = root.join("ws-v2").to_string_lossy().into_owned();
+        db.execute(
+            "UPDATE session SET directory=?1 WHERE id='ses_sqlite_001'",
+            [&ws_v1],
+        )
+        .unwrap();
         db.execute_batch(
             "CREATE TABLE session_v2(
                 id TEXT PRIMARY KEY,
@@ -1724,17 +1731,28 @@ mod tests {
                 call_id TEXT,
                 time_created INTEGER NOT NULL,
                 data TEXT NOT NULL
-            );
-            INSERT INTO session_v2 VALUES(
-                'ses_v2_root', 'proj1', NULL, '/workspace/v2', 'OpenCode v2 session',
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_v2 VALUES(
+                'ses_v2_root', 'proj1', NULL, ?1, 'OpenCode v2 session',
                 '{\"id\":\"deepseek-v4.1\",\"providerID\":\"opencode-go\"}',
                 1200, 300, 100, 5000, 9000, NULL
-            );
-            INSERT INTO session_v2 VALUES(
-                'ses_v2_child', 'proj1', 'ses_v2_root', '/workspace/v2', 'Child subagent',
+            )",
+            [&ws_v2],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_v2 VALUES(
+                'ses_v2_child', 'proj1', 'ses_v2_root', ?1, 'Child subagent',
                 NULL, 0, 0, 0, 6000, 8000, NULL
-            );
-            INSERT INTO session_message VALUES(
+            )",
+            [&ws_v2],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO session_message VALUES(
                 'm1', 'ses_v2_root', 'user', 1, 5000,
                 '{\"text\":\"check v2 sqlite\",\"files\":[],\"agents\":[]}'
             );
