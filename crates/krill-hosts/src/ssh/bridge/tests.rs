@@ -252,3 +252,48 @@ fn control_path_rejects_shell_and_control_metacharacters() {
     }
     assert!(control_path(std::path::Path::new("/tmp/safe/fwd.sock")).is_some());
 }
+
+#[cfg(unix)]
+#[test]
+fn bridge_teardown_does_not_hang_when_grandchild_holds_stdio_open() {
+    let dir = PathBuf::from(format!("/tmp/mk-br-grandchild-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let pid_file = dir.join("grandchild.pid");
+    let pid_path = pid_file.display().to_string();
+    // Simulate ControlMaster (SCM_RIGHTS) or a ProxyCommand grandchild retaining
+    // stdout/stderr fds even after the direct relay ssh child is killed.
+    let relay_body = format!(
+        "sleep 30 &\n    echo $! > '{pid_path}'\n    printf 'READY'\n    exec cat >/dev/null"
+    );
+    let ssh_bin = write_fake_bridge_ssh(&dir, &relay_body);
+    let sock = dir.join("fwd.sock");
+    let opts = SshOptions::new("user@win-pc");
+    let tunnel =
+        crate::ssh::Tunnel::start_bridge_with_program(&opts, sock, ssh_bin.as_os_str()).unwrap();
+    let mut client = UnixStream::connect(tunnel.socket()).unwrap();
+    let mut ready = [0_u8; 5];
+    client.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"READY");
+
+    let (tx, rx) = mpsc::channel();
+    let started = std::time::Instant::now();
+    thread::spawn(move || {
+        drop(tunnel);
+        tx.send(started.elapsed()).ok();
+    });
+    let elapsed = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Tunnel::drop deadlocked on inherited stdout/stderr fds");
+    assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+    drop(client);
+    if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+        let pid = pid.trim();
+        if !pid.is_empty() {
+            std::process::Command::new("kill")
+                .args(["-KILL", pid])
+                .status()
+                .ok();
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

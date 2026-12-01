@@ -1141,3 +1141,63 @@ cat >/dev/null
     drop(manager);
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn is_current_and_other_host_reads_never_block_while_slot_lock_is_held() {
+    let manager = HostManager::new();
+    let host_a = RemoteHostSpec {
+        id: "host-a".into(),
+        label: "Host A".into(),
+        address: "owen@host-a.local".into(),
+        port: None,
+        identity_file: None,
+        remote_socket: Some("/tmp/host-a.sock".into()),
+    };
+    let host_b = RemoteHostSpec {
+        id: "host-b".into(),
+        label: "Host B".into(),
+        address: "owen@host-b.local".into(),
+        port: None,
+        identity_file: None,
+        remote_socket: Some("/tmp/host-b.sock".into()),
+    };
+    manager.sync_specs(&[host_a, host_b]);
+    let target_a = manager
+        .target_for(&HostId::Remote("host-a".into()), None)
+        .unwrap();
+    let slot_a = manager.slot("host-a").unwrap();
+
+    // Hold host-a's slot lock AND start a background `statuses()` call (which waits on host-a)
+    // to prove `statuses()` does not hold `self.slots.lock()` across individual slot locks,
+    // and that UI-thread `is_current()` + reads of `host-b` never block.
+    let guard = slot_a.lock().unwrap();
+    let statuses_manager = manager.clone();
+    let statuses_thread = std::thread::spawn(move || statuses_manager.statuses());
+    std::thread::sleep(Duration::from_millis(30));
+
+    let manager_bg = manager.clone();
+    let target_a_bg = target_a.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let a_current = target_a_bg.is_current();
+        let b_status = manager_bg.status("host-b");
+        let b_target = manager_bg.target_for(&HostId::Remote("host-b".into()), None);
+        tx.send((a_current, b_status, b_target.is_some())).ok();
+    });
+    let (a_current, b_status, b_has_target) = rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("is_current() and unrelated host reads must not block on another slot lock");
+    assert!(a_current);
+    assert_eq!(b_status, HostStatus::Connecting);
+    assert!(b_has_target);
+    worker.join().unwrap();
+    drop(guard);
+    assert_eq!(statuses_thread.join().unwrap().len(), 2);
+
+    manager.disconnect_now("host-a");
+    assert!(!target_a.is_current());
+    manager.reconnect_now("host-a");
+    assert!(target_a.is_current());
+    manager.sync_specs(&[]);
+    assert!(!target_a.is_current());
+}

@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -198,9 +198,11 @@ struct RemoteSlot {
     generation: u64,
     transport_epoch: Arc<AtomicU64>,
     registration: Arc<()>,
+    registration_active: Arc<AtomicBool>,
     /// 사용자가 사이드바에서 '연결 해제'를 눌러 수동으로 끊은 상태.
     /// `reconnect_now`로만 풀린다. 켜져 있으면 자동 재연결·폴링 재접속을 하지 않는다.
     suspended: bool,
+    suspended_flag: Arc<AtomicBool>,
 }
 
 impl RemoteSlot {
@@ -224,20 +226,40 @@ impl RemoteSlot {
             generation: 0,
             transport_epoch: Arc::new(AtomicU64::new(0)),
             registration: Arc::new(()),
+            registration_active: Arc::new(AtomicBool::new(true)),
             suspended: false,
+            suspended_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn reap_dead_tunnel(&mut self) -> bool {
+    fn set_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+        self.suspended_flag.store(suspended, Ordering::Release);
+    }
+
+    fn invalidate_registration(&mut self) {
+        self.registration_active.store(false, Ordering::Release);
+        self.registration = Arc::new(());
+        self.registration_active = Arc::new(AtomicBool::new(true));
+    }
+
+    /// 죽은 터널을 슬롯에서 꺼내 돌려준다. 호출자는 슬롯 잠금을 푼 뒤 반환된 터널을 드롭해야 한다.
+    fn reap_dead_tunnel(&mut self) -> Option<Tunnel> {
         if let Some(t) = &mut self.tunnel
             && !t.is_alive()
         {
-            self.tunnel = None;
+            let dead = self.tunnel.take();
             self.generation = self.generation.wrapping_add(1);
             self.transport_epoch.fetch_add(1, Ordering::Release);
-            return true;
+            return dead;
         }
-        false
+        None
+    }
+}
+
+impl Drop for RemoteSlot {
+    fn drop(&mut self) {
+        self.registration_active.store(false, Ordering::Release);
     }
 }
 
@@ -297,17 +319,20 @@ impl HostManager {
             .unwrap_or(LingerStatus::NotApplicable)
     }
 
-    /// 등록된 원격 호스트 중 Linux systemd linger가 꺼져 있는 항목을 돌려준다.
-    pub fn linger_warnings(&self) -> Vec<(RemoteHostSpec, LingerStatus)> {
+    fn ordered_slots(&self) -> Vec<Arc<Mutex<RemoteSlot>>> {
         let Ok(map) = self.slots.lock() else {
             return Vec::new();
         };
         let Ok(order) = self.order.lock() else {
             return Vec::new();
         };
-        order
-            .iter()
-            .filter_map(|id| map.get(id))
+        order.iter().filter_map(|id| map.get(id).cloned()).collect()
+    }
+
+    /// 등록된 원격 호스트 중 Linux systemd linger가 꺼져 있는 항목을 돌려준다.
+    pub fn linger_warnings(&self) -> Vec<(RemoteHostSpec, LingerStatus)> {
+        self.ordered_slots()
+            .into_iter()
             .filter_map(|slot| {
                 let s = slot.lock().ok()?;
                 s.linger
@@ -387,66 +412,80 @@ impl HostManager {
     /// 설정된 원격 호스트 목록을 동기화한다. 기존 호스트의 살아 있는 터널은 그대로 유지하고,
     /// 주소·포트·키가 바뀐 경우에만 기존 터널을 내린다.
     pub fn sync_specs(&self, specs: &[RemoteHostSpec]) {
-        let Ok(mut map) = self.slots.lock() else {
-            return;
-        };
-        let Ok(mut order) = self.order.lock() else {
-            return;
-        };
-        order.clear();
-        let mut keep = BTreeMap::new();
-        for spec in specs {
-            if spec.id.trim().is_empty() || spec.address.trim().is_empty() {
-                continue;
-            }
-            order.push(spec.id.clone());
-            if let Some(existing) = map.remove(&spec.id) {
-                if let Ok(mut slot) = existing.lock() {
-                    let transport_changed = slot.spec.address != spec.address
-                        || slot.spec.port != spec.port
-                        || slot.spec.identity_file != spec.identity_file
-                        || slot.spec.remote_socket != spec.remote_socket;
-                    slot.spec = spec.clone();
-                    if transport_changed {
-                        slot.registration = Arc::new(());
-                        slot.generation = slot.generation.wrapping_add(1);
-                        slot.transport_epoch.fetch_add(1, Ordering::Release);
-                        slot.tunnel = None;
-                        slot.failures = 0;
-                        slot.auth_failures = 0;
-                        slot.next_retry_at = None;
-                        slot.agent_fingerprint = None;
-                        slot.last_agent_probe = None;
-                        slot.linger = LingerStatus::NotApplicable;
-                        slot.last_error = None;
-                        slot.status = if slot.suspended {
-                            HostStatus::Disconnected
-                        } else {
-                            HostStatus::Connecting
-                        };
-                    }
+        let (updates, removed) = {
+            let Ok(mut map) = self.slots.lock() else {
+                return;
+            };
+            let Ok(mut order) = self.order.lock() else {
+                return;
+            };
+            order.clear();
+            let mut keep = BTreeMap::new();
+            let mut updates = Vec::new();
+            for spec in specs {
+                if spec.id.trim().is_empty() || spec.address.trim().is_empty() {
+                    continue;
                 }
-                keep.insert(spec.id.clone(), existing);
-            } else {
-                keep.insert(
-                    spec.id.clone(),
-                    Arc::new(Mutex::new(RemoteSlot::new(spec.clone()))),
-                );
+                order.push(spec.id.clone());
+                if let Some(existing) = map.remove(&spec.id) {
+                    updates.push((Arc::clone(&existing), spec.clone()));
+                    keep.insert(spec.id.clone(), existing);
+                } else {
+                    keep.insert(
+                        spec.id.clone(),
+                        Arc::new(Mutex::new(RemoteSlot::new(spec.clone()))),
+                    );
+                }
+            }
+            let removed: Vec<_> = std::mem::replace(&mut *map, keep).into_values().collect();
+            (updates, removed)
+        };
+        let mut retired_tunnels = Vec::new();
+        for slot in &removed {
+            if let Ok(mut s) = slot.lock() {
+                s.registration_active.store(false, Ordering::Release);
+                if let Some(tunnel) = s.tunnel.take() {
+                    retired_tunnels.push(tunnel);
+                }
             }
         }
-        *map = keep;
+        for (existing, spec) in updates {
+            if let Ok(mut slot) = existing.lock() {
+                let transport_changed = slot.spec.address != spec.address
+                    || slot.spec.port != spec.port
+                    || slot.spec.identity_file != spec.identity_file
+                    || slot.spec.remote_socket != spec.remote_socket;
+                slot.spec = spec;
+                if transport_changed {
+                    slot.invalidate_registration();
+                    slot.generation = slot.generation.wrapping_add(1);
+                    slot.transport_epoch.fetch_add(1, Ordering::Release);
+                    if let Some(tunnel) = slot.tunnel.take() {
+                        retired_tunnels.push(tunnel);
+                    }
+                    slot.failures = 0;
+                    slot.auth_failures = 0;
+                    slot.next_retry_at = None;
+                    slot.agent_fingerprint = None;
+                    slot.last_agent_probe = None;
+                    slot.linger = LingerStatus::NotApplicable;
+                    slot.last_error = None;
+                    slot.status = if slot.suspended {
+                        HostStatus::Disconnected
+                    } else {
+                        HostStatus::Connecting
+                    };
+                }
+            }
+        }
+        drop(retired_tunnels);
+        drop(removed);
     }
 
     pub fn specs(&self) -> Vec<RemoteHostSpec> {
-        let Ok(map) = self.slots.lock() else {
-            return Vec::new();
-        };
-        let Ok(order) = self.order.lock() else {
-            return Vec::new();
-        };
-        let mut specs: Vec<_> = order
-            .iter()
-            .filter_map(|id| map.get(id))
+        let mut specs: Vec<_> = self
+            .ordered_slots()
+            .into_iter()
             .filter_map(|slot| slot.lock().ok().map(|s| s.spec.clone()))
             .collect();
         if let Ok(external) = self.external.lock() {
@@ -457,23 +496,20 @@ impl HostManager {
 
     /// 등록된 원격 호스트와 현재 연결 상태를 등록 순서대로 돌려준다.
     pub fn statuses(&self) -> Vec<(RemoteHostSpec, HostStatus)> {
-        let Ok(map) = self.slots.lock() else {
-            return Vec::new();
-        };
-        let Ok(order) = self.order.lock() else {
-            return Vec::new();
-        };
-        let mut statuses: Vec<_> = order
-            .iter()
-            .filter_map(|id| map.get(id))
+        let mut retired_tunnels = Vec::new();
+        let mut statuses: Vec<_> = self
+            .ordered_slots()
+            .into_iter()
             .filter_map(|slot| {
                 let mut s = slot.lock().ok()?;
-                if s.reap_dead_tunnel() {
+                if let Some(dead) = s.reap_dead_tunnel() {
                     s.status = HostStatus::Disconnected;
+                    retired_tunnels.push(dead);
                 }
                 Some((s.spec.clone(), s.status))
             })
             .collect();
+        drop(retired_tunnels);
         if let Ok(external) = self.external.lock() {
             statuses.extend(external.values().map(|h| (h.spec.clone(), h.info.status)));
         }
@@ -492,13 +528,18 @@ impl HostManager {
         let Some(slot) = self.slot(id) else {
             return HostStatus::Disconnected;
         };
-        let Ok(mut s) = slot.lock() else {
-            return HostStatus::Disconnected;
+        let (status, dead_tunnel) = {
+            let Ok(mut s) = slot.lock() else {
+                return HostStatus::Disconnected;
+            };
+            let dead = s.reap_dead_tunnel();
+            if dead.is_some() {
+                s.status = HostStatus::Disconnected;
+            }
+            (s.status, dead)
         };
-        if s.reap_dead_tunnel() {
-            s.status = HostStatus::Disconnected;
-        }
-        s.status
+        drop(dead_tunnel);
+        status
     }
 
     /// 터널 기동 횟수(단위·통합 테스트에서 호스트당 터널 재사용 검증용).
@@ -536,29 +577,33 @@ impl HostManager {
         let Some(slot) = self.slot(id) else {
             return;
         };
-        let Ok(mut s) = slot.lock() else {
-            return;
+        let (key, old_tunnel) = {
+            let Ok(mut s) = slot.lock() else {
+                return;
+            };
+            let key = self.offline_key(&s.spec);
+            // 살아 있는 터널도 내린다: 원격 데몬 재탐색·깨우기는 터널을 새로 만들 때만 돈다(remote_query).
+            s.generation = s.generation.wrapping_add(1);
+            s.transport_epoch.fetch_add(1, Ordering::Release);
+            let old_tunnel = s.tunnel.take();
+            s.next_retry_at = None;
+            s.failures = 0;
+            s.auth_failures = 0;
+            s.agent_fingerprint = None;
+            s.last_agent_probe = None;
+            s.last_error = None;
+            s.set_suspended(false);
+            s.status = HostStatus::Connecting;
+            (key, old_tunnel)
         };
         // 사용자가 직접 누른 재연결은 다른 창이 내린 '꺼진 기기'·'인증 실패' 판정도 바로 푼다.
-        let key = self.offline_key(&s.spec);
         if let Ok(mut offline) = OFFLINE.lock() {
             offline.remove(&key);
         }
         if let Ok(mut auth) = AUTH_BACKOFF.lock() {
             auth.remove(&key);
         }
-        // 살아 있는 터널도 내린다: 원격 데몬 재탐색·깨우기는 터널을 새로 만들 때만 돈다(remote_query).
-        s.generation = s.generation.wrapping_add(1);
-        s.transport_epoch.fetch_add(1, Ordering::Release);
-        s.tunnel = None;
-        s.next_retry_at = None;
-        s.failures = 0;
-        s.auth_failures = 0;
-        s.agent_fingerprint = None;
-        s.last_agent_probe = None;
-        s.last_error = None;
-        s.suspended = false;
-        s.status = HostStatus::Connecting;
+        drop(old_tunnel);
     }
 
     /// 사용자가 사이드바에서 '연결 해제'를 눌렀을 때 터널을 내리고 수동 끊김으로 고정한다.
@@ -573,15 +618,19 @@ impl HostManager {
         let Some(slot) = self.slot(id) else {
             return;
         };
-        let Ok(mut s) = slot.lock() else {
-            return;
+        let old_tunnel = {
+            let Ok(mut s) = slot.lock() else {
+                return;
+            };
+            s.generation = s.generation.wrapping_add(1);
+            s.transport_epoch.fetch_add(1, Ordering::Release);
+            let old_tunnel = s.tunnel.take();
+            s.next_retry_at = None;
+            s.set_suspended(true);
+            s.status = HostStatus::Disconnected;
+            old_tunnel
         };
-        s.generation = s.generation.wrapping_add(1);
-        s.transport_epoch.fetch_add(1, Ordering::Release);
-        s.tunnel = None;
-        s.next_retry_at = None;
-        s.suspended = true;
-        s.status = HostStatus::Disconnected;
+        drop(old_tunnel);
     }
 
     /// 지정한 [`HostId`]에 대한 전송 무관 [`HostTarget`]을 돌려준다.
@@ -604,13 +653,21 @@ impl HostManager {
                     ));
                 }
                 let slot = self.slot(id)?;
-                let (initial_socket, registration, transport_epoch) = {
+                let (
+                    initial_socket,
+                    registration,
+                    registration_active,
+                    suspended_flag,
+                    transport_epoch,
+                ) = {
                     let slot = slot.lock().ok()?;
                     // Keep placeholder_socket stable across tunnel start/drop/restart so UI
                     // sources are not replaced solely because the ephemeral forwarding socket changed.
                     (
                         slot.placeholder_socket.clone(),
                         slot.registration.clone(),
+                        Arc::clone(&slot.registration_active),
+                        Arc::clone(&slot.suspended_flag),
                         Arc::clone(&slot.transport_epoch),
                     )
                 };
@@ -675,23 +732,9 @@ impl HostManager {
                             );
                         }
                     })
-                    .with_lifetime(registration.clone(), {
-                        let manager = self.clone();
-                        let host_id = id.clone();
-                        let expected = Arc::downgrade(&slot);
-                        move || {
-                            let (Some(current), Some(expected)) =
-                                (manager.slot(&host_id), expected.upgrade())
-                            else {
-                                return false;
-                            };
-                            if !Arc::ptr_eq(&current, &expected) {
-                                return false;
-                            }
-                            current.lock().is_ok_and(|slot| {
-                                !slot.suspended && Arc::ptr_eq(&slot.registration, &registration)
-                            })
-                        }
+                    .with_lifetime(registration.clone(), move || {
+                        registration_active.load(Ordering::Acquire)
+                            && !suspended_flag.load(Ordering::Acquire)
                     })
                     .with_transport_epoch(move || transport_epoch.load(Ordering::Acquire));
                 Some(HostTarget::remote_with_connector(
@@ -764,7 +807,20 @@ impl HostManager {
             ));
         }
 
-        s.reap_dead_tunnel();
+        if let Some(dead) = s.reap_dead_tunnel() {
+            drop(s);
+            drop(dead);
+            s = slot
+                .lock()
+                .map_err(|_| io::Error::other("remote host slot poisoned"))?;
+            if s.suspended {
+                s.status = HostStatus::Disconnected;
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "remote host disconnected",
+                ));
+            }
+        }
 
         let key = self.offline_key(&s.spec);
         if let Some(until) = s.next_retry_at {
@@ -904,6 +960,8 @@ impl HostManager {
             .lock()
             .map_err(|_| io::Error::other("remote host slot poisoned"))?;
         if s.generation != generation {
+            drop(s);
+            drop(started);
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 "remote host settings changed while connecting",
@@ -918,18 +976,21 @@ impl HostManager {
                     auth.remove(&key);
                 }
                 let sock = tunnel.socket().to_path_buf();
-                s.tunnel = Some(tunnel);
+                let replaced = s.tunnel.replace(tunnel);
                 s.auth_failures = 0;
                 s.agent_fingerprint = None;
                 s.last_agent_probe = None;
                 s.linger = linger;
                 s.tunnel_starts = s.tunnel_starts.saturating_add(1);
-                Ok((
+                let result = Ok((
                     sock,
                     Arc::clone(&s.registration),
                     s.generation,
                     s.transport_epoch.load(Ordering::Acquire),
-                ))
+                ));
+                drop(s);
+                drop(replaced);
+                result
             }
             Err(err) => {
                 let message = err.to_string();
@@ -983,16 +1044,20 @@ impl HostManager {
         let Some(slot) = self.slot(id) else {
             return;
         };
-        let Ok(mut s) = slot.lock() else {
-            return;
+        let old_tunnel = {
+            let Ok(mut s) = slot.lock() else {
+                return;
+            };
+            s.generation = s.generation.wrapping_add(1);
+            s.transport_epoch.fetch_add(1, Ordering::Release);
+            let old_tunnel = s.tunnel.take();
+            s.failures = s.failures.saturating_add(1);
+            let delay = Self::backoff_delay(s.failures);
+            s.next_retry_at = Some(Instant::now() + delay);
+            s.status = HostStatus::Disconnected;
+            old_tunnel
         };
-        s.generation = s.generation.wrapping_add(1);
-        s.transport_epoch.fetch_add(1, Ordering::Release);
-        s.tunnel = None;
-        s.failures = s.failures.saturating_add(1);
-        let delay = Self::backoff_delay(s.failures);
-        s.next_retry_at = Some(Instant::now() + delay);
-        s.status = HostStatus::Disconnected;
+        drop(old_tunnel);
     }
 
     #[cfg(all(test, unix))]
@@ -1041,99 +1106,106 @@ impl HostManager {
         ok: bool,
         err: Option<&io::Error>,
     ) {
-        let Ok(mut s) = slot.lock() else {
-            return;
-        };
-        if let Some(reg) = expected_reg
-            && !Arc::ptr_eq(&s.registration, reg)
+        let mut retired_tunnel = None;
         {
-            return;
-        }
-        match fence {
-            OutcomeFence::None => {}
-            OutcomeFence::Attempt((attempt_reg, attempt_gen)) => {
-                if !Arc::ptr_eq(&s.registration, &attempt_reg) || s.generation != attempt_gen {
-                    return;
+            let Ok(mut s) = slot.lock() else {
+                return;
+            };
+            if let Some(reg) = expected_reg
+                && !Arc::ptr_eq(&s.registration, reg)
+            {
+                return;
+            }
+            match fence {
+                OutcomeFence::None => {}
+                OutcomeFence::Attempt((attempt_reg, attempt_gen)) => {
+                    if !Arc::ptr_eq(&s.registration, &attempt_reg) || s.generation != attempt_gen {
+                        return;
+                    }
+                }
+                OutcomeFence::Epoch(expected_epoch) => {
+                    if s.transport_epoch.load(Ordering::Acquire) != expected_epoch {
+                        return;
+                    }
                 }
             }
-            OutcomeFence::Epoch(expected_epoch) => {
-                if s.transport_epoch.load(Ordering::Acquire) != expected_epoch {
-                    return;
-                }
-            }
-        }
-        if s.suspended {
-            s.status = HostStatus::Disconnected;
-            return;
-        }
-        if ok {
-            s.failures = 0;
-            s.auth_failures = 0;
-            s.agent_fingerprint = None;
-            s.last_agent_probe = None;
-            s.next_retry_at = None;
-            s.last_error = None;
-            s.status = HostStatus::Connected;
-            return;
-        }
-        // 이미 ensure_tunnel_socket에서 백오프가 걸린 상태라면 실패 횟수를 중복 증가시키지 않는다.
-        // OS `SO_RCVTIMEO` 만료의 raw `WouldBlock`(`os error 35`)은 백오프 센티넬이 아니므로
-        // 일반 시간 초과 오류로 처리해 터널을 내리고 백오프에 진입한다.
-        // 인증 실패 백오프(`AuthFailed`) 상태도 그대로 보존한다.
-        if err.is_some_and(is_backoff_active_error) {
-            if s.status != HostStatus::AuthFailed {
+            if s.suspended {
                 s.status = HostStatus::Disconnected;
+                return;
             }
-            return;
+            if ok {
+                s.failures = 0;
+                s.auth_failures = 0;
+                s.agent_fingerprint = None;
+                s.last_agent_probe = None;
+                s.next_retry_at = None;
+                s.last_error = None;
+                s.status = HostStatus::Connected;
+                return;
+            }
+            // 이미 ensure_tunnel_socket에서 백오프가 걸린 상태라면 실패 횟수를 중복 증가시키지 않는다.
+            // OS `SO_RCVTIMEO` 만료의 raw `WouldBlock`(`os error 35`)은 백오프 센티넬이 아니므로
+            // 일반 시간 초과 오류로 처리해 터널을 내리고 백오프에 진입한다.
+            // 인증 실패 백오프(`AuthFailed`) 상태도 그대로 보존한다.
+            if err.is_some_and(is_backoff_active_error) {
+                if s.status != HostStatus::AuthFailed {
+                    s.status = HostStatus::Disconnected;
+                }
+                return;
+            }
+            if err.is_some_and(|e| ssh::is_ssh_auth_failure(&e.to_string())) {
+                s.status = HostStatus::AuthFailed;
+                return;
+            }
+            s.transport_epoch.fetch_add(1, Ordering::Release);
+            let mut dropped_tunnel = false;
+            if let Some(t) = &mut s.tunnel
+                && !t.is_alive()
+            {
+                retired_tunnel = s.tunnel.take();
+                dropped_tunnel |= retired_tunnel.is_some();
+            }
+            s.failures = s.failures.saturating_add(1);
+            // 터널은 살았는데 원격 krilld에 닿지 못했다(원격 소켓 없음·데몬 죽음·채널 시간 초과). 터널을 내려야
+            // 다음 시도에서 원격 경로를 다시 찾고 데몬을 깨운다. 그대로 두면 앱을 재시작할 때까지 계속 실패했다.
+            if (err.is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                )
+            }) || s.failures >= OFFLINE_AFTER_FAILURES)
+                && let Some(t) = s.tunnel.take()
+            {
+                retired_tunnel = Some(t);
+                dropped_tunnel = true;
+            }
+            if dropped_tunnel {
+                s.generation = s.generation.wrapping_add(1);
+            }
+            let delay = Self::backoff_delay(s.failures);
+            let until = Instant::now() + delay;
+            s.next_retry_at = Some(until);
+            if let Some(e) = err {
+                s.last_error = Some(e.to_string());
+            }
+            if s.failures >= OFFLINE_AFTER_FAILURES
+                && let Ok(mut offline) = OFFLINE.lock()
+            {
+                let key = self.offline_key(&s.spec);
+                let offline_until = Instant::now() + delay.max(OFFLINE_BACKOFF);
+                let message = s
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "remote host unreachable".to_owned());
+                offline.insert(key, (offline_until, message));
+            }
+            s.status = HostStatus::Disconnected;
         }
-        if err.is_some_and(|e| ssh::is_ssh_auth_failure(&e.to_string())) {
-            s.status = HostStatus::AuthFailed;
-            return;
-        }
-        s.transport_epoch.fetch_add(1, Ordering::Release);
-        let mut dropped_tunnel = false;
-        if let Some(t) = &mut s.tunnel
-            && !t.is_alive()
-        {
-            dropped_tunnel |= s.tunnel.take().is_some();
-        }
-        s.failures = s.failures.saturating_add(1);
-        // 터널은 살았는데 원격 krilld에 닿지 못했다(원격 소켓 없음·데몬 죽음·채널 시간 초과). 터널을 내려야
-        // 다음 시도에서 원격 경로를 다시 찾고 데몬을 깨운다. 그대로 두면 앱을 재시작할 때까지 계속 실패했다.
-        if err.is_some_and(|e| {
-            matches!(
-                e.kind(),
-                io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::WouldBlock
-            )
-        }) || s.failures >= OFFLINE_AFTER_FAILURES
-        {
-            dropped_tunnel |= s.tunnel.take().is_some();
-        }
-        if dropped_tunnel {
-            s.generation = s.generation.wrapping_add(1);
-        }
-        let delay = Self::backoff_delay(s.failures);
-        let until = Instant::now() + delay;
-        s.next_retry_at = Some(until);
-        if let Some(e) = err {
-            s.last_error = Some(e.to_string());
-        }
-        if s.failures >= OFFLINE_AFTER_FAILURES
-            && let Ok(mut offline) = OFFLINE.lock()
-        {
-            let key = self.offline_key(&s.spec);
-            let offline_until = Instant::now() + delay.max(OFFLINE_BACKOFF);
-            let message = s
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "remote host unreachable".to_owned());
-            offline.insert(key, (offline_until, message));
-        }
-        s.status = HostStatus::Disconnected;
+        drop(retired_tunnel);
     }
 }
 

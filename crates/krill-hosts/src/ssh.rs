@@ -1073,11 +1073,16 @@ fn prepare_local(local: &Path) -> io::Result<()> {
 #[cfg(unix)]
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        // 연결별 중계 ssh를 먼저 끝내고 ControlMaster(keepalive)를 끝낸다.
-        self.relay.take();
+        // 중계 accept 루프가 새 연결을 받지 않게 먼저 멈춘 뒤 ControlMaster(keepalive)를 종료해야
+        // ControlMaster가 SCM_RIGHTS로 물려받은 중계 자식의 stdout/stderr fd가 즉시 닫혀
+        // Relay::drop의 스레드 조인이 교착하지 않는다.
+        if let Some(relay) = &self.relay {
+            relay.signal_stop();
+        }
         drop(self.child.stdin.take());
         self.child.kill().ok();
         self.child.wait().ok();
+        self.relay.take();
         std::fs::remove_file(&self.socket).ok();
         if let Some(control) = &self.control {
             remove_control_socket(control);

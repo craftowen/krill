@@ -2255,3 +2255,98 @@ fn unix_known_agent_fallback_uses_posix_while_unknown_shell_stays_restricted(
         });
     }
 }
+
+#[gpui::test]
+fn unix_script_runtime_hosted_agents_use_posix_and_stay_fail_closed(cx: &mut TestAppContext) {
+    use krill_app_core::hosts::{HostId, HostStatus};
+    use krill_proto::control::{AgentStatus, Create, Program, RootShell, ShellOs};
+    use krill_term::paste::{ShellFamily, dropped_with_policy};
+
+    let (view, cx) = open(cx, state_path("unix-node-agent-drop-fallback"));
+    let korean_paths: [&[u8]; 3] = [
+        "/tmp/보고서.pdf".as_bytes(),
+        "/tmp/한글 문서.hwp".as_bytes(),
+        "/tmp/Screenshot 2026-12-02.png".as_bytes(),
+    ];
+
+    for (root_program, foreground, agent_name, expected_shell, expected_images) in [
+        ("node", None, "pi", ShellFamily::Posix, false),
+        ("node", Some("node"), "gemini", ShellFamily::Posix, false),
+        ("node", Some("node"), "claude", ShellFamily::Posix, true),
+        ("bun", Some("bun"), "pi", ShellFamily::Posix, false),
+        ("nu", Some("node"), "pi", ShellFamily::Posix, false),
+        // Interactive unknown subshell inside a node-hosted agent stays fail-closed.
+        ("node", Some("nu"), "pi", ShellFamily::Unknown, false),
+        // Plain node REPL without an active coding agent stays fail-closed.
+        ("node", Some("node"), "", ShellFamily::Unknown, false),
+        // Unknown root shell with no runtime foreground stays fail-closed even if agent is set.
+        ("nu", None, "pi", ShellFamily::Unknown, false),
+    ] {
+        view.update(cx, |shell, cx| {
+            let pane = shell.layout.focused().unwrap();
+            let session = krill_proto::SessionId(792);
+            shell.layout.set_session(pane, session);
+            shell
+                .layout
+                .set_host(pane, HostId::Remote("unix-node-agent-host".into()));
+            shell.layout.set_launch(
+                pane,
+                Create {
+                    program: Program::Login,
+                    cwd: vec![],
+                    cols: 80,
+                    rows: 24,
+                    account: None,
+                },
+            );
+            shell.sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_remote_snapshot_for_test(
+                    "unix-node-agent-host",
+                    HostStatus::Connected,
+                    krill_app_core::sidebar::Snapshot {
+                        sessions: vec![krill_app_core::sidebar::Session {
+                            id: session,
+                            status: AgentStatus {
+                                agent: agent_name.into(),
+                                foreground: foreground.map(str::to_owned),
+                                root_shell: Some(Box::new(RootShell {
+                                    os: ShellOs::Unix,
+                                    program: root_program.into(),
+                                })),
+                                ..AgentStatus::UNKNOWN
+                            },
+                            cwd: None,
+                            worktree: None,
+                            account: None,
+                        }],
+                        trees: std::collections::BTreeMap::default(),
+                    },
+                    cx,
+                );
+            });
+            let policy = shell.drop_policy_for(pane, cx);
+            assert_eq!(
+                policy.shell, expected_shell,
+                "root={root_program} fg={foreground:?} agent={agent_name}"
+            );
+            assert_eq!(
+                policy.image_attachments, expected_images,
+                "root={root_program} fg={foreground:?} agent={agent_name}"
+            );
+            if expected_shell == ShellFamily::Posix {
+                for path in korean_paths {
+                    assert!(
+                        dropped_with_policy([path], policy).is_some(),
+                        "runtime-hosted agent must accept Korean/spaced path: {}",
+                        String::from_utf8_lossy(path)
+                    );
+                }
+            } else {
+                assert!(
+                    dropped_with_policy([korean_paths[0]], policy).is_none(),
+                    "fail-closed case must reject non-ASCII path"
+                );
+            }
+        });
+    }
+}
