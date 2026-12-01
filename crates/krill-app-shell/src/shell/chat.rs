@@ -872,6 +872,7 @@ pub(crate) struct ChatState {
     pub pending_revision: u64,
     next_pending_id: u64,
     pending_epochs: std::collections::HashMap<(ChatKey, u64), u64>,
+    rebased_pending_prompts: std::collections::HashSet<(ChatKey, u64)>,
     turn_tasks: BTreeMap<(ChatKey, u64), Task<()>>,
     pub copied_pending: Option<(ChatKey, u64, std::time::Instant)>,
     copied_pending_timer: Option<Task<()>>,
@@ -3076,6 +3077,10 @@ impl Shell {
                     .entry((new_key.clone(), old_entry.1))
                     .or_insert(epoch);
             }
+            if chat.rebased_pending_prompts.remove(&old_entry) {
+                chat.rebased_pending_prompts
+                    .insert((new_key.clone(), old_entry.1));
+            }
         }
         let moved_others: Vec<_> = chat
             .question_other_inputs
@@ -3276,6 +3281,8 @@ impl Shell {
         chat.attach_tasks.retain(|(key, _), _| keep(key));
         chat.pending_prompts.retain(|key, _| keep_flight(key));
         chat.pending_epochs.retain(|(key, _), _| keep_flight(key));
+        chat.rebased_pending_prompts
+            .retain(|(key, _)| keep_flight(key));
         if chat
             .copied_item
             .as_ref()
@@ -4221,6 +4228,7 @@ impl Shell {
                 || log.timing.is_active() != prev_timing_active;
         }
         let replace_carried = log.replace_on_next_poll;
+        let prev_binding = log.binding.clone();
         let binding = (snap.session_id.clone(), snap.transcript_path.clone());
         let same_host = log.host.is_none() || log.host == host;
         // CHAT-4: Keep the loaded transcript intact across a transient `bound == false` poll
@@ -4253,6 +4261,25 @@ impl Shell {
         if reset {
             log.reset_transcript();
             self.chat.open_memory_notes.retain(|(k, _)| k != &key);
+            let new_epoch = log.epoch;
+            let same_binding = prev_binding == binding;
+            if snap.bound
+                && let Some(entries) = self.chat.pending_prompts.get_mut(&key)
+            {
+                for entry in entries.iter_mut() {
+                    if entry.status == PendingStatus::Queued {
+                        self.chat
+                            .pending_epochs
+                            .insert((key.clone(), entry.id), new_epoch);
+                        if !same_binding {
+                            entry.origin_item = 0;
+                            self.chat
+                                .rebased_pending_prompts
+                                .insert((key.clone(), entry.id));
+                        }
+                    }
+                }
+            }
             self.chat.request_tasks.remove(&key);
             if self
                 .chat
@@ -4369,8 +4396,23 @@ impl Shell {
                 log.meta.context_percent,
             ) != (prev_meta.0.as_ref(), prev_meta.1.as_ref(), prev_meta.2);
         self.reconcile_pending_prompts_on_poll(&key);
-        let pending_changed =
-            self.chat.pending_prompts.get(&key).map_or(0, Vec::len) != prev_pending_len;
+        let mut exited_escalated = false;
+        if agent_state == krill_proto::control::AgentState::Exited
+            && let Some(entries) = self.chat.pending_prompts.get_mut(&key)
+        {
+            for entry in entries.iter_mut() {
+                if entry.status == PendingStatus::Queued {
+                    entry.status = PendingStatus::ReviewRequired;
+                    exited_escalated = true;
+                }
+            }
+            if exited_escalated {
+                self.chat.prompt_review.insert(key.clone());
+                self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
+            }
+        }
+        let pending_changed = exited_escalated
+            || self.chat.pending_prompts.get(&key).map_or(0, Vec::len) != prev_pending_len;
         if log_changed {
             self.recompute_chat_find(&key);
         }
@@ -7337,6 +7379,9 @@ impl Shell {
     pub(super) fn confirm_pending_prompt(&mut self, key: &ChatKey, pending_id: u64) {
         self.chat.turn_tasks.remove(&(key.clone(), pending_id));
         self.chat.pending_epochs.remove(&(key.clone(), pending_id));
+        self.chat
+            .rebased_pending_prompts
+            .remove(&(key.clone(), pending_id));
         if self
             .chat
             .copied_pending
@@ -7403,6 +7448,10 @@ impl Shell {
             if self.chat.pending_epochs.get(&(key.clone(), entry.id)) != Some(&log.epoch) {
                 continue;
             }
+            let rebased = self
+                .chat
+                .rebased_pending_prompts
+                .contains(&(key.clone(), entry.id));
             let target_norm = normalized(&entry.submitted_payload);
             let target_bounded = (entry.submitted_payload.len()
                 > krill_proto::agent_history::MAX_CHAT_TEXT)
@@ -7417,7 +7466,12 @@ impl Shell {
                 .then(|| normalized(&strip_chat_image_markers(&entry.display_text)));
             let found_abs = log.items.iter().enumerate().find_map(|(i, item)| {
                 let abs_idx = log.base_index.saturating_add(i);
+                let time_ok = !rebased
+                    || entry.submitted_at_ms == 0
+                    || work_run::item_epoch_ms(item)
+                        .is_none_or(|ts| ts.saturating_add(5_000) >= entry.submitted_at_ms);
                 let item_norm = (abs_idx >= entry.origin_item
+                    && time_ok
                     && !log.consumed_user_indices.contains(&abs_idx)
                     && item.kind == ChatItemKind::User)
                     .then(|| normalized(&item.text));
@@ -7467,6 +7521,7 @@ impl Shell {
         }
         for id in matched_ids {
             self.chat.pending_epochs.remove(&(key.clone(), id));
+            self.chat.rebased_pending_prompts.remove(&(key.clone(), id));
             self.chat.turn_tasks.remove(&(key.clone(), id));
             if self
                 .chat
@@ -7524,6 +7579,9 @@ impl Shell {
                 self.chat.pending_prompts.remove(key);
             }
             self.chat.pending_epochs.remove(&(key.clone(), pending_id));
+            self.chat
+                .rebased_pending_prompts
+                .remove(&(key.clone(), pending_id));
             if let Some(entry) = removed {
                 let restored_images = !entry.attachments.is_empty();
                 if restored_images {
@@ -7600,6 +7658,9 @@ impl Shell {
         }
         if removed {
             self.chat.pending_epochs.remove(&(key.clone(), pending_id));
+            self.chat
+                .rebased_pending_prompts
+                .remove(&(key.clone(), pending_id));
             self.chat.turn_tasks.remove(&(key.clone(), pending_id));
             let any_review = self.chat.pending_prompts.get(key).is_some_and(|entries| {
                 entries
@@ -7664,6 +7725,9 @@ impl Shell {
             }
             if let Some(entry) = removed {
                 self.chat.pending_epochs.remove(&(key.clone(), pending_id));
+                self.chat
+                    .rebased_pending_prompts
+                    .remove(&(key.clone(), pending_id));
                 self.chat.prompt_failed.remove(key);
                 self.chat.prompt_error_messages.remove(key);
                 self.chat.prompt_review.remove(key);
@@ -8415,6 +8479,7 @@ impl Shell {
         self.chat.prompt_error_messages.remove(key);
         self.chat.pending_prompts.remove(key);
         self.chat.pending_epochs.retain(|(k, _), _| k != key);
+        self.chat.rebased_pending_prompts.retain(|(k, _)| k != key);
         self.chat.turn_tasks.retain(|(k, _), _| k != key);
         self.chat.request_tasks.remove(key);
         if self

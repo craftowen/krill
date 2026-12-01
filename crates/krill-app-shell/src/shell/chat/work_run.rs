@@ -1079,7 +1079,7 @@ pub(super) struct TurnFold {
     pub expanded: BTreeSet<usize>,
 }
 
-fn item_epoch_ms(item: &ChatItem) -> Option<u64> {
+pub(super) fn item_epoch_ms(item: &ChatItem) -> Option<u64> {
     let raw = item.at.trim();
     if raw.is_empty() {
         return None;

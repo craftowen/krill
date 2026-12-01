@@ -4483,18 +4483,42 @@ impl Shell {
                     })),
                 )
         } else {
+            let is_queued = matches!(pending.status, super::PendingStatus::Queued);
             let status_label = match pending.status {
                 super::PendingStatus::Queued => ctext::PENDING_QUEUED.get(),
                 super::PendingStatus::Sending | super::PendingStatus::ReviewRequired => {
                     ctext::PENDING_SENDING.get()
                 }
             };
-            div().w_full().flex().items_center().justify_end().child(
-                div()
-                    .text_size(ui::TEXT_XS)
-                    .text_color(palette.muted_foreground)
-                    .child(status_label),
-            )
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(ui::TEXT_XS)
+                        .text_color(palette.muted_foreground)
+                        .child(status_label),
+                )
+                .when(is_queued, |row| {
+                    row.child(
+                        Button::new(SharedString::from(format!(
+                            "chat-pending-dismiss-{pending_id}-{}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-pending-dismiss".into())
+                        .icon(IconName::Close)
+                        .tooltip(ctext::PENDING_DISMISS.get())
+                        .accessibility_label(ctext::PENDING_DISMISS.get())
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismiss_pending_chat_prompt(&dismiss_key, pending_id, cx);
+                        })),
+                    )
+                })
         };
 
         div()
