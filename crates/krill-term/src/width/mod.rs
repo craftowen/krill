@@ -63,8 +63,18 @@ fn joins(previous: &Cell, next: &Cell) -> bool {
     if previous.zerowidth.contains(&ZWJ) {
         return true;
     }
-    // 뒤 칸 본문이 앞에 붙는 간격 꾸밈이면 잇는다(피부색·키캡 둘러싸개).
-    is_modifier(next.ch) || next.ch == ENCLOSING
+    // 선행 줄바꿈 자리 채움 칸(SPACER)은 꾸밈 기반이 될 수 없다.
+    if previous.flags.contains(Flags::SPACER) {
+        return false;
+    }
+    // 피부색 꾸밈은 앞 칸이 비-ASCII 기반 문자일 때만 잇는다(공백·ASCII·다른 피부색·국기 RI와 합치지 않음).
+    if is_modifier(next.ch) {
+        return !previous.ch.is_ascii()
+            && !is_modifier(previous.ch)
+            && !is_regional_indicator(previous.ch);
+    }
+    // 키캡 둘러싸개(U+20E3)는 앞 칸이 키캡 기반(#, *, 0-9)일 때만 잇는다.
+    next.ch == ENCLOSING && matches!(previous.ch, '#' | '*' | '0'..='9')
 }
 
 /// 1칸 묶음이라도 2칸으로 넘쳐 그릴 수 있는 이모지 표시(VS16)면 참. ZWJ가 있으면 ZWJ 묶음이 맡는다.

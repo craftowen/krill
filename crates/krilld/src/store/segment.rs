@@ -42,7 +42,6 @@ fn decompress_stream(
     }
     let mut buf = [0u8; 8 * 1024];
     let mut remaining = usize::try_from(MAX_RAW.saturating_add(1)).unwrap_or(usize::MAX);
-    let mut finished_frame = false;
     loop {
         let cap = buf.len().min(remaining);
         if cap == 0 {
@@ -63,11 +62,9 @@ fn decompress_stream(
         };
         out.extend_from_slice(written);
         remaining = remaining.saturating_sub(status.bytes_written);
-        if status.remaining == 0 {
-            finished_frame = true;
-            if input.is_empty() {
-                return true;
-            }
+        let finished_frame = status.remaining == 0;
+        if finished_frame && input.is_empty() {
+            return true;
         }
         if status.bytes_read == 0 && status.bytes_written == 0 {
             return finished_frame && input.is_empty();
@@ -536,4 +533,34 @@ pub(super) fn has_encrypted(sessions: &Path) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decompress_stream_rejects_truncated_second_zstd_frame() {
+        let first = zstd::encode_all(b"first-frame".as_slice(), 1).unwrap();
+        let second = zstd::encode_all(b"second-frame".as_slice(), 1).unwrap();
+
+        let mut complete = first.clone();
+        complete.extend_from_slice(&second);
+        let mut decoder = zstd::stream::raw::Decoder::new().unwrap();
+        let mut full_out = Vec::new();
+        assert!(decompress_stream(&mut decoder, &complete, &mut full_out));
+        assert_eq!(full_out, b"first-framesecond-frame");
+
+        // Append only a prefix of the second frame so the multi-frame stream is truncated.
+        let mut truncated = first;
+        let truncated_len = (second.len() / 2).max(5).min(second.len() - 1);
+        truncated.extend_from_slice(second.get(..truncated_len).unwrap());
+        let mut partial_out = Vec::new();
+        assert!(
+            !decompress_stream(&mut decoder, &truncated, &mut partial_out),
+            "truncated trailing zstd frame must not report finished"
+        );
+        assert!(partial_out.starts_with(b"first-frame"));
+        assert!(partial_out.len() < full_out.len());
+    }
 }

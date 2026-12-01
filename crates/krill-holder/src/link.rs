@@ -81,14 +81,19 @@ impl Link {
         Ok(())
     }
 
-    /// 완성된 프레임이 올 때까지 막고 기다린다. 상대가 닫았으면 `Ok(None)`.
+    /// 완성된 프레임이 올 때까지 막고 기다린다. 상대가 프레임 경계에서 닫았으면 `Ok(None)`,
+    /// 미완성 프레임이나 남는 fd가 남은 채 끊기면 `UnexpectedEof`.
     pub fn recv(&mut self) -> io::Result<Option<Packet>> {
         loop {
             if let Some(p) = self.try_next()? {
                 return Ok(Some(p));
             }
             if !self.fill(RecvFlags::empty())? {
-                return Ok(None);
+                return if self.buf.is_empty() && self.fds.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
             }
         }
     }

@@ -51,8 +51,7 @@ use std::time::Instant;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::Row;
-use alacritty_terminal::grid::{Charsets, Cursor as ACursor, Dimensions};
+use alacritty_terminal::grid::{Charsets, Cursor as ACursor, Dimensions, Grid, Row};
 use alacritty_terminal::index::Line;
 use alacritty_terminal::term::cell::{Cell as ACell, Flags as AFlags};
 use alacritty_terminal::term::color::{COUNT, Colors};
@@ -168,7 +167,7 @@ impl Perform for RawScan {
                 for mode in modes.flatten() {
                     if mode == SCHEME_MODE {
                         self.on = action == 'h';
-                    } else if matches!(mode, 47 | 1047 | 1049) {
+                    } else if mode == 1049 {
                         self.alt = action == 'h';
                         self.clear.break_2j();
                     } else if mode == 2026 && action == 'l' && self.clear.is_cleared() {
@@ -181,26 +180,29 @@ impl Perform for RawScan {
                 self.asked.push_back(self.on);
             }
             ('J', []) if !self.alt => {
-                let mut has_2 = false;
-                let mut has_3 = false;
-                for m in params.iter().filter_map(|p| p.first().copied()) {
-                    has_2 |= m == 2;
-                    has_3 |= m == 3;
-                }
-                if has_3 {
-                    self.clear = if self.clear.is_after_2j() && !has_2 {
-                        ClearTrack::ClearedAfter2J
-                    } else {
-                        ClearTrack::Cleared
-                    };
-                    self.stop = StopReason::BeforeClear;
-                } else if has_2 {
-                    if self.clear == ClearTrack::None {
-                        self.clear = ClearTrack::After2J;
-                        self.stop = StopReason::Before2J;
+                match params
+                    .iter()
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .unwrap_or(0)
+                {
+                    3 => {
+                        self.clear = if self.clear.is_after_2j() {
+                            ClearTrack::ClearedAfter2J
+                        } else {
+                            ClearTrack::Cleared
+                        };
+                        self.stop = StopReason::BeforeClear;
                     }
-                } else {
-                    self.clear.break_2j();
+                    2 => {
+                        if self.clear == ClearTrack::None {
+                            self.clear = ClearTrack::After2J;
+                            self.stop = StopReason::Before2J;
+                        }
+                    }
+                    _ => {
+                        self.clear.break_2j();
+                    }
                 }
             }
             ('H' | 'f', []) => {}
@@ -326,6 +328,9 @@ pub(crate) struct Engine {
     parked_hot: VecDeque<Box<[u8]>>,
     /// Grid history before CSI 2 J, kept through an immediately following clear.
     pre_2j_hot: Option<Vec<Vec<Cell>>>,
+    /// Grid history pushed during CSI 2 J while demoted, deferred until either a following
+    /// CSI 3 J / RIS discards it or non-clear output commits it to `parked_hot`.
+    post_2j_hot: Option<Vec<Vec<Cell>>>,
     /// 창 제목(OSC 0·2). [`MAX_TITLE`]에서 자른다.
     title: String,
     /// 살아 있는 바이트([`Feed::Live`])로 울린 벨 수.
@@ -480,6 +485,7 @@ impl Engine {
             trim_at: None,
             parked_hot: VecDeque::new(),
             pre_2j_hot: None,
+            post_2j_hot: None,
             title: String::new(),
             bells: 0,
             clips: 0,
@@ -495,8 +501,13 @@ impl Engine {
             self.term.set_options(config(self.hot));
         }
         // RawScan only observes escape sequences; printable ASCII and C0 controls
-        // have no side effects while its parser has no pending sequence/codepoint.
-        if !self.scan.mk_is_ground() || !bytes.is_ascii() || bytes.contains(&0x1b) {
+        // have no side effects while its parser has no pending sequence/codepoint
+        // and no deferred clear is waiting for DEC 2026 sync termination.
+        if !self.scan.mk_is_ground()
+            || self.scheme.clear.is_cleared()
+            || !bytes.is_ascii()
+            || bytes.contains(&0x1b)
+        {
             let mut rest = bytes;
             while !rest.is_empty() {
                 self.scheme.stop = StopReason::None;
@@ -504,19 +515,14 @@ impl Engine {
                 match self.scheme.stop {
                     StopReason::Before2J => {
                         self.scheme.stop = StopReason::None;
+                        self.flush_post_2j();
                         if let Some(prefix) = rest.get(..n.saturating_sub(1))
                             && !prefix.is_empty()
                         {
                             self.parser.advance(&mut self.term, prefix);
                         }
                         self.pre_2j_hot =
-                            if self.hot > 0 && !self.term.mode().contains(TermMode::ALT_SCREEN) {
-                                let mut rows = self.grid_history_rows(0, self.hot).1;
-                                rows.reverse();
-                                Some(rows)
-                            } else {
-                                None
-                            };
+                            (self.hot > 0).then(|| self.primary_history_rows_newest());
                         if let Some(clear_byte) = rest.get(n.saturating_sub(1)..n) {
                             self.parser.advance(&mut self.term, clear_byte);
                         }
@@ -525,6 +531,11 @@ impl Engine {
                         let use_pre_2j = self.scheme.clear.is_after_2j();
                         self.scheme.stop = StopReason::None;
                         self.scheme.clear.break_2j();
+                        if use_pre_2j {
+                            self.post_2j_hot = None;
+                        } else {
+                            self.flush_post_2j();
+                        }
                         if let Some(prefix) = rest.get(..n.saturating_sub(1))
                             && !prefix.is_empty()
                         {
@@ -532,20 +543,16 @@ impl Engine {
                         }
                         let pre_clear = if use_pre_2j && let Some(rows) = self.pre_2j_hot.take() {
                             Some(rows)
-                        } else if self.hot > 0
-                            && !self.term.mode().contains(TermMode::ALT_SCREEN)
-                            && self.history_len() > 0
-                        {
-                            let mut rows = self.grid_history_rows(0, self.hot).1;
-                            rows.reverse();
-                            Some(rows)
+                        } else if self.hot > 0 {
+                            let rows = self.primary_history_rows_newest();
+                            (!rows.is_empty()).then_some(rows)
                         } else {
                             None
                         };
                         if let Some(clear_byte) = rest.get(n.saturating_sub(1)..n) {
                             self.parser.advance(&mut self.term, clear_byte);
                         }
-                        if self.parser.sync_bytes_count() == 0 {
+                        if self.sync_deadline().is_none() {
                             self.pre_2j_hot = None;
                             if let Some(rows) = pre_clear {
                                 self.save_hot_rows(rows);
@@ -559,19 +566,18 @@ impl Engine {
                     StopReason::None => {
                         if !self.scheme.clear.is_after_2j() {
                             self.pre_2j_hot = None;
+                            if !self.scheme.clear.is_cleared() {
+                                self.flush_post_2j();
+                            }
                         }
                         let pre_clear = if self.scheme.clear.is_cleared() {
                             if self.scheme.clear.is_after_2j()
                                 && let Some(rows) = self.pre_2j_hot.take()
                             {
                                 Some(rows)
-                            } else if self.hot > 0
-                                && !self.term.mode().contains(TermMode::ALT_SCREEN)
-                                && self.history_len() > 0
-                            {
-                                let mut rows = self.grid_history_rows(0, self.hot).1;
-                                rows.reverse();
-                                Some(rows)
+                            } else if self.hot > 0 {
+                                let rows = self.primary_history_rows_newest();
+                                (!rows.is_empty()).then_some(rows)
                             } else {
                                 None
                             }
@@ -581,7 +587,7 @@ impl Engine {
                         if let Some(chunk) = rest.get(..n) {
                             self.parser.advance(&mut self.term, chunk);
                         }
-                        if self.parser.sync_bytes_count() == 0 {
+                        if self.sync_deadline().is_none() {
                             if let Some(rows) = pre_clear {
                                 self.save_hot_rows(rows);
                             }
@@ -601,23 +607,32 @@ impl Engine {
                 self.scheme.clear.break_2j();
                 if !self.scheme.clear.is_after_2j() {
                     self.pre_2j_hot = None;
+                    self.flush_post_2j();
                 }
             }
             self.parser.advance(&mut self.term, bytes);
         }
         let out = self.replies(feed, look);
         if temp_hot {
-            if self.parser.sync_bytes_count() == 0
-                && !self.term.mode().contains(TermMode::ALT_SCREEN)
-                && self.history_len() > 0
-            {
-                self.save_hot();
+            if !self.term.mode().contains(TermMode::ALT_SCREEN) && self.history_len() > 0 {
+                if self.scheme.clear.is_cleared() {
+                    // pre_2j_hot already holds the pre-clear snapshot to save when sync ends.
+                } else if self.scheme.clear == ClearTrack::After2J {
+                    self.stash_post_2j();
+                } else {
+                    self.save_hot();
+                }
             }
             self.set_history(0, look);
             self.trim_later();
-        } else if !self.parked_hot.is_empty() && self.history_len() >= self.hot {
-            self.parked_hot.clear();
-            self.parked_hot.shrink_to_fit();
+        } else if self.history_len() >= self.hot {
+            if !self.parked_hot.is_empty() {
+                self.parked_hot.clear();
+                self.parked_hot.shrink_to_fit();
+            }
+            if !self.scheme.clear.is_after_2j() {
+                self.post_2j_hot = None;
+            }
         }
         out
     }
@@ -653,21 +668,19 @@ impl Engine {
             self.term.set_options(config(self.hot));
         }
         let pre_clear = if self.scheme.clear.is_cleared() {
+            self.post_2j_hot = None;
             if self.scheme.clear.is_after_2j()
                 && let Some(rows) = self.pre_2j_hot.take()
             {
                 Some(rows)
-            } else if self.hot > 0
-                && !self.term.mode().contains(TermMode::ALT_SCREEN)
-                && self.history_len() > 0
-            {
-                let mut rows = self.grid_history_rows(0, self.hot).1;
-                rows.reverse();
-                Some(rows)
+            } else if self.hot > 0 {
+                let rows = self.primary_history_rows_newest();
+                (!rows.is_empty()).then_some(rows)
             } else {
                 None
             }
         } else {
+            self.flush_post_2j();
             None
         };
         self.parser.stop_sync(&mut self.term);
@@ -696,8 +709,14 @@ impl Engine {
     /// REP 직전 문자를 포함한 파서 상태는 유지한다. 버린 행은 세그먼트(MK-024) 콜드 페이지에 있다.
     pub(crate) fn demote(&mut self, look: &Appearance) {
         if !self.demoted {
-            if !self.term.mode().contains(TermMode::ALT_SCREEN) {
-                self.save_hot();
+            if !self.term.mode().contains(TermMode::ALT_SCREEN) && self.history_len() > 0 {
+                if self.scheme.clear.is_cleared() {
+                    // pre_2j_hot already holds the pre-clear snapshot to save when sync ends.
+                } else if self.scheme.clear == ClearTrack::After2J {
+                    self.stash_post_2j();
+                } else {
+                    self.save_hot();
+                }
             }
             self.demoted = true;
         }
@@ -794,6 +813,10 @@ impl Engine {
             if feed == Feed::Live {
                 out.push_str(&reply);
             }
+        }
+        // alacritty의 reset_state(RIS, ESC c)는 term.title을 비우면서 Event::ResetTitle을 내지 않는다.
+        if self.term.title.is_none() && !self.title.is_empty() {
+            self.title.clear();
         }
         out
     }
@@ -905,9 +928,9 @@ impl Engine {
             .inactive_keyboard_mode_stack
             .clone_from(&source.term.inactive_keyboard_mode_stack);
         self.demoted = source.demoted;
-        self.parked_hot.clear();
-        self.parked_hot.shrink_to_fit();
-        self.pre_2j_hot = None;
+        self.parked_hot.clone_from(&source.parked_hot);
+        self.pre_2j_hot.clone_from(&source.pre_2j_hot);
+        self.post_2j_hot.clone_from(&source.post_2j_hot);
         self.title.clone_from(&source.title);
         self.bells = source.bells;
         self.clips = source.clips;
@@ -920,9 +943,10 @@ impl Engine {
         self.scheme.cwd.clone_from(&source.scheme.cwd);
     }
 
-    /// 파서가 바닥 상태일 때([`Self::capture_rewind`] == 0, `scan` ground) 전체 엔진 상태를 복제한다.
+    /// 파서가 바닥 상태일 때(sync 미활성, [`Self::capture_rewind`] == 0, `scan` ground) 전체 엔진 상태를 복제한다.
     pub(crate) fn clone_ground(&self) -> Option<Self> {
-        if self.capture_rewind() != 0 || !self.scan.mk_is_ground() {
+        if !self.parser.mk_is_quiescent() || self.capture_rewind() != 0 || !self.scan.mk_is_ground()
+        {
             return None;
         }
         let mut copy = Self::with_history(
@@ -933,6 +957,13 @@ impl Engine {
             self.hot,
         );
         copy.rebase_replay(self);
+        if let Some(ch) = self.parser.mk_preceding_char() {
+            struct SeedPreceding;
+            impl ansi::Handler for SeedPreceding {}
+            let mut buf = [0u8; 4];
+            copy.parser
+                .advance(&mut SeedPreceding, ch.encode_utf8(&mut buf).as_bytes());
+        }
         Some(copy)
     }
 
@@ -942,7 +973,9 @@ impl Engine {
     }
 
     pub(crate) fn has_history(&self) -> bool {
-        self.history_len() > 0 || !self.parked_hot.is_empty()
+        self.history_len() > 0
+            || self.post_2j_hot.as_ref().is_some_and(|r| !r.is_empty())
+            || !self.parked_hot.is_empty()
     }
 
     /// 핫 스크롤백을 비운다. 보이는 화면·커서·모드는 그대로 둔다(OWE-873b).
@@ -952,6 +985,7 @@ impl Engine {
         self.parked_hot.clear();
         self.parked_hot.shrink_to_fit();
         self.pre_2j_hot = None;
+        self.post_2j_hot = None;
         self.scheme.clear = ClearTrack::None;
         self.scheme.stop = StopReason::None;
         self.term.grid_mut().clear_history();
@@ -976,16 +1010,26 @@ impl Engine {
     pub(crate) fn take_history(&mut self) -> Vec<Vec<Cell>> {
         let n = self.history_len();
         let (_, mut rows) = self.grid_history_rows(0, n);
-        if !self.parked_hot.is_empty() {
-            let mut parked = self
-                .parked_hot
-                .iter()
-                .filter_map(|b| unpack_row(b))
-                .collect::<Vec<_>>();
-            parked.truncate(self.hot.saturating_sub(rows.len()));
-            parked.reverse();
-            parked.append(&mut rows);
-            rows = parked;
+        let has_post = self.post_2j_hot.as_ref().is_some_and(|r| !r.is_empty());
+        if has_post || !self.parked_hot.is_empty() {
+            let mut older = Vec::new();
+            let mut rem = self.hot.saturating_sub(rows.len());
+            if let Some(post) = &self.post_2j_hot {
+                let take = post.len().min(rem);
+                older.extend(post.iter().take(take).cloned());
+                rem = rem.saturating_sub(take);
+            }
+            if rem > 0 && !self.parked_hot.is_empty() {
+                older.extend(
+                    self.parked_hot
+                        .iter()
+                        .take(rem)
+                        .filter_map(|b| unpack_row(b)),
+                );
+            }
+            older.reverse();
+            older.append(&mut rows);
+            rows = older;
         }
         self.clear_history();
         rows
@@ -999,7 +1043,7 @@ impl Engine {
         end: usize,
         out: &mut Vec<Vec<Cell>>,
     ) {
-        if !self.parked_hot.is_empty() {
+        if !self.parked_hot.is_empty() || self.post_2j_hot.as_ref().is_some_and(|r| !r.is_empty()) {
             for row in self.take_history() {
                 if (start..end).contains(at) {
                     out.push(row);
@@ -1028,7 +1072,10 @@ impl Engine {
 
     /// 핫 스크롤백 행 수와, 아래(화면 바로 위)에서 `skip`행 위부터 위로 최대 `count`행(오래된 행부터).
     pub(crate) fn history_rows(&self, skip: usize, count: usize) -> (usize, Vec<Vec<Cell>>) {
-        if !self.demoted && !self.parked_hot.is_empty() {
+        if !self.demoted
+            && (!self.parked_hot.is_empty()
+                || self.post_2j_hot.as_ref().is_some_and(|r| !r.is_empty()))
+        {
             let hot = self.snapshot_hot_rows();
             let total = hot.len();
             let top = skip.saturating_add(count).min(total);
@@ -1044,17 +1091,62 @@ impl Engine {
         self.grid_history_rows(skip, count)
     }
 
-    fn grid_history_rows(&self, skip: usize, count: usize) -> (usize, Vec<Vec<Cell>>) {
-        let grid = self.term.grid();
+    fn history_rows_from(
+        grid: &Grid<ACell>,
+        colors: &Colors,
+        skip: usize,
+        count: usize,
+    ) -> (usize, Vec<Vec<Cell>>) {
         let total = grid.history_size();
         let top = skip.saturating_add(count).min(total);
         let (mut rows, mut links): (Vec<_>, Vec<_>) = (skip.saturating_add(1)..=top)
             .rev()
             .filter_map(|k| i32::try_from(k).ok())
-            .map(|k| capture_row(&grid[Line(-k)], self.term.colors()))
+            .map(|k| capture_row(&grid[Line(-k)], colors))
             .unzip();
         krill_proto::screen::normalize_screen_links(&mut rows, &mut links);
         (total, rows)
+    }
+
+    fn grid_history_rows(&self, skip: usize, count: usize) -> (usize, Vec<Vec<Cell>>) {
+        Self::history_rows_from(self.term.grid(), self.term.colors(), skip, count)
+    }
+
+    fn primary_history_rows_newest(&self) -> Vec<Vec<Cell>> {
+        if self.hot == 0 {
+            return Vec::new();
+        }
+        let grid = if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            &self.term.inactive_grid
+        } else {
+            self.term.grid()
+        };
+        let mut rows = Self::history_rows_from(grid, self.term.colors(), 0, self.hot).1;
+        rows.reverse();
+        rows
+    }
+
+    fn flush_post_2j(&mut self) {
+        if let Some(rows) = self.post_2j_hot.take() {
+            self.save_hot_rows(rows);
+        }
+    }
+
+    fn stash_post_2j(&mut self) {
+        if self.hot == 0 {
+            self.post_2j_hot = None;
+            return;
+        }
+        let mut rows = self.grid_history_rows(0, self.hot).1;
+        if rows.is_empty() {
+            return;
+        }
+        rows.reverse();
+        if let Some(prev) = self.post_2j_hot.take() {
+            let need = self.hot.saturating_sub(rows.len());
+            rows.extend(prev.into_iter().take(need));
+        }
+        self.post_2j_hot = Some(rows);
     }
 
     fn save_hot_rows(&mut self, rows: Vec<Vec<Cell>>) {
@@ -1089,6 +1181,18 @@ impl Engine {
         }
         let mut rows = self.grid_history_rows(0, self.hot).1;
         rows.reverse();
+        if rows.is_empty()
+            && self.scheme.clear.is_cleared()
+            && let Some(pre) = &self.pre_2j_hot
+        {
+            rows.extend(pre.iter().take(self.hot).cloned());
+        }
+        if rows.len() < self.hot
+            && let Some(post) = &self.post_2j_hot
+        {
+            let need = self.hot.saturating_sub(rows.len());
+            rows.extend(post.iter().take(need).cloned());
+        }
         if rows.len() < self.hot {
             let need = self.hot.saturating_sub(rows.len());
             rows.extend(
@@ -1187,7 +1291,9 @@ impl Engine {
                     .flags
                     .intersects(AFlags::WRAPLINE | (AFlags::ALL_UNDERLINES & !AFlags::UNDERLINE))
         };
-        if self.capture_rewind() != 0
+        if !self.parser.mk_is_quiescent()
+            || !self.scan.mk_is_ground()
+            || self.capture_rewind() != 0
             || !extra_modes.is_empty()
             || self.term.scroll_region != (Line(0)..Line(rows))
             || grid.cursor.input_needs_wrap
@@ -1202,6 +1308,7 @@ impl Engine {
                 .display_iter()
                 .any(|cell| cell.cell != &ACell::default())
             || !self.term.keyboard_mode_stack.is_empty()
+            || !self.term.inactive_keyboard_mode_stack.is_empty()
             || !self.term.title_stack.is_empty()
             || !self.title.is_empty()
             || self.scheme.on
