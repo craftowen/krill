@@ -13,6 +13,8 @@ use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::io::BufRead as _;
 use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(unix)]
@@ -360,6 +362,10 @@ impl Relay {
         &self.os
     }
 
+    pub(crate) fn signal_stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
     pub(crate) fn is_alive(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
             && self.worker.as_ref().is_some_and(|w| !w.is_finished())
@@ -497,31 +503,36 @@ fn forward(
     socket.set_write_timeout(Some(READ_POLL))?;
     let mut back = socket.try_clone()?;
     let cancel = socket.try_clone()?;
+    // Socket pairs provide safe read timeouts and shutdown() cancellation without unsafe FFI,
+    // so ControlMaster (SCM_RIGHTS) or grandchild fd inheritance can never deadlock teardown.
+    let (mut stdout, child_stdout) = UnixStream::pair()?;
+    let (mut stderr, child_stderr) = UnixStream::pair()?;
+    stdout.set_read_timeout(Some(READ_POLL))?;
+    stderr.set_read_timeout(Some(READ_POLL))?;
+    let stdout_cancel = stdout.try_clone()?;
+    let stderr_cancel = stderr.try_clone()?;
     let mut child = Command::new(program)
         .args(relay_args(opts, control))
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(child_stdout)))
+        .stderr(Stdio::from(OwnedFd::from(child_stderr)))
         .spawn()?;
-    let (Some(mut stdin), Some(mut stdout), stderr) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
+    let Some(mut stdin) = child.stdin.take() else {
         child.kill().ok();
         child.wait().ok();
         return Err(io::Error::other("ssh stdio pipes are missing"));
     };
     let finished = AtomicBool::new(false);
+    let child_exited = AtomicBool::new(false);
     let remote_bytes = std::sync::atomic::AtomicUsize::new(0);
     let mut stderr_tail = String::new();
     let mut exit_status = None;
     thread::scope(|scope| {
         let finished_ref = &finished;
+        let child_exited_ref = &child_exited;
         let remote_bytes_ref = &remote_bytes;
         let stderr_drain = scope.spawn(move || -> String {
             const MAX_STDERR_TAIL: usize = 2048;
-            let Some(mut stderr) = stderr else {
-                return String::new();
-            };
             let mut ring = Vec::new();
             let mut chunk = [0u8; 512];
             loop {
@@ -535,6 +546,18 @@ fn forward(
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        if stopped.load(Ordering::Acquire)
+                            || child_exited_ref.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -571,6 +594,19 @@ fn forward(
                     Ok(0) => break,
                     Ok(n) => n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        if stopped.load(Ordering::Acquire)
+                            || child_exited_ref.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     Err(_) => break,
                 };
                 remote_bytes_ref.fetch_add(n, Ordering::Relaxed);
@@ -604,12 +640,17 @@ fn forward(
         }
         child.kill().ok();
         exit_status = child.wait().ok();
+        child_exited.store(true, Ordering::Release);
         if stopped.load(Ordering::Acquire) {
             cancel.shutdown(std::net::Shutdown::Both).ok();
+            stdout_cancel.shutdown(std::net::Shutdown::Both).ok();
+            stderr_cancel.shutdown(std::net::Shutdown::Both).ok();
         }
         while !from_remote.is_finished() {
             if stopped.load(Ordering::Acquire) {
                 cancel.shutdown(std::net::Shutdown::Both).ok();
+                stdout_cancel.shutdown(std::net::Shutdown::Both).ok();
+                stderr_cancel.shutdown(std::net::Shutdown::Both).ok();
                 break;
             }
             thread::sleep(POLL);
