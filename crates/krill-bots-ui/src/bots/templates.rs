@@ -3,8 +3,8 @@
 //! the picked template's details on the right, "Use template…" opens New bot pre-filled.
 
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -97,6 +97,40 @@ pub fn localized_template_reports(tpl: &BotTemplate, fallback: Option<String>) -
         return Some(ko.reports.to_owned());
     }
     fallback
+}
+
+/// Renders `watches`, `does`, and `reports` as localized prose for `NewBot`'s Identity box.
+#[must_use]
+pub fn localized_proposal_identity(
+    watches: Option<&str>,
+    does: Option<&str>,
+    reports: Option<&str>,
+) -> String {
+    if !is_korean() {
+        return krill_proto::bots::proposal_identity(watches, does, reports);
+    }
+    let clean = |opt: Option<&str>| -> Option<String> {
+        let s = opt?.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!s.is_empty()).then_some(s)
+    };
+    let finish = |s: &str| -> String {
+        if s.ends_with(['.', '!', '?']) {
+            s.to_owned()
+        } else {
+            format!("{s}.")
+        }
+    };
+    let mut parts = Vec::with_capacity(3);
+    if let Some(w) = clean(watches) {
+        parts.push(finish(&format!("{}: {w}", text::NB_WATCHES.get())));
+    }
+    if let Some(d) = clean(does) {
+        parts.push(finish(&d));
+    }
+    if let Some(r) = clean(reports) {
+        parts.push(finish(&format!("{}: {r}", text::NB_REPORTS.get())));
+    }
+    parts.join(" ")
 }
 
 #[must_use]
@@ -407,6 +441,10 @@ impl Templates {
             "down" => {
                 cx.stop_propagation();
                 self.step(1, cx);
+            }
+            "enter" if !self.search.read(cx).focus_handle(cx).is_focused(window) => {
+                cx.stop_propagation();
+                self.use_selected(cx);
             }
             _ => {}
         }
@@ -727,6 +765,8 @@ impl Templates {
                                             .gap_1p5()
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(ui::TEXT_XL)
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(name),
@@ -994,7 +1034,7 @@ impl Render for Templates {
         crate::i18n::sync_input_placeholder(&self.search, text::TPL_SEARCH.get(), window, cx);
         let p = ui::palette(cx);
         let viewport = window.viewport_size();
-        let width = px(WIDTH).min(viewport.width - ui::SPACE_4 * 2.);
+        let width = px(WIDTH).min((viewport.width - ui::SPACE_4 * 2.).max(px(0.)));
         let narrow = width < px(SPLIT_MIN_WIDTH);
         let selected = self
             .selected_template()
@@ -1045,7 +1085,7 @@ impl Render for Templates {
             .aria_label(text::TPL_TITLE.get())
             .occlude()
             .w(width)
-            .h(px(HEIGHT).min(viewport.height - ui::SPACE_4 * 2.))
+            .h(px(HEIGHT).min((viewport.height - ui::SPACE_4 * 2.).max(px(0.))))
             .rounded(ui::RADIUS_LG)
             .bg(p.popover)
             .text_color(p.popover_foreground)

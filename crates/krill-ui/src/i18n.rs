@@ -355,6 +355,7 @@ catalog! {
         NB_VAL_BOTS_UNAVAILABLE => ("봇을 사용할 수 없음", "Bots unavailable"),
         NB_VAL_NO_AGENTS_SHORT => ("에이전트 없음", "No agents"),
         NB_VAL_NO_AGENTS_AVAILABLE => ("쓸 수 있는 에이전트가 없습니다", "No agents available"),
+        NB_VAL_AGENT_UNAVAILABLE => ("선택한 에이전트를 이 컴퓨터에서 쓸 수 없습니다", "Selected agent is not available on this computer"),
         NB_VAL_PICTURE_LOADING => ("이미지를 불러오는 중…", "Picture loading…"),
         NB_COMPUTER => ("컴퓨터", "Computer"),
         NB_COMPUTER_HINT => ("봇이 실행되는 곳입니다.", "Where the bot runs."),
@@ -366,6 +367,7 @@ catalog! {
         NB_START_FROM_TEMPLATE => ("템플릿에서 시작", "Start from a template"),
         NB_CREATE => ("봇 만들기", "Create bot"),
         NB_CREATE_SHORT => ("만들기", "Create"),
+        NB_CREATING_SHORT => ("만드는 중…", "Creating…"),
         NB_NAME_LABEL => ("이름", "Name"),
         NB_PURPOSE_LABEL => ("정체성", "Identity"),
         NB_IDENTITY_PLACEHOLDER => ("이 봇이 누구이고 무엇을 하는지", "Who it is and what it does"),
@@ -818,8 +820,8 @@ catalog! {
         HM_DONE => ("완료", "Done"),
         HM_SNOOZE => ("미루기", "Snooze"),
         HM_MORE => ("더 보기", "More"),
-        HM_CANCEL_ITEM => ("취소…", "Cancel…"),
-        HM_CANCELED_ITEM => ("취소됨…", "Canceled…"),
+        HM_CANCEL_ITEM => ("취소", "Cancel"),
+        HM_CANCELED_ITEM => ("취소됨", "Canceled"),
         HM_WAITING_ITEM => ("대기 중…", "Waiting…"),
         HM_SNOOZE_LATER => ("오늘 나중에", "Later today"),
         HM_SNOOZE_IN_HOURS => ("{n}시간 뒤", "In {n} hours"),
@@ -1085,8 +1087,23 @@ catalog! {
         EFFORT_XHIGH => ("매우 높음", "Extra high"),
         EFFORT_MAX => ("최대", "Max"),
         FIELD_PERMISSION => ("권한 모드", "Permission mode"),
-        PERMISSION_MANUAL => ("수동 승인 (Manual)", "Manual"),
-        PERMISSION_YOLO => ("자동 실행 (Yolo)", "Yolo"),
+        PERMISSION_MANUAL => ("수동 승인", "Manual"),
+        PERMISSION_YOLO => ("자동 실행", "Yolo"),
+        ERR_UNEXPECTED_DAEMON_RESPONSE => ("데몬에서 예상치 못한 응답을 받았습니다.", "Unexpected response from daemon."),
+        ERR_INVALID_OAUTH_URL => ("유효하지 않은 OAuth URL입니다.", "Invalid OAuth URL."),
+        ERR_OAUTH_JSON_TOO_LARGE => ("OAuth JSON 파일은 1 MiB 이하만 사용할 수 있습니다.", "OAuth JSON file must be 1 MiB or smaller."),
+        ERR_INVALID_POLL_SECS => ("폴링 간격은 1 이상의 초 단위 정수여야 합니다.", "Poll interval must be a positive number of seconds."),
+        ERR_INVALID_NUMERIC_IDS => ("숫자 ID를 쉼표로 구분해 입력하세요.", "Enter numeric IDs separated by commas."),
+        ERR_WAIT_REASON_INVALID => ("대기 사유는 한 줄, 최대 {max}자까지 입력할 수 있습니다.", "Waiting reason must be a single line up to {max} characters."),
+        TOPIC_LOADING => ("토픽을 불러오는 중…", "Loading topic…"),
+        TOPIC_LOAD_FAILED => ("토픽을 불러오지 못했습니다.", "Failed to load topic."),
+        GRP_SINGLE_NAME_REQUIRED => ("봇 1개 그룹은 이름을 입력해야 합니다.", "Enter a name for a 1-bot group."),
+        OAUTH_STATUS_CONNECTED => ("연결됨", "Connected"),
+        OAUTH_STATUS_PENDING => ("인증 대기 중", "Pending"),
+        OAUTH_STATUS_EXPIRED => ("만료됨", "Expired"),
+        OAUTH_STATUS_ERROR => ("오류", "Error"),
+        OAUTH_STATUS_DISCONNECTED => ("연결 안 됨", "Not connected"),
+        ACCESS_REQUESTS_PENDING_BANNER => ("대기 중인 접근 요청 {n}건", "{n} pending access requests"),
         SETTINGS_IDENTITY_HEADING => ("정체성 · 아바타", "Identity & Avatar"),
         SETTINGS_RUNTIME_HEADING => ("런타임 · 모델 · 작업공간", "Runtime, Model & Workspace"),
         SETTINGS_AVATAR_LABEL => ("아바타 이미지", "Avatar image"),
@@ -4075,6 +4092,7 @@ catalog! {
         CLOSE => ("닫기", "Close"),
         REPLY_LABEL => ("옛 봇의 답변", "Its reply"),
         NO_FILE_SELECTED => ("추가할 수 있는 폴더나 파일이 없습니다.", "No readable folders or files found."),
+        NO_MATCH => ("일치하는 봇이 없습니다", "No matching bots"),
     }
     external_switch {
         SWITCHED => ("외부에서 {provider} 계정이 {account}(으)로 전환되었습니다", "{provider} switched to {account} outside this window"),
@@ -6009,6 +6027,27 @@ pub fn bot_skill_ko(skill_id: &str) -> Option<(&'static str, &'static str)> {
             "워크스페이스 정리 규칙",
             "워크스페이스가 완료되었거나 방치된 시점과, 삭제 전에 확인할 사항.",
         ),
+        _ => return None,
+    })
+}
+
+/// Korean descriptions for the 13 curated MCP apps in `krill_proto::bots::BOT_MCP_APPS`.
+#[must_use]
+pub fn bot_mcp_app_desc_ko(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "vercel" => "배포 상태를 확인하고 로그를 읽습니다",
+        "sentry" => "오류와 관련 이벤트를 살펴봅니다",
+        "datadog" => "로그, 메트릭, 모니터를 검색합니다",
+        "posthog" => "제품 분석 데이터와 피처 플래그를 조회합니다",
+        "cloudflare" => "Workers, DNS 등 계정 리소스를 관리합니다",
+        "supabase" => "데이터베이스를 조회하고 프로젝트를 관리합니다",
+        "neon" => "SQL을 실행하고 Postgres 브랜치를 관리합니다",
+        "netlify" => "사이트를 배포하고 빌드를 확인합니다",
+        "gitlab" => "이슈와 머지 리퀘스트를 읽고 업데이트합니다",
+        "context7" => "코드 라이브러리의 최신 문서와 예제를 조회합니다",
+        "atlassian" => "Jira 이슈와 Confluence 페이지를 다룹니다",
+        "notion" => "페이지를 검색하고 읽고 편집합니다",
+        "stripe" => "결제, 고객, 구독 정보를 조회합니다",
         _ => return None,
     })
 }

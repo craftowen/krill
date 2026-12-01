@@ -23,7 +23,7 @@ use crate::ui;
 
 use super::rpc::{
     call_checked, connector_secret_ref, expect_ok, format_csv_i64s, format_csv_strings,
-    parse_csv_i64s, parse_csv_strings,
+    parse_csv_i64s, parse_csv_strings, unexpected_response_error,
 };
 use super::{View, clear_input_on_window, opt_input_composing};
 
@@ -46,6 +46,10 @@ pub(super) struct ConnectorsState {
     pub(super) default_tracker_bots: DefaultTrackerBots,
     pub(super) composio_connections: Vec<ComposioConnectionInfo>,
     pub(super) synced_bot_id: Option<BotId>,
+    /// Last synced connector config snapshot for dirty detection so reloads never clobber edits.
+    pub(super) loaded_connectors: Option<BotConnectorConfig>,
+    /// Sources currently editing an unsaved `ActsFor::Member` target (`"tg"`, `"slack"`, `"discord"`).
+    pub(super) acts_for_member_draft: std::collections::BTreeSet<&'static str>,
     pub(super) needs_sync_from_bot: bool,
     pub(super) busy: bool,
     // Telegram
@@ -162,6 +166,121 @@ impl ConnectorsState {
         }
     }
 
+    /// Returns whether any editable connector input diverges from the last synced snapshot.
+    pub(super) fn has_dirty_inputs(&self, app: &App) -> bool {
+        fn member_val(acts: &ActsFor) -> &str {
+            match acts {
+                ActsFor::Member(id) => id.as_str(),
+                _ => "",
+            }
+        }
+        if [
+            &self.tg_token,
+            &self.slack_app_token,
+            &self.slack_bot_token,
+            &self.discord_token,
+            &self.google_oauth_json,
+            &self.github_token,
+            &self.linear_api_key,
+            &self.composio_api_key,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|i| !i.read(app).value().trim().is_empty())
+        {
+            return true;
+        }
+        if !self.acts_for_member_draft.is_empty() {
+            return true;
+        }
+        let Some(c) = self.loaded_connectors.as_ref() else {
+            return false;
+        };
+        let differs = |slot: &Option<Entity<InputState>>, expected: String| {
+            slot.as_ref()
+                .is_some_and(|i| i.read(app).value().as_str() != expected.as_str())
+        };
+        differs(
+            &self.tg_chats,
+            format_csv_i64s(&c.telegram.allowed_chat_ids),
+        ) || differs(
+            &self.tg_users,
+            format_csv_i64s(&c.telegram.allowed_user_ids),
+        ) || differs(&self.tg_member, member_val(&c.telegram.acts_for).to_owned())
+            || differs(
+                &self.slack_channels,
+                format_csv_strings(&c.slack.allowed_channel_ids),
+            )
+            || differs(
+                &self.slack_users,
+                format_csv_strings(&c.slack.allowed_user_ids),
+            )
+            || differs(&self.slack_member, member_val(&c.slack.acts_for).to_owned())
+            || differs(
+                &self.discord_guilds,
+                format_csv_strings(&c.discord.allowed_guild_ids),
+            )
+            || differs(
+                &self.discord_channels,
+                format_csv_strings(&c.discord.allowed_channel_ids),
+            )
+            || differs(
+                &self.discord_users,
+                format_csv_strings(&c.discord.allowed_user_ids),
+            )
+            || differs(
+                &self.discord_member,
+                member_val(&c.discord.acts_for).to_owned(),
+            )
+            || differs(&self.google_poll, c.google.poll_interval_secs.to_string())
+            || differs(&self.github_repos, format_csv_strings(&c.github.repos))
+            || differs(&self.github_poll, c.github.poll_interval_secs.to_string())
+            || differs(&self.linear_teams, format_csv_strings(&c.linear.team_keys))
+            || differs(&self.linear_poll, c.linear.poll_interval_secs.to_string())
+    }
+
+    /// Validates user-entered numeric IDs or poll intervals for `source` before saving.
+    pub(super) fn validate_connector_inputs(
+        &self,
+        source: ExternalSource,
+        app: &App,
+    ) -> Result<(), String> {
+        let check_i64_csv = |slot: &Option<Entity<InputState>>| -> Result<(), String> {
+            let Some(i) = slot else {
+                return Ok(());
+            };
+            for tok in i.read(app).value().split([',', '\n']) {
+                let t = tok.trim();
+                if !t.is_empty() && t.parse::<i64>().is_err() {
+                    return Err(text::ERR_INVALID_NUMERIC_IDS.get().to_owned());
+                }
+            }
+            Ok(())
+        };
+        let check_poll = |slot: &Option<Entity<InputState>>| -> Result<(), String> {
+            let Some(i) = slot else {
+                return Ok(());
+            };
+            let raw = i.read(app).value();
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.parse::<u64>().ok().is_none_or(|v| v == 0) {
+                return Err(text::ERR_INVALID_POLL_SECS.get().to_owned());
+            }
+            Ok(())
+        };
+        match source {
+            ExternalSource::Telegram => {
+                check_i64_csv(&self.tg_chats)?;
+                check_i64_csv(&self.tg_users)?;
+            }
+            ExternalSource::Google => check_poll(&self.google_poll)?,
+            ExternalSource::GitHub => check_poll(&self.github_poll)?,
+            ExternalSource::Linear => check_poll(&self.linear_poll)?,
+            ExternalSource::Slack | ExternalSource::Discord | ExternalSource::Composio => {}
+        }
+        Ok(())
+    }
+
     /// Snapshots all editable non-secret connector inputs onto `base` so toggles preserve unsaved edits.
     pub(super) fn collect_connector_inputs(
         &self,
@@ -175,11 +294,29 @@ impl ConnectorsState {
         if let Some(i) = &self.tg_users {
             next.telegram.allowed_user_ids = parse_csv_i64s(&i.read(cx).value());
         }
+        if (matches!(next.telegram.acts_for, ActsFor::Member(_))
+            || self.acts_for_member_draft.contains("tg"))
+            && let Some(i) = &self.tg_member
+        {
+            let m = i.read(cx).value().trim().to_owned();
+            if !m.is_empty() {
+                next.telegram.acts_for = ActsFor::Member(m);
+            }
+        }
         if let Some(i) = &self.slack_channels {
             next.slack.allowed_channel_ids = parse_csv_strings(&i.read(cx).value());
         }
         if let Some(i) = &self.slack_users {
             next.slack.allowed_user_ids = parse_csv_strings(&i.read(cx).value());
+        }
+        if (matches!(next.slack.acts_for, ActsFor::Member(_))
+            || self.acts_for_member_draft.contains("slack"))
+            && let Some(i) = &self.slack_member
+        {
+            let m = i.read(cx).value().trim().to_owned();
+            if !m.is_empty() {
+                next.slack.acts_for = ActsFor::Member(m);
+            }
         }
         if let Some(i) = &self.discord_guilds {
             next.discord.allowed_guild_ids = parse_csv_strings(&i.read(cx).value());
@@ -189,6 +326,15 @@ impl ConnectorsState {
         }
         if let Some(i) = &self.discord_users {
             next.discord.allowed_user_ids = parse_csv_strings(&i.read(cx).value());
+        }
+        if (matches!(next.discord.acts_for, ActsFor::Member(_))
+            || self.acts_for_member_draft.contains("discord"))
+            && let Some(i) = &self.discord_member
+        {
+            let m = i.read(cx).value().trim().to_owned();
+            if !m.is_empty() {
+                next.discord.acts_for = ActsFor::Member(m);
+            }
         }
         if let Some(i) = &self.google_poll {
             next.google.poll_interval_secs = parse_poll_secs(&i.read(cx).value());
@@ -209,18 +355,30 @@ impl ConnectorsState {
     }
 }
 
+fn connector_has_secret_ref(c: &BotConnectorConfig, secret_ref: &str) -> bool {
+    [
+        c.telegram.secret_ref.as_deref(),
+        c.slack.app_token_secret_ref.as_deref(),
+        c.slack.bot_token_secret_ref.as_deref(),
+        c.discord.bot_token_secret_ref.as_deref(),
+        c.google.oauth_client_secret_ref.as_deref(),
+        c.google.token_secret_ref.as_deref(),
+        c.github.token_secret_ref.as_deref(),
+        c.linear.api_key_secret_ref.as_deref(),
+        c.composio.api_key_secret_ref.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|r| r == secret_ref)
+}
+
 const MAX_GOOGLE_OAUTH_JSON_BYTES: usize = 1024 * 1024;
 
 fn read_google_oauth_json_bounded(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read as _;
 
     let max_u64 = u64::try_from(MAX_GOOGLE_OAUTH_JSON_BYTES).unwrap_or(u64::MAX);
-    let too_large = || {
-        format!(
-            "Google OAuth JSON file exceeds the {} KiB limit.",
-            MAX_GOOGLE_OAUTH_JSON_BYTES / 1024
-        )
-    };
+    let too_large = || text::ERR_OAUTH_JSON_TOO_LARGE.get().to_owned();
     let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if len > max_u64 {
         return Err(too_large());
@@ -267,6 +425,8 @@ type ClearSecretCallback = Box<dyn Fn(&mut View, &mut Context<View>) + 'static>;
 
 impl View {
     pub(super) fn clear_connector_inputs_on_bot_switch(&mut self, cx: &mut Context<Self>) {
+        self.connectors.acts_for_member_draft.clear();
+        self.connectors.loaded_connectors = None;
         let handle = self.window_handle;
         for slot in [
             &mut self.connectors.tg_token,
@@ -373,7 +533,8 @@ impl View {
             self.connectors.needs_sync_from_bot = true;
         }
 
-        if self.connectors.synced_bot_id.as_ref() != Some(&bot.id) {
+        let switched_bot = self.connectors.synced_bot_id.as_ref() != Some(&bot.id);
+        if switched_bot {
             for i in [
                 &self.connectors.tg_token,
                 &self.connectors.slack_app_token,
@@ -391,10 +552,16 @@ impl View {
                 i.update(cx, |s, cx| s.set_value(String::new(), window, cx));
             }
             self.connectors.synced_bot_id = Some(bot.id.clone());
+            self.connectors.loaded_connectors = None;
+            self.connectors.acts_for_member_draft.clear();
             self.connectors.needs_sync_from_bot = true;
         }
 
         if self.connectors.needs_sync_from_bot {
+            self.connectors.needs_sync_from_bot = false;
+            if !switched_bot && self.connectors.has_dirty_inputs(cx) {
+                return;
+            }
             let c = &bot.connectors;
             let set = |slot: &Option<Entity<InputState>>,
                        val: String,
@@ -498,7 +665,7 @@ impl View {
                 window,
                 cx,
             );
-            self.connectors.needs_sync_from_bot = false;
+            self.connectors.loaded_connectors = Some(c.clone());
         }
     }
 
@@ -512,6 +679,9 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let composio_enabled = connectors.composio.enabled;
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -530,35 +700,69 @@ impl View {
                     let statuses = match call_checked(
                         &rpc,
                         &BotRpcRequest::ConnectorStatus {
-                            bot_id: Some(bot_id_bg),
+                            bot_id: Some(bot_id_bg.clone()),
                         },
                     ) {
                         Ok(BotRpcResponse::ConnectorStatuses(s)) => Some(s),
                         _ => None,
                     };
-                    Ok::<_, String>((resp, statuses))
+                    let composio_conns = if composio_enabled {
+                        match call_checked(
+                            &rpc,
+                            &BotRpcRequest::ListComposioConnections { bot_id: bot_id_bg },
+                        ) {
+                            Ok(BotRpcResponse::ComposioConnections(c)) => Some(c),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    Ok::<_, String>((resp, statuses, composio_conns))
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.connectors.busy = false;
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
+                if same_bot {
+                    this.connectors.busy = false;
+                }
                 match res {
-                    Ok((BotRpcResponse::Bot(updated), statuses)) => {
+                    Ok((BotRpcResponse::Bot(updated), statuses, composio_conns)) => {
+                        if same_bot {
+                            this.connectors.loaded_connectors = None;
+                            this.connectors.needs_sync_from_bot = true;
+                            this.connectors.acts_for_member_draft.clear();
+                            if let Some(c) = composio_conns {
+                                this.connectors.composio_connections = c;
+                            } else if !updated.connectors.composio.enabled {
+                                this.connectors.composio_connections.clear();
+                            }
+                            this.notice = Some(SharedString::from(text::CONNECTOR_SAVED.get()));
+                        }
                         this.upsert_bot_config(*updated);
                         if let Some(st) = statuses {
                             this.sync_bot_connector_statuses(&bot_id, st);
                         }
                         this.emit_badge(cx);
-                        this.notice = Some(SharedString::from(text::CONNECTOR_SAVED.get()));
                     }
-                    Ok((_, statuses)) => {
+                    Ok((_, statuses, composio_conns)) => {
                         if let Some(st) = statuses {
                             this.sync_bot_connector_statuses(&bot_id, st);
                         }
+                        if same_bot {
+                            if let Some(c) = composio_conns {
+                                this.connectors.composio_connections = c;
+                            }
+                            this.notice = Some(SharedString::from(text::CONNECTOR_SAVED.get()));
+                        }
                         this.emit_badge(cx);
-                        this.notice = Some(SharedString::from(text::CONNECTOR_SAVED.get()));
                     }
                     Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
@@ -569,6 +773,9 @@ impl View {
     }
 
     fn sync_bot_connector_statuses(&mut self, bot_id: &BotId, statuses: Vec<BotConnectorStatus>) {
+        self.connectors
+            .statuses_cache
+            .insert(bot_id.clone(), statuses.clone());
         self.all_connector_statuses.retain(|s| &s.bot_id != bot_id);
         self.all_connector_statuses.extend(statuses.iter().cloned());
         if self.selected_bot_id.as_ref().is_none_or(|id| id == bot_id) {
@@ -595,7 +802,16 @@ impl View {
             cx.notify();
             return;
         }
+        // Only roll back DeleteSecret if this ref did NOT already exist on the bot, so failed
+        // rotation never destroys a pre-existing working secret (`BOTS-12`).
+        let secret_existed = self
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .is_some_and(|b| connector_has_secret_ref(&b.connectors, &secret_ref));
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -620,7 +836,9 @@ impl View {
                     ) {
                         Ok(resp) => resp,
                         Err(err) => {
-                            drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));
+                            if !secret_existed {
+                                drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));
+                            }
                             return Err(text::ROLLBACK_NOTICE.format(&[("err", &err)]));
                         }
                     };
@@ -637,33 +855,47 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.connectors.busy = false;
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
+                if same_bot {
+                    this.connectors.busy = false;
+                }
                 match res {
                     Ok((BotRpcResponse::Bot(updated), statuses)) => {
                         this.upsert_bot_config(*updated);
                         if let Some(st) = statuses {
                             this.sync_bot_connector_statuses(&bot_id, st);
                         }
-                        if let Some(inp) = clear_input {
-                            let mut slot = Some(inp);
-                            clear_input_on_window(&mut slot, this.window_handle, cx);
+                        if same_bot {
+                            this.connectors.loaded_connectors = None;
+                            this.connectors.needs_sync_from_bot = true;
+                            if let Some(inp) = clear_input {
+                                let mut slot = Some(inp);
+                                clear_input_on_window(&mut slot, this.window_handle, cx);
+                            }
+                            this.notice = Some(SharedString::from(text::SECRET_SAVED.get()));
                         }
                         this.emit_badge(cx);
-                        this.notice = Some(SharedString::from(text::SECRET_SAVED.get()));
                     }
                     Ok((_, statuses)) => {
                         if let Some(st) = statuses {
                             this.sync_bot_connector_statuses(&bot_id, st);
                         }
-                        if let Some(inp) = clear_input {
-                            let mut slot = Some(inp);
-                            clear_input_on_window(&mut slot, this.window_handle, cx);
+                        if same_bot {
+                            if let Some(inp) = clear_input {
+                                let mut slot = Some(inp);
+                                clear_input_on_window(&mut slot, this.window_handle, cx);
+                            }
+                            this.notice = Some(SharedString::from(text::SECRET_SAVED.get()));
                         }
                         this.emit_badge(cx);
-                        this.notice = Some(SharedString::from(text::SECRET_SAVED.get()));
                     }
                     Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
@@ -684,6 +916,8 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -692,7 +926,8 @@ impl View {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    call_checked(&rpc, &BotRpcRequest::DeleteSecret { secret_ref })?;
+                    // Clear the secret reference from bot config FIRST so a failed config write
+                    // never leaves a dangling secret_ref pointing to a deleted secret (`BOTS-12`).
                     let resp = call_checked(
                         &rpc,
                         &BotRpcRequest::SetConnectorConfig {
@@ -700,6 +935,7 @@ impl View {
                             connectors: Box::new(updated_connectors),
                         },
                     )?;
+                    drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));
                     let statuses = match call_checked(
                         &rpc,
                         &BotRpcRequest::ConnectorStatus {
@@ -713,25 +949,39 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.connectors.busy = false;
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
+                if same_bot {
+                    this.connectors.busy = false;
+                }
                 match res {
                     Ok((BotRpcResponse::Bot(updated), statuses)) => {
                         this.upsert_bot_config(*updated);
                         if let Some(st) = statuses {
                             this.sync_bot_connector_statuses(&bot_id, st);
                         }
+                        if same_bot {
+                            this.connectors.loaded_connectors = None;
+                            this.connectors.needs_sync_from_bot = true;
+                            this.notice = Some(SharedString::from(text::SECRET_DELETED.get()));
+                        }
                         this.emit_badge(cx);
-                        this.notice = Some(SharedString::from(text::SECRET_DELETED.get()));
                     }
                     Ok((_, statuses)) => {
                         if let Some(st) = statuses {
                             this.sync_bot_connector_statuses(&bot_id, st);
                         }
+                        if same_bot {
+                            this.notice = Some(SharedString::from(text::SECRET_DELETED.get()));
+                        }
                         this.emit_badge(cx);
-                        this.notice = Some(SharedString::from(text::SECRET_DELETED.get()));
                     }
                     Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
@@ -746,6 +996,8 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -769,20 +1021,30 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.connectors.busy = false;
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
+                if same_bot {
+                    this.connectors.busy = false;
+                }
                 match res {
                     Ok(BotRpcResponse::ConnectorStatuses(list)) => {
                         this.sync_bot_connector_statuses(&bot_id, list);
                         this.emit_badge(cx);
-                        this.notice = Some(SharedString::from(text::CONNECTOR_RELOADED.get()));
+                        if same_bot {
+                            this.notice = Some(SharedString::from(text::CONNECTOR_RELOADED.get()));
+                        }
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected ReloadConnectors response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        if same_bot {
+                            this.error = Some(SharedString::from(unexpected_response_error()));
+                        }
                     }
                     Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
@@ -802,6 +1064,9 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let req_bot = bot_id.clone();
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -813,13 +1078,19 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.connectors.busy = false;
-                match res {
-                    Ok(_) => {
-                        this.notice = Some(SharedString::from(text::SYNC_TRIGGERED.get()));
-                    }
-                    Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
+                if same_bot {
+                    this.connectors.busy = false;
+                    match res {
+                        Ok(_) => {
+                            this.notice = Some(SharedString::from(text::SYNC_TRIGGERED.get()));
+                        }
+                        Err(err) => {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
@@ -839,6 +1110,9 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let req_bot = bot_id.clone();
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -850,30 +1124,36 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.connectors.busy = false;
-                match res {
-                    Ok(BotRpcResponse::ConnectorTest(result)) => {
-                        let detail = match result.account_label {
-                            Some(acct) if !acct.is_empty() => {
-                                format!("{acct} ({})", result.detail)
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
+                if same_bot {
+                    this.connectors.busy = false;
+                    match res {
+                        Ok(BotRpcResponse::ConnectorTest(result)) => {
+                            let detail = match result.account_label {
+                                Some(acct) if !acct.is_empty() => {
+                                    format!("{acct} ({})", result.detail)
+                                }
+                                _ => result.detail,
+                            };
+                            if result.ok {
+                                this.notice = Some(SharedString::from(
+                                    text::TEST_CONNECTOR_OK.format(&[("detail", &detail)]),
+                                ));
+                            } else {
+                                this.error = Some(SharedString::from(
+                                    text::TEST_CONNECTOR_FAIL.format(&[("detail", &detail)]),
+                                ));
                             }
-                            _ => result.detail,
-                        };
-                        if result.ok {
-                            this.notice = Some(SharedString::from(
-                                text::TEST_CONNECTOR_OK.format(&[("detail", &detail)]),
-                            ));
-                        } else {
-                            this.error = Some(SharedString::from(
-                                text::TEST_CONNECTOR_FAIL.format(&[("detail", &detail)]),
-                            ));
                         }
-                    }
-                    Ok(_) => {
-                        this.notice = Some(SharedString::from(text::SAVED.get()));
-                    }
-                    Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                        Ok(_) => {
+                            this.error = Some(SharedString::from(unexpected_response_error()));
+                        }
+                        Err(err) => {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
@@ -888,6 +1168,9 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let req_bot = bot_id.clone();
         self.connectors.busy = true;
         self.error = None;
         self.connector_task = Some(cx.spawn(async move |this, cx| {
@@ -898,21 +1181,29 @@ impl View {
                 )
                 .await;
             this.update(cx, |this, cx| {
-                this.connectors.busy = false;
-                match res {
-                    Ok(BotRpcResponse::GoogleOAuthStarted { auth_url, .. }) => {
-                        if let Some(clean) = super::sanitize_http_url(&auth_url) {
-                            cx.open_url(&clean);
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
+                if same_bot {
+                    this.connectors.busy = false;
+                    match res {
+                        Ok(BotRpcResponse::GoogleOAuthStarted { auth_url, .. }) => {
+                            if let Some(clean) = super::sanitize_http_url(&auth_url) {
+                                cx.open_url(&clean);
+                                this.notice =
+                                    Some(SharedString::from(text::GOOGLE_OAUTH_OPENED.get()));
+                            } else {
+                                this.error =
+                                    Some(SharedString::from(text::ERR_INVALID_OAUTH_URL.get()));
+                            }
                         }
-                        this.notice = Some(SharedString::from(text::GOOGLE_OAUTH_OPENED.get()));
-                    }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected StartGoogleOAuth response: {other:?}"
-                        )));
-                    }
-                    Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                        Ok(_) => {
+                            this.error = Some(SharedString::from(unexpected_response_error()));
+                        }
+                        Err(err) => {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
@@ -925,9 +1216,12 @@ impl View {
     fn pick_google_oauth_json(
         &mut self,
         bot_id: BotId,
-        mut next_c: BotConnectorConfig,
+        fallback_c: BotConnectorConfig,
         cx: &mut Context<Self>,
     ) {
+        if self.connectors.busy {
+            return;
+        }
         let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -936,19 +1230,55 @@ impl View {
         });
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
-        let sref = next_c
-            .google
-            .oauth_client_secret_ref
-            .clone()
-            .unwrap_or_else(|| connector_secret_ref(bot_id.as_str(), "google-oauth"));
-        next_c.google.oauth_client_secret_ref = Some(sref.clone());
+        let origin_host_gen = self.host_gen;
+        self.connectors.busy = true;
         self.error = None;
         self.notice = None;
         self.oauth_file_task = Some(cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+            let picked_path = match chosen.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let Some(path) = picked_path else {
+                this.update(cx, |this, cx| {
+                    if this.host_gen == origin_host_gen
+                        && this.host == req_host
+                        && this.selected_bot_id.as_ref() == Some(&bot_id)
+                    {
+                        this.connectors.busy = false;
+                        cx.notify();
+                    }
+                })
+                .ok();
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
+            // Re-read LIVE bot config after file picker closes so concurrent edits aren't clobbered.
+            let prepared = this
+                .update(cx, |this, cx| {
+                    if this.host_gen != origin_host_gen
+                        || this.host != req_host
+                        || this.selected_bot_id.as_ref() != Some(&bot_id)
+                    {
+                        return None;
+                    }
+                    let live_base = this
+                        .bots
+                        .iter()
+                        .find(|b| b.id == bot_id)
+                        .map_or(fallback_c, |b| b.connectors.clone());
+                    let mut next_c = this.connectors.collect_connector_inputs(&live_base, cx);
+                    let secret_existed = next_c.google.oauth_client_secret_ref.is_some();
+                    let sref = next_c
+                        .google
+                        .oauth_client_secret_ref
+                        .clone()
+                        .unwrap_or_else(|| connector_secret_ref(bot_id.as_str(), "google-oauth"));
+                    next_c.google.oauth_client_secret_ref = Some(sref.clone());
+                    Some((next_c, sref, secret_existed))
+                })
+                .ok()
+                .flatten();
+            let Some((next_c, sref, secret_existed)) = prepared else {
                 return;
             };
             let bot_id_bg = bot_id.clone();
@@ -972,7 +1302,9 @@ impl View {
                     ) {
                         Ok(r) => r,
                         Err(err) => {
-                            drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref: sref }));
+                            if !secret_existed {
+                                drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref: sref }));
+                            }
                             return Err(text::ROLLBACK_NOTICE.format(&[("err", &err)]));
                         }
                     };
@@ -989,8 +1321,12 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.host != req_host {
+                if this.host_gen != origin_host_gen || this.host != req_host {
                     return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
+                if same_bot {
+                    this.connectors.busy = false;
                 }
                 match res {
                     Ok((BotRpcResponse::Bot(updated), statuses)) => {
@@ -998,24 +1334,33 @@ impl View {
                         if let Some(st) = statuses {
                             this.sync_bot_connector_statuses(&bot_id, st);
                         }
+                        if same_bot {
+                            this.connectors.loaded_connectors = None;
+                            this.connectors.needs_sync_from_bot = true;
+                            this.notice = Some(SharedString::from(text::SECRET_SAVED.get()));
+                        }
                         this.emit_badge(cx);
-                        this.notice = Some(SharedString::from(text::SECRET_SAVED.get()));
                     }
                     Ok((_, statuses)) => {
                         if let Some(st) = statuses {
                             this.sync_bot_connector_statuses(&bot_id, st);
                         }
+                        if same_bot {
+                            this.notice = Some(SharedString::from(text::SECRET_SAVED.get()));
+                        }
                         this.emit_badge(cx);
-                        this.notice = Some(SharedString::from(text::SECRET_SAVED.get()));
                     }
                     Err(err) => {
-                        this.error = Some(SharedString::from(err));
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
                     }
                 }
                 cx.notify();
             })
             .ok();
         }));
+        cx.notify();
     }
 
     pub fn set_default_tracker_bot(
@@ -1028,6 +1373,8 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -1042,6 +1389,9 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
                 this.connectors.busy = false;
                 match res {
                     Ok(BotRpcResponse::DefaultTrackerBots(defaults)) => {
@@ -1060,6 +1410,48 @@ impl View {
         cx.notify();
     }
 
+    pub fn refresh_composio_connections(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        if self.connectors.busy {
+            return;
+        }
+        let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let req_bot = bot_id.clone();
+        self.connectors.busy = true;
+        self.error = None;
+        self.notice = None;
+        self.connector_task = Some(cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    call_checked(&rpc, &BotRpcRequest::ListComposioConnections { bot_id })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
+                if same_bot {
+                    this.connectors.busy = false;
+                    match res {
+                        Ok(BotRpcResponse::ComposioConnections(list)) => {
+                            this.connectors.composio_connections = list;
+                        }
+                        Ok(_) => {
+                            this.error = Some(SharedString::from(unexpected_response_error()));
+                        }
+                        Err(err) => this.error = Some(SharedString::from(err)),
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     pub fn start_composio_connect(
         &mut self,
         bot_id: BotId,
@@ -1070,6 +1462,9 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let req_bot = bot_id.clone();
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -1084,20 +1479,28 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.connectors.busy = false;
-                match res {
-                    Ok(BotRpcResponse::ComposioConnectStarted { redirect_url, .. }) => {
-                        if let Some(clean) = super::sanitize_http_url(&redirect_url) {
-                            cx.open_url(&clean);
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
+                if same_bot {
+                    this.connectors.busy = false;
+                    match res {
+                        Ok(BotRpcResponse::ComposioConnectStarted { redirect_url, .. }) => {
+                            if let Some(clean) = super::sanitize_http_url(&redirect_url) {
+                                cx.open_url(&clean);
+                                this.notice =
+                                    Some(SharedString::from(text::COMPOSIO_OAUTH_OPENED.get()));
+                            } else {
+                                this.error =
+                                    Some(SharedString::from(text::ERR_INVALID_OAUTH_URL.get()));
+                            }
                         }
-                        this.notice = Some(SharedString::from(text::COMPOSIO_OAUTH_OPENED.get()));
+                        Ok(_) => {
+                            this.error = Some(SharedString::from(unexpected_response_error()));
+                        }
+                        Err(err) => this.error = Some(SharedString::from(err)),
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected StartComposioConnect response: {other:?}"
-                        )));
-                    }
-                    Err(err) => this.error = Some(SharedString::from(err)),
                 }
                 cx.notify();
             })
@@ -1116,6 +1519,9 @@ impl View {
             return;
         }
         let rpc = self.rpc.clone();
+        let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
+        let req_bot = bot_id.clone();
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -1134,15 +1540,21 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.connectors.busy = false;
-                match res {
-                    Ok(()) => {
-                        this.connectors
-                            .composio_connections
-                            .retain(|c| c.id != connection_id);
-                        this.notice = Some(SharedString::from(text::SAVED.get()));
+                if this.host_gen != origin_host_gen || this.host != req_host {
+                    return;
+                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
+                if same_bot {
+                    this.connectors.busy = false;
+                    match res {
+                        Ok(()) => {
+                            this.connectors
+                                .composio_connections
+                                .retain(|c| c.id != connection_id);
+                            this.notice = Some(SharedString::from(text::SAVED.get()));
+                        }
+                        Err(err) => this.error = Some(SharedString::from(err)),
                     }
-                    Err(err) => this.error = Some(SharedString::from(err)),
                 }
                 cx.notify();
             })
@@ -1164,6 +1576,7 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         self.connectors.busy = true;
         self.error = None;
         self.notice = None;
@@ -1192,7 +1605,7 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.host != req_host {
+                if this.host_gen != origin_host_gen || this.host != req_host {
                     return;
                 }
                 this.connectors.busy = false;
@@ -1206,15 +1619,21 @@ impl View {
                                 *slot = decided.clone();
                             }
                         }
+                        if let Some(cached) = this
+                            .connectors
+                            .access_requests_cache
+                            .get_mut(&decided.bot_id)
+                            && let Some(slot) = cached.iter_mut().find(|r| r.token == decided.token)
+                        {
+                            *slot = decided.clone();
+                        }
                         if let Some(updated) = updated_bot {
                             this.upsert_bot_config(updated);
                         }
                         this.emit_badge(cx);
                     }
-                    Ok((other, _)) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected DecideAccessRequest response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        this.error = Some(SharedString::from(unexpected_response_error()));
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
@@ -1245,6 +1664,7 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         let fallback_bot_id = self.selected_bot_id.clone();
         self.connectors.busy = true;
         self.error = None;
@@ -1280,7 +1700,7 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.host != req_host {
+                if this.host_gen != origin_host_gen || this.host != req_host {
                     return;
                 }
                 this.connectors.busy = false;
@@ -1300,6 +1720,19 @@ impl View {
                             } else {
                                 this.all_access_requests.push(decided.clone());
                             }
+                            if let Some(cached) = this
+                                .connectors
+                                .access_requests_cache
+                                .get_mut(&decided.bot_id)
+                            {
+                                if let Some(slot) =
+                                    cached.iter_mut().find(|r| r.token == decided.token)
+                                {
+                                    *slot = decided.clone();
+                                } else {
+                                    cached.push(decided.clone());
+                                }
+                            }
                             if this.selected_bot_id.as_ref() == Some(&decided.bot_id) {
                                 if let Some(slot) = this
                                     .connectors
@@ -1315,9 +1748,25 @@ impl View {
                         }
                         if let Some(all) = all_req {
                             this.all_access_requests.clone_from(&all);
+                            // Write through per-bot access_requests_cache for every cached bot.
+                            let cached_bots: Vec<BotId> = this
+                                .connectors
+                                .access_requests_cache
+                                .keys()
+                                .cloned()
+                                .collect();
+                            for bid in cached_bots {
+                                let filtered: Vec<_> =
+                                    all.iter().filter(|r| r.bot_id == bid).cloned().collect();
+                                this.connectors.access_requests_cache.insert(bid, filtered);
+                            }
                             if let Some(bid) = &this.selected_bot_id {
-                                this.connectors.bot_access_requests =
+                                let filtered: Vec<_> =
                                     all.into_iter().filter(|r| &r.bot_id == bid).collect();
+                                this.connectors
+                                    .access_requests_cache
+                                    .insert(bid.clone(), filtered.clone());
+                                this.connectors.bot_access_requests = filtered;
                             }
                         }
                         if let Some(updated) = updated_bot {
@@ -1408,31 +1857,35 @@ impl View {
         has_any.then_some(lines)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared ActsFor segmented control + draft member editor across Telegram, Slack, and Discord cards"
+    )]
     fn render_acts_for_control(
         p: &ui::Palette,
         prefix: &'static str,
         current: &ActsFor,
+        member_draft: bool,
         member_input: Option<&Entity<InputState>>,
         busy: bool,
         on_pick: impl Fn(&mut View, ActsFor, &mut Context<View>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let is_member = matches!(current, ActsFor::Member(_));
+        let is_member = matches!(current, ActsFor::Member(_)) || member_draft;
         let choices = [
             (
                 "owner",
                 text::ACTS_FOR_OWNER.get(),
                 ActsFor::Owner,
-                matches!(current, ActsFor::Owner),
+                !is_member && matches!(current, ActsFor::Owner),
             ),
             (
                 "anyone",
                 text::ACTS_FOR_ANYONE.get(),
                 ActsFor::Anyone,
-                matches!(current, ActsFor::Anyone),
+                !is_member && matches!(current, ActsFor::Anyone),
             ),
         ];
-        let member_cb = on_pick.clone();
         let member_btn_cb = on_pick.clone();
         let member_in_clone = member_input.cloned();
         let member_in_apply = member_input.cloned();
@@ -1469,7 +1922,12 @@ impl View {
                                         .debug_selector(move || sel.clone())
                                         .disabled(busy)
                                         .on_click(move |_, _, cx| {
-                                            ent.update(cx, |this, cx| cb(this, val.clone(), cx));
+                                            ent.update(cx, |this, cx| {
+                                                this.connectors
+                                                    .acts_for_member_draft
+                                                    .remove(prefix);
+                                                cb(this, val.clone(), cx);
+                                            });
                                         })
                                 })
                                 .chain(std::iter::once({
@@ -1484,14 +1942,20 @@ impl View {
                                     .debug_selector(move || sel.clone())
                                     .disabled(busy)
                                     .on_click(
-                                        move |_, _, cx| {
+                                        move |_, window, cx| {
+                                            // Selecting Member opens the member ID input in draft
+                                            // mode instead of immediately persisting a placeholder
+                                            // `ActsFor::Member("member")` (`BOTS-13`).
                                             entity_member.update(cx, |this, cx| {
-                                                let m_id = member_in_clone
-                                                    .as_ref()
-                                                    .map(|i| i.read(cx).value().trim().to_owned())
-                                                    .filter(|s| !s.is_empty())
-                                                    .unwrap_or_else(|| "member".to_owned());
-                                                member_cb(this, ActsFor::Member(m_id), cx);
+                                                if !is_member {
+                                                    this.connectors
+                                                        .acts_for_member_draft
+                                                        .insert(prefix);
+                                                }
+                                                if let Some(inp) = &member_in_clone {
+                                                    inp.update(cx, |s, cx| s.focus(window, cx));
+                                                }
+                                                cx.notify();
                                             });
                                         },
                                     )
@@ -1519,9 +1983,11 @@ impl View {
                                     if m_id.is_empty() {
                                         this.error =
                                             Some(SharedString::from(text::ERR_EMPTY_FIELD.get()));
+                                        this.notice = None;
                                         cx.notify();
                                         return;
                                     }
+                                    this.connectors.acts_for_member_draft.remove(prefix);
                                     member_btn_cb(this, ActsFor::Member(m_id), cx);
                                 },
                             )),
@@ -1719,6 +2185,7 @@ impl View {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -1821,6 +2288,7 @@ impl View {
                 p,
                 "tg",
                 &c.telegram.acts_for,
+                self.connectors.acts_for_member_draft.contains("tg"),
                 self.connectors.tg_member.as_ref(),
                 busy,
                 move |this, val, cx| {
@@ -1833,6 +2301,7 @@ impl View {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .gap_2()
                     .child(
@@ -1848,6 +2317,15 @@ impl View {
                             .debug_selector(|| "bots-tg-save".into())
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = this
+                                    .connectors
+                                    .validate_connector_inputs(ExternalSource::Telegram, cx)
+                                {
+                                    this.error = Some(SharedString::from(err));
+                                    this.notice = None;
+                                    cx.notify();
+                                    return;
+                                }
                                 let next_c = this.connectors.collect_connector_inputs(&c_save, cx);
                                 this.save_connectors_config(bot_save.clone(), next_c, cx);
                             })),
@@ -1897,6 +2375,7 @@ impl View {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -2064,6 +2543,7 @@ impl View {
                 p,
                 "slack",
                 &c.slack.acts_for,
+                self.connectors.acts_for_member_draft.contains("slack"),
                 self.connectors.slack_member.as_ref(),
                 busy,
                 move |this, val, cx| {
@@ -2150,6 +2630,7 @@ impl View {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -2268,6 +2749,7 @@ impl View {
                 p,
                 "discord",
                 &c.discord.acts_for,
+                self.connectors.acts_for_member_draft.contains("discord"),
                 self.connectors.discord_member.as_ref(),
                 busy,
                 move |this, val, cx| {
@@ -2280,6 +2762,7 @@ impl View {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .gap_2()
                     .child(
@@ -2395,6 +2878,7 @@ impl View {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -2549,6 +3033,15 @@ impl View {
                                     .debug_selector(|| "bots-google-save".into())
                                     .disabled(busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = this
+                                            .connectors
+                                            .validate_connector_inputs(ExternalSource::Google, cx)
+                                        {
+                                            this.error = Some(SharedString::from(err));
+                                            this.notice = None;
+                                            cx.notify();
+                                            return;
+                                        }
                                         let next_c =
                                             this.connectors.collect_connector_inputs(&c_save, cx);
                                         this.save_connectors_config(bot_save.clone(), next_c, cx);
@@ -2596,6 +3089,7 @@ impl View {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -2791,6 +3285,15 @@ impl View {
                                     .debug_selector(|| "bots-github-save".into())
                                     .disabled(busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = this
+                                            .connectors
+                                            .validate_connector_inputs(ExternalSource::GitHub, cx)
+                                        {
+                                            this.error = Some(SharedString::from(err));
+                                            this.notice = None;
+                                            cx.notify();
+                                            return;
+                                        }
                                         let next_c =
                                             this.connectors.collect_connector_inputs(&c_save, cx);
                                         this.save_connectors_config(bot_save.clone(), next_c, cx);
@@ -2835,6 +3338,7 @@ impl View {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -3000,6 +3504,15 @@ impl View {
                                     .debug_selector(|| "bots-linear-save".into())
                                     .disabled(busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = this
+                                            .connectors
+                                            .validate_connector_inputs(ExternalSource::Linear, cx)
+                                        {
+                                            this.error = Some(SharedString::from(err));
+                                            this.notice = None;
+                                            cx.notify();
+                                            return;
+                                        }
                                         let next_c =
                                             this.connectors.collect_connector_inputs(&c_save, cx);
                                         this.save_connectors_config(bot_save.clone(), next_c, cx);
@@ -3023,6 +3536,7 @@ impl View {
         let bot_toggle = bot.id.clone();
         let bot_secret = bot.id.clone();
         let bot_clear = bot.id.clone();
+        let bot_refresh = bot.id.clone();
         let bot_test = bot.id.clone();
         let c_toggle = c.clone();
         let c_secret = c.clone();
@@ -3116,6 +3630,9 @@ impl View {
                         .gap_2()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(ui::TEXT_XS)
                                 .text_color(p.foreground)
                                 .child(format!("{} — {} ({})", conn.app_id, acct, conn.status)),
@@ -3150,6 +3667,7 @@ impl View {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -3223,13 +3741,27 @@ impl View {
             .child(apps_grid)
             .child(conns_box)
             .child(
-                div().flex().justify_end().child(
-                    ui::ghost("bots-composio-test", text::TEST_CONNECTOR_BTN.get())
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.test_connector(bot_test.clone(), ExternalSource::Composio, cx);
-                        })),
-                ),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        ui::ghost("bots-composio-refresh", hm::CONN_GITHUB_REFRESH.get())
+                            .debug_selector(|| "bots-composio-refresh".into())
+                            .icon(Icon::new(IconName::RefreshCw).size(px(12.)))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh_composio_connections(bot_refresh.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        ui::ghost("bots-composio-test", text::TEST_CONNECTOR_BTN.get())
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.test_connector(bot_test.clone(), ExternalSource::Composio, cx);
+                            })),
+                    ),
             )
     }
 
@@ -3620,5 +4152,142 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[gpui::test]
+    fn connector_dirty_guard_member_draft_validation_and_secret_rotation_rollback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_id = BotId::new("bot-1").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "Ops", "claude", 1_700_000_000_000).unwrap();
+        let existing_ref = connector_secret_ref(bot_id.as_str(), "telegram");
+        bot.connectors.telegram.secret_ref = Some(existing_ref.clone());
+        let bot_state = Arc::new(Mutex::new(bot));
+        let fail_cfg = Arc::new(Mutex::new(true));
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let bs = bot_state.clone();
+        let fc = fail_cfg.clone();
+        let lg = log.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bs.lock().unwrap().clone()])),
+            BotRpcRequest::SetSecret { .. } => {
+                lg.lock().unwrap().push("SetSecret");
+                Ok(BotRpcResponse::Ok)
+            }
+            BotRpcRequest::DeleteSecret { .. } => {
+                lg.lock().unwrap().push("DeleteSecret");
+                Ok(BotRpcResponse::Ok)
+            }
+            BotRpcRequest::SetConnectorConfig { connectors, .. } => {
+                lg.lock().unwrap().push("SetConnectorConfig");
+                if *fc.lock().unwrap() {
+                    Err("simulated config error".to_owned())
+                } else {
+                    let mut b = bs.lock().unwrap();
+                    b.connectors = *connectors.clone();
+                    Ok(BotRpcResponse::Bot(Box::new(b.clone())))
+                }
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.run_until_parked();
+
+        // 1. Dirty guard & ActsFor::Member draft collection + numeric/poll validation (BOTS-7/13/25).
+        let sample = bot_state.lock().unwrap().clone();
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.ensure_connector_inputs(&sample, window, cx);
+                assert!(!v.connectors.has_dirty_inputs(cx));
+                v.connectors.acts_for_member_draft.insert("tg");
+                v.connectors
+                    .tg_member
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("alice-42", window, cx));
+                v.connectors
+                    .tg_chats
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("not-a-number", window, cx));
+                v.connectors
+                    .google_poll
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("0", window, cx));
+
+                assert!(v.connectors.has_dirty_inputs(cx));
+                // Background reload marking needs_sync_from_bot must NOT overwrite dirty edits.
+                v.connectors.needs_sync_from_bot = true;
+                v.ensure_connector_inputs(&sample, window, cx);
+                assert_eq!(
+                    v.connectors.tg_member.as_ref().unwrap().read(cx).value(),
+                    "alice-42"
+                );
+                assert!(
+                    v.connectors
+                        .validate_connector_inputs(ExternalSource::Telegram, cx)
+                        .is_err()
+                );
+                assert!(
+                    v.connectors
+                        .validate_connector_inputs(ExternalSource::Google, cx)
+                        .is_err()
+                );
+
+                let collected = v
+                    .connectors
+                    .collect_connector_inputs(&sample.connectors, cx);
+                assert_eq!(
+                    collected.telegram.acts_for,
+                    ActsFor::Member("alice-42".to_owned()),
+                    "collect_connector_inputs must preserve draft ActsFor::Member (BOTS-13)"
+                );
+            });
+        });
+
+        // 2. Rotating an existing secret when SetConnectorConfig fails must NOT delete it (BOTS-12).
+        let base_c = bot_state.lock().unwrap().connectors.clone();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.save_connector_secret(
+                    bot_id.clone(),
+                    existing_ref.clone(),
+                    "rotated-tok",
+                    base_c.clone(),
+                    None,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["SetSecret", "SetConnectorConfig"],
+            "failed rotation of existing secret must not call DeleteSecret (BOTS-12)"
+        );
+
+        // 3. delete_connector_secret clears config BEFORE DeleteSecret (BOTS-12).
+        *fail_cfg.lock().unwrap() = false;
+        log.lock().unwrap().clear();
+        let mut cleared_c = bot_state.lock().unwrap().connectors.clone();
+        cleared_c.telegram.secret_ref = None;
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.delete_connector_secret(bot_id.clone(), existing_ref, cleared_c, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["SetConnectorConfig", "DeleteSecret"],
+            "delete_connector_secret must clear config before DeleteSecret (BOTS-12)"
+        );
     }
 }

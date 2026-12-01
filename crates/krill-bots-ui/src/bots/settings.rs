@@ -19,8 +19,8 @@ use crate::ui;
 
 use super::avatar;
 use super::rpc::{
-    BOT_RUNTIMES, call_checked, decode_png_avatar, effort_label, effort_options_for_runtime,
-    expect_variant,
+    BOT_RUNTIMES, call_checked, decode_png_avatar, effort_label, effort_options_for_model,
+    expect_variant, unexpected_response_error,
 };
 use super::{View, clear_input_on_window, now_unix_ms, opt_input_composing};
 
@@ -31,6 +31,8 @@ use super::{View, clear_input_on_window, now_unix_ms, opt_input_composing};
 )]
 pub(super) struct SettingsState {
     pub(super) synced_bot_id: Option<BotId>,
+    /// Last synced bot snapshot for dirty detection so background reloads never clobber edits.
+    pub(super) loaded_bot: Option<BotConfig>,
     pub(super) needs_sync_from_bot: bool,
     pub(super) name_input: Option<Entity<InputState>>,
     pub(super) desc_input: Option<Entity<InputState>>,
@@ -62,6 +64,8 @@ pub(super) struct SettingsState {
     /// The bot agent's own models (Agent and model), by agent.
     pub(super) agent_models: Option<(String, krill_proto::bots::BotAgentModels)>,
     pub(super) models_loading_for: Option<String>,
+    /// Backoff timestamp (unix ms) after transient `ListAgentModels` failures.
+    pub(super) models_retry_after: BTreeMap<String, u64>,
     pub(super) models_task: Option<gpui::Task<()>>,
     pub(super) look_focus_input: Option<Entity<InputState>>,
     pub(super) look_focus_sub: Option<gpui::Subscription>,
@@ -78,6 +82,11 @@ pub(super) struct SettingsState {
     pub(super) topic_open: Option<String>,
     /// Each bot's Items, Look around and Memory upkeep presets, as krilld last answered.
     pub(super) extras: BTreeMap<BotId, krill_proto::bots::BotSettingsExtras>,
+    /// Backoff timestamp (unix ms) after transient `GetBotSettingsExtras` failures.
+    pub(super) extras_retry_after: BTreeMap<BotId, u64>,
+    /// Serialized queue of `UpdateBotSettingsExtras` mutations so rapid clicks never clobber.
+    pub(super) extras_queue:
+        std::collections::VecDeque<(crate::hosts::HostId, BotId, super::settings_root::Extras)>,
     pub(super) extras_task: Option<gpui::Task<()>>,
     /// Inline bot rename input inside Settings root top card (`BotNameInlineEdit`).
     pub(super) inline_name_editing: bool,
@@ -109,8 +118,61 @@ impl SettingsState {
         self.inline_name_sub = None;
     }
 
+    pub(super) fn has_dirty_edits(&self, app: &App) -> bool {
+        let Some(base) = self.loaded_bot.as_ref() else {
+            return false;
+        };
+        if self
+            .name_input
+            .as_ref()
+            .is_some_and(|i| i.read(app).value().as_str() != base.name.as_str())
+        {
+            return true;
+        }
+        if self
+            .desc_input
+            .as_ref()
+            .is_some_and(|i| i.read(app).value().as_str() != base.description.as_str())
+        {
+            return true;
+        }
+        if self
+            .emoji_input
+            .as_ref()
+            .is_some_and(|i| i.read(app).value().as_str() != base.emoji.as_deref().unwrap_or(""))
+        {
+            return true;
+        }
+        if self
+            .model_input
+            .as_ref()
+            .is_some_and(|i| i.read(app).value().as_str() != base.model.as_deref().unwrap_or(""))
+        {
+            return true;
+        }
+        if self.workspace_input.as_ref().is_some_and(|i| {
+            i.read(app).value().as_str() != base.workspace.as_deref().unwrap_or("")
+        }) {
+            return true;
+        }
+        self.agent_id != krill_proto::agent::canonical_id(&base.agent_id)
+            || self.effort != base.effort.as_deref().unwrap_or("")
+            || self.permission_mode != base.permission_mode
+            || self.avatar_color != self.avatar_color_loaded
+            || self.notifications != base.notifications
+    }
+
+    pub(super) fn sync_from_bot_if_clean(&mut self, bot: &BotConfig, app: &App) {
+        if self.synced_bot_id.as_ref() == Some(&bot.id) && self.has_dirty_edits(app) {
+            self.schedules.clone_from(&bot.schedules);
+            return;
+        }
+        self.sync_from_bot(bot);
+    }
+
     pub(super) fn sync_from_bot(&mut self, bot: &BotConfig) {
         self.synced_bot_id = Some(bot.id.clone());
+        self.loaded_bot = Some(bot.clone());
         krill_proto::agent::canonical_id(&bot.agent_id).clone_into(&mut self.agent_id);
         self.effort = bot.effort.clone().unwrap_or_default();
         self.permission_mode = bot.permission_mode;
@@ -477,13 +539,13 @@ impl View {
             Some(_) => FieldPatch::Clear,
             None => FieldPatch::Unchanged,
         };
-        let model = match self
+        let model_val = self
             .settings
             .model_input
             .as_ref()
-            .map(|i| i.read(cx).value().trim().to_owned())
-        {
-            Some(v) if !v.is_empty() => FieldPatch::Set(v),
+            .map(|i| i.read(cx).value().trim().to_owned());
+        let model = match model_val.as_deref() {
+            Some(v) if !v.is_empty() => FieldPatch::Set(v.to_owned()),
             Some(_) => FieldPatch::Clear,
             None => FieldPatch::Unchanged,
         };
@@ -497,10 +559,15 @@ impl View {
             Some(_) => FieldPatch::Clear,
             None => FieldPatch::Unchanged,
         };
-        let effort = if self.settings.effort.trim().is_empty() {
+        let valid_efforts = effort_options_for_model(
+            &self.settings.agent_id,
+            model_val.as_deref().filter(|s| !s.is_empty()),
+        );
+        let eff_trimmed = self.settings.effort.trim();
+        let effort = if eff_trimmed.is_empty() || !valid_efforts.contains(&eff_trimmed) {
             FieldPatch::Clear
         } else {
-            FieldPatch::Set(self.settings.effort.clone())
+            FieldPatch::Set(eff_trimmed.to_owned())
         };
         let avatar_color_patch = match self.settings.avatar_color {
             c if c == self.settings.avatar_color_loaded => FieldPatch::Unchanged,
@@ -551,15 +618,15 @@ impl View {
                 .spawn(async move {
                     let first = call_checked(&rpc, &BotRpcRequest::UpdateBot(Box::new(params)))?;
                     let first_bot = match first {
-                        BotRpcResponse::Bot(b) => Some(*b),
-                        _ => None,
+                        BotRpcResponse::Bot(b) => *b,
+                        _ => return Err(unexpected_response_error()),
                     };
                     if !has_extras_change {
                         return Ok::<_, String>((first_bot, None));
                     }
                     match call_checked(&rpc, &BotRpcRequest::UpdateBotExtras(Box::new(extras))) {
-                        Ok(BotRpcResponse::Bot(b)) => Ok((Some(*b), None)),
-                        Ok(_) => Ok((first_bot, None)),
+                        Ok(BotRpcResponse::Bot(b)) => Ok((*b, None)),
+                        Ok(_) => Ok((first_bot, Some(unexpected_response_error()))),
                         Err(extras_err) => Ok((first_bot, Some(extras_err))),
                     }
                 })
@@ -573,7 +640,7 @@ impl View {
                     this.settings.saving = false;
                 }
                 match res {
-                    Ok((Some(updated), extras_err)) => {
+                    Ok((updated, extras_err)) => {
                         let provider_changed = prev_agent.as_deref().is_some_and(|prev| {
                             prev != krill_proto::agent::canonical_id(&updated.agent_id)
                         });
@@ -599,17 +666,10 @@ impl View {
                             }
                         }
                     }
-                    Ok((None, extras_err)) if same_bot => {
-                        if let Some(err) = extras_err {
-                            this.error = Some(SharedString::from(err));
-                        } else {
-                            this.notice = Some(SharedString::from(text::SAVED.get()));
-                        }
-                    }
                     Err(err) if same_bot => {
                         this.error = Some(SharedString::from(err));
                     }
-                    Ok((None, _)) | Err(_) => {}
+                    Err(_) => {}
                 }
                 cx.notify();
             })
@@ -753,11 +813,9 @@ impl View {
                         }
                         this.upsert_bot_config(*updated);
                     }
-                    Ok(other) => {
+                    Ok(_) => {
                         if same_bot {
-                            this.error = Some(SharedString::from(format!(
-                                "unexpected UpdateBot response: {other:?}"
-                            )));
+                            this.error = Some(SharedString::from(unexpected_response_error()));
                         }
                     }
                     Err(err) => {
@@ -819,7 +877,14 @@ impl View {
             );
         }
 
-        let effort_options = effort_options_for_runtime(&self.settings.agent_id);
+        let current_model = self
+            .settings
+            .model_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let effort_options =
+            effort_options_for_model(&self.settings.agent_id, current_model.as_deref());
         let supports_effort = effort_options.len() > 1;
         let effort_pills = ui::segmented_control(
             p,

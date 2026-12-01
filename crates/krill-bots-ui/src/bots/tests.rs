@@ -2696,7 +2696,8 @@ fn import_dialog_supports_picture_picker_runs_on_copy_update_and_filter_threshol
         super::import_dialog::ImportView::Pick
     );
 
-    // Back in Pick, submit creates an imported copy via ImportExternalBotCopy.
+    // Back in Pick (still filtered to "Agent 11"), submit creates an imported copy of the visible
+    // filtered candidate `/tmp/external-bot-11` rather than the hidden `/tmp/external-bot-1` (`BOTS-5`).
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.import_dialog.typed = Some("Scout Two".to_owned());
@@ -2708,7 +2709,7 @@ fn import_dialog_supports_picture_picker_runs_on_copy_update_and_filter_threshol
     assert!(reqs.iter().any(|r| matches!(
         r,
         BotRpcRequest::ImportExternalBotCopy { path, params, .. }
-            if path == "/tmp/external-bot-1"
+            if path == "/tmp/external-bot-11"
                 && params.base.name == "Scout Two"
                 && params.avatar_color.as_deref() == Some("#1f2126")
     )));
@@ -4585,4 +4586,218 @@ fn modified_enter_does_not_submit_inline_rename_or_bot_dialogs(cx: &mut TestAppC
     });
     tpl_vcx.run_until_parked();
     assert!(!picked_tpl.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[gpui::test]
+fn bots_1_reconcile_runtime_and_block_uninstalled_submit(cx: &mut TestAppContext) {
+    use super::new_bot::{HostChoice, NewBot};
+    use crate::hosts::HostId;
+
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let rpc = make_mock_rpc(state.clone());
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        // Simulate local machine where only `codex` is installed.
+        let mut only_codex = std::collections::BTreeSet::new();
+        only_codex.insert("codex".to_owned());
+        cx.set_global(crate::accounts::installed::InstalledAgents(Some(
+            only_codex,
+        )));
+    });
+    let (dialog, vcx) = cx.add_window_view(|window, cx| {
+        NewBot::new(
+            vec![HostChoice {
+                id: HostId::Local,
+                label: "Local".into(),
+                rpc,
+            }],
+            Vec::new(),
+            None,
+            window,
+            cx,
+        )
+    });
+    vcx.run_until_parked();
+
+    // Must automatically pick installed `codex` instead of uninstalled `claude`.
+    vcx.update(|_, cx| {
+        assert_eq!(dialog.read(cx).setup().runtime, "codex");
+    });
+
+    // When zero local runtimes are installed, submitting must be blocked with zero CreateBotV2 RPCs.
+    vcx.update(|window, cx| {
+        cx.set_global(crate::accounts::installed::InstalledAgents(Some(
+            std::collections::BTreeSet::new(),
+        )));
+        dialog.update(cx, |d, cx| {
+            d.set_name_for_test("Blocked Bot", window, cx);
+            d.submit(cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, BotRpcRequest::CreateBotV2(_))),
+        "uninstalled local runtime must block CreateBotV2 submission (BOTS-1)"
+    );
+}
+
+#[gpui::test]
+fn bots_2_show_in_panel_during_loading_retriggers_reload(cx: &mut TestAppContext) {
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "Existing"));
+    let state = Arc::new(Mutex::new(mock));
+    let (view, vcx) = open_view(cx, state.clone());
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.loading = true;
+            v.reload_needed = false;
+        });
+    });
+
+    let new_id = BotId::new("bot-new").unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let switched = v.show_in_panel(&new_id, DetailTab::Items, cx);
+            assert!(switched);
+            assert!(
+                v.reload_needed,
+                "show_in_panel for an unseen bot while loading must mark reload_needed (BOTS-2)"
+            );
+        });
+    });
+}
+
+#[test]
+fn bots_4_and_23_korean_template_identity_and_model_effort_alignment() {
+    use crate::i18n::Language;
+
+    // BOTS-23: effort_options_for_model aligns protocol validation (Claude excludes xhigh),
+    // per-model caps (Haiku & GPT-5.4 Mini cap at high), and agy suffix handling.
+    let claude_opus = super::rpc::effort_options_for_model("claude", Some("opus"));
+    assert_eq!(claude_opus, vec!["", "low", "medium", "high", "max"]);
+    assert!(!claude_opus.contains(&"xhigh"));
+    let claude_haiku = super::rpc::effort_options_for_model("claude", Some("haiku"));
+    assert_eq!(claude_haiku, vec!["", "low", "medium", "high"]);
+    let codex_mini = super::rpc::effort_options_for_model("codex", Some("gpt-5.4-mini"));
+    assert_eq!(codex_mini, vec!["", "low", "medium", "high"]);
+    assert!(super::rpc::effort_options_for_model("agy", Some("gemini-4-neon")).len() > 1);
+    assert_eq!(
+        super::rpc::effort_options_for_model("agy", Some("gemini-4-neon-high")),
+        vec![""]
+    );
+    assert_eq!(
+        super::rpc::effort_options_for_model("agy", Some("gemini-3.8-flash-low")),
+        vec![""]
+    );
+
+    // BOTS-4: localized_proposal_identity produces no English Watches/Reports prefixes in Korean.
+    let prev = crate::i18n::language();
+    // Test formatting directly when language is Korean (default in tests is Ko).
+    if prev == Language::Ko {
+        for tpl in krill_proto::bots::BUILTIN_BOT_TEMPLATES {
+            let desc = super::templates::localized_template_description(tpl);
+            let identity = super::templates::localized_proposal_identity(
+                Some("GitHub PR"),
+                Some(desc),
+                Some("Slack"),
+            );
+            assert!(
+                !identity.starts_with("Watches "),
+                "Korean template identity must not start with English 'Watches ': {identity}"
+            );
+            assert!(
+                !identity.contains("Reports "),
+                "Korean template identity must not embed English 'Reports ': {identity}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppContext) {
+    let mut mock = MockState::default();
+    let bot = BotConfig::new(BotId::new("bot-1").unwrap(), "Ops", "claude", 5_000).unwrap();
+    let bot_id = bot.id.clone();
+    mock.bots.push(bot);
+    // 1. Dead session -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(1),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 100,
+        live: false,
+        working: false,
+        label: "Ops".to_owned(),
+        created_at_ms: 9_000,
+    });
+    // 2. Worker / linked session -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(2),
+        bot_id: bot_id.clone(),
+        link_id: Some("item-1".to_owned()),
+        pid: 101,
+        live: true,
+        working: true,
+        label: "Ops worker".to_owned(),
+        created_at_ms: 9_500,
+    });
+    // 3. Group session -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(3),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 102,
+        live: true,
+        working: false,
+        label: "Ops (group: design-room)".to_owned(),
+        created_at_ms: 9_800,
+    });
+    // 4. Stale pre-creation session (created_at_ms < bot.created_at_ms) -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(4),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 103,
+        live: true,
+        working: false,
+        label: "Ops".to_owned(),
+        created_at_ms: 1_000,
+    });
+    // 5. Real live Home Chat session -> MUST select!
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(42),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 104,
+        live: true,
+        working: false,
+        label: "Ops".to_owned(),
+        created_at_ms: 6_000,
+    });
+
+    let state = Arc::new(Mutex::new(mock));
+    let (view, vcx) = open_view(cx, state);
+    let opened: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
+    let opened_c = opened.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &OpenSession, _| {
+            *opened_c.lock().unwrap() = Some(ev.session_id);
+        })
+        .detach();
+        view.update(cx, |v, cx| {
+            v.start_bot_chat(bot_id.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        *opened.lock().unwrap(),
+        Some(SessionId(42)),
+        "start_bot_chat must pick only live non-group non-linked current-generation Home Chat (BOTS-21)"
+    );
 }

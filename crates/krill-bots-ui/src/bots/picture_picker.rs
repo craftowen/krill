@@ -785,16 +785,24 @@ impl PictureState {
                 .placeholder(text::COLOR_HEX_PLACEHOLDER.get())
                 .default_value(initial)
         });
-        let sub = cx.subscribe_in(&input, window, move |this, inp, ev: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                let raw = inp.read(cx).value().to_string();
-                if let Some(rgb) = avatar::parse_color(&raw) {
-                    let s = lens(this);
-                    s.hex_open = false;
-                    s.set_background(rgb, cx);
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, inp, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => {
+                    cx.notify();
                 }
-            }
-        });
+                InputEvent::PressEnter { .. } => {
+                    let raw = inp.read(cx).value().to_string();
+                    if let Some(rgb) = avatar::parse_color(&raw) {
+                        let s = lens(this);
+                        s.hex_open = false;
+                        s.set_background(rgb, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
         self.hex_input = Some(input.clone());
         self.hex_sub = Some(sub);
         input
@@ -865,9 +873,9 @@ impl PictureState {
             .pt_1p5()
             .on_action(
                 cx.listener(|_, action: &gpui_component::input::Enter, _, cx| {
-                    // Consume plain Enter so GPUI does not fall through to text-input `\n`,
-                    // while letting Shift+Enter and Secondary+Shift+Enter propagate.
-                    if action.secondary || action.shift {
+                    // Consume plain Enter and Secondary+Enter so GPUI does not insert `\n` or
+                    // bubble `Cmd+Enter` out to submit `NewBot`, while letting Shift+Enter insert `\n`.
+                    if action.shift && !action.secondary {
                         cx.propagate();
                     }
                 }),
@@ -1273,7 +1281,7 @@ impl PictureState {
                         lens(this).cancel_running_generation();
                         cx.notify();
                     }))
-                    .child(Icon::new(IconName::LoaderCircle).size(px(22.)))
+                    .child(ui::status::working_spinner(ui::ICON_XL, p.foreground))
                     .child(text::AVATAR_GEN_GENERATING.get())
                     .into_any_element();
             }

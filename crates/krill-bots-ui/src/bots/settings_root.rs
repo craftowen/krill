@@ -444,15 +444,30 @@ impl View {
     ) {
         let rpc = self.rpc.clone();
         let req_bot = params.bot_id.clone();
+        let refresh_upcoming = params.schedules.is_some()
+            || params.memory_tidy.is_some()
+            || params.look_around.is_some();
         let prev_agent = prev_bot
             .as_ref()
             .map(|b| krill_proto::agent::canonical_id(&b.agent_id).to_owned());
         self.patch_task = Some(cx.spawn(async move |this, cx| {
-            let res = cx
+            let up_bot = req_bot.clone();
+            let (res, upcoming) = cx
                 .background_executor()
-                .spawn(
-                    async move { call_checked(&rpc, &BotRpcRequest::UpdateBot(Box::new(params))) },
-                )
+                .spawn(async move {
+                    let res = call_checked(&rpc, &BotRpcRequest::UpdateBot(Box::new(params)));
+                    let upcoming = if refresh_upcoming && matches!(res, Ok(BotRpcResponse::Bot(_)))
+                    {
+                        match call_checked(&rpc, &BotRpcRequest::GetBotUpcoming { bot_id: up_bot })
+                        {
+                            Ok(BotRpcResponse::Upcoming(up)) => Some(up),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (res, upcoming)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if this.host != req_host {
@@ -495,6 +510,14 @@ impl View {
                             this.bot_sessions.retain(|s| s.bot_id != merged.id);
                         }
                         this.upsert_bot_config(merged);
+                        if let Some(up) = upcoming {
+                            this.items
+                                .upcoming_cache
+                                .insert(req_bot.clone(), up.clone());
+                            if same_bot {
+                                this.items.upcoming = Some(up);
+                            }
+                        }
                         if provider_changed {
                             if same_bot {
                                 this.ensure_agent_models(&next_agent, cx);
@@ -503,7 +526,23 @@ impl View {
                         }
                         this.emit_badge(cx);
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        this.settings
+                            .patch_queue
+                            .retain(|p| !(p.req_host() == &req_host && p.bot_id() == &req_bot));
+                        if let Some(rollback) = prev_bot {
+                            if same_bot {
+                                this.settings.sync_from_bot(&rollback);
+                                this.soul_memory.sync_config_from_bot(&rollback);
+                            }
+                            this.upsert_bot_config(rollback);
+                            this.emit_badge(cx);
+                        }
+                        if same_bot {
+                            this.error =
+                                Some(SharedString::from(super::rpc::unexpected_response_error()));
+                        }
+                    }
                     Err(err) => {
                         this.settings
                             .patch_queue
@@ -568,23 +607,71 @@ impl View {
             .unwrap_or_default()
     }
 
-    /// Reads the presets once per bot; an older krilld without the RPC leaves the defaults.
+    /// Reads the presets once per bot; transient errors retry after a short backoff instead of
+    /// permanently caching defaults (`BOTS-15`).
     pub(super) fn ensure_settings_extras(&mut self, bot_id: &BotId, cx: &mut Context<Self>) {
         if self.settings.extras.contains_key(bot_id) || self.settings.extras_task.is_some() {
+            return;
+        }
+        let now = super::now_unix_ms();
+        if self
+            .settings
+            .extras_retry_after
+            .get(bot_id)
+            .is_some_and(|&until| now < until)
+        {
             return;
         }
         self.update_settings_extras(bot_id.clone(), Extras::default(), cx);
     }
 
     /// Changes the presets that are `Some` (none: just reads them) and keeps krilld's answer.
+    /// Rapid preset changes serialize through `settings.extras_queue` instead of cancelling each other.
     pub(super) fn update_settings_extras(
         &mut self,
         bot_id: BotId,
         change: Extras,
         cx: &mut Context<Self>,
     ) {
-        let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let read_only = change == Extras::default();
+        if !read_only {
+            let mut next = self.settings_extras(&bot_id);
+            if let Some(stale) = change.items_stale {
+                next.items_stale = stale;
+            }
+            if let Some(every) = change.look_around_every {
+                next.look_around_every = every;
+            }
+            if let Some(tidy) = change.tidy_every {
+                next.tidy_every = tidy;
+            }
+            self.settings.extras.insert(bot_id.clone(), next);
+            self.settings.extras_retry_after.remove(&bot_id);
+        }
+        if self.settings.extras_task.is_some() {
+            if !read_only {
+                self.settings
+                    .extras_queue
+                    .retain(|(h, _, _)| h == &req_host);
+                self.settings
+                    .extras_queue
+                    .push_back((req_host, bot_id, change));
+                cx.notify();
+            }
+            return;
+        }
+        self.start_settings_extras(req_host, bot_id, change, cx);
+    }
+
+    fn start_settings_extras(
+        &mut self,
+        req_host: crate::hosts::HostId,
+        bot_id: BotId,
+        change: Extras,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.rpc.clone();
         let read_only = change == Extras::default();
         let req = if read_only {
             BotRpcRequest::GetBotSettingsExtras {
@@ -611,21 +698,62 @@ impl View {
                 let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
                 match res {
                     Ok(BotRpcResponse::BotSettingsExtras(extras)) => {
-                        this.settings.extras.insert(bot_id, extras);
+                        this.settings.extras_retry_after.remove(&bot_id);
+                        let mut merged = extras;
+                        for (h, bid, queued) in &this.settings.extras_queue {
+                            if h == &req_host && bid == &bot_id {
+                                if let Some(s) = queued.items_stale {
+                                    merged.items_stale = s;
+                                }
+                                if let Some(l) = queued.look_around_every {
+                                    merged.look_around_every = l;
+                                }
+                                if let Some(t) = queued.tidy_every {
+                                    merged.tidy_every = t;
+                                }
+                            }
+                        }
+                        this.settings.extras.insert(bot_id, merged);
                     }
-                    // An older krilld: keep the defaults so the page and Home still work.
                     Ok(_) | Err(_) if read_only => {
+                        // Back off briefly instead of permanently caching defaults on transient errors.
                         this.settings
-                            .extras
-                            .insert(bot_id, BotSettingsExtras::default());
+                            .extras_retry_after
+                            .insert(bot_id, super::now_unix_ms().saturating_add(10_000));
                     }
-                    Err(err) if same_bot => this.error = Some(SharedString::from(err)),
-                    Ok(_) | Err(_) => {}
+                    Ok(_) => {
+                        this.settings.extras.remove(&bot_id);
+                        if same_bot {
+                            this.error =
+                                Some(SharedString::from(super::rpc::unexpected_response_error()));
+                        }
+                    }
+                    Err(err) => {
+                        this.settings.extras.remove(&bot_id);
+                        if same_bot {
+                            this.error = Some(SharedString::from(err));
+                        }
+                    }
                 }
+                this.drain_extras_queue(cx);
                 cx.notify();
             })
             .ok();
         }));
+        cx.notify();
+    }
+
+    fn drain_extras_queue(&mut self, cx: &mut Context<Self>) {
+        if self.settings.extras_task.is_some() {
+            return;
+        }
+        while let Some((req_host, bot_id, change)) = self.settings.extras_queue.pop_front() {
+            if req_host != self.host {
+                continue;
+            }
+            self.start_settings_extras(req_host, bot_id, change, cx);
+            return;
+        }
     }
 
     /// Settings › Who can ask: takes these people off the bot, one after another.
@@ -763,6 +891,11 @@ impl View {
         self.settings.tidy_review = false;
         self.soul_memory.armed_forget = None;
         self.error = None;
+        if page == SettingsPage::LookAround
+            && let Some(bot_id) = self.selected_bot_id.clone()
+        {
+            self.refresh_bot_suggestions(bot_id, cx);
+        }
         cx.notify();
     }
 
@@ -892,6 +1025,9 @@ impl View {
                             let id = id.clone();
                             move || format!("{id}-open")
                         })
+                        .role(gpui::Role::Button)
+                        .tab_index(0)
+                        .focus_visible(|d| d.border_1().border_color(p.ring))
                         .flex_1()
                         .min_w_0()
                         .flex()
@@ -903,6 +1039,9 @@ impl View {
                 .child(div().flex_none().flex().items_center().gap_1p5().child(end))
                 .into_any_element(),
             (Some(open), None) => base
+                .role(gpui::Role::Button)
+                .tab_index(0)
+                .focus_visible(|d| d.border_1().border_color(p.ring))
                 .cursor_pointer()
                 .hover(|d| d.bg(p.accent.opacity(0.6)))
                 .child(inner)
@@ -1424,18 +1563,18 @@ impl View {
                 Some(ui::icons::SHARE_2_SVG),
                 text::SV_SHARING.get(),
             )
-            .value(Some(text::SV_SHARING_OFF.get()))
             .opens(Open::Page(SettingsPage::Sharing)),
         ];
 
         let notify = |id: &'static str,
+                      switch_id: &'static str,
                       label: &'static str,
                       on: bool,
                       make: fn(&BotConfig, bool) -> UpdateBotParams,
                       cx: &mut Context<Self>| {
             Row::new(id, None, label).end(Self::switch_patch(
                 p,
-                id,
+                switch_id,
                 label,
                 on,
                 bot.id.clone(),
@@ -1446,6 +1585,7 @@ impl View {
         let notifications = vec![
             notify(
                 "bot-settings-notify-permission",
+                "bot-settings-notify-permission-switch",
                 text::SV_NOTIFY_PERMISSION.get(),
                 bot.notifications.needs_permission,
                 |bot, on| {
@@ -1460,6 +1600,7 @@ impl View {
             ),
             notify(
                 "bot-settings-notify-complete",
+                "bot-settings-notify-complete-switch",
                 text::SV_NOTIFY_COMPLETE.get(),
                 bot.notifications.task_complete,
                 |bot, on| {
@@ -1474,6 +1615,7 @@ impl View {
             ),
             notify(
                 "bot-settings-notify-failed",
+                "bot-settings-notify-failed-switch",
                 text::SV_NOTIFY_FAILED.get(),
                 bot.notifications.could_not_finish,
                 |bot, on| {

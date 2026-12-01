@@ -217,8 +217,6 @@ pub(super) struct ItemsState {
     pub(super) reply_hidden: BTreeMap<String, u64>,
     /// Home: each bot session's agent state, from the shell (its waiting chats are asks).
     pub(super) session_states: BTreeMap<SessionId, krill_proto::control::AgentState>,
-    /// Connectors: webhook rule ID whose URL was just copied (`#47479`).
-    pub(super) copied_webhook_id: Option<String>,
 }
 
 impl ItemsState {
@@ -226,10 +224,18 @@ impl ItemsState {
         self.items_rev = self.items_rev.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub(super) fn set_items(&mut self, items: Vec<BotItem>) {
-        if let Some(bot_id) = items.first().map(|i| i.owner_bot_id.clone()) {
-            self.items_cache.insert(bot_id, items.clone());
+        if let Some(first_bot) = items.first().map(|i| &i.owner_bot_id)
+            && items.iter().all(|i| &i.owner_bot_id == first_bot)
+        {
+            self.items_cache.insert(first_bot.clone(), items.clone());
         }
+        self.items = items;
+        self.bump_items_rev();
+    }
+
+    pub(super) fn set_group_items(&mut self, items: Vec<BotItem>) {
         self.items = items;
         self.bump_items_rev();
     }
@@ -258,7 +264,13 @@ impl ItemsState {
     pub(super) fn push_front_item(&mut self, item: BotItem) {
         let bot_id = item.owner_bot_id.clone();
         self.items.insert(0, item);
-        self.items_cache.insert(bot_id, self.items.clone());
+        let owned: Vec<BotItem> = self
+            .items
+            .iter()
+            .filter(|i| i.owner_bot_id == bot_id)
+            .cloned()
+            .collect();
+        self.items_cache.insert(bot_id, owned);
         self.bump_items_rev();
     }
 
@@ -549,12 +561,21 @@ impl View {
                         shift: false,
                     } if !opt_textarea_composing(Some(inp), window, cx) => {
                         let body = inp.read(cx).value().to_string();
-                        this.send_item_comment(
-                            uid_owned.clone(),
-                            &body,
-                            Some(input_clone.clone()),
-                            cx,
-                        );
+                        if this.mode == super::Mode::Panel {
+                            this.send_item_comment(
+                                uid_owned.clone(),
+                                &body,
+                                Some(input_clone.clone()),
+                                cx,
+                            );
+                        } else {
+                            this.submit_item_comment(
+                                uid_owned.clone(),
+                                &body,
+                                Some(input_clone.clone()),
+                                cx,
+                            );
+                        }
                     }
                     _ => {}
                 },
@@ -746,20 +767,24 @@ impl View {
         status: BotItemStatus,
         cx: &mut Context<Self>,
     ) {
-        let was_waiting = self
+        let has_legacy_waiting_note = self
             .items
             .items
             .iter()
             .find(|i| i.uid == item_uid)
-            .is_some_and(|i| super::home::waiting_note(i).is_some());
+            .is_some_and(|i| {
+                i.close_note
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with(super::home::WAITING_NOTE_PREFIX))
+            });
         let close_note = if matches!(status, BotItemStatus::Done | BotItemStatus::Canceled) {
             self.items
                 .close_note_inputs
                 .get(&item_uid)
                 .map(|i| i.read(cx).value().trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .or_else(|| was_waiting.then(String::new))
-        } else if was_waiting {
+                .or_else(|| has_legacy_waiting_note.then(String::new))
+        } else if has_legacy_waiting_note {
             Some(String::new())
         } else {
             None
@@ -901,10 +926,9 @@ impl View {
                         }
                         this.emit_badge(cx);
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected UpdateItem response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        this.error =
+                            Some(SharedString::from(super::rpc::unexpected_response_error()));
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
@@ -985,10 +1009,16 @@ impl View {
                         }
                         this.emit_badge(cx);
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected AddItemComment response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        this.error =
+                            Some(SharedString::from(super::rpc::unexpected_response_error()));
+                        if clear_attachments {
+                            this.items.attachments.remove(&uid_for_clear);
+                        }
+                        if let Some(inp) = clear_input {
+                            let mut slot = Some(inp);
+                            clear_textarea_on_window(&mut slot, this.window_handle, cx);
+                        }
                         this.record_failed_comment(
                             &uid_for_clear,
                             body_for_retry,
@@ -1002,6 +1032,13 @@ impl View {
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
+                        if clear_attachments {
+                            this.items.attachments.remove(&uid_for_clear);
+                        }
+                        if let Some(inp) = clear_input {
+                            let mut slot = Some(inp);
+                            clear_textarea_on_window(&mut slot, this.window_handle, cx);
+                        }
                         this.record_failed_comment(
                             &uid_for_clear,
                             body_for_retry,
@@ -1083,10 +1120,9 @@ impl View {
                             clear_input_on_window(&mut slot, this.window_handle, cx);
                         }
                     }
-                    Ok(other) => {
-                        this.error = Some(SharedString::from(format!(
-                            "unexpected AddItemLink response: {other:?}"
-                        )));
+                    Ok(_) => {
+                        this.error =
+                            Some(SharedString::from(super::rpc::unexpected_response_error()));
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
@@ -1322,10 +1358,11 @@ impl View {
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
-                        // Orca #47485 + BOT-35: restore a refused answer and keep Retry/Discard
-                        // available (preserving decision_id and skip_remaining, including quick-reply chips).
+                        // Orca #47485 + BOT-35: only restore into the comment textarea when this
+                        // submission actually originated from the comment textarea (never overwrite
+                        // an unrelated draft on quick-reply chips or Retry clicks).
                         if let Some(words) = text_for_recover.filter(|w| !w.is_empty()) {
-                            if has_typed_text {
+                            if has_typed_text && clear_textarea.is_some() {
                                 this.restore_comment_draft(&uid_for_clear, &words, cx);
                             }
                             this.record_failed_comment(
@@ -1482,9 +1519,14 @@ impl View {
                 self.items.items.insert(0, updated.clone());
             }
             if !self.group_panel.active {
-                self.items
-                    .items_cache
-                    .insert(owner_id.clone(), self.items.items.clone());
+                let owned: Vec<BotItem> = self
+                    .items
+                    .items
+                    .iter()
+                    .filter(|i| i.owner_bot_id == owner_id)
+                    .cloned()
+                    .collect();
+                self.items.items_cache.insert(owner_id.clone(), owned);
             } else if let Some(cached) = self.items.items_cache.get_mut(&owner_id) {
                 if let Some(slot) = cached.iter_mut().find(|i| i.uid == updated.uid) {
                     *slot = updated;
@@ -1910,36 +1952,38 @@ impl View {
                                         })),
                                 )
                             })
-                            .child({
+                            .when(item.status.is_open() || is_snoozed, |d| {
                                 let bid = format!("bots-item-snooze-{uid_snooze}");
                                 let sel = bid.clone();
-                                ui::ghost(
-                                    SharedString::from(bid),
-                                    if is_snoozed {
-                                        text::ACT_UNSNOOZE.get()
-                                    } else {
-                                        text::ACT_SNOOZE_1H.get()
-                                    },
-                                )
-                                .debug_selector(move || sel.clone())
-                                .disabled(self.items.busy)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let target = if is_snoozed {
-                                            None
+                                d.child(
+                                    ui::ghost(
+                                        SharedString::from(bid),
+                                        if is_snoozed {
+                                            text::ACT_UNSNOOZE.get()
                                         } else {
-                                            Some(now_unix_ms().saturating_add(3_600_000))
-                                        };
-                                        this.snooze_item(
-                                            bot_snooze.clone(),
-                                            uid_snooze.clone(),
-                                            target,
-                                            cx,
-                                        );
-                                    },
-                                ))
+                                            text::ACT_SNOOZE_1H.get()
+                                        },
+                                    )
+                                    .debug_selector(move || sel.clone())
+                                    .disabled(self.items.busy)
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let target = if is_snoozed {
+                                                None
+                                            } else {
+                                                Some(now_unix_ms().saturating_add(3_600_000))
+                                            };
+                                            this.snooze_item(
+                                                bot_snooze.clone(),
+                                                uid_snooze.clone(),
+                                                target,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
                             })
-                            .when(!is_snoozed, |d| {
+                            .when(item.status.is_open() && !is_snoozed, |d| {
                                 d.child(
                                     ui::ghost(
                                         SharedString::from(format!(

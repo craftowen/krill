@@ -91,6 +91,46 @@ pub fn effort_options_for_runtime(runtime_id: &str) -> &'static [&'static str] {
     }
 }
 
+/// Reasoning effort choices valid for `(runtime_id, model)` (empty string = runtime default).
+/// Intersects runtime-supported CLI efforts with per-model capabilities (e.g. Haiku 5.5 and
+/// GPT-5.4 Mini only support low/medium/high), and returns only `[""]` for `agy` models whose
+/// ID already encodes an effort suffix.
+#[must_use]
+pub fn effort_options_for_model(runtime_id: &str, model: Option<&str>) -> Vec<&'static str> {
+    let canon = krill_proto::agent::canonical_id(runtime_id);
+    if canon == "agy"
+        && model.is_some_and(|m| krill_proto::agent::strip_agy_effort_suffix(m).1.is_some())
+    {
+        return vec![""];
+    }
+    let runtime_opts = effort_options_for_runtime(canon);
+    if let Some(model_id) = model.map(str::trim).filter(|m| !m.is_empty())
+        && let Some(bm) = crate::agent_models::builtin(canon)
+            .0
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(model_id))
+    {
+        return runtime_opts
+            .iter()
+            .copied()
+            .filter(|e| e.is_empty() || bm.efforts.contains(e))
+            .collect();
+    }
+    runtime_opts.to_vec()
+}
+
+/// Localized generic error for an unexpected daemon RPC response variant.
+#[must_use]
+pub fn unexpected_response_error() -> String {
+    text::ERR_UNEXPECTED_DAEMON_RESPONSE.get().to_owned()
+}
+
+/// Whether a [`BotSessionSummary`] is a bot group chat worker session rather than a 1:1 Home Chat.
+#[must_use]
+pub fn is_group_session(session: &BotSessionSummary) -> bool {
+    session.label.contains(" (group:")
+}
+
 /// Localized display label for a reasoning effort string.
 #[must_use]
 pub fn effort_label(effort: &str) -> &'static str {
@@ -598,10 +638,10 @@ pub fn expect_variant<T>(
     call: &BotRpcCall,
     req: &BotRpcRequest,
     extract: impl FnOnce(BotRpcResponse) -> Option<T>,
-    expected: &'static str,
+    _expected: &'static str,
 ) -> Result<T, String> {
     let resp = call_checked(call, req)?;
-    extract(resp).ok_or_else(|| format!("Unexpected daemon response (expected {expected})"))
+    extract(resp).ok_or_else(unexpected_response_error)
 }
 
 /// Built-in models the New bot picker offers until krilld reports the agent's own list
@@ -658,10 +698,12 @@ pub struct SidebarBot {
 }
 
 impl SidebarBot {
-    /// The bot's Home Chat: its live session that no Slack/Discord/… thread owns.
+    /// The bot's Home Chat: its session that no Slack/Discord/… thread or group chat owns.
     #[must_use]
     pub fn home_session(&self) -> Option<&BotSessionSummary> {
-        self.sessions.iter().find(|s| s.link_id.is_none())
+        self.sessions
+            .iter()
+            .find(|s| s.link_id.is_none() && !is_group_session(s))
     }
 
     #[must_use]
@@ -737,7 +779,7 @@ pub fn sidebar_snapshot_on(
                     .collect();
                 chats.sort_by_key(|s| {
                     (
-                        s.link_id.is_some(),
+                        s.link_id.is_some() || is_group_session(s),
                         !s.live,
                         std::cmp::Reverse(s.created_at_ms),
                     )
@@ -897,10 +939,8 @@ pub fn fetch_sidebar_state_for_target<S: std::hash::BuildHasher>(
         Some(Ok(BotRpcResponse::Error(msg)) | Err(msg)) => {
             return Err(classify_sidebar_error(msg));
         }
-        other => {
-            return Err(SidebarFetchError::Transient(format!(
-                "unexpected ListBots reply: {other:?}"
-            )));
+        _ => {
+            return Err(SidebarFetchError::Transient(unexpected_response_error()));
         }
     };
     let items = match replies.next() {
@@ -909,10 +949,8 @@ pub fn fetch_sidebar_state_for_target<S: std::hash::BuildHasher>(
         Some(Ok(BotRpcResponse::Error(msg)) | Err(msg)) => {
             return Err(SidebarFetchError::Transient(msg));
         }
-        other => {
-            return Err(SidebarFetchError::Transient(format!(
-                "unexpected ListItems reply: {other:?}"
-            )));
+        _ => {
+            return Err(SidebarFetchError::Transient(unexpected_response_error()));
         }
     };
     let access = match replies.next() {
@@ -921,10 +959,8 @@ pub fn fetch_sidebar_state_for_target<S: std::hash::BuildHasher>(
         Some(Ok(BotRpcResponse::Error(msg)) | Err(msg)) => {
             return Err(SidebarFetchError::Transient(msg));
         }
-        other => {
-            return Err(SidebarFetchError::Transient(format!(
-                "unexpected ListAccessRequests reply: {other:?}"
-            )));
+        _ => {
+            return Err(SidebarFetchError::Transient(unexpected_response_error()));
         }
     };
     let summaries = match replies.next() {
@@ -933,10 +969,8 @@ pub fn fetch_sidebar_state_for_target<S: std::hash::BuildHasher>(
         Some(Ok(BotRpcResponse::Error(msg)) | Err(msg)) => {
             return Err(SidebarFetchError::Transient(msg));
         }
-        other => {
-            return Err(SidebarFetchError::Transient(format!(
-                "unexpected ListBotSessions reply: {other:?}"
-            )));
+        _ => {
+            return Err(SidebarFetchError::Transient(unexpected_response_error()));
         }
     };
     let groups = match replies.next() {
@@ -955,17 +989,13 @@ pub fn fetch_sidebar_state_for_target<S: std::hash::BuildHasher>(
                 Some(Ok(BotRpcResponse::Error(msg)) | Err(msg)) => {
                     return Err(SidebarFetchError::Transient(msg));
                 }
-                other => {
-                    return Err(SidebarFetchError::Transient(format!(
-                        "unexpected ListGroups reply: {other:?}"
-                    )));
+                _ => {
+                    return Err(SidebarFetchError::Transient(unexpected_response_error()));
                 }
             }
         }
-        other => {
-            return Err(SidebarFetchError::Transient(format!(
-                "unexpected ListGroupSummaries reply: {other:?}"
-            )));
+        _ => {
+            return Err(SidebarFetchError::Transient(unexpected_response_error()));
         }
     };
 
@@ -1018,10 +1048,8 @@ pub fn fetch_sidebar_state_detailed_with_rpc<S: std::hash::BuildHasher>(
     let bots = match call(&BotRpcRequest::ListBots) {
         Ok(BotRpcResponse::Bots(bots)) => bots,
         Ok(BotRpcResponse::Error(msg)) | Err(msg) => return Err(classify_sidebar_error(msg)),
-        other => {
-            return Err(SidebarFetchError::Transient(format!(
-                "unexpected ListBots reply: {other:?}"
-            )));
+        _ => {
+            return Err(SidebarFetchError::Transient(unexpected_response_error()));
         }
     };
     let items = match call(&BotRpcRequest::ListItems {

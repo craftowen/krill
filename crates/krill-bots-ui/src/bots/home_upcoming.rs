@@ -346,27 +346,34 @@ impl View {
         on: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut params = base_params(bot.id.clone());
+        // Read latest optimistic/confirmed bot state so rapid toggles never clobber one another.
+        let latest = self
+            .bots
+            .iter()
+            .find(|b| b.id == bot.id)
+            .unwrap_or(bot)
+            .clone();
+        let mut params = base_params(latest.id.clone());
         match kind {
             AutoKind::Tidy => {
-                let mut tidy = bot.memory_tidy;
+                let mut tidy = latest.memory_tidy;
                 tidy.enabled = on;
                 params.memory_tidy = Some(tidy);
             }
             AutoKind::Look => {
-                let mut look = bot.look_around.clone();
+                let mut look = latest.look_around.clone();
                 look.enabled = on;
                 params.look_around = Some(look);
             }
             AutoKind::Schedule => {
-                let mut schedules = bot.schedules.clone();
+                let mut schedules = latest.schedules.clone();
                 if let Some(s) = schedules.iter_mut().find(|s| s.id == id) {
                     s.enabled = on;
                 }
                 params.schedules = Some(schedules);
             }
         }
-        self.home_rpc(BotRpcRequest::UpdateBot(Box::new(params)), None, cx);
+        self.patch_bot(params, cx);
     }
 
     /// Sends a Home change, shows the bot krilld returns, and reads the automations' runs again.
@@ -422,8 +429,13 @@ impl View {
                         }
                     }
                 }
-                if same_bot && up.is_some() {
-                    this.items.upcoming = up;
+                if let Some(up) = up {
+                    this.items
+                        .upcoming_cache
+                        .insert(req_bot.clone(), up.clone());
+                    if same_bot {
+                        this.items.upcoming = Some(up);
+                    }
                 }
                 cx.notify();
             })
@@ -491,25 +503,39 @@ impl View {
                 }
                 this.soul_memory.look_around_running.remove(&req_bot);
                 this.look_tasks.remove(&req_bot);
-                if this.selected_bot_id.as_ref() != Some(&req_bot) {
-                    cx.notify();
-                    return;
-                }
+                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
                 match res {
                     Ok(
                         BotRpcResponse::LookAroundResult { suggestions, .. }
                         | BotRpcResponse::Suggestions(suggestions),
                     ) => {
-                        this.soul_memory.suggestions = suggestions
+                        let filtered: Vec<_> = suggestions
                             .into_iter()
                             .filter(|s| s.bot_id == req_bot)
                             .collect();
+                        this.soul_memory
+                            .suggestions_cache
+                            .insert(req_bot.clone(), filtered.clone());
+                        if same_bot {
+                            this.soul_memory.suggestions = filtered;
+                        }
                     }
-                    Ok(BotRpcResponse::Error(err)) | Err(err) => this.items.look_error = Some(err),
-                    Ok(other) => this.items.look_error = Some(format!("{other:?}")),
+                    Ok(BotRpcResponse::Error(err)) | Err(err) => {
+                        if same_bot {
+                            this.items.look_error = Some(err);
+                        }
+                    }
+                    Ok(_) => {
+                        if same_bot {
+                            this.items.look_error = Some(super::rpc::unexpected_response_error());
+                        }
+                    }
                 }
-                if up.is_some() {
-                    this.items.upcoming = up;
+                if let Some(up) = up {
+                    this.items.upcoming_cache.insert(req_bot, up.clone());
+                    if same_bot {
+                        this.items.upcoming = Some(up);
+                    }
                 }
                 cx.notify();
             })
@@ -576,8 +602,9 @@ impl View {
                         {
                             return;
                         }
-                        if up.is_some() {
-                            this.items.upcoming = up;
+                        if let Some(up) = up {
+                            this.items.upcoming_cache.insert(req_bot, up.clone());
+                            this.items.upcoming = Some(up);
                         }
                         // The ages and times move on even when nothing was read.
                         cx.notify();
@@ -1307,12 +1334,17 @@ impl View {
                     }
                 };
             let open_url = link.as_deref().and_then(super::sanitize_http_url);
+            let start_sel = format!("bot-home-suggestion-start-{}", s.id);
+            let dismiss_sel = format!("bot-home-suggestion-dismiss-{}", s.id);
             let mut row = div()
                 .id(SharedString::from(sel))
                 .debug_selector(move || debug.clone())
-                .role(gpui::Role::Button)
-                .aria_label(SharedString::from(s.title.clone()))
-                .tab_index(0)
+                .when(open_url.is_some(), |d| {
+                    d.role(gpui::Role::Button)
+                        .aria_label(SharedString::from(s.title.clone()))
+                        .tab_index(0)
+                        .cursor_pointer()
+                })
                 .relative()
                 .min_w_0()
                 .flex()
@@ -1321,7 +1353,6 @@ impl View {
                 .rounded(ui::RADIUS_XS)
                 .px_2()
                 .py_1()
-                .when(open_url.is_some(), gpui::Styled::cursor_pointer)
                 .hover(|d| d.bg(p.sidebar_accent))
                 .tooltip(card)
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1372,51 +1403,42 @@ impl View {
                             .bg(p.foreground),
                     )
                 });
-            if hovered {
-                let start_sel = format!("bot-home-suggestion-start-{}", s.id);
-                let dismiss_sel = format!("bot-home-suggestion-dismiss-{}", s.id);
-                row = row.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right_0()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .pl_1()
-                        .pr(px(6.))
-                        .rounded(ui::RADIUS_XS)
-                        .bg(p.sidebar_accent)
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            ui::secondary(SharedString::from(start_sel.clone()), hm::START.get())
-                                .debug_selector(move || start_sel.clone())
-                                .xsmall()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.start_suggestion(start_bot.clone(), start_id.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(dismiss_sel.clone()))
-                                .debug_selector(move || dismiss_sel.clone())
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::X).size(px(14.)))
-                                .tooltip(hm::DISMISS.get())
-                                .accessibility_label(hm::DISMISS.get())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.dismiss_suggestion(
-                                        dismiss_bot.clone(),
-                                        dismiss_id.clone(),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                );
-            }
+            // Keep Start / Dismiss mounted so keyboard Tab users can activate suggestions without hover.
+            row = row.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .opacity(if hovered { 1.0 } else { 0.72 })
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        ui::secondary(SharedString::from(start_sel.clone()), hm::START.get())
+                            .debug_selector(move || start_sel.clone())
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.start_suggestion(start_bot.clone(), start_id.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(dismiss_sel.clone()))
+                            .debug_selector(move || dismiss_sel.clone())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::X).size(px(14.)))
+                            .tooltip(hm::DISMISS.get())
+                            .accessibility_label(hm::DISMISS.get())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.dismiss_suggestion(
+                                    dismiss_bot.clone(),
+                                    dismiss_id.clone(),
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
             section = section.child(row);
         }
         Some(section)
@@ -1437,9 +1459,15 @@ impl View {
             .is_some_and(|&sent| sent >= latest_ms)
         {
             up.up_next_seen_ms = up.up_next_seen_ms.max(watermark);
+            if let Some(cached) = self.items.upcoming_cache.get_mut(&bot_id) {
+                cached.up_next_seen_ms = cached.up_next_seen_ms.max(watermark);
+            }
             return;
         }
         up.up_next_seen_ms = up.up_next_seen_ms.max(watermark);
+        if let Some(cached) = self.items.upcoming_cache.get_mut(&bot_id) {
+            cached.up_next_seen_ms = cached.up_next_seen_ms.max(watermark);
+        }
         self.items.up_next_seen_sent.insert(dedup_key, watermark);
         let rpc = self.rpc.clone();
         cx.background_executor()
