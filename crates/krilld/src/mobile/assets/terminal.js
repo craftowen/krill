@@ -40,16 +40,21 @@ globalThis.MkKeyboard = (() => {
     frame = 0,
     resized = false;
 
-  const occlusion = () =>
-    !vv || Math.abs((vv.scale ?? 1) - 1) > 0.01
-      ? 0
-      : Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop));
+  const shrunk = () =>
+      !vv || Math.abs((vv.scale ?? 1) - 1) > 0.01
+        ? 0
+        : Math.max(0, Math.round(innerHeight - vv.height)),
+    occlusion = () =>
+      !vv || Math.abs((vv.scale ?? 1) - 1) > 0.01
+        ? 0
+        : Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop));
   const measure = () => {
     frame = 0;
-    let next = occlusion();
+    let next = occlusion(),
+      height = shrunk();
 
     if (
-      next > 0 &&
+      height > 0 &&
       doc?.activeElement?.closest?.(
         ".command-dock,.chat-composer,.sheet,.workspace-search,.agents-search-bar,.gate-card,.bot-group-panel,.bot-item-form,.bot-first-chat-form,.bots-redeem-form,.voice-add-row,.chat-search-bar",
       ) &&
@@ -57,23 +62,29 @@ globalThis.MkKeyboard = (() => {
     ) {
       globalThis.scrollTo?.(0, 0);
       next = occlusion();
+      height = shrunk();
     }
     // iOS can keep the page panned above the keyboard, so the app follows the visual viewport.
-    const nextTop = next > 0 ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
-    if (nextTop !== top) {
+    const nextTop = height > 0 ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0,
+      topChanged = nextTop !== top;
+    if (topChanged) {
       top = nextTop;
       doc?.documentElement?.style.setProperty("--viewport-top", `${top}px`);
     }
     const changed = next !== inset,
-      notify = changed || resized;
+      notify = changed || topChanged || resized;
     resized = false;
     if (changed) {
       inset = next;
       doc?.documentElement?.style.setProperty("--keyboard-inset", `${inset}px`);
-      doc?.documentElement?.classList?.toggle?.("keyboard-open", inset > 0);
     }
+    if (changed || topChanged)
+      doc?.documentElement?.classList?.toggle?.(
+        "keyboard-open",
+        inset + top > 0,
+      );
 
-    if (notify) for (const fn of listeners) fn(inset);
+    if (notify) for (const fn of listeners) fn(inset, inset + top);
   };
   const schedule = (e) => {
     if (e?.type === "resize" || e?.type === "orientationchange") resized = true;
@@ -89,6 +100,7 @@ globalThis.MkKeyboard = (() => {
     doc?.addEventListener?.(type, schedule);
   return Object.freeze({
     inset: () => inset,
+    height: () => inset + top,
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -233,6 +245,8 @@ globalThis.MkTerminalCodec = (() => {
             lines,
             rows: Array.from({ length: lines }, () => []),
             cursor: { line: 0, column: 0, visible: true },
+            title: "",
+            cursorStyle: null,
           });
           for (let i = 0; i < lines; i++) dirty.add(i);
           break;
@@ -374,21 +388,23 @@ globalThis.MkTerminalCodec = (() => {
 
   const DEFAULT_KEY_ORDER = Object.freeze(KEYS.map((k) => k.id));
 
-  function encodeKey(bytes, mods = false) {
+  function encodeKey(bytes, mods = false, app = false) {
     const {
       shift = false,
       alt = false,
       ctrl = false,
     } = typeof mods === "boolean" ? { shift: mods } : mods;
-    if (!shift && !alt && !ctrl) return bytes;
+    const letter = /^\x1b\[([ABCDHF])$/.exec(bytes);
+    if (!shift && !alt && !ctrl)
+      return app && letter ? `\x1bO${letter[1]}` : bytes;
     const n = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0),
-      letter = /^\x1b\[([ABCDHF])$/.exec(bytes),
       tilde = /^\x1b\[(\d+)~$/.exec(bytes);
     if (letter) return `\x1b[1;${n}${letter[1]}`;
     if (tilde) return `\x1b[${tilde[1]};${n}~`;
     if (bytes === "\t" && shift) return (alt ? "\x1b" : "") + "\x1b[Z";
     if (bytes === "\r" && shift) return `\x1b[13;${n}u`;
     if (bytes === "\x7f" && ctrl) return (alt ? "\x1b" : "") + "\x08";
+    if (bytes === " " && ctrl) return (alt ? "\x1b" : "") + "\x00";
     return (alt ? "\x1b" : "") + bytes;
   }
 
@@ -1081,10 +1097,12 @@ globalThis.MkTerminalCodec = (() => {
         this.port,
         "scroll",
         () => {
+          if (!this.isVisible()) return;
           // 맨 아래에서는 화면 위 틈으로 스크롤백 끝줄이 비친다. 그 줄은 위로 스크롤해야 갱신되어 옛 내용이 남는다.
           const bottom = this.atBottom(2);
           this.root.dataset.liveBottom = String(bottom);
           const top = this.port.scrollTop;
+          this.lastScrollLeft = this.port.scrollLeft || 0;
           if (this.programmaticScroll) {
             this.lastScrollTop = top;
             return;
@@ -1196,6 +1214,7 @@ globalThis.MkTerminalCodec = (() => {
           if (!this.fit && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
             e.preventDefault();
             this.port.scrollLeft += e.deltaX;
+            this.lastScrollLeft = this.port.scrollLeft || 0;
           }
         },
         { passive: false },
@@ -1335,6 +1354,7 @@ globalThis.MkTerminalCodec = (() => {
           if (pan.axis === "x") {
             if (e.cancelable) e.preventDefault();
             this.port.scrollLeft = pan.left - dx;
+            this.lastScrollLeft = this.port.scrollLeft || 0;
           } else if (pan.axis === "y" && pan.route) {
             const d = p.clientY - pan.lastY;
             pan.lastY = p.clientY;
@@ -1403,6 +1423,10 @@ globalThis.MkTerminalCodec = (() => {
         if (g && e?.type === "touchend") this.fling(g);
         this.flushText();
         if (!pinch) return;
+        if (e?.type !== "touchend") {
+          this.clearPinch();
+          return;
+        }
         const { scale: prevScale, midX, midY } = pinch,
           left = this.port.scrollLeft,
           top = this.port.scrollTop;
@@ -2153,11 +2177,14 @@ globalThis.MkTerminalCodec = (() => {
           this.flushHeld();
       });
       this.listen(this.capture, "paste", (e) => {
-        if (!this.inputArmed || this.inputMode !== "direct" || this.composing)
-          return;
+        if (!this.inputArmed || this.inputMode !== "direct") return;
         const text = e.clipboardData?.getData("text/plain");
         if (typeof text !== "string") return;
         e.preventDefault();
+        if (this.composing || this.compositionEnding) {
+          this.paste(text);
+          return;
+        }
         this.flushHeld();
         const value = this.capture.value,
           start = this.capture.selectionStart ?? value.length,
@@ -2172,6 +2199,7 @@ globalThis.MkTerminalCodec = (() => {
           this.disposed
         )
           return;
+        this.inactiveComposition = null;
         this.finishComposition();
         this.held = "";
         this.composing = true;
@@ -2224,6 +2252,17 @@ globalThis.MkTerminalCodec = (() => {
           this.updatePreview();
           return;
         }
+        if (
+          ["insertLineBreak", "insertParagraph"].includes(e.inputType) &&
+          this.capture.value.endsWith("\n") &&
+          !this.capture.value.slice(0, -1).includes("\n")
+        ) {
+          this.capture.value = this.capture.value.slice(0, -1);
+          const bytes = this.consumeShift("\r", true);
+          this.syncCapture();
+          this.guard(() => this.controlInput(bytes));
+          return;
+        }
         this.syncCapture(e.inputType === "insertFromPaste", true);
       });
 
@@ -2238,7 +2277,12 @@ globalThis.MkTerminalCodec = (() => {
           return;
         }
         if (this.composing || e.isComposing || !e.cancelable) return;
-        if (e.inputType === "deleteContentBackward" && this.capture.value)
+        if (
+          e.inputType === "deleteContentBackward" &&
+          this.capture.value &&
+          !this.modifiers?.ctrl &&
+          !this.modifiers?.alt
+        )
           return;
         const bytes = {
           deleteContentBackward: "\x7f",
@@ -2295,16 +2339,24 @@ globalThis.MkTerminalCodec = (() => {
             alt: !!(e.altKey || this.modifiers?.alt),
           };
         if (special)
-          bytes = encodeKey(KEYS.find((k) => k.id === special).bytes, mods);
-        else if ((mods.ctrl || mods.alt) && [...e.key].length === 1)
-          bytes =
-            (mods.alt ? "\x1b" : "") + (mods.ctrl ? controlChar(e.key) : e.key);
+          bytes = encodeKey(
+            KEYS.find((k) => k.id === special).bytes,
+            mods,
+            !!(this.modesSupported && this.termModes?.flags & 1),
+          );
+        else if ((mods.ctrl || mods.alt) && [...e.key].length === 1) {
+          const ch = mods.shift ? e.key.toUpperCase() : e.key;
+          bytes = (mods.alt ? "\x1b" : "") + (mods.ctrl ? controlChar(ch) : ch);
+        }
         if (bytes !== undefined) {
           e.preventDefault();
           for (const name of ["shift", "ctrl", "alt"])
             if (this.modifiers?.[name]) this.toggleModifier(name, false);
           this.guard(() => this.controlInput(bytes));
         }
+      });
+      this.listen(this.command, "focus", () => {
+        this.bufferedComposing = false;
       });
       this.listen(this.command, "compositionstart", () => {
         this.bufferedComposing = true;
@@ -2866,12 +2918,15 @@ globalThis.MkTerminalCodec = (() => {
         this.bufferedComposing = false;
       }
       this.inputActive = active;
-      if (active && this.inactiveInputMode) {
-        const mode = this.inactiveInputMode;
-        this.inactiveInputMode = null;
-        this.setInputMode(mode, false);
+      if (active) {
+        this.inactiveComposition = null;
+        if (this.inactiveInputMode) {
+          const mode = this.inactiveInputMode;
+          this.inactiveInputMode = null;
+          this.setInputMode(mode, false);
+        }
+        this.syncFocusedInput();
       }
-      if (active) this.syncFocusedInput();
       this.syncQuestion();
     }
     invalidateInput() {
@@ -2879,6 +2934,7 @@ globalThis.MkTerminalCodec = (() => {
       this.inputArmed = false;
       this.keyboardFocused = false;
       this.composing = false;
+      this.bufferedComposing = false;
       this.cancelPaste();
       this.resetCapture();
       this.capture.blur();
@@ -2893,9 +2949,10 @@ globalThis.MkTerminalCodec = (() => {
     }
 
     toggleModifier(name, force) {
-      if (name !== "shift") this.flushHeld();
-      const mods = (this.modifiers ||= {});
-      mods[name] = typeof force === "boolean" ? force : !mods[name];
+      const mods = (this.modifiers ||= {}),
+        next = typeof force === "boolean" ? force : !mods[name];
+      if (name !== "shift" && next) this.flushHeld();
+      mods[name] = next;
       if (name === "shift") this.shiftArmed = mods.shift;
       this.modifierButtons?.[name]?.setAttribute(
         "aria-pressed",
@@ -2907,11 +2964,13 @@ globalThis.MkTerminalCodec = (() => {
       return this.toggleModifier("shift", force);
     }
     consumeShift(bytes, isKey = false) {
-      const mods = { ...this.modifiers };
-      if (!mods.shift && !mods.ctrl && !mods.alt) return bytes;
+      const mods = { ...this.modifiers },
+        app = !!(this.modesSupported && this.termModes?.flags & 1);
+      if (!mods.shift && !mods.ctrl && !mods.alt)
+        return isKey ? encodeKey(bytes, false, app) : bytes;
       for (const name of ["shift", "ctrl", "alt"])
         if (mods[name]) this.toggleModifier(name, false);
-      if (isKey) return encodeKey(bytes, mods);
+      if (isKey) return encodeKey(bytes, mods, app);
       const [first = "", ...rest] = [...bytes];
       let head = mods.shift ? first.toUpperCase() : first;
       if (mods.ctrl) head = controlChar(head);
@@ -2925,10 +2984,10 @@ globalThis.MkTerminalCodec = (() => {
       return this.controlInput(bytes);
     }
     bindViewport() {
-      const viewport = (inset) => {
+      const viewport = (inset, total = inset) => {
         if (this.disposed) return;
-        this.keyboardInset = inset;
-        const open = inset > 80;
+        this.keyboardInset = total;
+        const open = total > 80;
         if (
           open &&
           this.root.dataset.keyboardOpen !== "true" &&
@@ -2952,7 +3011,7 @@ globalThis.MkTerminalCodec = (() => {
         this.stopRepeat();
         this.resetGestures();
       });
-      viewport(MkKeyboard.inset());
+      viewport(MkKeyboard.inset(), MkKeyboard.height?.());
       if (globalThis.ResizeObserver) {
         this.observer = new ResizeObserver(() => {
           if (this.stick) this.scrollBottom();
@@ -3004,6 +3063,12 @@ globalThis.MkTerminalCodec = (() => {
         version = (this.visibilityVersion = (this.visibilityVersion || 0) + 1);
       clearTimeout(this.fitTimer);
       if (!visible) {
+        this.savedScroll = this.stick
+          ? null
+          : {
+              top: this.lastScrollTop || 0,
+              left: this.lastScrollLeft ?? (this.port.scrollLeft || 0),
+            };
         this.resetGestures();
         this.invalidateInput();
         clearTimeout(this.labelTimer);
@@ -3015,6 +3080,7 @@ globalThis.MkTerminalCodec = (() => {
       } else {
         this.schedule(true);
         if (this.stick) this.scrollBottom();
+        else this.restoreScroll();
         this.expireStaleHistory();
         this.maybeLoadInitialHistory();
         this.syncFocusedInput();
@@ -3140,7 +3206,20 @@ globalThis.MkTerminalCodec = (() => {
       }
       this.scrollBottom();
     }
+    restoreScroll() {
+      if (!this.savedScroll || this.stick || !this.isVisible()) return;
+      if (this.port.scrollHeight === 0 && this.port.clientHeight === 0) return;
+      const saved = this.savedScroll;
+      this.savedScroll = null;
+      this.setScrollTop(saved.top);
+      if (!this.fit && saved.left) {
+        this.port.scrollLeft = saved.left;
+        this.lastScrollLeft = this.port.scrollLeft || 0;
+      }
+      this.syncLatest();
+    }
     scrollBottom() {
+      this.savedScroll = null;
       this.setScrollTop(this.port.scrollHeight);
       this.stick = true;
       this.root.dataset.liveBottom = "true";
@@ -3213,7 +3292,7 @@ globalThis.MkTerminalCodec = (() => {
               C.concat(
                 T.v(1),
                 T.v(1),
-                T.v((1n << 56n) | (1n << 24n) | 1n | 4n | 4096n | 8192n),
+                T.v((1n << 56n) | (1n << 24n) | 1n | 4n | 512n | 4096n | 8192n),
                 T.v(0),
                 T.text("krill-mobile-grid"),
               ),
@@ -3518,7 +3597,7 @@ globalThis.MkTerminalCodec = (() => {
         this.fit = enabled;
         this.root.dataset.fit = String(enabled);
         this.syncDisplayMode();
-        if (enabled) this.port.scrollLeft = 0;
+        if (enabled) this.port.scrollLeft = this.lastScrollLeft = 0;
         if (save) {
           this.autoFit = enabled;
           this.options.onPreferenceChange?.({ fitToPhone: enabled });
@@ -3542,12 +3621,16 @@ globalThis.MkTerminalCodec = (() => {
           10,
           Math.min(2048, Math.floor((p.clientWidth - 2) / this.cellWidth)),
         ),
+        fullH = p.clientHeight + (this.keyboardInset || 0),
         rows = !p.clientHeight
           ? this.model.lines
           : keyboard
-            ? (this.fitRows ??
-              rowsFor(p.clientHeight + (this.keyboardInset || 0)))
-            : (this.fitRows = rowsFor(p.clientHeight));
+            ? rowsFor(
+                this.fitHeight != null && Math.abs(fullH - this.fitHeight) <= 60
+                  ? this.fitHeight
+                  : fullH,
+              )
+            : rowsFor((this.fitHeight = p.clientHeight));
       return { cols, rows };
     }
     async resize(force = false) {
@@ -3558,11 +3641,13 @@ globalThis.MkTerminalCodec = (() => {
       if (this.resizePending) return this.resizePending;
       if (!force && cols === this.model.cols && rows === this.model.lines)
         return;
-      this.resizePending = this.role(C.concat(T.v(1), T.v(cols), T.v(rows)));
+      const pending = (this.resizePending = this.role(
+        C.concat(T.v(1), T.v(cols), T.v(rows)),
+      ));
       try {
-        await this.resizePending;
+        await pending;
       } finally {
-        this.resizePending = null;
+        if (this.resizePending === pending) this.resizePending = null;
       }
     }
 
@@ -3732,6 +3817,7 @@ globalThis.MkTerminalCodec = (() => {
       const useView =
         this.historyViewSupported &&
         !refresh &&
+        !this.historyReplacing &&
         (!this.stick || reveal === true) &&
         (this.historyViewActive || this.historySource !== null);
       if (useView) {
@@ -3970,7 +4056,7 @@ globalThis.MkTerminalCodec = (() => {
         if (c.flags & 16) continue;
         const f = c.flags,
           w = !!(f & 8) && !(f & 256),
-          st = !styled || f & 256 ? 0 : f & 227,
+          st = !styled || f & 256 ? 0 : (f & 227) | (f & 512 ? 32 : 0),
           fg =
             !styled || f & 256
               ? null
@@ -4119,6 +4205,7 @@ globalThis.MkTerminalCodec = (() => {
         );
         this.syncLatest();
         if (
+          take > 0 &&
           this.historyWindowStart > 0 &&
           this.port.scrollHeight - this.port.scrollTop - this.port.clientHeight <
             this.historyThreshold()
@@ -4309,7 +4396,7 @@ globalThis.MkTerminalCodec = (() => {
       }
 
       if (!reply.rows.length && !this.historyEnd)
-        return this.loadHistory(this.historyReveal);
+        return this.guard(() => this.loadHistory(this.historyReveal));
 
       let rows = reply.rows;
       if (
@@ -4579,6 +4666,7 @@ globalThis.MkTerminalCodec = (() => {
         this.textLayer.style.marginTop = `${-cssH}px`;
         if (this.stick) this.scrollBottom();
       }
+      this.restoreScroll();
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
       ctx.textBaseline = "top";
       const cursor = m.cursor?.visible
@@ -4631,8 +4719,10 @@ globalThis.MkTerminalCodec = (() => {
               font / 13,
             );
           }
-          if (runFlags & 64)
+          if (runFlags & 64) {
+            ctx.fillStyle = runFg;
             ctx.fillRect(runX * w, y * h + h / 2, runLen * w, font / 13);
+          }
           ctx.globalAlpha = 1;
           runText = "";
         };
@@ -4662,7 +4752,7 @@ globalThis.MkTerminalCodec = (() => {
               this.font = face;
             }
             ctx.fillText(c.text, x * w, y * h + font / 13, width);
-            if (f & 32) {
+            if (f & 544) {
               ctx.fillStyle = color(c.underline, fg);
               ctx.fillRect(
                 x * w,
@@ -4671,12 +4761,15 @@ globalThis.MkTerminalCodec = (() => {
                 font / 13,
               );
             }
-            if (f & 64) ctx.fillRect(x * w, y * h + h / 2, width, font / 13);
+            if (f & 64) {
+              ctx.fillStyle = fg;
+              ctx.fillRect(x * w, y * h + h / 2, width, font / 13);
+            }
             ctx.globalAlpha = 1;
             continue;
           }
-          const sf = f & (1 | 2 | 4 | 32 | 64 | 128),
-            ul = f & 32 ? color(c.underline, fg) : "",
+          const sf = (f & 231) | (f & 512 ? 32 : 0),
+            ul = sf & 32 ? color(c.underline, fg) : "",
             key = `${fg}\0${bg}\0${sf}\0${ul}`;
           if (runText && x === runX + runLen && key === runKey) {
             runText += c.text;
@@ -4697,12 +4790,13 @@ globalThis.MkTerminalCodec = (() => {
       if (cursor && (full || dirty.has(cursor.line))) {
         ctx.fillStyle = "#c0caf5";
         const x = cursor.column * w,
-          y = cursor.line * h;
+          y = cursor.line * h,
+          cw = m.rows[cursor.line]?.[cursor.column]?.flags & 8 ? w * 2 : w;
         if (cursor.shape === 2) ctx.fillRect(x, y, Math.max(1, font / 13), h);
-        else if (cursor.shape === 1) ctx.fillRect(x, y + h - 2, w, 2);
+        else if (cursor.shape === 1) ctx.fillRect(x, y + h - 2, cw, 2);
         else {
           ctx.strokeStyle = "#c0caf5";
-          ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+          ctx.strokeRect(x + 0.5, y + 0.5, cw - 1, h - 1);
         }
       }
       this.syncText(full ? null : dirty);
@@ -4774,6 +4868,7 @@ globalThis.MkTerminalCodec = (() => {
       this.ready = false;
       this.inputWaiting = false;
       this.fit = false;
+      this.resizePending = null;
       this.termModes = null;
       this.modesSupported = false;
       this.historyViewSupported = false;
