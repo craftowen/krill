@@ -3722,13 +3722,36 @@ fn chat1_opening_exited_home_chat_routes_through_start_bot_session_and_respects_
     });
     paused_bot.paused = true;
 
+    let alice_row = bot("alice", "Alice", "", vec![exited_home.clone()]);
+    // Dormant Home Chat must preserve Home UI classification (title + non-deletable Home flag)
+    // while `live_bot_home_session` remains `None` so opening routes via `StartBotSession`.
+    assert_eq!(
+        crate::shell::bot_panel::chat_title(&alice_row, &exited_home),
+        krill_app_core::i18n::catalog::bot_home::CHAT_HOME_TITLE.get(),
+        "dormant Home Chat must retain Home Chat title"
+    );
+    assert!(
+        krill_bots_ui::bots::rpc::is_home_chat_session(&exited_home),
+        "dormant Home Chat must stay classified as Home so Delete chat stays hidden"
+    );
+    assert!(
+        crate::shell::bot_section::live_bot_home_session(&alice_row).is_none(),
+        "live_bot_home_session must remain None for dormant Home Chat"
+    );
+
     view.update(cx, |s, cx| {
         s.bot_rpc_override = Some(rpc);
-        s.apply_sidebar_state(
-            0,
-            vec![bot("alice", "Alice", "", vec![exited_home]), paused_bot],
-            Vec::new(),
-            cx,
+        s.apply_sidebar_state(0, vec![alice_row, paused_bot], Vec::new(), cx);
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, SessionId(700));
+        assert!(
+            s.is_bot_home_tab(0),
+            "tab showing a dormant/exited Home Chat must retain Bot Home tab identity"
+        );
+        assert_eq!(
+            s.tab_display_label(0, cx),
+            krill_ui::i18n::catalog::bots::BP_HOME.get(),
+            "tab showing a dormant/exited Home Chat must keep localized BP_HOME label"
         );
         // Opening exited Home Chat of an active bot routes through StartBotSession.
         s.open_bot_session_on(

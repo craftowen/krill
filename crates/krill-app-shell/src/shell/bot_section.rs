@@ -184,6 +184,29 @@ pub(super) fn live_bot_home_session(
     bot.home_session()
 }
 
+/// Returns this bot's single Home Chat record for UI chrome (Home title, tab label,
+/// Pin/Rename/Delete guards, Home banner, Home item notes). Prefers the live Home Chat
+/// ([`live_bot_home_session`]) and falls back to the first dormant `BotSessionKind::Home` record
+/// when none is live — strictly rejecting linked/group/chat/schedule/external sessions (`CHAT-1`)
+/// and never misclassifying a secondary chat on older daemons (where `kind` defaults to `Home`).
+pub(super) fn bot_home_session_record(
+    bot: &SidebarBot,
+) -> Option<&krill_proto::bots::BotSessionSummary> {
+    bot.home_session().or_else(|| {
+        bot.sessions
+            .iter()
+            .find(|s| krill_bots_ui::bots::rpc::is_home_chat_session(s))
+    })
+}
+
+/// Convenience predicate checking whether `session_id` is this bot's Home Chat record (`CHAT-1`).
+pub(super) fn is_bot_home_session_record(
+    bot: &SidebarBot,
+    session_id: krill_proto::SessionId,
+) -> bool {
+    bot_home_session_record(bot).is_some_and(|h| h.session_id == session_id)
+}
+
 impl Shell {
     /// Bot RPC to the host bots run on (the launch host).
     pub(super) fn bot_rpc(&self) -> Option<krill_bots_ui::bots::BotRpcCall> {
@@ -739,6 +762,19 @@ impl Shell {
                     .folder_on(host, session)
                     .map(std::path::Path::to_path_buf)
             });
+        let prev_host = self.layout.host(pane).clone();
+        let prev_session = self.layout.session(pane);
+        if prev_session.is_some_and(|old| old != session || prev_host != *host) {
+            self.live.remove(&pane);
+            self.creations.remove(&pane);
+        }
+        if prev_host == *host
+            && let Some(old_sid) = prev_session
+            && old_sid != session
+        {
+            self.rebind_chat_session(host, old_sid, session, &[pane]);
+            self.on_chat_session_rebound(host, old_sid, session, cx);
+        }
         self.split_launchers.remove(&pane);
         self.workspace_closing.remove(&(host.clone(), session));
         self.change(true, cx, |l| {

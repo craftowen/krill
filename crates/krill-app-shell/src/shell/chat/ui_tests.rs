@@ -8486,7 +8486,22 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
         }
     }
 
-    let (shell, cx) = fixture(cx, "chat8-paused-exited", Vec::new());
+    let (shell, cx) = fixture(
+        cx,
+        "chat8-paused-exited",
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "prior user turn".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "prior assistant turn".into(),
+                ..Default::default()
+            },
+        ],
+    );
     let key = local_key(SESSION);
     let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let sent_ref = Arc::clone(&sent);
@@ -8504,8 +8519,9 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
         Ok(BotRpcResponse::Ok)
     });
 
-    // 1. Paused bot blocks submission without losing draft.
-    cx.update(|window, cx| {
+    // 1. Paused bot blocks submit, retry_assistant_turn, and retry_pending_chat_prompt without
+    //    clearing draft, attachments, side_chat_mode, or dispatching.
+    let initial_pane = cx.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let pane = s.layout.focused().unwrap();
             attach_live_test_pane(s, pane, SESSION, cx);
@@ -8517,21 +8533,54 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
             s.sidebar_bots = vec![bot_for(SESSION, true)];
             let input = s.ensure_chat_input(key.clone(), window, cx);
             input.update(cx, |st, cx| st.set_value("keep paused draft", window, cx));
+            s.chat
+                .side_chat_mode
+                .insert(key.clone(), side_chat::SideChatPrefix::btw());
+            s.chat
+                .pending_prompts
+                .entry(key.clone())
+                .or_default()
+                .push(PendingChatPrompt {
+                    id: 901,
+                    origin_item: 0,
+                    submitted_payload: "review me".into(),
+                    display_text: "review me".into(),
+                    attachments: Vec::new(),
+                    status: PendingStatus::ReviewRequired,
+                    submitted_at_ms: 0,
+                });
             s.submit_chat_prompt(&key, window, cx);
+            let base = s.chat.logs[&key].base_index;
+            s.retry_assistant_turn(&key, base + 1, window, cx);
+            s.retry_pending_chat_prompt(&key, 901, window, cx);
             assert_eq!(
                 input.read(cx).value().as_ref(),
                 "keep paused draft",
-                "paused bot must not clear or submit composer draft"
+                "paused bot must not clear or submit composer draft on submit/retry"
+            );
+            assert!(
+                s.chat.side_chat_mode.contains_key(&key),
+                "blocked retry_assistant_turn must not wipe composer modes"
+            );
+            assert_eq!(
+                s.chat.pending_prompts[&key][0].status,
+                PendingStatus::ReviewRequired,
+                "blocked retry_pending_chat_prompt must not transition or dispatch"
             );
             assert_eq!(
                 s.chat_submit_blocked_reason(&key, cx),
                 Some(ChatSubmitBlock::PausedBot)
             );
-        });
+            s.chat.side_chat_mode.remove(&key);
+            s.chat.pending_prompts.remove(&key);
+            pane
+        })
     });
     assert!(sent.lock().unwrap().is_empty());
 
-    // 2. Active (unpaused) bot with Exited agent state blocks submission and shows Exited banner.
+    // 2. Active (unpaused) bot with Exited agent state blocks submission, shows Exited banner,
+    //    and clicking Resume replaces the exited pane in place (no duplicate stranded dead tab)
+    //    while carrying over the unsent composer draft.
     cx.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let mut b = bot_for(SESSION, false);
@@ -8580,6 +8629,24 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
     cx.simulate_click(resume_btn.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     assert_eq!(started.lock().unwrap().len(), 1);
+    shell.read_with(cx, |s, cx| {
+        assert_eq!(
+            s.layout.tabs().len(),
+            1,
+            "CHAT-8: clicking Exited Resume must replace the exited pane in place without opening a duplicate tab"
+        );
+        assert_eq!(
+            s.layout.session(initial_pane),
+            Some(SessionId(9988)),
+            "exited pane must rebind in place to the resumed session"
+        );
+        let new_key = local_key(SessionId(9988));
+        assert_eq!(
+            s.chat.inputs[&new_key].0.read(cx).value().as_ref(),
+            "keep exited draft",
+            "unsent draft in exited pane must carry over into the resumed session"
+        );
+    });
 }
 
 /// CHAT-9: `apply_chat_tail` keeps `seeded == false` on unbound non-cleared polls, rebases all

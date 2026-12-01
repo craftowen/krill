@@ -569,7 +569,9 @@ impl Shell {
             return true;
         }
         let lower = err.to_ascii_lowercase();
-        lower.contains("unknown variant")
+        lower == "bad request"
+            || lower.contains("bad request")
+            || lower.contains("unknown variant")
             || lower.contains("unsupported bot rpc")
             || lower.contains("unknown bot rpc")
             || lower.contains("invalid bot rpc")

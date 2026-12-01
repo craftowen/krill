@@ -3091,7 +3091,13 @@ impl Shell {
                         .outline()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_bot_session_on(&bot_host, bot_id.clone(), None, cx);
+                            this.start_bot_session_in_on(
+                                &bot_host,
+                                bot_id.clone(),
+                                None,
+                                Some(pane),
+                                cx,
+                            );
                         })),
                 )
                 .into_any_element(),
@@ -3372,10 +3378,9 @@ impl Shell {
         {
             return None;
         }
-        let bot = self.chat_bot(key).filter(|bot| {
-            super::super::bot_section::live_bot_home_session(bot)
-                .is_some_and(|h| h.session_id == key.1)
-        })?;
+        let bot = self
+            .chat_bot(key)
+            .filter(|bot| super::super::bot_section::is_bot_home_session_record(bot, key.1))?;
         let palette = ui::palette(cx);
         let label = ctext::HOME_BANNER_LABEL.format(&[("name", bot.name.as_str())]);
         Some(
@@ -4605,8 +4610,7 @@ impl Shell {
             .is_some_and(|w| *w <= Self::HOME_BANNER_MIN_WIDTH);
         let home_pill = !hide_home_banner
             && self.chat_bot(&key).is_some_and(|bot| {
-                super::super::bot_section::live_bot_home_session(bot)
-                    .is_some_and(|h| h.session_id == key.1)
+                super::super::bot_section::is_bot_home_session_record(bot, key.1)
             });
         let mut feed = div()
             .id(SharedString::from(format!(

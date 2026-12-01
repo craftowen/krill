@@ -1150,12 +1150,13 @@ impl Shell {
 
     pub(super) fn render_group_voice_control(
         &self,
+        pane: PaneId,
         key: &GroupRoomKey,
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.render_voice_composer_control(
-            &format!("group-{}", key.group_id),
+            &format!("group-{}-{}", pane.get(), key.group_id),
             VoiceComposerTarget::Group(key.clone()),
             disabled,
             cx,

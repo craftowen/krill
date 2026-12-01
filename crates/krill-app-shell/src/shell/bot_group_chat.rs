@@ -4166,7 +4166,7 @@ impl Shell {
                                     })),
                                 )
                             })
-                            .child(self.render_group_voice_control(&send_key, sending, cx))
+                            .child(self.render_group_voice_control(pane, &send_key, sending, cx))
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "group-composer-send-{pid}"

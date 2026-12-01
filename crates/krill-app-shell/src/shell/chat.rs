@@ -2050,8 +2050,7 @@ impl Shell {
         let cached_max = self
             .chat_bot(key)
             .and_then(|bot| {
-                let home = super::bot_section::live_bot_home_session(bot)
-                    .is_some_and(|h| h.session_id == key.1);
+                let home = super::bot_section::is_bot_home_session_record(bot, key.1);
                 let bot_key: BotKey = (key.0.clone(), bot.id.clone());
                 self.chat.bot_notes.get(&bot_key).and_then(|(_, notes)| {
                     notes
@@ -2082,8 +2081,7 @@ impl Shell {
         };
         let bot_id = bot.id.clone();
         let bot_key: BotKey = (key.0.clone(), bot_id.clone());
-        let home =
-            super::bot_section::live_bot_home_session(&bot).is_some_and(|h| h.session_id == key.1);
+        let home = super::bot_section::is_bot_home_session_record(&bot, key.1);
         let created_at_ms = bot
             .sessions
             .iter()
@@ -2775,6 +2773,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.chat_submit_blocked_reason(key, cx).is_some() {
+            return;
+        }
         let prompt_text = self.chat.logs.get(key).and_then(|log| {
             let rel = abs_idx.checked_sub(log.base_index)?;
             log.items[..rel.min(log.items.len())]
@@ -5623,22 +5624,31 @@ impl Shell {
             .live
             .get(&pane)
             .map_or_else(Default::default, |live| live.pane.modes());
-        // Use the terminal consumer's paste plan, then submit separately.
-        // Unknown unbracketed consumers retain the multiline draft for review.
-        let krill_app_core::security::PastePlan::Immediate(bytes) =
-            self.plan_terminal_paste(pane, submitted_payload.as_bytes(), modes, cx)
-        else {
-            self.chat.multiline_blocked.insert(key.clone());
-            cx.notify();
-            return;
+        let (origin_epoch, origin_item, opens_terminal, local_slash) =
+            self.pending_prompt_meta(key, &submitted_payload, attachments.is_empty(), cx);
+        // DAEMON-2 / CHAT-3: When routing via `BotRpcRequest::SendBotChatPrompt`, `krilld`
+        // handles bracketed paste and submit confirmation server-side, so do not block multiline
+        // bot prompts before desktop PTY links or receives `TERM_MODES`. Local PTY fallback still
+        // enforces `plan_terminal_paste`.
+        let bytes = if self.will_use_bot_chat_prompt_rpc(key, opens_terminal, local_slash, cx) {
+            submitted_payload.as_bytes().to_vec()
+        } else {
+            // Use the terminal consumer's paste plan, then submit separately.
+            // Unknown unbracketed consumers retain the multiline draft for review.
+            let krill_app_core::security::PastePlan::Immediate(bytes) =
+                self.plan_terminal_paste(pane, submitted_payload.as_bytes(), modes, cx)
+            else {
+                self.chat.multiline_blocked.insert(key.clone());
+                cx.notify();
+                return;
+            };
+            bytes
         };
         self.chat.multiline_blocked.remove(key);
         self.chat.side_chat_mode.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         let saved_draft = self.chat.editing_queued_saved_draft.remove(key);
-        let (origin_epoch, origin_item, opens_terminal, local_slash) =
-            self.pending_prompt_meta(key, &submitted_payload, attachments.is_empty(), cx);
         self.cancel_auto_continue(key, cx);
         self.mark_auto_continue_resolved_by_user(key, cx);
         self.chat.next_pending_id = self.chat.next_pending_id.wrapping_add(1);
@@ -6785,6 +6795,23 @@ impl Shell {
             .is_some_and(|s| krill_proto::agent::canonical_id(&s.status.agent) == "agy")
     }
 
+    fn will_use_bot_chat_prompt_rpc(
+        &self,
+        key: &ChatKey,
+        opens_terminal: bool,
+        local_slash: bool,
+        cx: &gpui::App,
+    ) -> bool {
+        if opens_terminal || local_slash {
+            return false;
+        }
+        #[cfg(test)]
+        if self.chat.send_input.is_some() {
+            return false;
+        }
+        self.bound_bot_id_for_chat(key, cx).is_some() && self.bot_rpc_on(&key.0).is_some()
+    }
+
     fn dispatch_pending_chat_prompt(
         &mut self,
         dispatch: PendingDispatch,
@@ -6795,19 +6822,16 @@ impl Shell {
         // `BotRpcRequest::SendBotChatPrompt` so `krilld` serializes behind `preamble_gate` and
         // `delivery_lock`, confirms submit, and tracks turn/error state. Leave `/clear`,
         // TUI/local slash commands, non-bot sessions, and raw Terminal View untouched.
-        if !dispatch.opens_terminal
-            && !dispatch.local_slash
-            && let Some(bot_id) = self.bound_bot_id_for_chat(&dispatch.key, cx)
+        if self.will_use_bot_chat_prompt_rpc(
+            &dispatch.key,
+            dispatch.opens_terminal,
+            dispatch.local_slash,
+            cx,
+        ) && let Some(bot_id) = self.bound_bot_id_for_chat(&dispatch.key, cx)
             && let Some(rpc) = self.bot_rpc_on(&dispatch.key.0)
         {
-            #[cfg(test)]
-            let use_rpc = self.chat.send_input.is_none();
-            #[cfg(not(test))]
-            let use_rpc = true;
-            if use_rpc {
-                self.start_bot_chat_prompt_rpc(bot_id, rpc, dispatch, window.as_deref(), cx);
-                return;
-            }
+            self.start_bot_chat_prompt_rpc(bot_id, rpc, dispatch, window.as_deref(), cx);
+            return;
         }
         self.dispatch_pending_chat_prompt_via_pty(dispatch, window, cx);
     }
@@ -6818,6 +6842,39 @@ impl Shell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // Re-check paste safety here when falling back from `SendBotChatPrompt` (older daemon)
+        // since upfront `plan_terminal_paste` was intentionally bypassed for Bot RPC routing.
+        let live_modes = self
+            .live
+            .get(&dispatch.pane)
+            .map_or(dispatch.modes, |live| live.pane.modes());
+        dispatch.modes = live_modes;
+        if dispatch.submitted_payload.contains(['\n', '\r'])
+            && !dispatch.bytes.starts_with(b"\x1b[200~")
+        {
+            if let krill_app_core::security::PastePlan::Immediate(planned) = self
+                .plan_terminal_paste(
+                    dispatch.pane,
+                    dispatch.submitted_payload.as_bytes(),
+                    dispatch.modes,
+                    cx,
+                )
+            {
+                dispatch.bytes = planned;
+            } else {
+                self.chat.multiline_blocked.insert(dispatch.key.clone());
+                self.transition_pending_to_review_required(
+                    PendingReview {
+                        key: &dispatch.key,
+                        pending_id: dispatch.pending_id,
+                        immediate_send_failure: true,
+                    },
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
         let is_agy = self.chat_is_agy(&dispatch.key, cx);
         if dispatch
             .modes
@@ -7503,7 +7560,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat.prompt_tasks.contains_key(key) {
+        if self.chat.prompt_tasks.contains_key(key)
+            || self.chat_submit_blocked_reason(key, cx).is_some()
+        {
             return;
         }
         let Some((submitted_payload, no_attachments)) =
@@ -7566,16 +7625,21 @@ impl Shell {
             .live
             .get(&pane)
             .map_or_else(Default::default, |live| live.pane.modes());
-        let krill_app_core::security::PastePlan::Immediate(bytes) =
-            self.plan_terminal_paste(pane, submitted_payload.as_bytes(), modes, cx)
-        else {
-            self.chat.multiline_blocked.insert(key.clone());
-            cx.notify();
-            return;
-        };
-        self.chat.multiline_blocked.remove(key);
         let (origin_epoch, origin_item, opens_terminal, local_slash) =
             self.pending_prompt_meta(key, &submitted_payload, no_attachments, cx);
+        let bytes = if self.will_use_bot_chat_prompt_rpc(key, opens_terminal, local_slash, cx) {
+            submitted_payload.as_bytes().to_vec()
+        } else {
+            let krill_app_core::security::PastePlan::Immediate(bytes) =
+                self.plan_terminal_paste(pane, submitted_payload.as_bytes(), modes, cx)
+            else {
+                self.chat.multiline_blocked.insert(key.clone());
+                cx.notify();
+                return;
+            };
+            bytes
+        };
+        self.chat.multiline_blocked.remove(key);
         if let Some(entries) = self.chat.pending_prompts.get_mut(key)
             && let Some(entry) = entries.iter_mut().find(|p| p.id == pending_id)
         {

@@ -301,8 +301,7 @@ impl Shell {
                 let state = session.map(|x| x.status.state);
                 let working = s.working || state == Some(AgentState::Working);
                 let needs_you = matches!(state, Some(AgentState::Waiting | AgentState::Blocked));
-                let home =
-                    super::live_bot_home_session(bot).is_some_and(|h| h.session_id == s.session_id);
+                let home = super::is_bot_home_session_record(bot, s.session_id);
                 ChatFacts {
                     session: s.session_id,
                     home,

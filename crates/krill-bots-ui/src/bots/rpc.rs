@@ -170,6 +170,9 @@ pub fn decode_png_avatar(bytes: &[u8]) -> Result<Arc<gpui::Image>, String> {
 
 /// Default read timeout for slow/mutating bot daemon RPC calls (OAuth/sync/tidy/look-around/spawn).
 const BOT_RPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Dedicated read timeout for `SendBotChatPrompt`: daemon `deliver_owner_prompt` waits up to
+/// `PREAMBLE_SERIAL_WAIT` (32s) plus `deliver_bot_input` submit confirmation (`DAEMON-2`/`CHAT-3`).
+const BOT_RPC_PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
 /// Tighter read timeout for lightweight read-only daemon state queries (prevents hung remote polls).
 const BOT_RPC_FAST_READ_TIMEOUT: Duration = Duration::from_secs(8);
 const BOT_RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -263,6 +266,9 @@ fn return_pooled_conn(target: &HostTarget, stream: UnixStream, epoch: u64) {
 }
 
 fn read_timeout_for(req: &BotRpcRequest) -> Duration {
+    if matches!(req, BotRpcRequest::SendBotChatPrompt { .. }) {
+        return BOT_RPC_PROMPT_TIMEOUT;
+    }
     if !req.is_read_only() {
         return BOT_RPC_READ_TIMEOUT;
     }
@@ -1708,6 +1714,23 @@ mod tests {
             snap_live.bots[0].home_session().map(|s| s.session_id),
             Some(SessionId(17)),
             "only the live unlinked BotSessionKind::Home session may be returned"
+        );
+    }
+
+    /// DAEMON-2 / CHAT-3: `SendBotChatPrompt` must allow longer than `krilld`'s 32s
+    /// `PREAMBLE_SERIAL_WAIT` + submit confirmation margin so slow bot startups never time out
+    /// prematurely and trigger draft restore / double delivery.
+    #[test]
+    fn daemon2_send_bot_chat_prompt_timeout_exceeds_preamble_wait() {
+        let req = BotRpcRequest::SendBotChatPrompt {
+            bot_id: BotId::new("slow-boot").unwrap(),
+            session_id: SessionId(42),
+            prompt: "hello".into(),
+        };
+        let timeout = read_timeout_for(&req);
+        assert!(
+            timeout >= Duration::from_secs(45),
+            "SendBotChatPrompt read timeout must exceed daemon PREAMBLE_SERIAL_WAIT (32s) + confirm margin, got {timeout:?}"
         );
     }
 

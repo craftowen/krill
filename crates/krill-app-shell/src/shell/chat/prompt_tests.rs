@@ -1884,9 +1884,7 @@ fn daemon2_and_chat3_bot_chat_prompt_rpc_errors_fallback_and_starting_guard(
                         detail: Some("bot session still initializing".into()),
                     },
                 ))),
-                _ => Ok(BotRpcResponse::Error(
-                    "unknown bot rpc action: send_bot_chat_prompt".into(),
-                )),
+                _ => Ok(BotRpcResponse::Error("bad request".into())),
             }
         }
         _ => Ok(BotRpcResponse::Ok),
@@ -1981,12 +1979,20 @@ fn daemon2_and_chat3_bot_chat_prompt_rpc_errors_fallback_and_starting_guard(
         });
     });
 
-    // 3. Normal bound bot prompt routes via `SendBotChatPrompt` RPC (mode 0 = Ok).
+    // 3. Normal bound bot prompt (including multiline with `Modes::default()`, i.e. before
+    //    desktop PTY receives `BRACKETED_PASTE`) routes via `SendBotChatPrompt` RPC without
+    //    tripping `multiline_blocked`.
     cx.update(|window, cx| {
         view.update(cx, |shell, cx| {
             let input = shell.ensure_chat_input(key.clone(), window, cx);
-            input.update(cx, |s, cx| s.set_value("hello bot via rpc", window, cx));
+            input.update(cx, |s, cx| {
+                s.set_value("hello bot via rpc\nsecond line", window, cx);
+            });
             shell.submit_chat_prompt(&key, window, cx);
+            assert!(
+                !shell.chat.multiline_blocked.contains(&key),
+                "multiline bot prompt routed via SendBotChatPrompt must bypass upfront PTY multiline_blocked"
+            );
         });
     });
     cx.run_until_parked();
@@ -1995,7 +2001,7 @@ fn daemon2_and_chat3_bot_chat_prompt_rpc_errors_fallback_and_starting_guard(
         vec![(
             "krill-bot".to_owned(),
             SESSION,
-            "hello bot via rpc".to_owned()
+            "hello bot via rpc\nsecond line".to_owned()
         )]
     );
     assert!(

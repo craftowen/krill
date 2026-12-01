@@ -1068,9 +1068,9 @@ impl Shell {
             return false;
         }
         self.bot_for_pane(pane).is_some_and(|bot| {
-            self.layout.session(pane).is_some_and(|sid| {
-                super::bot_section::live_bot_home_session(bot).is_some_and(|h| h.session_id == sid)
-            })
+            self.layout
+                .session(pane)
+                .is_some_and(|sid| super::bot_section::is_bot_home_session_record(bot, sid))
         })
     }
 
