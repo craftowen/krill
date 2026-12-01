@@ -629,6 +629,7 @@ impl Registry {
     }
 
     /// 루트가 에이전트 셸 복귀 래퍼인 세션인가([`Entry::wrapped`]).
+    #[cfg(unix)]
     pub(crate) fn wrapped(&self, id: SessionId) -> bool {
         lock(&self.state)
             .sessions

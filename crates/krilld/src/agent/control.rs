@@ -872,17 +872,30 @@ impl Control {
             Err(_) => return explicit_subagent,
         };
         let incoming_provider = agent_hint.and_then(ProviderKind::parse);
-        let provider_changed = incoming_provider.is_some_and(|incoming| {
-            self.user()
-                .and_then(|user| self.agents_locked(user.as_deref()))
-                .ok()
-                .and_then(|agents| {
-                    let (_, profile) = agents.resolve(&stored.profile)?;
-                    ProviderKind::parse(Path::new(profile.program()?).file_name()?.to_str()?)
-                })
-                .or_else(|| ProviderKind::parse(&stored.profile))
-                .is_some_and(|existing| existing != incoming)
-        });
+        let incoming_canon = agent_hint
+            .map(str::trim)
+            .filter(|s| valid_session_id(s))
+            .map(krill_proto::agent::canonical_id);
+        let stored_canon = self
+            .user()
+            .and_then(|user| self.agents_locked(user.as_deref()))
+            .ok()
+            .and_then(|agents| {
+                let (_, profile) = agents.resolve(&stored.profile)?;
+                Some(krill_proto::agent::executable_id(profile.program()?).to_owned())
+            })
+            .unwrap_or_else(|| krill_proto::agent::canonical_id(&stored.profile).to_owned());
+        let stored_is_known_agent = ProviderKind::parse(&stored_canon).is_some()
+            || krill_proto::agent::hooks::Agent::parse(&stored_canon).is_some();
+        let provider_changed = if !stored_is_known_agent {
+            false
+        } else if let Some(incoming) = incoming_provider {
+            ProviderKind::parse(&stored_canon).is_none_or(|existing| existing != incoming)
+        } else if let Some(incoming) = incoming_canon {
+            !stored_canon.eq_ignore_ascii_case(incoming)
+        } else {
+            false
+        };
         let is_fallback_stored = self
             .read_fallback_sid_locked(session)
             .is_some_and(|fb| stored.session_id.as_deref() == Some(fb.as_str()));
@@ -930,6 +943,8 @@ impl Control {
             } else {
                 if let Some(provider) = incoming_provider {
                     provider.as_str().clone_into(&mut stored.profile);
+                } else if let Some(canon) = incoming_canon {
+                    canon.clone_into(&mut stored.profile);
                 }
                 stored.permission = Permission::Manual;
                 stored.account = None;

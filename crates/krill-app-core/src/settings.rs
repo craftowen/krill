@@ -3107,9 +3107,13 @@ pub fn agent_hook_target_path(
             home.join(".cursor").join("hooks.json"),
             TargetAgent::Other(Agent::Cursor),
         )),
-        "opencode" => Some((
+        "opencode" | "opencode2" => Some((
             krill_proto::user_dirs::opencode_plugin(&home.join(".config/opencode")),
             TargetAgent::Other(Agent::OpenCode),
+        )),
+        "pi" => Some((
+            krill_proto::agent::hooks::pi_extension_path(&home.join(".pi/agent")),
+            TargetAgent::Other(Agent::Pi),
         )),
         _ => None,
     }
@@ -3166,7 +3170,7 @@ pub fn install_all_skills_at(home: &Path) -> Vec<String> {
 #[must_use]
 pub fn setup_all_agents_and_skills_at(home: &Path, state: &Path) -> Vec<String> {
     let mut summary = Vec::new();
-    for agent_id in ["claude", "agy", "cursor", "opencode"] {
+    for agent_id in ["claude", "agy", "cursor", "opencode", "pi"] {
         if let Ok(path) = install_agent_hook_at(agent_id, home, state) {
             summary.push(path.display().to_string());
         }

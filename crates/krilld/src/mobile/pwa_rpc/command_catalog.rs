@@ -36,13 +36,13 @@ pub(super) fn load(
         "codex" => (".codex", "$"),
         "agy" | "antigravity" => (".agent", "/"),
         "cursor" | "cursor-agent" => (".cursor", "/"),
-        "opencode" => (".opencode", "/"),
+        "opencode" | "opencode2" => (".opencode", "/"),
         "pi" => (".pi", "/skill:"),
         _ => {
             return serde_json::json!({"agent":agent,"items":[],"supported":false,"truncated":false});
         }
     };
-    let shared_skills = matches!(agent, "codex" | "opencode" | "pi");
+    let shared_skills = matches!(agent, "codex" | "opencode" | "opencode2" | "pi");
     let mut scan = Scan {
         items: BTreeMap::new(),
         visited: HashSet::new(),
@@ -71,6 +71,30 @@ pub(super) fn load(
             ("permissions", "Choose what Codex is allowed to do"),
             ("model", "Choose the model for this chat session"),
             ("review", "Review changes and find issues"),
+        ] {
+            let text = format!("/{name}");
+            scan.items.insert(
+                text.clone(),
+                Item {
+                    name: name.into(),
+                    text,
+                    description: description.into(),
+                    kind: "Command",
+                    scope: "Built-in",
+                },
+            );
+        }
+    }
+    if agent == "pi" {
+        for (name, description) in [
+            ("model", "Choose the model for this chat session"),
+            ("thinking", "Switch thinking level"),
+            ("new", "Start a new conversation"),
+            ("compact", "Compact conversation context"),
+            ("tree", "Navigate session branch tree"),
+            ("fork", "Fork a new session from here"),
+            ("session", "Show session info and usage"),
+            ("reload", "Reload extensions, skills, and prompts"),
         ] {
             let text = format!("/{name}");
             scan.items.insert(

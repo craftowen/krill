@@ -85,8 +85,8 @@ const NO_EFFORT_OPTIONS: [&str; 1] = [""];
 pub fn effort_options_for_runtime(runtime_id: &str) -> &'static [&'static str] {
     match krill_proto::agent::canonical_id(runtime_id) {
         "claude" | "openclaude" => &CLAUDE_EFFORT_OPTIONS,
-        "codex" | "grok" | "pi" | "omp" => &CODEX_EFFORT_OPTIONS,
-        "agy" => &BOT_EFFORT_OPTIONS,
+        "codex" | "grok" | "omp" => &CODEX_EFFORT_OPTIONS,
+        "agy" | "pi" => &BOT_EFFORT_OPTIONS,
         _ => &NO_EFFORT_OPTIONS,
     }
 }

@@ -14,7 +14,13 @@ pub fn encode(value: &Value) -> io::Result<String> {
 }
 
 pub fn parse(text: Option<&str>) -> io::Result<Value> {
-    let value: Value = serde_json::from_str(text.unwrap_or("{}"))?;
+    let raw = text.unwrap_or("{}");
+    let value: Value = if let Ok(v) = serde_json::from_str(raw) {
+        v
+    } else {
+        let cleaned = crate::agent::hooks::strip_jsonc(raw);
+        serde_json::from_str(&cleaned)?
+    };
     if !value.is_object() {
         return Err(error("hook settings must be a JSON object"));
     }

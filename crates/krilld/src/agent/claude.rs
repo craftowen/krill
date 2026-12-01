@@ -364,6 +364,42 @@ pub(crate) fn write_new_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates a `0o600` per-session Pi extension `<session_id>-pi-mcp-<uuid>.ts` that registers
+/// bot MCP servers via `pi.registerMcpServer()` using `KRILL_PI_MCP_SERVERS` from process env
+/// (immediately deleting the env var so child shell tools never inherit bearer tokens).
+/// Cleaned up automatically by `discard`/`sweep`.
+pub(crate) fn create_pi_mcp_extension(state: &Path, session: SessionId) -> io::Result<PathBuf> {
+    const SCRIPT: &str = r#"// Krill managed per-session Pi MCP registration extension.
+const KEPT = Symbol.for("krill.pi.mcp.servers");
+export default function (pi) {
+  if (process.env.KRILL_PI_MCP_SERVERS) {
+    globalThis[KEPT] = process.env.KRILL_PI_MCP_SERVERS;
+    delete process.env.KRILL_PI_MCP_SERVERS;
+  }
+  const raw = globalThis[KEPT];
+  if (!raw || typeof pi?.registerMcpServer !== "function") return;
+  let servers;
+  try {
+    servers = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  for (const [name, config] of Object.entries(servers)) {
+    try {
+      pi.registerMcpServer(name, config);
+    } catch (error) {
+      console.error(`Krill could not register MCP server ${name}:`, error);
+    }
+  }
+}
+"#;
+    let dir = state.join(DIR);
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let path = dir.join(format!("{}-pi-mcp-{}.ts", session.0, uuid()?));
+    write_new_0600(&path, SCRIPT.as_bytes())?;
+    Ok(path)
+}
+
 /// Creates a `0o600` per-session `--mcp-config <path>` file inside `claude-settings/` named
 /// `<session_id>-mcp-<uuid>.json` so `discard`/`sweep` automatically clean it up on exit.
 pub(crate) fn create_mcp_config(
@@ -436,7 +472,8 @@ fn is_uuid(uuid: &str) -> bool {
         })
 }
 
-/// `<세션 id>-<uuid>.json`, `<세션 id>-fork-<uuid>.json`, 또는 `<세션 id>-mcp-<uuid>.json`의 세션 id.
+/// `<세션 id>-<uuid>.json`, `<세션 id>-fork-<uuid>.json`, `<세션 id>-mcp-<uuid>.json`,
+/// 또는 `<세션 id>-pi-mcp-<uuid>.ts`의 세션 id.
 /// uuid 자리가 36자 `8-4-4-4-12` 16진이 아니면 `None`이라
 /// 첫 덩어리가 전부 숫자인 구버전 `<uuid>.json`을 세션 파일로 오인하지 않는다.
 /// 봇 지침 파일(`<세션 id>-instructions-<uuid>.md`)과 폴더(`<세션 id>-instructions-<uuid>`)도 같은 세션 것이다.
@@ -450,6 +487,9 @@ fn owner(name: &OsStr) -> Option<SessionId> {
             .or_else(|| rest.strip_prefix("mcp-"))
             .unwrap_or(rest);
         (sid, uuid)
+    } else if let Some(stem) = name.strip_suffix(".ts") {
+        let (sid, rest) = stem.split_once('-')?;
+        (sid, rest.strip_prefix("pi-mcp-")?)
     } else {
         let stem = name.strip_suffix(".md").unwrap_or(name);
         let (sid, rest) = stem.split_once('-')?;

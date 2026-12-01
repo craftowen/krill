@@ -705,12 +705,23 @@ fn builtin_slash_commands(family: &str) -> Vec<(&'static str, &'static str)> {
                 ("goal", ctext::SLASH_GOAL_DESC.get()),
             ]);
         }
-        "opencode" => {
+        "opencode" | "opencode2" => {
             base.extend([
                 ("init", ctext::SLASH_INIT_AGENTS_DESC.get()),
                 ("undo", ctext::SLASH_UNDO_DESC.get()),
                 ("redo", ctext::SLASH_REDO_DESC.get()),
                 ("share", ctext::SLASH_SHARE_DESC.get()),
+            ]);
+        }
+        "pi" | "omp" => {
+            base.extend([
+                ("thinking", ctext::SLASH_THINKING_DESC.get()),
+                ("new", ctext::SLASH_NEW_DESC.get()),
+                ("tree", ctext::SLASH_TREE_DESC.get()),
+                ("fork", ctext::SLASH_FORK_DESC.get()),
+                ("session", ctext::SLASH_SESSION_DESC.get()),
+                ("settings", ctext::SLASH_SETTINGS_DESC.get()),
+                ("reload", ctext::SLASH_RELOAD_DESC.get()),
             ]);
         }
         _ => {
@@ -1017,6 +1028,12 @@ fn localized_remote_builtin_desc(slug: &str, raw_desc: &str) -> String {
         "share" => Some(ctext::SLASH_SHARE_DESC),
         "cost" => Some(ctext::SLASH_COST_DESC),
         "doctor" => Some(ctext::SLASH_DOCTOR_DESC),
+        "thinking" => Some(ctext::SLASH_THINKING_DESC),
+        "tree" => Some(ctext::SLASH_TREE_DESC),
+        "fork" => Some(ctext::SLASH_FORK_DESC),
+        "session" => Some(ctext::SLASH_SESSION_DESC),
+        "settings" => Some(ctext::SLASH_SETTINGS_DESC),
+        "reload" => Some(ctext::SLASH_RELOAD_DESC),
         "btw" => Some(ctext::SLASH_BTW_DESC),
         "side" => Some(ctext::SLASH_SIDE_DESC),
         _ => None,

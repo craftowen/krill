@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 mod agy;
 mod claude;
 mod native;
+mod opencode;
+mod pi;
 
 #[derive(Clone)]
 pub(super) struct PendingModelChange {
@@ -88,6 +90,8 @@ fn adapter(agent: &str) -> Option<&'static dyn Adapter> {
         "codex" => Some(&native::Codex),
         "claude" => Some(&claude::Claude),
         "agy" => Some(&agy::Agy),
+        "pi" => Some(&pi::Pi),
+        "opencode" | "opencode2" => Some(&opencode::OpenCode),
         _ => None,
     }
 }
@@ -194,6 +198,7 @@ fn is_queueable_wait_error(err: &io::Error) -> bool {
     trimmed.starts_with("Wait for ")
         || trimmed == "Terminal input is busy"
         || trimmed == "Antigravity models are still loading. Try again in a moment."
+        || trimmed == "Pi models are still loading. Try again in a moment."
 }
 
 fn queued_reply(resolved: &ResolvedSelection) -> Value {
@@ -480,7 +485,7 @@ impl Backend {
             let merged = self.enqueue_pending_model(id, context, &resolved, true);
             return Ok(queued_reply(&merged));
         }
-        let immediate = if context.agent == "claude" {
+        let immediate = if matches!(context.agent.as_str(), "claude" | "pi") {
             adapter.set_effort(&context, &live, effort)
         } else if let Some(ref model) = resolved.model {
             adapter.set_model(&context, &live, model, Some(effort))
@@ -514,10 +519,13 @@ impl Backend {
     }
 
     pub(super) fn prewarm_composer(&self, session: u64) {
-        if let Ok(context) = self.composer_context(session)
-            && context.agent == "agy"
-        {
-            agy::prewarm(&context);
+        if let Ok(context) = self.composer_context(session) {
+            match context.agent.as_str() {
+                "agy" => agy::prewarm(&context),
+                "pi" => pi::prewarm(&context),
+                "opencode" | "opencode2" => opencode::prewarm(&context),
+                _ => {}
+            }
         }
     }
 
@@ -658,7 +666,7 @@ fn run_pending_model_worker(
             dir,
             session: id,
         };
-        let outcome = if pending.context.agent == "claude" {
+        let outcome = if matches!(pending.context.agent.as_str(), "claude" | "pi") {
             if let Some(ref model) = pending.model {
                 match adapter.set_model(&pending.context, &live, model, None) {
                     Ok(_) => {
@@ -738,6 +746,14 @@ pub(crate) fn launch_models(home: &Path, agents: &Agents, agent: &str) -> BotAge
     if context.agent == "agy" {
         agy::Agy.settle(&context);
         return agy::launch_models(&context);
+    }
+    if context.agent == "pi" {
+        pi::Pi.settle(&context);
+        return pi::launch_models(&context);
+    }
+    if matches!(context.agent.as_str(), "opencode" | "opencode2") {
+        opencode::OpenCode.settle(&context);
+        return opencode::launch_models(&context);
     }
     let catalog = context.models();
     let models = catalog
@@ -826,20 +842,28 @@ fn validate_effort(catalog: &Value, model: &str, effort: Option<&str>) -> io::Re
 }
 
 fn provider(agent: &str, profile: Option<&Profile>) -> String {
+    let canon = canonical_id(agent);
+    if canon == "opencode2" {
+        return "opencode".to_owned();
+    }
     if matches!(
-        canonical_id(agent),
+        canon,
         "codex" | "claude" | "agy" | "cursor" | "opencode" | "pi"
     ) {
-        return canonical_id(agent).to_owned();
+        return canon.to_owned();
     }
     let program = profile.and_then(Profile::program).unwrap_or(agent);
-    canonical_id(
+    let resolved = canonical_id(
         Path::new(program)
             .file_stem()
             .and_then(|p| p.to_str())
             .unwrap_or(program),
-    )
-    .to_owned()
+    );
+    if resolved == "opencode2" {
+        "opencode".to_owned()
+    } else {
+        resolved.to_owned()
+    }
 }
 
 fn resolve(
@@ -921,7 +945,7 @@ fn valid_id(id: &str) -> bool {
         && id.len() <= 160
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/@".contains(c))
 }
 
 /// Read-only discovery results, deduplicated and bounded.
