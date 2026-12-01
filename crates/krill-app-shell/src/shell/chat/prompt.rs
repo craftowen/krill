@@ -116,8 +116,19 @@ impl Shell {
         }
         self.layout.host(origin.pane) == &origin.host
             && self.layout.session(origin.pane) == Some(origin.session)
-            && (!self.is_pane_chat_view(origin.pane, cx)
-                || !self.layout.visible().contains(&origin.pane))
+            && !self.is_pane_chat_view(origin.pane, cx)
+    }
+
+    /// True when the prompt's chat pane still exists on the same `(host, session)` in Chat view
+    /// but is currently hidden in a background tab (`CHAT-2`). Hidden tabs must NOT delete their
+    /// optimistic `PendingChatPrompt` via `confirm_pending_prompt`; they preserve it as `Queued`
+    /// so it reconciles cleanly when polling or re-entering the session.
+    pub(super) fn chat_prompt_pane_hidden(&self, origin: &Origin, cx: &gpui::App) -> bool {
+        self.layout.pane_exists(origin.pane)
+            && self.layout.host(origin.pane) == &origin.host
+            && self.layout.session(origin.pane) == Some(origin.session)
+            && self.is_pane_chat_view(origin.pane, cx)
+            && !self.layout.visible().contains(&origin.pane)
     }
 
     pub(super) fn chat_prompt_turn_started(
@@ -211,6 +222,7 @@ impl Shell {
         match finish.outcome {
             FinishOutcome::Confirmed => {
                 self.chat.prompt_failed.remove(finish.key);
+                self.chat.prompt_error_messages.remove(finish.key);
                 self.confirm_pending_prompt(finish.key, finish.pending_id);
                 cx.notify();
             }
@@ -295,6 +307,7 @@ impl Shell {
             return;
         };
         self.chat.prompt_failed.remove(&key);
+        self.chat.prompt_error_messages.remove(&key);
         let task_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
             // Queue acceptance can precede the actual Windows pipe write by an
@@ -409,6 +422,7 @@ impl Shell {
                 enum WatchStep {
                     Confirmed,
                     AgyQueued { send_immediately_hint: bool },
+                    Hidden,
                     Detached,
                     Failed,
                     Wait,
@@ -432,6 +446,9 @@ impl Shell {
                         }
                         if this.chat_prompt_view_detached(&origin, cx) {
                             return WatchStep::Detached;
+                        }
+                        if this.chat_prompt_pane_hidden(&origin, cx) {
+                            return WatchStep::Hidden;
                         }
                         if !this.chat_prompt_transport_current(&origin) {
                             return WatchStep::Failed;
@@ -473,6 +490,13 @@ impl Shell {
                                         cx,
                                     );
                                 }
+                                this.mark_pending_prompt_queued(&task_key, pending_id, cx);
+                            })
+                            .ok();
+                            return;
+                        }
+                        WatchStep::Hidden => {
+                            this.update(cx, |this, cx| {
                                 this.mark_pending_prompt_queued(&task_key, pending_id, cx);
                             })
                             .ok();
@@ -532,6 +556,127 @@ impl Shell {
                     cx,
                 );
             });
+        });
+        self.chat.prompt_tasks.insert(key, task);
+        cx.notify();
+    }
+
+    /// True when an error returned by `BotRpcRequest::SendBotChatPrompt` indicates an older
+    /// `krilld` that does not implement `SendBotChatPrompt` or `FEAT_BOTS`, so the desktop
+    /// client should gracefully fall back to the direct PTY bracketed-paste path (`DAEMON-2`).
+    pub(super) fn is_unsupported_bot_prompt_rpc(err: &str) -> bool {
+        if krill_bots_ui::bots::rpc::unsupported_version(err).is_some() {
+            return true;
+        }
+        let lower = err.to_ascii_lowercase();
+        lower == "bad request"
+            || lower.contains("bad request")
+            || lower.contains("unknown variant")
+            || lower.contains("unsupported bot rpc")
+            || lower.contains("unknown bot rpc")
+            || lower.contains("invalid bot rpc")
+            || lower.contains("invalid data")
+            || lower.contains("deserialize")
+            || lower.contains("unexpected end")
+    }
+
+    /// Delivers a bound bot chat prompt via `BotRpcRequest::SendBotChatPrompt` (`DAEMON-2` /
+    /// `CHAT-3`) so `krilld` awaits `preamble_gate`, acquires `delivery_lock`, submits via
+    /// `deliver_and_confirm_submit`, and tracks `owner_turn_pending` / `chat_log`.
+    pub(super) fn start_bot_chat_prompt_rpc(
+        &mut self,
+        bot_id: krill_proto::bots::BotId,
+        rpc: krill_bots_ui::bots::BotRpcCall,
+        dispatch: super::PendingDispatch,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = dispatch.key.clone();
+        let pane = dispatch.pane;
+        let session = dispatch.session;
+        let pending_id = dispatch.pending_id;
+        let prompt_text = dispatch.submitted_payload.clone();
+        let host_name: Option<String> = match &key.0 {
+            krill_app_core::hosts::HostId::Local => {
+                Some(krill_bots_ui::bots::rpc::local_host_label().to_owned())
+            }
+            krill_app_core::hosts::HostId::Remote(id) => {
+                let label = self.remote_host_name(id, cx);
+                (!label.trim().is_empty() && label != *id).then_some(label)
+            }
+        };
+        let win = window.map(Window::window_handle).or(self.window);
+        self.chat.prompt_failed.remove(&key);
+        self.chat.prompt_error_messages.remove(&key);
+        let task_key = key.clone();
+        let fallback_dispatch = dispatch;
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    krill_bots_ui::bots::rpc::call_checked_on(
+                        &rpc,
+                        &krill_proto::bots::BotRpcRequest::SendBotChatPrompt {
+                            bot_id,
+                            session_id: session,
+                            prompt: prompt_text,
+                        },
+                        host_name.as_deref(),
+                    )
+                })
+                .await;
+            match res {
+                Ok(krill_proto::bots::BotRpcResponse::Ok) => {
+                    // Daemon already completed `deliver_and_confirm_submit` synchronously.
+                    // Release `prompt_tasks` immediately and mark the optimistic bubble `Queued`
+                    // so follow-up messages are never blocked waiting for JSONL flush; the active
+                    // chat poller + immediate poll below will reconcile it into the transcript.
+                    this.update(cx, |this, cx| {
+                        this.mark_pending_prompt_queued(&task_key, pending_id, cx);
+                        this.poll_session_chat(pane, session, cx);
+                        this.refresh_bots_for_host(&task_key.0, true, cx);
+                    })
+                    .ok();
+                }
+                Err(err) if Self::is_unsupported_bot_prompt_rpc(&err) => {
+                    update_with_optional_window(&this, win, cx, |this, window, cx| {
+                        this.chat.prompt_tasks.remove(&task_key);
+                        this.dispatch_pending_chat_prompt_via_pty(fallback_dispatch, window, cx);
+                    });
+                }
+                Ok(_) => {
+                    update_with_optional_window(&this, win, cx, |this, window, cx| {
+                        this.chat.prompt_tasks.remove(&task_key);
+                        this.transition_pending_to_review_required(
+                            super::PendingReview {
+                                key: &task_key,
+                                pending_id,
+                                immediate_send_failure: true,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    update_with_optional_window(&this, win, cx, |this, window, cx| {
+                        this.chat.prompt_tasks.remove(&task_key);
+                        this.chat
+                            .prompt_error_messages
+                            .insert(task_key.clone(), err);
+                        this.transition_pending_to_review_required(
+                            super::PendingReview {
+                                key: &task_key,
+                                pending_id,
+                                immediate_send_failure: true,
+                            },
+                            window,
+                            cx,
+                        );
+                        this.refresh_bots_for_host(&task_key.0, true, cx);
+                    });
+                }
+            }
         });
         self.chat.prompt_tasks.insert(key, task);
         cx.notify();

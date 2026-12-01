@@ -318,8 +318,18 @@ impl Shell {
                 if let Some(err) = &ev.warning {
                     this.notice = Some(err.clone());
                 }
+                this.prepare_sidebar_for_bot(&ev.host, &ev.bot_id, cx);
+                if let Some(bot) = &ev.bot {
+                    this.insert_optimistic_bot(&ev.host, bot.as_ref());
+                }
                 this.refresh_bots_for_host(&ev.host, true, cx);
-                this.open_bot_home_on(&ev.host, ev.bot_id.clone(), ev.kickoff.clone(), cx);
+                this.open_bot_home_with_options_on(
+                    &ev.host,
+                    ev.bot_id.clone(),
+                    ev.kickoff.clone(),
+                    ev.as_draft,
+                    cx,
+                );
             },
         )
         .detach();

@@ -113,13 +113,19 @@ pub struct DraftInHomeChat {
 }
 
 /// A bot was just made (Import): close the Bots dialog and open its Home Chat, with `kickoff`
-/// as its first turn when there is one.
+/// as its first turn (or as an editable composer draft when `as_draft` is `true`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenBotHome {
     pub bot_id: BotId,
     pub kickoff: Option<String>,
     pub host: HostId,
     pub warning: Option<String>,
+    /// Newly created or imported [`BotConfig`] so the host shell can optimistically insert the
+    /// bot into `sidebar_bots` before async polling completes (`BOTS-2`).
+    pub bot: Option<Box<BotConfig>>,
+    /// When `true`, place `kickoff` in the composer as an editable draft rather than auto-sending
+    /// it as a kickoff turn (`BOTS-2`).
+    pub as_draft: bool,
 }
 
 /// Notify the host `Shell` when bots or their attention counts (`needs_you` + pending access) change.
