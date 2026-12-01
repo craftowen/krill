@@ -18,6 +18,7 @@
 
 // Automations design reference: Orca (MIT, Copyright (c) 2026 Lovecast Inc.).
 mod account_input;
+mod agent_link;
 mod chat;
 mod chrome_views;
 mod close;
@@ -8850,7 +8851,7 @@ impl Shell {
                         }
                         if this.selects(id, e.modifiers) {
                             this.select_begin(id, e.position, e.click_count, e.modifiers, cx);
-                        } else {
+                        } else if !this.defer_agent_link_click(id, e, cx) {
                             this.mouse_input(
                                 id,
                                 keys::tui::Mouse::Press(0),
@@ -8901,6 +8902,9 @@ impl Shell {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |this, e: &gpui::MouseUpEvent, window, cx| {
+                        if this.release_agent_link_click(id, e.position, e.modifiers, cx) {
+                            return;
+                        }
                         // 끌지 않은 맨 클릭이 링크 위면 대상 URL·복사·열기 팝오버를 띄운다(⌘ 없이도).
                         let clicked = !e.modifiers.modified()
                             && this.live.get(&id).is_some_and(|l| {
@@ -8963,6 +8967,9 @@ impl Shell {
                     MouseButton::Left,
                     cx.listener(move |this, e: &gpui::MouseUpEvent, window, cx| {
                         // 패인 밖의 release도 시작한 선택·TUI 마우스 끌기를 확정한다. 다른 패인에는 입력을 보내지 않는다.
+                        if this.release_agent_link_click(id, e.position, e.modifiers, cx) {
+                            return;
+                        }
                         if this.select_end(id, cx) {
                             if krill_app_core::settings::copy_on_select(cx) {
                                 this.copy(window, cx);
@@ -9017,6 +9024,9 @@ impl Shell {
                         return;
                     }
                     this.update_path_hover(id, e.position, keys::link_modifier(e.modifiers), cx);
+                    if this.agent_link_click_pending(id) {
+                        return;
+                    }
                     if e.pressed_button == Some(MouseButton::Left)
                         && this.live.get(&id).is_some_and(|l| l.selecting)
                     {

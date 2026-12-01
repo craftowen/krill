@@ -147,6 +147,9 @@ pub(super) struct Files {
     link_generation: u64,
     link_open_generation: u64,
     pub(super) hover: Option<(PaneId, Highlight)>,
+    /// Codex 밑줄 링크 클릭을 대상 판정이 끝날 때까지 보류한다(`agent_link`).
+    pub(super) agent_click: Option<super::agent_link::PendingClick>,
+    pub(super) agent_click_generation: u64,
     goto: Option<(PathBuf, u32, u32)>,
     /// 아티팩트 공유(`krill artifacts share`)가 진행 중인 칸.
     sharing: std::collections::HashSet<PaneId>,
@@ -231,6 +234,8 @@ impl Default for Files {
             link_generation: 0,
             link_open_generation: 0,
             hover: None,
+            agent_click: None,
+            agent_click_generation: 0,
             goto: None,
             sharing: std::collections::HashSet::new(),
             scratch_panes: Vec::new(),
