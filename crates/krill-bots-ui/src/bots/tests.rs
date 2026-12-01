@@ -4766,6 +4766,8 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         working: false,
         label: "Slack Thread".to_owned(),
         created_at_ms: 1_700_000_001_000,
+        kind: krill_proto::bots::BotSessionKind::External,
+        last_error: None,
     };
     let older_home_session = BotSessionSummary {
         session_id: SessionId(202),
@@ -4776,6 +4778,8 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         working: false,
         label: "Older Home Chat".to_owned(),
         created_at_ms: 1_700_000_002_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     };
     let newest_home_session = BotSessionSummary {
         session_id: SessionId(303),
@@ -4786,6 +4790,8 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         working: false,
         label: "Newest Home Chat".to_owned(),
         created_at_ms: 1_700_000_005_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     };
     let state = Arc::new(Mutex::new(MockState {
         bots: vec![bot.clone()],
