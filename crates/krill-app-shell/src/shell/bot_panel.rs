@@ -156,10 +156,7 @@ pub(super) struct HomeChrome {
 /// How a bot chat is named: Home Chat for the Home Chat (krilld lists it first), else its own
 /// label (krilld's default label is just the bot's name), else its thread, else Orca's "New chat".
 pub(super) fn chat_title(bot: &SidebarBot, s: &BotSessionSummary) -> SharedString {
-    if bot
-        .home_session()
-        .is_some_and(|h| h.session_id == s.session_id)
-    {
+    if super::bot_section::is_bot_home_session_record(bot, s.session_id) {
         return hm::CHAT_HOME_TITLE.get().into();
     }
     let label = s.label.trim();
@@ -1194,9 +1191,7 @@ impl Shell {
         let active = focused == Some((&bot.host, s.session_id));
         let session = s.session_id;
         let live = s.live;
-        let home = bot
-            .home_session()
-            .is_some_and(|h| h.session_id == s.session_id);
+        let home = super::bot_section::is_bot_home_session_record(bot, s.session_id);
         let id = SharedString::from(format!("bot-panel-chat-{}", s.session_id.0));
         let group: SharedString = format!("bot-chat-{}", s.session_id.0).into();
         let open_host = bot.host.clone();
@@ -1799,9 +1794,7 @@ impl Shell {
         }
         for s in visible_sessions {
             let title = chat_title(bot, s);
-            let is_home = bot
-                .home_session()
-                .is_some_and(|h| h.session_id == s.session_id);
+            let is_home = super::bot_section::is_bot_home_session_record(bot, s.session_id);
             let session = s.session_id;
             let state = self
                 .sidebar

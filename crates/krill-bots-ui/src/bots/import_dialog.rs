@@ -583,10 +583,12 @@ impl View {
                     self.selected_bot_id = Some(existing.id.clone());
                 }
                 cx.emit(OpenBotHome {
-                    bot_id: existing.id,
+                    bot_id: existing.id.clone(),
                     kickoff: Some(draft),
                     host,
                     warning: None,
+                    bot: Some(Box::new(existing)),
+                    as_draft: true,
                 });
                 cx.notify();
                 return;
@@ -746,7 +748,7 @@ impl View {
                     Ok((bot, kickoff, warning)) => {
                         let id = bot.id.clone();
                         if host == this.host {
-                            this.upsert_bot_config(bot);
+                            this.upsert_bot_config(bot.clone());
                             this.emit_badge(cx);
                             this.selected_bot_id = Some(id.clone());
                         }
@@ -759,6 +761,8 @@ impl View {
                             kickoff,
                             host,
                             warning,
+                            bot: Some(Box::new(bot)),
+                            as_draft: false,
                         });
                     }
                     Err(err) => this.error = Some(SharedString::from(err)),
@@ -2065,5 +2069,131 @@ mod tests {
         );
 
         cx.update(|cx| crate::i18n::set_language(orig_lang, cx));
+    }
+
+    /// BOTS-2: Updating an already-imported bot from the import dialog emits `OpenBotHome` with
+    /// `bot: Some(...)` and `as_draft: true`, while creating a new imported bot emits `bot: Some`
+    /// and `as_draft: false`.
+    #[gpui::test]
+    fn bots2_import_dialog_emits_open_bot_home_with_bot_config_and_draft_flag(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        let existing = BotConfig::new(
+            BotId::new("existing-bot").unwrap(),
+            "Existing",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let created = BotConfig::new(
+            BotId::new("imported-bot").unwrap(),
+            "Imported",
+            "claude",
+            1_700_000_000_001,
+        )
+        .unwrap();
+        let candidate = ExternalBotCandidate {
+            app: ExternalBotSourceApp::Hermes,
+            agent: "default".to_owned(),
+            name: "Imported".to_owned(),
+            path: "/fake/hermes-src".to_owned(),
+            soul_preview: None,
+        };
+        let imported_src = (candidate.path.clone(), existing.id.clone());
+
+        let candidate_for_rpc = candidate.clone();
+        let existing_for_rpc = existing.clone();
+        let created_for_rpc = created.clone();
+        let imported_src_for_rpc = imported_src.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![existing_for_rpc.clone()])),
+            BotRpcRequest::ImportExternalBots { .. } => Ok(BotRpcResponse::ImportedExternalBots {
+                candidates: vec![candidate_for_rpc.clone()],
+                imported: vec![created_for_rpc.clone()],
+            }),
+            BotRpcRequest::ListImportedSources => Ok(BotRpcResponse::ImportedSources(vec![
+                imported_src_for_rpc.clone(),
+            ])),
+            BotRpcRequest::CreateBotV2(_) | BotRpcRequest::ImportExternalBotCopy { .. } => {
+                Ok(BotRpcResponse::Bot(Box::new(created_for_rpc.clone())))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let events: Arc<Mutex<Vec<OpenBotHome>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sub = Arc::clone(&events);
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            let mut v = View::with_rpc(rpc.clone(), None, cx);
+            v.bots = vec![existing.clone()];
+            v.screen = super::super::Screen::Import;
+            v.import_dialog.runs_on = Some(BotAgentSetup::from_hosts(
+                vec![HostChoice {
+                    id: HostId::Local,
+                    label: "Local".into(),
+                    rpc: rpc.clone(),
+                }],
+                View::import_runs_on_mut,
+                cx,
+            ));
+            v
+        });
+        vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &OpenBotHome, _| {
+                events_sub.lock().unwrap().push(ev.clone());
+            })
+            .detach();
+        });
+        vcx.simulate_resize(gpui::size(px(900.), px(780.)));
+        vcx.run_until_parked();
+
+        // 1. Blank name with `imported_before` updates existing bot with `as_draft: true`.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.import_dialog.host_bots = vec![existing.clone()];
+                v.import_dialog.imported_sources = vec![imported_src.clone()];
+                v.import_dialog.candidates = vec![candidate.clone()];
+                v.import_dialog.picked = Some(pick_key(&candidate));
+                v.import_dialog.typed = None;
+                v.submit_import_or_update(cx);
+            });
+        });
+        vcx.run_until_parked();
+        {
+            let got = events.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].bot_id, existing.id);
+            assert!(got[0].as_draft, "existing bot update must stage as_draft");
+            assert_eq!(
+                got[0].bot.as_ref().map(|b| b.id.clone()),
+                Some(existing.id.clone())
+            );
+            assert!(got[0].kickoff.is_some());
+        }
+
+        // 2. Non-empty name creates a new imported bot with `bot: Some` and `as_draft: false`.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.screen = super::super::Screen::Import;
+                v.import_dialog.typed = Some("Imported".to_owned());
+                v.submit_import_or_update(cx);
+            });
+        });
+        vcx.run_until_parked();
+        {
+            let got = events.lock().unwrap();
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[1].bot_id, created.id);
+            assert!(!got[1].as_draft, "new imported bot keeps kickoff execution");
+            assert_eq!(
+                got[1].bot.as_ref().map(|b| b.id.clone()),
+                Some(created.id.clone())
+            );
+        }
     }
 }

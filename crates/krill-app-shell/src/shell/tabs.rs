@@ -305,7 +305,9 @@ impl Shell {
                 let is_bot_home = self.is_bot_home_pane(pane);
                 let unclosable = self.role == WindowRole::Floating || tab.pinned || is_bot_home;
                 let display_label = if is_bot_home {
-                    "Home".to_owned()
+                    krill_app_core::i18n::catalog::bots::BP_HOME
+                        .get()
+                        .to_owned()
                 } else {
                     label.clone()
                 };
@@ -1068,7 +1070,7 @@ impl Shell {
         self.bot_for_pane(pane).is_some_and(|bot| {
             self.layout
                 .session(pane)
-                .is_some_and(|sid| bot.home_session().is_some_and(|h| h.session_id == sid))
+                .is_some_and(|sid| super::bot_section::is_bot_home_session_record(bot, sid))
         })
     }
 
@@ -1240,8 +1242,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// OWE-870: 탭 표시 이름. 사용자 지정 제목이 있으면 그걸, 없으면 자동 제목을 쓴다.
+    /// OWE-870: 탭 표시 이름. 봇 홈 탭은 지역화된 홈 이름을, 사용자 지정 제목이 있으면 그걸, 없으면 자동 제목을 쓴다.
     pub(super) fn tab_display_label(&self, index: usize, cx: &App) -> String {
+        if self.is_bot_home_tab(index) {
+            return krill_app_core::i18n::catalog::bots::BP_HOME
+                .get()
+                .to_owned();
+        }
         if let Some(custom) = self.layout.tab_title(index) {
             return custom.to_owned();
         }
@@ -1620,10 +1627,11 @@ impl Shell {
             pos.y - ui::SPACE_2
         };
 
-        // Pin plus color swatches are always enabled. Other actual builders add
-        // themselves below; navigation never needs to visit a global tab stop.
+        // Color swatches are always enabled; Pin is disabled for Bot Home tabs (`CHAT-15`).
+        // Other actual builders add themselves below; navigation never needs a global tab stop.
+        let pin_enabled = !is_bot_home;
         let item_count = std::rc::Rc::new(std::cell::Cell::new(
-            2 + krill_app_core::layout::TabColor::ALL.len(),
+            usize::from(pin_enabled) + 1 + krill_app_core::layout::TabColor::ALL.len(),
         ));
         let key_item_count = item_count.clone();
         let menu_item =
@@ -1922,6 +1930,7 @@ impl Shell {
                     .id("tab-menu-pin")
                     .role(gpui::Role::MenuItem)
                     .tab_index(0)
+                    .tab_stop(pin_enabled)
                     .focus_visible(|d| d.border_1().border_color(p.ring))
                     .debug_selector(|| "tab-menu-pin".into())
                     .px_2()
@@ -1930,18 +1939,32 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.accent).text_color(p.accent_foreground))
-                    .child(ui::icons::svg_box(pin_svg, 13., p.popover_foreground))
-                    .child(pin_label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let Some(index) = this.take_tab_menu_target(cx) else {
-                            return;
-                        };
-                        this.change(true, cx, |l| {
-                            l.toggle_pin_tab(index);
-                        });
-                    })),
+                    .when(pin_enabled, |d| {
+                        d.cursor_pointer()
+                            .text_color(p.popover_foreground)
+                            .hover(|d| d.bg(p.accent).text_color(p.accent_foreground))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(index) = this.take_tab_menu_target(cx) else {
+                                    return;
+                                };
+                                this.change(true, cx, |l| {
+                                    l.toggle_pin_tab(index);
+                                });
+                            }))
+                    })
+                    .when(!pin_enabled, |d| {
+                        d.text_color(p.muted_foreground).opacity(0.5)
+                    })
+                    .child(ui::icons::svg_box(
+                        pin_svg,
+                        13.,
+                        if pin_enabled {
+                            p.popover_foreground
+                        } else {
+                            p.muted_foreground
+                        },
+                    ))
+                    .child(pin_label),
             )
             .child(div().my_1().h(px(1.)).w_full().bg(p.border))
             // OWE-870: 탭 이름 변경(더블클릭과 같은 대화상자). 봇 홈 탭은 이름이 고정되어 비활성화한다.

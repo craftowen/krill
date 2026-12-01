@@ -300,11 +300,7 @@ impl Shell {
             let more_host = host.clone();
             let more = (remaining > 0).then(|| {
                 link(
-                    if host.is_local() {
-                        format!("bot-chat-more-{}", chat.session.0)
-                    } else {
-                        format!("bot-chat-more-{}-{}", host.as_key(), chat.session.0)
-                    },
+                    format!("sb-bot-chat-show-more-{}-{}", host.as_key(), chat.session.0),
                     format!("bot-chat-more-{}", chat.session.0),
                     text::SB_SHOW_MORE.format(&[("n", &remaining.min(STEP).to_string())]),
                     p,
@@ -540,7 +536,8 @@ impl Shell {
             })
     }
 
-    /// Orca "Delete chat": closes any open tabs, hides the chat optimistically, and ends its session.
+    /// Orca "Delete chat": closes any open panes/tabs, hides the row optimistically, and stops the
+    /// bot session via the shared `delete_bot_chat_on` path (`CHAT-10`).
     pub(super) fn stop_bot_chat_on(
         &mut self,
         host: &krill_app_core::hosts::HostId,
