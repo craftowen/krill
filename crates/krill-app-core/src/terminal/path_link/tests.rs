@@ -720,3 +720,48 @@ fn sanitize_external_url_percent_encodes_non_ascii_mailto_and_ide_uris() {
         "vscode://file/Users/owen/%EB%AC%B8%EC%84%9C/%7Ba%7D.rs"
     );
 }
+
+#[test]
+fn remote_probe_cache_isolates_entries_by_host_id() {
+    let mut cache = Cache::default();
+    let cwd = Path::new("/workspace");
+    let query = PathBuf::from("src/main.rs");
+    cache.remote_probes.insert(
+        (
+            krill_hosts::HostId::Remote("host-a".into()),
+            Some(cwd.to_path_buf()),
+            "src/main.rs".to_owned(),
+        ),
+        Some(PathBuf::from("/workspace/src/main.rs")),
+    );
+
+    let target_a = krill_hosts::HostTarget::remote("host-a", PathBuf::from("/nonexistent/a.sock"));
+    let target_b = krill_hosts::HostTarget::remote("host-b", PathBuf::from("/nonexistent/b.sock"));
+
+    let resolved_a = cache.probe_remote(&target_a, Some(cwd), std::slice::from_ref(&query));
+    assert_eq!(
+        resolved_a.get("src/main.rs"),
+        Some(&PathBuf::from("/workspace/src/main.rs"))
+    );
+
+    // Different remote host with the same cwd and path must not inherit host-a's cached hit.
+    let resolved_b = cache.probe_remote(&target_b, Some(cwd), std::slice::from_ref(&query));
+    assert!(
+        resolved_b.is_empty(),
+        "host-b must not reuse host-a probe cache: {resolved_b:?}"
+    );
+}
+
+#[test]
+fn bounded_candidates_preserves_punctuation_trimmed_path_under_tight_cap() {
+    let cells = row("alpha beta gamma src/main.rs.");
+    // Pointer on `src/main.rs.` with tight cap = 2 must still retain the trimmed `src/main.rs` candidate.
+    let cands = bounded_candidates(&cells, 20, 2, None);
+    assert_eq!(cands.len(), 2);
+    assert!(
+        cands
+            .iter()
+            .any(|c| c.chars.iter().collect::<String>() == "src/main.rs"),
+        "expected punctuation-trimmed candidate in {cands:?}"
+    );
+}

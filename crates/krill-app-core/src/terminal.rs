@@ -362,7 +362,7 @@ pub fn link_target<'a>(
     {
         return None;
     }
-    if krill_proto::screen::url::strip_url_scheme(uri).is_some() {
+    if krill_proto::screen::url::url_scheme_prefix_len_ascii_ci(uri) > 0 {
         let valid = gpui::http_client::Url::parse(uri).is_ok_and(|u| {
             matches!(u.scheme(), "http" | "https" | "cursor" | "vscode")
                 && u.host_str()
@@ -370,7 +370,15 @@ pub fn link_target<'a>(
         });
         return valid.then_some(uri);
     }
-    uri.starts_with("mailto:").then_some(uri)
+    if uri
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
+    {
+        let valid = gpui::http_client::Url::parse(uri)
+            .is_ok_and(|u| u.scheme() == "mailto" && !u.path().is_empty());
+        return valid.then_some(uri);
+    }
+    None
 }
 
 /// 로컬 파일 링크는 실행하지 않고 Finder에서 위치만 표시한다.
@@ -381,12 +389,18 @@ pub fn file_link_target(
 ) -> Option<std::path::PathBuf> {
     let (column, line) = cell_at(painted, screen, position)?;
     let uri = screen.link_at(line, column)?;
-    if !uri.starts_with("file://") {
+    if !uri
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
         return None;
     }
     let url = gpui::http_client::Url::parse(uri).ok()?;
     // Windows converts remote file:// hosts to UNC paths; reveal only local files.
-    if url.host_str().is_some_and(|host| host != "localhost") {
+    if url
+        .host_str()
+        .is_some_and(|host| !host.is_empty() && !host.eq_ignore_ascii_case("localhost"))
+    {
         return None;
     }
     let path = url.to_file_path().ok()?;
@@ -473,9 +487,23 @@ impl Preedit {
         }
         let max_scroll = self.columns.saturating_sub(avail);
         let focus = self.caret_offset();
-        focus
+        let scroll = focus
             .saturating_sub(avail.saturating_sub(1))
-            .min(max_scroll)
+            .min(max_scroll);
+        // Align to a cell-group boundary so narrow panes never split a 2-column CJK
+        // character, leaving a dead blank leading column or dropping the visible char.
+        for (start, _, group_cols) in self.groups() {
+            let end = start.saturating_add(group_cols);
+            if start < scroll && scroll < end {
+                let keep_clause = self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|sel| sel.start < sel.end && sel.start < end)
+                    && focus <= start.saturating_add(avail);
+                return if keep_clause { start } else { end };
+            }
+        }
+        scroll
     }
 
     /// 한 셀에 그릴 묶음들: (칸 오프셋, 묶음 글자, 묶음 칸 수). 폭 0 문자는 앞 글자와 같은 칸이다.
@@ -844,13 +872,20 @@ impl Element for TerminalElement {
         // OWE-615 원인 1·3: 확정 에코 대기 글자와 조합 중 글자를 확정 셀과 같은 폭으로 그린다.
         // `pending`은 밑줄 없이(확정된 글자), `preedit`는 밑줄 장식으로. 커서는 마지막 글자 끝에.
         if self.pending.is_some() || self.preedit.is_some() {
+            let screen_cols = usize::from(self.screen.cols);
+            let screen_lines = usize::from(self.screen.lines);
+            if screen_cols == 0 || screen_lines == 0 {
+                return;
+            }
             let ime_font_cfg = TerminalFontConfig {
                 ligatures: false,
                 ..font_cfg
             };
             let paint_run = |run: &Preedit, underline: bool, window: &mut Window| {
+                if run.origin.line >= screen_lines || run.origin.column >= screen_cols {
+                    return;
+                }
                 let cols = |v: usize| cell.width * f32::from(u16::try_from(v).unwrap_or(u16::MAX));
-                let screen_cols = usize::from(self.screen.cols);
                 let scroll = run.visible_scroll_columns(screen_cols);
                 let visible_cols = run
                     .columns
@@ -943,9 +978,11 @@ impl Element for TerminalElement {
                 paint_run(p, true, window);
             }
             // 조합 중이면 활성 문절/편집 커서 위치에, 확정 대기면 끝 위치에 그리드와 같은 모양 커서.
-            let screen_cols = usize::from(self.screen.cols);
             let (caret_column, caret_line) = match (&self.preedit, &self.pending) {
                 (Some(p), _) | (None, Some(p)) => {
+                    if p.origin.line >= screen_lines || p.origin.column >= screen_cols {
+                        return;
+                    }
                     let scroll = p.visible_scroll_columns(screen_cols);
                     let rel = p.caret_offset().saturating_sub(scroll);
                     (
