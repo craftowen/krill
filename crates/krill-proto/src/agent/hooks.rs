@@ -21,7 +21,7 @@ impl Agent {
     pub fn parse(id: &str) -> Option<Self> {
         match id {
             "codex" => Some(Self::Codex),
-            "opencode" => Some(Self::OpenCode),
+            "opencode" | "opencode2" => Some(Self::OpenCode),
             "cursor" => Some(Self::Cursor),
             "pi" => Some(Self::Pi),
             "agy" | "antigravity" => Some(Self::Agy),
@@ -217,36 +217,683 @@ pub fn codex_args(command: &str) -> Vec<String> {
         .collect()
 }
 
-/// Dependency-free Bun plugin. Outside a Krill pane it registers no callbacks and spawns nothing.
+/// Version marker present in `OpenCode` v1+v2 dual server/TUI plugins.
+pub const OPENCODE_HOOK_MARKER: &str = "krill-opencode-hook-v2";
+
+/// Version marker present in non-blocking, lifecycle-complete Pi extensions.
+pub const PI_EXTENSION_MARKER: &str = "krill-pi-ext-v2";
+
+fn opencode_plugin_body(exe_json: &str, tui_only: bool) -> String {
+    let tui_only_flag = if tui_only { "true" } else { "false" };
+    let exports = if tui_only {
+        r#"export default {
+  id: "krill-opencode-status",
+  setup: setupOpenCode2,
+};"#
+    } else {
+        r#"export const KrillHook = async () => {
+  if (!process.env.MK_PANE_ID) return {};
+  return {
+    event: async ({ event }) => {
+      if (!process.env.MK_PANE_ID || !event) return;
+      const name = mapV1Event(event);
+      if (!name) return;
+      enqueue({
+        hook_event_name: name,
+        session_id: event.properties?.sessionID ?? event.properties?.info?.id,
+      });
+    },
+  };
+};
+
+export default {
+  id: "krill-opencode-status",
+  server: KrillHook,
+  setup: setupOpenCode2,
+};"#
+    };
+    format!(
+        r#"// Krill managed hook (MK-048) [{OPENCODE_HOOK_MARKER}].
+import {{ spawn }} from "node:child_process";
+import {{ existsSync }} from "node:fs";
+import {{ dirname, join }} from "node:path";
+import {{ fileURLToPath }} from "node:url";
+
+const EXE = {exe_json};
+const TUI_ONLY = {tui_only_flag};
+const PERMISSION_SETTLE_MS = 500;
+
+let inFlight = false;
+let queued = null;
+
+function flushQueue() {{
+  if (inFlight || !queued) return;
+  const payload = queued;
+  queued = null;
+  inFlight = true;
+  let settled = false;
+  let timer = null;
+  const done = () => {{
+    if (settled) return;
+    settled = true;
+    if (timer) {{
+      clearTimeout(timer);
+      timer = null;
+    }}
+    inFlight = false;
+    flushQueue();
+  }};
+  try {{
+    if (typeof Bun !== "undefined" && typeof Bun.spawn === "function") {{
+      const proc = Bun.spawn([EXE, "hook", "opencode"], {{
+        stdin: new TextEncoder().encode(JSON.stringify(payload)),
+        stdout: "ignore",
+        stderr: "ignore",
+      }});
+      timer = setTimeout(() => {{
+        try {{
+          proc?.kill?.();
+        }} catch {{}}
+        done();
+      }}, 1500);
+      timer?.unref?.();
+      Promise.resolve(proc?.exited).then(done, done);
+      return;
+    }}
+    const child = spawn(EXE, ["hook", "opencode"], {{
+      stdio: ["pipe", "ignore", "ignore"],
+      timeout: 1500,
+      killSignal: "SIGKILL",
+      windowsHide: true,
+    }});
+    child.on("error", done);
+    child.on("close", done);
+    child.stdin.on("error", () => {{}});
+    child.stdin.end(JSON.stringify(payload));
+    child.unref?.();
+  }} catch {{
+    done();
+  }}
+}}
+
+function enqueue(payload) {{
+  if (!process.env.MK_PANE_ID) return;
+  const clean = {{ hook_event_name: payload.hook_event_name }};
+  if (typeof payload.session_id === "string" && payload.session_id) {{
+    clean.session_id = payload.session_id;
+  }}
+  if (typeof payload.prompt === "string" && payload.prompt) {{
+    clean.prompt = payload.prompt;
+  }}
+  if (typeof payload.terminationReason === "string" && payload.terminationReason) {{
+    clean.terminationReason = payload.terminationReason;
+  }}
+  if (typeof payload.error === "string" && payload.error) {{
+    clean.error = payload.error;
+  }}
+  queued = clean;
+  flushQueue();
+}}
+
+function mapV1Event(event) {{
+  const names = {{
+    "session.created": "SessionStart",
+    "session.idle": "Stop",
+    "session.deleted": "SessionEnd",
+    "permission.asked": "PermissionRequest",
+    "permission.updated": "PermissionRequest",
+    "permission.replied": "PostToolUse",
+    "question.asked": "AskUserQuestion",
+    "question.replied": "PostToolUse",
+    "question.rejected": "PostToolUse",
+  }};
+  if (event.type === "session.status" && event.properties?.status?.type === "busy") {{
+    return "UserPromptSubmit";
+  }}
+  if (event.type === "session.status" && event.properties?.status?.type === "idle") {{
+    return "Stop";
+  }}
+  return names[event.type];
+}}
+
+function hasSiblingTuiPlugin() {{
+  try {{
+    const here = dirname(fileURLToPath(import.meta.url));
+    return existsSync(join(here, "krill-tui", "tui.js"));
+  }} catch {{
+    return false;
+  }}
+}}
+
+function extractError(details) {{
+  const err = details?.error ?? details?.properties?.error;
+  if (typeof err === "string" && err.trim()) return err.trim();
+  if (err && typeof err.message === "string" && err.message.trim()) return err.message.trim();
+  if (typeof details?.message === "string" && details.message.trim()) return details.message.trim();
+  return undefined;
+}}
+
+function setupOpenCode2(ctx) {{
+  if (!process.env.MK_PANE_ID) return {{}};
+  const isTui =
+    typeof ctx?.ui?.router?.current === "function" &&
+    typeof ctx?.data?.listen === "function";
+  if (isTui) {{
+    return setupTui(ctx);
+  }}
+  if (TUI_ONLY) return {{}};
+  if ((process.argv.includes("serve") || process.argv.includes("service")) && hasSiblingTuiPlugin()) {{
+    return {{}};
+  }}
+  if (typeof ctx?.event?.subscribe === "function") {{
+    return setupServer(ctx);
+  }}
+  return {{}};
+}}
+
+function setupTui(ctx) {{
+  let permTimer = null;
+  let lastSessionId = null;
+
+  const currentRouteSid = () => {{
+    try {{
+      const route = ctx.ui.router.current();
+      if (route?.type === "session" && typeof route.sessionID === "string" && route.sessionID) {{
+        lastSessionId = route.sessionID;
+        return route.sessionID;
+      }}
+    }} catch {{}}
+    return lastSessionId;
+  }};
+
+  const rootOf = (sid) => {{
+    if (!sid) return null;
+    try {{
+      const root = ctx.data?.session?.root?.(sid);
+      if (typeof root === "string" && root) return root;
+    }} catch {{}}
+    return sid;
+  }};
+
+  const isRelevant = (sid) => {{
+    const active = currentRouteSid();
+    if (!active || !sid) return true;
+    return sid === active || rootOf(sid) === rootOf(active);
+  }};
+
+  const hasPendingPrompt = (sid) => {{
+    if (!sid) return false;
+    try {{
+      const perms = ctx.data?.session?.permission?.list?.(sid);
+      if (Array.isArray(perms) && perms.length > 0) return true;
+      const forms = ctx.data?.session?.form?.list?.(sid);
+      if (Array.isArray(forms) && forms.length > 0) return true;
+    }} catch {{}}
+    return false;
+  }};
+
+  const isFamilyBusy = (sid) => {{
+    if (!sid) return false;
+    try {{
+      const ids = ctx.data?.session?.family?.(sid);
+      const list = Array.isArray(ids) && ids.length > 0 ? ids : [sid];
+      for (const id of list) {{
+        const st = ctx.data?.session?.status?.(id);
+        if (st?.type === "busy" || st?.type === "retry") return true;
+      }}
+    }} catch {{}}
+    return false;
+  }};
+
+  const clearPermTimer = () => {{
+    if (permTimer !== null) {{
+      clearTimeout(permTimer);
+      permTimer = null;
+    }}
+  }};
+
+  const emitStopOrBusy = (sid, failedDetails, interrupted) => {{
+    clearPermTimer();
+    if (hasPendingPrompt(sid)) {{
+      enqueue({{ hook_event_name: "PermissionRequest", session_id: sid }});
+      return;
+    }}
+    if (isFamilyBusy(sid)) return;
+    if (interrupted) {{
+      enqueue({{ hook_event_name: "Interrupt", session_id: sid }});
+      return;
+    }}
+    const error = failedDetails ? extractError(failedDetails) : undefined;
+    enqueue({{
+      hook_event_name: "Stop",
+      session_id: sid,
+      ...(failedDetails ? {{ terminationReason: "ERROR", error: error ?? "Turn failed" }} : {{}}),
+    }});
+  }};
+
+  const unsub = ctx.data.listen((ev) => {{
+    try {{
+      const details = ev?.details ?? ev;
+      const type = details?.type;
+      if (!type) return;
+      const rawSid =
+        details.sessionID ??
+        details.session_id ??
+        details.info?.id ??
+        details.item?.sessionID ??
+        details.properties?.sessionID ??
+        details.properties?.info?.id;
+      const sid = rawSid ?? currentRouteSid();
+      if (type === "server.connected") {{
+        enqueue({{ hook_event_name: "SessionStart", session_id: currentRouteSid() }});
+        return;
+      }}
+      if (type === "session.created") {{
+        const isChild = Boolean(details.info?.parentID ?? details.parentID);
+        if (!isChild) {{
+          if (sid) lastSessionId = sid;
+          enqueue({{ hook_event_name: "SessionStart", session_id: sid }});
+        }}
+        return;
+      }}
+      if (type === "session.deleted") {{
+        if (!sid || sid === currentRouteSid()) {{
+          clearPermTimer();
+          enqueue({{ hook_event_name: "SessionEnd", session_id: sid }});
+        }}
+        return;
+      }}
+      if (!isRelevant(sid)) return;
+      if (type === "session.inbox.enqueued") {{
+        clearPermTimer();
+        const prompt = details.item?.payload?.text;
+        enqueue({{
+          hook_event_name: "UserPromptSubmit",
+          session_id: sid,
+          ...(typeof prompt === "string" && prompt.trim() ? {{ prompt }} : {{}}),
+        }});
+        return;
+      }}
+      if (type === "session.execution.started") {{
+        clearPermTimer();
+        enqueue({{ hook_event_name: "UserPromptSubmit", session_id: sid }});
+        return;
+      }}
+      if (type === "session.execution.succeeded") {{
+        emitStopOrBusy(sid, null, false);
+        return;
+      }}
+      if (type === "session.execution.failed") {{
+        emitStopOrBusy(sid, details, false);
+        return;
+      }}
+      if (type === "session.execution.interrupted") {{
+        emitStopOrBusy(sid, null, true);
+        return;
+      }}
+      if (type === "session.status") {{
+        const st = details.status?.type ?? details.properties?.status?.type;
+        if (st === "busy" || st === "retry") {{
+          clearPermTimer();
+          enqueue({{ hook_event_name: "UserPromptSubmit", session_id: sid }});
+        }} else if (st === "idle") {{
+          emitStopOrBusy(sid, null, false);
+        }}
+        return;
+      }}
+      if (type === "session.idle") {{
+        emitStopOrBusy(sid, null, false);
+        return;
+      }}
+      if (
+        type === "permission.asked" ||
+        type === "permission.v2.asked" ||
+        type === "permission.updated"
+      ) {{
+        clearPermTimer();
+        permTimer = setTimeout(() => {{
+          permTimer = null;
+          const canCheck = typeof ctx.data?.session?.permission?.list === "function";
+          if (!canCheck || hasPendingPrompt(sid)) {{
+            enqueue({{ hook_event_name: "PermissionRequest", session_id: sid }});
+          }}
+        }}, PERMISSION_SETTLE_MS);
+        permTimer.unref?.();
+        return;
+      }}
+      if (type === "form.created" || type === "question.asked" || type === "question.v2.asked") {{
+        clearPermTimer();
+        enqueue({{ hook_event_name: "AskUserQuestion", session_id: sid }});
+        return;
+      }}
+      if (
+        type === "permission.replied" ||
+        type === "form.replied" ||
+        type === "form.cancelled" ||
+        type === "question.replied" ||
+        type === "question.rejected"
+      ) {{
+        clearPermTimer();
+        if (hasPendingPrompt(sid)) {{
+          enqueue({{ hook_event_name: "PermissionRequest", session_id: sid }});
+        }} else if (isFamilyBusy(sid)) {{
+          enqueue({{ hook_event_name: "PostToolUse", session_id: sid }});
+        }} else {{
+          enqueue({{ hook_event_name: "Stop", session_id: sid }});
+        }}
+      }}
+    }} catch {{}}
+  }});
+
+  enqueue({{ hook_event_name: "SessionStart", session_id: currentRouteSid() }});
+  return {{
+    dispose: () => {{
+      clearPermTimer();
+      try {{ unsub?.(); }} catch {{}}
+    }},
+  }};
+}}
+
+function setupServer(ctx) {{
+  let permTimer = null;
+  const clearPermTimer = () => {{
+    if (permTimer !== null) {{
+      clearTimeout(permTimer);
+      permTimer = null;
+    }}
+  }};
+
+  const unsub = ctx.event.subscribe((ev) => {{
+    try {{
+      const details = ev?.details ?? ev;
+      const type = details?.type;
+      if (!type) return;
+      const sid =
+        details.sessionID ??
+        details.session_id ??
+        details.info?.id ??
+        details.properties?.sessionID ??
+        details.properties?.info?.id;
+      if (type === "session.created") {{
+        if (!details.info?.parentID && !details.parentID) {{
+          enqueue({{ hook_event_name: "SessionStart", session_id: sid }});
+        }}
+        return;
+      }}
+      if (type === "session.deleted") {{
+        clearPermTimer();
+        enqueue({{ hook_event_name: "SessionEnd", session_id: sid }});
+        return;
+      }}
+      if (type === "session.execution.started") {{
+        clearPermTimer();
+        enqueue({{ hook_event_name: "UserPromptSubmit", session_id: sid }});
+        return;
+      }}
+      if (type === "session.execution.succeeded") {{
+        clearPermTimer();
+        enqueue({{ hook_event_name: "Stop", session_id: sid }});
+        return;
+      }}
+      if (type === "session.execution.failed") {{
+        clearPermTimer();
+        enqueue({{
+          hook_event_name: "Stop",
+          session_id: sid,
+          terminationReason: "ERROR",
+          error: extractError(details) ?? "Turn failed",
+        }});
+        return;
+      }}
+      if (type === "session.execution.interrupted") {{
+        clearPermTimer();
+        enqueue({{ hook_event_name: "Interrupt", session_id: sid }});
+        return;
+      }}
+      if (
+        type === "permission.asked" ||
+        type === "permission.v2.asked" ||
+        type === "permission.updated"
+      ) {{
+        clearPermTimer();
+        permTimer = setTimeout(() => {{
+          permTimer = null;
+          enqueue({{ hook_event_name: "PermissionRequest", session_id: sid }});
+        }}, PERMISSION_SETTLE_MS);
+        permTimer.unref?.();
+        return;
+      }}
+      if (type === "form.created" || type === "question.asked" || type === "question.v2.asked") {{
+        clearPermTimer();
+        enqueue({{ hook_event_name: "AskUserQuestion", session_id: sid }});
+        return;
+      }}
+      if (
+        type === "permission.replied" ||
+        type === "form.replied" ||
+        type === "form.cancelled" ||
+        type === "question.replied" ||
+        type === "question.rejected"
+      ) {{
+        clearPermTimer();
+        enqueue({{ hook_event_name: "PostToolUse", session_id: sid }});
+        return;
+      }}
+      const fallback = mapV1Event(details);
+      if (fallback) {{
+        clearPermTimer();
+        enqueue({{ hook_event_name: fallback, session_id: sid }});
+      }}
+    }} catch {{}}
+  }});
+
+  if (typeof ctx.session?.hook === "function") {{
+    try {{
+      ctx.session.hook("prompt", (input) => {{
+        try {{
+          const sid = input?.sessionID ?? input?.session_id;
+          const prompt = typeof input?.text === "string" ? input.text : undefined;
+          enqueue({{
+            hook_event_name: "UserPromptSubmit",
+            session_id: sid,
+            ...(prompt && prompt.trim() ? {{ prompt }} : {{}}),
+          }});
+        }} catch {{}}
+      }});
+    }} catch {{}}
+  }}
+
+  enqueue({{ hook_event_name: "SessionStart" }});
+  return {{
+    dispose: () => {{
+      clearPermTimer();
+      try {{ unsub?.(); }} catch {{}}
+    }},
+  }};
+}}
+
+{exports}
+"#
+    )
+}
+
+/// Dependency-free dual `OpenCode` v1 + v2 plugin (`plugins/krill.js`).
+/// Outside a Krill pane it registers no callbacks and spawns nothing.
 /// Errors are swallowed so a broken/missing krill never blocks the agent.
 pub fn opencode_plugin(exe: &Path) -> Option<String> {
     let exe = serde_json::Value::String(exe.to_str()?.to_owned()).to_string();
-    Some(format!(
-        r#"// Krill managed hook (MK-048).
-export const KrillHook = async () => {{
-  if (!process.env.MK_PANE_ID) return {{}};
-  return {{ event: async ({{ event }}) => {{
-    if (!process.env.MK_PANE_ID) return;
-    const names = {{ "session.created": "SessionStart", "session.idle": "Stop",
-      "session.deleted": "SessionEnd", "permission.asked": "PermissionRequest",
-      "permission.updated": "PermissionRequest", "permission.replied": "PostToolUse",
-      "question.asked": "PermissionRequest", "question.replied": "PostToolUse",
-      "question.rejected": "PostToolUse" }};
-    const name = event.type === "session.status" && event.properties?.status?.type === "busy"
-      ? "UserPromptSubmit" : names[event.type];
-    if (!name) return;
-    try {{
-      const child = Bun.spawn([{exe}, "hook", "opencode"], {{
-        stdin: new TextEncoder().encode(JSON.stringify({{ hook_event_name: name,
-          session_id: event.properties?.sessionID ?? event.properties?.info?.id }})),
-        stdout: "ignore", stderr: "ignore"
-      }});
-      await child.exited;
-    }} catch {{}}
-  }} }};
-}};
-"#
-    ))
+    Some(opencode_plugin_body(&exe, false))
+}
+
+/// `OpenCode` v2 TUI-only plugin (`plugins/krill-tui/tui.js`), registered in `tui.json`.
+/// Runs inside each pane's TUI process so per-pane `MK_PANE_ID` works even with `OpenCode`'s
+/// shared background service.
+pub fn opencode_tui_plugin(exe: &Path) -> Option<String> {
+    let exe = serde_json::Value::String(exe.to_str()?.to_owned()).to_string();
+    Some(opencode_plugin_body(&exe, true))
+}
+
+/// Convert an absolute filesystem path to a `file://` URL for `OpenCode` v2's `tui.json` `plugin` list.
+#[must_use]
+pub fn path_to_file_url(path: &Path) -> Option<String> {
+    let hex = |nibble: u8| match nibble & 0x0f {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        9 => '9',
+        10 => 'A',
+        11 => 'B',
+        12 => 'C',
+        13 => 'D',
+        14 => 'E',
+        _ => 'F',
+    };
+    let raw = path.to_str()?;
+    let normalized = raw.replace('\\', "/");
+    let stripped = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+    let mut encoded = String::with_capacity(stripped.len().saturating_add(16));
+    encoded.push_str("file://");
+    if !stripped.starts_with('/') {
+        encoded.push('/');
+    }
+    for (idx, b) in stripped.bytes().enumerate() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
+            || (b == b':'
+                && idx == 1
+                && stripped
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic));
+        if keep {
+            encoded.push(char::from(b));
+        } else {
+            encoded.push('%');
+            encoded.push(hex(b >> 4));
+            encoded.push(hex(b));
+        }
+    }
+    Some(encoded)
+}
+
+/// Strip `//` and `/* ... */` comments and trailing commas from JSONC so `serde_json` can parse
+/// `OpenCode`'s `tui.jsonc` / `opencode.jsonc` safely without altering string contents.
+#[must_use]
+pub fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if in_string {
+            no_comments.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            no_comments.push(b);
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
+            i = i.saturating_add(2);
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\n' {
+                    break;
+                }
+                i = i.saturating_add(1);
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
+            i = i.saturating_add(2);
+            while i < bytes.len() {
+                if bytes.get(i) == Some(&b'*') && bytes.get(i.saturating_add(1)) == Some(&b'/') {
+                    i = i.saturating_add(2);
+                    break;
+                }
+                if bytes.get(i) == Some(&b'\n') {
+                    no_comments.push(b'\n');
+                }
+                i = i.saturating_add(1);
+            }
+            continue;
+        }
+        no_comments.push(b);
+        i = i.saturating_add(1);
+    }
+    // Remove trailing commas before `}` or `]` outside strings.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    in_string = false;
+    escaped = false;
+    while let Some(&b) = no_comments.get(j) {
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            j = j.saturating_add(1);
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+            j = j.saturating_add(1);
+            continue;
+        }
+        if b == b',' {
+            let mut k = j.saturating_add(1);
+            while no_comments.get(k).is_some_and(u8::is_ascii_whitespace) {
+                k = k.saturating_add(1);
+            }
+            if matches!(no_comments.get(k), Some(b'}' | b']')) {
+                j = j.saturating_add(1);
+                continue;
+            }
+        }
+        out.push(b);
+        j = j.saturating_add(1);
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+/// Merge Krill's `file://` TUI plugin URL into `OpenCode` v2's `tui.json` / `tui.jsonc`.
+pub fn install_opencode_tui_json(before: Option<&str>, plugin_url: &str) -> io::Result<String> {
+    let cleaned = before.map(strip_jsonc);
+    let mut value = parse_hook_json(cleaned.as_deref())?;
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| merge_error("tui.json must be a JSON object"))?;
+    let plugins = root
+        .entry("plugin")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| merge_error("tui.json plugin field must be an array"))?;
+    let entry = serde_json::Value::String(plugin_url.to_owned());
+    if !plugins.contains(&entry) {
+        plugins.push(entry);
+    }
+    encode_hook_json(&value)
 }
 
 /// Pi discovers user extensions in `$PI_CODING_AGENT_DIR/extensions`.
@@ -259,34 +906,224 @@ pub fn pi_extension_path(root: &Path) -> std::path::PathBuf {
 pub fn pi_extension(exe: &Path) -> Option<String> {
     let exe = serde_json::Value::String(exe.to_str()?.to_owned()).to_string();
     Some(format!(
-        r#"// Krill managed Pi extension.
+        r#"// Krill managed Pi extension [{PI_EXTENSION_MARKER}].
 import {{ spawn }} from "node:child_process";
+
+const EXE = {exe};
+
 export default function (pi) {{
   if (!process.env.MK_PANE_ID) return;
-  const events = {{ session_start: "SessionStart", agent_start: "UserPromptSubmit",
-    agent_settled: "Stop", session_shutdown: "SessionEnd" }};
-  for (const [event, name] of Object.entries(events)) {{
-    pi.on(event, async (ev, ctx) => {{
-      if (!process.env.MK_PANE_ID) return;
+
+  let primaryManager = null;
+  let turnActive = false;
+  let settledSupported = false;
+  let idleTimer = null;
+  let lastTurnError = null;
+  let inFlight = false;
+  let queued = null;
+
+  const isPrimary = (ctx) => {{
+    const mgr = ctx?.sessionManager ?? null;
+    if (!mgr) return true;
+    if (!primaryManager) {{
+      primaryManager = mgr;
+      return true;
+    }}
+    return mgr === primaryManager;
+  }};
+
+  const clearIdleTimer = () => {{
+    if (idleTimer !== null) {{
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }}
+  }};
+
+  const buildPayload = (name, ctx, extra) => {{
+    const payload = {{ hook_event_name: name }};
+    try {{
+      const sid = ctx?.sessionManager?.getSessionId?.();
+      if (typeof sid === "string" && sid) payload.session_id = sid;
+      const file = ctx?.sessionManager?.getSessionFile?.();
+      if (typeof file === "string" && file) payload.transcript_path = file;
+    }} catch {{}}
+    if (extra) {{
+      for (const [k, v] of Object.entries(extra)) {{
+        if (v !== undefined && v !== null && v !== "") payload[k] = v;
+      }}
+    }}
+    return payload;
+  }};
+
+  const sendOnce = (payload, unrefChild) =>
+    new Promise((resolve) => {{
       try {{
-        const payload = {{ hook_event_name: name, session_id: ctx.sessionManager.getSessionId() }};
-        const file = ctx.sessionManager.getSessionFile?.();
-        if (file) payload.transcript_path = file;
-        if (event === "session_start" && ev?.reason) {{
-          payload.source = ev.reason === "new" ? "clear" : ev.reason;
-        }}
-        await new Promise((resolve) => {{
-          const child = spawn({exe}, ["hook", "pi"], {{
-            stdio: ["pipe", "ignore", "ignore"], timeout: 1000, killSignal: "SIGKILL", windowsHide: true
-          }});
-          child.on("error", () => resolve());
-          child.on("close", () => resolve());
-          child.stdin.on("error", () => {{}});
-          child.stdin.end(JSON.stringify(payload));
+        const child = spawn(EXE, ["hook", "pi"], {{
+          stdio: ["pipe", "ignore", "ignore"],
+          timeout: 1000,
+          killSignal: "SIGKILL",
+          windowsHide: true,
         }});
-      }} catch {{}}
+        child.on("error", () => resolve());
+        child.on("close", () => resolve());
+        child.stdin.on("error", () => {{}});
+        child.stdin.end(JSON.stringify(payload));
+        if (unrefChild) child.unref?.();
+      }} catch {{
+        resolve();
+      }}
     }});
+
+  const flush = () => {{
+    if (inFlight || !queued) return;
+    const next = queued;
+    queued = null;
+    inFlight = true;
+    void sendOnce(next, true).finally(() => {{
+      inFlight = false;
+      flush();
+    }});
+  }};
+
+  const enqueue = (payload) => {{
+    if (!process.env.MK_PANE_ID) return;
+    queued = payload;
+    flush();
+  }};
+
+  const extractLastError = (messages) => {{
+    if (!Array.isArray(messages)) return null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {{
+      const m = messages[i];
+      if (m && m.role === "assistant" && m.stopReason === "error") {{
+        const msg = typeof m.errorMessage === "string" && m.errorMessage.trim()
+          ? m.errorMessage.trim()
+          : "Turn failed";
+        return msg;
+      }}
+    }}
+    return null;
+  }};
+
+  pi.on("session_start", (ev, ctx) => {{
+    if (!process.env.MK_PANE_ID) return;
+    if (ev?.reason === "reload") return;
+    if (ctx?.sessionManager && (!primaryManager || ctx?.hasUI)) {{
+      primaryManager = ctx.sessionManager;
+    }}
+    if (!isPrimary(ctx)) return;
+    clearIdleTimer();
+    turnActive = false;
+    lastTurnError = null;
+    const source = ev?.reason === "new" ? "clear" : ev?.reason;
+    enqueue(buildPayload("SessionStart", ctx, source ? {{ source }} : undefined));
+  }});
+
+  for (const switchEvent of ["session_switch", "session_branch"]) {{
+    try {{
+      pi.on(switchEvent, (ev, ctx) => {{
+        if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+        clearIdleTimer();
+        turnActive = false;
+        lastTurnError = null;
+        const source = ev?.reason === "new" ? "clear" : "resume";
+        enqueue(buildPayload("SessionStart", ctx, {{ source }}));
+      }});
+    }} catch {{}}
   }}
+
+  pi.on("before_agent_start", (ev, ctx) => {{
+    if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+    clearIdleTimer();
+    turnActive = true;
+    lastTurnError = null;
+    const prompt = typeof ev?.prompt === "string" && ev.prompt.trim() ? ev.prompt : undefined;
+    enqueue(buildPayload("UserPromptSubmit", ctx, prompt ? {{ prompt }} : undefined));
+  }});
+
+  pi.on("agent_start", (_ev, ctx) => {{
+    if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+    clearIdleTimer();
+    turnActive = true;
+    enqueue(buildPayload("UserPromptSubmit", ctx));
+  }});
+
+  pi.on("tool_execution_start", (ev, ctx) => {{
+    if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+    if (ev?.parentToolCallId) return;
+    enqueue(buildPayload("PreToolUse", ctx, ev?.toolName ? {{ tool_name: ev.toolName }} : undefined));
+  }});
+
+  pi.on("tool_execution_end", (ev, ctx) => {{
+    if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+    if (ev?.parentToolCallId) return;
+    enqueue(buildPayload("PostToolUse", ctx, ev?.toolName ? {{ tool_name: ev.toolName }} : undefined));
+  }});
+
+  pi.on("ui_prompt_start", (ev, ctx) => {{
+    if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+    if (!turnActive && ctx?.isIdle?.()) return;
+    enqueue(buildPayload("PermissionRequest", ctx, ev?.title ? {{ title: ev.title }} : undefined));
+  }});
+
+  pi.on("ui_prompt_end", (_ev, ctx) => {{
+    if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+    if (!turnActive && ctx?.isIdle?.()) {{
+      enqueue(buildPayload("Stop", ctx));
+    }} else if (turnActive) {{
+      enqueue(buildPayload("PostToolUse", ctx));
+    }}
+  }});
+
+  pi.on("agent_settled", (ev, ctx) => {{
+    if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+    settledSupported = true;
+    clearIdleTimer();
+    turnActive = false;
+    const name = ev?.aborted ? "Interrupt" : "Stop";
+    const err = lastTurnError;
+    lastTurnError = null;
+    const extra = !ev?.aborted && err ? {{ terminationReason: "ERROR", error: err }} : undefined;
+    enqueue(buildPayload(name, ctx, extra));
+  }});
+
+  pi.on("agent_end", (ev, ctx) => {{
+    if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+    lastTurnError = extractLastError(ev?.messages);
+    if (settledSupported) return;
+    clearIdleTimer();
+    let attempts = 0;
+    const pollIdle = () => {{
+      idleTimer = null;
+      if (settledSupported || !turnActive) return;
+      let idle = true;
+      try {{
+        idle = Boolean(ctx?.isIdle?.() ?? true) && !Boolean(ctx?.hasPendingMessages?.());
+      }} catch {{}}
+      if (idle || attempts >= 20) {{
+        turnActive = false;
+        const err = lastTurnError;
+        lastTurnError = null;
+        const extra = err ? {{ terminationReason: "ERROR", error: err }} : undefined;
+        enqueue(buildPayload("Stop", ctx, extra));
+        return;
+      }}
+      attempts += 1;
+      idleTimer = setTimeout(pollIdle, 150);
+      idleTimer.unref?.();
+    }};
+    idleTimer = setTimeout(pollIdle, 150);
+    idleTimer.unref?.();
+  }});
+
+  pi.on("session_shutdown", async (ev, ctx) => {{
+    if (!process.env.MK_PANE_ID || !isPrimary(ctx)) return;
+    if (ev?.reason === "reload") return;
+    clearIdleTimer();
+    turnActive = false;
+    queued = null;
+    await sendOnce(buildPayload("SessionEnd", ctx), false);
+  }});
 }}
 "#
     ))
@@ -581,9 +1418,59 @@ mod tests {
         assert!(extension.contains("getSessionFile"));
         assert!(extension.contains("transcript_path"));
         assert!(extension.contains("/a path/'krill'"));
+        assert!(extension.contains(PI_EXTENSION_MARKER));
+        assert!(extension.contains("before_agent_start"));
+        assert!(extension.contains("tool_execution_start"));
+        assert!(extension.contains("ui_prompt_start"));
+        assert!(extension.contains("agent_end"));
         assert!(!extension.contains("shell: true"));
         assert!(!extension.contains("tool_call:"));
         assert!(install_agent_json(None, Agent::Pi, "krill").is_err());
+    }
+
+    #[test]
+    fn opencode_v2_dual_plugin_and_tui_json_merge_cleanly() {
+        assert_eq!(Agent::parse("opencode2"), Some(Agent::OpenCode));
+        let server = opencode_plugin(Path::new("/a path/'krill'")).unwrap();
+        let tui = opencode_tui_plugin(Path::new("/a path/'krill'")).unwrap();
+        assert!(server.contains(OPENCODE_HOOK_MARKER));
+        assert!(server.contains("export const KrillHook"));
+        assert!(server.contains("export default {"));
+        assert!(server.contains("server: KrillHook"));
+        assert!(server.contains("setup: setupOpenCode2"));
+        assert!(tui.contains(OPENCODE_HOOK_MARKER));
+        assert!(tui.contains("export default {"));
+        assert!(!tui.contains("export const KrillHook"));
+        assert!(!tui.contains("server: KrillHook"));
+        assert!(server.contains("session.execution.started"));
+        assert!(server.contains("session.inbox.enqueued"));
+
+        let url = path_to_file_url(Path::new(
+            "/Users/me/.config/opencode/plugins/krill-tui/tui.js",
+        ))
+        .unwrap();
+        assert_eq!(
+            url,
+            "file:///Users/me/.config/opencode/plugins/krill-tui/tui.js"
+        );
+        let spaced = path_to_file_url(Path::new("/Users/me/my dir/tui.js")).unwrap();
+        assert_eq!(spaced, "file:///Users/me/my%20dir/tui.js");
+
+        let jsonc = r#"{
+  // existing comment
+  "plugin": [
+    "file:///Users/me/.config/opencode/plugins/orca-opencode-status-tui/tui.js",
+  ],
+}"#;
+        let merged = install_opencode_tui_json(Some(jsonc), &url).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(
+            parsed["plugin"],
+            serde_json::json!([
+                "file:///Users/me/.config/opencode/plugins/orca-opencode-status-tui/tui.js",
+                url
+            ])
+        );
     }
 
     #[test]

@@ -169,6 +169,8 @@ fn meaningful_worker_title(session: Option<&krill_app_core::sidebar::Session>) -
         "claude code",
         "codex",
         "opencode",
+        "opencode2",
+        "pi",
         "cursor",
         "gemini",
         "shell",

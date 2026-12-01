@@ -3190,3 +3190,154 @@ fn preflight_injects_host_gemini_dir_without_forcing_ssh_or_file_storage() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn opencode_and_pi_bot_mcp_injection_and_cleanup() {
+    let dir =
+        std::env::temp_dir().join(format!("krill-pi-opencode-bot-mcp-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    let bot_mcp = BotMcpLaunchConfig {
+        bot_home: Some(dir.join("bot-home")),
+        http_servers: vec![BotMcpHttpServer {
+            id: "krill".into(),
+            url: "http://127.0.0.1:43210/bot-tools/krill/mcp".into(),
+            bearer_token: "secret-tok".into(),
+        }],
+        stdio_servers: vec![BotMcpStdioServer {
+            id: "local-tool".into(),
+            command: vec!["node".into(), "server.js".into()],
+            env: vec![("API_KEY".into(), "k123".into())],
+        }],
+        instructions: Some("You are a test bot.".into()),
+    };
+
+    // 1. OpenCode 2 merges model override + bot MCP into KRILL_OPENCODE_CONFIG_CONTENT + keeps --standalone.
+    let mut oc2 = krill_proto::agent::Agents::load(None)
+        .unwrap()
+        .resolve("opencode2")
+        .unwrap()
+        .1
+        .clone();
+    krill_proto::agent::apply_launch_overrides(
+        "opencode2",
+        &mut oc2,
+        &krill_proto::agent::LaunchOverrides {
+            model: Some("opencode-go/deepseek-v4.1-flash".into()),
+            effort: None,
+        },
+    )
+    .unwrap();
+    let oc_session = krill_proto::SessionId(9801);
+    let (oc_launch, _, _) = launch_selected_in_with_bot_mcp(
+        &oc2,
+        Permission::Manual,
+        oc_session,
+        Some(&state),
+        None,
+        Some(&dir),
+        Some(&bot_mcp),
+    )
+    .unwrap();
+    let oc_argv: Vec<String> = oc_launch
+        .argv
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    assert!(oc_argv.contains(&"--standalone".to_owned()), "{oc_argv:?}");
+    assert!(!oc_argv.contains(&"--model".to_owned()), "{oc_argv:?}");
+    let oc_cfg_raw = oc_launch
+        .env
+        .iter()
+        .find(|(k, _)| k.as_slice() == b"KRILL_OPENCODE_CONFIG_CONTENT")
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .expect("KRILL_OPENCODE_CONFIG_CONTENT must be set");
+    let oc_cfg: serde_json::Value = serde_json::from_str(&oc_cfg_raw).unwrap();
+    assert_eq!(oc_cfg["model"], "opencode-go/deepseek-v4.1-flash");
+    assert_eq!(oc_cfg["mcp"]["krill"]["type"], "remote");
+    assert_eq!(
+        oc_cfg["mcp"]["krill"]["headers"]["Authorization"],
+        "Bearer secret-tok"
+    );
+    assert_eq!(oc_cfg["mcp"]["local-tool"]["type"], "local");
+    assert_eq!(
+        oc_cfg["mcp"]["local-tool"]["command"],
+        serde_json::json!(["node", "server.js"])
+    );
+    assert_eq!(
+        oc_cfg["mcp"]["local-tool"]["environment"]["API_KEY"],
+        "k123"
+    );
+    assert!(opencode_version_supports_standalone("2.4.2"));
+    assert!(!opencode_version_supports_standalone("1.18.32"));
+    claude::discard(&state, oc_session);
+
+    // 2. Pi creates a 0600 --extension script + KRILL_PI_MCP_SERVERS env and cleans it up via discard.
+    let pi = krill_proto::agent::Agents::load(None)
+        .unwrap()
+        .resolve("pi")
+        .unwrap()
+        .1
+        .clone();
+    let pi_session = krill_proto::SessionId(9802);
+    let (pi_launch, _, _) = launch_selected_in_with_bot_mcp(
+        &pi,
+        Permission::Manual,
+        pi_session,
+        Some(&state),
+        None,
+        Some(&dir),
+        Some(&bot_mcp),
+    )
+    .unwrap();
+    let pi_argv: Vec<String> = pi_launch
+        .argv
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let ext_pos = pi_argv
+        .iter()
+        .position(|a| a == "--extension")
+        .expect("pi launch must include --extension for bot MCP");
+    let ext_path = PathBuf::from(&pi_argv[ext_pos + 1]);
+    assert!(
+        ext_path.is_file(),
+        "extension file must exist: {ext_path:?}"
+    );
+    let ext_src = std::fs::read_to_string(&ext_path).unwrap();
+    assert!(ext_src.contains("registerMcpServer"));
+    assert!(
+        !ext_src.contains("secret-tok"),
+        "secret must not be written to extension file"
+    );
+    let pi_mcp_raw = pi_launch
+        .env
+        .iter()
+        .find(|(k, _)| k.as_slice() == b"KRILL_PI_MCP_SERVERS")
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .expect("KRILL_PI_MCP_SERVERS must be set");
+    let pi_mcp: serde_json::Value = serde_json::from_str(&pi_mcp_raw).unwrap();
+    assert_eq!(
+        pi_mcp["krill"]["url"],
+        "http://127.0.0.1:43210/bot-tools/krill/mcp"
+    );
+    assert_eq!(
+        pi_mcp["krill"]["headers"]["Authorization"],
+        "Bearer secret-tok"
+    );
+    assert_eq!(pi_mcp["local-tool"]["command"], "node");
+    assert_eq!(
+        pi_mcp["local-tool"]["args"],
+        serde_json::json!(["server.js"])
+    );
+
+    claude::discard(&state, pi_session);
+    assert!(
+        !ext_path.exists(),
+        "claude::discard must remove per-session Pi MCP extension"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

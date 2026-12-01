@@ -64,7 +64,8 @@ case "${KRILL_ACCOUNT_PROVIDER-}" in
   agy) if [ -n "${KRILL_ACCOUNT_DIR-}" ]; then export SSH_CONNECTION=krill AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1; elif [ "${SSH_CONNECTION-}" = krill ]; then unset SSH_CONNECTION AGY_CLI_FORCE_FILE_TOKEN_STORAGE; fi;;
 esac
 if [ -n "${KRILL_OPENCODE_INSTRUCTIONS_DIR-}" ]; then export OPENCODE_CONFIG_DIR="$KRILL_OPENCODE_INSTRUCTIONS_DIR"; fi
-unset KRILL_ACCOUNT_PROVIDER KRILL_ACCOUNT_DIR KRILL_OPENCODE_INSTRUCTIONS_DIR
+if [ -n "${KRILL_OPENCODE_CONFIG_CONTENT-}" ]; then export OPENCODE_CONFIG_CONTENT="$KRILL_OPENCODE_CONFIG_CONTENT"; fi
+unset KRILL_ACCOUNT_PROVIDER KRILL_ACCOUNT_DIR KRILL_OPENCODE_INSTRUCTIONS_DIR KRILL_OPENCODE_CONFIG_CONTENT
 if [ "$(basename "$1")" = agy ] || [ "$(basename "$1")" = antigravity ]; then
   _krill_agy_gd=""
   for _krill_a in "$@"; do
@@ -80,14 +81,14 @@ if [ "$(basename "$1")" = agy ] || [ "$(basename "$1")" = antigravity ]; then
 fi
 exec "$@"
 )
-unset KRILL_ACCOUNT_PROVIDER KRILL_ACCOUNT_DIR KRILL_OPENCODE_INSTRUCTIONS_DIR
+unset KRILL_ACCOUNT_PROVIDER KRILL_ACCOUNT_DIR KRILL_OPENCODE_INSTRUCTIONS_DIR KRILL_OPENCODE_CONFIG_CONTENT KRILL_PI_MCP_SERVERS
 exec "${SHELL:-/bin/zsh}" -l
 "#;
 
 #[cfg(unix)]
 const PROBE_PREFLIGHT: &str = r#"
 command -v "$1" >/dev/null 2>&1 || exit 127
-unset KRILL_ACCOUNT_PROVIDER KRILL_ACCOUNT_DIR KRILL_OPENCODE_INSTRUCTIONS_DIR
+unset KRILL_ACCOUNT_PROVIDER KRILL_ACCOUNT_DIR KRILL_OPENCODE_INSTRUCTIONS_DIR KRILL_OPENCODE_CONFIG_CONTENT KRILL_PI_MCP_SERVERS
 exec "$@"
 "#;
 
@@ -450,9 +451,232 @@ pub(crate) struct BotMcpLaunchConfig {
 /// Claude `--append-system-prompt-file`, Codex `developer_instructions`, Pi·OMP `--append-system-prompt`,
 /// Antigravity `--add-dir`한 폴더의 `AGENTS.md`, `OpenCode` 2.x 전용 설정 폴더의 `AGENTS.md`(Orca `acp-instructions`).
 pub(crate) fn takes_bot_instructions(profile: &Profile) -> bool {
-    ["claude", "codex", "pi", "omp", "agy", "opencode"]
-        .into_iter()
-        .any(|name| is(profile, name))
+    [
+        "claude",
+        "codex",
+        "pi",
+        "omp",
+        "agy",
+        "opencode",
+        "opencode2",
+    ]
+    .into_iter()
+    .any(|name| is(profile, name))
+}
+
+fn is_opencode(profile: &Profile) -> bool {
+    is(profile, "opencode") || is(profile, "opencode2")
+}
+
+fn opencode_version_supports_standalone(version: &str) -> bool {
+    let token = version
+        .split_whitespace()
+        .find(|part| part.bytes().any(|b| b.is_ascii_digit()))
+        .unwrap_or(version)
+        .trim_start_matches(['v', 'V']);
+    token
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u64>().ok())
+        .is_some_and(|major| major >= 2)
+}
+
+fn opencode_supports_standalone(profile: &Profile, login: &Launch) -> bool {
+    if is(profile, "opencode2") {
+        return true;
+    }
+    if cfg!(test) {
+        return false;
+    }
+    claude::probe(profile, login)
+        .as_deref()
+        .is_some_and(opencode_version_supports_standalone)
+}
+
+fn prepare_opencode_runtime(
+    profile: &mut std::borrow::Cow<'_, Profile>,
+    login: &mut Launch,
+    account: Option<&LaunchAccount>,
+    bot_mcp: Option<&BotMcpLaunchConfig>,
+    has_instructions: bool,
+) -> io::Result<()> {
+    let has_mcp =
+        bot_mcp.is_some_and(|m| !m.http_servers.is_empty() || !m.stdio_servers.is_empty());
+    let existing_content = login
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| env_key_eq(k, b"OPENCODE_CONFIG_CONTENT"))
+        .and_then(|(_, v)| std::str::from_utf8(v).ok().map(str::to_owned))
+        .filter(|s| !s.trim().is_empty());
+
+    let mut needs_standalone =
+        has_instructions || has_mcp || account.is_some_and(|a| !a.dir.is_empty());
+
+    if has_mcp {
+        let mut root = match existing_content.as_deref() {
+            Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(serde_json::Value::Object(map)) => map,
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "OPENCODE_CONFIG_CONTENT must be a JSON object",
+                    ));
+                }
+                Err(err) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid OPENCODE_CONFIG_CONTENT JSON: {err}"),
+                    ));
+                }
+            },
+            None => serde_json::Map::new(),
+        };
+        let mcp_entry = root
+            .entry("mcp".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(mcp_map) = mcp_entry.as_object_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "OPENCODE_CONFIG_CONTENT.mcp must be a JSON object",
+            ));
+        };
+        if let Some(mcp) = bot_mcp {
+            for srv in &mcp.http_servers {
+                let mut entry = serde_json::Map::new();
+                entry.insert("type".to_owned(), serde_json::json!("remote"));
+                entry.insert("url".to_owned(), serde_json::json!(srv.url));
+                if !srv.bearer_token.is_empty() {
+                    entry.insert(
+                        "headers".to_owned(),
+                        serde_json::json!({
+                            "Authorization": format!("Bearer {}", srv.bearer_token)
+                        }),
+                    );
+                }
+                entry.insert("enabled".to_owned(), serde_json::json!(true));
+                mcp_map.insert(srv.id.clone(), serde_json::Value::Object(entry));
+            }
+            for srv in &mcp.stdio_servers {
+                if srv.command.is_empty() {
+                    continue;
+                }
+                let mut entry = serde_json::Map::new();
+                entry.insert("type".to_owned(), serde_json::json!("local"));
+                entry.insert("command".to_owned(), serde_json::json!(srv.command));
+                if !srv.env.is_empty() {
+                    let env_map: serde_json::Map<String, serde_json::Value> = srv
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                        .collect();
+                    entry.insert("environment".to_owned(), serde_json::Value::Object(env_map));
+                }
+                entry.insert("enabled".to_owned(), serde_json::json!(true));
+                mcp_map.insert(srv.id.clone(), serde_json::Value::Object(entry));
+            }
+        }
+        let encoded = serde_json::to_vec(&serde_json::Value::Object(root))?;
+        login.env.retain(|(k, _)| {
+            !env_key_eq(k, b"OPENCODE_CONFIG_CONTENT")
+                && !env_key_eq(k, b"KRILL_OPENCODE_CONFIG_CONTENT")
+        });
+        login
+            .env
+            .push((b"KRILL_OPENCODE_CONFIG_CONTENT".to_vec(), encoded));
+    } else if let Some(content) = existing_content {
+        needs_standalone = true;
+        login.env.retain(|(k, _)| {
+            !env_key_eq(k, b"OPENCODE_CONFIG_CONTENT")
+                && !env_key_eq(k, b"KRILL_OPENCODE_CONFIG_CONTENT")
+        });
+        login.env.push((
+            b"KRILL_OPENCODE_CONFIG_CONTENT".to_vec(),
+            content.into_bytes(),
+        ));
+    }
+
+    if needs_standalone
+        && !profile.launch.is_empty()
+        && !profile
+            .launch
+            .iter()
+            .skip(1)
+            .any(|arg| arg == "--standalone" || arg == "--server" || arg.starts_with("--server="))
+        && opencode_supports_standalone(profile, login)
+    {
+        profile.to_mut().launch.insert(1, "--standalone".to_owned());
+    }
+    Ok(())
+}
+
+fn inject_pi_bot_mcp(
+    profile: &mut std::borrow::Cow<'_, Profile>,
+    env: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    state: Option<&Path>,
+    session: krill_proto::SessionId,
+    bot_mcp: Option<&BotMcpLaunchConfig>,
+) -> io::Result<()> {
+    let Some(mcp) = bot_mcp else {
+        return Ok(());
+    };
+    if mcp.http_servers.is_empty() && mcp.stdio_servers.is_empty() {
+        return Ok(());
+    }
+    let state = state.ok_or(io::ErrorKind::NotFound)?;
+    let mut servers = serde_json::Map::new();
+    for srv in &mcp.http_servers {
+        let mut entry = serde_json::Map::new();
+        entry.insert("url".to_owned(), serde_json::json!(srv.url));
+        if !srv.bearer_token.is_empty() {
+            entry.insert(
+                "headers".to_owned(),
+                serde_json::json!({
+                    "Authorization": format!("Bearer {}", srv.bearer_token)
+                }),
+            );
+        }
+        servers.insert(srv.id.clone(), serde_json::Value::Object(entry));
+    }
+    for srv in &mcp.stdio_servers {
+        let Some((prog, args)) = srv.command.split_first() else {
+            continue;
+        };
+        let mut entry = serde_json::Map::new();
+        entry.insert("command".to_owned(), serde_json::json!(prog));
+        if !args.is_empty() {
+            entry.insert("args".to_owned(), serde_json::json!(args));
+        }
+        if !srv.env.is_empty() {
+            let env_map: serde_json::Map<String, serde_json::Value> = srv
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect();
+            entry.insert("env".to_owned(), serde_json::Value::Object(env_map));
+        }
+        servers.insert(srv.id.clone(), serde_json::Value::Object(entry));
+    }
+    if servers.is_empty() {
+        return Ok(());
+    }
+    let ext_path = claude::create_pi_mcp_extension(state, session)?;
+    let ext_str = ext_path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pi mcp extension path is not utf-8",
+        )
+    })?;
+    if !profile.launch.is_empty() {
+        profile
+            .to_mut()
+            .launch
+            .splice(1..1, ["--extension".to_owned(), ext_str.to_owned()]);
+    }
+    let encoded = serde_json::to_vec(&serde_json::Value::Object(servers))?;
+    env.retain(|(k, _)| !env_key_eq(k, b"KRILL_PI_MCP_SERVERS"));
+    env.push((b"KRILL_PI_MCP_SERVERS".to_vec(), encoded));
+    Ok(())
 }
 
 /// OWE-712: 새 세션 하나에만 선택 계정을 적용한다. 전역 활성 계정은 바꾸지 않는다.
@@ -616,6 +840,17 @@ pub(crate) fn launch_selected_in_with_bot_mcp(
             profile.to_mut().launch.splice(1..1, args);
         }
     }
+    if is_opencode(&profile) {
+        prepare_opencode_runtime(
+            &mut profile,
+            &mut login,
+            account.as_ref(),
+            bot_mcp,
+            instructions.is_some(),
+        )?;
+    } else if is(&profile, "pi") {
+        inject_pi_bot_mcp(&mut profile, &mut login.env, state, session, bot_mcp)?;
+    }
     let profile = profile.as_ref();
 
     if let Some(mcp) = bot_mcp {
@@ -678,7 +913,7 @@ fn instruction_args(
         claude::write_new_0600(&dir.join("AGENTS.md"), text.as_bytes())?;
         return Ok(vec!["--add-dir".to_owned(), path_text(&dir)?]);
     }
-    if is(profile, "opencode") {
+    if is_opencode(profile) {
         // OpenCode 2.x는 설정의 instructions를 읽지 않고 설정 폴더의 AGENTS.md만 읽는다. 사용자 설정 폴더의
         // 항목을 링크한 전용 폴더에 사용자 AGENTS.md + 지침을 둔다(Orca `opencode-instructions-config-dir`).
         let source = opencode_config_dir(profile, env);
@@ -1044,6 +1279,23 @@ pub(crate) fn resume_in_with_bot_mcp(
             effective_profile.to_mut().launch.splice(1..1, args);
         }
     }
+    if is_opencode(&effective_profile) {
+        prepare_opencode_runtime(
+            &mut effective_profile,
+            &mut login,
+            account.as_ref(),
+            bot_mcp,
+            instructions.is_some(),
+        )?;
+    } else if is(&effective_profile, "pi") {
+        inject_pi_bot_mcp(
+            &mut effective_profile,
+            &mut login.env,
+            state,
+            session,
+            bot_mcp,
+        )?;
+    }
     let profile = effective_profile.as_ref();
     if let Some(mcp) = bot_mcp {
         for srv in &mcp.stdio_servers {
@@ -1066,7 +1318,7 @@ pub(crate) fn resume_in_with_bot_mcp(
         files_guard.disarm();
         return Ok((launch, kept_id, account));
     }
-    if is(profile, "opencode") {
+    if is_opencode(profile) {
         let mut launch = wrap_account(profile, permission, login, account.as_ref());
         if let Some(id) = &kept_id {
             launch.argv.push(b"--session".to_vec());
@@ -2544,7 +2796,7 @@ fn apply_account_env(
                 &account.dir,
             );
         }
-        if is(profile, "opencode") && !account.dir.is_empty() {
+        if is_opencode(profile) && !account.dir.is_empty() {
             login.env.retain(|(k, _)| !env_key_eq(k, b"OPENCODE_DB"));
             login
                 .env
@@ -2575,7 +2827,10 @@ fn apply_account_env(
     }
     // User environment remains customizable; credential authority belongs to the selected account.
     for (key, value) in &profile.env {
-        if key.eq_ignore_ascii_case("KRILL_OPENCODE_INSTRUCTIONS_DIR") {
+        if key.eq_ignore_ascii_case("KRILL_OPENCODE_INSTRUCTIONS_DIR")
+            || key.eq_ignore_ascii_case("KRILL_OPENCODE_CONFIG_CONTENT")
+            || key.eq_ignore_ascii_case("KRILL_PI_MCP_SERVERS")
+        {
             continue;
         }
         let key_bytes = key.as_bytes();

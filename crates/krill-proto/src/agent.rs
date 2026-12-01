@@ -183,6 +183,7 @@ yolo_args = ["--dangerously-skip-permissions"]
 [agent.opencode2]
 name = "OpenCode 2"
 launch = ["opencode2", "--standalone"]
+yolo_args = ["--auto"]
 "#;
 
 /// UI 카탈로그·정렬에서 프리셋 프로바이더를 노출하는 기본 순서.
@@ -846,7 +847,17 @@ pub fn validate_launch_overrides(
                         ));
                     }
                 }
-                "pi" | "omp" => {
+                "pi" => {
+                    if !matches!(
+                        valid.as_str(),
+                        "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    ) {
+                        return Err(format!(
+                            "agent '{agent_id}' supports effort: minimal, low, medium, high, xhigh, max (got '{valid}')"
+                        ));
+                    }
+                }
+                "omp" => {
                     if !matches!(
                         valid.as_str(),
                         "minimal" | "low" | "medium" | "high" | "xhigh"
@@ -912,10 +923,37 @@ pub fn apply_launch_overrides(
         }
     }
     if let Some(model) = model {
-        profile
-            .launch
-            .push(if canon == "grok" { "-m" } else { "--model" }.to_owned());
-        profile.launch.push(model);
+        if matches!(canon, "opencode" | "opencode2") {
+            // Interactive OpenCode v2 TUI rejects `--model` on argv and prints help;
+            // pass the model override through `OPENCODE_CONFIG_CONTENT` JSON instead.
+            let mut config = match profile.env.get("OPENCODE_CONFIG_CONTENT") {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+                        format!("profile OPENCODE_CONFIG_CONTENT must be valid JSON: {e}")
+                    })?;
+                    match parsed {
+                        serde_json::Value::Object(map) => map,
+                        _ => {
+                            return Err(
+                                "profile OPENCODE_CONFIG_CONTENT must be a JSON object".to_owned()
+                            );
+                        }
+                    }
+                }
+                _ => serde_json::Map::new(),
+            };
+            config.insert("model".to_owned(), serde_json::Value::String(model));
+            let encoded = serde_json::to_string(&serde_json::Value::Object(config))
+                .map_err(|e| e.to_string())?;
+            profile
+                .env
+                .insert("OPENCODE_CONFIG_CONTENT".to_owned(), encoded);
+        } else {
+            profile
+                .launch
+                .push(if canon == "grok" { "-m" } else { "--model" }.to_owned());
+            profile.launch.push(model);
+        }
     }
     if let Some(effort) = effort {
         match canon {

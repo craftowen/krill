@@ -753,6 +753,49 @@ fn canonical_id_normalizes_mixed_case_builtins_and_presets() {
         claude.argv(Permission::Manual),
         ["claude", "--model", "opus", "--effort", "high"]
     );
+
+    // OpenCode / OpenCode 2 model overrides go into OPENCODE_CONFIG_CONTENT JSON, never `--model` argv.
+    let mut opencode = agents.profiles["opencode"].clone();
+    opencode.env.insert(
+        "OPENCODE_CONFIG_CONTENT".to_owned(),
+        r#"{"theme":"dark"}"#.to_owned(),
+    );
+    apply_launch_overrides(
+        "opencode",
+        &mut opencode,
+        &LaunchOverrides {
+            model: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
+            effort: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(opencode.argv(Permission::Manual), ["opencode"]);
+    let oc_cfg: serde_json::Value =
+        serde_json::from_str(&opencode.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(oc_cfg["model"], "opencode-go/deepseek-v4.1-flash");
+    assert_eq!(oc_cfg["theme"], "dark");
+
+    // Pi supports `--model` and `--thinking max`.
+    let mut pi = agents.resolve("pi").unwrap().1.clone();
+    apply_launch_overrides(
+        "pi",
+        &mut pi,
+        &LaunchOverrides {
+            model: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
+            effort: Some("max".to_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        pi.argv(Permission::Manual),
+        [
+            "pi",
+            "--model",
+            "opencode-go/deepseek-v4.1-flash",
+            "--thinking",
+            "max"
+        ]
+    );
 }
 
 #[cfg(unix)]

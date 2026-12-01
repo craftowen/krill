@@ -57,6 +57,7 @@ struct Tracked {
     /// `(revision, canonical_agent, idle_composer)` 캐시. `Waiting | Blocked | Working`을 벗어나면 비운다.
     idle_composer: Option<(u64, String, bool)>,
     /// [`Registry::wrapped`] 결과. 세션 수명 동안 바뀌지 않아 한 번만 읽는다.
+    #[cfg(unix)]
     launched: Option<bool>,
     #[cfg(test)]
     idle_composer_evals: usize,
@@ -212,11 +213,11 @@ fn tick(
         #[cfg(windows)]
         let foreground = foreground.or_else(|| crate::sys::session_agent_process(root));
         if let Some(pid) = foreground {
-            // 래퍼 그룹의 유일한 자식은 에이전트라는 보장이 없다. 래퍼 로그인 셸의 rc(`$(brew shellenv)` 등)도
-            // 같은 그룹에 짧은 자식을 띄우고, 그 종료를 에이전트 종료로 보면 시작 중인 세션이 Exited가 된다.
-            let wrapped = raw == Some(root)
-                && pid != root
-                && *t.launched.get_or_insert_with(|| reg.wrapped(id));
+            // `raw == Some(root)`에서 `effective_foreground`가 `wrapped_child(root)`로 돌려준 자식은
+            // 래퍼 로그인 셸의 rc 자식(`$(brew shellenv)`)이거나 직접 실행된 에이전트(예: `pi`)가
+            // 같은 프로세스 그룹에 띄운 단명 자식(`fd` 다운로드, 훅, 도구)일 수 있다. 그 종료를
+            // 세션 전체 에이전트 종료로 오판하지 않는다.
+            let same_root_group_child = raw == Some(root) && pid != root;
             let mut identity = crate::sys::start_us(pid).ok();
             let name = if let Some((cached_pid, cached_start, at, name)) = &t.name
                 && *cached_pid == pid
@@ -233,7 +234,7 @@ fn tick(
                 name
             };
             let name = name.to_ascii_lowercase();
-            let agent = !wrapped
+            let agent = !same_root_group_child
                 && (krill_proto::agent::is_known_agent_process(&name)
                     || (pid != root
                         && (matches!(name.as_str(), "node" | "bun" | "python" | "python3")

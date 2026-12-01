@@ -360,6 +360,372 @@ pub(super) fn read_page_verified(
     read_window(path, Some(id), true, offset, Some(128), end)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSchema {
+    V1,
+    V2,
+}
+
+/// Lightweight model/effort/token metadata for an `OpenCode` session, read directly from SQLite.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionMeta {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub tokens_used: Option<u64>,
+}
+
+fn format_opencode_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        return format_opencode_model_value(&val);
+    }
+    Some(trimmed.to_owned())
+}
+
+fn format_opencode_model_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    let id = val
+        .get("id")
+        .or_else(|| val.get("modelID"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let provider = val
+        .get("providerID")
+        .or_else(|| val.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(provider) = provider
+        && !id.starts_with(&format!("{provider}/"))
+    {
+        Some(format!("{provider}/{id}"))
+    } else {
+        Some(id.to_owned())
+    }
+}
+
+/// Read model, variant (effort), and total token usage for `sid` from an `OpenCode` SQLite DB
+/// without scanning transcripts as JSONL. Supports both v2 (`session_v2`/`session_message`)
+/// and v1 (`session`/`message`) schemas.
+pub(crate) fn read_session_meta(path: &Path, sid: &str) -> Option<SessionMeta> {
+    if sid.is_empty() || !path.is_file() {
+        return None;
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    db.busy_timeout(Duration::from_millis(50)).ok()?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1024 * 1024).ok()?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")
+        .ok()?;
+    let mut meta = SessionMeta::default();
+
+    let v2_cols = columns(&db, "session_v2").ok().unwrap_or_default();
+    if v2_cols.contains("id") {
+        let model_col = if v2_cols.contains("model") {
+            "model"
+        } else {
+            "NULL"
+        };
+        let tok_in = if v2_cols.contains("tokens_input") {
+            "tokens_input"
+        } else {
+            "0"
+        };
+        let tok_out = if v2_cols.contains("tokens_output") {
+            "tokens_output"
+        } else {
+            "0"
+        };
+        let tok_reason = if v2_cols.contains("tokens_reasoning") {
+            "tokens_reasoning"
+        } else {
+            "0"
+        };
+        if let Ok((model_raw, tin, tout, treas)) = db.query_row(
+            &format!(
+                "SELECT {model_col},{tok_in},{tok_out},{tok_reason} FROM session_v2 WHERE id=?1 LIMIT 1"
+            ),
+            [sid],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        ) {
+            if let Some(raw) = model_raw.as_deref() {
+                meta.model = format_opencode_model(raw);
+            }
+            let sum = u64::try_from(tin.unwrap_or(0))
+                .unwrap_or(0)
+                .saturating_add(u64::try_from(tout.unwrap_or(0)).unwrap_or(0))
+                .saturating_add(u64::try_from(treas.unwrap_or(0)).unwrap_or(0));
+            if sum > 0 {
+                meta.tokens_used = Some(sum);
+            }
+            let msg_cols = columns(&db, "session_message").ok().unwrap_or_default();
+            if msg_cols.contains("session_id") && msg_cols.contains("data") {
+                let order = if msg_cols.contains("seq") {
+                    "seq DESC, id DESC"
+                } else if msg_cols.contains("time_created") {
+                    "time_created DESC, id DESC"
+                } else {
+                    "id DESC"
+                };
+                let type_filter = if msg_cols.contains("type") {
+                    "AND type='assistant'"
+                } else {
+                    ""
+                };
+                if let Ok(data) = db.query_row(
+                    &format!(
+                        "SELECT data FROM session_message WHERE session_id=?1 {type_filter} ORDER BY {order} LIMIT 1"
+                    ),
+                    [sid],
+                    |row| row.get::<_, String>(0),
+                ) && let Ok(val) = serde_json::from_str::<Value>(&data)
+                    && let Some(model_val) = val.get("model")
+                {
+                    if let Some(m) = format_opencode_model_value(model_val) {
+                        meta.model = Some(m);
+                    }
+                    if let Some(variant) = model_val
+                        .get("variant")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+                    {
+                        meta.effort = Some(variant.to_owned());
+                    }
+                }
+            }
+            return Some(meta);
+        }
+    }
+
+    let v1_msg_cols = columns(&db, "message").ok().unwrap_or_default();
+    if v1_msg_cols.contains("session_id") && v1_msg_cols.contains("data") {
+        let order = if v1_msg_cols.contains("time_created") {
+            "time_created DESC, id DESC"
+        } else {
+            "id DESC"
+        };
+        if let Ok(mut stmt) = db.prepare(&format!(
+            "SELECT data FROM message WHERE session_id=?1 ORDER BY {order} LIMIT 16"
+        )) && let Ok(mut rows) = stmt.query([sid])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(data) = row.get::<_, String>(0)
+                    && let Ok(val) = serde_json::from_str::<Value>(&data)
+                {
+                    if let Some(m) = val
+                        .get("model")
+                        .and_then(format_opencode_model_value)
+                        .or_else(|| format_opencode_model_value(&val))
+                    {
+                        meta.model = Some(m);
+                    }
+                    if let Some(variant) = val
+                        .get("variant")
+                        .or_else(|| val.pointer("/model/variant"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+                    {
+                        meta.effort = Some(variant.to_owned());
+                    }
+                    if meta.model.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (meta.model.is_some() || meta.effort.is_some() || meta.tokens_used.is_some()).then_some(meta)
+}
+
+struct SessionQuery<'a> {
+    table: &'static str,
+    schema: &'a BTreeSet<String>,
+    kind: SessionSchema,
+    id: Option<&'a str>,
+    verify_end: Option<u64>,
+    deadline: Instant,
+}
+
+fn query_sessions_from_table(
+    db: &Connection,
+    query: &SessionQuery<'_>,
+    batch: &mut Batch,
+) -> rusqlite::Result<Vec<(Session, SessionSchema)>> {
+    let schema = query.schema;
+    let table = query.table;
+    let id = query.id;
+    let title = if schema.contains("title") {
+        "title"
+    } else {
+        "''"
+    };
+    let modified = if schema.contains("time_updated") {
+        "time_updated"
+    } else {
+        "0"
+    };
+    let created = if schema.contains("time_created") {
+        "time_created"
+    } else {
+        "0"
+    };
+    let mut filters = vec!["(?1 IS NULL OR id=?1)"];
+    if id.is_none() {
+        if schema.contains("parent_id") {
+            filters.push("parent_id IS NULL");
+        }
+        if schema.contains("time_archived") {
+            filters.push("time_archived IS NULL");
+        }
+    }
+    let where_clause = filters.join(" AND ");
+    let mut stmt = db.prepare(&format!(
+        "SELECT id,directory,{title},{modified},{created} FROM {table} WHERE {where_clause} ORDER BY 4 DESC,id LIMIT ?2"
+    ))?;
+    let limit = i64::try_from(MAX_SESSIONS.saturating_add(1)).unwrap_or(257);
+    let mut rows = stmt.query(rusqlite::params![id, limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        if out.len() >= MAX_SESSIONS || batch.bytes >= MAX_BYTES || scan_now() >= query.deadline {
+            batch.truncated = true;
+            break;
+        }
+        let sid: String = row.get(0)?;
+        let cwd: String = row.get(1)?;
+        let title: Option<String> = row.get(2)?;
+        let millis: Option<i64> = row.get(3)?;
+        let created_ms: Option<i64> = row.get(4)?;
+        let title = title.unwrap_or_default();
+        batch.bytes = batch
+            .bytes
+            .saturating_add(sid.len())
+            .saturating_add(cwd.len())
+            .saturating_add(title.len());
+        out.push((
+            Session {
+                id: sid,
+                cwd,
+                title,
+                modified: u64::try_from(millis.unwrap_or(0)).unwrap_or(0) / 1000,
+                created: u64::try_from(created_ms.unwrap_or(0)).unwrap_or(0) / 1000,
+                messages: Vec::new(),
+                message_count: 0,
+                prefix_digest: Sha256::digest([]).into(),
+                message_digests: Vec::new(),
+                verified_end: query
+                    .verify_end
+                    .filter(|n| *n == 0)
+                    .map(|_| Sha256::digest([]).into()),
+            },
+            query.kind,
+        ));
+    }
+    Ok(out)
+}
+
+struct MessageSource {
+    msg_table: &'static str,
+    has_type: bool,
+    msg_order: &'static str,
+    part_sql: Option<String>,
+}
+
+fn prepare_message_source(db: &Connection, kind: SessionSchema) -> rusqlite::Result<MessageSource> {
+    match kind {
+        SessionSchema::V2 => {
+            let schema = columns(db, "session_message")?;
+            needs(&schema, &["id", "session_id", "data"])?;
+            let has_type = schema.contains("type");
+            let msg_order = if schema.contains("seq") {
+                "seq,id"
+            } else if schema.contains("time_created") {
+                "time_created,id"
+            } else {
+                "id"
+            };
+            let parts = columns(db, "session_part")?;
+            let part_sql = if parts.is_empty() {
+                None
+            } else {
+                needs(&parts, &["message_id", "data"])?;
+                let part_order = if parts.contains("ordinal") {
+                    "ordinal,rowid"
+                } else if parts.contains("time_created") {
+                    "time_created,rowid"
+                } else {
+                    "rowid"
+                };
+                Some(format!(
+                    "SELECT data FROM session_part WHERE message_id=?1 ORDER BY {part_order} LIMIT ?2"
+                ))
+            };
+            Ok(MessageSource {
+                msg_table: "session_message",
+                has_type,
+                msg_order,
+                part_sql,
+            })
+        }
+        SessionSchema::V1 => {
+            let mut schema = columns(db, "message")?;
+            let msg_table = if schema.is_empty() {
+                schema = columns(db, "session_message")?;
+                "session_message"
+            } else {
+                "message"
+            };
+            needs(&schema, &["id", "session_id", "data"])?;
+            let has_type = msg_table == "session_message" && schema.contains("type");
+            let msg_order = if schema.contains("time_created") {
+                "time_created,id"
+            } else {
+                "id"
+            };
+            let parts = columns(db, "part")?;
+            let part_sql = if parts.is_empty() {
+                None
+            } else {
+                needs(&parts, &["message_id", "data"])?;
+                let part_order = if parts.contains("time_created") {
+                    "time_created,rowid"
+                } else {
+                    "rowid"
+                };
+                Some(format!(
+                    "SELECT data FROM part WHERE message_id=?1 ORDER BY {part_order} LIMIT ?2"
+                ))
+            };
+            Ok(MessageSource {
+                msg_table,
+                has_type,
+                msg_order,
+                part_sql,
+            })
+        }
+    }
+}
+
 fn read_window(
     path: &Path,
     id: Option<&str>,
@@ -427,8 +793,13 @@ fn read_window(
     let deadline = scan_now() + Duration::from_millis(200);
     db.progress_handler(1000, Some(move || scan_now() >= deadline))?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")?;
-    let schema = columns(&db, "session")?;
-    needs(&schema, &["id", "directory"])?;
+    let v2_schema = columns(&db, "session_v2")?;
+    let v1_schema = columns(&db, "session")?;
+    let has_v2 = v2_schema.contains("id") && v2_schema.contains("directory");
+    let has_v1 = v1_schema.contains("id") && v1_schema.contains("directory");
+    if !has_v2 && !has_v1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     // Re-read the stamp once the first SELECT inside BEGIN; has pinned the SQLite read snapshot.
     // Reuse cached checkpoints and update the cursor cache only when before == after.
     let stamp_after = if stamp.is_some() {
@@ -442,101 +813,94 @@ fn read_window(
     } else {
         (0, None)
     };
-    let title = if schema.contains("title") {
-        "title"
-    } else {
-        "''"
-    };
-    let modified = if schema.contains("time_updated") {
-        "time_updated"
-    } else {
-        "0"
-    };
-    let created = if schema.contains("time_created") {
-        "time_created"
-    } else {
-        "0"
-    };
     let mut batch = Batch {
         sessions: Vec::new(),
         truncated: false,
         skipped: false,
         bytes: 0,
     };
-    let mut stmt = db.prepare(&format!(
-        "SELECT id,directory,{title},{modified},{created} FROM session WHERE (?1 IS NULL OR id=?1) ORDER BY 4 DESC,id LIMIT ?2"
-    ))?;
-    let limit = i64::try_from(MAX_SESSIONS.saturating_add(1)).unwrap_or(257);
-    let mut rows = stmt.query(rusqlite::params![id, limit])?;
-    while let Some(row) = rows.next()? {
-        if batch.sessions.len() >= MAX_SESSIONS
-            || batch.bytes >= MAX_BYTES
-            || scan_now() >= deadline
-        {
-            batch.truncated = true;
-            break;
-        }
-        let id: String = row.get(0)?;
-        let cwd: String = row.get(1)?;
-        let title: Option<String> = row.get(2)?;
-        let millis: Option<i64> = row.get(3)?;
-        let created: Option<i64> = row.get(4)?;
-        let title = title.unwrap_or_default();
-        batch.bytes = batch
-            .bytes
-            .saturating_add(id.len())
-            .saturating_add(cwd.len())
-            .saturating_add(title.len());
-        batch.sessions.push(Session {
-            id,
-            cwd,
-            title,
-            modified: u64::try_from(millis.unwrap_or(0)).unwrap_or(0) / 1000,
-            created: u64::try_from(created.unwrap_or(0)).unwrap_or(0) / 1000,
-            messages: Vec::new(),
-            message_count: 0,
-            prefix_digest: Sha256::digest([]).into(),
-            message_digests: Vec::new(),
-            verified_end: verify_end
-                .filter(|n| *n == 0)
-                .map(|_| Sha256::digest([]).into()),
-        });
+    let mut loaded: Vec<(Session, SessionSchema)> = Vec::new();
+    if has_v2 {
+        loaded.extend(query_sessions_from_table(
+            &db,
+            &SessionQuery {
+                table: "session_v2",
+                schema: &v2_schema,
+                kind: SessionSchema::V2,
+                id,
+                verify_end,
+                deadline,
+            },
+            &mut batch,
+        )?);
     }
-    drop(rows);
-    drop(stmt);
-    if messages && !batch.sessions.is_empty() {
-        let mut schema = columns(&db, "message")?;
-        let table = if schema.is_empty() {
-            schema = columns(&db, "session_message")?;
-            "session_message"
-        } else {
-            "message"
-        };
-        needs(&schema, &["id", "session_id", "data"])?;
-        let parts = columns(&db, "part")?;
-        let with_parts = !parts.is_empty();
-        if with_parts {
-            needs(&parts, &["message_id", "data"])?;
+    if has_v1 && (id.is_none() || loaded.is_empty()) {
+        let mut seen: BTreeSet<String> = loaded.iter().map(|(s, _)| s.id.clone()).collect();
+        let v1_rows = query_sessions_from_table(
+            &db,
+            &SessionQuery {
+                table: "session",
+                schema: &v1_schema,
+                kind: SessionSchema::V1,
+                id,
+                verify_end,
+                deadline,
+            },
+            &mut batch,
+        )?;
+        for (sess, kind) in v1_rows {
+            if seen.insert(sess.id.clone()) {
+                loaded.push((sess, kind));
+            }
         }
-        let order = if schema.contains("time_created") {
-            "time_created,id"
-        } else {
-            "id"
-        };
-        let part_order = if parts.contains("time_created") {
-            "time_created,rowid"
-        } else {
-            "rowid"
-        };
-        // Reuse one statement while hashing the prefix. Preparing it for every
-        // message adds avoidable work to the fixed scan deadline.
-        let part_sql =
-            format!("SELECT data FROM part WHERE message_id=?1 ORDER BY {part_order} LIMIT ?2");
-        let mut part_stmt = with_parts.then(|| db.prepare(&part_sql)).transpose()?;
+    }
+    if has_v2 && has_v1 && id.is_none() {
+        loaded.sort_by(|(a, _), (b, _)| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
+        if loaded.len() > MAX_SESSIONS {
+            batch.truncated = true;
+            loaded.truncate(MAX_SESSIONS);
+        }
+    }
+    let mut session_kinds: Vec<SessionSchema> = Vec::with_capacity(loaded.len());
+    for (sess, kind) in loaded {
+        batch.sessions.push(sess);
+        session_kinds.push(kind);
+    }
+    if messages && !batch.sessions.is_empty() {
+        let v1_source = session_kinds
+            .contains(&SessionSchema::V1)
+            .then(|| prepare_message_source(&db, SessionSchema::V1))
+            .transpose()?;
+        let v2_source = session_kinds
+            .contains(&SessionSchema::V2)
+            .then(|| prepare_message_source(&db, SessionSchema::V2))
+            .transpose()?;
+        let mut v1_part_stmt = v1_source
+            .as_ref()
+            .and_then(|src| src.part_sql.as_deref())
+            .map(|sql| db.prepare(sql))
+            .transpose()?;
+        let mut v2_part_stmt = v2_source
+            .as_ref()
+            .and_then(|src| src.part_sql.as_deref())
+            .map(|sql| db.prepare(sql))
+            .transpose()?;
         let mut message_count = 0usize;
         let mut part_count = 0usize;
         let mut page_part_count = 0usize;
-        for session in &mut batch.sessions {
+        for (session, kind) in batch.sessions.iter_mut().zip(session_kinds) {
+            let (source, part_stmt) = match kind {
+                SessionSchema::V2 => (
+                    v2_source.as_ref().ok_or(rusqlite::Error::InvalidQuery)?,
+                    &mut v2_part_stmt,
+                ),
+                SessionSchema::V1 => (
+                    v1_source.as_ref().ok_or(rusqlite::Error::InvalidQuery)?,
+                    &mut v1_part_stmt,
+                ),
+            };
+            let table = source.msg_table;
+            let order = source.msg_order;
             if id.is_some() {
                 session.message_count = u64::try_from(db.query_row(
                     &format!("SELECT count(*) FROM {table} WHERE session_id=?1"),
@@ -545,8 +909,13 @@ fn read_window(
                 )?)
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
             }
+            let select_cols = if source.has_type {
+                "id,data,type"
+            } else {
+                "id,data,''"
+            };
             let mut stmt = db.prepare(&format!(
-                "SELECT id,data FROM {table} WHERE session_id=?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"
+                "SELECT {select_cols} FROM {table} WHERE session_id=?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"
             ))?;
             let total_rows = page_size.map_or(MAX_MESSAGES.saturating_add(1), |size| {
                 usize::try_from(
@@ -592,12 +961,16 @@ fn read_window(
                 message_count = message_count.saturating_add(1);
                 let message_id: String = row.get(0)?;
                 let data: String = row.get(1)?;
+                let msg_type: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
                 batch.bytes = batch
                     .bytes
                     .saturating_add(data.len())
                     .saturating_add(message_id.len());
                 digest.update(b"message");
                 hash_field(&mut digest, message_id.as_bytes());
+                if source.has_type {
+                    hash_field(&mut digest, msg_type.as_bytes());
+                }
                 hash_field(&mut digest, data.as_bytes());
                 let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
                     batch.skipped = true;
@@ -608,7 +981,10 @@ fn read_window(
                     continue;
                 };
                 object.insert("id".into(), Value::String(message_id.clone()));
-                if let Some(stmt) = &mut part_stmt {
+                if source.has_type && !msg_type.is_empty() && !object.contains_key("role") {
+                    object.insert("role".into(), Value::String(msg_type));
+                }
+                if let Some(stmt) = part_stmt {
                     let mut rows = stmt.query(rusqlite::params![
                         message_id,
                         i64::try_from(MAX_PARTS.saturating_add(1)).unwrap_or(4097)
@@ -646,7 +1022,9 @@ fn read_window(
                             Err(_) => batch.skipped = true,
                         }
                     }
-                    object.insert("parts".into(), Value::Array(parts));
+                    if kind == SessionSchema::V1 || !parts.is_empty() {
+                        object.insert("parts".into(), Value::Array(parts));
+                    }
                 }
                 position = position.saturating_add(1);
                 let proof: [u8; 32] = digest.clone().finalize().into();
@@ -1307,6 +1685,140 @@ mod tests {
         assert!(next.bound && !next.reset);
         assert_eq!(next.items.len(), 1);
         assert_eq!(next.items[0].text, "reused wal frame");
+
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixed_v1_and_v2_sqlite_reads_session_v2_messages_parts_inline_content_and_meta() {
+        let (root, path, db) = fixture("v2-mixed");
+        db.execute_batch(
+            "CREATE TABLE session_v2(
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                parent_id TEXT,
+                directory TEXT NOT NULL,
+                title TEXT,
+                model TEXT,
+                tokens_input INTEGER DEFAULT 0,
+                tokens_output INTEGER DEFAULT 0,
+                tokens_reasoning INTEGER DEFAULT 0,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                time_archived INTEGER
+            );
+            CREATE TABLE session_message(
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                time_created INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE session_part(
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                time_created INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            INSERT INTO session_v2 VALUES(
+                'ses_v2_root', 'proj1', NULL, '/workspace/v2', 'OpenCode v2 session',
+                '{\"id\":\"deepseek-v4.1\",\"providerID\":\"opencode-go\"}',
+                1200, 300, 100, 5000, 9000, NULL
+            );
+            INSERT INTO session_v2 VALUES(
+                'ses_v2_child', 'proj1', 'ses_v2_root', '/workspace/v2', 'Child subagent',
+                NULL, 0, 0, 0, 6000, 8000, NULL
+            );
+            INSERT INTO session_message VALUES(
+                'm1', 'ses_v2_root', 'user', 1, 5000,
+                '{\"text\":\"check v2 sqlite\",\"files\":[],\"agents\":[]}'
+            );
+            INSERT INTO session_message VALUES(
+                'm2', 'ses_v2_root', 'assistant', 2, 6000,
+                '{\"agent\":\"build\",\"model\":{\"id\":\"muse-spark-1.3\",\"providerID\":\"opencode-go\",\"variant\":\"high\"},\"content\":[]}'
+            );
+            INSERT INTO session_part VALUES(
+                'm2', 'ses_v2_root', 0, 'reasoning', NULL, 6001,
+                '{\"type\":\"reasoning\",\"text\":\"thinking step\"}'
+            );
+            INSERT INTO session_part VALUES(
+                'm2', 'ses_v2_root', 1, 'tool', 'call_1', 6002,
+                '{\"type\":\"tool\",\"name\":\"read\",\"callID\":\"call_1\",\"state\":{\"status\":\"completed\",\"input\":{\"file_path\":\"a.rs\"},\"content\":\"fn main() {}\"}}'
+            );
+            INSERT INTO session_part VALUES(
+                'm2', 'ses_v2_root', 2, 'text', NULL, 6003,
+                '{\"type\":\"text\",\"text\":\"all good in v2\"}'
+            );
+            INSERT INTO session_message VALUES(
+                'm3', 'ses_v2_root', 'agent-switched', 3, 7000,
+                '{\"from\":\"build\",\"to\":\"plan\"}'
+            );
+            INSERT INTO session_message VALUES(
+                'm4', 'ses_v2_root', 'idle', 4, 8000,
+                '{\"outcome\":\"failed\",\"error\":{\"message\":\"quota exceeded\"}}'
+            );",
+        )
+        .unwrap();
+
+        // Vault scan returns both v2 root session and legacy v1 session, excluding child subagent.
+        let roots = vault::VaultRoots {
+            opencode: vec![root.clone()],
+            ..Default::default()
+        };
+        let all = vault::search_in(&roots, &SearchQuery::default());
+        let ids: Vec<&str> = all.hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(ids.contains(&"ses_v2_root"), "got {ids:?}");
+        assert!(ids.contains(&"ses_sqlite_001"), "got {ids:?}");
+        assert!(
+            !ids.contains(&"ses_v2_child"),
+            "child subagent must be excluded"
+        );
+
+        // Chat transcript poll decodes user, reasoning, tool call+result, assistant text, and idle error.
+        let page = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_v2_root", &path, 0);
+        assert!(page.bound);
+        let texts: Vec<&str> = page.items.iter().map(|i| i.text.as_str()).collect();
+        assert!(
+            texts.contains(&"check v2 sqlite"),
+            "items: {:?}",
+            page.items
+        );
+        assert!(texts.contains(&"thinking step"), "items: {:?}", page.items);
+        assert!(texts.contains(&"fn main() {}"), "items: {:?}", page.items);
+        assert!(texts.contains(&"all good in v2"), "items: {:?}", page.items);
+        assert!(
+            page.items
+                .iter()
+                .any(|i| i.is_error && i.text == "quota exceeded"),
+            "idle failed error must be surfaced: {:?}",
+            page.items
+        );
+
+        // Session metadata lookup extracts latest assistant providerID/id, variant, and tokens.
+        let meta = read_session_meta(&path, "ses_v2_root").unwrap();
+        assert_eq!(meta.model.as_deref(), Some("opencode-go/muse-spark-1.3"));
+        assert_eq!(meta.effort.as_deref(), Some("high"));
+        assert_eq!(meta.tokens_used, Some(1600));
+
+        // Updating a session_part invalidates digest & triggers refresh.
+        db.execute(
+            "UPDATE session_part SET data=?1 WHERE message_id='m2' AND ordinal=2",
+            [r#"{"type":"text","text":"updated v2 text"}"#],
+        )
+        .unwrap();
+        let next = chat::poll_transcript_file(
+            VaultAgent::OpenCode,
+            "ses_v2_root",
+            &path,
+            page.next_offset,
+        );
+        assert!(next.bound && next.reset);
+        assert!(next.items.iter().any(|i| i.text == "updated v2 text"));
 
         drop(db);
         std::fs::remove_dir_all(root).unwrap();

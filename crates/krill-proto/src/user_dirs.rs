@@ -23,10 +23,27 @@ pub fn repo_config(repo: &Path) -> PathBuf {
     repo.join("krill.toml")
 }
 
-/// Krill plugin file for `opencode`.
+/// Krill plugin file for `opencode` (v1 + v2 server/TUI dual export).
 #[must_use]
 pub fn opencode_plugin(config: &Path) -> PathBuf {
     config.join("plugins/krill.js")
+}
+
+/// Krill TUI plugin file for `opencode` v2 (`tui.json` registers this `file://` URL).
+#[must_use]
+pub fn opencode_tui_plugin(config: &Path) -> PathBuf {
+    config.join("plugins/krill-tui/tui.js")
+}
+
+/// `opencode` v2 TUI config file: `tui.jsonc` when already present, else `tui.json`.
+#[must_use]
+pub fn opencode_tui_config(config: &Path) -> PathBuf {
+    let jsonc = config.join("tui.jsonc");
+    if jsonc.exists() {
+        jsonc
+    } else {
+        config.join("tui.json")
+    }
 }
 
 /// Worktree default root.

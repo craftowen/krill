@@ -95,7 +95,10 @@ pub(crate) enum ReadyWaitOutcome {
 
 #[must_use]
 pub(crate) fn has_structured_composer(canonical_agent: &str) -> bool {
-    matches!(canonical_agent, "claude" | "codex" | "agy")
+    matches!(
+        canonical_agent,
+        "claude" | "codex" | "agy" | "pi" | "opencode" | "opencode2"
+    )
 }
 
 #[must_use]
@@ -154,6 +157,8 @@ pub(crate) fn composer_state(canonical_agent: &str, screen: &Screen) -> Composer
         "claude" => claude_composer_state(screen),
         "codex" => codex_composer_state(screen),
         "agy" => agy_composer_state(screen),
+        "pi" => pi_composer_state(screen),
+        "opencode" | "opencode2" => opencode_composer_state(screen),
         _ => ComposerState::NotVisible,
     }
 }
@@ -585,6 +590,188 @@ fn agy_composer_state(screen: &Screen) -> ComposerState {
     }
 }
 
+fn is_pi_footer_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if (trimmed.contains("%/") || trimmed.contains("?/")) && trimmed.contains("  ") {
+        return true;
+    }
+    // Custom Pi statusline extensions (e.g. cc-statusline.ts):
+    // `DeepSeek V4.1 Flash Ultrafast (medium) | 0/1.0M | $0.000`
+    trimmed.contains(" | ")
+        && trimmed.split(" | ").skip(1).any(|seg| {
+            seg.trim().split_once('/').is_some_and(|(used, limit)| {
+                !used.is_empty()
+                    && !limit.is_empty()
+                    && used.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                    && limit.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            })
+        })
+}
+
+fn pi_composer_state(screen: &Screen) -> ComposerState {
+    let rows = &screen.rows;
+    if rows.len() < 4 {
+        return ComposerState::NotVisible;
+    }
+    let footer_start = rows.len().saturating_sub(6);
+    let has_footer = rows
+        .get(footer_start..)
+        .unwrap_or_default()
+        .iter()
+        .any(|r| is_pi_footer_line(&row_text(r)));
+    if !has_footer {
+        return ComposerState::NotVisible;
+    }
+    let mut bottom = rows.len();
+    while bottom > 2 {
+        bottom = bottom.saturating_sub(1);
+        if !rows.get(bottom).is_some_and(|r| is_border_row(r)) {
+            continue;
+        }
+        let min_top = bottom.saturating_sub(MAX_COMPOSER_INTERIOR_ROWS.saturating_add(1));
+        for top in (min_top..bottom.saturating_sub(1)).rev() {
+            if !rows.get(top).is_some_and(|r| is_border_row(r)) {
+                continue;
+            }
+            let mut lines = Vec::new();
+            for y in (top.saturating_add(1))..bottom {
+                if let Some(cells) = rows.get(y) {
+                    lines.push(row_text(cells));
+                }
+            }
+            let draft = lines.join("\n").trim().to_owned();
+            return if draft.is_empty() {
+                ComposerState::Empty
+            } else {
+                ComposerState::HasDraft(draft)
+            };
+        }
+        break;
+    }
+    ComposerState::NotVisible
+}
+
+fn is_opencode_agent_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(body) = trimmed
+        .strip_prefix('┃')
+        .or_else(|| trimmed.strip_prefix('│'))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let lower = body.to_ascii_lowercase();
+    lower.starts_with("build ") || lower.starts_with("plan ") || lower.starts_with("general ")
+}
+
+fn is_opencode_bottom_frame(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("╹▀") || trimmed.starts_with("┗━") || trimmed.contains("▀▀▀▀▀▀")
+}
+
+fn is_opencode_empty_input_row(cells: &[Cell]) -> bool {
+    let mut visible = cells
+        .iter()
+        .filter(|c| !c.flags.contains(Flags::SPACER))
+        .skip_while(|c| c.ch.is_whitespace() && c.zerowidth.is_empty());
+    let Some(bar) = visible.next() else {
+        return false;
+    };
+    if bar.ch != '┃' && bar.ch != '│' {
+        return false;
+    }
+    let tail: Vec<&Cell> = visible.collect();
+    let text: String = tail.iter().map(|c| c.ch).collect();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ask anything") {
+        return true;
+    }
+    is_empty_prompt_tail(&tail, bar.fg)
+}
+
+fn opencode_composer_state(screen: &Screen) -> ComposerState {
+    let rows = &screen.rows;
+    if rows.len() < 4 {
+        return ComposerState::NotVisible;
+    }
+    let scan_floor = rows.len().saturating_sub(20);
+    // OpenCode v2 / v1 TUI composer:
+    //   ┃  <input or dimmed "Ask anything…">
+    //   ┃  Build auto · <Model>  <Provider>
+    //   ╹▀▀▀▀▀▀▀▀▀▀...
+    //   <cwd>  shift+tab agents  ctrl+p commands
+    let agent_row = (scan_floor..rows.len()).rev().find(|&y| {
+        rows.get(y)
+            .is_some_and(|r| is_opencode_agent_row(&row_text(r)))
+    });
+    if let Some(agent_y) = agent_row {
+        let has_frame_or_footer = rows
+            .get(agent_y.saturating_add(1)..)
+            .unwrap_or_default()
+            .iter()
+            .take(4)
+            .any(|r| {
+                let text = row_text(r);
+                let lower = text.to_ascii_lowercase();
+                is_opencode_bottom_frame(&text)
+                    || lower.contains("ctrl+p")
+                    || lower.contains("shift+tab")
+                    || lower.contains("tab agents")
+            });
+        if !has_frame_or_footer {
+            return ComposerState::NotVisible;
+        }
+        let mut input_rows = Vec::new();
+        let min_y = agent_y.saturating_sub(MAX_COMPOSER_INTERIOR_ROWS);
+        for y in (min_y..agent_y).rev() {
+            let Some(cells) = rows.get(y) else {
+                break;
+            };
+            let text = row_text(cells);
+            let trimmed = text.trim();
+            if trimmed.starts_with('┃') || trimmed.starts_with('│') {
+                input_rows.push((y, cells));
+            } else {
+                break;
+            }
+        }
+        if input_rows.is_empty() {
+            return ComposerState::NotVisible;
+        }
+        input_rows.reverse();
+        if input_rows
+            .iter()
+            .all(|(_, cells)| is_opencode_empty_input_row(cells))
+        {
+            return ComposerState::Empty;
+        }
+        let mut lines = Vec::new();
+        for (_, cells) in input_rows {
+            let raw = row_text(cells);
+            let trimmed = raw.trim_start();
+            let stripped = trimmed
+                .strip_prefix('┃')
+                .or_else(|| trimmed.strip_prefix('│'))
+                .unwrap_or(trimmed)
+                .trim();
+            if !stripped.is_empty() && !stripped.to_ascii_lowercase().starts_with("ask anything") {
+                lines.push(stripped.to_owned());
+            }
+        }
+        let draft = lines.join("\n").trim().to_owned();
+        return if draft.is_empty() {
+            ComposerState::Empty
+        } else {
+            ComposerState::HasDraft(draft)
+        };
+    }
+    ComposerState::NotVisible
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,6 +915,61 @@ mod tests {
             (BORDER, None),
         ]);
         assert_eq!(composer_state("agy", &agy_auth), ComposerState::NotVisible);
+
+        let pi_empty = screen_from_lines(&[
+            (BORDER, None),
+            ("", None),
+            (BORDER, None),
+            ("~/project (main)", None),
+            (
+                "0.0%/1.0M (auto)          (opencode-go) deepseek-v4.1-flash • high",
+                None,
+            ),
+        ]);
+        assert_eq!(composer_state("pi", &pi_empty), ComposerState::Empty);
+
+        let pi_draft = screen_from_lines(&[
+            (BORDER, None),
+            ("check failing tests", None),
+            (BORDER, None),
+            ("~/project (main)", None),
+            (
+                "0.0%/1.0M (auto)          (opencode-go) deepseek-v4.1-flash • high",
+                None,
+            ),
+        ]);
+        assert_eq!(
+            composer_state("pi", &pi_draft),
+            ComposerState::HasDraft("check failing tests".to_owned())
+        );
+
+        let opencode_empty = screen_from_lines(&[
+            ("  ┃  Ask anything... \"Fix broken tests\"", Some(5)),
+            ("  ┃  Build auto · DeepSeek V4.1 Flash  OpenCode Go", None),
+            ("  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀", None),
+            (
+                "  /tmp               shift+tab agents  ctrl+p commands",
+                None,
+            ),
+        ]);
+        assert_eq!(
+            composer_state("opencode", &opencode_empty),
+            ComposerState::Empty
+        );
+
+        let opencode_draft = screen_from_lines(&[
+            ("  ┃  summarize this repo", None),
+            ("  ┃  Build auto · DeepSeek V4.1 Flash  OpenCode Go", None),
+            ("  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀", None),
+            (
+                "  /tmp               shift+tab agents  ctrl+p commands",
+                None,
+            ),
+        ]);
+        assert_eq!(
+            composer_state("opencode", &opencode_draft),
+            ComposerState::HasDraft("summarize this repo".to_owned())
+        );
     }
 
     #[cfg(unix)]

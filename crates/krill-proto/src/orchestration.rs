@@ -2928,7 +2928,7 @@ pub fn worker_launch_profile(
                     normalized.as_str(),
                     "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
                 ),
-                "claude" | "openclaude" | "opencode" => {
+                "claude" | "openclaude" | "opencode" | "opencode2" => {
                     matches!(normalized.as_str(), "low" | "medium" | "high" | "max")
                 }
                 "agy" => matches!(
@@ -2973,15 +2973,43 @@ pub fn worker_launch_profile(
     if let Some(model_id) = resolved_model {
         profile.launch = without_worker_options(&profile.launch, &["--model", "-m"], None);
         profile.yolo_args = without_worker_options(&profile.yolo_args, &["--model", "-m"], None);
-        let model_flag = if runtime == "grok" { "-m" } else { "--model" };
-        profile.launch.extend([model_flag.to_owned(), model_id]);
+        if matches!(runtime, "opencode" | "opencode2") {
+            let mut spec = model_id;
+            if let Some(eff) = resolved_effort.take() {
+                spec.push('#');
+                spec.push_str(&eff);
+            }
+            let mut doc = match profile
+                .env
+                .get("OPENCODE_CONFIG_CONTENT")
+                .map(|raw| raw.trim())
+                .filter(|raw| !raw.is_empty())
+            {
+                Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+                    Ok(serde_json::Value::Object(map)) => map,
+                    _ => {
+                        return Err(invalid("OPENCODE_CONFIG_CONTENT must be a JSON object"));
+                    }
+                },
+                None => serde_json::Map::new(),
+            };
+            doc.insert("model".to_owned(), serde_json::Value::String(spec));
+            let encoded =
+                serde_json::to_string(&serde_json::Value::Object(doc)).map_err(invalid)?;
+            profile
+                .env
+                .insert("OPENCODE_CONFIG_CONTENT".to_owned(), encoded);
+        } else {
+            let model_flag = if runtime == "grok" { "-m" } else { "--model" };
+            profile.launch.extend([model_flag.to_owned(), model_id]);
+        }
     }
 
     if effort_requested {
         let flags: &[&str] = match runtime {
             "claude" | "openclaude" | "agy" => &["--effort"],
             "pi" | "omp" => &["--thinking"],
-            "opencode" => &["--variant"],
+            "opencode" | "opencode2" => &["--variant"],
             "grok" => &["--reasoning-effort"],
             _ => &[],
         };
@@ -3005,8 +3033,9 @@ pub fn worker_launch_profile(
                 format!("model_reasoning_effort=\"{mapped}\""),
             ],
             "claude" | "openclaude" | "agy" => ["--effort".to_owned(), eff],
-            "pi" | "omp" => ["--thinking".to_owned(), mapped.to_owned()],
-            "opencode" => ["--variant".to_owned(), eff],
+            "pi" => ["--thinking".to_owned(), eff],
+            "omp" => ["--thinking".to_owned(), mapped.to_owned()],
+            "opencode" | "opencode2" => ["--variant".to_owned(), eff],
             "grok" => ["--reasoning-effort".to_owned(), eff],
             _ => {
                 return Err(invalid(
@@ -7048,9 +7077,38 @@ mod frame_bound_tests {
         assert!(worker_launch_profile(grok_base, "grok", None, Some("max")).is_err());
         assert!(worker_launch_profile(grok_base, "grok", None, Some("minimal")).is_err());
 
+        let (_, pi_base) = agents.resolve("pi").unwrap();
+        let pi_max = worker_launch_profile(
+            pi_base,
+            "pi",
+            Some("anthropic/claude-sonnet-4-5"),
+            Some("max"),
+        )?;
+        assert_eq!(
+            pi_max.launch,
+            [
+                "pi",
+                "--model",
+                "anthropic/claude-sonnet-4-5",
+                "--thinking",
+                "max"
+            ]
+        );
+
         let (_, opencode_base) = agents.resolve("opencode").unwrap();
         let opencode = worker_launch_profile(opencode_base, "opencode", None, Some("high"))?;
         assert_eq!(opencode.launch, ["opencode", "--variant", "high"]);
+        let opencode_model = worker_launch_profile(
+            opencode_base,
+            "opencode",
+            Some("opencode-go/deepseek-v4.1-flash"),
+            Some("high"),
+        )?;
+        assert_eq!(opencode_model.launch, ["opencode"]);
+        let cfg: serde_json::Value =
+            serde_json::from_str(opencode_model.env.get("OPENCODE_CONFIG_CONTENT").unwrap())
+                .unwrap();
+        assert_eq!(cfg["model"], "opencode-go/deepseek-v4.1-flash#high");
 
         Ok(())
     }

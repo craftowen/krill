@@ -121,6 +121,13 @@ fn observe(record: &Value, state: &mut Value) {
     }
 }
 
+fn same_provider(snapshot_agent: &str, context_agent: &str) -> bool {
+    let snap = krill_proto::agent::canonical_id(snapshot_agent);
+    let ctx = krill_proto::agent::canonical_id(context_agent);
+    snap == ctx
+        || (matches!(snap, "opencode" | "opencode2") && matches!(ctx, "opencode" | "opencode2"))
+}
+
 pub(super) fn read(snapshot: &ChatPollSnapshot, context: &Context) -> io::Result<Value> {
     let agent = context.agent.as_str();
     let cache_key = (
@@ -131,7 +138,27 @@ pub(super) fn read(snapshot: &ChatPollSnapshot, context: &Context) -> io::Result
     let mut state =
         json!({"agent":agent,"model":null,"effort":null,"context":null,"models":[],"efforts":[]});
     if snapshot.bound
-        && krill_proto::agent::canonical_id(&snapshot.agent) == agent
+        && same_provider(&snapshot.agent, agent)
+        && std::path::Path::new(&snapshot.transcript_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
+        && !snapshot.session_id.is_empty()
+    {
+        let db_path = std::path::Path::new(&snapshot.transcript_path);
+        if let Some(meta) =
+            crate::agent_history::opencode_sqlite::read_session_meta(db_path, &snapshot.session_id)
+        {
+            if let Some(model) = meta.model.as_deref().filter(|v| command_value(v)) {
+                set(&mut state, "model", model.into());
+            }
+            if let Some(effort) = meta.effort.as_deref().filter(|v| command_value(v)) {
+                set(&mut state, "effort", effort.into());
+            }
+        }
+        return Ok(state);
+    }
+    if snapshot.bound
+        && same_provider(&snapshot.agent, agent)
         && let Ok(mut file) = fs::File::open(&snapshot.transcript_path)
     {
         let stamp = file_stamp(&file);

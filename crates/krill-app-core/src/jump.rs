@@ -76,6 +76,8 @@ impl Item {
                         | "cursor"
                         | "cursor-agent"
                         | "opencode"
+                        | "opencode2"
+                        | "pi"
                 )
             })
             .unwrap_or_default()

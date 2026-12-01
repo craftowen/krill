@@ -501,3 +501,148 @@ fn store_replace_preserves_group_writable_mode_past_umask() {
         0o664
     );
 }
+
+#[test]
+fn legacy_opencode_and_pi_receipts_upgrade_in_place_and_uninstall_cleanly() {
+    let home = Home::new();
+    let opencode_cfg = home.0.join(".config/opencode");
+    let server_plugin = crate::user_dirs::opencode_plugin(&opencode_cfg);
+    let tui_plugin = crate::user_dirs::opencode_tui_plugin(&opencode_cfg);
+    let tui_config = opencode_cfg.join("tui.json");
+    fs::create_dir_all(server_plugin.parent().unwrap()).unwrap();
+
+    // Existing Orca entry in tui.json must be preserved through upgrade and uninstall.
+    let orca_tui = serde_json::to_string_pretty(&serde_json::json!({
+        "plugin": ["file:///Users/me/.config/opencode/plugins/orca-opencode-status-tui/tui.js"]
+    }))
+    .unwrap()
+        + "\n";
+    fs::write(&tui_config, &orca_tui).unwrap();
+
+    let legacy_opencode_js =
+        "// Krill managed hook (MK-048).\nexport const KrillHook = async () => ({});\n";
+    fs::write(&server_plugin, legacy_opencode_js).unwrap();
+    let oc_receipt_path = hooks::receipt(&home.state(), Agent::OpenCode);
+    store::directory(oc_receipt_path.parent().unwrap()).unwrap();
+    let legacy_oc_receipt = Receipt {
+        agent: "opencode".to_owned(),
+        complete: true,
+        changes: vec![Change {
+            path: server_plugin.clone(),
+            before: None,
+            after: legacy_opencode_js.to_owned(),
+        }],
+        codex: None,
+    };
+    assert!(legacy_oc_receipt.needs_upgrade());
+    fs::write(
+        &oc_receipt_path,
+        serde_json::to_string_pretty(&legacy_oc_receipt).unwrap() + "\n",
+    )
+    .unwrap();
+
+    let upgraded_oc = install_hooks(
+        TargetAgent::Other(Agent::OpenCode),
+        &server_plugin,
+        &home.state(),
+        Path::new("/example/krill"),
+    )
+    .unwrap()
+    .expect("legacy opencode receipt should upgrade");
+    assert!(!upgraded_oc.needs_upgrade());
+    assert_eq!(upgraded_oc.changes.len(), 3);
+    assert!(
+        fs::read_to_string(&server_plugin)
+            .unwrap()
+            .contains(hooks::OPENCODE_HOOK_MARKER)
+    );
+    assert!(
+        fs::read_to_string(&tui_plugin)
+            .unwrap()
+            .contains(hooks::OPENCODE_HOOK_MARKER)
+    );
+    let tui_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&tui_config).unwrap()).unwrap();
+    assert_eq!(tui_after["plugin"].as_array().unwrap().len(), 2);
+
+    // User adds another plugin to tui.json after install; uninstall removes only Krill's entry.
+    let mut tui_edited = tui_after;
+    tui_edited["plugin"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("file:///custom/user.js"));
+    fs::write(
+        &tui_config,
+        serde_json::to_string_pretty(&tui_edited).unwrap() + "\n",
+    )
+    .unwrap();
+    Plan::prepare(
+        Action::Uninstall,
+        TargetAgent::Other(Agent::OpenCode),
+        &server_plugin,
+        &home.state(),
+        Path::new("/example/krill"),
+    )
+    .unwrap()
+    .unwrap()
+    .apply()
+    .unwrap();
+    assert!(!server_plugin.exists());
+    assert!(!tui_plugin.exists());
+    let tui_final: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&tui_config).unwrap()).unwrap();
+    assert_eq!(
+        tui_final["plugin"],
+        serde_json::json!([
+            "file:///Users/me/.config/opencode/plugins/orca-opencode-status-tui/tui.js",
+            "file:///custom/user.js"
+        ])
+    );
+
+    // Legacy Pi receipt upgrades in place when unmodified, and refuses when user-modified.
+    let pi_ext = hooks::pi_extension_path(&home.0.join(".pi/agent"));
+    fs::create_dir_all(pi_ext.parent().unwrap()).unwrap();
+    let legacy_pi = "// Krill managed Pi extension.\nexport default function (pi) {}\n";
+    fs::write(&pi_ext, legacy_pi).unwrap();
+    let pi_receipt_path = hooks::receipt(&home.state(), Agent::Pi);
+    let legacy_pi_receipt = Receipt {
+        agent: "pi".to_owned(),
+        complete: true,
+        changes: vec![Change {
+            path: pi_ext.clone(),
+            before: None,
+            after: legacy_pi.to_owned(),
+        }],
+        codex: None,
+    };
+    assert!(legacy_pi_receipt.needs_upgrade());
+    fs::write(
+        &pi_receipt_path,
+        serde_json::to_string_pretty(&legacy_pi_receipt).unwrap() + "\n",
+    )
+    .unwrap();
+    let upgraded_pi = install_hooks(
+        TargetAgent::Other(Agent::Pi),
+        &pi_ext,
+        &home.state(),
+        Path::new("/example/krill"),
+    )
+    .unwrap()
+    .expect("legacy pi receipt should upgrade");
+    assert!(!upgraded_pi.needs_upgrade());
+    assert!(
+        fs::read_to_string(&pi_ext)
+            .unwrap()
+            .contains(hooks::PI_EXTENSION_MARKER)
+    );
+    assert!(
+        install_hooks(
+            TargetAgent::Other(Agent::Pi),
+            &pi_ext,
+            &home.state(),
+            Path::new("/example/krill"),
+        )
+        .unwrap()
+        .is_none()
+    );
+}
