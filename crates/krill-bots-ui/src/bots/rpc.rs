@@ -170,6 +170,9 @@ pub fn decode_png_avatar(bytes: &[u8]) -> Result<Arc<gpui::Image>, String> {
 
 /// Default read timeout for slow/mutating bot daemon RPC calls (OAuth/sync/tidy/look-around/spawn).
 const BOT_RPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Dedicated read timeout for `SendBotChatPrompt`: daemon `deliver_owner_prompt` waits up to
+/// `PREAMBLE_SERIAL_WAIT` (32s) plus `deliver_bot_input` submit confirmation (`DAEMON-2`/`CHAT-3`).
+const BOT_RPC_PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
 /// Tighter read timeout for lightweight read-only daemon state queries (prevents hung remote polls).
 const BOT_RPC_FAST_READ_TIMEOUT: Duration = Duration::from_secs(8);
 const BOT_RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -263,6 +266,9 @@ fn return_pooled_conn(target: &HostTarget, stream: UnixStream, epoch: u64) {
 }
 
 fn read_timeout_for(req: &BotRpcRequest) -> Duration {
+    if matches!(req, BotRpcRequest::SendBotChatPrompt { .. }) {
+        return BOT_RPC_PROMPT_TIMEOUT;
+    }
     if !req.is_read_only() {
         return BOT_RPC_READ_TIMEOUT;
     }
@@ -707,10 +713,13 @@ pub struct SidebarBot {
 }
 
 impl SidebarBot {
-    /// The bot's Home Chat: its session that no Slack/Discord/… thread or group chat owns.
+    /// The bot's live Home Chat (`CHAT-1`): its live session (`s.live`) that no external thread
+    /// or group chat owns (`s.link_id.is_none() && s.kind == BotSessionKind::Home`).
     #[must_use]
     pub fn home_session(&self) -> Option<&BotSessionSummary> {
-        self.sessions.iter().find(|s| is_home_chat_session(s))
+        self.sessions
+            .iter()
+            .find(|s| s.live && is_home_chat_session(s))
     }
 
     #[must_use]
@@ -1642,12 +1651,87 @@ mod tests {
             "dormant post-reboot chat must stay visible in sidebar instead of disappearing"
         );
         assert_eq!(
-            row.home_session().map(|s| s.session_id),
-            Some(SessionId(41_800)),
-            "dormant Home Chat must be found by home_session() so clicking resumes it"
+            row.home_session(),
+            None,
+            "CHAT-1: dormant (`live: false`) Home Chat must not be returned by home_session() so opening routes through StartBotSession/DAEMON-10 instead of cold-resuming a login shell"
         );
         assert_eq!(row.sessions[0].session_id, SessionId(41_800));
         assert_eq!(row.sessions[1].session_id, SessionId(41_900));
+    }
+
+    /// CHAT-1: `SidebarBot::home_session()` must strictly require `live == true`,
+    /// `link_id.is_none()`, and `kind == BotSessionKind::Home`, never falling back to exited,
+    /// linked, Group, Chat, or Schedule sessions.
+    #[test]
+    fn chat1_home_session_requires_live_unlinked_home_kind() {
+        use krill_proto::bots::BotSessionKind;
+
+        let bot = BotConfig::new(
+            BotId::new("chat1-home").unwrap(),
+            "Chat1 Home",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let mk =
+            |id: u64, live: bool, link_id: Option<&str>, kind: BotSessionKind| BotSessionSummary {
+                session_id: SessionId(id),
+                bot_id: bot.id.clone(),
+                link_id: link_id.map(str::to_owned),
+                pid: if live {
+                    1000 + u32::try_from(id).unwrap()
+                } else {
+                    0
+                },
+                live,
+                working: false,
+                label: format!("s-{id}"),
+                created_at_ms: 1_700_000_000_000 + id,
+                kind,
+                last_error: None,
+            };
+
+        let non_home_sessions = vec![
+            mk(10, false, None, BotSessionKind::Home),
+            mk(11, true, Some("slack-1"), BotSessionKind::Home),
+            mk(12, true, Some("group:grp-1"), BotSessionKind::Group),
+            mk(13, true, None, BotSessionKind::Group),
+            mk(14, true, None, BotSessionKind::Chat),
+            mk(15, true, None, BotSessionKind::Schedule),
+            mk(16, true, None, BotSessionKind::External),
+        ];
+        let snap = sidebar_snapshot(std::slice::from_ref(&bot), &[], &[], &non_home_sessions);
+        assert_eq!(
+            snap.bots[0].home_session(),
+            None,
+            "exited, linked, or non-Home sessions must never be treated as Home Chat"
+        );
+
+        let mut with_live_home = non_home_sessions;
+        with_live_home.push(mk(17, true, None, BotSessionKind::Home));
+        let snap_live = sidebar_snapshot(&[bot], &[], &[], &with_live_home);
+        assert_eq!(
+            snap_live.bots[0].home_session().map(|s| s.session_id),
+            Some(SessionId(17)),
+            "only the live unlinked BotSessionKind::Home session may be returned"
+        );
+    }
+
+    /// DAEMON-2 / CHAT-3: `SendBotChatPrompt` must allow longer than `krilld`'s 32s
+    /// `PREAMBLE_SERIAL_WAIT` + submit confirmation margin so slow bot startups never time out
+    /// prematurely and trigger draft restore / double delivery.
+    #[test]
+    fn daemon2_send_bot_chat_prompt_timeout_exceeds_preamble_wait() {
+        let req = BotRpcRequest::SendBotChatPrompt {
+            bot_id: BotId::new("slow-boot").unwrap(),
+            session_id: SessionId(42),
+            prompt: "hello".into(),
+        };
+        let timeout = read_timeout_for(&req);
+        assert!(
+            timeout >= Duration::from_secs(45),
+            "SendBotChatPrompt read timeout must exceed daemon PREAMBLE_SERIAL_WAIT (32s) + confirm margin, got {timeout:?}"
+        );
     }
 
     #[test]

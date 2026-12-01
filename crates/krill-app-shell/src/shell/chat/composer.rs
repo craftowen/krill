@@ -474,11 +474,21 @@ impl Shell {
                                         ac.close();
                                     }
                                     if cmd_str == "/clear" {
+                                        // CHAT-11: Execute `/clear` directly instead of routing
+                                        // through `submit_chat_prompt`, which would bypass clear
+                                        // when `draft_attachments`, `side_chat_mode`, or
+                                        // `editing_queued` is active.
+                                        if let Some(clear_pane) = this.chat_pane(&key) {
+                                            this.execute_chat_clear(
+                                                &key,
+                                                clear_pane,
+                                                Some(window),
+                                                cx,
+                                            );
+                                        }
                                         input_state.update(cx, |state, cx| {
-                                            state.set_value("/clear".to_owned(), window, cx);
                                             state.focus(window, cx);
                                         });
-                                        this.submit_chat_prompt(&key, window, cx);
                                         return;
                                     }
                                     input_state.update(cx, |state, cx| {
@@ -594,6 +604,13 @@ impl Shell {
                     cx.notify();
                 }));
             if let Some(search_input) = search_input {
+                // CHAT-17: Keep model search placeholder in sync across live language switches.
+                krill_app_core::i18n::sync_input_placeholder(
+                    &search_input,
+                    ctext::PICKER_MODEL_SEARCH_PLACEHOLDER.get(),
+                    window,
+                    cx,
+                );
                 popup = popup.child(
                     div()
                         .id(SharedString::from(format!(
@@ -1121,12 +1138,15 @@ impl Shell {
                 }))
         });
 
+        let blocked_reason = self.chat_submit_blocked_reason(&key, cx);
         let submission = if self.chat.prompt_tasks.contains_key(&key)
             || self.paste_queue.has_pending_for(pane)
         {
             super::ComposerSubmissionState::InFlight
         } else if self.chat.prompt_review.contains(&key) {
             super::ComposerSubmissionState::ReviewRequired
+        } else if blocked_reason.is_some() {
+            super::ComposerSubmissionState::Blocked
         } else {
             super::ComposerSubmissionState::Ready
         };
@@ -2652,13 +2672,26 @@ impl Shell {
                                         } else {
                                             palette.foreground.opacity(0.4)
                                         };
+                                        let send_tooltip = match blocked_reason {
+                                            Some(super::ChatSubmitBlock::PausedBot) => {
+                                                krill_app_core::i18n::catalog::bots::OPEN_CHAT_PAUSED_TOOLTIP.get()
+                                            }
+                                            Some(super::ChatSubmitBlock::ExitedSession) => {
+                                                krill_app_core::i18n::catalog::detached::EXITED
+                                                    .get()
+                                            }
+                                            Some(super::ChatSubmitBlock::Starting) => {
+                                                krill_app_core::i18n::catalog::bots::GRP_STARTING.get()
+                                            }
+                                            None => ctext::SEND.get(),
+                                        };
                                         Button::new(SharedString::from(format!(
                                             "desktop-chat-send-{}",
                                             pane.get()
                                         )))
                                         .debug_selector(|| "desktop-chat-send".into())
                                         .icon(Icon::new(IconName::ArrowUp).size(px(ui::ICON_MD)))
-                                        .tooltip(ctext::SEND.get())
+                                        .tooltip(send_tooltip)
                                         .custom(
                                             ButtonCustomVariant::new(cx)
                                                 .color(bg)
@@ -2712,41 +2745,93 @@ impl Shell {
 
     pub(super) fn render_chat_prompt_notices(
         &self,
+        pane: super::super::PaneId,
         key: &ChatKey,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let palette = ui::palette(cx);
+        let pid = pane.get();
         let mut notices = Vec::new();
         if self.chat.poll_failed.contains(key) && !self.is_remote_host_offline(&key.0, cx) {
             notices.push(
                 ui::error_banner(palette, ctext::POLL_FAILED.get())
-                    .id("chat-poll-error")
+                    .id(SharedString::from(format!("chat-poll-error-{pid}")))
                     .debug_selector(|| "chat-poll-error".into())
                     .into_any_element(),
             );
         }
+        let prompt_error_text = self.chat.prompt_error_messages.get(key).map(String::as_str);
         if self.chat.prompt_failed.contains(key) {
             let dismiss_key = key.clone();
+            let banner_text = prompt_error_text.unwrap_or_else(|| ctext::PROMPT_FAILED.get());
             notices.push(
-                ui::error_banner(palette, ctext::PROMPT_FAILED.get())
-                    .id("chat-prompt-error")
+                ui::error_banner(palette, banner_text)
+                    .id(SharedString::from(format!("chat-prompt-error-{pid}")))
                     .debug_selector(|| "chat-prompt-error".into())
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
-                        Button::new("chat-prompt-error-dismiss")
-                            .debug_selector(|| "chat-prompt-error-dismiss".into())
-                            .icon(IconName::Close)
-                            .tooltip(ctext::DISMISS_ERROR.get())
-                            .accessibility_label(ctext::DISMISS_ERROR.get())
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.chat.prompt_failed.remove(&dismiss_key);
-                                cx.notify();
-                            })),
+                        Button::new(SharedString::from(format!(
+                            "chat-prompt-error-dismiss-{pid}"
+                        )))
+                        .debug_selector(|| "chat-prompt-error-dismiss".into())
+                        .icon(IconName::Close)
+                        .tooltip(ctext::DISMISS_ERROR.get())
+                        .accessibility_label(ctext::DISMISS_ERROR.get())
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.chat.prompt_failed.remove(&dismiss_key);
+                            this.chat.prompt_error_messages.remove(&dismiss_key);
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        // DAEMON-2: Surface `BotSessionSummary.last_error` in Chat UI when non-empty and not
+        // already dismissed or duplicated by the active prompt error banner.
+        if let Some(last_err) = self
+            .chat_bot_session_summary(key)
+            .and_then(|s| s.last_error.as_deref())
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            && self
+                .chat
+                .dismissed_bot_session_errors
+                .get(key)
+                .map(String::as_str)
+                != Some(last_err)
+            && prompt_error_text != Some(last_err)
+        {
+            let dismiss_key = key.clone();
+            let dismissed_text = last_err.to_owned();
+            notices.push(
+                ui::error_banner(palette, last_err)
+                    .id(SharedString::from(format!("chat-bot-session-error-{pid}")))
+                    .debug_selector(|| "chat-bot-session-error".into())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "chat-bot-session-error-dismiss-{pid}"
+                        )))
+                        .debug_selector(|| "chat-bot-session-error-dismiss".into())
+                        .icon(IconName::Close)
+                        .tooltip(ctext::DISMISS_ERROR.get())
+                        .accessibility_label(ctext::DISMISS_ERROR.get())
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.chat
+                                .dismissed_bot_session_errors
+                                .insert(dismiss_key.clone(), dismissed_text.clone());
+                            cx.notify();
+                        })),
                     )
                     .into_any_element(),
             );
@@ -2755,24 +2840,26 @@ impl Shell {
             let dismiss_key = key.clone();
             notices.push(
                 ui::error_banner(palette, ctext::MULTILINE_BLOCKED.get())
-                    .id("chat-multiline-error")
+                    .id(SharedString::from(format!("chat-multiline-error-{pid}")))
                     .debug_selector(|| "chat-multiline-error".into())
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
-                        Button::new("chat-multiline-error-dismiss")
-                            .debug_selector(|| "chat-multiline-error-dismiss".into())
-                            .icon(IconName::Close)
-                            .tooltip(ctext::DISMISS_ERROR.get())
-                            .accessibility_label(ctext::DISMISS_ERROR.get())
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.chat.multiline_blocked.remove(&dismiss_key);
-                                cx.notify();
-                            })),
+                        Button::new(SharedString::from(format!(
+                            "chat-multiline-error-dismiss-{pid}"
+                        )))
+                        .debug_selector(|| "chat-multiline-error-dismiss".into())
+                        .icon(IconName::Close)
+                        .tooltip(ctext::DISMISS_ERROR.get())
+                        .accessibility_label(ctext::DISMISS_ERROR.get())
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.chat.multiline_blocked.remove(&dismiss_key);
+                            cx.notify();
+                        })),
                     )
                     .into_any_element(),
             );
@@ -2783,7 +2870,7 @@ impl Shell {
             .get(key)
             .is_some_and(|log| log.meta.rate_limited)
         {
-            notices.push(self.render_rate_limit_banner(key, cx));
+            notices.push(self.render_rate_limit_banner(pane, key, cx));
         }
         if self.chat.prompt_review.contains(key) {
             notices.push(
@@ -2796,11 +2883,11 @@ impl Shell {
                     .gap_2()
                     .child(
                         ui::error_banner(palette, ctext::PROMPT_REVIEW.get())
-                            .id("chat-prompt-review")
+                            .id(SharedString::from(format!("chat-prompt-review-{pid}")))
                             .debug_selector(|| "chat-prompt-review".into()),
                     )
                     .child(
-                        Button::new("chat-prompt-review-done")
+                        Button::new(SharedString::from(format!("chat-prompt-review-done-{pid}")))
                             .debug_selector(|| "chat-prompt-review-done".into())
                             .label(ctext::REVIEW_DONE.get())
                             .small()
@@ -2824,9 +2911,15 @@ impl Shell {
     /// Orca's `NativeChatUsageLimitRow` (`#47079`): the gauge, "{agent} 사용량 한도에 도달했습니다"
     /// with when it can continue, Switch account, Continue after switch even when reset time is
     /// unknown, auto-continue clock, and more-options dropdown.
-    fn render_rate_limit_banner(&self, key: &ChatKey, cx: &mut Context<Self>) -> AnyElement {
+    fn render_rate_limit_banner(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
         let palette = ui::palette(cx);
+        let pid = pane.get();
         let now = self.chat_now_secs();
         let info = self.chat_limit_info(key, cx);
         let ready_after_switch = self.rate_limit_ready_after_switch(key, cx);
@@ -2851,21 +2944,23 @@ impl Shell {
         if ready_after_switch {
             let continue_key = key.clone();
             tools = tools.child(
-                Button::new("chat-rate-limit-continue")
-                    .debug_selector(|| "chat-rate-limit-continue".into())
-                    .label(ctext::LIMIT_CONTINUE_NOW.get())
-                    .primary()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.continue_after_rate_limit(&continue_key, cx);
-                    })),
+                Button::new(SharedString::from(format!(
+                    "chat-rate-limit-continue-{pid}"
+                )))
+                .debug_selector(|| "chat-rate-limit-continue".into())
+                .label(ctext::LIMIT_CONTINUE_NOW.get())
+                .primary()
+                .xsmall()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.continue_after_rate_limit(&continue_key, cx);
+                })),
             );
         }
         let alternatives = self
             .sidebar
             .read(cx)
             .session_account_alternatives(&key.0, key.1);
-        let switch = Button::new("chat-switch-account")
+        let switch = Button::new(SharedString::from(format!("chat-switch-account-{pid}")))
             .debug_selector(|| "chat-switch-account".into())
             .icon(gpui_kit_assets::IconName::ArrowLeftRight)
             .small()
@@ -2944,22 +3039,24 @@ impl Shell {
             let time = rate_limit::reset_clock(reset_at).unwrap_or_default();
             let label = ctext::LIMIT_CANCEL_AT.format(&[("time", &time)]);
             tools = tools.child(
-                Button::new("chat-auto-continue-cancel")
-                    .debug_selector(|| "chat-auto-continue-cancel".into())
-                    .icon(gpui_kit_assets::IconName::Clock)
-                    .tooltip(label.clone())
-                    .accessibility_label(label)
-                    .small()
-                    .ghost()
-                    .selected(true)
-                    .on_click(cx.listener({
-                        let key = key.clone();
-                        move |this, _, _, cx| this.cancel_auto_continue(&key, cx)
-                    })),
+                Button::new(SharedString::from(format!(
+                    "chat-auto-continue-cancel-{pid}"
+                )))
+                .debug_selector(|| "chat-auto-continue-cancel".into())
+                .icon(gpui_kit_assets::IconName::Clock)
+                .tooltip(label.clone())
+                .accessibility_label(label)
+                .small()
+                .ghost()
+                .selected(true)
+                .on_click(cx.listener({
+                    let key = key.clone();
+                    move |this, _, _, cx| this.cancel_auto_continue(&key, cx)
+                })),
             );
         } else if resumable && !ready_after_switch {
             tools = tools.child(
-                Button::new("chat-auto-continue-arm")
+                Button::new(SharedString::from(format!("chat-auto-continue-arm-{pid}")))
                     .debug_selector(|| "chat-auto-continue-arm".into())
                     .icon(gpui_kit_assets::IconName::Clock)
                     .tooltip(ctext::LIMIT_TURN_ON_AUTO.get())
@@ -2978,7 +3075,7 @@ impl Shell {
         let copy_text = format!("{title} {status}").trim().to_owned();
         let more_shell = cx.weak_entity();
         tools = tools.child(
-            Button::new("chat-rate-limit-more")
+            Button::new(SharedString::from(format!("chat-rate-limit-more-{pid}")))
                 .debug_selector(|| "chat-rate-limit-more".into())
                 .icon(gpui_kit_assets::IconName::Ellipsis)
                 .tooltip(ctext::MORE_OPTIONS.get())
@@ -3014,7 +3111,7 @@ impl Shell {
                 }),
         );
         div()
-            .id("chat-rate-limit-banner")
+            .id(SharedString::from(format!("chat-rate-limit-banner-{pid}")))
             .debug_selector(|| "chat-rate-limit-banner".into())
             .w_full()
             .min_w_0()

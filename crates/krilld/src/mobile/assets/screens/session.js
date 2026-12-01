@@ -1665,6 +1665,7 @@
       const mine = () => !disposed && !self.dead && owner === self;
       if (![...parked.values()].some((e) => e.el === mount)) mount.remove();
       mount = self.el;
+      mount.hidden = viewMode === "chat";
       primaryPane.append(mount);
       handle = self.handle = M.terminal.mount(mount, {
         sessionId: target.id,
@@ -1732,6 +1733,7 @@
           draw();
         },
       });
+      handle.setInputActive?.(activePane === 0);
       if (viewMode !== "chat" && activePane === 0) M.activeTerminal = handle;
     }
 
