@@ -778,9 +778,6 @@ impl View {
             .insert(bot_id.clone(), statuses.clone());
         self.all_connector_statuses.retain(|s| &s.bot_id != bot_id);
         self.all_connector_statuses.extend(statuses.iter().cloned());
-        self.connectors
-            .statuses_cache
-            .insert(bot_id.clone(), statuses.clone());
         if self.selected_bot_id.as_ref().is_none_or(|id| id == bot_id) {
             self.connectors.bot_statuses = statuses;
         }
