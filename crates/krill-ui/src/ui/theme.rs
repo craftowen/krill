@@ -78,6 +78,11 @@ pub fn titlebar(title: impl Into<SharedString>) -> TitlebarOptions {
         traffic_light_position: cfg!(target_os = "macos").then_some(TRAFFIC_LIGHT_INSET),
     }
 }
+
+/// macOS 투명 제목 표시줄을 쓰는 창은 앱이 직접 드래그(`Window::start_window_move`)와
+/// 더블클릭(`Window::titlebar_double_click`)을 처리한다. `AppKit`이 제목 표시줄 클릭을
+/// 시스템 드래그/더블클릭으로 가로채 지연·중복 실행하지 않도록 `app_owns_titlebar_drag`를 켠다.
+pub const APP_OWNS_TITLEBAR_DRAG: bool = cfg!(target_os = "macos");
 /// 탭 바 높이(1단 통합 상단 바와 동일하게 36px).
 pub const TAB_BAR_HEIGHT: Pixels = px(36.);
 /// Orca 탭 너비(`tab-width-rules.ts`: 기본 180px·넓은 화면 220px·최소 72px).

@@ -16852,3 +16852,269 @@ fn workspace_closing_does_not_leak_for_shared_session_and_guards_offline_host(
         );
     });
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn macos_titlebar_double_click_covers_empty_regions_and_ignores_interactive_controls(
+    cx: &mut TestAppContext,
+) {
+    let double_click = |cx: &mut gpui::VisualTestContext, pos: gpui::Point<Pixels>| {
+        for click_count in 1..=2 {
+            cx.simulate_event(gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers: gpui::Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers: gpui::Modifiers::none(),
+                click_count,
+            });
+        }
+        cx.run_until_parked();
+    };
+
+    let (view, cx) = open(cx, state_path("macos-titlebar-doubleclick"));
+    cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+    cx.run_until_parked();
+
+    let count =
+        |cx: &mut gpui::VisualTestContext| cx.read(krill_app_core::ui::titlebar_double_click_count);
+    let moves =
+        |cx: &mut gpui::VisualTestContext| cx.read(krill_app_core::ui::titlebar_window_move_count);
+
+    assert_eq!(count(cx), 0);
+
+    // 1. Sidebar titlebar: empty drag area and brand title trigger titlebar double-click.
+    let sidebar_bar = cx.debug_bounds("sidebar-titlebar").unwrap();
+    let toggle_sidebar = cx.debug_bounds("toggle-sidebar").unwrap();
+    let hist_prev = cx.debug_bounds("sidebar-history-prev").unwrap();
+    let sidebar_empty = gpui::point(
+        (toggle_sidebar.right() + hist_prev.left()) / 2.,
+        sidebar_bar.center().y,
+    );
+    double_click(cx, sidebar_empty);
+    assert_eq!(count(cx), 1, "sidebar titlebar empty drag region must zoom");
+
+    let brand = cx.debug_bounds("titlebar-brand-mark").unwrap();
+    double_click(cx, brand.center());
+    assert_eq!(count(cx), 2, "sidebar brand title must zoom");
+
+    // 2. Sidebar interactive buttons (disabled history button & toggle-sidebar) must NOT trigger.
+    double_click(cx, hist_prev.center());
+    assert_eq!(
+        count(cx),
+        2,
+        "disabled sidebar-history-prev button must not trigger titlebar double-click"
+    );
+    double_click(cx, toggle_sidebar.center());
+    assert_eq!(
+        count(cx),
+        2,
+        "toggle-sidebar double-click must not trigger titlebar double-click"
+    );
+    // Ensure sidebar is expanded again for subsequent checks.
+    view.update(cx, |s, cx| {
+        if s.sidebar_collapsed {
+            s.toggle_sidebar(cx);
+        }
+    });
+    cx.run_until_parked();
+
+    // 3. Center titlebar: empty TabBar space right of last tab AND titlebar-drag both trigger.
+    let tab0 = cx.debug_bounds("session-tab-0").unwrap();
+    let overflow = cx.debug_bounds("tab-overflow-menu").unwrap();
+    let tabbar_empty = gpui::point((tab0.right() + overflow.left()) / 2., tab0.center().y);
+    double_click(cx, tabbar_empty);
+    assert_eq!(
+        count(cx),
+        3,
+        "empty space inside TabBar right of last tab must trigger titlebar double-click"
+    );
+
+    let drag_strip = cx.debug_bounds("titlebar-drag").unwrap();
+    double_click(cx, drag_strip.center());
+    assert_eq!(
+        count(cx),
+        4,
+        "titlebar-drag strip must trigger titlebar double-click"
+    );
+
+    // 4. Center titlebar interactive controls must NOT trigger titlebar double-click.
+    double_click(cx, tab0.center());
+    assert_eq!(
+        count(cx),
+        4,
+        "double-clicking a session tab must rename it without zooming the window"
+    );
+    // Dismiss tab rename modal before testing toolbar buttons.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    let new_tab = cx.debug_bounds("new-tab").unwrap();
+    double_click(cx, new_tab.center());
+    assert_eq!(
+        count(cx),
+        4,
+        "rapidly clicking new-tab (+) must not trigger titlebar double-click"
+    );
+
+    let overflow_btn = cx.debug_bounds("tab-overflow-menu").unwrap();
+    double_click(cx, overflow_btn.center());
+    assert_eq!(
+        count(cx),
+        4,
+        "tab-overflow-menu button must not trigger titlebar double-click"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // 5. Right panel top bar empty space triggers, while its tab/action buttons do NOT.
+    let diff_top = cx.debug_bounds("diff-panel-top-bar").unwrap();
+    let diff_checks = cx.debug_bounds("diff-tab-checks").unwrap();
+    let diff_refresh = cx.debug_bounds("diff-refresh").unwrap();
+    if f32::from(diff_refresh.left() - diff_checks.right()) > 12.0 {
+        let right_empty = gpui::point(
+            (diff_checks.right() + diff_refresh.left()) / 2.,
+            diff_top.center().y,
+        );
+        double_click(cx, right_empty);
+        assert_eq!(
+            count(cx),
+            5,
+            "right panel top bar empty space must trigger titlebar double-click"
+        );
+    }
+    let before_right_btn = count(cx);
+    double_click(cx, diff_checks.center());
+    double_click(cx, diff_refresh.center());
+    assert_eq!(
+        count(cx),
+        before_right_btn,
+        "right panel tab/action buttons must not trigger titlebar double-click"
+    );
+
+    // 6. Dragging empty titlebar initiates native window move; dragging a tab does NOT.
+    let tab0 = cx.debug_bounds("session-tab-0").unwrap();
+    let moves_before = moves(cx);
+    cx.simulate_mouse_down(tab0.center(), MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: gpui::point(tab0.center().x + px(12.), tab0.center().y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: gpui::Modifiers::none(),
+    });
+    cx.simulate_mouse_up(
+        gpui::point(tab0.center().x + px(12.), tab0.center().y),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        moves(cx),
+        moves_before,
+        "dragging a tab must not trigger native window move"
+    );
+
+    let drag_strip = cx.debug_bounds("titlebar-drag").unwrap();
+    cx.simulate_mouse_down(
+        drag_strip.center(),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: gpui::point(drag_strip.center().x + px(8.), drag_strip.center().y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: gpui::Modifiers::none(),
+    });
+    cx.simulate_mouse_up(
+        gpui::point(drag_strip.center().x + px(8.), drag_strip.center().y),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        moves(cx),
+        moves_before + 1,
+        "dragging empty titlebar space must initiate native window move"
+    );
+
+    // 7. Bot workspace: empty titlebar & bot panel top bar trigger double-click, while bot Home tab & buttons do NOT.
+    let home_sid = SessionId(791);
+    view.update(cx, |s, cx| {
+        s.layout.activate(0);
+        let pane = s.layout.active_tab().focused;
+        s.layout.set_session(pane, home_sid);
+        s.sidebar_bots = vec![section_bot(
+            "bot-titlebar",
+            "TitlebarBot",
+            vec![live_chat("bot-titlebar", 791, None)],
+        )];
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let before_bot = count(cx);
+    let bot_home_tab = cx.debug_bounds("session-tab-0").unwrap();
+    double_click(cx, bot_home_tab.center());
+    assert_eq!(
+        count(cx),
+        before_bot,
+        "double-clicking bot Home tab must not trigger titlebar double-click"
+    );
+
+    let bot_new_tab = cx.debug_bounds("new-tab").unwrap();
+    let bot_tabbar_empty = gpui::point(
+        (bot_home_tab.right() + bot_new_tab.left()) / 2.,
+        bot_home_tab.center().y,
+    );
+    double_click(cx, bot_tabbar_empty);
+    assert_eq!(
+        count(cx),
+        before_bot + 1,
+        "empty space inside bot workspace TabBar must trigger titlebar double-click"
+    );
+
+    let bot_drag = cx.debug_bounds("titlebar-drag").unwrap();
+    double_click(cx, bot_drag.center());
+    assert_eq!(
+        count(cx),
+        before_bot + 2,
+        "bot workspace titlebar drag region must trigger titlebar double-click"
+    );
+
+    // Collapsed sidebar: traffic-light padding in titlebar left of toggle-sidebar still zooms.
+    view.update(cx, super::Shell::toggle_sidebar);
+    cx.run_until_parked();
+    let collapsed_toggle = cx.debug_bounds("toggle-sidebar").unwrap();
+    let before_collapsed = count(cx);
+    double_click(
+        cx,
+        gpui::point(collapsed_toggle.left() / 2., collapsed_toggle.center().y),
+    );
+    assert_eq!(
+        count(cx),
+        before_collapsed + 1,
+        "titlebar traffic-light padding when sidebar collapsed must trigger titlebar double-click"
+    );
+
+    // 8. In-app Settings modal header must NOT trigger main-window titlebar double-click.
+    view.update(cx, |s, cx| {
+        s.open_settings(krill_app_core::settings::AdminTab::Appearance, None, cx);
+    });
+    cx.run_until_parked();
+    let modal_header = cx.debug_bounds("admin-page-header").unwrap();
+    let modal_close = cx.debug_bounds("admin-modal-close").unwrap();
+    let before_modal = count(cx);
+    double_click(
+        cx,
+        gpui::point(modal_close.left() - px(24.), modal_header.center().y),
+    );
+    assert_eq!(
+        count(cx),
+        before_modal,
+        "double-clicking in-app Settings modal header must not zoom the main window"
+    );
+}

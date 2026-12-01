@@ -863,6 +863,216 @@ pub fn session_hover_card_view(
     .build(window, cx)
 }
 
+#[derive(Default)]
+struct TitlebarActionStats {
+    double_clicks: u64,
+    window_moves: u64,
+}
+
+impl gpui::Global for TitlebarActionStats {}
+
+/// 지금까지 macOS 투명 제목 표시줄 더블클릭으로 네이티브 창 확대/최소화를 호출한 횟수(테스트 검증용).
+#[must_use]
+pub fn titlebar_double_click_count(cx: &gpui::App) -> u64 {
+    cx.try_global::<TitlebarActionStats>()
+        .map_or(0, |stats| stats.double_clicks)
+}
+
+/// 지금까지 macOS 투명 제목 표시줄 드래그로 네이티브 창 이동을 시작한 횟수(테스트 검증용).
+#[must_use]
+pub fn titlebar_window_move_count(cx: &gpui::App) -> u64 {
+    cx.try_global::<TitlebarActionStats>()
+        .map_or(0, |stats| stats.window_moves)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct TitlebarPointerState {
+    active: Option<(gpui::WindowId, ElementId, TitlebarPress)>,
+}
+
+#[cfg(target_os = "macos")]
+impl gpui::Global for TitlebarPointerState {}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+enum TitlebarPress {
+    DragCandidate(gpui::Point<Pixels>),
+    DoubleClick(gpui::Point<Pixels>),
+}
+
+#[cfg(target_os = "macos")]
+const TITLEBAR_DRAG_THRESHOLD_PX: f64 = 2.0;
+
+#[cfg(target_os = "macos")]
+const TITLEBAR_DOUBLE_CLICK_SLOP_PX: f64 = 8.0;
+
+#[cfg(target_os = "macos")]
+fn clear_titlebar_press_if_matches(window_id: gpui::WindowId, key: &ElementId, cx: &mut gpui::App) {
+    if cx.has_global::<TitlebarPointerState>() {
+        let state = cx.global_mut::<TitlebarPointerState>();
+        if matches!(&state.active, Some((w, k, _)) if *w == window_id && k == key) {
+            state.active = None;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn record_titlebar_double_click(cx: &mut gpui::App) {
+    if !cx.has_global::<TitlebarActionStats>() {
+        cx.set_global(TitlebarActionStats::default());
+    }
+    let stats = cx.global_mut::<TitlebarActionStats>();
+    stats.double_clicks = stats.double_clicks.saturating_add(1);
+}
+
+#[cfg(target_os = "macos")]
+fn record_titlebar_window_move(cx: &mut gpui::App) {
+    if !cx.has_global::<TitlebarActionStats>() {
+        cx.set_global(TitlebarActionStats::default());
+    }
+    let stats = cx.global_mut::<TitlebarActionStats>();
+    stats.window_moves = stats.window_moves.saturating_add(1);
+}
+
+#[cfg(target_os = "macos")]
+fn perform_titlebar_double_click(window: &mut gpui::Window, cx: &mut gpui::App) {
+    if window.is_fullscreen() || window.is_simple_fullscreen() {
+        return;
+    }
+    record_titlebar_double_click(cx);
+    window.titlebar_double_click();
+}
+
+#[cfg(target_os = "macos")]
+fn start_titlebar_window_move(window: &mut gpui::Window, cx: &mut gpui::App) {
+    if window.is_fullscreen() || window.is_simple_fullscreen() {
+        return;
+    }
+    record_titlebar_window_move(cx);
+    // `TestWindow::start_window_move` panics with `unimplemented!()`; only call the native
+    // window drag when backed by a real OS window handle.
+    if raw_window_handle::HasWindowHandle::window_handle(window).is_ok() {
+        window.start_window_move();
+    }
+}
+
+/// macOS 투명 제목 표시줄 영역에 창 드래그와 네이티브 더블클릭 동작(`AppleActionOnDoubleClick`)을 붙인다.
+///
+/// 제목 표시줄 안의 인터랙티브 자식(버튼·탭·드롭다운 등)은 `block_mouse_except_scroll`이나
+/// `window.prevent_default()`로 이벤트를 막아 오작동하지 않게 한다. Windows·Linux는 OS 기본
+/// 제목 표시줄을 쓰므로 요소를 그대로 돌려준다.
+///
+/// `window.use_keyed_state` 대신 `App` 전역 상태를 써서 렌더 패스 밖에서 호출되는 단위 테스트
+/// 헬퍼(예: `render_bot_panel` 직접 호출)에서도 안전하게 동작한다.
+pub fn titlebar_chrome(
+    el: Stateful<Div>,
+    key: impl Into<ElementId>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Stateful<Div> {
+    let _ = (window, cx);
+    #[cfg(target_os = "macos")]
+    {
+        use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+
+        let key = key.into();
+        let down_key = key.clone();
+        let move_key = key.clone();
+        let up_key = key.clone();
+        let down_out_key = key.clone();
+        let up_out_key = key;
+
+        el.on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                let window_id = window.window_handle().window_id();
+                if window.default_prevented() || event.modifiers.modified() {
+                    clear_titlebar_press_if_matches(window_id, &down_key, cx);
+                    return;
+                }
+                if !cx.has_global::<TitlebarPointerState>() {
+                    cx.set_global(TitlebarPointerState::default());
+                }
+                let state = cx.global_mut::<TitlebarPointerState>();
+                state.active = match event.click_count {
+                    1 => Some((
+                        window_id,
+                        down_key.clone(),
+                        TitlebarPress::DragCandidate(event.position),
+                    )),
+                    2 => Some((
+                        window_id,
+                        down_key.clone(),
+                        TitlebarPress::DoubleClick(event.position),
+                    )),
+                    _ => None,
+                };
+            },
+        )
+        .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+            let window_id = window.window_handle().window_id();
+            let drag_origin =
+                cx.try_global::<TitlebarPointerState>()
+                    .and_then(|state| match &state.active {
+                        Some((w, k, TitlebarPress::DragCandidate(origin)))
+                            if *w == window_id && *k == move_key =>
+                        {
+                            Some(*origin)
+                        }
+                        _ => None,
+                    });
+            let Some(origin) = drag_origin else {
+                return;
+            };
+            if event.pressed_button != Some(MouseButton::Left) {
+                clear_titlebar_press_if_matches(window_id, &move_key, cx);
+            } else if (event.position - origin).magnitude() >= TITLEBAR_DRAG_THRESHOLD_PX {
+                clear_titlebar_press_if_matches(window_id, &move_key, cx);
+                start_titlebar_window_move(window, cx);
+            }
+        })
+        .on_mouse_up(
+            MouseButton::Left,
+            move |event: &MouseUpEvent, window, cx| {
+                let window_id = window.window_handle().window_id();
+                let press = if cx.has_global::<TitlebarPointerState>() {
+                    let state = cx.global_mut::<TitlebarPointerState>();
+                    if matches!(&state.active, Some((w, k, _)) if *w == window_id && *k == up_key) {
+                        state.active.take().map(|(_, _, press)| press)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let Some(press) = press else {
+                    return;
+                };
+                if let TitlebarPress::DoubleClick(origin) = press
+                    && event.click_count == 2
+                    && !window.default_prevented()
+                    && !event.modifiers.modified()
+                    && (event.position - origin).magnitude() <= TITLEBAR_DOUBLE_CLICK_SLOP_PX
+                {
+                    perform_titlebar_double_click(window, cx);
+                }
+            },
+        )
+        .on_mouse_down_out(move |_, window, cx| {
+            clear_titlebar_press_if_matches(window.window_handle().window_id(), &down_out_key, cx);
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+            clear_titlebar_press_if_matches(window.window_handle().window_id(), &up_out_key, cx);
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = key;
+        el
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1396,5 +1606,159 @@ mod tests {
                 "days={days} Ko"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct TitlebarChromeProbe {
+        button_clicks: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl gpui::Render for TitlebarChromeProbe {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui_component::Disableable as _;
+            let clicks = self.button_clicks.clone();
+            let bar = div()
+                .id("probe-titlebar")
+                .debug_selector(|| "probe-titlebar".into())
+                .w(px(400.))
+                .h(crate::ui::TITLEBAR_HEIGHT)
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div().flex_none().block_mouse_except_scroll().child(
+                        Button::new("probe-enabled-btn")
+                            .debug_selector(|| "probe-enabled-btn".into())
+                            .label("Act")
+                            .xsmall()
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    ),
+                )
+                .child(
+                    div().flex_none().block_mouse_except_scroll().child(
+                        Button::new("probe-disabled-btn")
+                            .debug_selector(|| "probe-disabled-btn".into())
+                            .label("Off")
+                            .xsmall()
+                            .disabled(true),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("probe-empty-drag")
+                        .debug_selector(|| "probe-empty-drag".into())
+                        .flex_1()
+                        .h_full(),
+                );
+            super::titlebar_chrome(bar, "probe-titlebar-chrome", window, cx)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn simulate_double_click(
+        vcx: &mut gpui::VisualTestContext,
+        pos: gpui::Point<Pixels>,
+        modifiers: gpui::Modifiers,
+    ) {
+        for click_count in 1..=2 {
+            vcx.simulate_event(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            });
+            vcx.simulate_event(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count,
+            });
+        }
+        vcx.run_until_parked();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn titlebar_chrome_handles_empty_double_click_and_drag_without_affecting_buttons(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let button_clicks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let clicks_ref = button_clicks.clone();
+        let window = cx.add_window(move |_, _| TitlebarChromeProbe {
+            button_clicks: clicks_ref,
+        });
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        let empty = vcx.debug_bounds("probe-empty-drag").unwrap().center();
+        let enabled_btn = vcx.debug_bounds("probe-enabled-btn").unwrap().center();
+        let disabled_btn = vcx.debug_bounds("probe-disabled-btn").unwrap().center();
+
+        // Single click on empty area does not zoom or move.
+        vcx.simulate_mouse_down(empty, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(empty, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(vcx.read(super::titlebar_double_click_count), 0);
+        assert_eq!(vcx.read(super::titlebar_window_move_count), 0);
+
+        // Double click on empty area triggers native titlebar double-click once.
+        simulate_double_click(&mut vcx, empty, gpui::Modifiers::none());
+        assert_eq!(vcx.read(super::titlebar_double_click_count), 1);
+        assert_eq!(vcx.read(super::titlebar_window_move_count), 0);
+
+        // Modified double click (Shift) is ignored.
+        simulate_double_click(
+            &mut vcx,
+            empty,
+            gpui::Modifiers {
+                shift: true,
+                ..gpui::Modifiers::none()
+            },
+        );
+        assert_eq!(vcx.read(super::titlebar_double_click_count), 1);
+
+        // Double click on enabled or disabled buttons does not trigger titlebar double-click.
+        simulate_double_click(&mut vcx, enabled_btn, gpui::Modifiers::none());
+        assert_eq!(button_clicks.get(), 2);
+        assert_eq!(vcx.read(super::titlebar_double_click_count), 1);
+
+        simulate_double_click(&mut vcx, disabled_btn, gpui::Modifiers::none());
+        assert_eq!(vcx.read(super::titlebar_double_click_count), 1);
+
+        // Dragging empty area past threshold starts native window move; micro-jitter does not.
+        vcx.simulate_mouse_down(empty, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_event(gpui::MouseMoveEvent {
+            position: point(empty.x + px(1.), empty.y),
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: gpui::Modifiers::none(),
+        });
+        vcx.run_until_parked();
+        assert_eq!(vcx.read(super::titlebar_window_move_count), 0);
+
+        vcx.simulate_event(gpui::MouseMoveEvent {
+            position: point(empty.x + px(6.), empty.y),
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: gpui::Modifiers::none(),
+        });
+        vcx.simulate_mouse_up(
+            point(empty.x + px(6.), empty.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.run_until_parked();
+        assert_eq!(vcx.read(super::titlebar_window_move_count), 1);
+        assert_eq!(vcx.read(super::titlebar_double_click_count), 1);
+
+        // In fullscreen, titlebar double-click is suppressed.
+        vcx.update(|window, _| window.toggle_fullscreen());
+        simulate_double_click(&mut vcx, empty, gpui::Modifiers::none());
+        assert_eq!(vcx.read(super::titlebar_double_click_count), 1);
     }
 }

@@ -338,6 +338,7 @@ pub(super) fn open_shell(
         titlebar: Some(krill_app_core::ui::titlebar(
             krill_app_core::i18n::catalog::security::APP_MENU.get(),
         )),
+        app_owns_titlebar_drag: krill_app_core::ui::APP_OWNS_TITLEBAR_DRAG,
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {

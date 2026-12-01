@@ -2996,6 +2996,7 @@ fn window_options(cx: &App) -> WindowOptions {
             cx,
         ))),
         titlebar: Some(crate::ui::titlebar(text::TITLE.get())),
+        app_owns_titlebar_drag: crate::ui::APP_OWNS_TITLEBAR_DRAG,
         ..Default::default()
     }
 }
@@ -12854,6 +12855,8 @@ struct SettingsFrame {
     nav_width: gpui::Pixels,
     /// 신호등 버튼이 모달 위로 겹칠 때 그것을 피하는 왼쪽 여백.
     traffic_lights: gpui::Pixels,
+    /// 별도 OS 창 루트로 열렸는지(모달일 때는 상단 띠를 창 제목 표시줄로 취급하지 않는다).
+    own_window: bool,
 }
 
 impl SettingsFrame {
@@ -12865,7 +12868,8 @@ impl SettingsFrame {
         // 메인 창이 낮으면 모달이 제목 표시줄까지 올라와 신호등 버튼과 겹친다.
         let over_title_bar = (viewport.height - modal.height) / 2.
             < crate::ui::TRAFFIC_LIGHT_INSET.y + crate::ui::SPACE_4;
-        let traffic_lights = if window.root::<SettingsView>().flatten().is_some() {
+        let own_window = window.root::<SettingsView>().flatten().is_some();
+        let traffic_lights = if own_window {
             crate::ui::TRAFFIC_LIGHT_PAD
         } else if over_title_bar {
             (crate::ui::TRAFFIC_LIGHT_PAD - (viewport.width - modal.width) / 2.).max(px(0.))
@@ -12881,6 +12885,7 @@ impl SettingsFrame {
                 crate::ui::SETTINGS_NAV_WIDTH
             },
             traffic_lights,
+            own_window,
         }
     }
 
@@ -12983,6 +12988,7 @@ impl SettingsView {
     fn render_page_band(
         &self,
         frame: SettingsFrame,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         use gpui_component::{IconName, Sizable as _};
@@ -13006,12 +13012,14 @@ impl SettingsView {
             .when(parent == tab, |d| d.child(tab.icon_element().small()))
             .when(parent != tab, |d| {
                 d.child(
-                    layout::ghost("admin-page-back", parent.label())
-                        .icon(IconName::ChevronLeft)
-                        .xsmall()
-                        .flex_none()
-                        .debug_selector(|| "admin-page-back".into())
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_tab(parent, cx))),
+                    div().flex_none().block_mouse_except_scroll().child(
+                        layout::ghost("admin-page-back", parent.label())
+                            .icon(IconName::ChevronLeft)
+                            .xsmall()
+                            .flex_none()
+                            .debug_selector(|| "admin-page-back".into())
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_tab(parent, cx))),
+                    ),
                 )
                 .child(
                     div()
@@ -13021,7 +13029,7 @@ impl SettingsView {
                 )
             })
             .child(title);
-        div()
+        let band = div()
             .id("admin-page-header")
             .debug_selector(|| "admin-page-header".into())
             .h(frame.band_height())
@@ -13040,21 +13048,30 @@ impl SettingsView {
             .pr_3()
             .border_b_1()
             .border_color(p.border)
-            .window_control_area(gpui::WindowControlArea::Drag)
+            .when(frame.own_window, |d| {
+                d.window_control_area(gpui::WindowControlArea::Drag)
+            })
             .child(crumb)
             .child(
-                Button::new("admin-modal-close")
-                    .icon(IconName::Close)
-                    .ghost()
-                    .xsmall()
-                    .flex_none()
-                    .tooltip(crate::i18n::catalog::add_project::CLOSE.get())
-                    .accessibility_label(crate::i18n::catalog::add_project::CLOSE.get())
-                    .debug_selector(|| "admin-modal-close".into())
-                    .on_click(cx.listener(|_, _, window, cx| {
-                        close_settings_page_for(Some(cx.entity_id()), window, cx);
-                    })),
-            )
+                div().flex_none().block_mouse_except_scroll().child(
+                    Button::new("admin-modal-close")
+                        .icon(IconName::Close)
+                        .ghost()
+                        .xsmall()
+                        .flex_none()
+                        .tooltip(crate::i18n::catalog::add_project::CLOSE.get())
+                        .accessibility_label(crate::i18n::catalog::add_project::CLOSE.get())
+                        .debug_selector(|| "admin-modal-close".into())
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            close_settings_page_for(Some(cx.entity_id()), window, cx);
+                        })),
+                ),
+            );
+        if frame.own_window {
+            crate::ui::titlebar_chrome(band, "admin-page-header-titlebar", window, cx)
+        } else {
+            band
+        }
     }
 
     /// 넓은 모양과 좁은 모양이 같이 쓰는 검색 칸.
@@ -13141,6 +13158,7 @@ impl SettingsView {
         search_field: gpui::Stateful<gpui::Div>,
         hits: Option<&[(AdminTab, crate::i18n::Message)]>,
         frame: SettingsFrame,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let p = crate::ui::palette(cx);
@@ -13198,6 +13216,26 @@ impl SettingsView {
                     })),
             );
         }
+        let nav_title = div()
+            .id("admin-nav-title")
+            .debug_selector(|| "admin-nav-title".into())
+            .h(frame.band_height())
+            .flex_none()
+            .flex()
+            .items_center()
+            .pl(crate::ui::SPACE_2.max(frame.traffic_lights))
+            .mb(-crate::ui::SPACE_2)
+            .when(frame.own_window, |d| {
+                d.window_control_area(gpui::WindowControlArea::Drag)
+            })
+            .text_size(crate::ui::TEXT_SM)
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(text::TITLE.get());
+        let nav_title = if frame.own_window {
+            crate::ui::titlebar_chrome(nav_title, "admin-nav-title-titlebar", window, cx)
+        } else {
+            nav_title
+        };
         div()
             .id("admin-sidebar")
             .debug_selector(|| "admin-sidebar".into())
@@ -13215,20 +13253,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_2p5()
-            .child(
-                div()
-                    .debug_selector(|| "admin-nav-title".into())
-                    .h(frame.band_height())
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .pl(crate::ui::SPACE_2.max(frame.traffic_lights))
-                    .mb(-crate::ui::SPACE_2)
-                    .window_control_area(gpui::WindowControlArea::Drag)
-                    .text_size(crate::ui::TEXT_SM)
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(text::TITLE.get()),
-            )
+            .child(nav_title)
             .child(search_field)
             .child(tabs)
             .child(div().flex_1())
@@ -13537,9 +13562,9 @@ impl Render for SettingsView {
         let navigation = if frame.compact {
             self.render_compact_nav(search_field, cx)
         } else {
-            self.render_settings_nav(search_field, searching.then_some(&*hits), frame, cx)
+            self.render_settings_nav(search_field, searching.then_some(&*hits), frame, window, cx)
         };
-        let band = self.render_page_band(frame, cx);
+        let band = self.render_page_band(frame, window, cx);
 
         self.search_focus.rendered.set(false);
         let main = if searching {

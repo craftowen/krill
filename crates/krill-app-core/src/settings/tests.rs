@@ -2382,7 +2382,9 @@ fn settings_window_draws_themed_titlebar(cx: &mut TestAppContext) {
     let d = dir("themed-titlebar");
     init(cx, &d);
     cx.update(|cx| {
-        let titlebar = window_options(cx).titlebar.expect("titlebar options");
+        let opts = window_options(cx);
+        assert_eq!(opts.app_owns_titlebar_drag, cfg!(target_os = "macos"));
+        let titlebar = opts.titlebar.expect("titlebar options");
         assert!(titlebar.appears_transparent);
         assert!(titlebar.traffic_light_position.is_some());
     });
@@ -2402,6 +2404,54 @@ fn settings_window_draws_themed_titlebar(cx: &mut TestAppContext) {
     let close = vcx.debug_bounds("admin-modal-close").expect("close");
     assert!(close.left() >= band.left() && close.bottom() <= band.bottom());
     assert!(vcx.debug_bounds("admin-titlebar").is_none());
+
+    #[cfg(target_os = "macos")]
+    {
+        let double_click = |vcx: &mut gpui::VisualTestContext, pos: gpui::Point<gpui::Pixels>| {
+            for click_count in 1..=2 {
+                vcx.simulate_event(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position: pos,
+                    modifiers: gpui::Modifiers::none(),
+                    click_count,
+                    first_mouse: false,
+                });
+                vcx.simulate_event(gpui::MouseUpEvent {
+                    button: gpui::MouseButton::Left,
+                    position: pos,
+                    modifiers: gpui::Modifiers::none(),
+                    click_count,
+                });
+            }
+            vcx.run_until_parked();
+        };
+
+        // Standalone Settings window: empty space on nav title and page header triggers titlebar double-click.
+        double_click(vcx, title.center());
+        assert_eq!(vcx.read(crate::ui::titlebar_double_click_count), 1);
+
+        let header_empty = gpui::point(close.left() - px(24.), band.center().y);
+        double_click(vcx, header_empty);
+        assert_eq!(vcx.read(crate::ui::titlebar_double_click_count), 2);
+
+        // Close button inside header must not trigger titlebar double-click (click 1 closes the window).
+        vcx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: close.center(),
+            modifiers: gpui::Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: close.center(),
+            modifiers: gpui::Modifiers::none(),
+            click_count: 2,
+        });
+        vcx.run_until_parked();
+        assert_eq!(cx.read(crate::ui::titlebar_double_click_count), 2);
+    }
+
     fs::remove_dir_all(d).ok();
 }
 
