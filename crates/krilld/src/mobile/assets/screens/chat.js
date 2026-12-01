@@ -1208,6 +1208,7 @@ input.focus?.();
 return true;
 }
 let composing = false,
+compositionEndedAt = 0,
 disposed = false,
 pollTimer = null,
 inFlight = false,
@@ -1530,6 +1531,7 @@ closeSuggestions();
 });
 input.addEventListener("compositionend", () => {
 composing = false;
+compositionEndedAt = Date.now();
 suggest();
 });
 function currentAttachments() {
@@ -1686,8 +1688,7 @@ if (host.style) host.style.background = "";
 host.replaceChildren(svg);
 }
 function openContextSheet() {
-const status =
-entry.composerStatus?.agent === chatAgent()
+const status = matchesChatAgent(entry.composerStatus?.agent)
 ? entry.composerStatus
 : null,
 percent = status?.context?.percent;
@@ -1816,6 +1817,20 @@ composer.append(box, photoPicker);
 for (const row of [attachment, leading, contextMeter])
 globalThis.MkKeyboard?.keepFocus(row, ctx.signal);
 // Read-only discovery is scoped to this mount, host cache and current provider/workspace.
+const CANONICAL_AGENTS = new Set(["claude", "codex", "agy", "cursor", "opencode", "pi"]);
+function normScopeAgent(a) {
+if (typeof M.agentKey === "function") {
+const k = M.agentKey(a);
+if (k) return k;
+}
+const raw = String(a || "").trim().toLowerCase();
+if (!raw) return "";
+if (raw === "antigravity" || raw === "agy") return "agy";
+if (raw === "claude code" || raw === "claude") return "claude";
+if (raw === "cursor cli" || raw === "cursor") return "cursor";
+if (raw === "open code" || raw === "opencode") return "opencode";
+return raw;
+}
 function chatAgent() {
 return (
 M.sessionAgent?.({
@@ -1825,6 +1840,23 @@ M.sessionAgent?.({
 entry.agent ||
 ""
 );
+}
+function matchesChatAgent(observed) {
+const cur = chatAgent();
+if (!observed) return !cur;
+if (observed === cur) return true;
+const normObs = normScopeAgent(observed),
+normCur = normScopeAgent(cur);
+if (normObs && normObs === normCur) return true;
+const prof = state.sessions?.get(sessionId)?.profile_id;
+if (
+prof &&
+!CANONICAL_AGENTS.has(normScopeAgent(prof)) &&
+CANONICAL_AGENTS.has(normObs)
+) {
+return true;
+}
+return false;
 }
 function ownsEntry() {
 return (
@@ -1846,29 +1878,55 @@ appliedTimer = null;
 function syncReadScope() {
 const sess = state.sessions?.get(sessionId);
 if (!sess) return;
+const sKey = ctx.sessionKey?.(sessionId) ?? sessionId,
+normAgent = normScopeAgent(sess.agent),
+cwd = sess.cwd || "",
+groupKey = sess.groupKey || "",
+provider = sess.provider || "",
+accountId = sess.account_id || "",
+profileId = sess.profile_id || "";
 const key = JSON.stringify([
-ctx.sessionKey?.(sessionId) ?? sessionId,
-sess.agent,
-sess.cwd,
-sess.groupKey,
-sess.provider,
-sess.account_id,
-sess.profile_id,
-sess.command_context,
+sKey,
+normAgent,
+cwd,
+groupKey,
+provider,
+accountId,
+profileId,
 ]);
 if (entry.readScope === key) return;
 const changed = entry.readScope !== undefined;
 const wasSynthetic = !!entry.readScopeSynthetic;
+const prevKey = entry.readScopeSessionKey;
 const prevAgent = entry.readScopeAgent || "";
+const prevCwd = entry.readScopeCwd || "";
+const prevGroup = entry.readScopeGroup || "";
+const prevProvider = entry.readScopeProvider || "";
+const prevAccount = entry.readScopeAccount || "";
+const prevProfile = entry.readScopeProfile || "";
 entry.readScope = key;
 entry.readScopeSynthetic = !!sess._synthetic;
-entry.readScopeAgent = sess.agent || "";
+entry.readScopeSessionKey = sKey;
+entry.readScopeAgent = normAgent;
+entry.readScopeCwd = cwd;
+entry.readScopeGroup = groupKey;
+entry.readScopeProvider = provider;
+entry.readScopeAccount = accountId;
+entry.readScopeProfile = profileId;
 if (!changed) return;
-if (
-wasSynthetic &&
-!sess._synthetic &&
-(!prevAgent || !sess.agent || prevAgent === sess.agent)
-) {
+const sameSession = prevKey === sKey,
+compatibleAgent = !prevAgent || !normAgent || prevAgent === normAgent,
+entryAgent = normScopeAgent(entry.agent),
+agentHydrationMatch = !prevAgent && (!entryAgent || entryAgent === normAgent),
+firstHydration =
+sameSession &&
+(prevAgent === normAgent || agentHydrationMatch) &&
+(!prevCwd || prevCwd === cwd) &&
+prevGroup === groupKey &&
+prevProvider === provider &&
+prevAccount === accountId &&
+prevProfile === profileId;
+if ((wasSynthetic && !sess._synthetic && compatibleAgent) || firstHydration) {
 return;
 }
 earlierEpoch++;
@@ -1888,7 +1946,12 @@ lastSuccess = entry.lastSuccess = 0;
 failures = 0;
 pollStatus.hidden = true;
 following = true;
+subscribed = false;
+subscribedOffset = null;
+subscribedConn = null;
 renderItems();
+syncChatSubscription();
+if (!inFlight) pollNow();
 }
 function requestLatest() {
 refreshLatest = true;
@@ -2304,6 +2367,7 @@ return;
 }
 }
 if (event.key === "Enter") {
+if (Date.now() - compositionEndedAt < 80) return;
 const modSubmit = Boolean(event.metaKey || event.ctrlKey),
 plainEnter = !event.shiftKey && !event.altKey && !modSubmit,
 desktopPointer =
@@ -2677,7 +2741,7 @@ const current = () => statusFlight === flight && active() && scope() === binding
 flight.promise = Promise.resolve().then(async () => {
 try {
 const data = await ctx.rpc({action:"chat_composer", session:sessionId});
-if (!current() || data?.agent !== chatAgent() || data.generation && data.generation !== generation) return;
+if (!current() || !matchesChatAgent(data?.agent) || data.generation && data.generation !== generation) return;
 if (entry.model && data.model && data.model !== entry.model.statusBefore && !matchesModel(chatAgent(), entry.model.id, data.model)) entry.model = null;
 else if (entry.model && ((data.effort && data.effort !== entry.model.statusEffortBefore) || (data.effort === null && data.model && matchesModel(chatAgent(), entry.model.id, data.model) && data.effort_supported === false))) entry.model.effort = data.effort;
 const gotModel = Boolean(data?.model || (data?.supported && data?.model_label));
@@ -2711,7 +2775,7 @@ return selected === observed || agent === "claude" && ["opus","sonnet","haiku","
 function syncAgent() {
 const context = scope(),
 agent = chatAgent(),
-status = entry.composerStatus?.agent === agent ? entry.composerStatus : null,
+status = matchesChatAgent(entry.composerStatus?.agent) ? entry.composerStatus : null,
 currentEntryModel = entry.model?.agent === agent && entry.model.scope === context ? entry.model : null,
 currentModel = currentEntryModel?.label || null,
 observedModel = currentModel || status?.model_label || status?.model,
@@ -3353,10 +3417,32 @@ t(
 }
 }
 voiceCtl?.onSend?.(text);
+if (
+state.sessions?.get(sessionId)?.exited &&
+typeof opts.onSendExited === "function" &&
+!attList.length
+) {
+await opts.onSendExited(text);
+if (entry.progress === progress) entry.progress.phase = "accepted";
+entry.notifyComposer?.();
+if (fromDraft) {
+if (
+(entry.draftVersion || 0) === version &&
+drafts.get(sessionId) === text
+) {
+drafts.delete(sessionId);
+saveDrafts();
+entry.notifyComposer?.({ version, text });
+}
+}
+return;
+}
 const maybeClear = /^\/(clear|new)$/i.test(text.trim());
 if (maybeClear) entry.clearing = true;
 const rpcRes = await ctx.rpc(rpcPayload);
 if (rpcRes?.cleared) {
+if (typeof rpcRes.cleared_at_ms === "number")
+entry.clearedAtMs = rpcRes.cleared_at_ms;
 entry.clearEpoch = (entry.clearEpoch || 0) + 1;
 earlierEpoch++;
 earlierQueued = false;
@@ -3931,7 +4017,7 @@ return true;
 return false;
 }
 function syncLiveFallbackPrompt() {
-const statusLp = entry.composerStatus?.agent === chatAgent() ? entry.composerStatus?.live_prompt : null;
+const statusLp = matchesChatAgent(entry.composerStatus?.agent) ? entry.composerStatus?.live_prompt : null;
 const lp = capability("live_prompt_reply") ? statusLp : null;
 const hasPermItem = entry.items.some((it) => it.kind === "permission");
 const show = Boolean(
@@ -5415,6 +5501,8 @@ item.text === progress.text,
 )
 )
 progress.confirmed = true;
+const sessionErr =
+sess?.turn_error || sess?.last_error || sess?.startup_stall || "";
 let status = sess?.state || "Unknown",
 message = sess?.lines?.at(-1) || "";
 if (state.connection?.phase !== "ready") {
@@ -5439,7 +5527,10 @@ message = t(
 );
 } else if (sess?.exited) {
 status = "Exited";
-message = t("Session ended.");
+message = sessionErr || t("Session ended.");
+} else if (sessionErr) {
+status = sess?.turn_error || sess?.last_error ? "Blocked" : "Waiting";
+message = sessionErr;
 } else if (
 changed &&
 ["Waiting", "Blocked", "Done"].includes(sess?.state)
@@ -5491,6 +5582,16 @@ message = t("Waiting for input");
 } else if (status !== "Working") message = t("Response received");
 }
 }
+} else if (sessionErr) {
+status = sess?.exited
+? "Exited"
+: sess?.turn_error || sess?.last_error
+? "Blocked"
+: "Waiting";
+message = sessionErr;
+} else if (botSession && sess?.exited) {
+status = "Exited";
+message = t("Session ended.");
 }
 const unconfirmed = progress && !progress.confirmed,
 // Online, the status above already names the send phase.
@@ -5507,7 +5608,7 @@ draft = unconfirmed ? progress.text || t("Photo") : "",
 badge = t(status),
 bare = (text) => text.replace(/[….]+$/, "");
 statusLine.hidden =
-!liveQuestion && !progress &&
+!liveQuestion && !progress && !sessionErr && !(botSession && sess?.exited) &&
 state.connection?.phase === "ready" &&
 !["Waiting", "Blocked", "Working"].includes(status);
 statusBadge.textContent = badge;
@@ -5829,6 +5930,32 @@ incoming.some(
 ).catch(() => {});
 syncChatSubscription();
 }
+function applyCrossClientClear(clearedAtMs) {
+entry.clearedAtMs = clearedAtMs;
+entry.clearEpoch = (entry.clearEpoch || 0) + 1;
+earlierEpoch++;
+earlierQueued = false;
+failedEarlier = false;
+autoBlocked = null;
+resetHistory = false;
+refreshLatest = false;
+failures = 0;
+pollStatus.hidden = true;
+following = true;
+clearTranscript(true);
+entry.offset = 0;
+entry.generation = "";
+entry.initialized = false;
+entry.loaded = true;
+entry.latestRecovery = false;
+entry.progress = null;
+subscribed = false;
+subscribedOffset = null;
+subscribedConn = null;
+renderItems();
+updateStatus();
+syncChatSubscription();
+}
 function handlePush(p) {
 if (
 disposed ||
@@ -5844,12 +5971,20 @@ state.connection?.phase !== "ready"
 )
 return;
 if (p.push === "chat_stale") {
+requestLatest();
 pollNow();
 return;
 }
 if (p.push !== "chat_delta" || !p.data || typeof p.data !== "object")
 return;
 const res = p.data;
+if (
+typeof res.cleared_at_ms === "number" &&
+res.cleared_at_ms > (entry.clearedAtMs || 0)
+) {
+applyCrossClientClear(res.cleared_at_ms);
+if (!res.bound && !(res.items || []).length) return;
+}
 const changed = Boolean(
 entry.generation && res.generation && entry.generation !== res.generation,
 );
@@ -5910,7 +6045,7 @@ try {
 // v0.1.37 이하 데몬은 latest를 모르는 필드로 거부한다. chat_tail이 없는 데몬이 그렇게 거부하면 처음부터 이어 읽는다(빈 화면으로 남기지 않는다).
 if (entry.noTail && state.snapshot?.capabilities?.chat_tail === true)
 entry.noTail = false;
-const start = entry.offset;
+let start = entry.offset;
 let latest = !entry.initialized || refreshLatest,
 res = await ctx.rpc({
 action: "chat_poll",
@@ -5923,6 +6058,28 @@ return;
 if (!res)
 throw new Error(t("Transcript changed. Return to latest and retry."));
 if (!res.bound && entry.clearing) return;
+if (
+typeof res.cleared_at_ms === "number" &&
+res.cleared_at_ms > (entry.clearedAtMs || 0)
+) {
+applyCrossClientClear(res.cleared_at_ms);
+start = 0;
+if (!res.bound && !(res.items || []).length) return;
+}
+if (
+!res.bound &&
+typeof res.cleared_at_ms === "number" &&
+entry.clearedAtMs === res.cleared_at_ms &&
+!entry.items.length
+) {
+entry.loaded = true;
+entry.latestRecovery = false;
+pollStatus.hidden = true;
+renderItems();
+updateStatus();
+syncChatSubscription();
+return;
+}
 let changed =
 entry.generation &&
 res.generation &&
@@ -5948,6 +6105,13 @@ throw new Error(
 t("Transcript changed. Return to latest and retry."),
 );
 if (!res.bound && entry.clearing) return;
+if (
+typeof res.cleared_at_ms === "number" &&
+res.cleared_at_ms > (entry.clearedAtMs || 0)
+) {
+applyCrossClientClear(res.cleared_at_ms);
+if (!res.bound && !(res.items || []).length) return;
+}
 latest = true;
 changed = true;
 }
@@ -6219,6 +6383,7 @@ schedule();
 return {
 insertText,
 pollNow,
+refreshStatus,
 setQuestion,
 openQuestion,
 setVisible(next) {
@@ -6227,6 +6392,7 @@ visible = !!next;
 if (changed) visibilityChanged();
 },
 update() {
+active();
 if (!canReadEarlier()) {
 earlierEpoch++;
 earlierQueued = false;
@@ -6237,6 +6403,7 @@ pollQueued = true;
 if (picker && picker.scope !== scope()) closeSuggestions();
 updateStatus();
 updateComposer();
+syncChatSubscription();
 pollNow(); refreshStatus();
 },
 unmount() {

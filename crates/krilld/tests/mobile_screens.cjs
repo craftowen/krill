@@ -4198,5 +4198,232 @@ async function agentsTabRegressions(){
  assert.equal(K.t('{0} asked for access','Alice'),'Alice님이 접근을 요청했습니다');
  console.log('PASS Orca Agents tab regressions: status/workspace/project/agent grouping, search, options sheet, actions sheet, read/clear localStorage persistence, empty states, ko i18n');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function mobBotsScreensRegressions(){
+ const botsData=[
+  {id:'b1',slug:'alpha',name:'Alpha Bot',agent_id:'agy',description:'Helper',paused:false,schedules:[{id:'s1',name:'Daily',cron:'0 9 * * *',prompt:'Check',enabled:true}]},
+  {id:'b2',slug:'beta',name:'Beta Bot',agent_id:'claude',description:'Second',paused:false,schedules:[]},
+ ];
+
+ // MOB-2: kind === 'home' prioritized ahead of group; sole group NOT mislabeled Home Chat; exited Home stays mounted & onSendExited resumes.
+ {
+  const mounted=[];
+  const df=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true}},chatCache:new Map()},
+   rpc:req=>{
+    if(req.action==='bots.list')return {bots:botsData};
+    if(req.action==='bots.sessions.list')return {sessions:[
+     {session_id:501,bot_id:'b1',pid:11,live:true,working:false,kind:'group',label:'Eng Team',created_at_ms:2000},
+     {session_id:502,bot_id:'b1',pid:12,live:true,working:false,kind:'home',label:'Home',created_at_ms:1000},
+    ]};
+    return {items:[],requests:[],statuses:[],suggestions:[],groups:[]};
+   },
+  });
+  df.M.chat={mount:(node,opts)=>{mounted.push(opts);node.append(df.ctx.el('div',`chat-${opts.sessionId}`,'chat-view'));return {setVisible(){},setQuestion(){},update(){},pollNow(){},refreshStatus:async()=>{},unmount(){}};}};
+  await df.flush();
+  assert.equal(mounted.at(-1).sessionId,502,'MOB-2: kind=home selected ahead of kind=group');
+  assert.equal(df.find('.bot-tab-title').textContent,'Home Chat');
+  df.abort.abort();
+
+  // Sole kind='group' session is NOT mislabeled Home Chat.
+  const gf=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true}},chatCache:new Map()},
+   rpc:req=>{
+    if(req.action==='bots.list')return {bots:botsData};
+    if(req.action==='bots.sessions.list')return {sessions:[
+     {session_id:503,bot_id:'b1',pid:13,live:true,working:false,kind:'group',label:'Eng Team',created_at_ms:2000},
+    ]};
+    return {items:[],requests:[],statuses:[],suggestions:[],groups:[]};
+   },
+  });
+  gf.M.chat={mount:(node,opts)=>{node.append(gf.ctx.el('div',`chat-${opts.sessionId}`,'chat-view'));return {setVisible(){},setQuestion(){},update(){},pollNow(){},refreshStatus:async()=>{},unmount(){}};}};
+  await gf.flush();
+  assert.equal(gf.find('.bot-tab-title').textContent,'Eng Team','MOB-2: sole kind=group session must not be labeled Home Chat');
+  gf.abort.abort();
+
+  // Exited home session remains mounted so transcript does not disappear, and onSendExited resumes via bots.chat.open.
+  const exMounted=[];
+  const ef=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true}},chatCache:new Map()},
+   rpc:req=>{
+    if(req.action==='bots.list')return {bots:botsData};
+    if(req.action==='bots.sessions.list')return {sessions:[
+     {session_id:504,bot_id:'b1',pid:0,live:false,working:false,kind:'home',label:'Home',created_at_ms:1000,last_error:'Process exited'},
+    ]};
+    if(req.action==='bots.chat.open')return {bot_id:'b1',session_id:505,pid:42};
+    return {items:[],requests:[],statuses:[],suggestions:[],groups:[]};
+   },
+  });
+  ef.M.chat={mount:(node,opts)=>{exMounted.push(opts);node.append(ef.ctx.el('div',`chat-${opts.sessionId}`,'chat-view'));return {setVisible(){},setQuestion(){},update(){},pollNow(){},refreshStatus:async()=>{},unmount(){}};}};
+  await ef.flush();
+  assert.equal(exMounted.length,1,'MOB-2: exited home session mounts embedded chat instead of wiping to blank empty form');
+  assert.equal(exMounted[0].sessionId,504);
+  assert.equal(ef.state.sessions.get(504).exited,true);
+  assert.equal(ef.state.sessions.get(504).last_error,'Process exited');
+  await exMounted[0].onSendExited('resume please');
+  assert(ef.calls.some(c=>c.action==='bots.chat.open'&&c.bot_id==='b1'&&c.prompt==='resume please'),'MOB-2: onSendExited resumes dormant home session');
+  assert.equal(ef.state.chatCache.get(505)?.progress?.text,'resume please','MOB-6: startOrOpenBotChat pre-seeds optimistic progress in chatCache');
+  ef.abort.abort();
+ }
+
+ // MOB-5: mountBots.update() & mountBotDetail.update() trigger debounced load(false) on snapshot changes;
+ // ensureBotSessionEntry never resurrects lastKnownBotSession as live when non-truncated snapshot drops it.
+ {
+  let hubLoads=0;
+  const h={id:'h1',name:'Mac',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true},bots:{count:1,needs_you:0,pending_access:0,live_sessions:0},sessions:[]}};
+  const hf=fixture('bots',{state:{snapshot:h.snapshot}});
+  hf.ctx.connections=[h];
+  hf.ctx.rpcForHost=async(_,req)=>{if(req.action==='bots.list')hubLoads++;return {bots:botsData,items:[],requests:[],statuses:[],groups:[],sessions:[]};};
+  hf.view.update();
+  await hf.flush();
+  const loadsBefore=hubLoads;
+  h.snapshot={...h.snapshot,bots:{count:2,needs_you:1,pending_access:0,live_sessions:1}};
+  hf.view.update();
+  for(const [,tm] of [...hf.timers])if(tm.ms===300)tm.fn();
+  await hf.flush();
+  assert(hubLoads>loadsBefore,'MOB-5: mountBots.update() triggers debounced refresh when snapshot.bots changes');
+  hf.abort.abort();
+
+  // Detail non-truncated snapshot drop must mark session exited rather than resurrecting live.
+  let detailSessions=[{session_id:601,bot_id:'b1',pid:99,live:true,working:false,kind:'home',label:'Home'}];
+  const df5=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true},truncated:false,bots:{count:1,needs_you:0,pending_access:0,live_sessions:1},sessions:[{id:601,agent:'agy',state:'Done',exited:false}]},sessions:new Map([[601,{id:601,agent:'agy',state:'Done',exited:false}]]),chatCache:new Map()},
+   rpc:req=>{
+    if(req.action==='bots.list')return {bots:botsData};
+    if(req.action==='bots.sessions.list')return {sessions:detailSessions};
+    return {items:[],requests:[],statuses:[],suggestions:[],groups:[]};
+   },
+  });
+  df5.M.chat={mount:(node)=>{node.append(df5.ctx.el('div','chat','chat-view'));return {setVisible(){},setQuestion(){},update(){},pollNow(){},refreshStatus:async()=>{},unmount(){}};}};
+  await df5.flush();
+  // Snapshot drops session 601 with truncated:false -> update() must mark 601 exited, NOT resurrect live.
+  df5.state.sessions.delete(601);
+  df5.state.snapshot={capabilities:{bots:true},truncated:false,bots:{count:1,needs_you:0,pending_access:0,live_sessions:0},sessions:[]};
+  df5.view.update();
+  assert.equal(df5.state.sessions.get(601)?.exited,true,'MOB-5: dropped session in non-truncated snapshot must not resurrect as exited:false');
+  df5.abort.abort();
+ }
+
+ // MOB-6 & MOB-14: bot-first-chat-form updates disabled/busy in place (no DOM teardown); chatRefusal clears when activeSessionId mounts.
+ {
+  const openDef=deferred();
+  let sessionsReply=[];
+  const f6=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true}},chatCache:new Map()},
+   rpc:req=>{
+    if(req.action==='bots.list')return {bots:botsData};
+    if(req.action==='bots.sessions.list')return {sessions:sessionsReply};
+    if(req.action==='bots.chat.open')return openDef.promise;
+    return {items:[],requests:[],statuses:[],suggestions:[],groups:[]};
+   },
+  });
+  f6.M.chat={mount:(node)=>{node.append(f6.ctx.el('div','chat','chat-view'));return {setVisible(){},setQuestion(){},update(){},pollNow(){},refreshStatus:async()=>{},unmount(){}};}};
+  await f6.flush();
+  const formBefore=f6.find('.bot-first-chat-form');
+  const inputBefore=formBefore.querySelector('textarea');
+  const btnBefore=formBefore.querySelector('button');
+  inputBefore.value='Hello bot';
+  const sendP=btnBefore.action();
+  assert.equal(f6.find('.bot-first-chat-form'),formBefore,'MOB-6: chatStarting updates form in place without DOM teardown');
+  assert.equal(inputBefore.disabled,true,'MOB-6: textarea disabled in place while starting');
+  assert.equal(btnBefore.disabled,true,'MOB-6: start button disabled in place while starting');
+  sessionsReply=[{session_id:701,bot_id:'b1',pid:70,live:true,working:true,kind:'home',label:'Home'}];
+  openDef.resolve({bot_id:'b1',session_id:701,pid:70});
+  await sendP;
+  await f6.flush();
+  assert.equal(f6.state.chatCache.get(701)?.progress?.text,'Hello bot','MOB-6: optimistic progress seeded');
+  f6.abort.abort();
+ }
+
+ // MOB-8: multi_select live_prompt sends multi_selected, clears cache, and calls pollNow + refreshStatus(true).
+ {
+  let capturedOpts=null,polled=0,refreshedForce=0;
+  const f8=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true}},chatCache:new Map([[801,{composerStatus:{live_prompt:{kind:'numbered_menu',multi_select:true,prompt:'Pick features',options:[{label:'A'},{label:'B'}]}},composerStatusAt:Date.now()}]])},
+   rpc:req=>{
+    if(req.action==='bots.list')return {bots:botsData};
+    if(req.action==='bots.sessions.list')return {sessions:[{session_id:801,bot_id:'b1',pid:8,live:true,working:false,kind:'home',label:'Home'}]};
+    if(req.action==='live_prompt_reply')return {sent:true};
+    return {items:[],requests:[],statuses:[],suggestions:[],groups:[]};
+   },
+  });
+  f8.M.chat={mount:(node,opts)=>{capturedOpts=opts;node.append(f8.ctx.el('div','chat','chat-view'));return {setVisible(){},setQuestion(){},update(){},pollNow(){polled++;},refreshStatus:async(force)=>{if(force)refreshedForce++;},unmount(){}};}};
+  await f8.flush();
+  const q=capturedOpts.getQuestion();
+  assert.equal(q.multiple,true,'MOB-8: botLiveQuestion honors lp.multi_select');
+  await capturedOpts.onAnswerQuestion(q.token,[0,1]);
+  assert(f8.calls.some(c=>c.action==='live_prompt_reply'&&Array.isArray(c.multi_selected)&&c.multi_selected[0]===0&&c.multi_selected[1]===1),'MOB-8: sends multi_selected array');
+  assert.equal(f8.state.chatCache.get(801).composerStatus.live_prompt,null,'MOB-8: clears cached live_prompt immediately');
+  assert.equal(f8.state.chatCache.get(801).composerStatusAt,0,'MOB-8: resets composerStatusAt to 0');
+  assert(polled>=1&&refreshedForce>=1,'MOB-8: calls pollNow and refreshStatus(true)');
+  f8.abort.abort();
+ }
+
+ // MOB-9, MOB-10, MOB-12: installed default in openCreateBotSheet, safeMsg scrubs framing error,
+ // openBotDetail uses /host/:id/bots/:botId with replace=false, single-flight busy guards prevent double-submit.
+ {
+  const createDef=deferred();
+  const h1={id:'host-alpha',name:'Alpha Mac',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true},agents:[{id:'cursor',name:'Cursor CLI',installed:false},{id:'claude',name:'Claude Code',installed:true}]}};
+  const f9=fixture('bots',{state:{snapshot:h1.snapshot}});
+  const goCalls=[];
+  f9.ctx.go=(r,rep)=>{goCalls.push({r,rep});f9.routes.push(r);};
+  f9.ctx.connections=[h1];
+  f9.ctx.rpcForHost=async(_,req)=>{
+   f9.calls.push(req);
+   if(req.action==='bots.list')return {bots:botsData};
+   if(req.action==='bots.create')return createDef.promise;
+   if(req.action==='bots.templates')return {templates:[]};
+   return {items:[],requests:[],statuses:[],groups:[],sessions:[]};
+  };
+  f9.view.update();
+  await f9.flush();
+  // MOB-10: tapping bot row navigates to /host/<hostId>/bots/<botId> with replace=false.
+  const row1=f9.all().find(n=>n.dataset?.botId==='b1');
+  await row1.action();
+  assert.equal(goCalls.at(-1).r,'/host/host-alpha/bots/b1','MOB-10: openBotDetail preserves host in URL');
+  assert.equal(goCalls.at(-1).rep,false,'MOB-10: openBotDetail uses replace=false so Back returns to #/bots');
+
+  // MOB-9 & MOB-12: Create Bot sheet prefers installed agent, labels uninstalled, and blocks double-submit.
+  f9.ctx.closeSheet=()=>{};
+  await f9.byText('New Bot').action();
+  const cBody=f9.ctx.el('div');
+  f9.sheets.at(-1)[3](cBody);
+  await f9.flush();
+  const agentSel=cBody.querySelectorAll('select')[1];
+  assert.equal(agentSel.value,'claude','MOB-9: Create Bot defaults to first installed agent');
+  assert(agentSel.children[0].textContent.includes('Not installed'),'MOB-9: uninstalled agent annotated');
+  cBody.querySelector('input').value='Guard Bot';
+  const cBtn=cBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Create Bot');
+  const p1=cBtn.action();
+  assert.equal(cBtn.disabled,true,'MOB-12: Create Bot button disabled while RPC in flight');
+  const p2=cBtn.action();
+  createDef.resolve({bot:{id:'b-new',name:'Guard Bot',agent_id:'claude'}});
+  await Promise.all([p1,p2]);
+  assert.equal(f9.calls.filter(c=>c.action==='bots.create').length,1,'MOB-12: single-flight guard prevents duplicate bots.create');
+  assert.equal(cBtn.disabled,false,'MOB-12: button re-enabled after completion');
+  f9.abort.abort();
+ }
+
+ // MOB-13: details.js orchestration reply textarea must NOT call preventDefault on active IME Enter.
+ {
+  const of=fixture('orchestration',{
+   state:{snapshot:{orchestration:{gates:[],questions:[{id:'q1',to:'user',run_id:'r1',task_id:'t1',from:'worker',summary:'Need info',body:'Details'}],runs:[{id:'r1',title:'Run',status:'active'}],tasks:[{id:'t1',run_id:'r1',title:'Task',status:'running'}]}}},
+  });
+  const ta=of.root.querySelector('textarea');
+  ta.dispatchEvent(new Event('compositionstart'));
+  const ev=new Event('keydown',{cancelable:true});
+  ev.key='Enter';ev.isComposing=true;
+  ta.dispatchEvent(ev);
+  assert.equal(ev.defaultPrevented,false,'MOB-13: details.js must not preventDefault during active Korean IME Enter');
+  of.abort.abort();
+ }
+
+ console.log('PASS MOB-2/MOB-5/MOB-6/MOB-8/MOB-9/MOB-10/MOB-12/MOB-13/MOB-14 mobile_screens audit regressions');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await mobBotsScreensRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

@@ -2540,6 +2540,8 @@ async function recoveryOwnership() {
   const oldPage = historyPage(200, 230),
     fresh = { ...historyPage(0, 1), generation: "fresh" };
   // An observed A -> B -> A identity cycle cannot revive A's pending response.
+  // Note: command_context is a volatile/trimmable composer-discovery hash (tested in composerScope),
+  // NOT a destructive transcript-wipe trigger (MOB-3).
   for (const field of [
     "account_id",
     "profile_id",
@@ -2547,7 +2549,6 @@ async function recoveryOwnership() {
     "agent",
     "cwd",
     "groupKey",
-    "command_context",
   ]) {
     for (const earlier of [false, true]) {
       const f = fixture({ handler: async () => oldPage });
@@ -7548,6 +7549,254 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(workingActions.hidden, true, "openModelCommand hides Queue/Steer actions when draft is now empty");
       fWork.dispose();
       console.log("PASS Working-mode composer controls stay synced across insertText and openModelCommand");
+    }
+    // MOB-3, MOB-4, MOB-7, MOB-11, MOB-13, MOB-14: Mobile Bots & Chat Audit Regressions
+    {
+      // MOB-3: Synthetic agy -> real Antigravity hydration, empty -> populated hydration,
+      // command_context toggling preserve transcript; true account_id change resets subscription & re-polls.
+      let pollCount = 0;
+      const f3 = fixture({
+        session: {
+          id: 7,
+          agent: "agy",
+          state: "Working",
+          cwd: "",
+          groupKey: "bot:b1",
+          _synthetic: true,
+        },
+        capabilities: { chat_tail: true, chat_push: true, chat_composer: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            pollCount++;
+            return {
+              generation: "g-mob3",
+              agent: "agy",
+              bound: true,
+              page_start: 0,
+              next_offset: 120,
+              items: [{ id: "0:0", kind: "assistant", text: "Bot reply kept" }],
+            };
+          }
+          if (req.action === "chat_subscribe") return { subscribed: true };
+          return {};
+        },
+      });
+      await flush();
+      assert.equal(f3.entry.items.length, 1);
+      // Real snapshot hydrates agent "Antigravity" + cwd + command_context + _synthetic:false -> MUST NOT wipe.
+      f3.state.sessions.set(7, {
+        id: 7,
+        agent: "Antigravity",
+        state: "Working",
+        cwd: "/bots/b1",
+        groupKey: "cwd:/bots/b1",
+        command_context: "ctx-hash-1",
+        _synthetic: false,
+      });
+      f3.update();
+      await flush();
+      assert.equal(f3.entry.items.length, 1, "MOB-3: synthetic agy -> Antigravity hydration must preserve transcript");
+      // command_context trimmed to null and restored -> MUST NOT wipe transcript.
+      f3.state.sessions.get(7).command_context = null;
+      f3.update();
+      assert.equal(f3.entry.items.length, 1, "MOB-3: trimmed command_context must not wipe transcript");
+      f3.state.sessions.get(7).command_context = "ctx-hash-2";
+      f3.update();
+      assert.equal(f3.entry.items.length, 1, "MOB-3: command_context hash update must not wipe transcript");
+      // True identity change (account_id) clears transcript, resets subscription, and triggers fresh poll + re-subscribe.
+      const subBefore = f3.calls.filter((c) => c.action === "chat_subscribe").length;
+      const pollsBefore = pollCount;
+      f3.state.sessions.get(7).account_id = "acct-b";
+      f3.update();
+      await flush();
+      assert(pollCount > pollsBefore, "MOB-3: true identity change must trigger fresh chat_poll");
+      assert(
+        f3.calls.filter((c) => c.action === "chat_subscribe").length > subBefore,
+        "MOB-3: true identity change must re-subscribe chat push",
+      );
+      f3.dispose();
+
+      // MOB-4: Cross-client /clear via cleared_at_ms clears transcript cleanly without "Transcript changed" error.
+      let mob4Reply = {
+        generation: "g-pre-clear",
+        agent: "claude",
+        bound: true,
+        page_start: 0,
+        next_offset: 100,
+        items: [{ id: "0:0", kind: "assistant", text: "Pre-clear turn" }],
+      };
+      const f4 = fixture({
+        capabilities: { chat_tail: true, chat_push: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") return mob4Reply;
+          if (req.action === "chat_subscribe") return { subscribed: true };
+          return {};
+        },
+      });
+      await flush();
+      assert.equal(f4.entry.items.length, 1);
+      // Cross-client /clear arrives via chat_delta push with bound:false and cleared_at_ms.
+      f4.M.chat.onPush({
+        push: "chat_delta",
+        session: 7,
+        data: { bound: false, items: [], next_offset: 0, cleared_at_ms: 1700000100000 },
+      });
+      await flush();
+      assert.equal(f4.entry.items.length, 0, "MOB-4: cross-client /clear push clears transcript");
+      assert.equal(f4.entry.clearedAtMs, 1700000100000);
+      assert(!f4.root.textContent.includes("Transcript changed"), "MOB-4: no Transcript changed error on push clear");
+      // Subsequent poll still unbound with same cleared_at_ms stays clean.
+      mob4Reply = { bound: false, items: [], next_offset: 0, cleared_at_ms: 1700000100000 };
+      f4.update();
+      await flush();
+      assert.equal(f4.entry.items.length, 0);
+      assert(!f4.root.textContent.includes("Transcript changed"), "MOB-4: unbound post-clear poll stays error-free");
+      // Post-clear turn binds and displays normally, then a second /clear via poll clears again.
+      mob4Reply = {
+        generation: "g-post-clear",
+        agent: "claude",
+        bound: true,
+        page_start: 0,
+        next_offset: 50,
+        cleared_at_ms: 1700000100000,
+        items: [{ id: "0:0", kind: "assistant", text: "Post-clear turn" }],
+      };
+      f4.update();
+      await flush();
+      assert.equal(f4.entry.items.length, 1);
+      mob4Reply = { bound: false, items: [], next_offset: 0, cleared_at_ms: 1700000200000 };
+      f4.update();
+      await flush();
+      assert.equal(f4.entry.items.length, 0, "MOB-4: second cross-client /clear via poll clears cleanly");
+      assert(!f4.root.textContent.includes("Transcript changed"));
+      f4.dispose();
+
+      // MOB-7: chat_stale push requests latest:true offset:0 (not old offset).
+      const stalePolls = [];
+      const f7 = fixture({
+        capabilities: { chat_tail: true, chat_push: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            stalePolls.push(req);
+            return {
+              generation: "g-mob7",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 500,
+              items: [{ id: "0:0", kind: "assistant", text: "Initial" }],
+            };
+          }
+          if (req.action === "chat_subscribe") return { subscribed: true };
+          return {};
+        },
+      });
+      await flush();
+      const beforeStale = stalePolls.length;
+      f7.M.chat.onPush({ push: "chat_stale", session: 7 });
+      await flush();
+      const staleReq = stalePolls[beforeStale];
+      assert(staleReq, "MOB-7: chat_stale triggered poll");
+      assert.equal(staleReq.latest, true, "MOB-7: chat_stale must request latest:true");
+      assert.equal(staleReq.offset, 0, "MOB-7: chat_stale must request offset:0");
+      f7.dispose();
+
+      // MOB-11: startup_stall / turn_error / last_error render in statusLine; custom profile_id accepts canonical chat_composer.
+      const f11 = fixture({
+        session: {
+          id: 7,
+          agent: "my-claude-wrapper",
+          profile_id: "my-claude-wrapper",
+          state: "Done",
+          cwd: "/work",
+          last_error: "Bot startup failed: missing API key",
+        },
+        capabilities: { chat_tail: true, chat_composer: true, composer_models: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return { generation: "g-mob11", agent: "my-claude-wrapper", bound: true, page_start: 0, next_offset: 10, items: [] };
+          }
+          if (req.action === "chat_composer") {
+            return { agent: "claude", model: "claude-opus-4-6", model_label: "Opus 4.6", supported: true };
+          }
+          return {};
+        },
+      });
+      await flush();
+      const stLine = f11.find("chat-status");
+      assert.equal(stLine.hidden, false, "MOB-11: last_error keeps statusLine visible");
+      assert(stLine.textContent.includes("Bot startup failed: missing API key"), "MOB-11: last_error rendered in statusLine");
+      assert.equal(
+        f11.entry.composerStatus?.model_label,
+        "Opus 4.6",
+        "MOB-11: custom profile_id accepts canonical claude chat_composer payload",
+      );
+      f11.state.sessions.get(7).last_error = null;
+      f11.state.sessions.get(7).startup_stall = "Waiting for CLI ready";
+      f11.update();
+      assert.equal(stLine.hidden, false, "MOB-11: startup_stall keeps statusLine visible");
+      assert(stLine.textContent.includes("Waiting for CLI ready"));
+      f11.dispose();
+
+      // MOB-13: 80ms post-compositionend Enter guard blocks premature Safari WebKit submit; submit works after window.
+      let fakeNow = 10000;
+      const FakeDate = class extends Date {
+        static now() { return fakeNow; }
+      };
+      const f13 = fixture({
+        Date: FakeDate,
+        capabilities: { chat_tail: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return { generation: "g-mob13", agent: "claude", bound: true, page_start: 0, next_offset: 10, items: [] };
+          }
+          return { sent: true };
+        },
+      });
+      await flush();
+      const inp13 = f13.find("chat-input");
+      inp13.dispatchEvent(new Event("compositionstart"));
+      inp13.value = "안녕하세요";
+      inp13.dispatchEvent(new Event("input"));
+      fakeNow = 10050;
+      inp13.dispatchEvent(new Event("compositionend"));
+      // 20ms later (within 80ms Safari WebKit window): Enter must NOT submit.
+      fakeNow = 10070;
+      key(f13, "Enter");
+      await flush();
+      assert(!f13.calls.some((c) => c.action === "prompt"), "MOB-13: Enter within 80ms of compositionend must not submit");
+      // 100ms after compositionend: Enter submits cleanly.
+      fakeNow = 10160;
+      key(f13, "Enter");
+      await flush();
+      assert(f13.calls.some((c) => c.action === "prompt" && c.text === "안녕하세요"), "MOB-13: Enter after 80ms submits normally");
+      f13.dispose();
+
+      // MOB-14: chatHandle.update() invokes syncChatSubscription() when connection becomes ready.
+      const f14 = fixture({
+        phase: "connecting",
+        capabilities: { chat_tail: true, chat_push: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return { generation: "g-mob14", agent: "claude", bound: true, page_start: 0, next_offset: 10, items: [] };
+          }
+          if (req.action === "chat_subscribe") return { subscribed: true };
+          return {};
+        },
+      });
+      f14.entry.loaded = true;
+      await flush();
+      assert(!f14.calls.some((c) => c.action === "chat_subscribe"));
+      f14.state.connection.phase = "ready";
+      f14.update();
+      await flush();
+      assert(
+        f14.calls.some((c) => c.action === "chat_subscribe" && c.session === 7),
+        "MOB-14: update() must call syncChatSubscription() on reconnect",
+      );
+      f14.dispose();
+
+      console.log("PASS MOB-3/MOB-4/MOB-7/MOB-11/MOB-13/MOB-14 mobile_chat audit regressions");
     }
   }
 }
