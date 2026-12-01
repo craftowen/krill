@@ -405,3 +405,31 @@ fn cursor_and_vscode_remote_links_dispatch_on_cmd_click(cx: &mut TestAppContext)
         );
     }
 }
+
+#[gpui::test]
+fn chat_overlay_context_menu_omits_dead_rename_pane_item(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("terminal-menu-chat-overlay-no-rename"));
+    let pane = layout_of(&view, cx).active_tab().focused;
+    view.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.layout.set_session(pane, krill_proto::SessionId(901));
+        s.layout.set_chat_view(pane, true);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let overlay = cx
+        .debug_bounds("desktop-chat-overlay")
+        .expect("chat overlay must render for chat-view pane");
+    right_click(overlay.center(), cx);
+
+    assert!(
+        cx.debug_bounds("chat-context-switch-terminal").is_some(),
+        "chat overlay context menu must open with switch-to-terminal item"
+    );
+    assert!(
+        cx.debug_bounds("terminal-pane-rename").is_none(),
+        "chat overlay context menu must omit dead Rename pane item"
+    );
+}

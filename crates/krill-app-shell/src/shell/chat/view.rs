@@ -2193,6 +2193,9 @@ impl Shell {
                 let req_other_enter = request.clone();
                 let send_input = other_input.clone();
                 let enter_input = other_input.clone();
+                let click_input = other_input.clone();
+                let esc_input = other_input.clone();
+                let other_empty = other_input.read(cx).value().trim().is_empty();
                 scroll_body = scroll_body.child(
                     div()
                         .w_full()
@@ -2202,8 +2205,41 @@ impl Shell {
                         .gap_1p5()
                         .child(
                             div()
+                                .id(SharedString::from(format!(
+                                    "chat-q-other-input-{}-{abs_idx}",
+                                    pane.get()
+                                )))
+                                .debug_selector(|| "chat-question-other-input".into())
                                 .flex_1()
                                 .min_w_0()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if this.layout.focused() != Some(pane) {
+                                            this.change(false, cx, |l| l.focus(pane));
+                                            this.files.refocus = false;
+                                        }
+                                        if !gpui::Focusable::focus_handle(click_input.read(cx), cx)
+                                            .is_focused(window)
+                                        {
+                                            click_input
+                                                .update(cx, |state, cx| state.focus(window, cx));
+                                        }
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .on_key_down(cx.listener(
+                                    move |_, e: &gpui::KeyDownEvent, window, cx| {
+                                        if e.keystroke.key == "escape"
+                                            && !e.keystroke.modifiers.modified()
+                                            && krill_app_core::jump::entity_input_is_composing(
+                                                &esc_input, window, cx,
+                                            )
+                                        {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 .on_action(cx.listener(
                                     move |this,
                                           action: &gpui_component::input::Enter,
@@ -2244,7 +2280,7 @@ impl Shell {
                             .label(ctext::OTHER_SUBMIT.get())
                             .small()
                             .primary()
-                            .disabled(disabled)
+                            .disabled(disabled || other_empty)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     let text = send_input.read(cx).value().to_string();

@@ -1496,15 +1496,28 @@ impl Shell {
                                     )
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!(
+                                                "bot-panel-chat-more-wrap-{}-{}",
+                                                bot.host.as_key(),
+                                                session.0
+                                            )))
                                             .absolute()
                                             .right_0()
                                             .invisible()
                                             .group_hover(group.clone(), gpui::Styled::visible)
+                                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(|_, _, cx| cx.stop_propagation())
                                             .child(
                                                 Button::new(SharedString::from(format!(
-                                                    "bot-chat-more-{}",
+                                                    "bot-panel-chat-more-{}-{}",
+                                                    bot.host.as_key(),
                                                     session.0
                                                 )))
+                                                .debug_selector(move || {
+                                                    format!("bot-panel-chat-more-{}", session.0)
+                                                })
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(IconName::Ellipsis)
@@ -2087,13 +2100,16 @@ impl Shell {
     }
 
     /// Orca `#47339`: closes any open tabs for the chat and stops/removes the bot session.
-    fn delete_bot_chat_on(
+    pub(super) fn delete_bot_chat_on(
         &mut self,
         host: &HostId,
         bot_id: BotId,
         session_id: krill_proto::SessionId,
         cx: &mut Context<Self>,
     ) {
+        if self.bot_rpc_on(host).is_none() {
+            return;
+        }
         self.bot_ui
             .panel
             .deleted_chats

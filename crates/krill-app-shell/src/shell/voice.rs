@@ -661,49 +661,7 @@ impl Shell {
                         })
                         .await;
                     this.update_in(cx, |this, window, cx| {
-                        let matches_transcribing = matches!(
-                            &this.voice.phase,
-                            VoicePhase::Transcribing { session_id: cur, .. } if *cur == session_id
-                        );
-                        if !matches_transcribing {
-                            return;
-                        }
-                        match res {
-                            Ok(out) => {
-                                let text = out.text.trim().to_owned();
-                                if !out.silence && !text.is_empty() {
-                                    this.insert_voice_text(&target, &text, window, cx);
-                                    this.voice.last_dictated.insert(target, text);
-                                    this.show_voice_flash(
-                                        VoiceFinishKind::Done,
-                                        stext::VOICE_PILL_DONE.get(),
-                                        VOICE_FLASH_DONE,
-                                        window,
-                                        cx,
-                                    );
-                                } else {
-                                    this.show_voice_flash(
-                                        VoiceFinishKind::Fail,
-                                        stext::VOICE_PILL_NO_SPEECH.get(),
-                                        VOICE_FLASH_FAIL,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                let msg = krill_app_core::i18n::cached_notice(&err);
-                                this.notice = Some(msg.clone());
-                                this.voice.error = Some(SharedString::from(msg));
-                                this.show_voice_flash(
-                                    VoiceFinishKind::Fail,
-                                    stext::VOICE_PILL_FAILED.get(),
-                                    VOICE_FLASH_FAIL,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }
+                        this.finish_voice_transcription(session_id, res, window, cx);
                     })
                     .ok();
                 }));
@@ -714,13 +672,74 @@ impl Shell {
         }
     }
 
+    pub(super) fn finish_voice_transcription(
+        &mut self,
+        session_id: u64,
+        res: Result<krill_proto::voice::VoiceTranscribeResult, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live_target = match &self.voice.phase {
+            VoicePhase::Transcribing {
+                session_id: cur,
+                target,
+            } if *cur == session_id => target.clone(),
+            _ => return,
+        };
+        match res {
+            Ok(out) => {
+                let text = out.text.trim().to_owned();
+                if !out.silence && !text.is_empty() {
+                    if self.insert_voice_text(&live_target, &text, window, cx) {
+                        self.voice.last_dictated.insert(live_target, text);
+                        self.show_voice_flash(
+                            VoiceFinishKind::Done,
+                            stext::VOICE_PILL_DONE.get(),
+                            VOICE_FLASH_DONE,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        self.show_voice_flash(
+                            VoiceFinishKind::Fail,
+                            stext::VOICE_PILL_FAILED.get(),
+                            VOICE_FLASH_FAIL,
+                            window,
+                            cx,
+                        );
+                    }
+                } else {
+                    self.show_voice_flash(
+                        VoiceFinishKind::Fail,
+                        stext::VOICE_PILL_NO_SPEECH.get(),
+                        VOICE_FLASH_FAIL,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Err(err) => {
+                let msg = krill_app_core::i18n::cached_notice(&err);
+                self.notice = Some(msg.clone());
+                self.voice.error = Some(SharedString::from(msg));
+                self.show_voice_flash(
+                    VoiceFinishKind::Fail,
+                    stext::VOICE_PILL_FAILED.get(),
+                    VOICE_FLASH_FAIL,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
     fn insert_voice_text(
         &mut self,
         target: &VoiceComposerTarget,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let input: Option<Entity<TextareaState>> = match target {
             VoiceComposerTarget::Chat(key) => {
                 self.chat.inputs.get(key).map(|(input, _)| input.clone())
@@ -733,7 +752,7 @@ impl Shell {
                 .and_then(|r| r.composer.as_ref().map(|(input, _)| input.clone())),
         };
         let Some(input) = input else {
-            return;
+            return false;
         };
         let updated = input.update(cx, |state, cx| {
             let cur = state.value().to_string();
@@ -753,6 +772,7 @@ impl Shell {
         {
             room.draft = updated;
         }
+        true
     }
 
     /// 전송 직전 호출: 직전 받아쓰기 텍스트와 다르면 비동기로 `VoiceRequest::Feedback`을 전송한다.
@@ -1150,12 +1170,13 @@ impl Shell {
 
     pub(super) fn render_group_voice_control(
         &self,
+        pane: PaneId,
         key: &GroupRoomKey,
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.render_voice_composer_control(
-            &format!("group-{}", key.group_id),
+            &format!("group-{}", pane.get()),
             VoiceComposerTarget::Group(key.clone()),
             disabled,
             cx,

@@ -150,6 +150,8 @@ pub(super) struct BotUi {
     /// Group waiting for "Delete group" confirmation.
     pub delete_group: Option<(HostId, krill_proto::bots::BotGroupChat)>,
     pub delete_focus: Option<FocusHandle>,
+    /// Focus handle captured when a bot dialog opens; `Some` doubles as "dialog was open".
+    pub dialog_restore_focus: Option<FocusHandle>,
     pub spinners: ui::status::SpinnerSlots,
     /// The right sidebar of a bot page.
     pub panel: super::bot_panel::BotPanel,
@@ -990,9 +992,14 @@ impl Shell {
     }
 
     pub(super) fn toggle_bot_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bot_ui.search.take().is_some() {
+        if let Some((prev_input, _)) = self.bot_ui.search.take() {
+            let had_focus =
+                gpui::Focusable::focus_handle(prev_input.read(cx), cx).is_focused(window);
             self.bot_ui.query.clear();
             self.bot_ui.search_lang = None;
+            if had_focus {
+                window.focus(&self.focus, cx);
+            }
         } else {
             let lang = krill_app_core::i18n::language();
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(text::SB_SEARCH.get()));
@@ -1392,6 +1399,8 @@ impl Shell {
             .aria_label(text::SB_DELETE_TITLE.format(&[("name", &bot.name)]))
             .occlude()
             .w(ui::DIALOG_WIDTH)
+            .max_w((window.viewport_size().width - ui::SPACE_4 * 2.).max(px(0.)))
+            .max_h((window.viewport_size().height - ui::SPACE_4 * 2.).max(px(0.)))
             .p_6()
             .rounded(ui::RADIUS_LG)
             .bg(p.popover)

@@ -16351,3 +16351,114 @@ fn shell10_modal_isolation_palette_modes_mru_switcher_and_panel_persistence(
         });
     });
 }
+
+#[gpui::test]
+fn voice_transcription_uses_rebound_target_and_fails_when_composer_missing(
+    cx: &mut TestAppContext,
+) {
+    use crate::shell::voice::{VoiceComposerTarget, VoiceFinishKind, VoicePhase};
+    use krill_app_core::hosts::HostId;
+    use krill_proto::voice::VoiceTranscribeResult;
+
+    let (view, cx) = open(cx, state_path("voice-rebound-target"));
+    let k1 = (HostId::Local, SessionId(301));
+    let k2 = (HostId::Local, SessionId(302));
+    let k_missing = (HostId::Local, SessionId(303));
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input1 = s.ensure_chat_input(k1.clone(), window, cx);
+            let input2 = s.ensure_chat_input(k2.clone(), window, cx);
+
+            // Dictation started on k1, then session rebound to k2 before transcription finished.
+            s.voice.phase = VoicePhase::Transcribing {
+                session_id: 7,
+                target: VoiceComposerTarget::Chat(k1.clone()),
+            };
+            s.voice.rebind_target(
+                &VoiceComposerTarget::Chat(k1.clone()),
+                &VoiceComposerTarget::Chat(k2.clone()),
+            );
+
+            s.finish_voice_transcription(
+                7,
+                Ok(VoiceTranscribeResult {
+                    silence: false,
+                    raw: "hello rebound".into(),
+                    text: "hello rebound".into(),
+                    refined: false,
+                    refine_error: None,
+                    asr_ms: 10,
+                    refine_ms: 0,
+                }),
+                window,
+                cx,
+            );
+
+            assert_eq!(
+                input1.read(cx).value().as_ref(),
+                "",
+                "old pre-rebind composer must stay untouched"
+            );
+            assert_eq!(
+                input2.read(cx).value().as_ref(),
+                "hello rebound",
+                "transcription must be inserted into the rebound composer"
+            );
+            assert_eq!(
+                s.voice
+                    .last_dictated
+                    .get(&VoiceComposerTarget::Chat(k2.clone()))
+                    .map(String::as_str),
+                Some("hello rebound"),
+                "last_dictated feedback tracking must key under the rebound target"
+            );
+            assert!(
+                matches!(
+                    s.voice.phase,
+                    VoicePhase::Finished {
+                        kind: VoiceFinishKind::Done,
+                        ..
+                    }
+                ),
+                "successful insertion must flash Done"
+            );
+
+            // If target composer no longer exists when transcription finishes, flash Fail (not Done).
+            s.voice.phase = VoicePhase::Transcribing {
+                session_id: 8,
+                target: VoiceComposerTarget::Chat(k_missing.clone()),
+            };
+            s.finish_voice_transcription(
+                8,
+                Ok(VoiceTranscribeResult {
+                    silence: false,
+                    raw: "lost speech".into(),
+                    text: "lost speech".into(),
+                    refined: false,
+                    refine_error: None,
+                    asr_ms: 10,
+                    refine_ms: 0,
+                }),
+                window,
+                cx,
+            );
+            assert!(
+                matches!(
+                    s.voice.phase,
+                    VoicePhase::Finished {
+                        kind: VoiceFinishKind::Fail,
+                        ..
+                    }
+                ),
+                "missing target composer must flash Fail instead of falsely reporting Done"
+            );
+            assert!(
+                !s.voice
+                    .last_dictated
+                    .contains_key(&VoiceComposerTarget::Chat(k_missing)),
+                "missing target composer must not record last_dictated"
+            );
+        });
+    });
+}
