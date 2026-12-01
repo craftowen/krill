@@ -1133,6 +1133,8 @@ fn bot_rpc_feature_bit_kinds_control_wiring_and_secret_redaction() {
                 connected: true,
                 tool_count: 2,
                 last_error: None,
+                bot_id: Some(bot_id.clone()),
+                tool_id: Some("context7".to_owned()),
             }],
             last_error: None,
         }),
@@ -1863,6 +1865,8 @@ fn v2_rpc_roundtrip_read_only_and_debug_redaction() {
             working: false,
             label: "Main".to_owned(),
             created_at_ms: 500,
+            kind: BotSessionKind::External,
+            last_error: None,
         }]),
         BotRpcResponse::GroupView(BotGroupView {
             group,
@@ -3399,4 +3403,269 @@ fn quiet_marker_helpers_detect_and_strip_only_trailing_sentinels() {
             "is_quiet_reply must match strip_quiet_marker().is_some() for {input:?}"
         );
     }
+}
+
+#[test]
+fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+    struct LegacyBotSessionSummaryV044 {
+        session_id: crate::SessionId,
+        bot_id: BotId,
+        link_id: Option<String>,
+        pid: u32,
+        live: bool,
+        working: bool,
+        label: String,
+        created_at_ms: u64,
+    }
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+    struct LegacyBotToolServerStatusV044 {
+        id: String,
+        name: String,
+        endpoint_url: String,
+        connected: bool,
+        tool_count: u32,
+        last_error: Option<String>,
+    }
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+    struct LegacyBotToolRelayStatusV044 {
+        running: bool,
+        listen_addr: Option<String>,
+        endpoint_url: Option<String>,
+        connected_tools: Vec<LegacyBotToolServerStatusV044>,
+        last_error: Option<String>,
+    }
+
+    let bot_id = BotId::new("bot-wire-v045").unwrap();
+    let sid = crate::SessionId(42);
+
+    // 1. SendBotChatPrompt roundtrip (bare + WithCapabilities + control::Request::Bot) & Debug redaction.
+    let send_req = BotRpcRequest::SendBotChatPrompt {
+        bot_id: bot_id.clone(),
+        session_id: sid,
+        prompt: "TOP_SECRET_OWNER_PROMPT".to_owned(),
+    };
+    assert!(!send_req.is_read_only());
+    assert!(!format!("{send_req:?}").contains("TOP_SECRET_OWNER_PROMPT"));
+    for req in [
+        send_req.clone(),
+        BotRpcRequest::WithCapabilities {
+            capabilities: vec![DESKTOP_BOT_CAPABILITIES[0].to_owned()],
+            request: Box::new(send_req),
+        },
+    ] {
+        let frame = req.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(BotRpcRequest::decode(kind, &body).unwrap(), req);
+
+        let ctrl = crate::control::Request::Bot(req);
+        let cframe = ctrl.encode().unwrap();
+        let (ckind, cbody) = crate::ipc::read_frame(&mut cframe.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::control::Request::decode(ckind, &cbody).unwrap(),
+            ctrl
+        );
+    }
+
+    // 2. BotSessions: legacy N-1 bytes decode cleanly (inferring Home vs External) AND
+    //    default v0.4.5 payloads emit bit-identical v0.4.4 bytes.
+    let legacy_sessions = vec![
+        LegacyBotSessionSummaryV044 {
+            session_id: crate::SessionId(1),
+            bot_id: bot_id.clone(),
+            link_id: None,
+            pid: 100,
+            live: true,
+            working: false,
+            label: "Home".to_owned(),
+            created_at_ms: 10,
+        },
+        LegacyBotSessionSummaryV044 {
+            session_id: crate::SessionId(2),
+            bot_id: bot_id.clone(),
+            link_id: Some("slack:C1:T1".to_owned()),
+            pid: 101,
+            live: true,
+            working: true,
+            label: "Slack".to_owned(),
+            created_at_ms: 20,
+        },
+    ];
+    let mut legacy_sessions_body = vec![30_u8]; // BOT_SESSIONS_RESPONSE_TAG
+    legacy_sessions_body.extend(postcard::to_stdvec(&legacy_sessions).unwrap());
+    let decoded_legacy_sessions = BotRpcResponse::decode(BOT_REPLY, &legacy_sessions_body).unwrap();
+    let expected_default_sessions = BotRpcResponse::BotSessions(vec![
+        BotSessionSummary {
+            session_id: crate::SessionId(1),
+            bot_id: bot_id.clone(),
+            link_id: None,
+            pid: 100,
+            live: true,
+            working: false,
+            label: "Home".to_owned(),
+            created_at_ms: 10,
+            kind: BotSessionKind::Home,
+            last_error: None,
+        },
+        BotSessionSummary {
+            session_id: crate::SessionId(2),
+            bot_id: bot_id.clone(),
+            link_id: Some("slack:C1:T1".to_owned()),
+            pid: 101,
+            live: true,
+            working: true,
+            label: "Slack".to_owned(),
+            created_at_ms: 20,
+            kind: BotSessionKind::External,
+            last_error: None,
+        },
+    ]);
+    assert_eq!(decoded_legacy_sessions, expected_default_sessions);
+    let encoded_default = expected_default_sessions.encode().unwrap();
+    let (dk, db) = crate::ipc::read_frame(&mut encoded_default.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(dk, BOT_REPLY);
+    assert_eq!(db, legacy_sessions_body);
+
+    // 3. BotSessions with non-default kind + last_error roundtrip on new client AND
+    //    remain decodable by a legacy v0.4.4 postcard client ignoring trailing bytes.
+    let extended_sessions = BotRpcResponse::BotSessions(vec![
+        BotSessionSummary {
+            session_id: crate::SessionId(10),
+            bot_id: bot_id.clone(),
+            link_id: None,
+            pid: 200,
+            live: true,
+            working: false,
+            label: "Group chat".to_owned(),
+            created_at_ms: 30,
+            kind: BotSessionKind::Group,
+            last_error: Some("Sign-in required".to_owned()),
+        },
+        BotSessionSummary {
+            session_id: crate::SessionId(11),
+            bot_id: bot_id.clone(),
+            link_id: None,
+            pid: 201,
+            live: false,
+            working: false,
+            label: "Daily cron".to_owned(),
+            created_at_ms: 40,
+            kind: BotSessionKind::Schedule,
+            last_error: None,
+        },
+    ]);
+    let ext_frame = extended_sessions.encode().unwrap();
+    let (ek, eb) = crate::ipc::read_frame(&mut ext_frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(BotRpcResponse::decode(ek, &eb).unwrap(), extended_sessions);
+    assert_eq!(eb.first().copied(), Some(30_u8));
+    let parsed_by_v044: Vec<LegacyBotSessionSummaryV044> =
+        postcard::from_bytes(eb.get(1..).unwrap()).unwrap();
+    assert_eq!(parsed_by_v044.len(), 2);
+    assert_eq!(parsed_by_v044[0].session_id, crate::SessionId(10));
+    assert_eq!(parsed_by_v044[1].session_id, crate::SessionId(11));
+
+    // JSON roundtrip + legacy JSON without kind/last_error.
+    let json_ext = serde_json::to_string(&extended_sessions).unwrap();
+    assert_eq!(
+        serde_json::from_str::<BotRpcResponse>(&json_ext).unwrap(),
+        extended_sessions
+    );
+    let legacy_json_summary: BotSessionSummary = serde_json::from_str(
+        r#"{"session_id":7,"bot_id":"bot-wire-v045","link_id":null,"pid":1,"live":true,"working":false,"label":"Main","created_at_ms":5}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_json_summary.kind, BotSessionKind::Home);
+    assert_eq!(legacy_json_summary.last_error, None);
+
+    // 4. ToolRelayStatus: N-1 bit-identical when bot_id/tool_id are None, full roundtrip when set,
+    //    and legacy v0.4.4 client still decodes the body cleanly.
+    let legacy_relay = LegacyBotToolRelayStatusV044 {
+        running: true,
+        listen_addr: Some("127.0.0.1:40000".to_owned()),
+        endpoint_url: Some("http://127.0.0.1:40000/bot-tools".to_owned()),
+        connected_tools: vec![LegacyBotToolServerStatusV044 {
+            id: "krill".to_owned(),
+            name: "Krill Built-in".to_owned(),
+            endpoint_url: "http://127.0.0.1:40000/bot-tools/krill/mcp".to_owned(),
+            connected: true,
+            tool_count: 13,
+            last_error: None,
+        }],
+        last_error: None,
+    };
+    let mut legacy_relay_body = vec![21_u8]; // TOOL_RELAY_STATUS_RESPONSE_TAG
+    legacy_relay_body.extend(postcard::to_stdvec(&legacy_relay).unwrap());
+    let decoded_legacy_relay = BotRpcResponse::decode(BOT_REPLY, &legacy_relay_body).unwrap();
+    let expected_default_relay = BotRpcResponse::ToolRelayStatus(BotToolRelayStatus {
+        running: true,
+        listen_addr: Some("127.0.0.1:40000".to_owned()),
+        endpoint_url: Some("http://127.0.0.1:40000/bot-tools".to_owned()),
+        connected_tools: vec![BotToolServerStatus {
+            id: "krill".to_owned(),
+            name: "Krill Built-in".to_owned(),
+            endpoint_url: "http://127.0.0.1:40000/bot-tools/krill/mcp".to_owned(),
+            connected: true,
+            tool_count: 13,
+            last_error: None,
+            bot_id: None,
+            tool_id: None,
+        }],
+        last_error: None,
+    });
+    assert_eq!(decoded_legacy_relay, expected_default_relay);
+    let default_relay_frame = expected_default_relay.encode().unwrap();
+    let (_, drb) = crate::ipc::read_frame(&mut default_relay_frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(drb, legacy_relay_body);
+
+    let ext_relay = BotRpcResponse::ToolRelayStatus(BotToolRelayStatus {
+        running: true,
+        listen_addr: Some("127.0.0.1:40000".to_owned()),
+        endpoint_url: Some("http://127.0.0.1:40000/bot-tools".to_owned()),
+        connected_tools: vec![
+            BotToolServerStatus {
+                id: "krill".to_owned(),
+                name: "Krill Built-in".to_owned(),
+                endpoint_url: "http://127.0.0.1:40000/bot-tools/krill/mcp".to_owned(),
+                connected: true,
+                tool_count: 13,
+                last_error: None,
+                bot_id: None,
+                tool_id: None,
+            },
+            BotToolServerStatus {
+                id: "bot-wire-v045--sentry".to_owned(),
+                name: "Sentry".to_owned(),
+                endpoint_url: "http://127.0.0.1:40000/bot-tools/bot-wire-v045--sentry/mcp"
+                    .to_owned(),
+                connected: true,
+                tool_count: 5,
+                last_error: None,
+                bot_id: Some(bot_id),
+                tool_id: Some("sentry".to_owned()),
+            },
+        ],
+        last_error: None,
+    });
+    let ext_relay_frame = ext_relay.encode().unwrap();
+    let (rk, rb) = crate::ipc::read_frame(&mut ext_relay_frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(BotRpcResponse::decode(rk, &rb).unwrap(), ext_relay);
+    let parsed_relay_by_v044: LegacyBotToolRelayStatusV044 =
+        postcard::from_bytes(rb.get(1..).unwrap()).unwrap();
+    assert_eq!(parsed_relay_by_v044.connected_tools.len(), 2);
+    assert_eq!(
+        parsed_relay_by_v044.connected_tools[1].id,
+        "bot-wire-v045--sentry"
+    );
 }

@@ -134,7 +134,13 @@ impl Registry {
                         dir,
                     })
                 });
-        crate::agent::pre_trust_workspace(profile, &cwd_bytes, account.as_ref());
+        crate::agent::pre_trust_workspace_with_state(
+            profile,
+            &cwd_bytes,
+            account.as_ref(),
+            state.as_deref(),
+            false,
+        );
         let (Launch { argv, env }, session_id, account) = crate::agent::resume_in(
             profile,
             agents.permission,

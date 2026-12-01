@@ -236,9 +236,13 @@ impl Statuses {
     /// 제목·화면의 보조 근거. hook이 이기며, 대화상자 소실 또는 `Esc` 인터럽트·정적 빈 컴포저로
     /// 확인한 해제(`dismissed_since`)만 예외다.
     /// 보조 근거 시각으로 hook 중복 제거 시각을 밀지 않는다(늦게 전달된 새 hook도 반영한다).
-    pub fn inferred(&self, session: SessionId, evidence: detect::Evidence, ns: u64) {
+    ///
+    /// Returns `true` when this update transitions a session from `Working` to `Done` (`DAEMON-7`)
+    /// so hookless bot runtimes (`opencode`, `pi`, `grok`, `omp`, unhooked `agy`/`cursor`/`codex`)
+    /// finalize their active turn cleanly.
+    pub fn inferred(&self, session: SessionId, evidence: detect::Evidence, ns: u64) -> bool {
         let _commit = lock(&self.commit);
-        {
+        let prev_state = {
             let map = lock(&self.map);
             if let Some(r) = map.get(&session) {
                 if r.status.source == Some(Source::Process)
@@ -251,16 +255,19 @@ impl Statuses {
                             && evidence.source == Source::Screen
                             && matches!(evidence.state, AgentState::Waiting | AgentState::Blocked)))
                 {
-                    return;
+                    return false;
                 }
                 if r.status.state == evidence.state
                     && r.status.source == Some(evidence.source)
                     && r.status.confidence == evidence.confidence
                 {
-                    return;
+                    return false;
                 }
+                Some(r.status.state)
+            } else {
+                None
             }
-        }
+        };
         let mut map = lock(&self.map).clone();
         let r = map.entry(session).or_insert_with(|| Record {
             status: AgentStatus::UNKNOWN,
@@ -273,6 +280,7 @@ impl Statuses {
         r.status.confidence = evidence.confidence;
         *lock(&self.map) = map.clone();
         self.save_best_effort(&map);
+        prev_state == Some(AgentState::Working) && evidence.state == AgentState::Done
     }
 
     /// 새 전경 에이전트가 확인되면 이전 에이전트의 종료 표식을 지운다. 셸 작업에는 호출하지 않는다.
