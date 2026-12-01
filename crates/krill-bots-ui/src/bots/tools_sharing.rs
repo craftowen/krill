@@ -12,8 +12,8 @@ use gpui_component::{Disableable as _, Sizable as _};
 use krill_proto::bots::{
     BOT_MCP_APPS, BotConfig, BotId, BotMcpAuthKind, BotMcpOAuthState, BotMcpToolConfig,
     BotPackageExportOptions, BotRpcRequest, BotRpcResponse, BotSlug, BotToolRelayStatus,
-    ExternalBotCandidate, ExternalBotSourceApp, FieldPatch, MAX_RPC_ZIP_BYTES, UpdateBotParams,
-    bot_slug_from_name, validate_bot_slug,
+    BotToolServerStatus, ExternalBotCandidate, ExternalBotSourceApp, FieldPatch, MAX_RPC_ZIP_BYTES,
+    UpdateBotParams, bot_slug_from_name, validate_bot_slug,
 };
 
 use crate::i18n::catalog::bots as text;
@@ -182,12 +182,21 @@ fn is_12_lowercase_hex(s: &str) -> bool {
     s.len() == 12 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Matches a daemon [`krill_proto::bots::BotToolServerStatus::id`] against `(bot_id, tool_id)`.
+/// Matches a daemon [`BotToolServerStatus`] against `(bot_id, tool_id)` (`BOTS-10`).
 ///
-/// The daemon formats credential route IDs as `"{sanitized_bot}-{sanitized_tool}-{12hex}"` while
-/// legacy/test fixtures may report the bare `tool_id` directly (`BOTS-10`).
-pub(super) fn matches_tool_status(status_id: &str, bot_id: &BotId, tool_id: &str) -> bool {
-    if status_id == tool_id {
+/// Prefers the typed `bot_id` / `tool_id` fields populated by the daemon, and falls back to
+/// matching legacy `"{sanitized_bot}-{sanitized_tool}-{12hex}"` route IDs or bare `tool_id`
+/// test fixtures when talking to older daemons.
+pub(super) fn matches_tool_status(
+    status: &BotToolServerStatus,
+    bot_id: &BotId,
+    tool_id: &str,
+) -> bool {
+    if status.bot_id.is_some() || status.tool_id.is_some() {
+        return status.bot_id.as_ref() == Some(bot_id)
+            && status.tool_id.as_deref() == Some(tool_id);
+    }
+    if status.id == tool_id {
         return true;
     }
     let prefix = format!(
@@ -195,17 +204,21 @@ pub(super) fn matches_tool_status(status_id: &str, bot_id: &BotId, tool_id: &str
         sanitize_cred_segment(bot_id.as_str()),
         sanitize_cred_segment(tool_id)
     );
-    status_id
+    status
+        .id
         .strip_prefix(&prefix)
         .is_some_and(is_12_lowercase_hex)
 }
 
-/// Returns whether a relay `BotToolServerStatus::id` belongs to `bot` (`BOTS-10`).
-pub(super) fn tool_status_belongs_to_bot(status_id: &str, bot: &BotConfig) -> bool {
+/// Returns whether a relay [`BotToolServerStatus`] belongs to `bot` (`BOTS-10`).
+pub(super) fn tool_status_belongs_to_bot(status: &BotToolServerStatus, bot: &BotConfig) -> bool {
+    if let Some(owner) = status.bot_id.as_ref() {
+        return owner == &bot.id;
+    }
     bot.mcp_tools
         .iter()
-        .any(|t| matches_tool_status(status_id, &bot.id, &t.id))
-        || (bot.connectors.composio.enabled && matches_tool_status(status_id, &bot.id, "composio"))
+        .any(|t| matches_tool_status(status, &bot.id, &t.id))
+        || (bot.connectors.composio.enabled && matches_tool_status(status, &bot.id, "composio"))
 }
 
 /// Generates a unique custom MCP tool ID that never collides with existing tools on the bot
@@ -1302,7 +1315,7 @@ impl View {
         let bot_tool_count = relay
             .connected_tools
             .iter()
-            .filter(|s| tool_status_belongs_to_bot(&s.id, bot))
+            .filter(|s| tool_status_belongs_to_bot(s, bot))
             .count();
 
         let relay_card = ui::card(p)
@@ -1401,7 +1414,7 @@ impl View {
             let srv_status = relay
                 .connected_tools
                 .iter()
-                .find(|s| matches_tool_status(&s.id, &bot_id, app.id))
+                .find(|s| matches_tool_status(s, &bot_id, app.id))
                 .cloned();
             let oauth_state = self
                 .tools
@@ -1773,7 +1786,7 @@ impl View {
                 let srv = relay
                     .connected_tools
                     .iter()
-                    .find(|s| matches_tool_status(&s.id, &bot_id, &ct.id))
+                    .find(|s| matches_tool_status(s, &bot_id, &ct.id))
                     .cloned();
                 let btn_id = format!("bots-custom-mcp-rm-{}", ct.id);
                 let btn_sel = btn_id.clone();
@@ -2255,50 +2268,60 @@ mod tests {
 
     #[test]
     fn matches_tool_status_and_belongs_to_bot_handle_daemon_cred_ids() {
+        let mk_status =
+            |id: &str, bot_id: Option<BotId>, tool_id: Option<&str>| BotToolServerStatus {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                endpoint_url: "https://example.test/mcp".to_owned(),
+                connected: true,
+                tool_count: 3,
+                last_error: None,
+                bot_id,
+                tool_id: tool_id.map(str::to_owned),
+            };
         let bot1_id = BotId::new("bot-1").unwrap();
         let bot2_id = BotId::new("bot-2").unwrap();
         let mut bot1 = BotConfig::new(bot1_id.clone(), "Ops", "claude", 1_000).unwrap();
         bot1.mcp_tools.push(dummy_tool("sentry", "Sentry"));
         bot1.connectors.composio.enabled = true;
 
-        assert!(matches_tool_status(
+        // Typed bot_id/tool_id fields from daemon (PR #303 / BOTS-10).
+        let typed_b1 = mk_status(
             "bot-1-sentry-0123456789ab",
-            &bot1_id,
-            "sentry"
-        ));
-        assert!(!matches_tool_status(
+            Some(bot1_id.clone()),
+            Some("sentry"),
+        );
+        let typed_b2 = mk_status(
             "bot-2-sentry-0123456789ab",
-            &bot1_id,
-            "sentry"
-        ));
-        assert!(!matches_tool_status(
-            "bot-1-sentry-notvalidhex!",
-            &bot1_id,
-            "sentry"
-        ));
-        assert!(matches_tool_status("sentry", &bot1_id, "sentry"));
+            Some(bot2_id.clone()),
+            Some("sentry"),
+        );
+        assert!(matches_tool_status(&typed_b1, &bot1_id, "sentry"));
+        assert!(!matches_tool_status(&typed_b2, &bot1_id, "sentry"));
+        assert!(tool_status_belongs_to_bot(&typed_b1, &bot1));
+        assert!(!tool_status_belongs_to_bot(&typed_b2, &bot1));
 
-        assert!(tool_status_belongs_to_bot(
-            "bot-1-sentry-0123456789ab",
-            &bot1
-        ));
-        assert!(tool_status_belongs_to_bot(
-            "bot-1-composio-fedcba987654",
-            &bot1
-        ));
-        assert!(!tool_status_belongs_to_bot(
-            "bot-2-sentry-0123456789ab",
-            &bot1
-        ));
+        // Legacy N-1 daemon route IDs and bare fixture IDs.
+        let legacy_b1 = mk_status("bot-1-sentry-0123456789ab", None, None);
+        let legacy_b2 = mk_status("bot-2-sentry-0123456789ab", None, None);
+        let bad_hex = mk_status("bot-1-sentry-notvalidhex!", None, None);
+        let bare_sentry = mk_status("sentry", None, None);
+        let bare_notion = mk_status("notion", None, None);
+        let composio_b1 = mk_status("bot-1-composio-fedcba987654", None, None);
+
+        assert!(matches_tool_status(&legacy_b1, &bot1_id, "sentry"));
+        assert!(!matches_tool_status(&legacy_b2, &bot1_id, "sentry"));
+        assert!(!matches_tool_status(&bad_hex, &bot1_id, "sentry"));
+        assert!(matches_tool_status(&bare_sentry, &bot1_id, "sentry"));
+
+        assert!(tool_status_belongs_to_bot(&legacy_b1, &bot1));
+        assert!(tool_status_belongs_to_bot(&composio_b1, &bot1));
+        assert!(!tool_status_belongs_to_bot(&legacy_b2, &bot1));
         assert!(
-            !tool_status_belongs_to_bot("notion", &bot1),
+            !tool_status_belongs_to_bot(&bare_notion, &bot1),
             "unconfigured curated app ID must not count toward another bot's tool count (BOTS-10)"
         );
-        assert!(!matches_tool_status(
-            "bot-1-sentry-0123456789ab",
-            &bot2_id,
-            "sentry"
-        ));
+        assert!(!matches_tool_status(&legacy_b1, &bot2_id, "sentry"));
     }
 
     #[gpui::test]

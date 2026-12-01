@@ -71,7 +71,7 @@ impl View {
             .collect();
         let home = sessions
             .iter()
-            .filter(|s| s.link_id.is_none() && !super::rpc::is_group_session(s))
+            .filter(|s| super::rpc::is_home_chat_session(s))
             .max_by_key(|s| (s.created_at_ms, s.session_id.0))
             .map(|s| s.session_id);
         for s in &sessions {

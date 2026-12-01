@@ -128,7 +128,16 @@ pub fn unexpected_response_error() -> String {
 /// Whether a [`BotSessionSummary`] is a bot group chat worker session rather than a 1:1 Home Chat.
 #[must_use]
 pub fn is_group_session(session: &BotSessionSummary) -> bool {
-    session.label.contains(" (group:")
+    session.kind == krill_proto::bots::BotSessionKind::Group || session.label.contains(" (group:")
+}
+
+/// Whether a [`BotSessionSummary`] is a 1:1 Home Chat session (excluding group, worker,
+/// schedule, suggestion, secondary chat, and external connector sessions, `DAEMON-6`/`BOTS-21`).
+#[must_use]
+pub fn is_home_chat_session(session: &BotSessionSummary) -> bool {
+    session.link_id.is_none()
+        && session.kind == krill_proto::bots::BotSessionKind::Home
+        && !is_group_session(session)
 }
 
 /// Localized display label for a reasoning effort string.
@@ -701,9 +710,7 @@ impl SidebarBot {
     /// The bot's Home Chat: its session that no Slack/Discord/… thread or group chat owns.
     #[must_use]
     pub fn home_session(&self) -> Option<&BotSessionSummary> {
-        self.sessions
-            .iter()
-            .find(|s| s.link_id.is_none() && !is_group_session(s))
+        self.sessions.iter().find(|s| is_home_chat_session(s))
     }
 
     #[must_use]
@@ -779,7 +786,7 @@ pub fn sidebar_snapshot_on(
                     .collect();
                 chats.sort_by_key(|s| {
                     (
-                        s.link_id.is_some() || is_group_session(s),
+                        !is_home_chat_session(s),
                         !s.live,
                         std::cmp::Reverse(s.created_at_ms),
                     )

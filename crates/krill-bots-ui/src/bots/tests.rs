@@ -4930,6 +4930,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         working: false,
         label: "Ops".to_owned(),
         created_at_ms: 9_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     });
     // 2. Worker / linked session -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -4941,8 +4943,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         working: true,
         label: "Ops worker".to_owned(),
         created_at_ms: 9_500,
+        kind: krill_proto::bots::BotSessionKind::Schedule,
+        last_error: None,
     });
-    // 3. Group session -> must skip
+    // 3. Group session (typed Group kind and/or legacy "(group:" label) -> must skip
     mock.sessions.push(BotSessionSummary {
         session_id: SessionId(3),
         bot_id: bot_id.clone(),
@@ -4952,6 +4956,21 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         working: false,
         label: "Ops (group: design-room)".to_owned(),
         created_at_ms: 9_800,
+        kind: krill_proto::bots::BotSessionKind::Group,
+        last_error: None,
+    });
+    // 3b. Secondary chat session (typed Chat kind) -> must skip
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(30),
+        bot_id: bot_id.clone(),
+        link_id: None,
+        pid: 105,
+        live: true,
+        working: false,
+        label: "Ops".to_owned(),
+        created_at_ms: 9_900,
+        kind: krill_proto::bots::BotSessionKind::Chat,
+        last_error: None,
     });
     // 4. Stale pre-creation session (created_at_ms < bot.created_at_ms) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -4963,6 +4982,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         working: false,
         label: "Ops".to_owned(),
         created_at_ms: 1_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     });
     // 5. Real live Home Chat session -> MUST select!
     mock.sessions.push(BotSessionSummary {
@@ -4974,6 +4995,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         working: false,
         label: "Ops".to_owned(),
         created_at_ms: 6_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     });
 
     let state = Arc::new(Mutex::new(mock));

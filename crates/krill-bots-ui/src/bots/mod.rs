@@ -1702,8 +1702,7 @@ impl View {
             .filter(|s| {
                 s.bot_id == bot_id
                     && s.live
-                    && s.link_id.is_none()
-                    && !rpc::is_group_session(s)
+                    && rpc::is_home_chat_session(s)
                     && krill_proto::bots::session_belongs_to_bot(bot_created, s.created_at_ms)
             })
             .max_by_key(|s| (s.created_at_ms, s.session_id.0))
