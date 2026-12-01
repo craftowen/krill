@@ -517,7 +517,7 @@ impl SettingsView {
     }
 
     /// 모달 입력을 검증해 `schedules.toml`에 저장한다.
-    pub fn submit_schedule_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit_schedule_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.file_jobs.contains_key("schedule-edit") {
             return;
         }
@@ -684,7 +684,6 @@ impl SettingsView {
             return;
         };
         let generation = self.schedule_form_generation;
-        window.focus(&self.focus, cx);
         self.file_job(
             "schedule-edit",
             move || {

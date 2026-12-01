@@ -553,7 +553,7 @@ pub(super) fn matches_query(
 }
 
 impl SettingsView {
-    fn shortcut_search_input(
+    pub(super) fn shortcut_search_input(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -618,7 +618,7 @@ impl SettingsView {
             }
             cx.stop_propagation();
             let keystroke = ev.keystroke.clone();
-            view.update(cx, |this, cx| this.on_recorded(&keystroke, cx))
+            view.update(cx, |this, cx| this.on_recorded(&keystroke, window, cx))
                 .ok();
         });
         // 펼친 행이 있거나 키 추가면 이 행을 펼쳐 ×와 초기화까지 바로 닿게 한다.
@@ -633,6 +633,12 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn restore_shortcut_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = self.shortcuts.return_focus.take() {
+            window.focus(&focus, cx);
+        }
+    }
+
     pub(super) fn cancel_shortcut_conflict(
         &mut self,
         window: &mut Window,
@@ -641,20 +647,19 @@ impl SettingsView {
         if self.shortcuts.conflict.take().is_none() {
             return false;
         }
-        if let Some(focus) = self.shortcuts.return_focus.take() {
-            window.focus(&focus, cx);
-        }
+        self.restore_shortcut_focus(window, cx);
         cx.notify();
         true
     }
 
-    fn on_recorded(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+    fn on_recorded(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts.intercept = None;
         let Some(target) = self.shortcuts.target.take() else {
             return;
         };
         cx.notify();
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            self.restore_shortcut_focus(window, cx);
             return;
         }
         // OWE-863: 수식키 없는 일반 키(Backspace로 지우려는 경우 포함)는 터미널 입력과 겹치므로
@@ -662,6 +667,7 @@ impl SettingsView {
         if needs_modifier(keystroke) {
             self.shortcuts.error = Some(text::SC_NEEDS_MODIFIER.get().into());
             self.shortcuts.error_action = Some(target.action);
+            self.restore_shortcut_focus(window, cx);
             cx.notify();
             return;
         }
@@ -669,6 +675,7 @@ impl SettingsView {
         let others = conflicts(&live_pairs(cx), &key, target.action);
         if others.is_empty() {
             self.save_key(&target, &key, cx);
+            self.restore_shortcut_focus(window, cx);
         } else {
             self.shortcuts.conflict = Some((target, key, others));
         }
@@ -714,9 +721,10 @@ impl SettingsView {
         );
     }
 
-    pub(super) fn confirm_conflict(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn confirm_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((target, key, _)) = self.shortcuts.conflict.take() {
             self.save_key(&target, &key, cx);
+            self.restore_shortcut_focus(window, cx);
         }
     }
 
@@ -983,16 +991,15 @@ impl SettingsView {
                             .child(
                                 layout::primary("sc-conflict-save", text::SC_CONFLICT_SAVE.get())
                                     .debug_selector(|| "sc-conflict-save".into())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.confirm_conflict(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_conflict(window, cx);
+                                    })),
                             )
                             .child(
                                 layout::ghost("sc-conflict-cancel", text::SC_CANCEL.get())
                                     .debug_selector(|| "sc-conflict-cancel".into())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.shortcuts.conflict = None;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_shortcut_conflict(window, cx);
                                     })),
                             ),
                     );

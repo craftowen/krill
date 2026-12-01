@@ -403,23 +403,8 @@ pub(super) fn build_chat_overlay(
         .ok();
     });
 
-    let rename_weak = shell.clone();
-    let rename_item = PopupMenuItem::element(|_, _| {
-        div()
-            .id("terminal-pane-rename")
-            .debug_selector(|| "terminal-pane-rename".into())
-            .child(text::RENAME_PANE.get())
-    })
-    .on_click(move |_, window, cx| {
-        rename_weak
-            .update(cx, |s, cx| s.begin_pane_rename(pane, window, cx))
-            .ok();
-    });
-
     menu = menu
         .action_context(focus)
-        .item(rename_item)
-        .separator()
         .item(switch_item)
         .separator()
         .menu(text::SPLIT_RIGHT.get(), Box::new(SplitRight))

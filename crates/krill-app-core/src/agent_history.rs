@@ -415,6 +415,7 @@ pub struct Panel {
     project_paths: Vec<String>,
     input: Option<Entity<InputState>>,
     input_sub: Option<Subscription>,
+    sync_input_query: bool,
     focus_on_open: bool,
     language: crate::i18n::Language,
     error: Option<String>,
@@ -462,6 +463,7 @@ impl Panel {
             project_paths: Vec::new(),
             input: None,
             input_sub: None,
+            sync_input_query: false,
             focus_on_open: false,
             language: crate::i18n::language(),
             error: None,
@@ -632,9 +634,15 @@ impl Panel {
     }
 
     pub fn set_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
-        let next = query.into();
+        self.set_query_inner(query.into(), true, cx);
+    }
+
+    fn set_query_inner(&mut self, next: String, sync_input: bool, cx: &mut Context<Self>) {
         if self.query != next {
             self.query = next;
+            if sync_input && self.input.is_some() {
+                self.sync_input_query = true;
+            }
             if self.active {
                 self.search_vault(cx);
             } else {
@@ -1011,11 +1019,21 @@ impl Render for Panel {
                 .clone();
             if self.input_sub.is_none() {
                 self.input_sub = Some(cx.observe(&input, |this, input, cx| {
+                    if this.sync_input_query {
+                        return;
+                    }
                     let val = input.read(cx).value().to_string();
                     if val != this.query {
-                        this.set_query(val, cx);
+                        this.set_query_inner(val, false, cx);
                     }
                 }));
+            }
+            if self.sync_input_query {
+                self.sync_input_query = false;
+                let desired = self.query.clone();
+                if input.read(cx).value().as_ref() != desired {
+                    input.update(cx, |s, cx| s.set_value(desired, window, cx));
+                }
             }
             if self.language != crate::i18n::language() {
                 self.language = crate::i18n::language();

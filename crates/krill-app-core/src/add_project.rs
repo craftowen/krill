@@ -82,6 +82,7 @@ pub struct Dialog {
     browse_loading: bool,
     browse_error: Option<String>,
     browse_selected: usize,
+    browse_scroll: gpui::ScrollHandle,
     browse_seq: u64,
     focus: FocusHandle,
     _enter_url: Subscription,
@@ -242,10 +243,23 @@ fn resolve_typed_browse_path(raw: &str, current: Option<&str>, is_windows: bool)
     if trimmed.starts_with('/') || (is_windows && is_windows_drive_path(trimmed)) {
         return trimmed.to_owned();
     }
-    current.map_or_else(
-        || trimmed.to_owned(),
-        |c| join_remote_path(c, trimmed, is_windows),
-    )
+    let Some(base) = current else {
+        return trimmed.to_owned();
+    };
+    let mut acc = base.to_owned();
+    let segments: Vec<&str> = if is_windows {
+        trimmed.split(['\\', '/']).collect()
+    } else {
+        trimmed.split('/').collect()
+    };
+    for seg in segments {
+        match seg {
+            "" | "." => {}
+            ".." => acc = remote_parent_path(&acc, is_windows),
+            other => acc = join_remote_path(&acc, other, is_windows),
+        }
+    }
+    acc
 }
 
 impl Dialog {
@@ -301,6 +315,7 @@ impl Dialog {
                 InputEvent::Change => {
                     if d.is_remote_browser_active() {
                         d.browse_selected = 0;
+                        d.browse_scroll.scroll_to_item(0);
                         d.error = None;
                         cx.notify();
                     }
@@ -336,6 +351,7 @@ impl Dialog {
             browse_loading: false,
             browse_error: None,
             browse_selected: 0,
+            browse_scroll: gpui::ScrollHandle::new(),
             browse_seq: 0,
             focus,
             _enter_url: enter_url,
@@ -406,6 +422,7 @@ impl Dialog {
         self.error = None;
         self.browse_error = None;
         self.browse_selected = 0;
+        self.browse_scroll.scroll_to_item(0);
         self.remote_path
             .update(cx, |input, cx| input.set_value("", window, cx));
 
@@ -484,13 +501,24 @@ impl Dialog {
         }
     }
 
-    fn confirm_remote_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn resolved_remote_browser_target(&self, cx: &gpui::App) -> Option<String> {
         let raw = self.remote_path.read(cx).value().trim().to_owned();
-        let chosen = if !raw.is_empty() && looks_like_browse_path(&raw, self.browse_is_windows) {
-            host_path(&raw)
+        if !raw.is_empty() && looks_like_browse_path(&raw, self.browse_is_windows) {
+            Some(resolve_typed_browse_path(
+                &raw,
+                self.browse_dir.as_deref(),
+                self.browse_is_windows,
+            ))
         } else {
-            self.browse_dir.as_deref().and_then(host_path)
-        };
+            self.browse_dir.clone()
+        }
+    }
+
+    fn confirm_remote_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = self
+            .resolved_remote_browser_target(cx)
+            .as_deref()
+            .and_then(host_path);
         let Some(path) = chosen else {
             self.error = Some(text::REMOTE_PATH_BAD.get());
             cx.notify();
@@ -523,11 +551,16 @@ impl Dialog {
 
     fn set_host(&mut self, host: HostId, window: &mut Window, cx: &mut Context<Self>) {
         if self.host != host {
+            // Bump browse_seq so any in-flight RPC for the old host is fenced even if the user
+            // switches back before it settles, and reset platform path flags for the new host.
+            self.browse_seq = self.browse_seq.wrapping_add(1);
             self.browse_dir = None;
+            self.browse_is_windows = false;
             self.browse_entries.clear();
             self.browse_error = None;
             self.browse_loading = false;
             self.browse_selected = 0;
+            self.browse_scroll.scroll_to_item(0);
         }
         self.host = host;
         self.error = None;
@@ -719,6 +752,7 @@ impl Dialog {
                     } else {
                         self.browse_selected - 1
                     };
+                    self.browse_scroll.scroll_to_item(self.browse_selected);
                     cx.notify();
                 }
             }
@@ -728,6 +762,7 @@ impl Dialog {
                     cx.stop_propagation();
                     window.prevent_default();
                     self.browse_selected = (self.browse_selected + 1) % count;
+                    self.browse_scroll.scroll_to_item(self.browse_selected);
                     cx.notify();
                 }
             }
@@ -903,45 +938,64 @@ impl Dialog {
         let current = self.browse_dir.clone().unwrap_or_default();
         let is_windows = self.browse_is_windows;
 
-        let list_content: gpui::AnyElement = if self.browse_loading {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .py_6()
-                .text_size(ui::TEXT_SM)
-                .text_color(p.muted_foreground)
-                .child(Icon::new(IconName::LoaderCircle).xsmall())
-                .child(text::SERVER_BROWSE_LOADING.get())
-                .into_any_element()
+        let mut browse_list = div()
+            .id("remote-browse-list")
+            .debug_selector(|| "remote-browse-list".into())
+            .h(gpui::px(260.))
+            .min_h(gpui::px(120.))
+            .overflow_y_scroll()
+            .track_scroll(&self.browse_scroll)
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .rounded(ui::RADIUS_MD)
+            .border_1()
+            .border_color(p.input)
+            .bg(p.background)
+            .p_1();
+
+        if self.browse_loading {
+            browse_list = browse_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py_6()
+                    .text_size(ui::TEXT_SM)
+                    .text_color(p.muted_foreground)
+                    .child(Icon::new(IconName::LoaderCircle).xsmall())
+                    .child(text::SERVER_BROWSE_LOADING.get()),
+            );
         } else if let Some(err) = self.browse_error.as_deref() {
-            div()
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(ui::error_banner(p, err))
-                .child(
-                    div()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(p.muted_foreground)
-                        .child(text::SERVER_BROWSE_UNAVAILABLE.get()),
-                )
-                .into_any_element()
+            browse_list = browse_list.child(
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(ui::error_banner(p, err))
+                    .child(
+                        div()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(p.muted_foreground)
+                            .child(text::SERVER_BROWSE_UNAVAILABLE.get()),
+                    ),
+            );
         } else if visible.is_empty() {
-            div()
-                .py_6()
-                .flex()
-                .justify_center()
-                .text_size(ui::TEXT_SM)
-                .text_color(p.muted_foreground)
-                .child(if has_filter {
-                    text::SERVER_BROWSE_NO_MATCH.get()
-                } else {
-                    text::SERVER_BROWSE_EMPTY.get()
-                })
-                .into_any_element()
+            browse_list = browse_list.child(
+                div()
+                    .py_6()
+                    .flex()
+                    .justify_center()
+                    .text_size(ui::TEXT_SM)
+                    .text_color(p.muted_foreground)
+                    .child(if has_filter {
+                        text::SERVER_BROWSE_NO_MATCH.get()
+                    } else {
+                        text::SERVER_BROWSE_EMPTY.get()
+                    }),
+            );
         } else {
             let rows = visible.into_iter().enumerate().map(|(idx, (name, _))| {
                 let is_selected = idx == selected;
@@ -952,6 +1006,7 @@ impl Dialog {
                     .debug_selector(move || format!("remote-browse-row-{idx}"))
                     .role(gpui::Role::Button)
                     .aria_label(label.clone())
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -989,22 +1044,10 @@ impl Dialog {
                             .child(Icon::new(IconName::ChevronRight).xsmall()),
                     )
             });
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .children(rows)
-                .into_any_element()
-        };
+            browse_list = browse_list.children(rows);
+        }
 
-        let preview_path = {
-            let raw = self.remote_path.read(cx).value().trim().to_owned();
-            if !raw.is_empty() && looks_like_browse_path(&raw, self.browse_is_windows) {
-                raw
-            } else {
-                self.browse_dir.clone().unwrap_or_default()
-            }
-        };
+        let preview_path = self.resolved_remote_browser_target(cx).unwrap_or_default();
         let footer_caption = (!preview_path.is_empty()).then(|| {
             let tmpl = match self.remote_mode {
                 RemoteMode::CloneDest => text::SERVER_BROWSE_FOOTER_CLONE,
@@ -1026,20 +1069,7 @@ impl Dialog {
                         .child(Icon::new(IconName::Search).xsmall()),
                 ),
             )
-            .child(
-                div()
-                    .id("remote-browse-list")
-                    .debug_selector(|| "remote-browse-list".into())
-                    .h(gpui::px(260.))
-                    .min_h(gpui::px(120.))
-                    .overflow_y_scroll()
-                    .rounded(ui::RADIUS_MD)
-                    .border_1()
-                    .border_color(p.input)
-                    .bg(p.background)
-                    .p_1()
-                    .child(list_content),
-            )
+            .child(browse_list)
             .children(footer_caption.map(|caption| {
                 div()
                     .id("remote-browse-caption")

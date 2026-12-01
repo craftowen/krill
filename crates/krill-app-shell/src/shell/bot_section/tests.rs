@@ -3683,3 +3683,468 @@ fn group_mention_menu_syncs_on_cursor_arrows_and_dismisses_on_outside_click(
     });
     assert!(cx.debug_bounds("group-mention-menu").is_none());
 }
+
+#[gpui::test]
+fn left_sidebar_delete_chat_closes_open_tab_hides_row_and_panel_more_stops_propagation(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotRpcRequest, BotRpcResponse};
+    use std::sync::{Arc, Mutex};
+
+    let (view, cx) = open(cx, state_path("bot-delete-chat-unified-and-panel-more"));
+    let krill_id = BotId::new("krill").unwrap();
+    let calls: Arc<Mutex<Vec<SessionId>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_ref = Arc::clone(&calls);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::StopBotSession { session_id, .. } => {
+            calls_ref.lock().unwrap().push(*session_id);
+            if *session_id == SessionId(23) {
+                Err("cannot delete 23".to_owned())
+            } else {
+                Ok(BotRpcResponse::Ok)
+            }
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc.clone());
+            let c21 = chat("krill", 21, "");
+            let c22 = chat("krill", 22, "");
+            let c23 = chat("krill", 23, "");
+            let krill = bot("krill", "Krill", "Helper", vec![c21, c22, c23]);
+            s.apply_sidebar_bots(0, vec![krill], cx);
+            // Open chat 22 in a tab so deleting it from left sidebar must close that tab.
+            s.open_bot_session_on(&HostId::Local, &krill_id, SessionId(22), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, _| {
+        let open_22 = (0..s.layout.tabs().len())
+            .flat_map(|i| s.layout.tab_panes(i))
+            .any(|p| s.layout.session(p) == Some(SessionId(22)));
+        assert!(open_22, "chat 22 tab must be open before deletion");
+    });
+
+    // 1. Left-sidebar delete (`stop_bot_chat_on`) closes the open tab, optimistically hides the row
+    //    in `bot_facts`, and sends `StopBotSession`.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.stop_bot_chat_on(&HostId::Local, krill_id.clone(), SessionId(22), cx);
+            assert!(
+                s.bot_ui
+                    .panel
+                    .deleted_chats
+                    .contains(&(HostId::Local, SessionId(22))),
+                "deleted_chats must optimistically record deleted chat"
+            );
+            let facts = s.bot_facts(&s.sidebar_bots[0], None, cx);
+            assert!(
+                facts.chats.iter().all(|c| c.session != SessionId(22)),
+                "bot_facts must immediately hide deleted chat from left sidebar"
+            );
+        });
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        let open_22 = (0..s.layout.tabs().len())
+            .flat_map(|i| s.layout.tab_panes(i))
+            .any(|p| s.layout.session(p) == Some(SessionId(22)));
+        assert!(
+            !open_22,
+            "left-sidebar delete chat must close open tab for the deleted chat"
+        );
+    });
+    assert!(calls.lock().unwrap().contains(&SessionId(22)));
+
+    // 2. Failed RPC rolls back optimistic `deleted_chats` and sets notice.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.stop_bot_chat_on(&HostId::Local, krill_id.clone(), SessionId(23), cx);
+        });
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.bot_ui
+                .panel
+                .deleted_chats
+                .contains(&(HostId::Local, SessionId(23))),
+            "failed delete RPC must roll back deleted_chats"
+        );
+        assert_eq!(s.notice.as_deref(), Some("cannot delete 23"));
+    });
+
+    // 3. Offline remote host (`bot_rpc_on == None`) must not optimistically mutate `deleted_chats`.
+    let offline_host = HostId::Remote("offline-box".into());
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.delete_bot_chat_on(&offline_host, krill_id.clone(), SessionId(99), cx);
+        });
+    });
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.bot_ui
+                .panel
+                .deleted_chats
+                .contains(&(offline_host.clone(), SessionId(99))),
+            "delete_bot_chat_on must not mutate deleted_chats when host RPC is unavailable"
+        );
+    });
+
+    // 4. Right-panel `⋯` button stops propagation and does not click through to open that chat.
+    // Clear the error notice toast from step 2 and advance past its exit timer so its TopRight
+    // slide animation cannot intercept clicks on `bot-panel-tab-chats` under slower CI timing.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.notice = None;
+            s.open_bot_session_on(&HostId::Local, &krill_id, SessionId(21), cx);
+            s.panel_collapsed = false;
+            s.layout.panel_collapsed = false;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("notice").is_none(),
+        "cleared error notice toast must be dismissed before clicking top-right panel tabs"
+    );
+    click(cx, "bot-panel-tab-chats");
+    let row_23 = cx
+        .debug_bounds("bot-panel-chat-23")
+        .expect("chat 23 row in right panel Chats tab");
+    cx.simulate_mouse_move(row_23.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let more_23 = cx
+        .debug_bounds("bot-panel-chat-more-23")
+        .expect("hovering right-panel chat row reveals more button");
+    cx.simulate_click(more_23.center(), Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.focused_session(),
+            Some((HostId::Local, SessionId(21))),
+            "clicking right-panel ⋯ button must not bubble through and switch focus to chat 23"
+        );
+    });
+}
+
+#[gpui::test]
+fn bot_delete_dialogs_clamp_narrow_viewport_restore_focus_and_search_handles_escape(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{px, size};
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotGroupChat, BotGroupReplyAudience, BotGroupSummary};
+
+    let (view, cx) = setup(cx, "bot-dialogs-clamp-focus-and-search-esc");
+    let grp = BotGroupChat {
+        id: "grp-clamp".into(),
+        name: "Clamp Group".into(),
+        bot_ids: vec![BotId::new("krill").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.sidebar_groups = vec![super::SidebarGroup {
+                host: HostId::Local,
+                summary: BotGroupSummary {
+                    group: grp.clone(),
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                },
+            }];
+            s.focus.focus(window, cx);
+            cx.notify();
+        });
+    });
+    cx.simulate_resize(size(px(360.), px(640.)));
+    cx.run_until_parked();
+
+    // 1. Bot delete dialog clamps to narrow viewport and restores focus on Escape.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_ui.delete = Some(s.sidebar_bots[0].clone());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let del_bounds = cx
+        .debug_bounds("bot-delete-dialog")
+        .expect("bot-delete-dialog must render");
+    assert!(
+        del_bounds.left() >= px(0.) && del_bounds.right() <= px(360.),
+        "bot-delete-dialog must clamp within narrow 360px viewport: {del_bounds:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bot-delete-dialog").is_none());
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).focus.is_focused(window),
+            "closing bot-delete-dialog must restore focus to shell"
+        );
+    });
+
+    // 2. Group delete dialog clamps to narrow viewport and restores focus on Escape.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_ui.delete_group = Some((HostId::Local, grp.clone()));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let gdel_bounds = cx
+        .debug_bounds("bot-group-delete-dialog")
+        .expect("bot-group-delete-dialog must render");
+    assert!(
+        gdel_bounds.left() >= px(0.) && gdel_bounds.right() <= px(360.),
+        "bot-group-delete-dialog must clamp within narrow 360px viewport: {gdel_bounds:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bot-group-delete-dialog").is_none());
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).focus.is_focused(window),
+            "closing bot-group-delete-dialog must restore focus to shell"
+        );
+    });
+
+    // 3. Bots sidebar search closes on Escape and restores shell focus (rather than stranding focus).
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    click(cx, "bots-section-search");
+    cx.simulate_input("krill");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |s, _| s.bot_ui.search.is_some()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.bot_ui.search.is_none(),
+            "Escape inside Bots search must close the search input"
+        );
+        assert!(
+            s.bot_ui.query.is_empty(),
+            "Escape inside Bots search must clear the search query"
+        );
+        assert!(
+            s.focus.is_focused(window),
+            "closing Bots search via Escape must restore focus to shell"
+        );
+    });
+}
+
+#[gpui::test]
+fn group_chat_clear_thread_rotation_migrates_state_and_split_click_focuses_pane(
+    cx: &mut TestAppContext,
+) {
+    use crate::shell::bot_group_chat::{GroupRoomKey, RoomState};
+    use crate::shell::voice::{VoiceComposerTarget, VoicePhase};
+    use gpui::Focusable as _;
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupReplyAudience, BotGroupRoomView, BotGroupSummary, BotRpcRequest,
+        BotRpcResponse,
+    };
+
+    let (view, cx) = open(cx, state_path("bot-group-clear-rotation-and-split-focus"));
+    let grp = BotGroupChat {
+        id: "grp-rot".into(),
+        name: "Rotate Crew".into(),
+        bot_ids: vec![BotId::new("alice").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let old_view = BotGroupRoomView {
+        group: grp.clone(),
+        reply_audience: BotGroupReplyAudience::All,
+        threads: Vec::new(),
+        active_thread_id: Some("thr-1".into()),
+        messages: Vec::new(),
+        has_earlier: false,
+        active_turns: Vec::new(),
+    };
+    let new_view = BotGroupRoomView {
+        group: grp.clone(),
+        reply_audience: BotGroupReplyAudience::All,
+        threads: Vec::new(),
+        active_thread_id: Some("thr-2".into()),
+        messages: Vec::new(),
+        has_earlier: false,
+        active_turns: Vec::new(),
+    };
+    let nv_for_rpc = new_view.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::ClearGroupThread { .. } | BotRpcRequest::ReadGroupRoom { .. } => {
+            Ok(BotRpcResponse::GroupRoom(nv_for_rpc.clone()))
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let old_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: Some("thr-1".into()),
+    };
+    let new_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: Some("thr-2".into()),
+    };
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc.clone());
+            s.apply_sidebar_state(
+                0,
+                vec![bot("alice", "Alice", "", vec![chat("alice", 61, "")])],
+                vec![BotGroupSummary {
+                    group: grp.clone(),
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                }],
+                cx,
+            );
+            s.bot_ui.group_chat.rooms.insert(
+                old_key.clone(),
+                RoomState {
+                    room: Some(old_view),
+                    last_poll_ms: 1,
+                    ..RoomState::default()
+                },
+            );
+            s.open_bot_group(&grp.id, Some("thr-1"), Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Part A: Submit `/clear` while composer is focused, then simulate user typing a new draft
+    // before the async `/clear` RPC resolves to rotated thread `thr-2`.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.group_chat.rooms[&old_key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                st.set_value("/clear", window, cx);
+            });
+            s.bot_ui.group_chat.rooms.get_mut(&old_key).unwrap().draft = "/clear".into();
+            s.voice.phase = VoicePhase::Transcribing {
+                session_id: 42,
+                target: VoiceComposerTarget::Group(old_key.clone()),
+            };
+
+            s.send_group_composer_message(old_key.clone(), window, cx);
+
+            // Simulate user starting a new message while `/clear` RPC is in flight.
+            s.bot_ui.group_chat.rooms.get_mut(&old_key).unwrap().draft = "next question".into();
+            input.update(cx, |st, cx| st.set_value("next question", window, cx));
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        let group_pane = s.layout.focused().unwrap();
+        assert_eq!(
+            s.layout
+                .group_pane(group_pane)
+                .and_then(|g| g.thread_id.as_deref()),
+            Some("thr-2"),
+            "pane must rebind to rotated active_thread_id thr-2"
+        );
+        assert!(
+            !s.bot_ui.group_chat.rooms.contains_key(&old_key),
+            "stale pre-rotation room entry must be cleaned up once no pane references it"
+        );
+        let migrated = s
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(&new_key)
+            .expect("new_key room state must be populated immediately on rotation");
+        assert!(migrated.room.is_some());
+        assert_eq!(migrated.draft, "next question");
+        let new_composer = migrated
+            .composer
+            .as_ref()
+            .expect("rotated room must have rendered composer");
+        assert_eq!(
+            new_composer.0.read(cx).value().as_ref(),
+            "next question",
+            "in-flight user draft must survive thread rotation into the new composer"
+        );
+        assert!(
+            new_composer.0.read(cx).focus_handle(cx).is_focused(window),
+            "composer keyboard focus must survive /clear thread rotation"
+        );
+        assert!(
+            matches!(
+                &s.voice.phase,
+                VoicePhase::Transcribing {
+                    target: VoiceComposerTarget::Group(k),
+                    ..
+                } if k == &new_key
+            ),
+            "active voice dictation target must rebind to the rotated group thread key"
+        );
+    });
+
+    // Part B: Unfocused split group-chat pane focuses on mouse click.
+    let (group_pane, sibling_pane) = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let group_pane = s.layout.focused().unwrap();
+            s.layout.split(krill_app_core::layout::Axis::Horizontal);
+            let sibling_pane = s.layout.focused().unwrap();
+            s.layout.focus(sibling_pane);
+            cx.notify();
+            (group_pane, sibling_pane)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |s, _| s.layout.focused()),
+        Some(sibling_pane)
+    );
+
+    let group_bounds = cx
+        .debug_bounds("bot-group-page")
+        .expect("split group chat page must render");
+    cx.simulate_click(group_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.layout.focused(),
+            Some(group_pane),
+            "clicking inside an unfocused split group-chat pane must focus that pane"
+        );
+        assert!(
+            s.focused_bot_group().is_some(),
+            "focused_bot_group must resolve after clicking split group-chat pane"
+        );
+    });
+}

@@ -138,6 +138,7 @@ impl Bar {
         } else {
             self.options.case_sensitive = !self.options.case_sensitive;
         }
+        self.debounce = None;
         self.result = None;
         self.status = SharedString::default();
         if self.options.regex && self.options.compile(&self.query).is_err() {
@@ -251,10 +252,20 @@ impl Render for Bar {
             }))
             .capture_action(cx.listener(|bar, _: &Escape, window, cx| {
                 if bar.input_is_composing(window, cx) {
+                    window.prevent_default();
                     return;
                 }
                 cx.stop_propagation();
                 bar.dismiss(cx);
+            }))
+            .on_key_down(cx.listener(|bar, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                    if window.default_prevented() || bar.input_is_composing(window, cx) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    bar.dismiss(cx);
+                }
             }))
             .child(
                 div()

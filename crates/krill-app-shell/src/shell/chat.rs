@@ -792,6 +792,7 @@ pub(crate) struct ChatState {
     stop_cooldown_timers: BTreeMap<ChatKey, Task<()>>,
     pub(super) question_other_inputs:
         BTreeMap<(ChatKey, String), gpui::Entity<gpui_component::input::InputState>>,
+    question_other_subs: BTreeMap<(ChatKey, String), Subscription>,
     #[cfg(test)]
     send_input: Option<Box<dyn FnMut(Vec<u8>) -> bool>>,
     #[cfg(test)]
@@ -2909,8 +2910,13 @@ impl Shell {
         for old_entry in moved_others {
             if let Some(input) = chat.question_other_inputs.remove(&old_entry) {
                 chat.question_other_inputs
-                    .entry((new_key.clone(), old_entry.1))
+                    .entry((new_key.clone(), old_entry.1.clone()))
                     .or_insert(input);
+            }
+            if let Some(sub) = chat.question_other_subs.remove(&old_entry) {
+                chat.question_other_subs
+                    .entry((new_key.clone(), old_entry.1))
+                    .or_insert(sub);
             }
         }
         let moved_batch_steps: Vec<_> = chat
@@ -3073,6 +3079,7 @@ impl Shell {
         chat.history_saved_draft.retain(|key, _| keep(key));
         chat.image_tokens.retain(|key, _| keep(key));
         chat.question_other_inputs.retain(|(key, _), _| keep(key));
+        chat.question_other_subs.retain(|(key, _), _| keep(key));
         chat.auto_continue.retain(|key, _| keep(key));
         chat.auto_continue_declined.retain(|key, _| keep(key));
         chat.rate_limit_ledger
@@ -4225,7 +4232,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.is_model_picker_open(key) {
+            let search_had_focus = window
+                .as_deref()
+                .is_some_and(|w| self.chat_model_search_is_focused(key, w, cx));
             self.chat.composer_popover.remove(key);
+            if search_had_focus
+                && let Some(window) = window
+                && let Some(input) = self.chat.inputs.get(key).map(|(input, _)| input.clone())
+            {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
             cx.notify();
             return;
         }
@@ -5005,6 +5021,34 @@ impl Shell {
         true
     }
 
+    pub(super) fn chat_model_search_is_focused(
+        &self,
+        key: &ChatKey,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        use gpui::Focusable as _;
+        self.chat
+            .composer_popover
+            .get(key)
+            .and_then(|p| p.search_input.as_ref())
+            .is_some_and(|si| si.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(super) fn chat_model_search_is_composing(
+        &self,
+        key: &ChatKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.chat
+            .composer_popover
+            .get(key)
+            .and_then(|p| p.search_input.as_ref())
+            .cloned()
+            .is_some_and(|si| krill_app_core::jump::entity_input_is_composing(&si, window, cx))
+    }
+
     pub(super) fn chat_pane_has_focus(
         &self,
         pane: PaneId,
@@ -5015,10 +5059,21 @@ impl Shell {
         let Some(key) = self.chat_key(pane) else {
             return false;
         };
-        self.chat
+        if self
+            .chat
             .inputs
             .get(&key)
             .is_some_and(|(input, _)| input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return true;
+        }
+        if self.chat_model_search_is_focused(&key, window, cx) {
+            return true;
+        }
+        self.chat
+            .question_other_inputs
+            .iter()
+            .any(|((k, _), input)| k == &key && input.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub(super) fn flush_chat_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5067,9 +5122,23 @@ impl Shell {
             gpui_component::input::InputState::new(window, cx)
                 .placeholder(ctext::OTHER_OPTION_PLACEHOLDER.get())
         });
+        let sub = cx.subscribe(
+            &state,
+            |_, _, ev: &gpui_component::input::InputEvent, cx| {
+                if matches!(
+                    ev,
+                    gpui_component::input::InputEvent::Change
+                        | gpui_component::input::InputEvent::Focus
+                        | gpui_component::input::InputEvent::Blur
+                ) {
+                    cx.notify();
+                }
+            },
+        );
         self.chat
             .question_other_inputs
-            .insert(map_key, state.clone());
+            .insert(map_key.clone(), state.clone());
+        self.chat.question_other_subs.insert(map_key, sub);
         state
     }
 

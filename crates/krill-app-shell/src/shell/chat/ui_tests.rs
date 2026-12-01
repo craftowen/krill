@@ -8306,3 +8306,254 @@ fn chat_find_bar_escape_from_composer_and_find_button_closes_find_before_interru
         "second Escape after closing chat-find-bar from find button must interrupt Working agent"
     );
 }
+
+#[gpui::test]
+fn question_other_input_click_retains_focus_and_accepts_typed_answer(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Mutex};
+
+    let (shell, cx) = open(cx, state_path("chat-question-other-focus"));
+    let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured = Arc::clone(&sent);
+    set_phase2b_session_state(
+        &shell,
+        cx,
+        krill_proto::control::AgentState::Waiting,
+        SESSION.0,
+    );
+
+    let (q_pane, other_pane) = shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        let q_pane = s.layout.focused().unwrap();
+        attach_live_test_pane(s, q_pane, SESSION, cx);
+        s.layout.set_session(q_pane, SESSION);
+        s.layout.set_chat_view(q_pane, true);
+        s.chat.send_input = Some(Box::new(move |bytes| {
+            captured.lock().unwrap().push(bytes);
+            true
+        }));
+        inject_phase2b_screen(
+            s,
+            q_pane,
+            "Pick an approach\n❯ 1. Fast\n  2. Other\nType something.",
+            cx,
+        );
+        s.apply_chat_poll(
+            SESSION,
+            snapshot(vec![ChatItem {
+                kind: ChatItemKind::Question,
+                tool_id: "q-other-focus".into(),
+                title: "Approach".into(),
+                text: "Pick an approach".into(),
+                options: vec![
+                    krill_proto::agent_history::ChatQuestionOption {
+                        label: "Fast".into(),
+                        description: String::new(),
+                    },
+                    krill_proto::agent_history::ChatQuestionOption {
+                        label: "Other".into(),
+                        description: String::new(),
+                    },
+                ],
+                ..Default::default()
+            }]),
+        );
+        // Split and focus the sibling pane so `q_pane` starts unfocused.
+        s.layout.split(krill_app_core::layout::Axis::Horizontal);
+        let other_pane = s.layout.focused().unwrap();
+        s.layout.focus(other_pane);
+        cx.notify();
+        (q_pane, other_pane)
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(
+        shell.read_with(cx, |s, _| s.layout.focused()),
+        Some(other_pane)
+    );
+
+    // Empty Other submit button is disabled and sends nothing when clicked.
+    let submit_bounds = cx
+        .debug_bounds("chat-question-other-submit")
+        .expect("question Other submit button must render");
+    cx.simulate_click(submit_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "empty Other submit button must be disabled and send nothing"
+    );
+
+    // Clicking the Other input box focuses the pane AND keeps keyboard focus inside `other_input`
+    // (not stolen back by `desktop-chat-overlay`).
+    let input_bounds = cx
+        .debug_bounds("chat-question-other-input")
+        .expect("question Other input wrapper must render");
+    cx.simulate_click(input_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        let s = shell.read(cx);
+        assert_eq!(
+            s.layout.focused(),
+            Some(q_pane),
+            "clicking Other input in unfocused split pane must focus that pane"
+        );
+        let other_input = s
+            .chat
+            .question_other_inputs
+            .values()
+            .next()
+            .expect("question Other InputState must exist");
+        assert!(
+            other_input.read(cx).focus_handle(cx).is_focused(window),
+            "desktop-chat-overlay must not steal focus away from question Other input"
+        );
+        assert!(
+            s.chat_pane_has_focus(q_pane, window, cx),
+            "chat_pane_has_focus must treat focused question Other input as focused pane"
+        );
+    });
+
+    // Typing directly into the clicked input works without needing a programmatic focus workaround.
+    cx.simulate_input("custom plan");
+    cx.run_until_parked();
+    let typed = shell.read_with(cx, |s, cx| {
+        s.chat
+            .question_other_inputs
+            .values()
+            .next()
+            .unwrap()
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(typed, "custom plan");
+
+    // Clicking the now-enabled submit button sends the custom answer.
+    let submit_bounds = cx
+        .debug_bounds("chat-question-other-submit")
+        .expect("question Other submit button");
+    cx.simulate_click(submit_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        !sent.lock().unwrap().is_empty(),
+        "submitting non-empty Other answer must send bytes to session"
+    );
+}
+
+#[gpui::test]
+fn model_picker_enter_escape_and_ime_do_not_submit_draft_or_strand_focus(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Mutex};
+
+    let (shell, cx) = fixture(cx, "chat-model-picker-keys-ime", Vec::new());
+    let key = local_key(SESSION);
+    let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured = Arc::clone(&sent);
+
+    shell.update(cx, |s, cx| {
+        let pane = s.layout.focused().unwrap();
+        attach_live_test_pane(s, pane, SESSION, cx);
+        s.chat.send_input = Some(Box::new(move |bytes| {
+            captured.lock().unwrap().push(bytes);
+            true
+        }));
+    });
+    cx.update(|window, cx| {
+        window.activate_window();
+        shell.update(cx, |s, cx| {
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |st, cx| {
+                st.set_value("unfinished draft", window, cx);
+                st.focus(window, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    // Open model picker; focus moves into search_input.
+    let model_btn = cx
+        .debug_bounds("chat-composer-model")
+        .expect("model picker trigger button");
+    cx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-model-picker").is_some());
+
+    // Type a query that matches 0 models, then press Enter and Cmd+Enter:
+    // neither may leak into `inner_card` and submit the unfinished main draft.
+    cx.simulate_input("zzz-no-match-xyz");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-enter");
+    cx.run_until_parked();
+
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "Enter / Cmd+Enter inside model picker search must NOT submit unfinished composer draft"
+    );
+    shell.read_with(cx, |s, cx| {
+        assert!(
+            s.chat.pending_prompts.get(&key).is_none_or(Vec::is_empty),
+            "pending prompts must stay empty when pressing Enter in model picker"
+        );
+        let draft = s.chat.inputs[&key].0.read(cx).value().to_string();
+        assert_eq!(draft, "unfinished draft");
+    });
+
+    // Active IME composition in model picker search must block both Enter and Escape from
+    // closing or dismissing the popover.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let search = s
+                .chat
+                .composer_popover
+                .get(&key)
+                .and_then(|p| p.search_input.clone())
+                .expect("model picker search input must exist");
+            search.update(cx, |st, cx| {
+                gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                    st, None, "한", None, window, cx,
+                );
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-model-picker").is_some(),
+        "Escape during IME composition in model picker search must NOT dismiss the popover"
+    );
+
+    // After IME finishes, Escape closes the model picker AND restores focus to the main composer.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let search = s
+                .chat
+                .composer_popover
+                .get(&key)
+                .and_then(|p| p.search_input.clone())
+                .unwrap();
+            search.update(cx, |st, cx| {
+                gpui::EntityInputHandler::unmark_text(st, window, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("chat-model-picker").is_none(),
+        "Escape after IME commit must close model picker"
+    );
+    cx.update(|window, cx| {
+        let input = shell.read(cx).chat.inputs[&key].0.clone();
+        assert!(
+            input.read(cx).focus_handle(cx).is_focused(window),
+            "closing model picker via Escape must restore keyboard focus to main composer"
+        );
+    });
+}

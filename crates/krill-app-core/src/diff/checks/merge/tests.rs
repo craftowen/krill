@@ -788,3 +788,52 @@ fn showing_checks_tab_after_hide_restarts_canceled_refresh(cx: &mut gpui::TestAp
         assert!(!panel.checks.loading);
     });
 }
+
+#[gpui::test]
+fn pr_merge_confirmation_traps_tab_and_restores_focus_on_dismiss(cx: &mut gpui::TestAppContext) {
+    let fake = Fake::new(false);
+    let (view, vcx) = setup(cx, &fake);
+
+    // Focus a handle before opening merge confirmation so we can verify restoration.
+    let prior = vcx.update(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        handle
+    });
+    vcx.update(|window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.merge_pr(PrMergeMethod::Squash, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let scope = vcx.update(|_, cx| {
+        view.read(cx)
+            .checks
+            .pending_merge
+            .as_ref()
+            .expect("pending_merge")
+            .focus
+            .clone()
+    });
+    for _ in 0..8 {
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                scope.contains_focused(window, cx),
+                "Tab must stay trapped inside PR merge confirmation modal_focus_scope"
+            );
+        });
+    }
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert!(view.read(cx).checks.pending_merge.is_none());
+        assert!(
+            prior.is_focused(window),
+            "dismissing PR merge confirmation must restore prior focus"
+        );
+    });
+}

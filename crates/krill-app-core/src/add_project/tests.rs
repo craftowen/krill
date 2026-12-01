@@ -478,3 +478,152 @@ fn remote_folder_browser_loads_filters_navigates_and_selects_folder(cx: &mut Tes
         )]
     );
 }
+
+#[gpui::test]
+fn remote_folder_browser_fences_host_switch_resolves_relative_confirm_and_scrolls_on_arrows(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let win_host = HostId::Remote("win-box".to_owned());
+    let linux_host = HostId::Remote("linux-box".to_owned());
+    let slow_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slow_called_cb = Arc::clone(&slow_called);
+
+    let many_entries: Vec<WireBrowseEntry> = (0..24)
+        .map(|i| WireBrowseEntry {
+            name: format!("dir-{i:02}"),
+            is_dir: true,
+            is_symlink: false,
+        })
+        .collect();
+    let linux_entries = many_entries.clone();
+    let win_host_cb = win_host.clone();
+    let browser: RemoteBrowserFn = Arc::new(move |host, dir| {
+        if *host == win_host_cb {
+            if dir == "slow" {
+                slow_called_cb.store(true, std::sync::atomic::Ordering::Release);
+                return Ok(WireBrowseListing {
+                    resolved_path: r"C:\Stale".to_owned(),
+                    is_windows: true,
+                    entries: Vec::new(),
+                });
+            }
+            return Ok(WireBrowseListing {
+                resolved_path: r"C:\Users\dev".to_owned(),
+                is_windows: true,
+                entries: Vec::new(),
+            });
+        }
+        Ok(WireBrowseListing {
+            resolved_path: "/srv/projects".to_owned(),
+            is_windows: false,
+            entries: linux_entries.clone(),
+        })
+    });
+
+    let (dialog, vcx) = cx.add_window_view(|window, cx| {
+        Dialog::new_with_hosts(
+            window,
+            cx,
+            vec![
+                (HostId::Local, "local".to_owned()),
+                (win_host.clone(), "win-box".to_owned()),
+                (linux_host.clone(), "linux-box".to_owned()),
+            ],
+            win_host.clone(),
+        )
+        .with_remote_browser(browser)
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&dialog, move |_, e: &Event, _| {
+            sink.lock().unwrap().push(e.clone());
+        })
+        .detach();
+    });
+    vcx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    vcx.run_until_parked();
+
+    // 1. Load Windows host (sets browse_is_windows = true), enqueue a slow RPC, switch to Linux
+    //    host and back to Windows before the RPC settles -> stale RPC must be ignored, and
+    //    switching to Linux must reset browse_is_windows = false.
+    vcx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.open_remote_browser(RemoteMode::Browse, String::new(), window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| assert!(dialog.read(cx).browse_is_windows));
+
+    vcx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.navigate_remote_dir("slow".to_owned(), window, cx);
+            d.set_host(linux_host.clone(), window, cx);
+            assert!(
+                !d.browse_is_windows,
+                "host switch must reset browse_is_windows"
+            );
+            d.set_host(win_host.clone(), window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        slow_called.load(std::sync::atomic::Ordering::Acquire),
+        "queued background RPC must have executed"
+    );
+    vcx.update(|_, cx| {
+        assert_eq!(
+            dialog.read(cx).browse_dir,
+            None,
+            "in-flight RPC from before host round-trip must be fenced by browse_seq"
+        );
+    });
+
+    // 2. Switch to Linux host with 24 entries, confirm relative paths (`..` and `../other`)
+    //    resolve cleanly instead of failing with REMOTE_PATH_BAD.
+    vcx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.set_host(linux_host.clone(), window, cx);
+            d.open_remote_browser(RemoteMode::Browse, String::new(), window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.remote_path
+                .update(cx, |input, cx| input.set_value("../workspace", window, cx));
+            assert_eq!(
+                d.resolved_remote_browser_target(cx).as_deref(),
+                Some("/srv/workspace")
+            );
+            d.confirm_remote_browser(window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        *events.lock().unwrap(),
+        [Event::OpenPath(linux_host, PathBuf::from("/srv/workspace"))]
+    );
+
+    // 3. Pressing Up wraps to the last item (index 23) and scrolls the browse list downward.
+    vcx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.remote_path
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("up");
+    vcx.update(gpui::Window::simulate_next_frame);
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let d = dialog.read(cx);
+        assert_eq!(d.browse_selected, 23);
+        assert!(
+            f32::from(d.browse_scroll.offset().y) < 0.0,
+            "wrapping to last entry must scroll remote-browse-list downward, got {:?}",
+            d.browse_scroll.offset()
+        );
+    });
+}

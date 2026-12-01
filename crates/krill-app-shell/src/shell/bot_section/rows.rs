@@ -289,6 +289,13 @@ impl Shell {
         let chats: Vec<ChatFacts> = bot
             .sessions
             .iter()
+            .filter(|s| {
+                !self
+                    .bot_ui
+                    .panel
+                    .deleted_chats
+                    .contains(&(host.clone(), s.session_id))
+            })
             .map(|s| {
                 let session = sidebar.session_on(host, s.session_id);
                 let state = session.map(|x| x.status.state);
@@ -674,6 +681,7 @@ impl Shell {
                                     cx.stop_propagation();
                                     window.prevent_default();
                                     this.bot_ui.renaming = None;
+                                    this.focus.focus(window, cx);
                                     cx.notify();
                                 }
                             }

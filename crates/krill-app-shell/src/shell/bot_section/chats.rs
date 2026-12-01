@@ -162,9 +162,14 @@ impl Shell {
                         let age_sel = format!("bot-chat-age-{}", chat.session.0);
                         let more_sel = format!("bot-chat-more-{}", chat.session.0);
                         let more_btn_id = if host.is_local() {
-                            more_sel.clone()
+                            format!("bot-chat-more-btn-{}", chat.session.0)
                         } else {
                             format!("bot-chat-more-btn-{}-{}", host.as_key(), chat.session.0)
+                        };
+                        let more_wrap_id = if host.is_local() {
+                            format!("bot-chat-more-wrap-{}", chat.session.0)
+                        } else {
+                            format!("bot-chat-more-wrap-{}-{}", host.as_key(), chat.session.0)
                         };
                         let more_dbg = more_sel;
                         div()
@@ -187,6 +192,7 @@ impl Shell {
                             )
                             .child(
                                 div()
+                                    .id(SharedString::from(more_wrap_id))
                                     .absolute()
                                     .right_0()
                                     .invisible()
@@ -194,6 +200,7 @@ impl Shell {
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
+                                    .on_click(|_, _, cx| cx.stop_propagation())
                                     .child(
                                         Button::new(SharedString::from(more_btn_id))
                                             .ghost()
@@ -533,7 +540,7 @@ impl Shell {
             })
     }
 
-    /// Orca "Delete chat": ends that chat's session.
+    /// Orca "Delete chat": closes any open tabs, hides the chat optimistically, and ends its session.
     pub(super) fn stop_bot_chat_on(
         &mut self,
         host: &krill_app_core::hosts::HostId,
@@ -541,30 +548,7 @@ impl Shell {
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) {
-        let Some(rpc) = self.bot_rpc_on(host) else {
-            return;
-        };
-        let host_owned = host.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    krill_bots_ui::bots::rpc::call_checked(
-                        &rpc,
-                        &krill_proto::bots::BotRpcRequest::StopBotSession { bot_id, session_id },
-                    )
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if let Err(err) = res {
-                    this.notice = Some(err);
-                    cx.notify();
-                }
-                this.refresh_bots_for_host(&host_owned, true, cx);
-            })
-            .ok();
-        })
-        .detach();
+        self.delete_bot_chat_on(host, bot_id, session_id, cx);
     }
 }
 

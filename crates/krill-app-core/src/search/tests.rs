@@ -433,3 +433,63 @@ fn ime_preedit_ignores_step_enter_and_escape_and_language_switch_preserves_inval
     );
     vcx.update(|_, cx| crate::i18n::set_language(original, cx));
 }
+
+#[gpui::test]
+fn escape_dismisses_when_toolbar_button_is_focused_and_toggle_cancels_debounce(
+    cx: &mut TestAppContext,
+) {
+    struct Host(Entity<Bar>);
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().relative().child(self.0.clone())
+        }
+    }
+    cx.update(gpui_component::init);
+    let (host, vcx) = cx.add_window_view(|window, cx| Host(cx.new(|cx| Bar::new(window, cx))));
+    let view = vcx.update(|_, cx| host.read(cx).0.clone());
+    let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = events.clone();
+    vcx.update(|window, cx| {
+        cx.subscribe(&view, move |_, e, _| sink.borrow_mut().push(e.clone()))
+            .detach();
+        view.update(cx, |bar, cx| {
+            bar.set_options_supported(true);
+            bar.focus(window, cx);
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+
+    // Type a query (starts 150ms debounce) then immediately toggle an option.
+    vcx.simulate_input("err");
+    vcx.run_until_parked();
+    assert!(events.borrow().is_empty());
+    vcx.update(|_, cx| view.update(cx, |bar, cx| bar.toggle_option(false, cx)));
+    vcx.run_until_parked();
+    assert_eq!(*events.borrow(), [Event::Query("err".to_owned())]);
+
+    // Advancing past the original debounce window must NOT emit a duplicate Query.
+    vcx.executor().advance_clock(Duration::from_millis(200));
+    vcx.run_until_parked();
+    assert_eq!(
+        *events.borrow(),
+        [Event::Query("err".to_owned())],
+        "toggle_option must cancel pending debounce timer"
+    );
+
+    // Moving focus out of the input onto a toolbar button inside search-bar still dismisses on Escape.
+    events.borrow_mut().clear();
+    vcx.update(gpui::Window::focus_next);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|window, cx| view.read(cx).is_focused(window, cx)),
+        "focus_next must move focus from the input to a search bar button"
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(
+        *events.borrow(),
+        [Event::Dismiss],
+        "Escape must dismiss search bar even when a toolbar button is focused"
+    );
+}

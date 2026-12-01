@@ -30,7 +30,7 @@ function fixture(screen='orchestration',options={}){
  doc.body=new Element('body');doc.activeElement=doc.body;doc.createElementNS=(_,tag)=>new Element(tag);const root=new Element('main');doc.body.append(root);
  let timerId=0;const timers=new Map(),calls=[],errors=[],routes=[],headers=[],sheets=[],saved=[],buttons=[],abort=new AbortController();const state={snapshot:{host:{display_name:'Test desktop'},orchestration:{gates:[],questions:[],runs:[],tasks:[]},repositories:[]},connection:{phase:'ready'},groups:new Map(),sessions:new Map(),drafts:new Map(),preferences:{},logs:[],ui:{search:'',filter:'all'},...options.state};
  const el=(...args)=>new Element(...args),ctx={el,state,signal:abort.signal,route:options.route||{},t:(s,...values)=>{copyKeys.add(s);return options.t?.(s,...values)??s;},go:r=>routes.push(r),backTo:r=>routes.push(r),longPress:(node,action)=>{node._longPress=action;return ()=>{};},groupRoute:(g,id)=>`/host/local/group/${g?.key}/s/${id}`,rollup:s=>['Waiting','Blocked','Working','Done','Exited','Unknown'].find(v=>s.some(x=>(x.exited?'Exited':x.state)===v))||'Unknown',icon:name=>{const s=el('svg');if(name)s.dataset.iconName=name;return s;},dot:v=>el('span',undefined,`status-dot ${String(v).toLowerCase()}`),button(label,action,cls=''){const b=el('button',ctx.t(label),cls);b.setAttribute('aria-label',ctx.t(label));b.action=action;buttons.push(b);return b;},header(title,fallback,onBack){headers.push({title,fallback,onBack});const h=el('header'),copy=el('div',undefined,'header-copy');copy.append(el('h1',ctx.t(title)));h.append(copy);return h;},linkRow(title,description,route){const b=ctx.button('',()=>ctx.go(route),'setting-link'),copy=el('span',undefined,'link-copy');copy.append(el('strong',ctx.t(title)));if(description)copy.append(el('small',ctx.t(description)));b.append(copy);return b;},sheet:(...v)=>sheets.push(v),act:fn=>Promise.resolve().then(fn).catch(e=>errors.push(e)),rpc:async req=>{calls.push(req);return options.rpc?.(req)??{};},createSession:(group,agent,req)=>{calls.push(req);routes.push(`/host/local/group/${group.key}/s/new`);},refresh:async()=>options.refresh?.(),error:e=>errors.push(e),savePreferences:patch=>{saved.push(patch);Object.assign(state.preferences,patch);},rerender(){ctx.rerenders++;},rerenders:0,scanQr(){ctx.scans++;},scans:0,pasteLink(){},install:{show(){ctx.installShown++;}},installShown:0,transport:{reconnect(){},resume(){}}};
- ctx.getConnections=()=>ctx.connections||[];ctx.selectHost=(id,after)=>{ctx.selected=id;after?.();};ctx.openRecent=(id,locator)=>{ctx.opened={id,locator};};ctx.reconnectHost=id=>{ctx.reconnected=id;};ctx.renameHost=id=>{ctx.renamed=id;};ctx.forgetHost=id=>{ctx.forgot=id;};
+ ctx.getConnections=()=>ctx.connections||[];ctx.selectHost=(id,after,targetRoute)=>{ctx.selected=id;if(targetRoute)ctx.go(targetRoute,true);after?.();};ctx.openRecent=(id,locator)=>{ctx.opened={id,locator};};ctx.reconnectHost=id=>{ctx.reconnected=id;};ctx.renameHost=id=>{ctx.renamed=id;};ctx.forgetHost=id=>{ctx.forgot=id;};
  const sandbox={document:doc,AbortController,Date,console,setTimeout:(fn,ms)=>{timers.set(++timerId,{fn,ms});return timerId;},clearTimeout:id=>timers.delete(id),setInterval:(fn,ms)=>{timers.set(++timerId,{fn,ms,interval:true});return timerId;},clearInterval:id=>timers.delete(id),KrillMobile:{terminal:{fontScales:[1,1.25],keys:[{id:'esc',label:'Esc'},{id:'tab',label:'Tab'}]},install:options.install||{offer:null}},navigator:{},...options.globals};vm.createContext(sandbox);for(const file of ['details','home','workspaces','session','settings','bots'])vm.runInContext(fs.readFileSync(path.join(options.assetRoot||path.join(__dirname,'../src/mobile/assets/screens'),`${file}.js`),'utf8'),sandbox);
  const view=sandbox.KrillMobile.screens[screen](root,ctx),all=()=>root.descendants(),find=(selector)=>root.querySelector(selector),byText=(label)=>all().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===label),flush=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
  return {root,ctx,state,doc,view,calls,errors,routes,headers,sheets,saved,buttons,all,find,byText,flush,timers,abort,M:sandbox.KrillMobile};
@@ -4198,6 +4198,490 @@ async function agentsTabRegressions(){
  assert.equal(K.t('{0} asked for access','Alice'),'Alice님이 접근을 요청했습니다');
  console.log('PASS Orca Agents tab regressions: status/workspace/project/agent grouping, search, options sheet, actions sheet, read/clear localStorage persistence, empty states, ko i18n');
 }
+async function uiMobileAuditRegressions(){
+ const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+ const cssSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.css'),'utf8');
+ const termSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/terminal.js'),'utf8');
+ const appLines=appSrc.split('\n');
+ const pickApp=m=>appLines.find(l=>l.trim().startsWith(m));
+
+ // 1) Bug 1 + Bug 2a: voicePill reparents into open modal <dialog> & returns on close; sheet()/closeSheet() reset scrollTop to 0.
+ {
+  const f=fixture('home'),E=f.root.constructor;
+  const mobileApp=new E('div');mobileApp.id='mobile-app';
+  const dlg=new E('dialog');dlg.id='action-sheet';dlg.open=false;dlg.scrollTop=0;dlg.removeAttribute=k=>{delete dlg.attrs[k];};
+  const body=new E('div');body.id='sheet-content';body.scrollTop=0;body.querySelector=()=>null;
+  const notice=new E('div');notice.hidden=true;
+  dlg.append(body);mobileApp.append(dlg,notice);f.doc.body.append(mobileApp);
+  f.doc.body.classList={add(){},remove(){},toggle(){},contains:()=>false};
+  f.doc.getElementById=id=>id==='mobile-app'?mobileApp:id==='action-sheet'?dlg:id==='sheet-content'?body:null;
+  dlg.showModal=()=>{dlg.open=true;};
+  dlg.close=()=>{dlg.open=false;dlg.dispatchEvent(new Event('close'));};
+  const gumPending=[];
+  const box=vm.createContext({
+   M:{agentIcon:()=>new E('svg')},document:f.doc,dialog:dlg,sheetBody:body,notice,lastFocus:null,lastTrigger:null,
+   el:(t,tx,c)=>new E(t,tx,c),t:s=>s,
+   button:(l,a,c)=>{const b=new E('button',l,c);b.action=a;return b;},
+   error:()=>{},AbortController,
+   navigator:{vibrate:()=>{},mediaDevices:{getUserMedia:()=>new Promise((resolve,reject)=>gumPending.push({resolve,reject}))}},
+   AudioContext:class{constructor(){this.sampleRate=16000;this.state='running';this.destination={};}createMediaStreamSource(){return {connect(){},disconnect(){}};}createScriptProcessor(){return {connect(){},disconnect(){},onaudioprocess:null};}suspend(){return Promise.resolve();}resume(){return Promise.resolve();}close(){return Promise.resolve();}},
+   isSecureContext:true,Float32Array,ArrayBuffer,DataView,Uint8Array,btoa:s=>Buffer.from(s,'binary').toString('base64'),
+   setInterval:()=>1,clearInterval:()=>{},setTimeout:()=>1,clearTimeout:()=>{},Date,Math,Promise,Error,Event,
+  });
+  const voiceSlice=appLines.slice(appLines.findIndex(l=>l.includes('const voiceEncodeWav=')),appLines.findIndex(l=>l.includes('M.voice='))+1).join('\n');
+  vm.runInContext([
+   pickApp('let noticeTimer'),pickApp('function restoreFocus()'),pickApp('function closeSheet()'),
+   appLines.find(l=>l.includes("dialog.addEventListener('close'")),pickApp('function sheet('),
+   voiceSlice,'globalThis.S={sheet,closeSheet};'
+  ].join('\n'),box);
+  // Bug 2a: scrolled sheet resets scrollTop on subsequent sheet() and closeSheet().
+  box.S.sheet('Sheet A',[]);
+  dlg.scrollTop=340;body.scrollTop=120;
+  box.S.sheet('Sheet B',[]);
+  assert.equal(dlg.scrollTop,0,'Bug 2a: opening new sheet resets dialog.scrollTop to 0');
+  assert.equal(body.scrollTop,0,'Bug 2a: opening new sheet resets sheetBody.scrollTop to 0');
+  // Bug 1: starting voice while <dialog> is open mounts voicePill inside <dialog> (Top Layer).
+  const ta=new E('textarea'),host=new E('div');
+  const ctl=box.M.voice.attach(ta,host,{ctx:{rpc:async()=>({ok:true})},targetKind:'bot',targetId:'b1'});
+  const startP=ctl.el.children[0].action();
+  assert.equal(box.M.voice.pill.parentElement,dlg,'Bug 1: voicePill mounts inside open modal dialog so it sits above ::backdrop');
+  assert.equal(box.M.voice.pill.hidden,false);
+  // Closing sheet returns voicePill to #mobile-app so flash/status stays visible, and resets scrollTop.
+  dlg.scrollTop=210;body.scrollTop=95;
+  box.S.closeSheet();
+  assert.equal(dlg.scrollTop,0,'Bug 2a: closeSheet resets dialog.scrollTop');
+  assert.equal(body.scrollTop,0,'Bug 2a: closeSheet resets sheetBody.scrollTop');
+  assert.equal(box.M.voice.pill.parentElement,mobileApp,'Bug 1: closeSheet moves voicePill back to #mobile-app');
+  // Opening a new sheet while pill is visible reparents it into dialog again; native dialog.close() returns it.
+  box.S.sheet('Sheet C',[]);
+  assert.equal(box.M.voice.pill.parentElement,dlg,'Bug 1: opening sheet while voicePill visible reparents it into dialog');
+  dlg.close();
+  assert.equal(box.M.voice.pill.parentElement,mobileApp,'Bug 1: native Escape/close returns voicePill to #mobile-app');
+  await ctl.stop(true);
+  gumPending.shift()?.resolve({getTracks:()=>[{stop(){}}]});
+  await startP;
+  f.abort.abort();
+ }
+
+ // 2) Bug 2b: Bot Panel resets panelBody.scrollTop on tab switch & reopen, preserves scroll during background draw().
+ {
+  const host={id:'h1',name:'Mac',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:[]}};
+  const f=fixture('bots',{
+   route:{botId:'b1'},
+   state:{connection:{phase:'ready'},snapshot:host.snapshot},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:{id:'b1',name:'Alpha',slug:'alpha',agent_id:'claude'},bots:[{id:'b1',name:'Alpha',slug:'alpha',agent_id:'claude'}],items:[{uid:'i1',owner_bot_id:'b1',title:'Task',status:'needs_you'}],statuses:[],suggestions:[],requests:[],sessions:[],etag:'e1'};
+    if(req.action==='bots.soul.get'||req.action==='bots.memory.get')return {content:''};
+    return {};
+   },
+  });
+  f.ctx.connections=[host];f.ctx.filteredConnections=()=>[host];
+  await f.flush();
+  await f.find('.bot-panel-btn').action();
+  const sheetBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](sheetBody);
+  const pBody=sheetBody.descendants().find(n=>n.className==='bot-panel-body');
+  assert(pBody,'bot-panel-body exists');
+  pBody.scrollTop=280;
+  f.view.update();
+  assert.equal(pBody.scrollTop,280,'Bug 2b: same-tab background update preserves panelBody.scrollTop');
+  await sheetBody.descendants().find(n=>n.dataset?.botTab==='automations').action();
+  assert.equal(pBody.scrollTop,0,'Bug 2b: switching Bot Panel tab resets panelBody.scrollTop to 0');
+  pBody.scrollTop=190;
+  await f.find('.bot-panel-btn').action();
+  const sheetBody2=f.ctx.el('div');
+  f.sheets.at(-1)[3](sheetBody2);
+  assert.equal(pBody.scrollTop,0,'Bug 2b: reopening Bot Panel sheet resets panelBody.scrollTop to 0');
+  f.abort.abort();
+ }
+
+ // 3) Bug 3: Bots Hub pools .orca-bots-list, .orca-bot-row, .orca-group-row, and unchanged avatar nodes across async avatar load & refreshes.
+ {
+  const host={id:'h1',name:'Mac',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:[]}};
+  let working=false,avGate=deferred();
+  const f=fixture('bots',{
+   state:{connection:{phase:'ready'},snapshot:host.snapshot},
+   rpc:async req=>{
+    if(req.action==='bots.hub')return {
+     bots:[{id:'b1',name:'Alpha',slug:'alpha',agent_id:'claude',avatar:'alpha.png',description:'Idle bot'},{id:'b2',name:'Beta',slug:'beta',agent_id:'codex'}],
+     groups:[{id:'g1',name:'Team',bot_ids:['b1','b2']}],
+     items:[],requests:[],statuses:[],
+     sessions:working?[{bot_id:'b1',session_id:9,live:true,working:true}]:[],
+     etag:working?'e2':'e1',
+    };
+    if(req.action==='bots.avatars.read')return avGate.promise;
+    return {};
+   },
+  });
+  f.ctx.connections=[host];f.ctx.filteredConnections=()=>[host];
+  f.view.update();await f.flush();
+  const listNode=f.find('.orca-bots-list');
+  const botRow1=f.all().find(n=>n.dataset?.botId==='b1');
+  const grpRow1=f.all().find(n=>n.dataset?.groupId==='g1');
+  const initialAvatar=botRow1.descendants().find(n=>n.classList.contains('orca-bot-avatar'));
+  assert(listNode&&botRow1&&grpRow1&&initialAvatar,'hub list, bot row, group row, and fallback avatar rendered');
+  botRow1.focus();
+  // Async avatar arrival must NOT detach/recreate the bot row or drop focus, while upgrading the avatar node to <img>.
+  avGate.resolve({avatars:{b1:{mime:'image/png',data_base64:'AAAA'}}});
+  await f.flush();
+  const loadedAvatar=botRow1.descendants().find(n=>n.classList.contains('orca-bot-avatar'));
+  assert.equal(f.all().find(n=>n.dataset?.botId==='b1'),botRow1,'Bug 3: bot row stays pooled when async avatar arrives');
+  assert.notEqual(loadedAvatar,initialAvatar,'Bug 3: avatar upgrades to loaded image node');
+  assert(loadedAvatar.descendants().some(n=>n.tagName==='IMG'),'Bug 3: loaded avatar contains <img>');
+  assert.equal(f.doc.activeElement,botRow1,'Bug 3: focus survives async avatar load');
+  // Subsequent status refresh with unchanged avatar keeps list, bot row, group row, AND avatar node identical.
+  working=true;
+  await f.byText('Refresh').action();
+  await f.flush();
+  assert.equal(f.find('.orca-bots-list'),listNode,'Bug 3: .orca-bots-list container node is reused across updates');
+  assert.equal(f.all().find(n=>n.dataset?.botId==='b1'),botRow1,'Bug 3: .orca-bot-row DOM node is reused so taps and focus survive');
+  assert.equal(f.all().find(n=>n.dataset?.groupId==='g1'),grpRow1,'Bug 3: .orca-group-row DOM node is reused');
+  assert.equal(botRow1.descendants().find(n=>n.classList.contains('orca-bot-avatar')),loadedAvatar,'Bug 3: unchanged avatar node is not rebuilt');
+  assert.equal(f.doc.activeElement,botRow1,'Bug 3: keyboard/a11y focus remains on focused bot row');
+  assert(botRow1.textContent.includes('Working'),'Bug 3: pooled row updates live status preview in place');
+  f.abort.abort();
+ }
+
+ // 4) Bug 4: Settings Voice/Pipito clears prior desktop vocab/toggle on switch, disables when unready/not_installed, guards Korean IME & double-submit.
+ {
+  const hBStatus=deferred(),hBCfg=deferred();
+  let setGate=null,setCalls=0;
+  const f=fixture('settings');
+  f.ctx.rpcForHost=(hid,req)=>{
+   if(hid==='h-a'&&req.action==='voice.status')return Promise.resolve({status:'ready'});
+   if(hid==='h-a'&&req.action==='voice.config_get')return Promise.resolve({refine_enabled:true,pinned_vocab:['SecretHostA'],auto_vocab:[]});
+   if(hid==='h-a'&&req.action==='voice.config_set'){setCalls++;setGate=deferred();return setGate.promise;}
+   if(hid==='h-b'&&req.action==='voice.status')return hBStatus.promise;
+   if(hid==='h-b'&&req.action==='voice.config_get')return hBCfg.promise;
+   if(hid==='h-c'&&req.action==='voice.status')return Promise.resolve({status:'not_installed'});
+   if(hid==='h-c'&&req.action==='voice.config_get')return Promise.resolve({refine_enabled:false,pinned_vocab:[],auto_vocab:[]});
+   return Promise.resolve({});
+  };
+  f.ctx.connections=[{id:'h-a',name:'Desk A',active:true,connection:{phase:'ready'},snapshot:{sessions:[]}}];
+  f.view.update();await f.flush();
+  const refineChk=f.all().find(n=>n.tagName==='INPUT'&&n.type==='checkbox'&&n.attrs['aria-label']==='AI Refine');
+  const vocabForm=f.find('.voice-add-row');
+  const vocabIn=vocabForm.children[0],vocabBtn=vocabForm.children[1];
+  const vocabChips=f.find('.voice-chips');
+  assert.equal(refineChk.checked,true);
+  assert(vocabChips.textContent.includes('SecretHostA'));
+  assert.equal(refineChk.disabled,false);
+  // Switch to uncached Desk B (pending load): Desk A's private vocab & refine toggle must clear immediately!
+  f.ctx.connections=[{id:'h-b',name:'Desk B',active:true,connection:{phase:'ready'},snapshot:{sessions:[]}}];
+  f.view.update();
+  assert.equal(refineChk.checked,false,'Bug 4: refine toggle cleared immediately when switching to uncached desktop');
+  assert.equal(vocabChips.children.length,0,'Bug 4: prior desktop learned words cleared on desktop switch');
+  assert.equal(refineChk.disabled,true,'Bug 4: controls disabled while uncached desktop is loading');
+  assert.equal(vocabIn.disabled,true);assert.equal(vocabBtn.disabled,true);
+  // Fail Desk B -> stays cleared & disabled.
+  hBStatus.reject(Error('boom'));hBCfg.reject(Error('boom'));
+  await f.flush();
+  assert.equal(vocabChips.children.length,0,'Bug 4: failed load leaves zero leaked vocab chips');
+  assert.equal(refineChk.disabled,true,'Bug 4: controls stay disabled after failed voice load');
+  // Switch to Desk C (not_installed) -> controls stay disabled.
+  f.ctx.connections=[{id:'h-c',name:'Desk C',active:true,connection:{phase:'ready'},snapshot:{sessions:[]}}];
+  f.view.update();await f.flush();
+  assert.equal(refineChk.disabled,true,'Bug 4: controls disabled when Pipito is not_installed');
+  assert.equal(vocabIn.disabled,true);assert.equal(vocabBtn.disabled,true);
+  // Switch back to cached Desk A -> test IME Enter guard & concurrent submit lock.
+  f.ctx.connections=[{id:'h-a',name:'Desk A',active:true,connection:{phase:'ready'},snapshot:{sessions:[]}}];
+  f.view.update();await f.flush();
+  assert.equal(refineChk.disabled,false);
+  vocabIn.value='한글단어';
+  emit(vocabIn,'compositionstart');
+  const imeEv=Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',isComposing:true});
+  vocabIn.dispatchEvent(imeEv);
+  assert.equal(imeEv.defaultPrevented,true,'Bug 4: IME Enter prevented during composition');
+  emit(vocabForm,'submit');
+  assert.equal(setCalls,0,'Bug 4: form submit ignored during IME composition');
+  emit(vocabIn,'compositionend');
+  emit(vocabForm,'submit');
+  emit(vocabForm,'submit');
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(setCalls,1,'Bug 4: concurrent vocab submit fires only one voice.config_set RPC');
+  assert.equal(vocabBtn.disabled,true,'Bug 4: Add button disabled while voice.config_set is in flight');
+  setGate.resolve({refine_enabled:true,pinned_vocab:['SecretHostA','한글단어'],auto_vocab:[]});
+  await f.flush();
+  assert.equal(vocabBtn.disabled,false,'Bug 4: controls re-enabled after save settles');
+  f.abort.abort();
+ }
+
+ // 5) Bug 5: showConnection retry countdown ticks down every second without rebuilding banner buttons, and clears when expired.
+ {
+  const f=fixture('home'),E=f.root.constructor;
+  let now=100000,intervals=[];
+  const banner=new E('div'),notice=new E('div');
+  const box=vm.createContext({
+   Date:{now:()=>now},Math,String,Object,JSON,Error,
+   el:(t,tx,c)=>new E(t,tx,c),
+   button:(l,a,c)=>{const b=new E('button',l,c);b.action=a;return b;},
+   t:(s,...v)=>v.reduce((o,x,i)=>o.replaceAll(`{${i}}`,String(x)),s),
+   banner,notice,document:{hidden:false},
+   setInterval:(fn,ms)=>{const h={fn,ms,cleared:false,unref(){}};intervals.push(h);return h;},
+   clearInterval:h=>{if(h)h.cleared=true;},
+   hideNotice(){},update(){},scanQr(){},transport:{reconnect(){}},
+   endpoint:{profiles:()=>[{name:'Desk',active:true}]},
+   state:{connection:{phase:'idle',message:'Not connected'},logs:[],cached:false},
+   activeRouteScreen:'session',pendingHostAction:null,
+  });
+  vm.runInContext(pickApp('function showConnection(')+'\nglobalThis.showConnection=showConnection;',box);
+  box.showConnection({phase:'disconnected',message:'Reconnecting…',retryAt:now+30000});
+  const retryEl=banner.children[1],reconnectBtn=banner.children[2].children[0];
+  assert.equal(retryEl.textContent,'Next retry in 30s');
+  assert.equal(intervals.length,1,'Bug 5: retry countdown starts 1s interval');
+  assert.equal(intervals[0].ms,1000);
+  now+=10000;
+  intervals[0].fn();
+  assert.equal(retryEl.textContent,'Next retry in 20s','Bug 5: countdown ticks down in place');
+  assert.equal(banner.children[2].children[0],reconnectBtn,'Bug 5: tick does not rebuild Reconnect button');
+  now+=25000;
+  box.showConnection.sync();
+  assert.equal(retryEl.hidden,true,'Bug 5: expired retry label hides on sync (route change/resume)');
+  assert.equal(intervals[0].cleared,true,'Bug 5: interval cleared once countdown reaches 0');
+  f.abort.abort();
+ }
+
+ // 6) Bug 6: Multi-desktop Create Bot reloads templates with stale-response guard + Bot Switcher New Bot forces reload + sheet double-submit guards.
+ {
+  const tplA=deferred(),tplB=deferred();
+  let createBotGate=null,createBotCalls=0;
+  let createGrpGate=null,createGrpCalls=0;
+  const h1={id:'h1',name:'Desk A',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},agents:[{id:'claude',name:'Claude'}],sessions:[],repositories:[]}};
+  const h2={id:'h2',name:'Desk B',active:false,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},agents:[{id:'codex',name:'Codex'}],sessions:[],repositories:[]}};
+  const bf=fixture('bots',{state:{connection:{phase:'ready'},snapshot:h1.snapshot}});
+  bf.ctx.connections=[h1,h2];bf.ctx.filteredConnections=()=>[h1,h2];
+  bf.ctx.rpcForHost=(hid,req)=>{
+   if(req.action==='bots.hub')return Promise.resolve({bots:hid==='h1'?[{id:'b1',name:'Bot1',agent_id:'claude'},{id:'b2',name:'Bot2',agent_id:'claude'}]:[],groups:[],items:[],requests:[],statuses:[],sessions:[],etag:'e1'});
+   if(req.action==='bots.templates')return hid==='h1'?tplA.promise:tplB.promise;
+   if(req.action==='bots.create'){createBotCalls++;createBotGate=deferred();return createBotGate.promise;}
+   if(req.action==='bots.groups.create'){createGrpCalls++;createGrpGate=deferred();return createGrpGate.promise;}
+   return Promise.resolve({});
+  };
+  bf.view.update();await bf.flush();
+  await bf.byText('New Bot').action();
+  const body=bf.ctx.el('div');
+  bf.sheets.at(-1)[3](body);
+  const hostSel=body.descendants().find(n=>n.tagName==='SELECT'&&n.getAttribute('aria-label')==='Desktop');
+  const tplSel=body.descendants().find(n=>n.tagName==='SELECT'&&n.getAttribute('aria-label')==='Template');
+  const nameIn=body.descendants().find(n=>n.tagName==='INPUT'&&n.getAttribute('aria-label')==='Bot name');
+  const createBtn=body.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Create Bot');
+  // Switch host from Desk A to Desk B while Desk A templates are still in flight.
+  hostSel.value='h2';emit(hostSel,'change');
+  tplB.resolve({templates:[{id:'tb',name:'Desk B Template'}]});
+  await bf.flush();
+  tplA.resolve({templates:[{id:'ta',name:'Stale Desk A Template'}]});
+  await bf.flush();
+  const tplLabels=tplSel.children.map(o=>o.textContent);
+  assert.deepEqual(tplLabels,['Blank bot','Desk B Template'],'Bug 6a: switching Desktop reloads templates and drops stale prior-desktop response');
+  // Double-tap Create Bot fires single RPC & disables button.
+  nameIn.value='NewBot';
+  const cb1=createBtn.action(),cb2=createBtn.action();
+  assert.equal(createBotCalls,1,'Bug 6c: double-tap Create Bot fires single RPC');
+  assert.equal(createBtn.disabled,true,'Bug 6c: Create Bot button disabled while in flight');
+  createBotGate.resolve({bot:{id:'b3'}});
+  await Promise.all([cb1,cb2]);
+  // Double-tap Create Group fires single RPC & disables button.
+  const grpBtn=body.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='New Group Chat');
+  await grpBtn.action();
+  const gBody=bf.ctx.el('div');
+  bf.sheets.at(-1)[3](gBody);
+  const gName=gBody.descendants().find(n=>n.tagName==='INPUT'&&n.getAttribute('aria-label')==='Group name');
+  const gSubmit=gBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Create Group');
+  gName.value='Squad';
+  const cg1=gSubmit.action(),cg2=gSubmit.action();
+  assert.equal(createGrpCalls,1,'Bug 6c: double-tap Create Group fires single RPC');
+  assert.equal(gSubmit.disabled,true,'Bug 6c: Create Group button disabled while in flight');
+  createGrpGate.resolve({group:{id:'g2'}});
+  await Promise.all([cg1,cg2]);
+  bf.abort.abort();
+
+  // Bot Switcher New Bot forces workspace rail refresh (include_rail: true) + double-tap guards on Create Item & Edit Agent + replace navigation on switch.
+  const wsReqs=[];
+  let itemGate=null,itemCalls=0,updGate=null,updCalls=0;
+  const goCalls=[];
+  const df=fixture('bots',{
+   route:{botId:'b1'},
+   state:{connection:{phase:'ready'},snapshot:h1.snapshot},
+   rpc:req=>{
+    if(req.action==='bots.workspace'){wsReqs.push(req);return Promise.resolve({bot:{id:'b1',name:'Alpha',slug:'alpha',agent_id:'claude'},bots:[{id:'b1',name:'Alpha',slug:'alpha',agent_id:'claude'},{id:'b2',name:'Beta',slug:'beta',agent_id:'codex'}],items:[],statuses:[],suggestions:[],requests:[],sessions:[],etag:'ew1'});}
+    if(req.action==='bots.create')return Promise.resolve({bot:{id:'b3',name:'Gamma'}});
+    if(req.action==='bots.item.create'){itemCalls++;itemGate=deferred();return itemGate.promise;}
+    if(req.action==='bots.update'){updCalls++;updGate=deferred();return updGate.promise;}
+    if(req.action==='bots.templates')return Promise.resolve({templates:[]});
+    if(req.action==='bots.models')return Promise.resolve({models:[]});
+    return Promise.resolve({});
+   },
+  });
+  df.ctx.connections=[h1];df.ctx.filteredConnections=()=>[h1];
+  const origGo=df.ctx.go;
+  df.ctx.go=(p,rep)=>{goCalls.push([p,!!rep]);origGo(p,rep);};
+  await df.flush();
+  // Bug 9b: switching bot via Bot Switcher replaces history instead of pushing.
+  await df.find('.bot-header-title-btn').action();
+  const swBody=df.ctx.el('div');
+  df.sheets.at(-1)[3](swBody);
+  const b2Row=swBody.descendants().find(n=>n.dataset?.switchBotId==='b2');
+  await b2Row.action();
+  assert.deepEqual(goCalls.at(-1),['/host/h1/bots/b2',true],'Bug 9b: switching bots from #/bots/:id uses replace=true');
+  // Bug 6b: New Bot from Bot Switcher forces load(true) with include_rail:true.
+  const wsBefore=wsReqs.length;
+  const swNewBot=swBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='New Bot');
+  await swNewBot.action();
+  const nbBody=df.ctx.el('div');
+  df.sheets.at(-1)[3](nbBody);
+  nbBody.descendants().find(n=>n.tagName==='INPUT'&&n.getAttribute('aria-label')==='Bot name').value='Gamma';
+  await nbBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Create Bot').action();
+  await df.flush();
+  const reloadReq=wsReqs.slice(wsBefore).at(-1);
+  assert(reloadReq&&reloadReq.include_rail===true&&!reloadReq.if_none_match,'Bug 6b: Bot Switcher New Bot triggers forced load(true) without stale etag');
+  // Bug 6c: double-tap Create Item & Edit Agent Save.
+  await df.find('.bot-panel-btn').action();
+  const pBody=df.ctx.el('div');df.sheets.at(-1)[3](pBody);
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='+ New Item').action();
+  const iBody=df.ctx.el('div');df.sheets.at(-1)[3](iBody);
+  iBody.descendants().find(n=>n.tagName==='INPUT').value='Task X';
+  const iBtn=iBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Create Item');
+  const pi1=iBtn.action(),pi2=iBtn.action();
+  assert.equal(itemCalls,1,'Bug 6c: double-tap Create Item fires single RPC');
+  assert.equal(iBtn.disabled,true);
+  itemGate.resolve({ok:true});await Promise.all([pi1,pi2]);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  const editAgentBtn=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent');
+  await editAgentBtn.action();
+  const eaBody=df.ctx.el('div');df.sheets.at(-1)[3](eaBody);
+  const saveBtn=eaBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save');
+  const pu1=saveBtn.action(),pu2=saveBtn.action();
+  assert.equal(updCalls,1,'Bug 6c: double-tap Edit Agent Save fires single RPC');
+  assert.equal(saveBtn.disabled,true);
+  updGate.resolve({bot:{id:'b1',name:'Alpha',agent_id:'claude'}});await Promise.all([pu1,pu2]);
+  df.abort.abort();
+ }
+
+ // 7) Bug 8: WCAG AA dark-mode contrast on 5 foreground accent selectors + WebKit cancel button + MkKeyboard .agents-search-bar.
+ {
+  const lum=hex=>{const [r,g,b]=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255).map(v=>v<=0.03928?v/12.92:((v+0.055)/1.055)**2.4);return 0.2126*r+0.7152*g+0.0722*b;};
+  const ratio=(a,b)=>{const la=lum(a),lb=lum(b);return (Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05);};
+  const accentText=cssSrc.match(/--accent-text:(#[0-9a-fA-F]{6})/)?.[1];
+  const surfRaised=cssSrc.match(/--surface-raised:(#[0-9a-fA-F]{6})/)?.[1];
+  assert(accentText&&surfRaised&&ratio(accentText,surfRaised)>=4.5,'Bug 8: dark --accent-text on --surface-raised meets WCAG AA (>=4.5:1)');
+  for(const rule of [
+   '.account-trailing .check{width:16px;height:16px;color:var(--accent-text)}',
+   '.split-direction-choice[aria-pressed=true]{color:var(--accent-text);',
+   '.pane-active{font-size:var(--font-meta);color:var(--accent-text);',
+   '.session-tabs[data-active-pane]::before{content:attr(aria-label);display:flex;align-items:center;flex:none;padding-inline:var(--space-sm);font-size:var(--font-meta);color:var(--accent-text);',
+   '.tab-sheet-check{color:var(--accent-text);flex:none}',
+   '.chat-actions-sheet::backdrop{background:rgb(0 0 0 / 55%)}',
+   '.agents-search-input::-webkit-search-cancel-button,.workspace-search input::-webkit-search-cancel-button{-webkit-appearance:none;appearance:none}',
+  ]){
+   assert(cssSrc.includes(rule),`Bug 8/7 CSS contract: ${rule}`);
+  }
+  assert(termSrc.includes('.agents-search-bar'),'Bug 8: MkKeyboard scroll reset covers .agents-search-bar');
+  // Exercise real MkKeyboard.measure when focus is inside .agents-search-bar with iOS keyboard open.
+  let scrolledTo=null;
+  const vvListeners={};
+  const vv={height:500,offsetTop:40,scale:1,addEventListener:(k,fn)=>{vvListeners[k]=fn;},removeEventListener(){}};
+  const kbDoc={
+   activeElement:{closest:sel=>sel.includes('.agents-search-bar')?{}:null},
+   documentElement:{classList:{toggle(){}},style:{setProperty(){},removeProperty(){}}},
+   addEventListener(){},removeEventListener(){},
+  };
+  const kbBox=vm.createContext({
+   innerHeight:844,scrollY:40,scrollTo:(x,y)=>{scrolledTo=[x,y];},visualViewport:vv,document:kbDoc,
+   requestAnimationFrame:fn=>{fn();return 1;},cancelAnimationFrame(){},
+   addEventListener(){},removeEventListener(){},Math,Number,String,Set,Map,Array,Object,WeakMap,
+   KrillMobile:{},MkCrypto:{},TextDecoder,TextEncoder,Uint8Array,
+  });
+  kbBox.globalThis=kbBox;
+  vm.runInContext(termSrc,kbBox);
+  vvListeners.resize?.();
+  assert.deepEqual(scrolledTo,[0,0],'Bug 8: MkKeyboard resets iOS viewport pan when .agents-search-bar input is focused');
+ }
+
+ // 8) Bug 9: Agents openRecent returns to /agents on Back; Usage selectHost renders once; Krill Drop offline disable, pickFile, no duplicate Save buttons.
+ {
+  const selectIdx=appLines.findIndex(l=>l.trim().startsWith('function selectHost('));
+  const hashLine=appLines.find(l=>l.includes("globalThis.addEventListener('hashchange'"));
+  const hashHandler=hashLine.slice(hashLine.indexOf("globalThis.addEventListener('hashchange'"));
+  let activeId='h1',renders=0;
+  const profiles=[
+   {id:'h1',name:'Desk A',get active(){return activeId==='h1';}},
+   {id:'h2',name:'Desk B',get active(){return activeId==='h2';}},
+  ];
+  const snapB={sessions:[{id:42,state:'Waiting',exited:false,groupKey:'g1'}],workspaces:[{key:'g1',label:'krill'}]};
+  const entries=new Map([
+   ['h1',{id:'h1',transport:{ready:true,setActive(){}},connection:{phase:'ready',message:'Connected'},snapshot:{sessions:[],workspaces:[]},cached:false}],
+   ['h2',{id:'h2',transport:{ready:true,setActive(){}},connection:{phase:'ready',message:'Connected'},snapshot:snapB,cached:false}],
+  ]);
+  const win=new EventTarget(),hist=['#/agents'];let hi=0;
+  const loc={pathname:'/',search:'',reload(){}};
+  Object.defineProperty(loc,'hash',{get:()=>hist[hi],set:v=>{if(v===hist[hi])return;hist.splice(hi+1,Infinity,v);hi++;queueMicrotask(()=>win.dispatchEvent(new Event('hashchange')));}});
+  const box={
+   location:loc,history:{replaceState:(_a,_b,u)=>{hist[hi]=u.slice(u.indexOf('#'));},back:()=>{hi--;queueMicrotask(()=>win.dispatchEvent(new Event('hashchange')));}},
+   addEventListener:win.addEventListener.bind(win),URLSearchParams,
+   endpoint:{profiles:()=>profiles,selectHost:id=>{activeId=id;return {device_id:'d-'+id};}},
+   pool:{sync(){},get:id=>entries.get(id),owns:()=>true},
+   state:{connection:entries.get('h1').connection,cached:false,logs:[],preferences:{},groups:new Map(),sessions:new Map()},
+   transport:entries.get('h1').transport,landing:false,activeRouteScreen:'agents',
+   banner:{replaceChildren(){},append(){},hidden:true,className:''},notice:{hidden:true,textContent:''},dialog:{open:false,close(){this.open=false;}},
+   hideNotice(){},update(){},render(){renders++;box.activeRouteScreen=box.parseRoute().screen;},clearHost(){},
+   activateEntry:entry=>{activeId=entry.id;box.transport=entry.transport;box.state.connection=entry.connection;box.state.cached=entry.cached;box.state.snapshot=entry.snapshot;box.state.groups=new Map([['g1',{key:'g1',sessions:entry.snapshot.sessions}]]);box.state.sessions=new Map(entry.snapshot.sessions.map(s=>[s.id,s]));},
+   error:e=>{throw e;},el:()=>({append(){}}),button:()=>({}),t:s=>s,closeSheet(){},scanner:null,
+  };
+  box.globalThis=box;
+  vm.createContext(box);
+  vm.runInContext([
+   pickApp('let routeStack='),pickApp('const hostRoute='),pickApp('const sessionPath='),pickApp('const go='),pickApp('function back('),
+   pickApp('const groupRoute='),pickApp('const pairingLink='),pickApp('function parseRoute('),pickApp('function showConnection('),
+   appLines[selectIdx],appLines[selectIdx+1],pickApp('function openRecent('),hashHandler,
+   'globalThis.openRecent=openRecent;globalThis.selectHost=selectHost;globalThis.back=back;'
+  ].join('\n'),box);
+  box.openRecent('h2',{id:42,groupKey:'g1'});
+  await Promise.resolve();await Promise.resolve();
+  assert(loc.hash.includes('/group/g1/s/42'),'Bug 9a: openRecent opens cross-host session');
+  box.back();
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(loc.hash,'#/agents','Bug 9a: Back from cross-host Agents session returns to #/agents (not Projects)');
+  // Bug 9c: Usage desktop switch calls selectHost(id, undefined, '/usage') -> single render, not double.
+  renders=0;
+  box.selectHost('h1',undefined,'/usage');
+  assert.equal(renders,1,'Bug 9c: Usage selectHost without redundant after callback renders exactly once');
+
+  // Bug 9d: Krill Drop offline initial disable, M.updates.pickFile integration, and no duplicate Save buttons.
+  let pickedInput=null,shareAttempts=0;
+  const dfOff=fixture('drop',{state:{connection:{phase:'disconnected'},cached:false}});
+  const chooseOff=dfOff.byText('Choose files');
+  assert.equal(chooseOff.disabled,true,'Bug 9d: Choose files disabled immediately when Drop mounts offline');
+  dfOff.abort.abort();
+
+  const dfOn=fixture('drop',{
+   state:{connection:{phase:'ready'},cached:false},
+   globals:{
+    navigator:{canShare:()=>true,share:async()=>{shareAttempts++;const e=Error('blocked');e.name='NotAllowedError';throw e;}},
+    File:class{constructor(p,n){this.parts=p;this.name=n;}},
+    Blob:class{constructor(p){this.parts=p;}},
+    atob:s=>Buffer.from(s,'base64').toString('binary'),
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),
+    KrillMobile:{updates:{pickFile:inp=>{pickedInput=inp;}}},
+   },
+   rpc:async req=>{
+    if(req.action==='drop_list')return {inbox:'/tmp/inbox',items:[{id:'f1',name:'report.pdf',size:4,modified_unix_ms:1700000000000}]};
+    if(req.action==='drop_get')return {data:Buffer.from('test').toString('base64'),size:4,eof:true};
+    return {};
+   },
+  });
+  await dfOn.flush();
+  await dfOn.byText('Choose files').action();
+  assert(pickedInput&&pickedInput.type==='file','Bug 9d: Drop Choose files delegates to M.updates.pickFile when available');
+  const dlBtn=dfOn.byText('Download');
+  await dlBtn.action();await dfOn.flush();
+  await dlBtn.action();await dfOn.flush();
+  assert.equal(shareAttempts,2);
+  const saveBtns=dfOn.all().filter(n=>n.tagName==='BUTTON'&&n.textContent==='Save');
+  assert.equal(saveBtns.length,1,'Bug 9d: repeated Download fallback never stacks duplicate Save buttons');
+  dfOn.abort.abort();
+ }
+ console.log('PASS ui-mobile audit regressions: Bugs 1-6, 8-9 (voicePill modal top-layer, sheet/panel scroll reset, Bots Hub DOM pooling, Settings Voice isolation/IME/lock, live retry countdown, multi-desktop templates/switcher/busy guards, WCAG dark contrast, Agents/Usage/Drop navigation)');
+}
 async function mobBotsScreensRegressions(){
  const botsData=[
   {id:'b1',slug:'alpha',name:'Alpha Bot',agent_id:'agy',description:'Helper',paused:false,schedules:[{id:'s1',name:'Daily',cron:'0 9 * * *',prompt:'Check',enabled:true}]},
@@ -4427,5 +4911,5 @@ async function mobBotsScreensRegressions(){
 
  console.log('PASS MOB-2/MOB-5/MOB-6/MOB-8/MOB-9/MOB-10/MOB-12/MOB-13/MOB-14 mobile_screens audit regressions');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await mobBotsScreensRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

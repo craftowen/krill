@@ -465,7 +465,14 @@ impl View {
             input.update(cx, |s, cx| s.focus(window, cx));
             self.import_dialog.name_input = Some(input);
         }
-        if self.import_dialog.reply_input.is_none() {
+        if let Some(reply) = &self.import_dialog.reply_input {
+            crate::i18n::sync_textarea_placeholder(
+                reply,
+                text::REPLY_PLACEHOLDER.get(),
+                window,
+                cx,
+            );
+        } else {
             let reply = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(3, 6)
@@ -473,7 +480,9 @@ impl View {
             });
             self.import_dialog.reply_input = Some(reply);
         }
-        if self.import_dialog.filter_input.is_none() {
+        if let Some(filter) = &self.import_dialog.filter_input {
+            crate::i18n::sync_input_placeholder(filter, text::FILTER.get(), window, cx);
+        } else {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(text::FILTER.get()));
             let sub = cx.observe(&input, |_, _, cx| cx.notify());
             self.import_dialog.subs.push(sub);
@@ -1925,5 +1934,136 @@ mod tests {
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("bot-import-pick-BetaOne").is_some());
         assert!(vcx.debug_bounds("bot-import-pick-BetaTwo").is_some());
+    }
+
+    #[gpui::test]
+    fn import_dialog_render_does_not_retrigger_placeholder_notifications_and_syncs_language(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let orig_lang = crate::i18n::language();
+        cx.update(|cx| crate::i18n::set_language(crate::i18n::Language::En, cx));
+
+        let cand = ExternalBotCandidate {
+            app: ExternalBotSourceApp::OpenClaw,
+            agent: "claude".to_owned(),
+            name: "Scout".to_owned(),
+            path: "/tmp/scout".to_owned(),
+            soul_preview: Some("Helps with triage".to_owned()),
+        };
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(Vec::new())),
+            BotRpcRequest::ImportExternalBots { dry_run: true, .. } => {
+                Ok(BotRpcResponse::ImportedExternalBots {
+                    candidates: vec![cand.clone()],
+                    imported: Vec::new(),
+                })
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            let mut v = View::with_rpc(rpc, None, cx);
+            v.open_import(cx);
+            v
+        });
+        vcx.simulate_resize(gpui::size(px(800.), px(700.)));
+        vcx.run_until_parked();
+
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let notify_cap = Arc::clone(&notify_count);
+        vcx.update(|_, cx| {
+            let name_input = view
+                .read(cx)
+                .import_dialog
+                .name_input
+                .clone()
+                .expect("name_input initialized");
+            cx.observe(&name_input, move |_, _| {
+                notify_cap.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+        });
+
+        // Calling sync_import_name repeatedly while placeholder text is unchanged must NOT notify
+        // `name_input` (an unconditional `set_placeholder` would trigger redraws every frame).
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                view.update(cx, |v, cx| v.sync_import_name(window, cx));
+            });
+            vcx.run_until_parked();
+        }
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            0,
+            "unchanged sync_import_name calls must not notify name_input via set_placeholder"
+        );
+
+        // Runtime language switch must update name, reply, and filter placeholders, notifying once.
+        vcx.update(|window, cx| {
+            crate::i18n::set_language(crate::i18n::Language::Ko, cx);
+            view.update(cx, |v, cx| {
+                v.ensure_import_dialog_inputs(window, cx);
+                v.sync_import_name(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.read_entity(&view, |v, cx| {
+            let name_ph = v
+                .import_dialog
+                .name_input
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string();
+            let reply_ph = v
+                .import_dialog
+                .reply_input
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string();
+            let filter_ph = v
+                .import_dialog
+                .filter_input
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string();
+            assert_eq!(name_ph, text::NAME_PLACEHOLDER.get());
+            assert_eq!(reply_ph, text::REPLY_PLACEHOLDER.get());
+            assert_eq!(filter_ph, text::FILTER.get());
+        });
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            1,
+            "language change should update name_input placeholder exactly once"
+        );
+
+        // Repeated renders after language switch remain quiet (no further notifications).
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.sync_import_name(window, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            1,
+            "subsequent sync_import_name calls after language switch must not re-notify"
+        );
+
+        cx.update(|cx| crate::i18n::set_language(orig_lang, cx));
     }
 }

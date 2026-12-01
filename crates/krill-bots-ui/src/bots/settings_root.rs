@@ -377,7 +377,7 @@ impl PendingPatch {
         }
     }
 
-    fn bot_id(&self) -> &BotId {
+    pub(super) fn bot_id(&self) -> &BotId {
         match self {
             Self::UpdateBot { params, .. } => &params.bot_id,
             Self::RemoveMembers { bot_id, .. } => bot_id,
@@ -1258,7 +1258,7 @@ impl View {
         cx.notify();
     }
 
-    fn cancel_inline_name_edit(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cancel_inline_name_edit(&mut self, cx: &mut Context<Self>) {
         self.settings.inline_name_editing = false;
         self.settings.inline_name_bot_id = None;
         self.settings.inline_name_input = None;
@@ -1284,8 +1284,11 @@ impl View {
                 .debug_selector(|| "bot-settings-name-edit".into())
                 .flex_1()
                 .min_w_0()
-                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape"
+                        && !ev.keystroke.modifiers.modified()
+                        && !this.input_is_composing(window, cx)
+                    {
                         cx.stop_propagation();
                         this.cancel_inline_name_edit(cx);
                     }
@@ -1566,13 +1569,13 @@ impl View {
             .opens(Open::Page(SettingsPage::Sharing)),
         ];
 
-        let notify = |id: &'static str,
+        let notify = |row_id: &'static str,
                       switch_id: &'static str,
                       label: &'static str,
                       on: bool,
                       make: fn(&BotConfig, bool) -> UpdateBotParams,
                       cx: &mut Context<Self>| {
-            Row::new(id, None, label).end(Self::switch_patch(
+            Row::new(row_id, None, label).end(Self::switch_patch(
                 p,
                 switch_id,
                 label,
@@ -2076,6 +2079,132 @@ mod tests {
             assert!(v.settings.inline_name_bot_id.is_none());
             assert!(v.settings.extras_task.is_none());
             assert_eq!(v.bots.iter().find(|b| b.id == bot_b).unwrap().name, "Beta");
+        });
+    }
+
+    #[gpui::test]
+    fn notification_rows_have_distinct_switch_ids_and_inline_rename_escape_respects_ime(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_id = BotId::new("bot-notify-ime").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "Alpha", "claude", 1_700_000_000_000).unwrap();
+        bot.notifications = BotNotifications {
+            needs_permission: false,
+            task_complete: false,
+            could_not_finish: false,
+        };
+        let state = Arc::new(Mutex::new(bot.clone()));
+        let state_bg = Arc::clone(&state);
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => {
+                Ok(BotRpcResponse::Bots(vec![state_bg.lock().unwrap().clone()]))
+            }
+            BotRpcRequest::UpdateBot(params) => {
+                let mut cur = state_bg.lock().unwrap();
+                apply_update_bot_params(&mut cur, params);
+                Ok(BotRpcResponse::Bot(Box::new(cur.clone())))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(1600.)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&bot_id, DetailTab::Settings, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // Each notification row and its switch must have distinct IDs/selectors (Bug 8).
+        for (row_id, switch_id) in [
+            (
+                "bot-settings-notify-permission",
+                "bot-settings-notify-permission-switch",
+            ),
+            (
+                "bot-settings-notify-complete",
+                "bot-settings-notify-complete-switch",
+            ),
+            (
+                "bot-settings-notify-failed",
+                "bot-settings-notify-failed-switch",
+            ),
+        ] {
+            let row_bounds = vcx
+                .debug_bounds(row_id)
+                .unwrap_or_else(|| panic!("row selector {row_id} should exist"));
+            let switch_bounds = vcx
+                .debug_bounds(switch_id)
+                .unwrap_or_else(|| panic!("switch selector {switch_id} should exist"));
+            assert!(
+                switch_bounds.size.width < row_bounds.size.width,
+                "{switch_id} ({:?}) must be distinct from outer row {row_id} ({:?})",
+                switch_bounds.size,
+                row_bounds.size
+            );
+        }
+
+        // Clicking the permission notification switch toggles needs_permission cleanly.
+        let perm_switch = vcx
+            .debug_bounds("bot-settings-notify-permission-switch")
+            .unwrap();
+        vcx.simulate_click(perm_switch.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                view.read(cx)
+                    .selected_bot()
+                    .unwrap()
+                    .notifications
+                    .needs_permission,
+                "clicking bot-settings-notify-permission-switch must toggle needs_permission"
+            );
+        });
+
+        // Inline rename Escape must respect active IME composition before cancelling (Bug 7).
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let current = v.selected_bot().unwrap().clone();
+                v.start_inline_name_edit(&current, window, cx);
+                let inp = v.settings.inline_name_input.clone().unwrap();
+                inp.update(cx, |st, cx| {
+                    st.replace_and_mark_text_in_range(None, "가", None, window, cx);
+                });
+                assert!(v.input_is_composing(window, cx));
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(
+                    v.settings.inline_name_editing,
+                    "Escape during IME composition must not cancel inline bot rename"
+                );
+                assert!(
+                    !v.input_is_composing(window, cx),
+                    "Escape during IME composition must clear preedit"
+                );
+            });
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(
+                !v.settings.inline_name_editing,
+                "second Escape after composition ends must cancel inline bot rename"
+            );
         });
     }
 }

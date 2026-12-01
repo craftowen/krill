@@ -645,7 +645,7 @@ copy = el("span");
 box.dataset.checked = String(checked);
 box.setAttribute("aria-hidden", "true");
 li = el("li", undefined, "chat-li chat-task-li");
-renderInline(el, copy, taskMatch[2]);
+renderInline(el, copy, taskMatch[2], 0, richOpts);
 li.append(box, copy);
 } else {
 li = rich("li", bullet[4], "chat-li");
@@ -2835,7 +2835,11 @@ const copyTimers = new WeakMap();
 function copyText(text, node) {
 run(async () => {
 await writeClipboardText(el, t, text);
-if (!node || disposed) return;
+if (disposed) return;
+if (!node) {
+ctx.toast?.(t("Copied"));
+return;
+}
 const prevTimer = copyTimers.get(node);
 if (prevTimer) clearTimeout(prevTimer);
 if (ctx.icon && String(node.className || "").includes("chat-copy")) {
@@ -3016,14 +3020,26 @@ updateComposer();
 input.focus?.();
 return true;
 }
-function closeActionsSheet() {
+let lastActionsFocus = null;
+function closeActionsSheet(restoreFocus = true) {
 if (actionsDialog.open && typeof actionsDialog.close === "function")
 actionsDialog.close();
 actionsDialog.open = false;
 actionsDialog.replaceChildren();
+const prev = lastActionsFocus;
+lastActionsFocus = null;
+if (restoreFocus && prev?.isConnected && typeof prev.focus === "function") {
+prev.focus({ preventScroll: true });
 }
-function openMessageActions(item) {
+}
+function openMessageActions(item, trigger) {
 if (!item || disposed) return;
+const active = document.activeElement;
+lastActionsFocus =
+trigger ||
+(active && active !== document.body && !actionsDialog.contains?.(active)
+? active
+: null);
 const list = el("div", undefined, "chat-actions-sheet-list");
 const text = assistantDisplayText(item);
 if (text.trim()) {
@@ -3039,7 +3055,7 @@ copyText(text);
 button(
 t("Quote"),
 () => {
-closeActionsSheet();
+closeActionsSheet(false);
 insertQuote(text);
 },
 "ghost",
@@ -3050,7 +3066,7 @@ list.append(
 button(
 t("Jump to Term"),
 () => {
-closeActionsSheet();
+closeActionsSheet(false);
 onSwitchTerm?.();
 },
 "ghost",
@@ -3081,7 +3097,7 @@ meta.append(time);
 if (capability("chat_tail") || capability("chat_composer")) {
 const more = button(
 t("Actions"),
-() => openMessageActions(item),
+() => openMessageActions(item, more),
 "icon-button chat-msg-more",
 );
 const moreGlyph = svgIcon("moreHorizontal");
@@ -3764,7 +3780,7 @@ let searchOpen = false,
 searchQuery = "",
 searchHits = [],
 searchIdx = -1;
-function applySearch() {
+function applySearch(shouldScroll = true) {
 const q = searchOpen ? String(searchQuery || "").trim().toLowerCase() : "";
 const cardsList = Array.from(feed.children || []).filter((n) =>
 String(n.className || "").split(/\s+/).includes("chat-card"),
@@ -3798,7 +3814,7 @@ setClass(activeCard, "chat-search-active", true);
 searchCount.textContent = `${searchIdx + 1} / ${searchHits.length}`;
 searchPrevBtn.disabled = false;
 searchNextBtn.disabled = false;
-activeCard.scrollIntoView?.({ block: "center" });
+if (shouldScroll) activeCard.scrollIntoView?.({ block: "center" });
 }
 function stepSearch(delta) {
 if (!searchHits.length) return;
@@ -4892,7 +4908,7 @@ feed.append(empty);
 }
 syncJumpButton();
 syncProcessToggleButton();
-applySearch();
+applySearch(false);
 const first = entry.items[0];
 const start = first?._pageStart || 0;
 earlierBtn.hidden =

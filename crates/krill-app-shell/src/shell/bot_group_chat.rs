@@ -141,6 +141,7 @@ pub(super) struct RoomState {
     pub draft: String,
     pub mention_selected: usize,
     pub mention_dismissed_at: Option<usize>,
+    pub mention_scroll: ScrollHandle,
     pub expanded_turns: HashSet<String>,
     pub selected_approval_bot: Option<BotId>,
     pub approval_in_flight: HashSet<(SessionId, String)>,
@@ -1495,6 +1496,7 @@ impl Shell {
                             room.mention_dismissed_at = None;
                         }
                         room.mention_selected = 0;
+                        room.mention_scroll.scroll_to_item(0);
                     }
                     cx.notify();
                 }
@@ -1513,9 +1515,17 @@ impl Shell {
                 _ => {}
             },
         );
+        let initial_draft = entry.draft.clone();
         let focus_now = std::mem::take(&mut entry.focus_composer) == ComposerFocus::Focus;
-        if focus_now {
-            input.update(cx, |s, cx| s.focus(window, cx));
+        if !initial_draft.is_empty() || focus_now {
+            input.update(cx, |s, cx| {
+                if !initial_draft.is_empty() {
+                    s.set_value(initial_draft, window, cx);
+                }
+                if focus_now {
+                    s.focus(window, cx);
+                }
+            });
         }
         entry.composer = Some((input.clone(), sub));
         input
@@ -1772,8 +1782,12 @@ impl Shell {
                     })
                     .await;
                 this.update_in(cx, |this, window, cx| {
+                    let had_focus = input.as_ref().is_some_and(|inp| {
+                        gpui::Focusable::focus_handle(inp.read(cx), cx).is_focused(window)
+                    });
                     let mut clear_input = false;
-                    let mut new_thread_id: Option<String> = None;
+                    let mut preserved_draft = String::new();
+                    let mut rotated_view: Option<(String, BotGroupRoomView)> = None;
                     if let Some(room_state) = this.bot_ui.group_chat.rooms.get_mut(&key) {
                         room_state.sending = false;
                         room_state.poll_gen = room_state.poll_gen.wrapping_add(1);
@@ -1782,21 +1796,29 @@ impl Shell {
                                 if room_state.draft == sent_draft {
                                     room_state.draft.clear();
                                     clear_input = true;
+                                } else {
+                                    preserved_draft.clone_from(&room_state.draft);
                                 }
-                                new_thread_id.clone_from(&view.active_thread_id);
-                                room_state.reply_audience = view.reply_audience.clone();
-                                room_state.room = Some(view);
-                                room_state.expanded_turns.clear();
-                                room_state.member_items.clear();
-                                room_state.approval_in_flight.clear();
-                                room_state.stopping_all = false;
-                                room_state.stopping_bots.clear();
-                                room_state.follow_paused = false;
-                                room_state.load_earlier_scroll.cancel();
-                                room_state.last_tail_message_id = None;
-                                room_state.last_tail_sig = None;
-                                room_state.initial_scrolled.set(false);
-                                room_state.error = None;
+                                let rotates = view.active_thread_id.as_deref().is_some_and(|tid| {
+                                    key.thread_id.is_some() && key.thread_id.as_deref() != Some(tid)
+                                });
+                                if rotates && let Some(fresh_tid) = view.active_thread_id.clone() {
+                                    rotated_view = Some((fresh_tid, view));
+                                } else {
+                                    room_state.reply_audience = view.reply_audience.clone();
+                                    room_state.room = Some(view);
+                                    room_state.expanded_turns.clear();
+                                    room_state.member_items.clear();
+                                    room_state.approval_in_flight.clear();
+                                    room_state.stopping_all = false;
+                                    room_state.stopping_bots.clear();
+                                    room_state.follow_paused = false;
+                                    room_state.load_earlier_scroll.cancel();
+                                    room_state.last_tail_message_id = None;
+                                    room_state.last_tail_sig = None;
+                                    room_state.initial_scrolled.set(false);
+                                    room_state.error = None;
+                                }
                             }
                             Ok(_) => {
                                 if room_state.draft == sent_draft {
@@ -1814,10 +1836,7 @@ impl Shell {
                         inp.update(cx, |s, cx| s.set_value("", window, cx));
                     }
                     let host = key.host.clone();
-                    let next_key = if let Some(ref fresh_tid) = new_thread_id
-                        && key.thread_id.is_some()
-                        && key.thread_id.as_deref() != Some(fresh_tid.as_str())
-                    {
+                    let next_key = if let Some((fresh_tid, view)) = rotated_view {
                         let target_gid = key.group_id.clone();
                         let fresh_tid_owned = fresh_tid.clone();
                         this.change(true, cx, |l| {
@@ -1839,11 +1858,64 @@ impl Shell {
                                 }
                             }
                         });
-                        GroupRoomKey {
+                        let next_key = GroupRoomKey {
                             host: key.host.clone(),
                             group_id: key.group_id.clone(),
-                            thread_id: Some(fresh_tid.clone()),
+                            thread_id: Some(fresh_tid),
+                        };
+                        this.voice.rebind_target(
+                            &super::voice::VoiceComposerTarget::Group(key.clone()),
+                            &super::voice::VoiceComposerTarget::Group(next_key.clone()),
+                        );
+                        let next_composer = {
+                            let next_room = this
+                                .bot_ui
+                                .group_chat
+                                .rooms
+                                .entry(next_key.clone())
+                                .or_default();
+                            next_room.sending = false;
+                            next_room.poll_gen = next_room.poll_gen.wrapping_add(1);
+                            next_room.reply_audience = view.reply_audience.clone();
+                            next_room.room = Some(view);
+                            next_room.draft.clone_from(&preserved_draft);
+                            next_room.expanded_turns.clear();
+                            next_room.member_items.clear();
+                            next_room.approval_in_flight.clear();
+                            next_room.stopping_all = false;
+                            next_room.stopping_bots.clear();
+                            next_room.follow_paused = false;
+                            next_room.load_earlier_scroll.cancel();
+                            next_room.last_tail_message_id = None;
+                            next_room.last_tail_sig = None;
+                            next_room.initial_scrolled.set(false);
+                            next_room.error = None;
+                            next_room.action_error = None;
+                            if had_focus {
+                                next_room.focus_composer = ComposerFocus::Focus;
+                            }
+                            next_room.composer.as_ref().map(|(inp, _)| inp.clone())
+                        };
+                        if let Some(inp) = next_composer {
+                            inp.update(cx, |s, cx| {
+                                s.set_value(preserved_draft, window, cx);
+                                if had_focus {
+                                    s.focus(window, cx);
+                                }
+                            });
                         }
+                        let old_still_open = (0..this.layout.tabs().len())
+                            .flat_map(|i| this.layout.tab_panes(i))
+                            .any(|p| {
+                                this.layout.host(p) == &key.host
+                                    && this.layout.group_pane(p).is_some_and(|g| {
+                                        g.group_id == key.group_id && g.thread_id == key.thread_id
+                                    })
+                            });
+                        if !old_still_open {
+                            this.bot_ui.group_chat.rooms.remove(&key);
+                        }
+                        next_key
                     } else {
                         key.clone()
                     };
@@ -2378,6 +2450,15 @@ impl Shell {
         div()
             .id(SharedString::from(format!("bot-group-page-{}", pane.get())))
             .debug_selector(|| "bot-group-page".into())
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.layout.focused() != Some(pane) {
+                        this.change(false, cx, |l| l.focus(pane));
+                        this.files.refocus = false;
+                    }
+                }),
+            )
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -3607,6 +3688,12 @@ impl Shell {
             .get(key)
             .is_some_and(|r| r.stopping_all);
 
+        let mention_scroll = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(key)
+            .map(|r| r.mention_scroll.clone());
         let mention_menu = active_mention
             .as_ref()
             .map(|(at_pos, cursor_end, candidates)| {
@@ -3615,7 +3702,10 @@ impl Shell {
                 let selected_idx = mention_selected.min(candidates.len().saturating_sub(1));
                 let dismiss_key = key.clone();
                 let mut list = div()
-                    .id("group-mention-menu")
+                    .id(SharedString::from(format!(
+                        "group-mention-menu-{}",
+                        pane.get()
+                    )))
                     .debug_selector(|| "group-mention-menu".into())
                     .occlude()
                     .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
@@ -3628,6 +3718,10 @@ impl Shell {
                     .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
                     .max_h(px(220.))
                     .overflow_y_scroll()
+                    .when_some(
+                        mention_scroll.as_ref(),
+                        gpui::StatefulInteractiveElement::track_scroll,
+                    )
                     .mx_auto()
                     .mb_1p5()
                     .p_1()
@@ -3938,6 +4032,7 @@ impl Shell {
                                 } else {
                                     room.mention_selected.saturating_sub(1)
                                 };
+                                room.mention_scroll.scroll_to_item(room.mention_selected);
                             }
                             cx.stop_propagation();
                             window.prevent_default();
@@ -3947,6 +4042,7 @@ impl Shell {
                             if let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&key_kbd) {
                                 let len = candidates.len().max(1);
                                 room.mention_selected = (room.mention_selected + 1) % len;
+                                room.mention_scroll.scroll_to_item(room.mention_selected);
                             }
                             cx.stop_propagation();
                             window.prevent_default();
@@ -4040,7 +4136,7 @@ impl Shell {
                                         })),
                                 )
                             })
-                            .child(self.render_group_voice_control(&send_key, sending, cx))
+                            .child(self.render_group_voice_control(pane, &send_key, sending, cx))
                             .child(
                                 Button::new("group-composer-send")
                                     .debug_selector(|| "group-composer-send".into())

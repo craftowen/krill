@@ -1912,7 +1912,10 @@ impl Shell {
 
         let worker_dock = self.render_chat_worker_dock(pane, &key, cx);
         let inner_card = div()
-            .id("desktop-chat-composer")
+            .id(SharedString::from(format!(
+                "desktop-chat-composer-{}",
+                pane.get()
+            )))
             .debug_selector(|| "desktop-chat-composer".into())
             .capture_action(cx.listener({
                 let bs_key = key.clone();
@@ -1998,6 +2001,17 @@ impl Shell {
                 let enter_key = key.clone();
                 let enter_input = input_state.clone();
                 move |this, action: &gpui_component::input::Enter, window, cx| {
+                    if this.chat_model_search_is_focused(&enter_key, window, cx) {
+                        if this.chat_model_search_is_composing(&enter_key, window, cx) {
+                            return;
+                        }
+                        if !action.secondary && !action.shift {
+                            let _ = this.accept_chat_model_picker(&enter_key, cx);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if !action.secondary && !action.shift {
                         if super::Shell::chat_input_is_composing(&enter_input, window, cx) {
                             return;
@@ -2037,13 +2051,18 @@ impl Shell {
                 let escape_key = key.clone();
                 let escape_input = input_state.clone();
                 move |this, _: &gpui_component::input::Escape, window, cx| {
-                    if super::Shell::chat_input_is_composing(&escape_input, window, cx) {
+                    if super::Shell::chat_input_is_composing(&escape_input, window, cx)
+                        || this.chat_model_search_is_composing(&escape_key, window, cx)
+                    {
                         window.prevent_default();
                         return;
                     }
                     if this.dismiss_open_composer_popover(&escape_key) {
                         window.prevent_default();
                         cx.stop_propagation();
+                        if !escape_input.read(cx).focus_handle(cx).is_focused(window) {
+                            escape_input.update(cx, |state, cx| state.focus(window, cx));
+                        }
                         cx.notify();
                     } else if this.chat.finds.contains_key(&escape_key) {
                         this.close_chat_find(&escape_key, window, cx);
@@ -2069,11 +2088,16 @@ impl Shell {
                     {
                         return;
                     }
-                    if super::Shell::chat_input_is_composing(&escape_input, window, cx) {
+                    if super::Shell::chat_input_is_composing(&escape_input, window, cx)
+                        || this.chat_model_search_is_composing(&escape_key, window, cx)
+                    {
                         return;
                     }
                     if this.dismiss_open_composer_popover(&escape_key) {
                         cx.stop_propagation();
+                        if !escape_input.read(cx).focus_handle(cx).is_focused(window) {
+                            escape_input.update(cx, |state, cx| state.focus(window, cx));
+                        }
                         cx.notify();
                     } else if this.chat.finds.contains_key(&escape_key) {
                         this.close_chat_find(&escape_key, window, cx);
@@ -2087,8 +2111,12 @@ impl Shell {
                     }
                 }
             }))
-            .on_action(cx.listener(
+            .on_action(cx.listener({
+                let submit_input = input_state.clone();
                 move |this, action: &gpui_component::input::Enter, window, cx| {
+                    if !submit_input.read(cx).focus_handle(cx).is_focused(window) {
+                        return;
+                    }
                     if action.secondary && !action.shift {
                         this.steer_chat_prompt(&submit_key, window, cx);
                     } else if action.shift {
@@ -2096,8 +2124,8 @@ impl Shell {
                     } else {
                         this.submit_chat_prompt(&submit_key, window, cx);
                     }
-                },
-            ))
+                }
+            }))
             .relative()
             .on_mouse_up(
                 gpui::MouseButton::Left,
