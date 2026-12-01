@@ -2365,6 +2365,20 @@ impl Registry {
                         state.as_deref(),
                         is_bot_home,
                     );
+                    if let Some(bot_home) = bot_launch
+                        .as_ref()
+                        .and_then(|bl| bl.mcp_cfg.bot_home.as_deref())
+                        && !is_bot_home
+                    {
+                        use krill_proto::os::ffi::OsStrExt as _;
+                        crate::agent::pre_trust_workspace_with_state(
+                            &profile,
+                            bot_home.as_os_str().as_bytes(),
+                            account.as_ref(),
+                            state.as_deref(),
+                            true,
+                        );
+                    }
                     let (launch, session_id, account) = match crate::agent::resume_in_with_bot_mcp(
                         &profile,
                         permission,
@@ -4259,7 +4273,10 @@ impl Registry {
             )
         };
         if let Some((path, sid)) = resolved {
-            if stored.as_ref().is_some_and(|s| {
+            let stored_is_fallback = self
+                .agents
+                .is_fallback_binding(id, stored.as_ref().and_then(|s| s.session_id.as_deref()));
+            let same_sid_needs_path = stored.as_ref().is_some_and(|s| {
                 s.session_id.as_deref() == Some(&sid)
                     && (s.transcript_path.is_none()
                         || s.transcript_path.as_deref().zip(path.to_str()).is_some_and(
@@ -4269,14 +4286,17 @@ impl Registry {
                                 )
                             },
                         ))
-            }) {
+            });
+            if !stored_is_fallback && same_sid_needs_path {
                 self.agents
                     .bind_discovered_session(id, &sid, Some(path.as_path()));
-            } else if stored.as_ref().is_some_and(|s| s.session_id.is_none()) {
-                // DAEMON-4: Persist unambiguous CWD/recency-discovered identity for hookless
-                // runtimes (`opencode`, `pi`, hookless `codex`) tagged as a non-authoritative
-                // fallback so `claimed_transcripts`, chat re-entry, and `Registry::resume`
-                // keep working while account-switch retirement invariants remain intact.
+            } else if stored.as_ref().is_some_and(|s| s.session_id.is_none())
+                || (stored_is_fallback && same_sid_needs_path)
+            {
+                // DAEMON-4: Persist or upgrade unambiguous CWD/recency-discovered identity for
+                // hookless runtimes (`opencode`, `pi`, hookless `codex`) as a non-authoritative
+                // fallback without ever self-promoting an existing fallback into an authoritative
+                // binding (preserving account-switch retirement invariants).
                 self.agents
                     .bind_fallback_session(id, &sid, Some(path.as_path()));
             }
@@ -4522,7 +4542,26 @@ impl Registry {
         let before_end = tap.pulse().end;
         let status = self.status.get(session);
         let was_working = status.state == control::AgentState::Working;
-        Self::deliver_input_to_tap(&tap, bytes, submit).map_err(|e| os(&e))?;
+        // DAEMON-2: Route `submit == true` prompts on bound bot sessions through `BotRuntime`'s
+        // serialized readiness-gated owner prompt path so they await `preamble_gate`/
+        // `delivery_lock` and honor startup failure (`auth_required`/blocking screen), while
+        // keeping `submit == false` and raw Attach `Input` untouched for Terminal View.
+        let mut delivered_via_bot_runtime = false;
+        if submit
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && !text.trim().is_empty()
+            && let Some(bots) = self.bots_if_configured()
+            && let Some(bot_id) = bots.bot_id_for_session_in(self, session)
+        {
+            bots.deliver_owner_prompt_in(self, &bot_id, session, text)
+                .map_err(|err| match err {
+                    crate::bots::runtime::BotStartError::Refused(_) => Failure::Denied,
+                    crate::bots::runtime::BotStartError::Other(_) => Failure::Os(libc::EIO),
+                })?;
+            delivered_via_bot_runtime = true;
+        } else {
+            Self::deliver_input_to_tap(&tap, bytes, submit).map_err(|e| os(&e))?;
+        }
         self.acknowledge_retained_handoff(session);
         if submit && let Ok(text) = std::str::from_utf8(bytes) {
             self.voice().observe_prompt(
@@ -4531,7 +4570,7 @@ impl Registry {
                 text,
                 self.session_cwd(session),
             );
-            if let Some(bots) = self.bots_if_configured() {
+            if !delivered_via_bot_runtime && let Some(bots) = self.bots_if_configured() {
                 bots.on_owner_prompt_submitted_in(self, session, text);
             }
             if !status.agent.is_empty()

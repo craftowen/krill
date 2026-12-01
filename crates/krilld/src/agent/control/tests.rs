@@ -1372,6 +1372,10 @@ fn daemon4_remember_resumed_and_fallback_binding_preserve_history_and_switch_inv
         )
         .unwrap();
     let old_launched_at = control.launched_at(old_sid).unwrap();
+    // Bind fallback without transcript_path first, then fill transcript_path via bind_fallback_session
+    // and confirm it stays a non-authoritative fallback (no self-promotion).
+    control.bind_fallback_session(old_sid, "ses_abc123", None);
+    assert!(control.is_fallback_binding(old_sid, Some("ses_abc123")));
     let tp = Path::new("/tmp/opencode/ses_abc123.json");
     control.bind_fallback_session(old_sid, "ses_abc123", Some(tp));
 
@@ -1381,7 +1385,10 @@ fn daemon4_remember_resumed_and_fallback_binding_preserve_history_and_switch_inv
         stored.transcript_path.as_deref(),
         Some("/tmp/opencode/ses_abc123.json")
     );
-    assert!(control.is_fallback_binding(old_sid, Some("ses_abc123")));
+    assert!(
+        control.is_fallback_binding(old_sid, Some("ses_abc123")),
+        "filling transcript_path on a fallback binding must not self-promote to authoritative"
+    );
 
     let reloaded = Control::new(Some(&dir));
     assert!(reloaded.is_fallback_binding(old_sid, Some("ses_abc123")));

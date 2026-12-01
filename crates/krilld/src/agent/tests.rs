@@ -3236,6 +3236,10 @@ fn daemon1_bot_home_pre_trusted_unconditionally_while_external_workspace_stays_g
     }
     assert!(!home.join(".claude.json").exists());
     assert!(!home.join(".codex/config.toml").exists());
+    assert!(
+        !home.join(".cursor/projects").exists(),
+        "external workspace must not create Cursor .workspace-trusted marker when preset is off"
+    );
 
     // 2. Krill-owned bot home (`<state_dir>/bots/<slug>`) MUST pre-trust ALL four unconditionally
     //    even with trust preset OFF.
@@ -3258,6 +3262,19 @@ fn daemon1_bot_home_pre_trusted_unconditionally_while_external_workspace_stays_g
     assert!(claude_json.contains("my-helper"), "{claude_json}");
     let codex_toml = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
     assert!(codex_toml.contains("my-helper"), "{codex_toml}");
+    let canon_bot = krill_proto::os::canonicalize(&bot_home).unwrap_or_else(|_| bot_home.clone());
+    let cursor_slug = super::cursor_project_slug(canon_bot.to_str().unwrap());
+    let cursor_marker = home
+        .join(".cursor/projects")
+        .join(&cursor_slug)
+        .join(".workspace-trusted");
+    assert!(
+        cursor_marker.is_file(),
+        "Cursor bot home trust marker must exist on disk at {}",
+        cursor_marker.display()
+    );
+    let cursor_json = std::fs::read_to_string(&cursor_marker).unwrap();
+    assert!(cursor_json.contains("my-helper"), "{cursor_json}");
     let agy_settings =
         std::fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json")).unwrap();
     assert!(agy_settings.contains("my-helper"), "{agy_settings}");

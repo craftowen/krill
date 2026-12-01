@@ -2038,6 +2038,20 @@ impl Registry {
             state_dir.as_deref(),
             is_bot_home,
         );
+        if let Some(bot_home) = bot_launch
+            .as_ref()
+            .and_then(|bl| bl.mcp_cfg.bot_home.as_deref())
+            && !is_bot_home
+        {
+            use krill_proto::os::ffi::OsStrExt as _;
+            crate::agent::pre_trust_workspace_with_state(
+                &effective_profile,
+                bot_home.as_os_str().as_bytes(),
+                applied.as_ref(),
+                state_dir.as_deref(),
+                true,
+            );
+        }
         self.agents
             .remember_session(
                 new,

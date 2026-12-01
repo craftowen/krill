@@ -1001,20 +1001,6 @@ impl BotRuntime {
         })
     }
 
-    /// Returns `true` if `bot_id` already has a live or dormant-resumable `Home` session.
-    pub(crate) fn has_home_session_since(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        bot_created_at_ms: u64,
-    ) -> bool {
-        self.live_session_for_bot_since(registry, bot_id, bot_created_at_ms)
-            .is_some()
-            || self
-                .dormant_home_session_for_bot_since(registry, bot_id, bot_created_at_ms)
-                .is_some()
-    }
-
     fn live_group_session_for_bot(
         &self,
         registry: &Registry,
@@ -1322,7 +1308,7 @@ impl BotRuntime {
                         ReadyWaitOutcome, blocking_or_loading_screen, deliver_and_confirm_submit,
                         screen_plain_text, wait_for_agent_ready,
                     };
-                    let failure_reason: Option<String> = {
+                    let post_guard_failure: Option<(String, Option<u64>)> = {
                         let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_thread));
                         let _serial = lock(&ctrl_thread.delivery_lock);
                         let outcome = wait_for_agent_ready(
@@ -1330,7 +1316,9 @@ impl BotRuntime {
                             Some(&canonical_agent),
                             PREAMBLE_READY_WAIT,
                         );
-                        if outcome == ReadyWaitOutcome::AuthRequired {
+                        let failure_reason: Option<String> = if outcome
+                            == ReadyWaitOutcome::AuthRequired
+                        {
                             Some(
                                 "auth_required: Antigravity session requires sign-in before accepting prompts"
                                     .to_owned(),
@@ -1368,27 +1356,37 @@ impl BotRuntime {
                             }
                         } else {
                             None
+                        };
+                        // DAEMON-2: Record `failed_turn` BEFORE dropping `_serial` and `_ready_guard`
+                        // so any `deliver_owner_prompt` waiter woken by `ctrl.mark_ready()` observes
+                        // the startup failure immediately instead of racing writes into a failed PTY.
+                        if let Some(reason) = failure_reason {
+                            if has_prompt {
+                                let completed_seq = inner_thread
+                                    .record_initial_prompt_failure(session_id, &reason);
+                                Some((reason, completed_seq))
+                            } else {
+                                inner_thread.record_startup_failure(session_id, &reason);
+                                tracing::warn!(
+                                    session = session_id.0,
+                                    reason = %reason,
+                                    "bot session startup readiness failed"
+                                );
+                                None
+                            }
+                        } else {
+                            None
                         }
                     };
-                    // `_serial` and `_ready_guard` are dropped BEFORE propagating failure /
-                    // draining queued turns so `deliver_serialized_input` never deadlocks (MB-08).
-                    if let Some(reason) = failure_reason {
-                        if has_prompt {
-                            inner_thread.fail_initial_prompt_delivery(
-                                &bot_id_thread,
-                                session_id,
-                                &reason,
-                            );
-                        } else {
-                            // DAEMON-2: Record startup failures even when `has_prompt == false`
-                            // so Desktop/Mobile and `deliver_owner_prompt` surface the error.
-                            inner_thread.record_startup_failure(session_id, &reason);
-                            tracing::warn!(
-                                session = session_id.0,
-                                reason = %reason,
-                                "bot session startup readiness failed"
-                            );
-                        }
+                    // `_serial` and `_ready_guard` are dropped BEFORE propagating failure callbacks
+                    // or draining queued turns so `deliver_serialized_input` never deadlocks (MB-08).
+                    if let Some((reason, completed_seq)) = post_guard_failure {
+                        inner_thread.finish_initial_prompt_failure(
+                            &bot_id_thread,
+                            session_id,
+                            completed_seq,
+                            &reason,
+                        );
                     }
                 });
             if let Err(err) = spawn_res {
@@ -1701,6 +1699,17 @@ impl BotRuntime {
         session_id: SessionId,
         prompt: &str,
     ) -> Result<(), BotStartError> {
+        struct PrevOwnerTurn {
+            owner_turn_pending: bool,
+            explicit_reply_posted: bool,
+            rate_limit_pause: Option<PersistedRateLimitPause>,
+            last_prompt: Option<String>,
+            memory_snapshot: MemorySnapshot,
+            turn_seq: u64,
+            active_turn_seq: Option<u64>,
+            failed_turn: Option<FailedTurnState>,
+        }
+
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
             return Err(BotStartError::Other("prompt must not be empty".to_owned()));
@@ -1760,7 +1769,69 @@ impl BotRuntime {
             ));
         }
 
+        let fresh_memory = store.get_memory(bot_id).ok();
+        let (prev, assigned_seq) = {
+            // Canonical lock order: sessions -> turn_meta (MB-01).
+            // Capture and update state BEFORE `deliver_bot_input` so a fast `UserPromptSubmit`/
+            // `PreInvocation` hook firing during submit confirmation cannot skip refreshing
+            // `memory_snapshot`, recording `last_prompt`, or clearing stale `failed_turn`.
+            let mut sessions = lock(&self.inner.sessions);
+            let Some(binding) = sessions.get_mut(&session_id) else {
+                return Err(BotStartError::Other(format!(
+                    "session {} is not bound to bot {}",
+                    session_id.0,
+                    bot_id.as_str()
+                )));
+            };
+            let mut meta_map = lock(&self.inner.turn_meta);
+            let meta = meta_map.entry(session_id).or_default();
+            let prev = PrevOwnerTurn {
+                owner_turn_pending: binding.owner_turn_pending,
+                explicit_reply_posted: binding.explicit_reply_posted,
+                rate_limit_pause: binding.rate_limit_pause.take(),
+                last_prompt: binding.last_prompt.clone(),
+                memory_snapshot: binding.memory_snapshot.clone(),
+                turn_seq: meta.turn_seq,
+                active_turn_seq: meta.active_turn_seq,
+                failed_turn: meta.failed_turn.take(),
+            };
+            binding.owner_turn_pending = true;
+            binding.explicit_reply_posted = false;
+            binding.last_prompt = Some(trimmed.to_owned());
+            if let Some(ref mem) = fresh_memory {
+                binding.memory_snapshot = MemorySnapshot::capture(mem);
+            }
+            let assigned = if prev.owner_turn_pending {
+                meta.active_turn_seq
+            } else {
+                meta.turn_seq = meta.turn_seq.saturating_add(1);
+                meta.active_turn_seq = Some(meta.turn_seq);
+                Some(meta.turn_seq)
+            };
+            (prev, assigned)
+        };
+        self.inner.persist_bindings();
+
         if let Err(err) = registry.deliver_bot_input(session_id, trimmed.as_bytes(), true) {
+            {
+                let mut sessions = lock(&self.inner.sessions);
+                let mut meta_map = lock(&self.inner.turn_meta);
+                if let Some(binding) = sessions.get_mut(&session_id) {
+                    binding.owner_turn_pending = prev.owner_turn_pending;
+                    binding.explicit_reply_posted = prev.explicit_reply_posted;
+                    binding.rate_limit_pause = prev.rate_limit_pause;
+                    binding.last_prompt = prev.last_prompt;
+                    binding.memory_snapshot = prev.memory_snapshot;
+                }
+                if let Some(meta) = meta_map.get_mut(&session_id)
+                    && meta.active_turn_seq == assigned_seq
+                {
+                    meta.turn_seq = prev.turn_seq;
+                    meta.active_turn_seq = prev.active_turn_seq;
+                    meta.failed_turn = prev.failed_turn;
+                }
+            }
+            self.inner.persist_bindings();
             let msg = err.to_string();
             if err.kind() == io::ErrorKind::PermissionDenied || msg.contains("auth_required") {
                 return Err(BotStartError::Refused(BotSessionRefusal::auth_required(
@@ -1770,29 +1841,6 @@ impl BotRuntime {
             return Err(BotStartError::Other(msg));
         }
 
-        let fresh_memory = store.get_memory(bot_id).ok();
-        let mut changed = false;
-        {
-            // Canonical lock order: sessions -> turn_meta (MB-01).
-            let mut sessions = lock(&self.inner.sessions);
-            if let Some(binding) = sessions.get_mut(&session_id)
-                && !binding.owner_turn_pending
-            {
-                binding.owner_turn_pending = true;
-                binding.explicit_reply_posted = false;
-                binding.rate_limit_pause = None;
-                binding.last_prompt = Some(trimmed.to_owned());
-                if let Some(ref mem) = fresh_memory {
-                    binding.memory_snapshot = MemorySnapshot::capture(mem);
-                }
-                let mut meta_map = lock(&self.inner.turn_meta);
-                let meta = meta_map.entry(session_id).or_default();
-                meta.failed_turn = None;
-                meta.turn_seq = meta.turn_seq.saturating_add(1);
-                meta.active_turn_seq = Some(meta.turn_seq);
-                changed = true;
-            }
-        }
         chat_log::record_turn_if_non_vault(
             self.inner.bots_root.as_deref(),
             &bot.agent_id,
@@ -1801,9 +1849,6 @@ impl BotRuntime {
             trimmed,
             now_ms(),
         );
-        if changed {
-            self.inner.persist_bindings();
-        }
         Ok(())
     }
 
@@ -2326,7 +2371,8 @@ impl BotRuntime {
         Ok(())
     }
 
-    /// Retries the bot's onboarding / kickoff turn cleanly.
+    /// Retries the bot's onboarding / kickoff turn cleanly, returning any stopped session IDs so
+    /// [`crate::bots::BotsManager`] can run unified cleanup even if the replacement start fails (`DAEMON-11`).
     #[expect(clippy::too_many_arguments, reason = "bot kickoff retry context")]
     pub fn retry_kickoff(
         &self,
@@ -2337,18 +2383,32 @@ impl BotRuntime {
         composio_base_url: &str,
         bot_id: &BotId,
         now_ms: u64,
-    ) -> Result<(SessionId, u32), BotStartError> {
-        let bot = store
-            .get_bot(bot_id)
-            .map_err(|err| BotStartError::Other(err.to_string()))?
-            .ok_or_else(|| BotStartError::Other(format!("bot not found: {}", bot_id.as_str())))?;
+    ) -> (Vec<SessionId>, Result<(SessionId, u32), BotStartError>) {
+        let bot = match store.get_bot(bot_id) {
+            Ok(Some(bot)) => bot,
+            Ok(None) => {
+                return (
+                    Vec::new(),
+                    Err(BotStartError::Other(format!(
+                        "bot not found: {}",
+                        bot_id.as_str()
+                    ))),
+                );
+            }
+            Err(err) => return (Vec::new(), Err(BotStartError::Other(err.to_string()))),
+        };
         if bot.paused {
-            return Err(BotStartError::Refused(BotSessionRefusal::bot_paused(
-                &bot.name,
-            )));
+            return (
+                Vec::new(),
+                Err(BotStartError::Refused(BotSessionRefusal::bot_paused(
+                    &bot.name,
+                ))),
+            );
         }
-        self.reset_chat(registry, store, relay, bot_id, None, now_ms)
-            .map_err(|err| BotStartError::Other(err.to_string()))?;
+        let stopped = match self.reset_chat(registry, store, relay, bot_id, None, now_ms) {
+            Ok(stopped) => stopped,
+            Err(err) => return (Vec::new(), Err(BotStartError::Other(err.to_string()))),
+        };
         let kickoff_prompt = bot
             .template_id
             .as_deref()
@@ -2361,7 +2421,7 @@ impl BotRuntime {
                     bot.name
                 )
             });
-        self.start_bot_session(
+        let started = self.start_bot_session(
             registry,
             store,
             secrets,
@@ -2371,7 +2431,8 @@ impl BotRuntime {
             None,
             Some(&kickoff_prompt),
             None,
-        )
+        );
+        (stopped, started)
     }
 
     /// Unbinds a live PTY session from autonomous bot turn handling so the human owner can
@@ -2550,15 +2611,22 @@ impl BotRuntime {
         if let PromptSubmitEvent::Submitted(prompt_opt) = extract_prompt_submit(&event.payload) {
             let mut changed = false;
             {
+                // Canonical lock order: sessions -> turn_meta (MB-01).
                 let mut sessions = lock(&self.inner.sessions);
                 if let Some(entry) = sessions.get_mut(&session_id) {
+                    let mut meta_map = lock(&self.inner.turn_meta);
+                    let meta = meta_map.entry(session_id).or_default();
                     if !entry.owner_turn_pending {
                         entry.owner_turn_pending = true;
                         entry.explicit_reply_posted = false;
-                        let mut meta_map = lock(&self.inner.turn_meta);
-                        let meta = meta_map.entry(session_id).or_default();
                         meta.turn_seq = meta.turn_seq.saturating_add(1);
                         meta.active_turn_seq = Some(meta.turn_seq);
+                        changed = true;
+                    }
+                    if entry.rate_limit_pause.take().is_some() {
+                        changed = true;
+                    }
+                    if meta.failed_turn.take().is_some() {
                         changed = true;
                     }
                     if let Some(prompt) = prompt_opt
@@ -2795,7 +2863,11 @@ impl BotRuntime {
             let was_pending = entry.owner_turn_pending;
             let pid_changed = entry.pid != 0;
             entry.pid = 0;
-            if !was_pending {
+            let queued_turns = meta_map
+                .get_mut(&session_id)
+                .map(|m| std::mem::take(&mut m.pending_turns))
+                .unwrap_or_default();
+            if !was_pending && queued_turns.is_empty() {
                 if pid_changed {
                     drop(meta_map);
                     drop(sessions);
@@ -2803,38 +2875,76 @@ impl BotRuntime {
                 }
                 return None;
             }
-            entry.owner_turn_pending = false;
-            entry.explicit_reply_posted = false;
             let bot_id = entry.bot_id.clone();
             let link_id = entry.link_id.clone();
-            let meta = meta_map.entry(session_id).or_default();
-            let completed_seq = meta.active_turn_seq.take();
-            let failed_seq = completed_seq.unwrap_or_else(|| ts.max(1));
-            meta.failed_turn = Some(FailedTurnState {
-                turn_seq: failed_seq,
-                kind: TurnFailureKind::Error,
-                link_id: link_id.clone(),
-                error_text: Some(err_text.clone()),
-            });
-            Some((bot_id, link_id, completed_seq, failed_seq))
+            let (completed_seq, failed_seq) = if was_pending {
+                entry.owner_turn_pending = false;
+                entry.explicit_reply_posted = false;
+                let meta = meta_map.entry(session_id).or_default();
+                let completed_seq = meta.active_turn_seq.take();
+                let failed_seq = completed_seq.unwrap_or_else(|| ts.max(1));
+                meta.failed_turn = Some(FailedTurnState {
+                    turn_seq: failed_seq,
+                    kind: TurnFailureKind::Error,
+                    link_id: link_id.clone(),
+                    error_text: Some(err_text.clone()),
+                });
+                (completed_seq, failed_seq)
+            } else {
+                (None, ts.max(1))
+            };
+            Some((
+                bot_id,
+                link_id,
+                was_pending,
+                completed_seq,
+                failed_seq,
+                queued_turns,
+            ))
         };
-        let (bot_id, link_id, completed_seq, failed_seq) = exited_turn?;
+        let (bot_id, link_id, was_pending, completed_seq, failed_seq, queued_turns) = exited_turn?;
         self.inner.persist_bindings();
         let _ = (registry, store);
-        if let Some(g) = groups {
-            let fail_note = format!("[turn failed: {err_text}]");
-            g.on_bot_turn_finished_seq(&bot_id, session_id, completed_seq, &fail_note, ts)
-                .ok();
+        let fail_note = format!("[turn failed: {err_text}]");
+        if was_pending {
+            if let Some(g) = groups {
+                g.on_bot_turn_finished_seq(&bot_id, session_id, completed_seq, &fail_note, ts)
+                    .ok();
+            }
+            if let Some(mgr) = connectors {
+                mgr.on_turn_failed(
+                    &bot_id,
+                    session_id,
+                    link_id.as_deref(),
+                    failed_seq,
+                    TurnFailureKind::Error,
+                    &err_text,
+                );
+            }
         }
-        if let Some(mgr) = connectors {
-            mgr.on_turn_failed(
-                &bot_id,
-                session_id,
-                link_id.as_deref(),
-                failed_seq,
-                TurnFailureKind::Error,
-                &err_text,
-            );
+        // DAEMON-7: Also fail every queued turn drained off the exited session so queued
+        // group placeholders and external turns never remain stuck in `in_progress: true`.
+        for queued in queued_turns {
+            if let Some(g) = groups {
+                g.on_bot_turn_finished_seq(
+                    &bot_id,
+                    session_id,
+                    Some(queued.turn_seq),
+                    &fail_note,
+                    ts,
+                )
+                .ok();
+            }
+            if let Some(mgr) = connectors {
+                mgr.on_turn_failed(
+                    &bot_id,
+                    session_id,
+                    queued.link_id.as_deref().or(link_id.as_deref()),
+                    queued.turn_seq,
+                    TurnFailureKind::Error,
+                    &err_text,
+                );
+            }
         }
         Some(err_text)
     }
@@ -2902,22 +3012,7 @@ impl BotRuntime {
             .map(|text| strip_echoed_prompt(&text, binding.last_prompt.as_deref()))
             .filter(|text| !text.trim().is_empty() && !is_quiet_reply(text));
 
-        // DAEMON-3: Persist extracted assistant reply to daemon-managed bot chat turn log for
-        // non-VaultAgent runtimes (`cursor`, `grok`, `omp`, `gemini`, `openclaude`).
-        if let Some(ref reply_text) = cleaned_reply
-            && let Ok(Some(bot)) = store.get_bot(&binding.bot_id)
-        {
-            chat_log::record_turn_if_non_vault(
-                self.inner.bots_root.as_deref(),
-                &bot.agent_id,
-                session_id,
-                "assistant",
-                reply_text,
-                ts,
-            );
-        }
-
-        let (turn_still_current, final_reply) = {
+        let (turn_still_current, explicit_posted) = {
             let mut sessions = lock(&self.inner.sessions);
             let mut meta_map = lock(&self.inner.turn_meta);
             let current_seq = meta_map.get(&session_id).and_then(|m| m.active_turn_seq);
@@ -2940,7 +3035,7 @@ impl BotRuntime {
                     meta.active_turn_seq = None;
                     meta.failed_turn = None;
                 }
-                (true, if explicit_posted { None } else { cleaned_reply })
+                (true, explicit_posted)
             } else {
                 // Fence completion state mutation against newer turns started during the
                 // `extract_final_reply` settle sleep, while keeping `chat_offset` monotonic (CORE-09).
@@ -2949,13 +3044,29 @@ impl BotRuntime {
                 {
                     entry.chat_offset = next_offset;
                 }
-                (false, None)
+                (false, false)
             }
         };
         self.inner.persist_bindings();
         if !turn_still_current {
             return;
         }
+
+        // DAEMON-3: Persist extracted assistant reply to daemon-managed bot chat turn log only
+        // after confirming this completion belongs to the current turn (prevents stale duplicates).
+        if let Some(ref reply_text) = cleaned_reply
+            && let Ok(Some(bot)) = store.get_bot(&binding.bot_id)
+        {
+            chat_log::record_turn_if_non_vault(
+                self.inner.bots_root.as_deref(),
+                &bot.agent_id,
+                session_id,
+                "assistant",
+                reply_text,
+                ts,
+            );
+        }
+        let final_reply = if explicit_posted { None } else { cleaned_reply };
 
         if let Some(g) = groups {
             // Always notify GroupCoordinator so empty/quiet/explicit-reply turns clear their
@@ -3307,32 +3418,32 @@ impl BotRuntime {
                     ReadyWaitOutcome, blocking_or_loading_screen, screen_plain_text,
                     wait_for_agent_ready,
                 };
-                let failure_reason: Option<String> = {
-                    let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_thread));
-                    let _serial = lock(&ctrl_thread.delivery_lock);
-                    let outcome = wait_for_agent_ready(
-                        &tap,
-                        canonical_agent.as_deref(),
-                        PREAMBLE_READY_WAIT,
-                    );
-                    if outcome == ReadyWaitOutcome::AuthRequired {
-                        Some(
-                            "auth_required: Antigravity session requires sign-in before accepting prompts"
-                                .to_owned(),
-                        )
-                    } else if outcome == ReadyWaitOutcome::Closed || tap.pulse().closed {
-                        Some("pty closed before resumed session became ready".to_owned())
-                    } else if outcome == ReadyWaitOutcome::TimedOut
-                        && let Some(ref agent) = canonical_agent
-                        && blocking_or_loading_screen(agent, &screen_plain_text(&tap.capture().0))
-                    {
-                        Some(format!(
-                            "{agent} resumed session remained on a blocking/loading screen"
-                        ))
-                    } else {
-                        None
-                    }
+                let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_thread));
+                let _serial = lock(&ctrl_thread.delivery_lock);
+                let outcome = wait_for_agent_ready(
+                    &tap,
+                    canonical_agent.as_deref(),
+                    PREAMBLE_READY_WAIT,
+                );
+                let failure_reason: Option<String> = if outcome == ReadyWaitOutcome::AuthRequired {
+                    Some(
+                        "auth_required: Antigravity session requires sign-in before accepting prompts"
+                            .to_owned(),
+                    )
+                } else if outcome == ReadyWaitOutcome::Closed || tap.pulse().closed {
+                    Some("pty closed before resumed session became ready".to_owned())
+                } else if outcome == ReadyWaitOutcome::TimedOut
+                    && let Some(ref agent) = canonical_agent
+                    && blocking_or_loading_screen(agent, &screen_plain_text(&tap.capture().0))
+                {
+                    Some(format!(
+                        "{agent} resumed session remained on a blocking/loading screen"
+                    ))
+                } else {
+                    None
                 };
+                // DAEMON-2 / DAEMON-9: Record startup failure BEFORE `_serial` and `_ready_guard`
+                // drop so waiters unblocked by `ctrl.mark_ready()` observe `failed_turn` immediately.
                 if let Some(reason) = failure_reason {
                     inner_thread.record_startup_failure(session_id, &reason);
                     tracing::warn!(
@@ -3902,7 +4013,13 @@ impl RuntimeInner {
         }
     }
 
+    #[cfg(test)]
     fn fail_initial_prompt_delivery(&self, bot_id: &BotId, session_id: SessionId, reason: &str) {
+        let completed_seq = self.record_initial_prompt_failure(session_id, reason);
+        self.finish_initial_prompt_failure(bot_id, session_id, completed_seq, reason);
+    }
+
+    fn record_initial_prompt_failure(&self, session_id: SessionId, reason: &str) -> Option<u64> {
         tracing::warn!(
             session = session_id.0,
             reason,
@@ -3929,7 +4046,16 @@ impl RuntimeInner {
             seq
         };
         self.persist_bindings();
+        completed_seq
+    }
 
+    fn finish_initial_prompt_failure(
+        &self,
+        bot_id: &BotId,
+        session_id: SessionId,
+        completed_seq: Option<u64>,
+        reason: &str,
+    ) {
         let (reg, store, groups, connectors) = {
             let cb = lock(&self.callbacks);
             match cb.as_ref() {
@@ -4037,7 +4163,19 @@ impl RuntimeInner {
             }
             match self.deliver_serialized_input(registry, session_id, next.prompt.as_bytes(), true)
             {
-                Ok(()) => return,
+                Ok(()) => {
+                    if let Ok(Some(bot)) = store.get_bot(bot_id) {
+                        chat_log::record_turn_if_non_vault(
+                            self.bots_root.as_deref(),
+                            &bot.agent_id,
+                            session_id,
+                            "user",
+                            &next.prompt,
+                            ts,
+                        );
+                    }
+                    return;
+                }
                 Err(err) => {
                     {
                         let mut sessions = lock(&self.sessions);
@@ -4408,7 +4546,13 @@ struct HookActivityFields {
     hook_event_name: Option<String>,
     #[serde(alias = "toolName")]
     tool_name: Option<String>,
-    #[serde(alias = "userPrompt", alias = "user_prompt", alias = "message")]
+    #[serde(
+        alias = "userPrompt",
+        alias = "user_prompt",
+        alias = "lastUserInput",
+        alias = "last_user_input",
+        alias = "message"
+    )]
     prompt: Option<String>,
     #[serde(default, alias = "isSubagent")]
     is_subagent: bool,
@@ -7149,10 +7293,23 @@ mod tests {
         let reg = Registry::new(None, Some(&dir));
         let rt = BotRuntime::with_root(bots_root.clone());
 
-        // 1. PreInvocation hook (Antigravity) is recognized as a prompt submission while subagents are ignored.
+        // 1. PreInvocation hook (Antigravity) is recognized as a prompt submission (including
+        //    real `lastUserInput` / `last_user_input` fields) while subagents are ignored.
         assert!(matches!(
             extract_prompt_submit(br#"{"hook_event_name":"PreInvocation","prompt":"hi agy"}"#),
             PromptSubmitEvent::Submitted(Some(ref p)) if p == "hi agy"
+        ));
+        assert!(matches!(
+            extract_prompt_submit(
+                br#"{"hook_event_name":"PreInvocation","lastUserInput":"check prod"}"#
+            ),
+            PromptSubmitEvent::Submitted(Some(ref p)) if p == "check prod"
+        ));
+        assert!(matches!(
+            extract_prompt_submit(
+                br#"{"hook_event_name":"PreInvocation","last_user_input":"snake input"}"#
+            ),
+            PromptSubmitEvent::Submitted(Some(ref p)) if p == "snake input"
         ));
         assert!(matches!(
             extract_prompt_submit(
@@ -7161,12 +7318,16 @@ mod tests {
             PromptSubmitEvent::None
         ));
 
-        // 2. Startup failure with `has_prompt == false` records `failed_turn`, exposes `last_error`,
-        //    and causes `deliver_owner_prompt` to refuse with `AuthRequired` instead of dropping input.
+        // 2. Startup failure recorded BEFORE releasing `_serial`/`_ready_guard` prevents a racing
+        //    `deliver_owner_prompt` waiter from bypassing `AuthRequired` and writing into the PTY.
         let sid_fail = SessionId(920);
-        let _term_fail = reg
+        let mut term_fail = reg
             .insert_dummy_session_for_test(sid_fail, dir.clone())
             .unwrap();
+        term_fail
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .ok();
+        let unready_fail_ctrl = SessionTurnControl::new(false);
         {
             lock(&rt.inner.sessions).insert(
                 sid_fail,
@@ -7187,11 +7348,33 @@ mod tests {
                     rate_limit_pause: None,
                 },
             );
-            lock(&rt.inner.turn_controls).insert(sid_fail, SessionTurnControl::new(true));
+            lock(&rt.inner.turn_controls).insert(sid_fail, Arc::clone(&unready_fail_ctrl));
         }
-        rt.inner.record_startup_failure(
-            sid_fail,
-            "auth_required: Antigravity session requires sign-in",
+        let inner_bg = Arc::clone(&rt.inner);
+        let ctrl_bg = Arc::clone(&unready_fail_ctrl);
+        let fail_thread = std::thread::spawn(move || {
+            let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_bg));
+            let _serial = lock(&ctrl_bg.delivery_lock);
+            std::thread::sleep(Duration::from_millis(40));
+            inner_bg.record_startup_failure(
+                sid_fail,
+                "auth_required: Antigravity session requires sign-in",
+            );
+        });
+        let err = rt
+            .deliver_owner_prompt(&reg, &store, &bot.id, sid_fail, "hello?")
+            .unwrap_err();
+        fail_thread.join().unwrap();
+        assert!(
+            err.refusal()
+                .is_some_and(|r| { r.code == krill_proto::bots::BotRefusalCode::AuthRequired }),
+            "racing deliver_owner_prompt must see AuthRequired refusal, got {err:?}"
+        );
+        let mut leaked = [0u8; 64];
+        let read_res = std::io::Read::read(&mut term_fail, &mut leaked);
+        assert!(
+            matches!(read_res, Err(_) | Ok(0)),
+            "no prompt bytes may be written to an AuthRequired PTY: {read_res:?}"
         );
         let summary = rt
             .list_sessions(&reg, Some(&bot.id))
@@ -7205,13 +7388,33 @@ mod tests {
                 .is_some_and(|e| e.contains("auth_required")),
             "startup failure must appear in BotSessionSummary.last_error: {summary:?}"
         );
-        let err = rt
-            .deliver_owner_prompt(&reg, &store, &bot.id, sid_fail, "hello?")
-            .unwrap_err();
-        assert!(
-            err.refusal()
-                .is_some_and(|r| { r.code == krill_proto::bots::BotRefusalCode::AuthRequired }),
-            "auth_required startup failure must surface AuthRequired refusal, got {err:?}"
+        // Recovery via interactive prompt submit hook clears stale `failed_turn`/`last_error`.
+        rt.on_hook_event_with_groups(
+            &reg,
+            &store,
+            None,
+            None,
+            sid_fail,
+            &HookEvent {
+                id: krill_proto::hook::EventId {
+                    pid: 1,
+                    unix_ns: 1_000,
+                },
+                agent: "agy".to_owned(),
+                ppid: 1,
+                input: krill_proto::hook::Input::Complete,
+                payload: br#"{"hook_event_name":"PreInvocation","lastUserInput":"recovered"}"#
+                    .to_vec(),
+            },
+        );
+        let summary_recovered = rt
+            .list_sessions(&reg, Some(&bot.id))
+            .into_iter()
+            .find(|s| s.session_id == sid_fail)
+            .expect("recovered summary");
+        assert_eq!(
+            summary_recovered.last_error, None,
+            "interactive recovery prompt hook must clear stale last_error"
         );
 
         // 3. Serialized delivery awaits `preamble_gate`, marks `owner_turn_pending`/`last_prompt`,
@@ -7530,20 +7733,75 @@ mod tests {
             .expect("hookless assistant reply logged");
         assert!(logged.contains("Final hookless answer"), "{logged}");
 
-        // 2. DAEMON-7: agent exit mid-turn clears `owner_turn_pending` and exposes error.
+        // 2. DAEMON-7: agent exit mid-turn clears `owner_turn_pending`, exposes error, AND drains
+        //    queued `pending_turns` so queued group placeholders do not stay `in_progress: true`.
+        let groups = GroupCoordinator::new(bots_root.clone());
+        let group = store
+            .create_group("Exit Watch", vec![bot.id.clone()], String::new(), 2_100)
+            .unwrap();
+        let thread = groups.new_thread(&store, &group.id, None, 2_101).unwrap();
+        groups
+            .record_turn_started_seq(
+                &group.id,
+                &thread.thread_id,
+                &bot,
+                sid_hookless,
+                Some(2),
+                2_110,
+            )
+            .unwrap();
+        groups
+            .record_turn_started_seq(
+                &group.id,
+                &thread.thread_id,
+                &bot,
+                sid_hookless,
+                Some(3),
+                2_120,
+            )
+            .unwrap();
         {
             lock(&rt.inner.sessions)
                 .get_mut(&sid_hookless)
                 .unwrap()
                 .owner_turn_pending = true;
-            lock(&rt.inner.turn_meta)
-                .get_mut(&sid_hookless)
-                .unwrap()
-                .active_turn_seq = Some(2);
+            let mut meta_map = lock(&rt.inner.turn_meta);
+            let meta = meta_map.get_mut(&sid_hookless).unwrap();
+            meta.turn_seq = 3;
+            meta.active_turn_seq = Some(2);
+            meta.pending_turns.push_back(QueuedBotTurn {
+                prompt: "queued follow-up".to_owned(),
+                turn_seq: 3,
+                link_id: None,
+            });
         }
-        let exit_err = rt.on_session_exited(&reg, &store, None, None, sid_hookless, Some(137));
+        let exit_err =
+            rt.on_session_exited(&reg, &store, None, Some(&groups), sid_hookless, Some(137));
         assert!(exit_err.is_some());
         assert!(!rt.turn_running(sid_hookless));
+        assert!(
+            lock(&rt.inner.turn_meta)
+                .get(&sid_hookless)
+                .is_none_or(|m| m.pending_turns.is_empty()),
+            "on_session_exited must drain queued pending_turns"
+        );
+        let room = groups
+            .read_group_room(&store, &group.id, Some(&thread.thread_id), None, None)
+            .unwrap();
+        assert!(
+            room.messages.iter().all(|m| !m.in_progress),
+            "both active and queued group placeholders must exit in_progress on agent exit: {:?}",
+            room.messages
+        );
+        assert_eq!(
+            room.messages
+                .iter()
+                .filter(|m| m.body.contains("turn failed") && m.body.contains("137"))
+                .count(),
+            2,
+            "both active and queued group turns must receive failure notes: {:?}",
+            room.messages
+        );
         let row_after_exit = rt
             .list_sessions(&reg, Some(&bot.id))
             .into_iter()

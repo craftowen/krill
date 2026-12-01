@@ -1125,9 +1125,11 @@ impl Control {
 
     /// Records an unambiguous CWD/recency-discovered conversation `(session_id, transcript_path)`
     /// for hookless runtimes (`opencode`, `pi`, hookless `codex`, `DAEMON-4`) ONLY while the
-    /// session has no existing `session_id`, tagging it as a non-authoritative fallback binding
+    /// session has no authoritative `session_id`, tagging it as a non-authoritative fallback binding
     /// so `claimed_transcripts`, chat re-entry, and `Registry::resume` work reliably while
     /// account-switch retirement still requires authoritative hook/process-handle proof.
+    /// When `session` already has a fallback binding for `session_id`, fills or upgrades
+    /// `transcript_path` WITHOUT clearing the `.fallback.json` marker (no self-promotion).
     pub fn bind_fallback_session(
         &self,
         session: SessionId,
@@ -1145,16 +1147,32 @@ impl Control {
         let Ok(Some(mut stored)) = self.read_stored(session) else {
             return;
         };
-        if stored.session_id.is_some() {
+        let was_fallback = self
+            .read_fallback_sid_locked(session)
+            .is_some_and(|fb| stored.session_id.as_deref() == Some(fb.as_str()));
+        let mut changed = false;
+        if stored.session_id.is_none() {
+            stored.session_id = Some(session_id.to_owned());
+            changed = true;
+        } else if !was_fallback || stored.session_id.as_deref() != Some(session_id) {
             return;
         }
-        stored.session_id = Some(session_id.to_owned());
         if let Some(tp) = transcript_path
             .and_then(Path::to_str)
             .map(str::trim)
             .filter(|p| valid_transcript_path(p))
         {
-            stored.transcript_path = Some(tp.to_owned());
+            let should_upgrade_db_path = stored
+                .transcript_path
+                .as_deref()
+                .is_some_and(|old| should_upgrade_agy_transcript_path(old, tp));
+            if stored.transcript_path.is_none() || should_upgrade_db_path {
+                stored.transcript_path = Some(tp.to_owned());
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
         }
         self.write_fallback_sid_locked(session, Some(session_id));
         self.write_stored_preserving_launched_at(session, &mut stored)
