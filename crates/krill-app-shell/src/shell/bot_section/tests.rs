@@ -3797,8 +3797,11 @@ fn left_sidebar_delete_chat_closes_open_tab_hides_row_and_panel_more_stops_propa
     });
 
     // 4. Right-panel `⋯` button stops propagation and does not click through to open that chat.
+    // Clear the error notice toast from step 2 and advance past its exit timer so its TopRight
+    // slide animation cannot intercept clicks on `bot-panel-tab-chats` under slower CI timing.
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
+            s.notice = None;
             s.open_bot_session_on(&HostId::Local, &krill_id, SessionId(21), cx);
             s.panel_collapsed = false;
             s.layout.panel_collapsed = false;
@@ -3806,6 +3809,13 @@ fn left_sidebar_delete_chat_closes_open_tab_hides_row_and_panel_more_stops_propa
         });
     });
     cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("notice").is_none(),
+        "cleared error notice toast must be dismissed before clicking top-right panel tabs"
+    );
     click(cx, "bot-panel-tab-chats");
     let row_23 = cx
         .debug_bounds("bot-panel-chat-23")
