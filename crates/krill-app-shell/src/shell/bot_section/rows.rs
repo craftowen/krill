@@ -289,14 +289,20 @@ impl Shell {
         let chats: Vec<ChatFacts> = bot
             .sessions
             .iter()
+            .filter(|s| {
+                !self
+                    .bot_ui
+                    .panel
+                    .deleted_chats
+                    .contains(&(host.clone(), s.session_id))
+            })
             .map(|s| {
                 let session = sidebar.session_on(host, s.session_id);
                 let state = session.map(|x| x.status.state);
                 let working = s.working || state == Some(AgentState::Working);
                 let needs_you = matches!(state, Some(AgentState::Waiting | AgentState::Blocked));
-                let home = bot
-                    .home_session()
-                    .is_some_and(|h| h.session_id == s.session_id);
+                let home =
+                    super::live_bot_home_session(bot).is_some_and(|h| h.session_id == s.session_id);
                 ChatFacts {
                     session: s.session_id,
                     home,
@@ -769,7 +775,14 @@ impl Shell {
                     .mr_2()
                     .flex_none()
                     .child(self.bot_avatar(bot, AVATAR, ui::RADIUS_SM, p))
-                    .children(avatar_badge(facts.status, stop_tip, badge_bg, p, cx)),
+                    .children(avatar_badge(
+                        &format!("row-{}-{}", bot.host.as_key(), bot.id.as_str()),
+                        facts.status,
+                        stop_tip,
+                        badge_bg,
+                        p,
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -1799,14 +1812,16 @@ pub(super) const fn bot_fold_mark(
 /// Orca `BotAvatarStatusBadge`: needs-you, paused or a usage-limit stop on the picture's
 /// corner, centred 3 px in from it, on a disc matching the row surface.
 pub(super) fn avatar_badge(
+    scope: &str,
     status: RowStatus,
     stop_tip: Option<String>,
     surface_bg: gpui::Hsla,
     p: &'static ui::Palette,
     cx: &gpui::App,
 ) -> Option<gpui::Stateful<gpui::Div>> {
-    let (id, glyph, tip) = if let Some(tip) = stop_tip {
+    let (id, dbg, glyph, tip) = if let Some(tip) = stop_tip {
         (
+            format!("bot-avatar-badge-limit-{scope}"),
             "bot-avatar-badge-limit",
             ui::icons::svg_box(ui::icons::GAUGE_SVG, ui::ICON_XS, p.warning),
             Some(SharedString::from(tip)),
@@ -1821,11 +1836,17 @@ pub(super) fn avatar_badge(
             }
             RowStatus::Working | RowStatus::Active => return None,
         };
-        ("bot-avatar-badge-status", g, None)
+        (
+            format!("bot-avatar-badge-status-{scope}"),
+            "bot-avatar-badge-status",
+            g,
+            None,
+        )
     };
     Some(
         div()
-            .id(id)
+            .id(SharedString::from(id))
+            .debug_selector(move || dbg.into())
             .absolute()
             .right(px(-2.))
             .bottom(px(-2.))

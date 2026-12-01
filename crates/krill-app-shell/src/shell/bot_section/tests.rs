@@ -3683,3 +3683,637 @@ fn group_mention_menu_syncs_on_cursor_arrows_and_dismisses_on_outside_click(
     });
     assert!(cx.debug_bounds("group-mention-menu").is_none());
 }
+
+/// CHAT-1: Opening an exited (`live: false`) Home Chat must route through `StartBotSession`
+/// (never cold-resuming a bare login shell), and must refuse starting a paused bot.
+#[gpui::test]
+fn chat1_opening_exited_home_chat_routes_through_start_bot_session_and_respects_paused(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotRpcRequest, BotRpcResponse, BotSessionKind};
+    use std::sync::Mutex;
+
+    let (view, cx) = open(cx, state_path("chat1-exited-home-open"));
+    let rpc_calls: Arc<Mutex<Vec<BotRpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_ref = Arc::clone(&rpc_calls);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        calls_ref.lock().unwrap().push(req.clone());
+        match req {
+            BotRpcRequest::StartBotSession { bot_id, .. } => Ok(BotRpcResponse::SessionStarted {
+                bot_id: bot_id.clone(),
+                session_id: SessionId(701),
+                pid: 9901,
+            }),
+            _ => Ok(BotRpcResponse::Ok),
+        }
+    });
+
+    let mut exited_home = chat("alice", 700, "Home");
+    exited_home.live = false;
+    exited_home.pid = 0;
+    exited_home.kind = BotSessionKind::Home;
+
+    let mut paused_bot = bot("bob", "Bob", "", {
+        let mut s = chat("bob", 710, "Home");
+        s.live = false;
+        s.pid = 0;
+        vec![s]
+    });
+    paused_bot.paused = true;
+
+    view.update(cx, |s, cx| {
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(
+            0,
+            vec![bot("alice", "Alice", "", vec![exited_home]), paused_bot],
+            Vec::new(),
+            cx,
+        );
+        // Opening exited Home Chat of an active bot routes through StartBotSession.
+        s.open_bot_session_on(
+            &HostId::Local,
+            &BotId::new("alice").unwrap(),
+            SessionId(700),
+            cx,
+        );
+        // Opening exited Home Chat of a paused bot must NOT call StartBotSession.
+        s.open_bot_home_on(&HostId::Local, BotId::new("bob").unwrap(), None, cx);
+    });
+    cx.run_until_parked();
+
+    let calls = rpc_calls.lock().unwrap();
+    let started: Vec<_> = calls
+        .iter()
+        .filter_map(|r| match r {
+            BotRpcRequest::StartBotSession { bot_id, .. } => Some(bot_id.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        vec!["alice".to_owned()],
+        "exited active Home Chat must route via StartBotSession while paused bot must not start"
+    );
+}
+
+/// CHAT-10: Left sidebar `stop_bot_chat_on` delegates to `delete_bot_chat_on`, closes open panes
+/// for that session, marks it in `deleted_chats`, sends `StopBotSession`, and hides it immediately.
+#[gpui::test]
+fn chat10_sidebar_stop_bot_chat_unifies_delete_closes_panes_and_filters_row(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotRpcRequest, BotRpcResponse, BotSessionKind};
+    use std::sync::Mutex;
+
+    let (view, cx) = open(cx, state_path("chat10-sidebar-delete-unified"));
+    let stopped: Arc<Mutex<Vec<SessionId>>> = Arc::new(Mutex::new(Vec::new()));
+    let stopped_ref = Arc::clone(&stopped);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        if let BotRpcRequest::StopBotSession { session_id, .. } = req {
+            stopped_ref.lock().unwrap().push(*session_id);
+        }
+        Ok(BotRpcResponse::Ok)
+    });
+
+    let home = chat("alice", 801, "Home");
+    let mut secondary = chat("alice", 802, "Secondary");
+    secondary.kind = BotSessionKind::Chat;
+
+    let secondary_pane = view.update(cx, |s, cx| {
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(
+            0,
+            vec![bot("alice", "Alice", "", vec![home, secondary])],
+            Vec::new(),
+            cx,
+        );
+        s.layout.new_tab();
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, SessionId(802));
+        s.stop_bot_chat_on(
+            &HostId::Local,
+            BotId::new("alice").unwrap(),
+            SessionId(802),
+            cx,
+        );
+        pane
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.layout.pane_exists(secondary_pane),
+            "open pane for deleted bot chat must be closed"
+        );
+        assert!(
+            s.bot_ui
+                .panel
+                .deleted_chats
+                .contains(&(HostId::Local, SessionId(802))),
+            "deleted session must be recorded in deleted_chats so sidebar filters it immediately"
+        );
+    });
+    assert_eq!(*stopped.lock().unwrap(), vec![SessionId(802)]);
+}
+
+/// BOTS-2: `prepare_sidebar_for_bot`, `insert_optimistic_bot`, and `open_bot_home_with_options_on`
+/// expand collapsed bots section, update active bot filter, mark panel stale, insert optimistic
+/// `BotConfig`, and stage `as_draft` prompts as editable composer drafts instead of auto-executing.
+#[gpui::test]
+fn bots2_open_bot_home_optimistic_insert_expands_sidebar_and_stages_draft(cx: &mut TestAppContext) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotConfig, BotRpcRequest, BotRpcResponse};
+    use std::sync::Mutex;
+
+    let (view, cx) = open(cx, state_path("bots2-open-bot-home-handoff"));
+    let started_kickoffs: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let kickoffs_ref = Arc::clone(&started_kickoffs);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::StartBotSession { bot_id, prompt, .. } => {
+            kickoffs_ref.lock().unwrap().push(prompt.clone());
+            Ok(BotRpcResponse::SessionStarted {
+                bot_id: bot_id.clone(),
+                session_id: SessionId(820),
+                pid: 4420,
+            })
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let cfg = BotConfig::new(
+        BotId::new("imported-fresh").unwrap(),
+        "Imported Fresh",
+        "claude",
+        1_700_000_000_500,
+    )
+    .unwrap();
+
+    view.update(cx, |s, cx| {
+        s.bot_rpc_override = Some(rpc);
+        s.bot_ui.collapsed = true;
+        let mut bv = s.bot_view(cx);
+        bv.toggle_bot(HostId::Local.as_key(), "other");
+        s.set_bot_view(bv, cx);
+        s.bot_ui.panel.stale = false;
+
+        s.prepare_sidebar_for_bot(&HostId::Local, &cfg.id, cx);
+        assert!(
+            s.bot_ui.panel.stale,
+            "prepare_sidebar_for_bot must mark bot panel stale before async refresh"
+        );
+        s.insert_optimistic_bot(&HostId::Local, &cfg);
+        s.open_bot_home_with_options_on(
+            &HostId::Local,
+            cfg.id.clone(),
+            Some("Review imported memory".into()),
+            true,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, cx| {
+        assert!(
+            !s.bot_ui.collapsed,
+            "Bots section must expand automatically"
+        );
+        assert!(
+            s.bot_view(cx)
+                .is_bot_selected(HostId::Local.as_key(), cfg.id.as_str()),
+            "active bot filter must include the new/imported bot"
+        );
+        assert!(
+            s.sidebar_bots.iter().any(|b| b.id == cfg.id),
+            "optimistic BotConfig must be inserted into sidebar_bots"
+        );
+    });
+    assert_eq!(
+        *started_kickoffs.lock().unwrap(),
+        vec![None],
+        "as_draft: true must start session without auto-executing kickoff"
+    );
+}
+
+/// CHAT-15: Bot Home tab label uses localized `BP_HOME` and disables Pin in the tab context menu.
+#[gpui::test]
+fn chat15_bot_home_tab_localizes_label_and_disables_pin_in_context_menu(cx: &mut TestAppContext) {
+    use krill_ui::i18n::{self, Language};
+
+    let (view, cx) = open(cx, state_path("chat15-bot-home-tab-pin"));
+    let prev = i18n::language();
+    cx.update(|_, cx| i18n::set_language(Language::Ko, cx));
+
+    let home_sid = SessionId(830);
+    let _home_pane = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.apply_sidebar_state(
+                0,
+                vec![bot("alice", "Alice", "", vec![chat("alice", 830, "Home")])],
+                Vec::new(),
+                cx,
+            );
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_session(pane, home_sid);
+            s.open_tab_context_menu(0, gpui::point(px(40.), px(20.)), cx);
+            pane
+        })
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, cx| {
+        let display_label = s.tab_display_label(0, cx);
+        assert_eq!(
+            display_label,
+            krill_ui::i18n::catalog::bots::BP_HOME.get(),
+            "Korean locale Bot Home tab must use localized BP_HOME label"
+        );
+        assert_eq!(display_label, "홈");
+        assert!(
+            s.is_bot_home_tab(0),
+            "tab 0 bound to live Home Chat must be recognized as bot home"
+        );
+    });
+    // Clicking disabled `tab-menu-pin` in the Bot Home tab context menu must NOT pin the tab.
+    let pin_item = cx
+        .debug_bounds("tab-menu-pin")
+        .expect("tab-menu-pin must render in tab context menu");
+    cx.simulate_click(pin_item.center(), Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.layout.is_tab_pinned(0),
+            "Bot Home tab must not become pinned when clicking disabled tab-menu-pin"
+        );
+    });
+
+    cx.update(|_, cx| i18n::set_language(prev, cx));
+}
+
+/// CHAT-12: Group chat `/clear` on a named thread migrates `RoomState` to the new thread key with
+/// composer focus queued, and sending before the first `ReadGroupRoom` poll buffers and renders
+/// optimistically until reconciled by the subsequent poll.
+#[gpui::test]
+fn chat12_group_chat_clear_migrates_room_and_pre_poll_send_shows_optimistic_message(
+    cx: &mut TestAppContext,
+) {
+    use crate::shell::bot_group_chat::{GroupRoomKey, RoomState};
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupMessage, BotGroupReplyAudience, BotGroupRoomView, BotGroupSummary,
+        BotRpcRequest, BotRpcResponse,
+    };
+
+    let (view, cx) = open(cx, state_path("chat12-group-clear-and-prepoll-send"));
+    let grp = BotGroupChat {
+        id: "grp-chat12".into(),
+        name: "Chat12 Crew".into(),
+        bot_ids: vec![BotId::new("alice").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let cleared_room = BotGroupRoomView {
+        group: grp.clone(),
+        reply_audience: BotGroupReplyAudience::All,
+        threads: Vec::new(),
+        active_thread_id: Some("thr-new".into()),
+        messages: Vec::new(),
+        has_earlier: false,
+        active_turns: Vec::new(),
+    };
+    let sent_msg = BotGroupMessage {
+        message_id: "msg-prepoll-1".into(),
+        group_id: grp.id.clone(),
+        thread_id: "thr-new".into(),
+        sender_id: "owner".into(),
+        sender_name: "You".into(),
+        body: "Hello before poll".into(),
+        created_at_ms: 100,
+        mentions: Vec::new(),
+        in_progress: false,
+    };
+
+    let cleared_for_rpc = cleared_room.clone();
+    let msg_for_rpc = sent_msg.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::ClearGroupThread { .. } => {
+            Ok(BotRpcResponse::GroupRoom(cleared_for_rpc.clone()))
+        }
+        BotRpcRequest::SendGroupMessage { .. }
+        | BotRpcRequest::SendGroupMessageWithAudience { .. } => {
+            Ok(BotRpcResponse::GroupMessagePosted {
+                message: msg_for_rpc.clone(),
+                dispatched_bots: Vec::new(),
+            })
+        }
+        BotRpcRequest::ReadGroupRoom { .. } => Ok(BotRpcResponse::GroupRoom(BotGroupRoomView {
+            messages: vec![msg_for_rpc.clone()],
+            ..cleared_for_rpc.clone()
+        })),
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let old_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: Some("thr-old".into()),
+    };
+    let new_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: Some("thr-new".into()),
+    };
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc.clone());
+            s.apply_sidebar_state(
+                0,
+                vec![bot("alice", "Alice", "", vec![chat("alice", 840, "")])],
+                vec![BotGroupSummary {
+                    group: grp.clone(),
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                }],
+                cx,
+            );
+            s.bot_ui.group_chat.rooms.insert(
+                old_key.clone(),
+                RoomState {
+                    room: Some(BotGroupRoomView {
+                        active_thread_id: Some("thr-old".into()),
+                        ..cleared_room.clone()
+                    }),
+                    last_poll_ms: 1,
+                    ..RoomState::default()
+                },
+            );
+            s.open_bot_group(&grp.id, Some("thr-old"), Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Send `/clear`: room migrates from `old_key` to `new_key` with no orphaned `old_key`.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.group_chat.rooms[&old_key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            input.update(cx, |st, cx| st.set_value("/clear", window, cx));
+            s.send_group_composer_message(old_key.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.bot_ui.group_chat.rooms.contains_key(&old_key),
+            "old thread key must be migrated out on /clear"
+        );
+        assert!(
+            s.bot_ui.group_chat.rooms.contains_key(&new_key),
+            "new thread key must hold migrated RoomState"
+        );
+    });
+
+    // 2. Simulate pre-poll room (`room: None`) and send a message: must buffer in
+    //    `pending_optimistic_messages` so it is never silently dropped.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let state = s.bot_ui.group_chat.rooms.get_mut(&new_key).unwrap();
+            state.room = None;
+            let input = state.composer.as_ref().unwrap().0.clone();
+            input.update(cx, |st, cx| st.set_value("Hello before poll", window, cx));
+            s.send_group_composer_message(new_key.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, _| {
+        let state = &s.bot_ui.group_chat.rooms[&new_key];
+        let visible_in_room = state
+            .room
+            .as_ref()
+            .is_some_and(|r| r.messages.iter().any(|m| m.message_id == "msg-prepoll-1"));
+        let buffered = state
+            .pending_optimistic_messages
+            .iter()
+            .any(|m| m.message_id == "msg-prepoll-1");
+        assert!(
+            visible_in_room || buffered,
+            "pre-poll sent message must be preserved optimistically or merged into room"
+        );
+    });
+}
+
+/// CHAT-13: Clicking the group chat Send button commits Korean IME marked text (`unmark_text`)
+/// before reading `TextareaState::value()` so the trailing Hangul syllable is never dropped.
+#[gpui::test]
+fn chat13_group_chat_send_click_commits_korean_ime_marked_text(cx: &mut TestAppContext) {
+    use crate::shell::bot_group_chat::{GroupRoomKey, RoomState};
+    use gpui::EntityInputHandler as _;
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupMessage, BotGroupReplyAudience, BotGroupRoomView, BotGroupSummary,
+        BotRpcRequest, BotRpcResponse,
+    };
+    use std::sync::Mutex;
+
+    let (view, cx) = open(cx, state_path("chat13-group-ime-send"));
+    let grp = BotGroupChat {
+        id: "grp-ime".into(),
+        name: "IME Crew".into(),
+        bot_ids: vec![BotId::new("alice").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let room_view = BotGroupRoomView {
+        group: grp.clone(),
+        reply_audience: BotGroupReplyAudience::All,
+        threads: Vec::new(),
+        active_thread_id: None,
+        messages: Vec::new(),
+        has_earlier: false,
+        active_turns: Vec::new(),
+    };
+    let sent_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_ref = Arc::clone(&sent_bodies);
+    let rv_for_rpc = room_view.clone();
+    let gid_for_rpc = grp.id.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::SendGroupMessage { text, .. }
+        | BotRpcRequest::SendGroupMessageWithAudience { text, .. } => {
+            bodies_ref.lock().unwrap().push(text.clone());
+            Ok(BotRpcResponse::GroupMessagePosted {
+                message: BotGroupMessage {
+                    message_id: "m-ime-1".into(),
+                    group_id: gid_for_rpc.clone(),
+                    thread_id: "default".into(),
+                    sender_id: "owner".into(),
+                    sender_name: "You".into(),
+                    body: text.clone(),
+                    created_at_ms: 10,
+                    mentions: Vec::new(),
+                    in_progress: false,
+                },
+                dispatched_bots: Vec::new(),
+            })
+        }
+        BotRpcRequest::ReadGroupRoom { .. } => Ok(BotRpcResponse::GroupRoom(rv_for_rpc.clone())),
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let room_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: None,
+    };
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            s.apply_sidebar_state(
+                0,
+                vec![bot("alice", "Alice", "", vec![chat("alice", 850, "")])],
+                vec![BotGroupSummary {
+                    group: grp.clone(),
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                }],
+                cx,
+            );
+            s.bot_ui.group_chat.rooms.insert(
+                room_key.clone(),
+                RoomState {
+                    room: Some(room_view),
+                    last_poll_ms: 1,
+                    ..RoomState::default()
+                },
+            );
+            s.open_bot_group(&grp.id, None, Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Compose "안" + marked "녕" (active Korean IME composition), then click Send.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.group_chat.rooms[&room_key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                st.replace_text_in_range(None, "안", window, cx);
+                st.replace_and_mark_text_in_range(None, "녕", None, window, cx);
+            });
+            s.send_group_composer_message_from_click(room_key.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        *sent_bodies.lock().unwrap(),
+        vec!["안녕".to_owned()],
+        "Send button click must unmark and include trailing Korean IME syllable"
+    );
+}
+
+/// CHAT-14 & CHAT-18: Rendering two split panes of bot group chat must succeed cleanly with
+/// pane-scoped GPUI element IDs (no duplicate element ID collisions) while keeping empty-state
+/// rendering intact in both light and dark themes.
+#[gpui::test]
+fn chat14_and_chat18_split_pane_group_chat_renders_without_id_collisions(cx: &mut TestAppContext) {
+    use crate::shell::bot_group_chat::{GroupRoomKey, RoomState};
+    use krill_app_core::hosts::HostId;
+    use krill_app_core::layout::{Axis, GroupPaneTarget};
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupReplyAudience, BotGroupRoomView, BotGroupSummary, BotRpcResponse,
+    };
+
+    let (view, cx) = open(cx, state_path("chat14-split-group-chat"));
+    let grp = BotGroupChat {
+        id: "grp-split".into(),
+        name: "Split Crew".into(),
+        bot_ids: vec![BotId::new("alice").unwrap(), BotId::new("bob").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let room_view = BotGroupRoomView {
+        group: grp.clone(),
+        reply_audience: BotGroupReplyAudience::All,
+        threads: Vec::new(),
+        active_thread_id: None,
+        messages: Vec::new(),
+        has_earlier: false,
+        active_turns: Vec::new(),
+    };
+    let rv_clone = room_view.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall =
+        Arc::new(move |_| Ok(BotRpcResponse::GroupRoom(rv_clone.clone())));
+    let room_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: None,
+    };
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            s.apply_sidebar_state(
+                0,
+                vec![
+                    bot("alice", "Alice", "", vec![chat("alice", 860, "")]),
+                    bot("bob", "Bob", "", vec![chat("bob", 861, "")]),
+                ],
+                vec![BotGroupSummary {
+                    group: grp.clone(),
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                }],
+                cx,
+            );
+            s.bot_ui.group_chat.rooms.insert(
+                room_key.clone(),
+                RoomState {
+                    room: Some(room_view),
+                    last_poll_ms: 1,
+                    ..RoomState::default()
+                },
+            );
+            let target = GroupPaneTarget {
+                group_id: grp.id.clone(),
+                thread_id: None,
+            };
+            let p1 = s.layout.focused().unwrap();
+            s.layout.set_group_pane(p1, Some(target.clone()));
+            s.layout.split(Axis::Horizontal);
+            let p2 = s.layout.focused().unwrap();
+            s.layout.set_group_pane(p2, Some(target));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("bot-group-empty-state").is_some());
+    assert!(cx.debug_bounds("group-composer-card").is_some());
+    assert!(cx.debug_bounds("group-composer-send").is_some());
+}

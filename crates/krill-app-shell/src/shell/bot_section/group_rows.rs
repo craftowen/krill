@@ -203,7 +203,16 @@ impl Shell {
         };
         let faces = group_faces::render_group_faces(&face_members, AVATAR, surface_bg, p);
         let badge = (facts.status == RowStatus::Permission)
-            .then(|| avatar_badge(facts.status, None, surface_bg, p, cx))
+            .then(|| {
+                avatar_badge(
+                    &format!("group-{}-{gid}", host.as_key()),
+                    facts.status,
+                    None,
+                    surface_bg,
+                    p,
+                    cx,
+                )
+            })
             .flatten();
         let trailing_working = (!facts.all_paused && facts.status == RowStatus::Working)
             .then(|| self.render_row_working_mark(&host, &format!("group-{gid}"), cx));

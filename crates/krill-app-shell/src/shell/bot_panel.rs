@@ -156,9 +156,7 @@ pub(super) struct HomeChrome {
 /// How a bot chat is named: Home Chat for the Home Chat (krilld lists it first), else its own
 /// label (krilld's default label is just the bot's name), else its thread, else Orca's "New chat".
 pub(super) fn chat_title(bot: &SidebarBot, s: &BotSessionSummary) -> SharedString {
-    if bot
-        .home_session()
-        .is_some_and(|h| h.session_id == s.session_id)
+    if super::bot_section::live_bot_home_session(bot).is_some_and(|h| h.session_id == s.session_id)
     {
         return hm::CHAT_HOME_TITLE.get().into();
     }
@@ -1194,8 +1192,7 @@ impl Shell {
         let active = focused == Some((&bot.host, s.session_id));
         let session = s.session_id;
         let live = s.live;
-        let home = bot
-            .home_session()
+        let home = super::bot_section::live_bot_home_session(bot)
             .is_some_and(|h| h.session_id == s.session_id);
         let id = SharedString::from(format!("bot-panel-chat-{}", s.session_id.0));
         let group: SharedString = format!("bot-chat-{}", s.session_id.0).into();
@@ -1502,9 +1499,13 @@ impl Shell {
                                             .group_hover(group.clone(), gpui::Styled::visible)
                                             .child(
                                                 Button::new(SharedString::from(format!(
-                                                    "bot-chat-more-{}",
+                                                    "bp-bot-chat-more-{}-{}",
+                                                    bot.host.as_key(),
                                                     session.0
                                                 )))
+                                                .debug_selector(move || {
+                                                    format!("bp-bot-chat-more-{}", session.0)
+                                                })
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(IconName::Ellipsis)
@@ -1786,8 +1787,7 @@ impl Shell {
         }
         for s in visible_sessions {
             let title = chat_title(bot, s);
-            let is_home = bot
-                .home_session()
+            let is_home = super::bot_section::live_bot_home_session(bot)
                 .is_some_and(|h| h.session_id == s.session_id);
             let session = s.session_id;
             let state = self
@@ -2087,7 +2087,7 @@ impl Shell {
     }
 
     /// Orca `#47339`: closes any open tabs for the chat and stops/removes the bot session.
-    fn delete_bot_chat_on(
+    pub(super) fn delete_bot_chat_on(
         &mut self,
         host: &HostId,
         bot_id: BotId,

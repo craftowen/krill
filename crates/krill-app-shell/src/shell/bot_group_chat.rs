@@ -153,6 +153,9 @@ pub(super) struct RoomState {
     pub last_tail_message_id: Option<String>,
     pub last_tail_sig: Option<(String, usize, usize)>,
     pub initial_scrolled: std::cell::Cell<bool>,
+    /// Optimistically posted owner messages buffered if sent before initial `ReadGroupRoom`
+    /// returns (`CHAT-12`).
+    pub pending_optimistic_messages: Vec<krill_proto::bots::BotGroupMessage>,
 }
 
 fn is_group_timeline_near_bottom(scroll: &ScrollHandle) -> bool {
@@ -1241,7 +1244,18 @@ impl Shell {
                     Ok(BotRpcResponse::GroupRoom(view)) => {
                         state.reply_audience = view.reply_audience.clone();
                         state.error = None;
-                        let merged = merge_polled_room(state.room.as_ref(), view);
+                        let mut merged = merge_polled_room(state.room.as_ref(), view);
+                        // CHAT-12: Retain any optimistic messages posted before the initial poll
+                        // until the daemon snapshot includes them.
+                        state.pending_optimistic_messages.retain(|pending| {
+                            !merged
+                                .messages
+                                .iter()
+                                .any(|m| m.message_id == pending.message_id)
+                        });
+                        for pending in &state.pending_optimistic_messages {
+                            merged.messages.push(pending.clone());
+                        }
                         state.room = Some(merged);
                         applied_snapshot = true;
                     }
@@ -1258,7 +1272,16 @@ impl Shell {
                             has_earlier: false,
                             active_turns: Vec::new(),
                         };
-                        let merged = merge_polled_room(state.room.as_ref(), fallback);
+                        let mut merged = merge_polled_room(state.room.as_ref(), fallback);
+                        state.pending_optimistic_messages.retain(|pending| {
+                            !merged
+                                .messages
+                                .iter()
+                                .any(|m| m.message_id == pending.message_id)
+                        });
+                        for pending in &state.pending_optimistic_messages {
+                            merged.messages.push(pending.clone());
+                        }
                         state.room = Some(merged);
                         applied_snapshot = true;
                     }
@@ -1736,9 +1759,50 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_group_composer_message_with_ime(key, false, window, cx);
+    }
+
+    pub(super) fn send_group_composer_message_from_click(
+        &mut self,
+        key: GroupRoomKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_group_composer_message_with_ime(key, true, window, cx);
+    }
+
+    fn send_group_composer_message_with_ime(
+        &mut self,
+        key: GroupRoomKey,
+        unmark_ime: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(rpc) = self.bot_rpc_on(&key.host) else {
             return;
         };
+        let input = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(&key)
+            .and_then(|s| s.composer.as_ref().map(|(c, _)| c.clone()));
+        // CHAT-13: Clicking Send commits active Korean IME composition before reading the
+        // textarea value (matching 1:1 chat `CHAT-16`), and reads directly from `TextareaState`.
+        if let Some(ref inp) = input {
+            if unmark_ime {
+                inp.update(cx, |s, cx| {
+                    gpui::EntityInputHandler::unmark_text(s, window, cx);
+                });
+            }
+            if Self::chat_input_is_composing(inp, window, cx) {
+                return;
+            }
+            let live_val = inp.read(cx).value().to_string();
+            if let Some(state) = self.bot_ui.group_chat.rooms.get_mut(&key) {
+                state.draft = live_val;
+            }
+        }
         let Some(state) = self.bot_ui.group_chat.rooms.get_mut(&key) else {
             return;
         };
@@ -1747,7 +1811,6 @@ impl Shell {
             return;
         }
         let audience = state.reply_audience.clone();
-        let input = state.composer.as_ref().map(|(c, _)| c.clone());
         let sent_draft = state.draft.clone();
         state.sending = true;
         state.action_error = None;
@@ -1786,6 +1849,7 @@ impl Shell {
                                 new_thread_id.clone_from(&view.active_thread_id);
                                 room_state.reply_audience = view.reply_audience.clone();
                                 room_state.room = Some(view);
+                                room_state.pending_optimistic_messages.clear();
                                 room_state.expanded_turns.clear();
                                 room_state.member_items.clear();
                                 room_state.approval_in_flight.clear();
@@ -1839,11 +1903,23 @@ impl Shell {
                                 }
                             }
                         });
-                        GroupRoomKey {
+                        let migrated_key = GroupRoomKey {
                             host: key.host.clone(),
                             group_id: key.group_id.clone(),
                             thread_id: Some(fresh_tid.clone()),
+                        };
+                        // CHAT-12: Migrate `RoomState` (including returned `GroupRoom(view)`) to
+                        // `migrated_key` instead of leaving it orphaned under the old thread key,
+                        // and re-create/focus the composer subscription bound to the new key.
+                        if let Some(mut moved) = this.bot_ui.group_chat.rooms.remove(&key) {
+                            moved.composer = None;
+                            moved.focus_composer = ComposerFocus::Focus;
+                            this.bot_ui
+                                .group_chat
+                                .rooms
+                                .insert(migrated_key.clone(), moved);
                         }
+                        migrated_key
                     } else {
                         key.clone()
                     };
@@ -1908,6 +1984,18 @@ impl Shell {
                                 room_state.last_tail_message_id = Some(posted_id);
                                 room_state.initial_scrolled.set(true);
                                 room_state.scroll.scroll_to_bottom();
+                            } else {
+                                // CHAT-12: Buffer the posted message until initial `ReadGroupRoom`
+                                // finishes so the message renders immediately and never disappears.
+                                if !room_state
+                                    .pending_optimistic_messages
+                                    .iter()
+                                    .any(|m| m.message_id == message.message_id)
+                                {
+                                    room_state.pending_optimistic_messages.push(message);
+                                }
+                                room_state.follow_paused = false;
+                                room_state.load_earlier_scroll.cancel();
                             }
                         }
                         Ok(_) => {
@@ -2324,6 +2412,7 @@ impl Shell {
         let prompts = self.collect_member_prompts(&key, &members, cx);
 
         let header = self.render_group_room_subheader(
+            pane,
             &key,
             group.as_ref(),
             room_snapshot.as_ref(),
@@ -2333,6 +2422,7 @@ impl Shell {
             cx,
         );
         let body = self.render_group_timeline(
+            pane,
             &key,
             group.as_ref(),
             room_snapshot.as_ref(),
@@ -2343,7 +2433,7 @@ impl Shell {
             p,
             cx,
         );
-        let approval_dock = self.render_group_approval_dock(&key, &prompts, p, cx);
+        let approval_dock = self.render_group_approval_dock(pane, &key, &prompts, p, cx);
         let composer = self.render_group_composer(
             pane,
             &key,
@@ -2375,8 +2465,9 @@ impl Shell {
             })
         });
 
+        let pid = pane.get();
         div()
-            .id(SharedString::from(format!("bot-group-page-{}", pane.get())))
+            .id(SharedString::from(format!("bot-group-page-{pid}")))
             .debug_selector(|| "bot-group-page".into())
             .size_full()
             .min_w_0()
@@ -2389,7 +2480,9 @@ impl Shell {
             .child(header)
             .children(offline_remote_host.map(|(remote_id, host_label)| {
                 div()
-                    .id("group-remote-offline-banner")
+                    .id(SharedString::from(format!(
+                        "group-remote-offline-banner-{pid}"
+                    )))
                     .debug_selector(|| "group-remote-offline-banner".into())
                     .mx_4()
                     .mt_2()
@@ -2410,7 +2503,7 @@ impl Shell {
                         krill_app_core::i18n::catalog::sidebar::HOST_DISCONNECTED.get()
                     )))
                     .child(
-                        Button::new("group-remote-reconnect")
+                        Button::new(SharedString::from(format!("group-remote-reconnect-{pid}")))
                             .debug_selector(|| "group-remote-reconnect".into())
                             .ghost()
                             .xsmall()
@@ -2440,19 +2533,23 @@ impl Shell {
                     .child(div().flex_1().min_w_0().child(err))
                     .when(dismissible_action_error, |d| {
                         d.child(
-                            Button::new("group-action-error-dismiss")
-                                .debug_selector(|| "group-action-error-dismiss".into())
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            Button::new(SharedString::from(format!(
+                                "group-action-error-dismiss-{pid}"
+                            )))
+                            .debug_selector(|| "group-action-error-dismiss".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     if let Some(room) =
                                         this.bot_ui.group_chat.rooms.get_mut(&dismiss_key)
                                     {
                                         room.action_error = None;
                                     }
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                     })
             }))
@@ -2465,6 +2562,7 @@ impl Shell {
     #[expect(clippy::too_many_arguments, reason = "subheader chrome inputs")]
     fn render_group_room_subheader(
         &self,
+        pane: PaneId,
         key: &GroupRoomKey,
         group: Option<&krill_proto::bots::BotGroupChat>,
         room: Option<&BotGroupRoomView>,
@@ -2473,6 +2571,7 @@ impl Shell {
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let pid = pane.get();
         let title = group.map_or_else(|| key.group_id.clone(), |g| g.name.clone());
         let member_ids: Vec<BotId> = group.map_or_else(Vec::new, |g| g.bot_ids.clone());
         let host_bots: Vec<SidebarBot> = self
@@ -2511,14 +2610,17 @@ impl Shell {
                 let gid = key.group_id.clone();
                 let tid = thr.thread_id.clone();
                 thread_strip = thread_strip.child(
-                    Button::new(SharedString::from(format!("grp-thr-{}", thr.thread_id)))
-                        .ghost()
-                        .xsmall()
-                        .toggled(selected)
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_bot_group_on(&open_host, &gid, Some(&tid), Some(window), cx);
-                        })),
+                    Button::new(SharedString::from(format!(
+                        "grp-thr-{pid}-{}",
+                        thr.thread_id
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .toggled(selected)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_bot_group_on(&open_host, &gid, Some(&tid), Some(window), cx);
+                    })),
                 );
             }
         }
@@ -2583,7 +2685,7 @@ impl Shell {
                     .items_center()
                     .gap_1()
                     .child(
-                        Button::new("group-page-new-thread")
+                        Button::new(SharedString::from(format!("group-page-new-thread-{pid}")))
                             .debug_selector(|| "group-page-new-thread".into())
                             .ghost()
                             .xsmall()
@@ -2604,13 +2706,16 @@ impl Shell {
                     .when_some(group_clone, |d, g| {
                         let host_manage = host_manage.clone();
                         d.child(
-                            Button::new("group-page-manage-members")
-                                .debug_selector(|| "group-page-manage-members".into())
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Settings)
-                                .tooltip(text::GRP_MANAGE_MEMBERS.get())
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            Button::new(SharedString::from(format!(
+                                "group-page-manage-members-{pid}"
+                            )))
+                            .debug_selector(|| "group-page-manage-members".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Settings)
+                            .tooltip(text::GRP_MANAGE_MEMBERS.get())
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     this.open_manage_group_dialog_on(
                                         &host_manage,
                                         g.clone(),
@@ -2618,7 +2723,8 @@ impl Shell {
                                         window,
                                         cx,
                                     );
-                                })),
+                                },
+                            )),
                         )
                     }),
             )
@@ -2627,6 +2733,7 @@ impl Shell {
     #[expect(clippy::too_many_arguments, reason = "group timeline render")]
     fn render_group_timeline(
         &mut self,
+        pane: PaneId,
         key: &GroupRoomKey,
         group: Option<&krill_proto::bots::BotGroupChat>,
         room: Option<&BotGroupRoomView>,
@@ -2637,7 +2744,18 @@ impl Shell {
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let messages = room.map_or(&[][..], |r| r.messages.as_slice());
+        let pid = pane.get();
+        let buffered = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(key)
+            .map(|r| r.pending_optimistic_messages.clone())
+            .unwrap_or_default();
+        let messages: Vec<krill_proto::bots::BotGroupMessage> = match room {
+            Some(r) => r.messages.clone(),
+            None => buffered,
+        };
         let has_earlier = room.is_some_and(|r| r.has_earlier);
 
         if messages.is_empty() {
@@ -2654,10 +2772,11 @@ impl Shell {
                     .get(&(key.host.clone(), id.clone()))
                     .and_then(|(_, img)| img.clone())
             });
-            let cluster = group_faces::render_group_faces(&face_members, 72., p.background, p);
+            // CHAT-18: Cutout matches the empty-state canvas (`p.chat_canvas()`), not `p.background`.
+            let cluster = group_faces::render_group_faces(&face_members, 72., p.chat_canvas(), p);
             let title = group.map_or_else(|| key.group_id.clone(), |g| g.name.clone());
             return div()
-                .id("bot-group-empty-state")
+                .id(SharedString::from(format!("bot-group-empty-state-{pid}")))
                 .debug_selector(|| "bot-group-empty-state".into())
                 .flex_1()
                 .min_h_0()
@@ -2697,7 +2816,7 @@ impl Shell {
             let load_key = key.clone();
             list = list.child(
                 div().w_full().flex().justify_center().child(
-                    Button::new("group-load-earlier")
+                    Button::new(SharedString::from(format!("group-load-earlier-{pid}")))
                         .debug_selector(|| "group-load-earlier".into())
                         .ghost()
                         .xsmall()
@@ -2723,7 +2842,7 @@ impl Shell {
             .map(|r| &r.member_items);
 
         let mut last_bot_sender: Option<(String, &[BotId])> = None;
-        for msg in messages {
+        for msg in &messages {
             if msg.sender_id == "owner" || msg.sender_id == "user" {
                 last_bot_sender = None;
                 list = list.child(Self::render_owner_message(msg, now, p));
@@ -2804,7 +2923,7 @@ impl Shell {
         let wheel_key = key.clone();
         let dismiss_key = key.clone();
         let mut scroller = div()
-            .id("bot-group-timeline")
+            .id(SharedString::from(format!("bot-group-timeline-{pid}")))
             .debug_selector(|| "bot-group-timeline".into())
             .flex_1()
             .min_h_0()
@@ -3208,6 +3327,7 @@ impl Shell {
 
     fn render_group_approval_dock(
         &self,
+        pane: PaneId,
         key: &GroupRoomKey,
         prompts: &[MemberPromptState],
         p: &ui::Palette,
@@ -3216,6 +3336,7 @@ impl Shell {
         if prompts.is_empty() {
             return None;
         }
+        let pid = pane.get();
         let selected_id = self
             .bot_ui
             .group_chat
@@ -3252,41 +3373,40 @@ impl Shell {
                         let active_id = active_id.clone();
                         let this = cx.weak_entity();
                         d.child(
-                            Button::new("grp-approval-member-pick")
-                                .debug_selector(|| "grp-approval-member-pick".into())
-                                .ghost()
-                                .xsmall()
-                                .label(title.clone())
-                                .icon(IconName::ChevronDown)
-                                .dropdown_menu(move |mut menu, _, _| {
-                                    for item in &list {
-                                        let pick_id = item.bot.id.clone();
-                                        let label = text::GRP_NEEDS_YOU_TITLE
-                                            .format(&[("name", &item.bot.name)]);
-                                        let key_p = key_pick.clone();
-                                        let this = this.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(label)
-                                                .checked(item.bot.id == active_id)
-                                                .on_click(move |_, _, cx| {
-                                                    this.update(cx, |s, cx| {
-                                                        if let Some(r) = s
-                                                            .bot_ui
-                                                            .group_chat
-                                                            .rooms
-                                                            .get_mut(&key_p)
-                                                        {
-                                                            r.selected_approval_bot =
-                                                                Some(pick_id.clone());
-                                                        }
-                                                        cx.notify();
-                                                    })
-                                                    .ok();
-                                                }),
-                                        );
-                                    }
-                                    menu
-                                }),
+                            Button::new(SharedString::from(format!(
+                                "grp-approval-member-pick-{pid}"
+                            )))
+                            .debug_selector(|| "grp-approval-member-pick".into())
+                            .ghost()
+                            .xsmall()
+                            .label(title.clone())
+                            .icon(IconName::ChevronDown)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for item in &list {
+                                    let pick_id = item.bot.id.clone();
+                                    let label = text::GRP_NEEDS_YOU_TITLE
+                                        .format(&[("name", &item.bot.name)]);
+                                    let key_p = key_pick.clone();
+                                    let this = this.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label)
+                                            .checked(item.bot.id == active_id)
+                                            .on_click(move |_, _, cx| {
+                                                this.update(cx, |s, cx| {
+                                                    if let Some(r) =
+                                                        s.bot_ui.group_chat.rooms.get_mut(&key_p)
+                                                    {
+                                                        r.selected_approval_bot =
+                                                            Some(pick_id.clone());
+                                                    }
+                                                    cx.notify();
+                                                })
+                                                .ok();
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
                         )
                     })
                     .when(prompts.len() <= 1, |d| {
@@ -3301,7 +3421,8 @@ impl Shell {
             )
             .child({
                 let open_host = key.host.clone();
-                Button::new("grp-approval-open-chat")
+                Button::new(SharedString::from(format!("grp-approval-open-chat-{pid}")))
+                    .debug_selector(|| "grp-approval-open-chat".into())
                     .ghost()
                     .xsmall()
                     .label(text::OPEN_URL_BTN.get())
@@ -3337,7 +3458,8 @@ impl Shell {
                     let opt_label = opt.label.clone();
                     let label = format!("{}. {}", idx + 1, opt.label);
                     opts = opts.child(
-                        Button::new(SharedString::from(format!("grp-dock-opt-{idx}")))
+                        Button::new(SharedString::from(format!("grp-dock-opt-{pid}-{idx}")))
+                            .debug_selector(move || format!("grp-dock-opt-{idx}"))
                             .ghost()
                             .xsmall()
                             .disabled(submitting)
@@ -3402,7 +3524,7 @@ impl Shell {
                         )
                         .child({
                             let open_host = key.host.clone();
-                            Button::new("grp-dock-open-chat")
+                            Button::new(SharedString::from(format!("grp-dock-open-chat-{pid}")))
                                 .debug_selector(|| "grp-dock-open-chat".into())
                                 .primary()
                                 .xsmall()
@@ -3443,7 +3565,7 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("grp-dock-approve")
+                                Button::new(SharedString::from(format!("grp-dock-approve-{pid}")))
                                     .debug_selector(|| "grp-dock-approve".into())
                                     .primary()
                                     .xsmall()
@@ -3464,7 +3586,7 @@ impl Shell {
                                     })),
                             )
                             .child(
-                                Button::new("grp-dock-deny")
+                                Button::new(SharedString::from(format!("grp-dock-deny-{pid}")))
                                     .debug_selector(|| "grp-dock-deny".into())
                                     .ghost()
                                     .xsmall()
@@ -3507,7 +3629,7 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("grp-dock-approve")
+                                Button::new(SharedString::from(format!("grp-dock-approve-{pid}")))
                                     .debug_selector(|| "grp-dock-approve".into())
                                     .primary()
                                     .xsmall()
@@ -3528,7 +3650,7 @@ impl Shell {
                                     })),
                             )
                             .child(
-                                Button::new("grp-dock-deny")
+                                Button::new(SharedString::from(format!("grp-dock-deny-{pid}")))
                                     .debug_selector(|| "grp-dock-deny".into())
                                     .ghost()
                                     .xsmall()
@@ -3559,7 +3681,7 @@ impl Shell {
         Some(
             div().w_full().px_4().pb_1().flex_none().child(
                 div()
-                    .id("bot-group-approval-dock")
+                    .id(SharedString::from(format!("bot-group-approval-dock-{pid}")))
                     .debug_selector(|| "bot-group-approval-dock".into())
                     .w_full()
                     .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
@@ -3607,6 +3729,7 @@ impl Shell {
             .get(key)
             .is_some_and(|r| r.stopping_all);
 
+        let pid = pane.get();
         let mention_menu = active_mention
             .as_ref()
             .map(|(at_pos, cursor_end, candidates)| {
@@ -3615,7 +3738,7 @@ impl Shell {
                 let selected_idx = mention_selected.min(candidates.len().saturating_sub(1));
                 let dismiss_key = key.clone();
                 let mut list = div()
-                    .id("group-mention-menu")
+                    .id(SharedString::from(format!("group-mention-menu-{pid}")))
                     .debug_selector(|| "group-mention-menu".into())
                     .occlude()
                     .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
@@ -3646,7 +3769,7 @@ impl Shell {
                     let handle = cand.handle.clone();
                     if cand.bot_id.is_none() {
                         list = list.child(
-                            Button::new("grp-mention-everyone")
+                            Button::new(SharedString::from(format!("grp-mention-everyone-{pid}")))
                                 .debug_selector(|| "grp-mention-everyone".into())
                                 .ghost()
                                 .xsmall()
@@ -3710,8 +3833,9 @@ impl Shell {
                         let av = self.bot_avatar(bot, 18., px(5.), p);
                         let mention_handle = format!("@{handle}");
                         let bot_sel = format!("grp-mention-{}", bot.id.as_str());
+                        let bot_btn_id = format!("grp-mention-{pid}-{}", bot.id.as_str());
                         list = list.child(
-                            Button::new(SharedString::from(bot_sel.clone()))
+                            Button::new(SharedString::from(bot_btn_id))
                                 .debug_selector(move || bot_sel.clone())
                                 .ghost()
                                 .xsmall()
@@ -3861,7 +3985,7 @@ impl Shell {
         let can_send = !draft.trim().is_empty() && !sending;
 
         let inner_card = div()
-            .id("group-composer-card")
+            .id(SharedString::from(format!("group-composer-card-{pid}")))
             .debug_selector(|| "group-composer-card".into())
             .w_full()
             .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
@@ -4028,34 +4152,40 @@ impl Shell {
                             .gap_1p5()
                             .when(active_run, |d| {
                                 d.child(
-                                    Button::new("group-composer-stop")
-                                        .debug_selector(|| "group-composer-stop".into())
-                                        .icon(Icon::default().data(ui::icons::STOP_SQUARE_SVG))
-                                        .tooltip(text::GROUP_STOP_BTN.get())
-                                        .secondary()
-                                        .rounded(px(999.))
-                                        .disabled(stopping_all)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.stop_group_turn(stop_key.clone(), None, cx);
-                                        })),
+                                    Button::new(SharedString::from(format!(
+                                        "group-composer-stop-{pid}"
+                                    )))
+                                    .debug_selector(|| "group-composer-stop".into())
+                                    .icon(Icon::default().data(ui::icons::STOP_SQUARE_SVG))
+                                    .tooltip(text::GROUP_STOP_BTN.get())
+                                    .secondary()
+                                    .rounded(px(999.))
+                                    .disabled(stopping_all)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stop_group_turn(stop_key.clone(), None, cx);
+                                    })),
                                 )
                             })
                             .child(self.render_group_voice_control(&send_key, sending, cx))
                             .child(
-                                Button::new("group-composer-send")
-                                    .debug_selector(|| "group-composer-send".into())
-                                    .icon(IconName::ArrowUp)
-                                    .tooltip(ctext::SEND.get())
-                                    .primary()
-                                    .rounded(px(999.))
-                                    .disabled(!can_send)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.send_group_composer_message(
+                                Button::new(SharedString::from(format!(
+                                    "group-composer-send-{pid}"
+                                )))
+                                .debug_selector(|| "group-composer-send".into())
+                                .icon(IconName::ArrowUp)
+                                .tooltip(ctext::SEND.get())
+                                .primary()
+                                .rounded(px(999.))
+                                .disabled(!can_send)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.send_group_composer_message_from_click(
                                             send_key.clone(),
                                             window,
                                             cx,
                                         );
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             );

@@ -175,6 +175,15 @@ impl ResolvedHostTarget {
     }
 }
 
+/// Returns the bot's live Home Chat session (`CHAT-1`): delegates to [`SidebarBot::home_session`]
+/// which enforces `s.live && s.link_id.is_none() && s.kind == BotSessionKind::Home` and excludes
+/// group chat sessions.
+pub(super) fn live_bot_home_session(
+    bot: &SidebarBot,
+) -> Option<&krill_proto::bots::BotSessionSummary> {
+    bot.home_session()
+}
+
 impl Shell {
     /// Bot RPC to the host bots run on (the launch host).
     pub(super) fn bot_rpc(&self) -> Option<krill_bots_ui::bots::BotRpcCall> {
@@ -381,40 +390,8 @@ impl Shell {
                 if let Some(err) = warning {
                     self.notice = Some(err.clone());
                 }
-                // Orca expands the section so the new bot's row is visible and active.
-                self.bot_ui.collapsed = false;
-                self.bot_ui.folded.remove(&(host.clone(), bot.id.clone()));
-                let mut view = self.bot_view(cx);
-                if view.has_bot_filter() && !view.is_bot_selected(host.as_key(), bot.id.as_str()) {
-                    view.toggle_bot(host.as_key(), bot.id.as_str());
-                    self.set_bot_view(view, cx);
-                }
-                self.bot_ui.panel.shown = None;
-                self.bot_ui.panel.settings = None;
-                self.bot_ui.panel.pending_draft = None;
-                self.bot_ui.panel.stale = true;
-                let row = krill_bots_ui::bots::rpc::sidebar_snapshot_on(
-                    host,
-                    std::slice::from_ref(bot.as_ref()),
-                    &[],
-                    &[],
-                    &[],
-                )
-                .bots;
-                let entry = self.bot_ui.hosts.entry(host.clone()).or_default();
-                entry.probed = true;
-                for r in row {
-                    if !entry.snapshot.bots.iter().any(|b| b.id == r.id) {
-                        entry.snapshot.bots.insert(0, r.clone());
-                    }
-                    if !self
-                        .sidebar_bots
-                        .iter()
-                        .any(|b| &b.host == host && b.id == r.id)
-                    {
-                        self.sidebar_bots.insert(0, r);
-                    }
-                }
+                self.prepare_sidebar_for_bot(host, &bot.id, cx);
+                self.insert_optimistic_bot(host, bot.as_ref());
                 // No kickoff turn: the chat opens empty and the bot first answers its owner's
                 // first message (its instructions ride in the agent's system prompt).
                 self.open_bot_home_on(host, bot.id.clone(), None, cx);
@@ -422,6 +399,98 @@ impl Shell {
                 cx.notify();
             }
         }
+    }
+
+    /// Expands the Bots section, clears active bot filter exclusion, and marks the right panel
+    /// stale so a newly created or imported bot is immediately visible (`BOTS-2`).
+    pub(super) fn prepare_sidebar_for_bot(
+        &mut self,
+        host: &HostId,
+        bot_id: &BotId,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_ui.collapsed = false;
+        self.bot_ui.folded.remove(&(host.clone(), bot_id.clone()));
+        let mut view = self.bot_view(cx);
+        if view.has_bot_filter() && !view.is_bot_selected(host.as_key(), bot_id.as_str()) {
+            view.toggle_bot(host.as_key(), bot_id.as_str());
+            self.set_bot_view(view, cx);
+        }
+        self.bot_ui.panel.shown = None;
+        self.bot_ui.panel.settings = None;
+        self.bot_ui.panel.pending_draft = None;
+        self.bot_ui.panel.stale = true;
+    }
+
+    /// Optimistically inserts a newly created or imported [`BotConfig`] into both `sidebar_bots`
+    /// and `bot_ui.hosts` so immediate `open_bot_home_on` / `start_bot_session_in_on` has full
+    /// bot metadata, folder, and paused status before the async poll completes (`CHAT-3`/`BOTS-2`).
+    pub(super) fn insert_optimistic_bot(
+        &mut self,
+        host: &HostId,
+        bot: &krill_proto::bots::BotConfig,
+    ) {
+        let row = krill_bots_ui::bots::rpc::sidebar_snapshot_on(
+            host,
+            std::slice::from_ref(bot),
+            &[],
+            &[],
+            &[],
+        )
+        .bots;
+        let entry = self.bot_ui.hosts.entry(host.clone()).or_default();
+        entry.probed = true;
+        for r in row {
+            if !entry.snapshot.bots.iter().any(|b| b.id == r.id) {
+                entry.snapshot.bots.insert(0, r.clone());
+            }
+            if !self
+                .sidebar_bots
+                .iter()
+                .any(|b| &b.host == host && b.id == r.id)
+            {
+                self.sidebar_bots.insert(0, r);
+            }
+        }
+    }
+
+    /// Opens a bot's Home Chat on `host`: focuses its live session, or starts one (with `kickoff`
+    /// as the first turn, or as an editable composer draft when `as_draft` is `true`).
+    pub(super) fn open_bot_home_with_options_on(
+        &mut self,
+        host: &HostId,
+        bot_id: BotId,
+        kickoff: Option<String>,
+        as_draft: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let bot = self
+            .sidebar_bots
+            .iter()
+            .find(|b| &b.host == host && b.id == bot_id);
+        if let Some(live) = bot.and_then(live_bot_home_session) {
+            let session = live.session_id;
+            if let Some(draft) = kickoff {
+                self.bot_ui.panel.pending_draft = Some((host.clone(), bot_id.clone(), draft));
+            }
+            self.open_bot_session_on(host, &bot_id, session, cx);
+            return;
+        }
+        // BOTS-2 / CHAT-1: Never attempt to start a paused bot when no live Home session exists.
+        if bot.is_some_and(|b| b.paused) {
+            self.clear_pending_draft_for(host, &bot_id);
+            self.notice = Some(text::OPEN_CHAT_PAUSED_TOOLTIP.get().to_owned());
+            cx.notify();
+            return;
+        }
+        if as_draft {
+            if let Some(draft) = kickoff {
+                self.bot_ui.panel.pending_draft = Some((host.clone(), bot_id.clone(), draft));
+            }
+            self.start_bot_session_on(host, bot_id, None, cx);
+            return;
+        }
+        self.start_bot_session_on(host, bot_id, kickoff, cx);
     }
 
     /// Opens a bot's Home Chat on `host`: focuses its live session, or starts one (with `kickoff`
@@ -433,20 +502,7 @@ impl Shell {
         kickoff: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(live) = self
-            .sidebar_bots
-            .iter()
-            .find(|b| &b.host == host && b.id == bot_id)
-            .and_then(SidebarBot::home_session)
-        {
-            let session = live.session_id;
-            if let Some(draft) = kickoff {
-                self.bot_ui.panel.pending_draft = Some((host.clone(), bot_id.clone(), draft));
-            }
-            self.open_bot_session_on(host, &bot_id, session, cx);
-            return;
-        }
-        self.start_bot_session_on(host, bot_id, kickoff, cx);
+        self.open_bot_home_with_options_on(host, bot_id, kickoff, false, cx);
     }
 
     /// Starts a new chat for a bot on `host` (with `kickoff` as its first turn) and opens it.
@@ -546,7 +602,13 @@ impl Shell {
                         session_id,
                         pid,
                     }) => {
-                        // Show the new Home Chat under the bot now; the poll fills in the rest.
+                        // Show the new chat under the bot now; the poll fills in the rest.
+                        let has_live_home = this
+                            .sidebar_bots
+                            .iter()
+                            .find(|b| b.host == host && b.id == bot_id)
+                            .and_then(live_bot_home_session)
+                            .is_some();
                         let new_summary = krill_proto::bots::BotSessionSummary {
                             session_id,
                             bot_id: bot_id.clone(),
@@ -556,28 +618,52 @@ impl Shell {
                             working: false,
                             label: String::new(),
                             created_at_ms: now_secs().saturating_mul(1000),
-                            kind: krill_proto::bots::BotSessionKind::Home,
+                            kind: if has_live_home {
+                                krill_proto::bots::BotSessionKind::Chat
+                            } else {
+                                krill_proto::bots::BotSessionKind::Home
+                            },
                             last_error: None,
                         };
                         if let Some(row) = this
                             .sidebar_bots
                             .iter_mut()
                             .find(|b| b.host == host && b.id == bot_id)
-                            && !row.sessions.iter().any(|s| s.session_id == session_id)
                         {
-                            // krilld lists the Home Chat first, then newest.
-                            let at = usize::from(row.home_session().is_some());
-                            row.sessions.insert(at, new_summary.clone());
+                            if let Some(existing) =
+                                row.sessions.iter_mut().find(|s| s.session_id == session_id)
+                            {
+                                existing.live = true;
+                                existing.pid = pid;
+                                existing.last_error = None;
+                            } else {
+                                // krilld lists the Home Chat first, then newest.
+                                let at = usize::from(live_bot_home_session(row).is_some());
+                                row.sessions.insert(at, new_summary.clone());
+                            }
                         }
                         if let Some(entry) = this.bot_ui.hosts.get_mut(&host)
                             && let Some(row) =
                                 entry.snapshot.bots.iter_mut().find(|b| b.id == bot_id)
-                            && !row.sessions.iter().any(|s| s.session_id == session_id)
                         {
-                            let at = usize::from(row.home_session().is_some());
-                            row.sessions.insert(at, new_summary);
+                            if let Some(existing) =
+                                row.sessions.iter_mut().find(|s| s.session_id == session_id)
+                            {
+                                existing.live = true;
+                                existing.pid = pid;
+                                existing.last_error = None;
+                            } else {
+                                let at = usize::from(live_bot_home_session(row).is_some());
+                                row.sessions.insert(at, new_summary);
+                            }
                         }
-                        if let Some(meta) = bot_meta {
+                        let resolved_meta = bot_meta.or_else(|| {
+                            this.sidebar_bots
+                                .iter()
+                                .find(|b| b.host == host && b.id == bot_id)
+                                .map(SidebarBot::session_meta)
+                        });
+                        if let Some(meta) = resolved_meta {
                             this.sidebar.update(cx, |sb, cx| {
                                 sb.register_bot_session(host.clone(), session_id, meta, cx);
                             });
@@ -623,6 +709,21 @@ impl Shell {
             .iter()
             .find(|b| &b.host == host && &b.id == bot_id)
             .cloned();
+        // CHAT-1: Opening an exited/dormant Home Chat resumes it cleanly through
+        // `StartBotSession` (`DAEMON-10`) instead of attaching a cold dead pane or spawning a
+        // bare `Program::Login` shell.
+        if let Some(ref b) = bot
+            && !b.paused
+            && b.sessions.iter().any(|s| {
+                s.session_id == session
+                    && !s.live
+                    && s.link_id.is_none()
+                    && s.kind == krill_proto::bots::BotSessionKind::Home
+            })
+        {
+            self.start_bot_session_in_on(host, bot_id.clone(), None, Some(pane), cx);
+            return;
+        }
         if let Some(meta) = bot.as_ref().map(SidebarBot::session_meta) {
             self.sidebar.update(cx, |sb, cx| {
                 sb.register_bot_session(host.clone(), session, meta, cx);
@@ -689,6 +790,21 @@ impl Shell {
             .iter()
             .find(|b| &b.host == host && &b.id == bot_id)
             .cloned();
+        // CHAT-1: Opening an exited/dormant Home Chat resumes it cleanly through
+        // `StartBotSession` (`DAEMON-10`) instead of attaching a cold dead pane or spawning a
+        // bare `Program::Login` shell.
+        if let Some(ref b) = bot
+            && !b.paused
+            && b.sessions.iter().any(|s| {
+                s.session_id == session
+                    && !s.live
+                    && s.link_id.is_none()
+                    && s.kind == krill_proto::bots::BotSessionKind::Home
+            })
+        {
+            self.start_bot_session_on(host, bot_id.clone(), None, cx);
+            return;
+        }
         if let Some(meta) = bot.as_ref().map(SidebarBot::session_meta) {
             self.sidebar.update(cx, |sb, cx| {
                 sb.register_bot_session(host.clone(), session, meta, cx);

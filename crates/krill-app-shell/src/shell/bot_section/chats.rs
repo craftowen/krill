@@ -161,11 +161,10 @@ impl Shell {
                     .child({
                         let age_sel = format!("bot-chat-age-{}", chat.session.0);
                         let more_sel = format!("bot-chat-more-{}", chat.session.0);
-                        let more_btn_id = if host.is_local() {
-                            more_sel.clone()
-                        } else {
-                            format!("bot-chat-more-btn-{}-{}", host.as_key(), chat.session.0)
-                        };
+                        // CHAT-14: Namespace sidebar hover action button distinctly from both the
+                        // sidebar "Show N more" link and the right bot panel hover button.
+                        let more_btn_id =
+                            format!("sb-bot-chat-more-btn-{}-{}", host.as_key(), chat.session.0);
                         let more_dbg = more_sel;
                         div()
                             .relative()
@@ -293,11 +292,7 @@ impl Shell {
             let more_host = host.clone();
             let more = (remaining > 0).then(|| {
                 link(
-                    if host.is_local() {
-                        format!("bot-chat-more-{}", chat.session.0)
-                    } else {
-                        format!("bot-chat-more-{}-{}", host.as_key(), chat.session.0)
-                    },
+                    format!("sb-bot-chat-show-more-{}-{}", host.as_key(), chat.session.0),
                     format!("bot-chat-more-{}", chat.session.0),
                     text::SB_SHOW_MORE.format(&[("n", &remaining.min(STEP).to_string())]),
                     p,
@@ -533,7 +528,8 @@ impl Shell {
             })
     }
 
-    /// Orca "Delete chat": ends that chat's session.
+    /// Orca "Delete chat": closes any open panes, hides the row optimistically, and stops the
+    /// bot session via the shared `delete_bot_chat_on` path (`CHAT-10`).
     pub(super) fn stop_bot_chat_on(
         &mut self,
         host: &krill_app_core::hosts::HostId,
@@ -541,30 +537,7 @@ impl Shell {
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) {
-        let Some(rpc) = self.bot_rpc_on(host) else {
-            return;
-        };
-        let host_owned = host.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    krill_bots_ui::bots::rpc::call_checked(
-                        &rpc,
-                        &krill_proto::bots::BotRpcRequest::StopBotSession { bot_id, session_id },
-                    )
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if let Err(err) = res {
-                    this.notice = Some(err);
-                    cx.notify();
-                }
-                this.refresh_bots_for_host(&host_owned, true, cx);
-            })
-            .ok();
-        })
-        .detach();
+        self.delete_bot_chat_on(host, bot_id, session_id, cx);
     }
 }
 

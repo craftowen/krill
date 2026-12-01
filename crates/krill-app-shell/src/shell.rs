@@ -5306,13 +5306,17 @@ impl Shell {
         self.outcome_unknown.retain(|p, _| layout.pane_exists(*p));
         self.split_launchers.retain(|p, _| layout.pane_exists(*p));
         self.pane_views.retain(|p, _| layout.pane_exists(*p));
+        let chat_prompt_tasks = &self.chat.prompt_tasks;
         self.live.retain(|p, live| {
             visible.contains(p)
                 || layout.pane_exists(*p)
                     && (live.pane.keep_account_input()
                         || live.pane.has_pending_input()
                         || live.pane.session().is_none()
-                        || paste_queue.has_pending_for(*p))
+                        || paste_queue.has_pending_for(*p)
+                        || layout.session(*p).is_some_and(|sid| {
+                            chat_prompt_tasks.contains_key(&(layout.host(*p).clone(), sid))
+                        }))
         });
         self.fits.tasks.retain(|p, _| self.live.contains_key(p));
         let mut notices = Vec::new();
@@ -5485,18 +5489,24 @@ impl Shell {
                     creation,
                     allow_cold_resume,
                     uncertain,
-                ))) = this.read_with(cx, |t, _| {
+                ))) = this.read_with(cx, |t, cx| {
                     let l = t.live.get(&pane)?;
                     let layout_session = t.layout.session(pane);
                     let had_registered_target = t.target_for_pane(pane).is_some();
                     // 레이아웃에 아직 없는 ID라도 이 칸이 이미 발행한 세션이면 그 세션에 붙는다(APP-RUNTIME-001).
                     let want = layout_session.or_else(|| close::Creation::published(&l.creation));
                     let host = t.layout.host(pane);
-                    let allow_cold_resume = want.is_some_and(|w| {
-                        !t.observed_sessions.contains(&(host.clone(), w))
-                            && !t.workspace_closing.contains(&(host.clone(), w))
-                            && l.pane.session().is_none()
-                    });
+                    // CHAT-1: Never cold-resume a bot session with `Program::Login` (which would
+                    // replace a dead bot agent CLI with a bare login shell). Exited bot Home Chats
+                    // resume through `StartBotSession` (`DAEMON-10`) instead.
+                    let is_bot_pane = t.bot_for_pane(pane).is_some()
+                        || want.is_some_and(|w| t.is_bot_bound_session(host, w, cx));
+                    let allow_cold_resume = !is_bot_pane
+                        && want.is_some_and(|w| {
+                            !t.observed_sessions.contains(&(host.clone(), w))
+                                && !t.workspace_closing.contains(&(host.clone(), w))
+                                && l.pane.session().is_none()
+                        });
                     let mut launch = t.launch_for(pane);
                     if let Some((cols, rows)) = l.pane.grid().or_else(|| t.initial_pane_grid(pane))
                     {
@@ -7253,6 +7263,7 @@ impl Shell {
                 for pane in before.tab_panes(index) {
                     if !self.layout.pane_exists(pane)
                         && let Some(session) = before.session(pane)
+                        && !self.is_bot_bound_session(before.host(pane), session, cx)
                     {
                         self.workspace_closing
                             .insert((before.host(pane).clone(), session));
@@ -7392,7 +7403,17 @@ impl Shell {
             }
         });
         self.sidebar.update(cx, sidebar::Sidebar::reveal_focused);
-        if let Some(handle) = self.window {
+        // CHAT-7: Do not steal keyboard focus to the hidden terminal (`self.focus`) when opening
+        // or re-entering a session whose pane is in Chat view; queue Composer focus instead.
+        let focused_chat_key = self.layout.focused().and_then(|pane| {
+            self.is_pane_chat_view(pane, cx)
+                .then(|| self.chat_key(pane))
+                .flatten()
+        });
+        if let Some(chat_key) = focused_chat_key {
+            self.chat.focus_pending = Some(chat::ChatFocus::Composer(chat_key));
+            self.poll_active_chat(cx);
+        } else if let Some(handle) = self.window {
             let focus = self.focus.clone();
             cx.update_window(handle, |_, window, cx| window.focus(&focus, cx))
                 .ok();

@@ -452,11 +452,18 @@ impl Shell {
                             );
                         }));
 
-                        block = block.child(code_content).child(
+                        // CHAT-20: Reserve top-right clearance and place floating wrap/copy controls
+                        // on a subtle pill surface so wide/scrolled headerless code is never occluded.
+                        let pill_bg = ui::palette(cx).muted.opacity(0.92);
+                        block = block.child(code_content.pr(gpui::px(64.))).child(
                             div()
                                 .absolute()
                                 .top_2()
                                 .right_2()
+                                .rounded(ui::RADIUS_SM)
+                                .bg(pill_bg)
+                                .px_0p5()
+                                .py_0p5()
                                 .flex()
                                 .items_center()
                                 .gap_1()
@@ -2805,9 +2812,11 @@ impl Shell {
     /// that is down: retrying first, then Reconnect once retries stop. The chat stays as last read.
     fn render_bot_outage_card(
         &mut self,
+        pane: super::super::PaneId,
         key: &ChatKey,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let pid = pane.get();
         let krill_app_core::hosts::HostId::Remote(host_id) = &key.0 else {
             return None;
         };
@@ -2862,7 +2871,7 @@ impl Shell {
                 .justify_center()
                 .child(
                     div()
-                        .id("chat-bot-server-outage")
+                        .id(SharedString::from(format!("chat-bot-server-outage-{pid}")))
                         .debug_selector(|| "chat-bot-server-outage".into())
                         .w_full()
                         .max_w(gpui::px(576.))
@@ -2933,17 +2942,21 @@ impl Shell {
                         )
                         .when(stopped, |card| {
                             card.child(
-                                Button::new("chat-bot-server-reconnect")
-                                    .debug_selector(|| "chat-bot-server-reconnect".into())
-                                    .label(ctext::SERVER_RECONNECT.get())
-                                    .primary()
-                                    .small()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                Button::new(SharedString::from(format!(
+                                    "chat-bot-server-reconnect-{pid}"
+                                )))
+                                .debug_selector(|| "chat-bot-server-reconnect".into())
+                                .label(ctext::SERVER_RECONNECT.get())
+                                .primary()
+                                .small()
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         let host = reconnect_host.clone();
                                         this.sidebar.update(cx, |sidebar, cx| {
                                             sidebar.reconnect_host(host, cx);
                                         });
-                                    })),
+                                    },
+                                )),
                             )
                         }),
                 )
@@ -2954,16 +2967,18 @@ impl Shell {
     /// Orca's `BotPausedBanner`: across the top of a paused bot's page until it is resumed.
     fn render_bot_paused_banner(
         &self,
+        pane: super::super::PaneId,
         key: &ChatKey,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let bot = self.chat_bot(key).filter(|bot| bot.paused)?;
+        let pid = pane.get();
         let bot_host = bot.host.clone();
         let bot_id = bot.id.clone();
         let palette = ui::palette(cx);
         Some(
             div()
-                .id("chat-bot-paused-banner")
+                .id(SharedString::from(format!("chat-bot-paused-banner-{pid}")))
                 .debug_selector(|| "chat-bot-paused-banner".into())
                 .role(gpui::Role::Status)
                 .flex_none()
@@ -2992,13 +3007,91 @@ impl Shell {
                         .child(ctext::PAUSED_BANNER.get()),
                 )
                 .child(
-                    Button::new("chat-bot-paused-resume")
+                    Button::new(SharedString::from(format!("chat-bot-paused-resume-{pid}")))
                         .debug_selector(|| "chat-bot-paused-resume".into())
                         .label(ctext::PAUSED_RESUME.get())
                         .outline()
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_bot_paused_on(&bot_host, bot_id.clone(), false, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Resume banner shown on an exited bot chat session so the user can restart/resume cleanly
+    /// via `StartBotSession` (`DAEMON-10` / `CHAT-8`) while the composer stays guarded.
+    fn render_bot_exited_banner(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let bot = self.chat_bot(key).filter(|bot| !bot.paused)?;
+        let exited = self.session_agent_state(&key.0, key.1, cx)
+            == krill_proto::control::AgentState::Exited
+            || bot
+                .sessions
+                .iter()
+                .find(|s| s.session_id == key.1)
+                .is_some_and(|s| !s.live);
+        if !exited {
+            return None;
+        }
+        let pid = pane.get();
+        let bot_host = bot.host.clone();
+        let bot_id = bot.id.clone();
+        let starting = self
+            .bot_ui
+            .opening
+            .contains(&(bot_host.clone(), bot_id.clone()));
+        let palette = ui::palette(cx);
+        let status_label = krill_app_core::i18n::catalog::detached::SESSION_EXITED.format(&[
+            ("id", &key.1.0.to_string()),
+            (
+                "state",
+                krill_app_core::i18n::catalog::detached::EXITED.get(),
+            ),
+        ]);
+        Some(
+            div()
+                .id(SharedString::from(format!("chat-bot-exited-banner-{pid}")))
+                .debug_selector(|| "chat-bot-exited-banner".into())
+                .role(gpui::Role::Status)
+                .flex_none()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .border_b_1()
+                .border_color(palette.border)
+                .bg(palette.muted.opacity(0.45))
+                .py_1p5()
+                .pr_2()
+                .pl_3()
+                .text_size(ui::TEXT_SM)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.foreground)
+                        .child(status_label),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("chat-bot-exited-resume-{pid}")))
+                        .debug_selector(|| "chat-bot-exited-resume".into())
+                        .label(if starting {
+                            krill_app_core::i18n::catalog::bots::GRP_STARTING.get()
+                        } else {
+                            ctext::RESUME_TOAST_BTN.get()
+                        })
+                        .disabled(starting)
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_bot_session_on(&bot_host, bot_id.clone(), None, cx);
                         })),
                 )
                 .into_any_element(),
@@ -3261,6 +3354,10 @@ impl Shell {
 
     /// Orca's `BotHomeBanner`: the bot's face and name in a pill over its Home chat; it opens the
     /// bot's page in the right panel. Automatically hidden at pane widths `<= 264px` (`bot-home-banner.css`).
+    /// Shared minimum pane width for showing the floating Bot Home banner AND reserving its
+    /// `48px` top feed clearance (`CHAT-16`).
+    pub(super) const HOME_BANNER_MIN_WIDTH: gpui::Pixels = gpui::px(360.);
+
     fn render_bot_home_banner(
         &self,
         pane: super::super::PaneId,
@@ -3271,13 +3368,14 @@ impl Shell {
             .chat
             .pane_widths
             .get(&pane)
-            .is_some_and(|w| *w <= gpui::px(360.))
+            .is_some_and(|w| *w <= Self::HOME_BANNER_MIN_WIDTH)
         {
             return None;
         }
-        let bot = self
-            .chat_bot(key)
-            .filter(|bot| bot.home_session().is_some_and(|h| h.session_id == key.1))?;
+        let bot = self.chat_bot(key).filter(|bot| {
+            super::super::bot_section::live_bot_home_session(bot)
+                .is_some_and(|h| h.session_id == key.1)
+        })?;
         let palette = ui::palette(cx);
         let label = ctext::HOME_BANNER_LABEL.format(&[("name", bot.name.as_str())]);
         Some(
@@ -3460,7 +3558,13 @@ impl Shell {
                         .text_color(palette.foreground)
                         .child(prompt),
                 )
-                .child(
+                .child({
+                    let copy_key = (self.layout.host(pane).clone(), session);
+                    let is_copied = self
+                        .chat
+                        .copied_scheduled
+                        .as_ref()
+                        .is_some_and(|(k, idx)| k == &copy_key && *idx == abs_idx);
                     div().mt_2().flex().child(
                         div()
                             .id(SharedString::from(format!(
@@ -3470,17 +3574,24 @@ impl Shell {
                             .debug_selector(|| "chat-scheduled-copy".into())
                             .cursor_pointer()
                             .text_size(ui::TEXT_SM)
-                            .text_color(muted)
+                            .text_color(if is_copied { palette.foreground } else { muted })
                             .underline()
                             .hover(|s| s.text_color(palette.foreground))
-                            .child(ctext::COPY_INSTRUCTIONS.get())
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    copy.clone(),
-                                ));
-                            }),
-                    ),
-                )
+                            .child(if is_copied {
+                                ctext::COPIED.get()
+                            } else {
+                                ctext::COPY_INSTRUCTIONS.get()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_chat_scheduled_instructions(
+                                    copy_key.clone(),
+                                    abs_idx,
+                                    &copy,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
         });
         div()
             .w_full()
@@ -3873,14 +3984,17 @@ impl Shell {
             let open_host = key.0.clone();
             Some(
                 div().flex().justify_end().child(
-                    Button::new("chat-offer-open")
-                        .debug_selector(|| "chat-offer-open".into())
-                        .label(ctext::OFFER_OPEN.get())
-                        .outline()
-                        .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_bot_home_on(&open_host, bot_id.clone(), None, cx);
-                        })),
+                    Button::new(SharedString::from(format!(
+                        "chat-offer-open-{}-{offer_id}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-offer-open".into())
+                    .label(ctext::OFFER_OPEN.get())
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_bot_home_on(&open_host, bot_id.clone(), None, cx);
+                    })),
                 ),
             )
         } else if offer.dismissed {
@@ -4015,7 +4129,11 @@ impl Shell {
     ) -> AnyElement {
         let palette = ui::palette(cx);
         let muted = palette.muted_foreground;
-        let open = self.chat.open_memory_notes.contains(&at_ms);
+        let note_key = (self.layout.host(pane).clone(), session);
+        let open = self
+            .chat
+            .open_memory_notes
+            .contains(&(note_key.clone(), at_ms));
         let label = |text: &'static str| {
             div()
                 .flex_none()
@@ -4069,10 +4187,10 @@ impl Shell {
                 ),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.chat.open_memory_notes.remove(&at_ms) {
-                    this.chat.open_memory_notes.insert(at_ms);
-                }
                 let key = (this.layout.host(pane).clone(), session);
+                if !this.chat.open_memory_notes.remove(&(key.clone(), at_ms)) {
+                    this.chat.open_memory_notes.insert((key.clone(), at_ms));
+                }
                 if let Some(log) = this.chat.logs.get_mut(&key) {
                     log.revision = log.revision.wrapping_add(1);
                 }
@@ -4480,15 +4598,16 @@ impl Shell {
             self.ensure_question_other_input(&key, answer_key, window, cx);
         }
 
-        let narrow_pane = self
+        let hide_home_banner = self
             .chat
             .pane_widths
             .get(&pane)
-            .is_some_and(|w| *w <= gpui::px(264.));
-        let home_pill = !narrow_pane
-            && self
-                .chat_bot(&key)
-                .is_some_and(|bot| bot.home_session().is_some_and(|h| h.session_id == key.1));
+            .is_some_and(|w| *w <= Self::HOME_BANNER_MIN_WIDTH);
+        let home_pill = !hide_home_banner
+            && self.chat_bot(&key).is_some_and(|bot| {
+                super::super::bot_section::live_bot_home_session(bot)
+                    .is_some_and(|h| h.session_id == key.1)
+            });
         let mut feed = div()
             .id(SharedString::from(format!(
                 "desktop-chat-feed-{}",
@@ -4580,7 +4699,7 @@ impl Shell {
         if feed_is_empty {
             feed = feed.child(
                 div()
-                    .id("chat-empty")
+                    .id(SharedString::from(format!("chat-empty-{}", pane.get())))
                     .debug_selector(|| "chat-empty".into())
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -4634,6 +4753,7 @@ impl Shell {
                             )
                             .when(first_setup, |d| {
                                 d.child(Self::render_bot_first_screen_steps(
+                                    pane,
                                     &agent_label,
                                     palette,
                                     cx,
@@ -4930,18 +5050,21 @@ impl Shell {
                                 .shadow_lg()
                                 .child({
                                     let jump_key = key.clone();
-                                    Button::new("chat-jump-latest")
-                                        .debug_selector(|| "chat-jump-latest".into())
-                                        .label(ctext::JUMP_LATEST.get())
-                                        .icon(IconName::ArrowDown)
-                                        .rounded_full()
-                                        .small()
-                                        .ghost()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.mark_chat_read(&jump_key);
-                                            list_state.set_follow_mode(gpui::FollowMode::Tail);
-                                            cx.notify();
-                                        }))
+                                    Button::new(SharedString::from(format!(
+                                        "chat-jump-latest-{}",
+                                        pane.get()
+                                    )))
+                                    .debug_selector(|| "chat-jump-latest".into())
+                                    .label(ctext::JUMP_LATEST.get())
+                                    .icon(IconName::ArrowDown)
+                                    .rounded_full()
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mark_chat_read(&jump_key);
+                                        list_state.set_follow_mode(gpui::FollowMode::Tail);
+                                        cx.notify();
+                                    }))
                                 }),
                         ),
                 );
@@ -4981,13 +5104,14 @@ impl Shell {
         self.sync_chat_image_tokens(&key, &input_state, window, cx);
         self.sync_side_chat_pill(&key, window, cx);
         self.ensure_agy_version(cx);
-        let composer = match self.render_bot_outage_card(&key, cx) {
+        let composer = match self.render_bot_outage_card(pane, &key, cx) {
             Some(card) => card,
             None => self.render_chat_composer(pane, key.clone(), &input_state, window, cx),
         };
-        let paused_banner = self.render_bot_paused_banner(&key, cx);
+        let paused_banner = self.render_bot_paused_banner(pane, &key, cx);
+        let exited_banner = self.render_bot_exited_banner(pane, &key, cx);
         let worker_auto_close_banner = self.render_worker_auto_close_banner(pane, &key, cx);
-        let resume_toast = self.render_resume_toast(&key, cx);
+        let resume_toast = self.render_resume_toast(pane, &key, cx);
         let home_banner = self.render_bot_home_banner(pane, &key, cx);
 
         // Orca #47157: floating `Add to chat` pill when text is selected in chat replies.
@@ -5178,12 +5302,19 @@ impl Shell {
                         }
                     }
                 }))
-                .child(
+                .child({
+                    // CHAT-17: Keep Chat Find placeholder in sync across live language switches.
+                    krill_app_core::i18n::sync_input_placeholder(
+                        &find.input,
+                        ctext::FIND_PLACEHOLDER.get(),
+                        window,
+                        cx,
+                    );
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(gpui_component::input::Input::new(&find.input)),
-                )
+                        .child(gpui_component::input::Input::new(&find.input))
+                })
                 .child(
                     div()
                         .flex_none()
@@ -5328,6 +5459,7 @@ impl Shell {
             .child(width_tracker)
             // Orca: paused banner and temporary worker auto-close banner sit above the chat.
             .children(paused_banner)
+            .children(exited_banner)
             .children(worker_auto_close_banner)
             .child(
                 div()
@@ -5341,7 +5473,7 @@ impl Shell {
                     .children(home_banner)
                     .child(top_controls)
                     .children(find_bar)
-                    .children(self.render_chat_prompt_notices(&key, cx))
+                    .children(self.render_chat_prompt_notices(pane, &key, cx))
                     .children(resume_toast)
                     .children(turn_status_line)
                     .child(composer),
@@ -5423,13 +5555,17 @@ impl Shell {
 
     /// Orca `BotFirstScreen.tsx` setup steps card shown while a new bot starts its first session.
     fn render_bot_first_screen_steps(
+        pane: super::super::PaneId,
         agent_label: &str,
         palette: &ui::Palette,
         cx: &gpui::App,
     ) -> gpui::Stateful<gpui::Div> {
         let muted = palette.muted_foreground;
         div()
-            .id("chat-bot-first-screen")
+            .id(SharedString::from(format!(
+                "chat-bot-first-screen-{}",
+                pane.get()
+            )))
             .debug_selector(|| "chat-bot-first-screen".into())
             .mt_3()
             .w(gpui::px(384.))
@@ -5496,11 +5632,17 @@ impl Shell {
     }
 
     /// Orca `#47859`: resume toast whose primary Resume button is filled with `theme_accent`.
-    fn render_resume_toast(&self, key: &ChatKey, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_resume_toast(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let (toast_key, detail) = self.chat.resume_toast.as_ref()?;
         if toast_key != key {
             return None;
         }
+        let pid = pane.get();
         let palette = ui::palette(cx);
         let accent = palette.theme_accent();
         let text = if detail.is_empty() {
@@ -5519,7 +5661,7 @@ impl Shell {
                 .justify_center()
                 .child(
                     div()
-                        .id("chat-resume-toast")
+                        .id(SharedString::from(format!("chat-resume-toast-{pid}")))
                         .debug_selector(|| "chat-resume-toast".into())
                         .w_full()
                         .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
@@ -5543,7 +5685,7 @@ impl Shell {
                         )
                         .child(
                             div()
-                                .id("chat-resume-toast-btn")
+                                .id(SharedString::from(format!("chat-resume-toast-btn-{pid}")))
                                 .debug_selector(|| "chat-resume-toast-btn".into())
                                 .role(gpui::Role::Button)
                                 .aria_label(ctext::RESUME_TOAST_BTN.get())
@@ -5565,16 +5707,21 @@ impl Shell {
                                 })),
                         )
                         .child(
-                            Button::new("chat-resume-toast-dismiss")
-                                .icon(IconName::Close)
-                                .tooltip(ctext::DISMISS_ERROR.get())
-                                .accessibility_label(ctext::DISMISS_ERROR.get())
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            Button::new(SharedString::from(format!(
+                                "chat-resume-toast-dismiss-{pid}"
+                            )))
+                            .debug_selector(|| "chat-resume-toast-dismiss".into())
+                            .icon(IconName::Close)
+                            .tooltip(ctext::DISMISS_ERROR.get())
+                            .accessibility_label(ctext::DISMISS_ERROR.get())
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(
+                                |this, _, _, cx| {
                                     this.chat.resume_toast = None;
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         ),
                 )
                 .into_any_element(),

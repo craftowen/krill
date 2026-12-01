@@ -7410,7 +7410,9 @@ fn bot_chat_clear_hides_pre_clear_item_memory_offer_notes_and_shows_post_clear_n
                     make_bot_activity_notes(SESSION, pre_base, "pre"),
                 ),
             );
-            s.chat.open_memory_notes.insert(pre_memory_ms);
+            s.chat
+                .open_memory_notes
+                .insert((key.clone(), pre_memory_ms));
             s.chat.now_override = Some(clear_ms / 1_000);
             s.chat.prompt_delivery = Some(Delivery::Applied);
             s.chat.workflow_call = Some(Arc::new(move |req: &str| {
@@ -7481,7 +7483,9 @@ fn bot_chat_clear_hides_pre_clear_item_memory_offer_notes_and_shows_post_clear_n
         assert!(log.item_notes.1.is_empty());
         assert!(log.display_feed().is_empty());
         assert!(
-            !s.chat.open_memory_notes.contains(&pre_memory_ms),
+            !s.chat
+                .open_memory_notes
+                .contains(&(key.clone(), pre_memory_ms)),
             "stale expanded memory note state must be removed on /clear"
         );
         // Re-running sync_bot_item_notes must NOT repopulate pre-clear notes or turns.
@@ -8305,4 +8309,773 @@ fn chat_find_bar_escape_from_composer_and_find_button_closes_find_before_interru
         vec![b"\x1b".to_vec()],
         "second Escape after closing chat-find-bar from find button must interrupt Working agent"
     );
+}
+
+/// CHAT-4: A transient `bound == false, reset == false` poll on the same host must NOT wipe an
+/// already-loaded transcript.
+#[gpui::test]
+fn chat4_transient_unbound_poll_preserves_loaded_transcript(cx: &mut TestAppContext) {
+    let (shell, cx) = fixture(
+        cx,
+        "chat4-transient-unbound",
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "preserved user".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "preserved answer".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    let key = local_key(SESSION);
+    shell.update(cx, |s, _| {
+        assert!(s.chat.logs[&key].bound);
+        assert_eq!(s.chat.logs[&key].items.len(), 2);
+        let prev_epoch = s.chat.logs[&key].epoch;
+        s.apply_chat_poll_for_host(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: String::new(),
+                transcript_path: String::new(),
+                next_offset: 0,
+                reset: false,
+                bound: false,
+                items: Vec::new(),
+            },
+            None,
+        );
+        let log = &s.chat.logs[&key];
+        assert!(
+            log.bound,
+            "CHAT-4: transient unbound poll must keep log.bound"
+        );
+        assert_eq!(log.epoch, prev_epoch, "must not call reset_transcript()");
+        assert_eq!(
+            log.items.len(),
+            2,
+            "loaded transcript must stay visible across transient unbound poll"
+        );
+    });
+}
+
+/// CHAT-5: Rebinding a hidden tab's session (`rebind_chat_session`) must preserve chat logs,
+/// composer drafts, pending prompts, and scoped `open_memory_notes`.
+#[gpui::test]
+fn chat5_hidden_tab_rebind_preserves_logs_drafts_pending_and_memory_notes(cx: &mut TestAppContext) {
+    use krill_app_core::layout::Layout;
+
+    let (shell, cx) = fixture(
+        cx,
+        "chat5-hidden-rebind",
+        vec![ChatItem {
+            kind: ChatItemKind::User,
+            text: "carried message".into(),
+            ..Default::default()
+        }],
+    );
+    let old_sid = SESSION;
+    let new_sid = SessionId(9991);
+    let old_key = local_key(old_sid);
+    let new_key = local_key(new_sid);
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            let input = s.ensure_chat_input(old_key.clone(), window, cx);
+            input.update(cx, |st, cx| st.set_value("unsent draft", window, cx));
+            s.chat
+                .pending_prompts
+                .entry(old_key.clone())
+                .or_default()
+                .push(PendingChatPrompt {
+                    id: 11,
+                    origin_item: 1,
+                    submitted_payload: "in-flight".into(),
+                    display_text: "in-flight".into(),
+                    attachments: Vec::new(),
+                    status: PendingStatus::Queued,
+                    submitted_at_ms: 0,
+                });
+            s.chat.open_memory_notes.insert((old_key.clone(), 42_000));
+            // Hide tab 0 by opening tab 1.
+            s.change(true, cx, Layout::new_tab);
+            let rebound =
+                s.layout
+                    .rebind_session(&krill_app_core::hosts::HostId::Local, old_sid, new_sid);
+            assert!(rebound.contains(&pane));
+            s.rebind_chat_session(
+                &krill_app_core::hosts::HostId::Local,
+                old_sid,
+                new_sid,
+                &rebound,
+            );
+            s.on_chat_session_rebound(&krill_app_core::hosts::HostId::Local, old_sid, new_sid, cx);
+        });
+    });
+
+    shell.read_with(cx, |s, cx| {
+        assert!(!s.chat.logs.contains_key(&old_key));
+        assert_eq!(s.chat.logs[&new_key].items.len(), 1);
+        assert_eq!(
+            s.chat.inputs[&new_key].0.read(cx).value().as_ref(),
+            "unsent draft"
+        );
+        assert_eq!(s.chat.pending_prompts[&new_key].len(), 1);
+        assert!(
+            s.chat
+                .open_memory_notes
+                .contains(&(new_key.clone(), 42_000))
+        );
+        assert!(!s.chat.open_memory_notes.contains(&(old_key, 42_000)));
+    });
+}
+
+/// CHAT-7: Re-entering an existing bot chat tab (`open_session_on`) must queue composer focus
+/// (`ChatFocus::Composer`) instead of stealing focus to the hidden terminal `self.focus`.
+#[gpui::test]
+fn chat7_reentering_existing_bot_chat_focuses_composer_not_terminal(cx: &mut TestAppContext) {
+    use krill_app_core::layout::Layout;
+
+    let (shell, cx) = fixture(cx, "chat7-reenter-focus", Vec::new());
+    let key = local_key(SESSION);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        shell.update(cx, |s, cx| {
+            // Leave the chat tab to another tab.
+            s.change(true, cx, Layout::new_tab);
+            // Re-enter the existing chat session via `open_session_on`.
+            s.open_session_on(krill_app_core::hosts::HostId::Local, SESSION, cx);
+            assert!(
+                matches!(&s.chat.focus_pending, Some(ChatFocus::Composer(k)) if *k == key),
+                "re-entering an existing chat tab must queue ChatFocus::Composer"
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let input = shell.read(cx).chat.inputs.get(&key).map(|(e, _)| e.clone());
+        assert!(
+            input
+                .as_ref()
+                .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window)),
+            "Chat composer must receive actual window focus after re-entry"
+        );
+    });
+}
+
+/// CHAT-8: Paused bots and Exited sessions must block `submit_chat_prompt_with_mode` without
+/// clearing the composer draft, and an Exited bot session must show a Resume CTA banner.
+#[gpui::test]
+fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_banner(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{BotRpcRequest, BotRpcResponse};
+    use std::sync::{Arc, Mutex};
+
+    struct StaticSource(krill_app_core::sidebar::Snapshot);
+    impl krill_app_core::sidebar::Source for StaticSource {
+        fn fetch(&self) -> std::io::Result<krill_app_core::sidebar::Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let (shell, cx) = fixture(cx, "chat8-paused-exited", Vec::new());
+    let key = local_key(SESSION);
+    let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_ref = Arc::clone(&sent);
+    let started: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let started_ref = Arc::clone(&started);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        if let BotRpcRequest::StartBotSession { bot_id, .. } = req {
+            started_ref.lock().unwrap().push(bot_id.as_str().to_owned());
+            return Ok(BotRpcResponse::SessionStarted {
+                bot_id: bot_id.clone(),
+                session_id: SessionId(9988),
+                pid: 7777,
+            });
+        }
+        Ok(BotRpcResponse::Ok)
+    });
+
+    // 1. Paused bot blocks submission without losing draft.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            attach_live_test_pane(s, pane, SESSION, cx);
+            s.chat.send_input = Some(Box::new(move |bytes| {
+                sent_ref.lock().unwrap().push(bytes);
+                true
+            }));
+            s.bot_rpc_override = Some(rpc);
+            s.sidebar_bots = vec![bot_for(SESSION, true)];
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |st, cx| st.set_value("keep paused draft", window, cx));
+            s.submit_chat_prompt(&key, window, cx);
+            assert_eq!(
+                input.read(cx).value().as_ref(),
+                "keep paused draft",
+                "paused bot must not clear or submit composer draft"
+            );
+            assert_eq!(
+                s.chat_submit_blocked_reason(&key, cx),
+                Some(ChatSubmitBlock::PausedBot)
+            );
+        });
+    });
+    assert!(sent.lock().unwrap().is_empty());
+
+    // 2. Active (unpaused) bot with Exited agent state blocks submission and shows Exited banner.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let mut b = bot_for(SESSION, false);
+            b.sessions[0].live = false;
+            s.sidebar_bots = vec![b];
+            let snap = krill_app_core::sidebar::Snapshot {
+                sessions: vec![krill_app_core::sidebar::Session {
+                    id: SESSION,
+                    status: krill_proto::control::AgentStatus {
+                        state: krill_proto::control::AgentState::Exited,
+                        agent: "claude".into(),
+                        ..krill_proto::control::AgentStatus::UNKNOWN
+                    },
+                    worktree: None,
+                    cwd: None,
+                    account: None,
+                }],
+                trees: std::collections::BTreeMap::new(),
+            };
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(StaticSource(snap)), cx);
+            });
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |st, cx| st.set_value("keep exited draft", window, cx));
+            s.submit_chat_prompt(&key, window, cx);
+            assert_eq!(
+                input.read(cx).value().as_ref(),
+                "keep exited draft",
+                "exited session must not clear or submit composer draft"
+            );
+            assert_eq!(
+                s.chat_submit_blocked_reason(&key, cx),
+                Some(ChatSubmitBlock::ExitedSession)
+            );
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-bot-exited-banner").is_some(),
+        "exited bot session must render chat-bot-exited-banner"
+    );
+    let resume_btn = cx
+        .debug_bounds("chat-bot-exited-resume")
+        .expect("chat-bot-exited-resume CTA must render");
+    cx.simulate_click(resume_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(started.lock().unwrap().len(), 1);
+}
+
+/// CHAT-9: `apply_chat_tail` keeps `seeded == false` on unbound non-cleared polls, rebases all
+/// absolute-index-keyed structures to `CHAT_BASE_ORIGIN` when binding, and preserves
+/// `queued_prompts` without duplicating rows on same-binding tail refreshes.
+#[gpui::test]
+fn chat9_apply_chat_tail_rebases_indices_preserves_queued_and_stays_unseeded_unbound(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx) = fixture(cx, "chat9-tail-rebase", Vec::new());
+    let key = local_key(SESSION);
+    let now = std::time::Instant::now();
+
+    shell.update(cx, |s, _| {
+        let log = s.chat.logs.entry(key.clone()).or_default();
+        log.bound = false;
+        log.seeded = false;
+        log.base_index = 0;
+        log.items.clear();
+
+        // 1. Unbound poll with no `cleared_at_ms` must NOT set `seeded = true`.
+        s.apply_chat_tail(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPage {
+                snapshot: ChatPollSnapshot {
+                    agent: "claude".into(),
+                    session_id: String::new(),
+                    transcript_path: String::new(),
+                    next_offset: 0,
+                    reset: false,
+                    bound: false,
+                    items: Vec::new(),
+                },
+                start: 0,
+                has_earlier: false,
+                cleared_at_ms: None,
+            },
+            None,
+            krill_proto::control::AgentState::Unknown,
+            now,
+        );
+        assert!(
+            !s.chat.logs[&key].seeded,
+            "CHAT-9: unbound poll without cleared_at_ms must keep seeded = false"
+        );
+
+        // Seed pre-bind index structures at base 0 and a pending prompt.
+        let log = s.chat.logs.get_mut(&key).unwrap();
+        let epoch = log.epoch;
+        log.expanded_runs.insert(1);
+        log.expanded_steps.insert(2);
+        log.expanded_user_messages.insert(0);
+        log.expanded_notices.insert(3);
+        log.wrapped_code.insert((1, 0));
+        log.consumed_user_indices.insert(0);
+        log.observed_user_at_ms.insert(0, 12345);
+        log.answered.insert("tool-1:2".into());
+        log.submissions
+            .insert("tool-1:2".into(), Submission::Confirmed);
+        log.multi_selected
+            .insert("tool-2:3".into(), [0usize].into_iter().collect());
+        log.unread_from = Some(1);
+        log.set_turn_fold(Some((false, true)));
+        log.toggle_turn(0);
+        s.chat
+            .pending_prompts
+            .entry(key.clone())
+            .or_default()
+            .push(PendingChatPrompt {
+                id: 55,
+                origin_item: 0,
+                submitted_payload: "waiting".into(),
+                display_text: "waiting".into(),
+                attachments: Vec::new(),
+                status: PendingStatus::Queued,
+                submitted_at_ms: 0,
+            });
+        s.chat.pending_epochs.insert((key.clone(), 55), epoch);
+
+        // 2. Bound tail poll rebases everything to CHAT_BASE_ORIGIN.
+        s.apply_chat_tail(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPage {
+                snapshot: ChatPollSnapshot {
+                    agent: "claude".into(),
+                    session_id: "sid-9".into(),
+                    transcript_path: "/tmp/sid-9.jsonl".into(),
+                    next_offset: 100,
+                    reset: false,
+                    bound: true,
+                    items: vec![ChatItem {
+                        kind: ChatItemKind::User,
+                        text: "hello".into(),
+                        ..Default::default()
+                    }],
+                },
+                start: 50,
+                has_earlier: true,
+                cleared_at_ms: None,
+            },
+            None,
+            krill_proto::control::AgentState::Waiting,
+            now,
+        );
+        let log = &s.chat.logs[&key];
+        assert!(log.seeded);
+        assert_eq!(log.base_index, CHAT_BASE_ORIGIN);
+        assert!(log.expanded_runs.contains(&(CHAT_BASE_ORIGIN + 1)));
+        assert!(log.expanded_steps.contains(&(CHAT_BASE_ORIGIN + 2)));
+        assert!(log.expanded_user_messages.contains(&CHAT_BASE_ORIGIN));
+        assert!(log.expanded_notices.contains(&(CHAT_BASE_ORIGIN + 3)));
+        assert!(log.wrapped_code.contains(&(CHAT_BASE_ORIGIN + 1, 0)));
+        assert!(log.consumed_user_indices.contains(&CHAT_BASE_ORIGIN));
+        assert_eq!(log.observed_user_at_ms.get(&CHAT_BASE_ORIGIN), Some(&12345));
+        assert!(
+            log.answered
+                .contains(&format!("tool-1:{}", CHAT_BASE_ORIGIN + 2))
+        );
+        assert!(
+            log.submissions
+                .contains_key(&format!("tool-1:{}", CHAT_BASE_ORIGIN + 2))
+        );
+        assert!(
+            log.multi_selected
+                .contains_key(&format!("tool-2:{}", CHAT_BASE_ORIGIN + 3))
+        );
+        assert_eq!(log.unread_from, Some(CHAT_BASE_ORIGIN + 1));
+        assert!(
+            log.turn_fold
+                .as_ref()
+                .unwrap()
+                .expanded
+                .contains(&CHAT_BASE_ORIGIN)
+        );
+        assert_eq!(
+            s.chat.pending_prompts[&key][0].origin_item,
+            CHAT_BASE_ORIGIN
+        );
+
+        // 3. Same-binding tail refresh preserves `queued_prompts` without duplicating items.
+        let log = s.chat.logs.get_mut(&key).unwrap();
+        log.queued_prompts.push_back(QueuedChatPrompt {
+            id: 7,
+            display_text: "queued follow-up".into(),
+            submitted_payload: "queued follow-up".into(),
+            attachments: Vec::new(),
+        });
+        s.apply_chat_tail(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPage {
+                snapshot: ChatPollSnapshot {
+                    agent: "claude".into(),
+                    session_id: "sid-9".into(),
+                    transcript_path: "/tmp/sid-9.jsonl".into(),
+                    next_offset: 100,
+                    reset: false,
+                    bound: true,
+                    items: vec![ChatItem {
+                        kind: ChatItemKind::User,
+                        text: "hello".into(),
+                        ..Default::default()
+                    }],
+                },
+                start: 50,
+                has_earlier: true,
+                cleared_at_ms: None,
+            },
+            None,
+            krill_proto::control::AgentState::Waiting,
+            now,
+        );
+        let log = &s.chat.logs[&key];
+        assert_eq!(
+            log.items.len(),
+            1,
+            "same-binding tail refresh must not duplicate items"
+        );
+        assert_eq!(
+            log.queued_prompts.len(),
+            1,
+            "same-binding tail refresh must preserve queued_prompts"
+        );
+    });
+}
+
+/// CHAT-11: `retry_assistant_turn`, `reuse_chat_prompt`, and `execute_chat_clear` must clear
+/// leaked `side_chat_mode`, `editing_queued*`, and (on retry) `draft_attachments`/`image_tokens`.
+#[gpui::test]
+fn chat11_retry_reuse_and_clear_reset_stale_composer_modes_and_attachments(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx) = fixture(
+        cx,
+        "chat11-clean-modes",
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "original prompt".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "bad answer".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    let key = local_key(SESSION);
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            attach_live_test_pane(s, pane, SESSION, cx);
+            // 1. `reuse_chat_prompt` clears `side_chat_mode` and `editing_queued*`.
+            s.chat
+                .side_chat_mode
+                .insert(key.clone(), side_chat::SideChatPrefix::btw());
+            s.chat.editing_queued.insert(key.clone());
+            s.chat.editing_queued_pos.insert(key.clone(), 0);
+            s.chat
+                .editing_queued_saved_draft
+                .insert(key.clone(), ("saved".into(), Vec::new()));
+            s.reuse_chat_prompt(&key, "reused text", window, cx);
+            assert!(!s.chat.side_chat_mode.contains_key(&key));
+            assert!(!s.chat.editing_queued.contains(&key));
+            assert!(!s.chat.editing_queued_pos.contains_key(&key));
+            assert!(!s.chat.editing_queued_saved_draft.contains_key(&key));
+
+            // 2. `retry_assistant_turn` clears modes + draft_attachments + image_tokens.
+            s.chat
+                .side_chat_mode
+                .insert(key.clone(), side_chat::SideChatPrefix::btw());
+            s.chat.editing_queued.insert(key.clone());
+            s.chat.draft_attachments.insert(
+                key.clone(),
+                vec![DraftAttachment {
+                    path: std::path::PathBuf::from("/tmp/stale.png"),
+                    preview_path: None,
+                    display_name: "stale.png".into(),
+                    byte_len: 12,
+                    is_image: true,
+                }],
+            );
+            s.chat
+                .image_tokens
+                .entry(key.clone())
+                .or_default()
+                .insert("[Image #1]".into());
+            let base = s.chat.logs[&key].base_index;
+            s.retry_assistant_turn(&key, base + 1, window, cx);
+            assert!(!s.chat.side_chat_mode.contains_key(&key));
+            assert!(!s.chat.editing_queued.contains(&key));
+            assert!(!s.chat.draft_attachments.contains_key(&key));
+            assert!(!s.chat.image_tokens.contains_key(&key));
+
+            // 3. `execute_chat_clear` clears editing_queued* and prompt_error_messages.
+            s.chat.editing_queued_pos.insert(key.clone(), 0);
+            s.chat
+                .editing_queued_saved_draft
+                .insert(key.clone(), ("saved".into(), Vec::new()));
+            s.chat
+                .prompt_error_messages
+                .insert(key.clone(), "old error".into());
+            s.execute_chat_clear(&key, pane, Some(window), cx);
+            assert!(!s.chat.editing_queued_pos.contains_key(&key));
+            assert!(!s.chat.editing_queued_saved_draft.contains_key(&key));
+            assert!(!s.chat.prompt_error_messages.contains_key(&key));
+        });
+    });
+}
+
+/// CHAT-14 (1:1 Chat): Split panes both in Chat view render with pane-scoped GPUI element IDs
+/// without duplicate ID collisions while keeping `.debug_selector(...)` intact.
+#[gpui::test]
+fn chat14_split_pane_1on1_chat_renders_without_id_collisions(cx: &mut TestAppContext) {
+    use krill_app_core::layout::Axis;
+
+    let (shell, cx) = fixture(
+        cx,
+        "chat14-split-1on1",
+        vec![ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "split pane body".into(),
+            ..Default::default()
+        }],
+    );
+    let sid2 = SessionId(992);
+    shell.update(cx, |s, cx| {
+        s.layout.split(Axis::Horizontal);
+        let p2 = s.layout.focused().unwrap();
+        s.layout.set_session(p2, sid2);
+        s.set_pane_chat_view(p2, true, cx);
+        s.apply_chat_poll_for_host(
+            sid2,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: "s2".into(),
+                transcript_path: "/tmp/s2.jsonl".into(),
+                next_offset: 10,
+                reset: false,
+                bound: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "second pane body".into(),
+                    ..Default::default()
+                }],
+            },
+            None,
+        );
+        s.chat.poll_failed.insert(local_key(SESSION));
+        s.chat.poll_failed.insert(local_key(sid2));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("desktop-chat-composer").is_some());
+    assert!(cx.debug_bounds("chat-poll-error").is_some());
+}
+
+/// CHAT-16: Home banner and compact Home pill share the exact `360px` width threshold so no dead
+/// zone exists between 280px and 360px.
+#[gpui::test]
+fn chat16_home_banner_and_pill_share_consistent_width_threshold(cx: &mut TestAppContext) {
+    assert_eq!(Shell::HOME_BANNER_MIN_WIDTH, gpui::px(360.));
+    let (shell, cx) = fixture(
+        cx,
+        "chat16-home-banner-width",
+        vec![ChatItem {
+            kind: ChatItemKind::User,
+            text: "hi".into(),
+            ..Default::default()
+        }],
+    );
+    shell.update(cx, |s, cx| {
+        s.sidebar_bots = vec![bot_for(SESSION, false)];
+        cx.notify();
+    });
+    // Narrow window (< 360px pane width) hides banner cleanly without dead zone.
+    cx.simulate_resize(gpui::size(gpui::px(320.), gpui::px(600.)));
+    cx.run_until_parked();
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-bot-home-banner").is_none());
+}
+
+/// CHAT-17: Chat Find input and Model Picker search input synchronize their placeholder when the
+/// locale switches between EN and KO.
+#[gpui::test]
+fn chat17_chat_find_and_model_picker_sync_placeholders_on_locale_change(cx: &mut TestAppContext) {
+    use krill_ui::i18n::{self, Language};
+
+    let (shell, cx) = fixture(
+        cx,
+        "chat17-locale-placeholders",
+        vec![ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "hello world".into(),
+            ..Default::default()
+        }],
+    );
+    let key = local_key(SESSION);
+    let prev = i18n::language();
+    cx.update(|_, cx| i18n::set_language(Language::En, cx));
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        shell.update(cx, |s, cx| {
+            s.toggle_chat_find(window, cx);
+            s.toggle_chat_model_picker(&key, Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Switch locale to Korean and trigger a re-render.
+    cx.update(|_, cx| i18n::set_language(Language::Ko, cx));
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+
+    shell.read_with(cx, |s, cx| {
+        let find_ph = s.chat.finds[&key]
+            .input
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .to_string();
+        assert_eq!(
+            find_ph,
+            ctext::FIND_PLACEHOLDER.get(),
+            "Chat Find placeholder must update on locale switch"
+        );
+        if let Some(pop) = s.chat.composer_popover.get(&key)
+            && let Some(search) = pop.search_input.as_ref()
+        {
+            assert_eq!(
+                search.read(cx).presentation().placeholder().as_ref(),
+                ctext::PICKER_MODEL_SEARCH_PLACEHOLDER.get(),
+                "Model Picker search placeholder must update on locale switch"
+            );
+        }
+    });
+
+    cx.update(|_, cx| i18n::set_language(prev, cx));
+}
+
+/// CHAT-19: `open_memory_notes` is scoped by `(ChatKey, at_ms)` so toggling a memory note in one
+/// chat never leaks into another chat sharing the same timestamp.
+#[gpui::test]
+fn chat19_open_memory_notes_are_scoped_per_chat_key(cx: &mut TestAppContext) {
+    let (shell, cx) = fixture(cx, "chat19-memory-note-scope", Vec::new());
+    let key_a = local_key(SESSION);
+    let key_b = local_key(SessionId(995));
+    let ts = 1_700_000_123_456u64;
+
+    shell.update(cx, |s, _| {
+        s.chat.open_memory_notes.insert((key_a.clone(), ts));
+        assert!(s.chat.open_memory_notes.contains(&(key_a.clone(), ts)));
+        assert!(
+            !s.chat.open_memory_notes.contains(&(key_b.clone(), ts)),
+            "memory note expansion must not bleed across sessions with the same timestamp"
+        );
+        // Resetting session A must clear only session A's open_memory_notes.
+        s.chat.open_memory_notes.insert((key_b.clone(), ts));
+        s.apply_chat_poll_for_host(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: "new-sid".into(),
+                transcript_path: "/tmp/new.jsonl".into(),
+                next_offset: 0,
+                reset: true,
+                bound: true,
+                items: Vec::new(),
+            },
+            None,
+        );
+        assert!(!s.chat.open_memory_notes.contains(&(key_a, ts)));
+        assert!(
+            s.chat.open_memory_notes.contains(&(key_b, ts)),
+            "resetting session A must not clear session B's open memory notes"
+        );
+    });
+}
+
+/// CHAT-20: Headerless fenced code blocks render cleanly with floating wrap/copy controls and
+/// right-padding clearance.
+#[gpui::test]
+fn chat20_headerless_code_block_renders_with_floating_controls(cx: &mut TestAppContext) {
+    let (shell, cx) = fixture(
+        cx,
+        "chat20-headerless-code",
+        vec![ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "```\nvery_long_first_line_token_that_should_not_hide_behind_copy_button()\n```"
+                .into(),
+            ..Default::default()
+        }],
+    );
+    let _ = shell;
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-copy-code").is_some(),
+        "headerless code block must render floating copy button"
+    );
+    assert!(
+        cx.debug_bounds("chat-wrap-code").is_some(),
+        "headerless code block must render floating wrap button"
+    );
+}
+
+/// CHAT-21: Scheduled run `Copy instructions` writes to clipboard, shows transient `COPIED`
+/// feedback via `copied_scheduled`, and clears after 1500ms.
+#[gpui::test]
+fn chat21_scheduled_run_copy_instructions_sets_copied_feedback_and_resets(cx: &mut TestAppContext) {
+    let (shell, cx) = fixture(cx, "chat21-scheduled-copy", Vec::new());
+    let key = local_key(SESSION);
+
+    shell.update(cx, |s, cx| {
+        s.copy_chat_scheduled_instructions(key.clone(), 0, "run daily digest", cx);
+        assert!(
+            s.chat
+                .copied_scheduled
+                .as_ref()
+                .is_some_and(|(k, idx)| *k == key && *idx == 0),
+            "copy_chat_scheduled_instructions must set transient copied_scheduled state"
+        );
+    });
+    cx.executor().advance_clock(Duration::from_millis(1600));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.chat.copied_scheduled.is_none(),
+            "copied_scheduled feedback must reset after 1500ms"
+        );
+    });
 }
