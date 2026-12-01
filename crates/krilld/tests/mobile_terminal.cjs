@@ -15,7 +15,7 @@ class Element extends EventTarget {
  replaceWith(node){const p=this.parent;if(!p)return;p.children[p.children.indexOf(this)]=node;node.parent=p;}
  focus(){this.dispatchEvent(new Event('focus'));}
  blur(){this.dispatchEvent(new Event('blur'));}
- getContext(){const calls=this.calls={fillText:0,fillRect:0,font:0,draws:0};return new Proxy({},{get:(_,k)=>k==='fillText'?t=>{calls.fillText++;calls.texts?.push(t);}:k==='fillRect'?()=>{calls.fillRect++;}:k==='setTransform'?()=>{calls.draws++;}:()=>{},set:(_,k)=>{if(k==='font')calls.font++;return true;}});}
+ getContext(){const calls=this.calls={fillText:0,fillRect:0,font:0,draws:0},state={fillStyle:'',strokeStyle:''};return new Proxy(state,{get:(t,k)=>k==='fillText'?s=>{calls.fillText++;calls.texts?.push(s);}:k==='fillRect'?(x,y,w,h)=>{calls.fillRect++;calls.rects?.push([x,y,w,h,t.fillStyle]);}:k==='strokeRect'?(x,y,w,h)=>{calls.strokes?.push([x,y,w,h,t.strokeStyle]);}:k==='setTransform'?()=>{calls.draws++;}:typeof t[k]!=='undefined'?t[k]:()=>{},set:(t,k,v)=>{t[k]=v;if(k==='font')calls.font++;return true;}});}
  setPointerCapture(){}
 }
 function fixture(){
@@ -346,7 +346,305 @@ async function main(){
  await testKeyboardKeepsLiveView();
  await testFrozenRoleReply();
  await testHistoryViewAndScrollStability();
+ await testMobtRegressions();
  console.log('All terminal adapter regression checks passed.');
+}
+async function testMobtRegressions(){
+ const FEAT_META=512n,FEAT_HV=1n<<24n;
+ const cell=(ch,flags=0,fg=T.v(0),bg=T.v(0),ul=T.v(0))=>C.concat(T.text(ch),T.v(0),fg,bg,ul,T.v(flags));
+ const rgb=(r,g,b)=>C.concat(T.v(2),Uint8Array.of(r,g,b));
+ // MOBT-1: FEAT_SCREEN_META (512n) negotiated on direct + prewarmed terminal ClientHello; Op::Reset clears stale title/cursorStyle; wide-char cursor width; Flags::LINK underline & SGR 58 underline color does not leak into strikeout.
+ {
+  const titles=[];
+  const {root,handle,socket}=await mount(2401,{preferences:{fitToPhone:false},onTitle:t=>titles.push(t)});
+  const hello=socket.sent.find(a=>a instanceof Uint8Array&&a[4]===2),hr=T.reader(hello.slice(5));hr.n();hr.n();
+  assert((hr.u()&FEAT_META)!==0n,'MOBT-1: direct terminal ClientHello negotiates FEAT_SCREEN_META (512n)');
+  assert.equal(titles.at(-1),'Terminal #7');
+  const canvas=find(root,'terminal-grid'),calls=canvas.calls;
+  // Set underline cursor style (shape=1) on a wide char at (0,0), plus a LINK cell (flags=512), plus underline+strikeout with custom SGR 58 underline color.
+  const wideRow=C.concat(T.v(2),T.v(0),T.v(4),
+   cell('한',8),cell(' ',16),
+   cell('a',512),
+   cell('b',32|64,rgb(10,20,30),T.v(0),rgb(200,10,20)),
+  );
+  socket.frame(0x21,T.v(2),T.v(2),T.v(1),T.v(3),wideRow,C.concat(T.v(6),T.v(1),T.v(0)),C.concat(T.v(3),T.v(0),T.v(0),T.v(1)));
+  calls.rects=[];calls.strokes=[];await advance(16);
+  // Wide underline cursor at (0,0) spans 2*cellWidth (=16), not 1*cellWidth (=8).
+  assert(calls.rects.some(([x,y,w,h])=>x===0&&h===2&&w===16),'MOBT-1: underline cursor on wide cell spans 2 cells');
+  // Flags::LINK (512) cell at x=2 (x*w=16) draws an underline rect.
+  assert(calls.rects.some(([x,,w,h])=>x===16&&w===8&&h===1),'MOBT-1: Flags::LINK cell draws underline');
+  // Cell with custom SGR 58 underline color + strikeout draws underline in rgb(200,10,20) and strikeout in fg rgb(10,20,30).
+  const bRects=calls.rects.filter(([x,,w,h])=>x===24&&w===8&&h===1);
+  assert.equal(bRects.length,2,'MOBT-1: underline+strikeout draws both bars');
+  assert.equal(bRects[0][4],'rgb(200,10,20)','MOBT-1: underline uses SGR 58 underline color');
+  assert.equal(bRects[1][4],'rgb(10,20,30)','MOBT-1: strikeout restores fg color instead of leaking underline color');
+  // Block cursor (shape=0) on wide cell spans 2*cellWidth-1 (=15).
+  socket.frame(0x21,T.v(3),T.v(3),T.v(1),T.v(1),C.concat(T.v(6),T.v(0),T.v(0)));
+  calls.strokes=[];await advance(16);
+  assert(calls.strokes.some(([x,,w])=>x===0.5&&w===15),'MOBT-1: block cursor on wide cell spans 2 cells');
+  // History row also underlines Flags::LINK (512).
+  handle.loadHistory();const hreq=T.reader(socket.sent.filter(a=>a[4]===0x12).at(-1).slice(5)).n();
+  socket.frame(0x26,T.v(hreq),T.v(1),T.v(0),T.v(0),T.v(1),C.concat(T.v(1),cell('L',512)));
+  assert.equal(find(root,'terminal-history').children[0].children[0].style.textDecoration,'underline','MOBT-1: historyRow underlines Flags::LINK');
+  // Op::Reset without Op::Title or Op::CursorStyle clears stale title and cursorStyle back to defaults.
+  socket.frame(0x21,T.v(4),T.v(4),T.v(1),T.v(1),C.concat(T.v(0),T.v(80),T.v(24)));
+  calls.rects=[];calls.strokes=[];await advance(16);
+  assert.equal(titles.at(-1),'','MOBT-1: Op::Reset clears stale OSC title');
+  assert(calls.rects.some(([x,,w,h])=>x===0&&w===1&&h===18),'MOBT-1: Op::Reset clears stale cursorStyle back to default bar');
+  calls.rects=calls.strokes=null;
+  handle.unmount();
+  // Verify client.js warmTerminal also negotiates FEAT_SCREEN_META (512n).
+  const clientSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/client.js'),'utf8');
+  class WarmWs extends EventTarget {
+   constructor(){super();this.readyState=1;this.sent=[];WarmWs.list.push(this);}
+   send(d){this.sent.push(d);}
+   close(){this.readyState=3;}
+  }
+  WarmWs.list=[];
+  const cCtx=vm.createContext({Event,EventTarget,AbortController,TextEncoder,TextDecoder,Uint8Array,Uint32Array,DataView,URL,URLSearchParams,Map,Set,Promise,console,queueMicrotask,WebSocket:WarmWs,crypto:require('node:crypto').webcrypto,setTimeout:()=>1,clearTimeout:()=>{},location:new URL('https://t.test/'),history:{replaceState(){}},document:new EventTarget(),navigator:{connection:new EventTarget()},MkCrypto:context.MkCrypto});
+  vm.runInContext(clientSrc,cCtx);
+  const tr=cCtx.KrillMobile.transport.create({url:'wss://t.test/ws',credentials:{device_id:'d',credential:'11'.repeat(32)},onStatus:()=>{}});
+  const conn=tr.connect();await flush();
+  const m2=WarmWs.list[0];m2.dispatchEvent(new Event('open'));await flush();
+  const chHex='22'.repeat(32);
+  let e=new Event('message');e.data=JSON.stringify({version:2,challenge:chHex});m2.dispatchEvent(e);await flush();
+  e=new Event('message');e.data=C.enc.encode(JSON.stringify({device_id:'d'}));m2.dispatchEvent(e);await flush();
+  e=new Event('message');e.data=T.frame(1,C.concat(T.v(1),T.v(1),T.v((1n<<56n)|8192n|512n|4096n|5n)));m2.dispatchEvent(e);await flush();
+  tr.prewarmTerminal();
+  const warmWs=WarmWs.list[1];assert(warmWs,'MOBT-1: warmTerminal opened socket');
+  e=new Event('message');e.data=JSON.stringify({version:2,challenge:chHex});warmWs.dispatchEvent(e);
+  const wHello=warmWs.sent.find(a=>a instanceof Uint8Array&&a[4]===2),wr=T.reader(wHello.slice(5));wr.n();wr.n();
+  assert((wr.u()&FEAT_META)!==0n,'MOBT-1: prewarmed client.js ClientHello negotiates FEAT_SCREEN_META (512n)');
+  tr.close();await conn.catch(()=>{});
+ }
+ // MOBT-2: Non-cancelable virtual-keyboard Enter (Android insertLineBreak/insertParagraph) sends \r instead of paste() + beforeinput deleteContentBackward honors armed Ctrl/Alt.
+ {
+  const {root,handle,socket}=await mount(2402,{preferences:{inputMode:'direct',fitToPhone:false}});
+  socket.autoAck=true;handle.focus();const capture=find(root,'live-capture');
+  // Bracketed paste ON: non-cancelable insertLineBreak sends raw \r (flushing held Hangul first), NOT \x1b[200~\n\x1b[201~.
+  socket.frame(0x2b,Uint8Array.of(0),T.v(32));
+  capture.value='가';event(capture,'input',{inputType:'insertText'});assert.deepEqual(inputs(socket),[]);
+  capture.value='가\n';event(capture,'input',{inputType:'insertLineBreak'});await flush();
+  assert.deepEqual(inputs(socket),['가','\r'],'MOBT-2: non-cancelable Enter flushes held Hangul and sends \\r even with bracketed paste ON');
+  // Armed Shift + non-cancelable Enter after held Hangul applies Shift to Enter (\x1b[13;2u), not the held syllable.
+  capture.value='나';event(capture,'input',{inputType:'insertText'});event(key(root,'shift'),'click');
+  capture.value='나\n';event(capture,'input',{inputType:'insertLineBreak'});await flush();
+  assert.deepEqual(inputs(socket).slice(-2),['나','\x1b[13;2u'],'MOBT-2: Shift+Enter applies Shift to Enter after flushing held Hangul');
+  // Bracketed paste OFF: non-cancelable insertParagraph sends \r without opening paste-review modal.
+  const dock=root.children.at(-1),dockBase=dock.children.length;
+  socket.frame(0x2b,Uint8Array.of(0),T.v(0));
+  capture.value='ls';event(capture,'input',{inputType:'insertText'});await flush();
+  capture.value='ls\n';event(capture,'input',{inputType:'insertParagraph'});await flush();
+  assert.equal(inputs(socket).at(-1),'\r','MOBT-2: non-cancelable insertParagraph sends \\r');
+  assert.equal(dock.children.length,dockBase,'MOBT-2: non-cancelable Enter never opens paste-review modal');
+  // Multi-newline payload still triggers paste review for safety.
+  capture.value='a\nb\n';event(capture,'input',{inputType:'insertLineBreak'});await flush();
+  assert.equal(dock.children.length,dockBase+1,'MOBT-2: multi-newline text still triggers paste-review');
+  event(dock.children.at(-1).children[2],'click');
+  // beforeinput deleteContentBackward honors armed Ctrl and Alt even when capture.value is non-empty.
+  handle.focus();capture.value='abc';event(capture,'input',{inputType:'insertText'});await flush();
+  event(key(root,'ctrl'),'click');
+  let bi=event(capture,'beforeinput',{inputType:'deleteContentBackward'});await flush();
+  assert.equal(bi.defaultPrevented,true,'MOBT-2: Ctrl+beforeinput Backspace intercepts non-empty capture');
+  assert.equal(inputs(socket).at(-1),'\x08','MOBT-2: Ctrl+Backspace sends \\x08');
+  assert.equal(key(root,'ctrl').getAttribute('aria-pressed'),'false');
+  capture.value='xyz';event(capture,'input',{inputType:'insertText'});await flush();
+  event(key(root,'alt'),'click');
+  bi=event(capture,'beforeinput',{inputType:'deleteContentBackward'});await flush();
+  assert.equal(bi.defaultPrevented,true,'MOBT-2: Alt+beforeinput Backspace intercepts non-empty capture');
+  assert.equal(inputs(socket).at(-1),'\x1b\x7f','MOBT-2: Alt+Backspace sends \\x1b\\x7f');
+  assert.equal(key(root,'alt').getAttribute('aria-pressed'),'false');
+  handle.unmount();
+ }
+ // MOBT-3: Native paste during IME composition defers through paste() (bracketed/review); bufferedComposing clears on invalidateInput & focus; inactiveComposition cleared on reactivation.
+ {
+  const {root,handle,socket}=await mount(2403,{preferences:{inputMode:'direct',fitToPhone:false}});
+  socket.autoAck=true;handle.focus();const capture=find(root,'live-capture');
+  socket.frame(0x2b,Uint8Array.of(0),T.v(32));
+  event(capture,'compositionstart');capture.value='한';event(capture,'input',{isComposing:true});
+  const pe=event(capture,'paste',{clipboardData:{getData:()=>'pasted\tval'}});
+  assert.equal(pe.defaultPrevented,true,'MOBT-3: paste during IME composition prevents raw bypass');
+  event(capture,'compositionend',{data:'한'});event(capture,'input',{inputType:'insertFromComposition'});await flush();
+  assert.deepEqual(inputs(socket),['한','\x1b[200~pasted\tval\x1b[201~'],'MOBT-3: deferred paste commits IME first then sends bracketed paste');
+  // Eventless Hangul setInputActive(false) -> setInputActive(true) clears stale inactiveComposition.
+  handle.focus();capture.value='가';event(capture,'input',{inputType:'insertText'});
+  handle.setInputActive(false);assert.equal(find(root,'command-input').value,'가');
+  handle.setInputActive(true);assert.equal(handle.getInputMode(),'direct');
+  handle.focus();event(capture,'compositionstart');capture.value='나';
+  handle.setInputMode('buffered');event(capture,'compositionend',{data:'나'});
+  assert.equal(find(root,'command-input').value,'가','MOBT-3: stale inactiveComposition after reactivation cannot overwrite draft');
+  // bufferedComposing never gets stuck after visibility hide / mode switch / disconnect.
+  const editor=find(root,'command-input'),form=find(root,'buffered-command');
+  editor.value='echo ok';event(editor,'input');
+  event(editor,'compositionstart');
+  assert.equal(api.updateBusy('2403'),true);
+  const h3=handle.setVisible(false);socket.frame(0x2c,T.v(0));await h3;
+  const s3=handle.setVisible(true);socket.frame(0x2c,T.v(0));await s3;
+  const beforeSubmit=inputs(socket).length;
+  event(form,'submit');await flush();
+  assert.equal(inputs(socket).length,beforeSubmit+1,'MOBT-3: hide/show clears bufferedComposing so buffered submit still works');
+  event(editor,'compositionstart');editor.focus();
+  editor.value='echo again';event(editor,'input');
+  event(form,'submit');await flush();
+  assert.equal(inputs(socket).length,beforeSubmit+2,'MOBT-3: command focus clears stuck bufferedComposing');
+  handle.unmount();
+ }
+ // MOBT-4: APP_CURSOR (DECCKM) emits SS3 for unmodified arrows/Home/End (CSI when modified); Ctrl+Space sends \x00; Alt+Shift+<char> uppercases.
+ {
+  const {root,handle,socket}=await mount(2404,{preferences:{inputMode:'direct',fitToPhone:false}});
+  socket.autoAck=true;handle.focus();const capture=find(root,'live-capture');
+  socket.frame(0x2b,Uint8Array.of(0),T.v(1)); // APP_CURSOR on
+  for (const [id,keyName,ss3] of [['arrowUp','ArrowUp','\x1bOA'],['arrowDown','ArrowDown','\x1bOB'],['arrowRight','ArrowRight','\x1bOC'],['arrowLeft','ArrowLeft','\x1bOD'],['home','Home','\x1bOH'],['end','End','\x1bOF']]) {
+   await handle.sendKey(id);assert.equal(inputs(socket).at(-1),ss3,`MOBT-4: sendKey ${id} under APP_CURSOR`);
+   event(capture,'keydown',{key:keyName});await flush();assert.equal(inputs(socket).at(-1),ss3,`MOBT-4: keydown ${keyName} under APP_CURSOR`);
+  }
+  handle.toggleShift(true);await handle.sendKey('arrowUp');assert.equal(inputs(socket).at(-1),'\x1b[1;2A','MOBT-4: modified arrow stays CSI under APP_CURSOR');
+  socket.frame(0x2b,Uint8Array.of(0),T.v(0)); // APP_CURSOR off
+  await handle.sendKey('arrowUp');assert.equal(inputs(socket).at(-1),'\x1b[A','MOBT-4: arrow returns to CSI when APP_CURSOR off');
+  // Ctrl+Space and Alt+Ctrl+Space on accessory bar.
+  event(key(root,'ctrl'),'click');await handle.sendKey('space');assert.equal(inputs(socket).at(-1),'\x00','MOBT-4: accessory Ctrl+Space sends NUL');
+  event(key(root,'alt'),'click');event(key(root,'ctrl'),'click');await handle.sendKey('space');assert.equal(inputs(socket).at(-1),'\x1b\x00','MOBT-4: accessory Alt+Ctrl+Space sends ESC+NUL');
+  // Armed Shift + Alt + lowercase hardware key emits ESC + uppercase.
+  event(key(root,'shift'),'click');event(key(root,'alt'),'click');
+  event(capture,'keydown',{key:'a'});await flush();assert.equal(inputs(socket).at(-1),'\x1bA','MOBT-4: armed Alt+Shift+a emits \\x1bA');
+  handle.unmount();
+ }
+ // MOBT-5: MkKeyboard full iOS pan (occlusion=0, offsetTop=300) still resets scroll / tracks --viewport-top / keyboardOpen; fitSize adapts to fontScale and orientation while keyboard is open.
+ {
+  const {root,handle,socket}=await mount(2405,{preferences:{fitToPhone:true}});
+  const port=find(root,'terminal-scroll'),roles=()=>socket.sent.filter(a=>a[4]===0x17&&a[5]===1).map(a=>[...a.slice(5)]);
+  port.clientWidth=390;port.clientHeight=540;socket.frame(0x2c,T.v(0));await flush();await advance(150);
+  assert.deepEqual(roles().at(-1),[1,48,30]);socket.frame(0x2c,T.v(0));socket.frame(0x21,T.v(2),T.v(2),T.v(1),T.v(1),C.concat(T.v(0),T.v(48),T.v(30)));await flush();
+  // Full iOS Safari pan: innerHeight=844, vv.height=544, vv.offsetTop=300 -> occlusion=0, shrunk=300.
+  const scrolls=[],prevScrollTo=context.scrollTo;context.scrollTo=(x,y)=>scrolls.push([x,y]);
+  context.document.activeElement={closest:s=>s.includes('.command-dock')?{}:null};
+  viewport.offsetTop=300;viewport.height=544;port.clientHeight=240;event(viewport,'resize');await advance(16);
+  assert.deepEqual(scrolls,[[0,0]],'MOBT-5: full iOS pan still calls scrollTo(0,0)');
+  assert.equal(context.document.documentElement.style['--viewport-top'],'300px','MOBT-5: full iOS pan sets --viewport-top');
+  assert.equal(root.dataset.keyboardOpen,'true','MOBT-5: full iOS pan keeps keyboardOpen=true');
+  // Keyboard open + fontScale change refits rows with new cellHeight instead of stale fitRows=30.
+  const beforeFont=roles().length;
+  handle.setFontScale(1.5);await advance(200);
+  assert.equal(roles().length,beforeFont+1,'MOBT-5: fontScale change while keyboard open refits');
+  assert.equal(roles().at(-1)[2],Math.floor(540/(18*20/13)),'MOBT-5: rows recomputed with new cellHeight');
+  socket.frame(0x2c,T.v(0));await flush();
+  // Keyboard open + landscape orientation change (fullH drops 540 -> 260) refits rows instead of keeping portrait height.
+  handle.setFontScale(1);await advance(200);socket.frame(0x2c,T.v(0));await flush();
+  viewport.offsetTop=0;viewport.height=190;context.innerHeight=390;port.clientWidth=844;port.clientHeight=60;event(viewport,'resize');await advance(200);
+  assert.equal(roles().at(-1)[2],Math.floor(260/18),'MOBT-5: landscape rotation while keyboard open refits rows to new full height');
+  socket.frame(0x2c,T.v(0));await flush();
+  context.innerHeight=844;viewport.height=844;viewport.offsetTop=0;context.document.activeElement=null;context.scrollTo=prevScrollTo;
+  event(viewport,'resize');await advance(16);handle.unmount();
+ }
+ // MOBT-6: Scroll position preserved across setVisible(false/true) even when browser resets scrollTop/scrollLeft to 0 and fires hidden scroll; touchcancel cancels pinch without committing fontScale.
+ {
+  const {root,handle,socket}=await mount(2406,{preferences:{fitToPhone:false}});
+  const port=find(root,'terminal-scroll'),canvas=find(root,'terminal-grid');
+  port.clientHeight=400;port.scrollHeight=2000;port.scrollWidth=1000;
+  port.scrollTop=350;port.scrollLeft=80;event(port,'scroll');
+  assert.equal(find(root,'terminal-latest').hidden,false);
+  const hide=handle.setVisible(false);socket.frame(0x2c,T.v(0));await hide;
+  // Simulate DOM detach / display:none resetting scrollTop/scrollLeft to 0 and firing a scroll event while hidden.
+  port.scrollTop=0;port.scrollLeft=0;event(port,'scroll');
+  const show=handle.setVisible(true);socket.frame(0x2c,T.v(0));await show;await advance(16);
+  assert.equal(port.scrollTop,350,'MOBT-6: scrolled-up scrollTop restored after unhide/unpark');
+  assert.equal(port.scrollLeft,80,'MOBT-6: horizontal scrollLeft restored after unhide/unpark');
+  assert.equal(find(root,'terminal-latest').hidden,false,'MOBT-6: hidden scroll event did not clobber stick=false');
+  // touchcancel mid-pinch reverts transform and does NOT commit fontScale.
+  let prefScale=null;
+  handle.unmount();
+  const p2=await mount(2407,{preferences:{fitToPhone:false},onPreferenceChange:p=>{if(p.textScale)prefScale=p.textScale;}});
+  const port2=find(p2.root,'terminal-scroll'),canvas2=find(p2.root,'terminal-grid');
+  event(port2,'touchstart',{touches:[{clientX:100,clientY:100},{clientX:200,clientY:100}]});
+  event(port2,'touchmove',{touches:[{clientX:50,clientY:100},{clientX:250,clientY:100}]});
+  assert.notEqual(canvas2.style.transform,'');
+  event(port2,'touchcancel',{touches:[]});
+  assert.equal(canvas2.style.transform,'','MOBT-6: touchcancel clears pinch preview transform');
+  assert.equal(prefScale,null,'MOBT-6: touchcancel does not commit cancelled pinch fontScale');
+  p2.handle.unmount();
+ }
+ // MOBT-7: History refresh with empty hot + cold pages stays on 0x12 (never upgrades to 0x18 with stale skip); empty newer HistoryView reply stops looping; disconnected chained loadHistory enters disconnected (not error).
+ {
+  const root=new Element('div'),handle=context.mountFixture(root,2408,{preferences:{fitToPhone:false}});
+  await flush();const socket=context.sockets.at(-1),port=find(root,'terminal-scroll');
+  port.clientHeight=400;port.scrollHeight=1000;port.scrollTop=600;
+  socket.handshake((1n<<56n)|FEAT_HV|8192n|4096n|512n|5n);socket.screen('v1');await flush();
+  // Initial hot load returns 2 rows.
+  let req=T.reader(socket.sent.filter(a=>a[4]===0x12).at(-1).slice(5)).n();
+  socket.frame(0x26,T.v(req),T.v(2),T.v(1),T.v(0),T.v(2),C.concat(T.v(1),cell('a')),C.concat(T.v(1),cell('b')));
+  // New output bumps historyVersion, then user scrolls up -> refresh=true (0x12 hot).
+  socket.screen('v2');port.scrollTop=550;event(port,'scroll');
+  const h12Count=socket.sent.filter(a=>a[4]===0x12).length,h18Before=socket.sent.filter(a=>a[4]===0x18).length;
+  req=T.reader(socket.sent.filter(a=>a[4]===0x12).at(-1).slice(5)).n();
+  // Hot is now empty (total=0), 2 cold pages exist -> must chain 0x12 cold page 1 skip 0, NOT 0x18 with skip=2!
+  socket.frame(0x26,T.v(req),T.v(0),T.v(2),T.v(0),T.v(0));
+  assert.equal(socket.sent.filter(a=>a[4]===0x18).length,h18Before,'MOBT-7: empty hot refresh does not upgrade mid-refresh to 0x18 with stale skip');
+  assert.equal(socket.sent.filter(a=>a[4]===0x12).length,h12Count+1,'MOBT-7: empty hot refresh chains 0x12 cold fetch');
+  const cr=T.reader(socket.sent.filter(a=>a[4]===0x12).at(-1).slice(5));cr.n();assert.equal(cr.n(),1);assert.equal(cr.n(),1);assert.equal(cr.n(),0,'MOBT-7: chained cold fetch starts at skip=0');
+  // Disconnected socket during empty chained loadHistory (page 1 -> page 0) transitions to disconnected, never error.
+  const nextReq=T.reader(socket.sent.filter(a=>a[4]===0x12).at(-1).slice(5)).n();
+  socket.readyState=3;
+  socket.frame(0x26,T.v(nextReq),T.v(0),T.v(2),T.v(0),T.v(0));
+  assert.equal(root.dataset.phase,'disconnected','MOBT-7: disconnected chained loadHistory enters disconnected, not error');
+  handle.unmount();
+  // Empty 0x2d reply on loadNewerHistory never triggers an infinite loop.
+  const r2=new Element('div'),h2=context.mountFixture(r2,2409,{preferences:{fitToPhone:false}});
+  await flush();const s2=context.sockets.at(-1),p2=find(r2,'terminal-scroll');
+  p2.clientHeight=400;p2.scrollHeight=20000;p2.scrollTop=19600;
+  s2.handshake((1n<<56n)|FEAT_HV|8192n|4096n|512n|5n);s2.screen('hv');await flush();
+  const mkRows=n=>Array.from({length:n},(_,i)=>C.concat(T.v(1),cell(String(i%10))));
+  // Load 1000 hot rows via 0x12 (hot exhausted, pages=2).
+  let r12=T.reader(s2.sent.filter(a=>a[4]===0x12).at(-1).slice(5)).n();
+  s2.frame(0x26,T.v(r12),T.v(1000),T.v(2),T.v(0),T.v(1000),...mkRows(1000));
+  p2.scrollTop=0;event(p2,'scroll');
+  let r18=T.reader(s2.sent.filter(a=>a[4]===0x18).at(-1).slice(5)).n();
+  s2.frame(0x2d,T.v(r18),T.v(5),T.v(2409),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0),T.v(1000),T.v(1500),T.v(1),T.v(300),...mkRows(300));
+  // Now historyWindowStart=300, historyWindowed=true. Scroll near bottom -> loadNewerHistory fires 0x18.
+  p2.scrollTop=19500;event(p2,'scroll');
+  const sentBefore=s2.sent.filter(a=>a[4]===0x18).length;
+  const nr=T.reader(s2.sent.filter(a=>a[4]===0x18).at(-1).slice(5)).n();
+  s2.frame(0x2d,T.v(nr),T.v(5),T.v(2409),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0),T.v(1500),T.v(1),T.v(0));
+  assert.equal(s2.sent.filter(a=>a[4]===0x18).length,sentBefore,'MOBT-7: empty newer HistoryView reply stops without infinite loop');
+  h2.unmount();
+ }
+ // MOBT-8: stale resize() rejection finally cannot clobber newer connection's resizePending; session.js attach() enforces setInputActive(activePane===0) on reconnect in split mode.
+ {
+  let routeCb;
+  const {root,handle,socket:sock1}=await mount(2410,{preferences:{fitToPhone:true},onRouteChange:fn=>{routeCb=fn;return()=>{};}});
+  const port=find(root,'terminal-scroll');port.clientHeight=400;
+  sock1.frame(0x2c,T.v(0));await flush();
+  // Start a resize on sock1, then immediately trigger route change before sock1 responds.
+  port.clientWidth=500;event(viewport,'resize');await advance(16+150);
+  routeCb();await flush();
+  const sock2=context.sockets.at(-1);assert.notEqual(sock2,sock1);
+  sock2.handshake();await flush();
+  // sock2 pipelined prefit() resize; first screen must reuse that pending resize without sending a duplicate.
+  const r2=()=>sock2.sent.filter(a=>a[4]===0x17&&a[5]===1);
+  assert.equal(r2().length,1,'MOBT-8: new connection sent 1 pipelined prefit resize');
+  sock2.screen();await flush();
+  assert.equal(r2().length,1,'MOBT-8: stale resize finally did not clear new connection resizePending');
+  sock2.frame(0x2c,T.v(0));await flush();
+  handle.unmount();
+  // Verify session.js primary reconnect in split mode (activePane===1) keeps primary inputActive=false.
+  const sessSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/session.js'),'utf8');
+  const sTimers=new Map();let sNext=0;
+  const sMounts=[];
+  const sCtx=vm.createContext({Event,EventTarget,AbortController,Map,Set,Promise,console,queueMicrotask,matchMedia:()=>({matches:true,addEventListener(){},removeEventListener(){}}),setTimeout:(fn,ms)=>{const id=++sNext;sTimers.set(id,fn);return id;},clearTimeout:id=>sTimers.delete(id),document:Object.assign(new EventTarget(),{createElement:t=>new Element(t),createElementNS:(_,t)=>new Element(t)}),KrillMobile:{terminal:{mount:(el,opts)=>{const h={el,opts,inputActive:undefined,setInputActive(a){this.inputActive=a;},setVisible(){},setQuestionActive(){},focus(){},unmount(){this.unmounted=true;}};sMounts.push(h);return h;}}}});
+  vm.runInContext(sessSrc,sCtx);
+  const s1={id:1,groupKey:'g',state:'Working',branch:null},s2={id:2,groupKey:'g',state:'Working',branch:null};
+  const g={key:'g',label:'repo',sessions:[s1,s2]};
+  const makeEl=(tag,text,cls)=>{const n=new Element(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;n.classList={add(){},remove(){},toggle(){},contains(){return false;}};n.querySelector=q=>q==='h1'?{parentElement:n}:null;n.insertBefore=(a)=>n.append(a);return n;};
+  const ctx={el:makeEl,button:(lbl,fn,cls)=>{const b=makeEl('button',lbl,cls);b.action=fn;return b;},icon:()=>makeEl('svg'),dot:()=>makeEl('span'),header:(t)=>{const h=makeEl('header');h.append(makeEl('h1',t));return h;},longPress:()=>()=>{},go:()=>{},backTo:()=>{},groupRoute:(_,id)=>`/g/${id}`,sessionKey:id=>`h:${id}`,savePreferences:()=>{},error:()=>{},refresh:async()=>{},sheet:()=>{},closeSheet:()=>{},transport:{terminalConnect:()=>({}),onRouteChange:()=>()=>{}},route:{groupKey:'g',sessionId:1},signal:new AbortController().signal,state:{connection:{phase:'ready'},snapshot:{capabilities:{}},sessions:new Map([[1,s1],[2,s2]]),groups:new Map([['g',g]]),preferences:{tabletSplits:{'h:tabletSplit':{session:2,active:1,direction:'auto'}}}}};
+  const view=sCtx.KrillMobile.screens.session(makeEl('div'),ctx);
+  const primary1=sMounts.find(m=>m.opts.sessionId===1);assert.equal(primary1.inputActive,false,'MOBT-8: initial primary in split with activePane=1 has inputActive=false');
+  primary1.opts.onStatus({phase:'disconnected',message:'Disconnected'});
+  // Trigger primary retry() timer.
+  for(const fn of [...sTimers.values()])fn();
+  const primary2=sMounts.filter(m=>m.opts.sessionId===1).at(-1);assert.notEqual(primary2,primary1);
+  assert.equal(primary2.inputActive,false,'MOBT-8: primary reconnect via retry() while activePane=1 keeps inputActive=false');
+  view.cleanup();
+ }
+ console.log('PASS MOBT-1..MOBT-8 mobile terminal regressions');
 }
 async function testHistoryViewAndScrollStability(){
  const FEAT_HV=1n<<24n,cell=ch=>C.concat(T.text(ch),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0)),row=t=>C.concat(T.v([...t].length),...[...t].map(cell));
