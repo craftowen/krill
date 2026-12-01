@@ -5520,6 +5520,22 @@ impl Shell {
         self.submit_chat_prompt_with_mode(key, ChatSubmitMode::Direct, true, window, cx);
     }
 
+    fn chat_drop_policy(&self, key: &ChatKey, cx: &gpui::App) -> krill_term::paste::DropPolicy {
+        if let Some(pane) = self.chat_pane(key) {
+            return self.drop_policy_for(pane, cx);
+        }
+        let windows = !key.0.is_remote() && cfg!(windows);
+        krill_term::paste::DropPolicy {
+            shell: if windows {
+                krill_term::paste::ShellFamily::WindowsUnknown
+            } else {
+                krill_term::paste::ShellFamily::Posix
+            },
+            image_attachments: false,
+            windows_images: windows,
+        }
+    }
+
     fn submit_chat_prompt_with_mode(
         &mut self,
         key: &ChatKey,
@@ -5595,9 +5611,13 @@ impl Shell {
                 .get(key)
                 .cloned()
                 .unwrap_or_default();
-            let Some(base_payload) =
-                build_chat_payload_with_tokens(&raw_text, &tokens, &attachments)
-            else {
+            let drop_policy = self.chat_drop_policy(key, cx);
+            let Some(base_payload) = build_chat_payload_with_tokens_for_policy(
+                &raw_text,
+                &tokens,
+                &attachments,
+                drop_policy,
+            ) else {
                 return;
             };
             let base_display = strip_image_token_spans(&raw_text, &tokens);
@@ -5695,8 +5715,13 @@ impl Shell {
             .get(key)
             .cloned()
             .unwrap_or_default();
-        let Some(base_payload) = build_chat_payload_with_tokens(&raw_text, &tokens, &attachments)
-        else {
+        let drop_policy = self.chat_drop_policy(key, cx);
+        let Some(base_payload) = build_chat_payload_with_tokens_for_policy(
+            &raw_text,
+            &tokens,
+            &attachments,
+            drop_policy,
+        ) else {
             return;
         };
         let base_display = strip_image_token_spans(&raw_text, &tokens);
@@ -6245,18 +6270,25 @@ fn classify_chat_clipboard_item(item: &gpui::ClipboardItem) -> ChatClipboardCont
             && !paths.paths().is_empty()
         {
             if has_valid_image {
-                let existing: Vec<DraftAttachment> = paths
-                    .paths()
-                    .iter()
-                    .filter(|p| p.exists())
-                    .cloned()
-                    .filter_map(DraftAttachment::from_path)
-                    .collect();
-                if !existing.is_empty() {
-                    return ChatClipboardContent::Attachments(existing);
+                let existing_paths: Vec<&std::path::PathBuf> =
+                    paths.paths().iter().filter(|p| p.exists()).collect();
+                if !existing_paths.is_empty() {
+                    let staged: Vec<DraftAttachment> = existing_paths
+                        .into_iter()
+                        .cloned()
+                        .filter_map(DraftAttachment::from_path)
+                        .collect();
+                    if !staged.is_empty() {
+                        return ChatClipboardContent::Attachments(staged);
+                    }
+                    // The copied path(s) exist on disk (e.g. a folder or macOS document package
+                    // rejected by `DraftAttachment::from_path`), not a dead screenshot temp path.
+                    // Never fall through to attaching Finder's icon TIFF as an image.
+                    return ChatClipboardContent::None;
                 }
                 skipped_dead_external_paths = true;
             } else {
+                let has_existing_paths = paths.paths().iter().any(|p| p.exists());
                 let staged: Vec<DraftAttachment> = paths
                     .paths()
                     .iter()
@@ -6265,6 +6297,9 @@ fn classify_chat_clipboard_item(item: &gpui::ClipboardItem) -> ChatClipboardCont
                     .collect();
                 if !staged.is_empty() {
                     return ChatClipboardContent::Attachments(staged);
+                }
+                if has_existing_paths {
+                    return ChatClipboardContent::None;
                 }
             }
         }
@@ -6466,13 +6501,57 @@ pub(super) fn strip_chat_image_markers(text: &str) -> String {
     strip_ranges_cleanly(text, &ranges)
 }
 
+fn format_chat_attachment_path(path: &[u8], policy: krill_term::paste::DropPolicy) -> String {
+    use krill_term::paste::{ShellFamily, quote_path, shell_quote};
+    let windows_target = policy.windows_images
+        || matches!(
+            policy.shell,
+            ShellFamily::Cmd | ShellFamily::PowerShell | ShellFamily::WindowsUnknown
+        );
+    if windows_target {
+        let shell = if policy.windows_images || policy.image_attachments {
+            ShellFamily::WindowsUnknown
+        } else {
+            policy.shell
+        };
+        if let Some(quoted) = quote_path(path, shell) {
+            return String::from_utf8_lossy(&quoted).into_owned();
+        }
+        // Chat View targets an AI agent composer rather than raw cmd.exe: keep paths with
+        // literal `%`/`!`/`$` (e.g. `매출 100%.pdf`) double-quoted instead of dropping Send.
+        if !path.is_empty() && !path.iter().any(|&b| b < 0x20 || b == 0x7f || b == b'"') {
+            return format!("\"{}\"", String::from_utf8_lossy(path));
+        }
+        if let Some(quoted) = quote_path(path, ShellFamily::PowerShell) {
+            return String::from_utf8_lossy(&quoted).into_owned();
+        }
+    }
+    let quoted = shell_quote(path);
+    String::from_utf8_lossy(&quoted).into_owned()
+}
+
 /// Orca places a pasted image where its chip sits: each image chip becomes that image's quoted
 /// path in place, a chip whose image was removed drops out, and images without a chip (or other
 /// files) lead the prompt as before.
+#[cfg(test)]
 pub(super) fn build_chat_payload_with_tokens(
     display_text: &str,
     tokens: &[gpui_component::input::InlineTokenSpan],
     attachments: &[DraftAttachment],
+) -> Option<String> {
+    build_chat_payload_with_tokens_for_policy(
+        display_text,
+        tokens,
+        attachments,
+        krill_term::paste::DropPolicy::default(),
+    )
+}
+
+pub(super) fn build_chat_payload_with_tokens_for_policy(
+    display_text: &str,
+    tokens: &[gpui_component::input::InlineTokenSpan],
+    attachments: &[DraftAttachment],
+    policy: krill_term::paste::DropPolicy,
 ) -> Option<String> {
     use krill_proto::os::ffi::OsStrExt as _;
     let mut text = String::with_capacity(display_text.len());
@@ -6501,8 +6580,10 @@ pub(super) fn build_chat_payload_with_tokens(
             if text.chars().next_back().is_some_and(|c| !c.is_whitespace()) {
                 text.push(' ');
             }
-            let quoted = krill_term::paste::shell_quote(att.path.as_os_str().as_bytes());
-            text.push_str(&String::from_utf8_lossy(&quoted));
+            text.push_str(&format_chat_attachment_path(
+                att.path.as_os_str().as_bytes(),
+                policy,
+            ));
             used.push(&att.path);
             just_inserted_path = true;
         }
@@ -6520,12 +6601,24 @@ pub(super) fn build_chat_payload_with_tokens(
         .filter(|a| !used.contains(&a.path.as_path()))
         .cloned()
         .collect();
-    build_submitted_chat_payload(&text, &rest)
+    build_submitted_chat_payload_with_policy(&text, &rest, policy)
 }
 
 pub(super) fn build_submitted_chat_payload(
     display_text: &str,
     attachments: &[DraftAttachment],
+) -> Option<String> {
+    build_submitted_chat_payload_with_policy(
+        display_text,
+        attachments,
+        krill_term::paste::DropPolicy::default(),
+    )
+}
+
+pub(super) fn build_submitted_chat_payload_with_policy(
+    display_text: &str,
+    attachments: &[DraftAttachment],
+    policy: krill_term::paste::DropPolicy,
 ) -> Option<String> {
     use krill_proto::os::ffi::OsStrExt as _;
     if attachments.is_empty() {
@@ -6533,10 +6626,7 @@ pub(super) fn build_submitted_chat_payload(
     }
     let escaped: Vec<String> = attachments
         .iter()
-        .map(|att| {
-            let quoted = krill_term::paste::shell_quote(att.path.as_os_str().as_bytes());
-            String::from_utf8_lossy(&quoted).into_owned()
-        })
+        .map(|att| format_chat_attachment_path(att.path.as_os_str().as_bytes(), policy))
         .collect();
     let joined = escaped.join(" ");
     if display_text.trim().is_empty() {

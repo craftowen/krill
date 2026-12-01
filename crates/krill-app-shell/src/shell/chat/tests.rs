@@ -3366,3 +3366,173 @@ fn display_feed_work_run_and_quote_fallback_hide_and_strip_quiet_marker() {
         Some("End with `[[KRILL_QUIET]]` when silent.")
     );
 }
+
+#[test]
+fn chat_payload_quoting_respects_windows_and_posix_drop_policies() {
+    use gpui_component::input::{InlineToken, InputContent};
+    use krill_term::paste::{DropPolicy, ShellFamily};
+    use std::path::PathBuf;
+
+    let att = |path: &str, display_name: &str, byte_len: u64, is_image: bool| DraftAttachment {
+        path: PathBuf::from(path),
+        preview_path: None,
+        display_name: display_name.into(),
+        byte_len,
+        is_image,
+    };
+
+    let win_codex = DropPolicy {
+        shell: ShellFamily::PowerShell,
+        image_attachments: true,
+        windows_images: true,
+    };
+    let win_pdf = att(r"C:\Users\owen\보고서.pdf", "보고서.pdf", 1200, false);
+    let win_hwp = att(r"C:\Users\owen\한글 문서.hwp", "한글 문서.hwp", 2400, false);
+    let win_hwpx = att(r"C:\Users\owen\공고문.hwpx", "공고문.hwpx", 3600, false);
+    let win_percent = att(r"C:\Users\owen\매출 100%.pdf", "매출 100%.pdf", 400, false);
+    let win_img = att(r"C:\Users\owen\it's a.png", "it's a.png", 512, true);
+
+    let win_payload = super::build_submitted_chat_payload_with_policy(
+        "요약해줘",
+        &[win_pdf, win_hwp, win_hwpx, win_percent],
+        win_codex,
+    )
+    .expect("Windows payload must build");
+    assert_eq!(
+        win_payload,
+        "\"C:\\Users\\owen\\보고서.pdf\" \"C:\\Users\\owen\\한글 문서.hwp\" \"C:\\Users\\owen\\공고문.hwpx\" \"C:\\Users\\owen\\매출 100%.pdf\" 요약해줘"
+    );
+
+    let token_text = "봐줘 [Image #1] 확인";
+    let token_start = token_text.find("[Image #1]").unwrap();
+    let content = InputContent::new(token_text)
+        .with_token(
+            token_start..(token_start + "[Image #1]".len()),
+            InlineToken::new(
+                format!("{IMAGE_TOKEN_PREFIX}{}", r"C:\Users\owen\it's a.png"),
+                "[Image #1]",
+            ),
+        )
+        .unwrap();
+    let win_inline = super::build_chat_payload_with_tokens_for_policy(
+        content.text(),
+        content.tokens(),
+        &[win_img],
+        win_codex,
+    )
+    .expect("Windows inline image payload must build");
+    assert_eq!(win_inline, "봐줘 \"C:\\Users\\owen\\it's a.png\" 확인");
+
+    let posix_codex = DropPolicy {
+        shell: ShellFamily::Posix,
+        image_attachments: true,
+        windows_images: false,
+    };
+    let posix_pdf = att("/tmp/보고서.pdf", "보고서.pdf", 1200, false);
+    let posix_hwp = att("/tmp/한글 문서.hwp", "한글 문서.hwp", 2400, false);
+    let posix_payload = super::build_submitted_chat_payload_with_policy(
+        "읽어줘",
+        &[posix_pdf.clone(), posix_hwp.clone()],
+        posix_codex,
+    )
+    .expect("POSIX payload must build");
+    assert_eq!(
+        posix_payload,
+        "'/tmp/보고서.pdf' '/tmp/한글 문서.hwp' 읽어줘"
+    );
+    let posix_attach_only = super::build_submitted_chat_payload_with_policy(
+        "   ",
+        &[posix_pdf, posix_hwp],
+        posix_codex,
+    )
+    .expect("POSIX attachment-only payload must build");
+    assert_eq!(posix_attach_only, "'/tmp/보고서.pdf' '/tmp/한글 문서.hwp'");
+}
+
+#[test]
+fn classify_chat_clipboard_rejects_finder_folder_without_attaching_icon_tiff() {
+    let base = std::env::temp_dir().join(format!(
+        "krill-chat-clipboard-finder-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let folder = base.join("한글패키지.pages");
+    std::fs::create_dir_all(&folder).unwrap();
+    let pdf_file = base.join("보고서.pdf");
+    let hwp_file = base.join("한글문서.hwp");
+    std::fs::write(&pdf_file, b"%PDF-1.7\n").unwrap();
+    std::fs::write(&hwp_file, b"HWP").unwrap();
+
+    let icon_tiff = gpui::Image::from_bytes(gpui::ImageFormat::Tiff, vec![0x49, 0x49, 0x2A, 0x00]);
+    let screenshot_png =
+        gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![0x89, 0x50, 0x4E, 0x47]);
+
+    // 1. Existing directory/package copied in Finder with accompanying icon TIFF must NOT attach icon.
+    let folder_item = gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [folder.clone()].into_iter().collect(),
+            )),
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new("한글패키지.pages".into())),
+            gpui::ClipboardEntry::Image(icon_tiff.clone()),
+        ],
+    };
+    assert!(
+        matches!(
+            super::classify_chat_clipboard_item(&folder_item),
+            super::ChatClipboardContent::None
+        ),
+        "existing non-regular folder/package must not fall through to Finder icon TIFF"
+    );
+
+    // 2. Existing regular PDF & HWP copied in Finder with accompanying icon TIFF must attach files.
+    let docs_item = gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [pdf_file.clone(), hwp_file.clone()].into_iter().collect(),
+            )),
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new(
+                "보고서.pdf\n한글문서.hwp".into(),
+            )),
+            gpui::ClipboardEntry::Image(icon_tiff),
+        ],
+    };
+    match super::classify_chat_clipboard_item(&docs_item) {
+        super::ChatClipboardContent::Attachments(atts) => {
+            assert_eq!(atts.len(), 2);
+            assert_eq!(atts[0].display_name, "보고서.pdf");
+            assert!(!atts[0].is_image);
+            assert_eq!(atts[1].display_name, "한글문서.hwp");
+            assert!(!atts[1].is_image);
+        }
+        _ => panic!("expected document attachments for Finder-copied PDF and HWP"),
+    }
+
+    // 3. Dead non-existent screenshot temp path with real PNG image still falls back to image (OWE-927).
+    let dead_screenshot = gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [base.join("deleted-screenshot.png")].into_iter().collect(),
+            )),
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new(
+                "deleted-screenshot.png".into(),
+            )),
+            gpui::ClipboardEntry::Image(screenshot_png),
+        ],
+    };
+    match super::classify_chat_clipboard_item(&dead_screenshot) {
+        super::ChatClipboardContent::Attachments(atts) => {
+            assert_eq!(atts.len(), 1);
+            assert!(
+                atts[0].is_image,
+                "dead screenshot path must fall back to saved clipboard image"
+            );
+            std::fs::remove_file(&atts[0].path).ok();
+        }
+        _ => panic!("dead screenshot path must still fall back to clipboard image attachment"),
+    }
+
+    std::fs::remove_dir_all(&base).ok();
+}

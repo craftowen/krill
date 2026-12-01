@@ -6,6 +6,8 @@
 // 않는다. 같은 디스플레이를 이미 구독 중이면 `start_display_link`가 그대로 둔다(매번 CVDisplayLink 스레드가 새로 생겼다).
 // Krill modification (Apache-2.0 §4(b)): resume deferred presentation when an
 // on-demand drawable arrives, instead of retaining an unused prefetched drawable.
+// Krill modification (Apache-2.0 §4(b)): accept modern `public.file-url` (`NSPasteboardTypeFileURL`)
+// drags alongside legacy `NSFilenamesPboardType` and resolve file-reference URLs safely.
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
@@ -1100,10 +1102,10 @@ impl MacWindow {
                 target_screen,
             );
             assert!(!native_window.is_null());
+            let dragged_types = [NSFilenamesPboardType, ns_string("public.file-url")];
             let () = msg_send![
                 native_window,
-                registerForDraggedTypes:
-                    NSArray::arrayWithObject(nil, NSFilenamesPboardType)
+                registerForDraggedTypes: NSArray::arrayWithObjects(nil, &dragged_types)
             ];
             let () = msg_send![
                 native_window,
@@ -3825,20 +3827,14 @@ extern "C" fn perform_drag_operation(this: &Object, _: Sel, dragging_info: id) -
 }
 
 fn external_paths_from_event(dragging_info: *mut Object) -> Option<ExternalPaths> {
-    let mut paths = SmallVec::new();
+    // SAFETY: AppKit passes a valid `id<NSDraggingInfo>` to drag delegate callbacks.
     let pasteboard: id = unsafe { msg_send![dragging_info, draggingPasteboard] };
-    let filenames = unsafe { NSPasteboard::propertyListForType(pasteboard, NSFilenamesPboardType) };
-    if filenames == nil {
+    if pasteboard == nil {
         return None;
     }
-    for file in unsafe { filenames.iter() } {
-        let path = unsafe {
-            let f = NSString::UTF8String(file);
-            CStr::from_ptr(f).to_string_lossy().into_owned()
-        };
-        paths.push(PathBuf::from(path))
-    }
-    Some(ExternalPaths(paths))
+    // SAFETY: `pasteboard` is a non-nil `NSPasteboard *` returned by AppKit.
+    let paths = unsafe { crate::pasteboard::read_external_paths_from_pasteboard(pasteboard) };
+    (!paths.is_empty()).then_some(ExternalPaths(paths))
 }
 
 extern "C" fn conclude_drag_operation(this: &Object, _: Sel, _: id) {

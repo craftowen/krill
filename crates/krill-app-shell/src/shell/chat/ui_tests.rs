@@ -9446,3 +9446,58 @@ fn queued_pending_card_renders_dismiss_button_and_dismisses_cleanly(cx: &mut Tes
         );
     });
 }
+
+#[gpui::test]
+fn chat_view_file_drop_stops_propagation_and_does_not_double_attach(cx: &mut TestAppContext) {
+    let (shell, cx) = fixture(cx, "chat-drop-no-double-upload", vec![]);
+    let remote_host = krill_app_core::hosts::HostId::Remote("drop-dedup-remote".into());
+    let first_pane = shell.read_with(cx, |s, _| s.layout.focused().unwrap());
+    let second_pane = shell.update(cx, |s, cx| {
+        s.layout.set_host(first_pane, remote_host.clone());
+        s.apply_chat_poll_for_host(SESSION, remote_host.clone(), snapshot(vec![]), None);
+        s.layout.split(krill_app_core::layout::Axis::Horizontal);
+        let other = s.layout.focused().unwrap();
+        assert_ne!(other, first_pane);
+        cx.notify();
+        other
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        shell.read_with(cx, |s, _| s.layout.focused()),
+        Some(second_pane),
+        "second pane must start focused so drop also verifies focus handoff"
+    );
+
+    let before_attach_id = shell.read_with(cx, |s, _| s.chat.next_attach_id);
+    let feed = cx
+        .debug_bounds("desktop-chat-feed")
+        .expect("chat view feed must be mounted");
+    let dropped_paths = gpui::ExternalPaths(
+        [std::path::PathBuf::from("/tmp/보고서.pdf")]
+            .into_iter()
+            .collect(),
+    );
+
+    cx.simulate_event(gpui::FileDropEvent::Entered {
+        position: feed.center(),
+        paths: dropped_paths,
+    });
+    cx.simulate_event(gpui::FileDropEvent::Submit {
+        position: feed.center(),
+    });
+    cx.run_until_parked();
+
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.chat.next_attach_id,
+            before_attach_id.wrapping_add(1),
+            "dropping a file onto Chat View must fire attach_dropped_paths_to_chat once (not bubble to parent pane)"
+        );
+        assert_eq!(
+            s.layout.focused(),
+            Some(first_pane),
+            "dropping onto an unfocused Chat View pane must focus that pane"
+        );
+    });
+}

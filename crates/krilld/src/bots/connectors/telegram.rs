@@ -618,31 +618,49 @@ fn is_safe_attachment_mime(mime: &str) -> bool {
     !lower.contains("x-msdownload") && !lower.contains("x-executable") && !lower.contains("x-sh")
 }
 
-fn sanitize_attachment_filename(suggested: &str, file_path: &str) -> String {
-    let raw = if suggested.trim().is_empty() {
-        Path::new(file_path).file_name().map_or_else(
-            || "attachment.bin".to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        )
-    } else {
-        suggested.to_owned()
-    };
-    let clean: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(80)
-        .collect();
-    if clean.is_empty() || clean.starts_with('.') {
-        format!("file{clean}")
-    } else {
-        clean
+const MAX_ATTACHMENT_NAME_BYTES: usize = 160;
+
+fn truncate_filename_bytes(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_owned();
     }
+    let ext_budget = max_bytes.saturating_sub(8);
+    let (stem, ext) = match name.rfind('.') {
+        Some(at) if at > 0 && name.len().saturating_sub(at) <= ext_budget => name.split_at(at),
+        _ => (name, ""),
+    };
+    let mut end = stem.len().min(max_bytes.saturating_sub(ext.len()));
+    while !stem.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let head = stem
+        .get(..end)
+        .unwrap_or_default()
+        .trim_end_matches(['.', ' ']);
+    if head.is_empty() {
+        format!("file{ext}")
+    } else {
+        format!("{head}{ext}")
+    }
+}
+
+fn sanitize_attachment_filename(suggested: &str, file_path: &str) -> String {
+    let candidate = |raw: &str| {
+        let normalized = crate::mobile::pwa_rpc::compose_hangul_nfc(raw);
+        krill_proto::drop::sanitize_name(&normalized)
+    };
+    let from_suggested = (!suggested.trim().is_empty())
+        .then(|| candidate(suggested))
+        .flatten();
+    let from_path = || {
+        Path::new(file_path)
+            .file_name()
+            .and_then(|n| candidate(&n.to_string_lossy()))
+    };
+    let clean = from_suggested
+        .or_else(from_path)
+        .unwrap_or_else(|| "attachment.bin".to_owned());
+    truncate_filename_bytes(&clean, MAX_ATTACHMENT_NAME_BYTES)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1738,5 +1756,54 @@ mod tests {
 
         srv.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sanitize_attachment_filename_preserves_korean_and_strips_unsafe_chars() {
+        assert_eq!(
+            sanitize_attachment_filename("보고서.hwp", "docs/file_1"),
+            "보고서.hwp"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("계약서 (최종).hwpx", "docs/file_2"),
+            "계약서 (최종).hwpx"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("2026 사업계획서.pdf", "docs/file_3"),
+            "2026 사업계획서.pdf"
+        );
+        // macOS NFD Korean decomposes into Jamo; normalize back to readable NFC.
+        assert_eq!(
+            sanitize_attachment_filename(
+                "\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}.hwp",
+                "docs/file_4"
+            ),
+            "보고서.hwp"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("../../비밀/문서.pdf", "docs/file_5"),
+            "문서.pdf"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("보고서\n악성:이름?.hwpx", "docs/file_6"),
+            "보고서악성_이름_.hwpx"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("CON.hwp", "docs/file_7"),
+            "_CON.hwp"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("...", "docs/공고문.pdf"),
+            "공고문.pdf"
+        );
+        assert_eq!(sanitize_attachment_filename("", ""), "attachment.bin");
+        let long_korean = format!("{}.hwpx", "한".repeat(80));
+        let truncated = sanitize_attachment_filename(&long_korean, "docs/x");
+        assert!(truncated.len() <= MAX_ATTACHMENT_NAME_BYTES);
+        assert!(
+            Path::new(&truncated)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("hwpx"))
+        );
     }
 }

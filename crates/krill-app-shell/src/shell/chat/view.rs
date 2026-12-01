@@ -5492,6 +5492,10 @@ impl Shell {
             .on_drop(cx.listener({
                 let drop_key = key.clone();
                 move |this, paths: &gpui::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    if this.layout.focused() != Some(pane) {
+                        this.change(true, cx, |l| l.focus(pane));
+                    }
                     this.attach_dropped_paths_to_chat(&drop_key, paths, window, cx);
                 }
             }))

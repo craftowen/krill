@@ -10,6 +10,68 @@ const MAX_ITEMS: usize = 80;
 const MAX_VISITS: usize = 4096;
 const MAX_PATH: usize = 512;
 
+/// Zero-dependency Unicode Standard §3.12 Hangul NFD→NFC syllable composition.
+///
+/// Folds decomposed Hangul Jamo (`L + V [+ T]` and `LV + T`, as stored by macOS NFD paths)
+/// into NFC precomposed syllables (`U+AC00..=U+D7A3`) while leaving all other scalars intact.
+pub(crate) fn compose_hangul_nfc(text: &str) -> String {
+    const S_BASE: u32 = 0xAC00;
+    const L_BASE: u32 = 0x1100;
+    const L_COUNT: u32 = 19;
+    const V_BASE: u32 = 0x1161;
+    const V_COUNT: u32 = 21;
+    const T_BASE: u32 = 0x11A7;
+    const T_COUNT: u32 = 28;
+    const N_COUNT: u32 = V_COUNT * T_COUNT;
+    const S_COUNT: u32 = L_COUNT * N_COUNT;
+
+    if text.is_ascii() || !text.chars().any(|c| ('\u{1100}'..='\u{11FF}').contains(&c)) {
+        return text.to_owned();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let code = u32::from(ch);
+        if (L_BASE..L_BASE + L_COUNT).contains(&code)
+            && let Some(&next) = chars.peek()
+            && (V_BASE..V_BASE + V_COUNT).contains(&u32::from(next))
+        {
+            chars.next();
+            let l_index = code - L_BASE;
+            let v_index = u32::from(next) - V_BASE;
+            let mut t_index = 0;
+            if let Some(&trail) = chars.peek() {
+                let trail_code = u32::from(trail);
+                if (T_BASE + 1..T_BASE + T_COUNT).contains(&trail_code) {
+                    chars.next();
+                    t_index = trail_code - T_BASE;
+                }
+            }
+            let syllable = S_BASE + (l_index * V_COUNT + v_index) * T_COUNT + t_index;
+            if let Some(composed) = char::from_u32(syllable) {
+                out.push(composed);
+                continue;
+            }
+        }
+        if (S_BASE..S_BASE + S_COUNT).contains(&code)
+            && (code - S_BASE).is_multiple_of(T_COUNT)
+            && let Some(&trail) = chars.peek()
+        {
+            let trail_code = u32::from(trail);
+            if (T_BASE + 1..T_BASE + T_COUNT).contains(&trail_code) {
+                chars.next();
+                if let Some(composed) = char::from_u32(code + (trail_code - T_BASE)) {
+                    out.push(composed);
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn safe_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     !name.starts_with('.')
@@ -84,7 +146,7 @@ pub(super) fn load(cwd: &Path, query: &str) -> io::Result<Value> {
         return Err(invalid());
     }
     let root = cwd.canonicalize()?;
-    let query = query.to_lowercase();
+    let query = compose_hangul_nfc(query).to_lowercase();
     let mut scan = Scan {
         root: &root,
         query: &query,
@@ -157,8 +219,7 @@ impl Scan<'_> {
 
     fn matches_query(&self, path: &str) -> bool {
         self.query.is_empty()
-            || path
-                .replace(std::path::MAIN_SEPARATOR, "/")
+            || compose_hangul_nfc(&path.replace(std::path::MAIN_SEPARATOR, "/"))
                 .to_lowercase()
                 .contains(self.query)
     }

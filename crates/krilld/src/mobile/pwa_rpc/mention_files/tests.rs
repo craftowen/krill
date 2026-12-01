@@ -124,3 +124,41 @@ fn git_query_filters_before_consuming_max_visits() {
     assert_eq!(value["items"], json!([{"path":"src/zzz_target.rs"}]));
     assert_eq!(value["truncated"], false);
 }
+
+#[test]
+fn compose_hangul_nfc_and_nfd_korean_mention_matching() {
+    let nfd_report = "\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}.pdf";
+    let nfd_hwp = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.hwp";
+    let nfd_hwpx = "\u{1100}\u{1169}\u{11bc}\u{1100}\u{1169}\u{1106}\u{116e}\u{11ab}.hwpx";
+    assert_eq!(compose_hangul_nfc(nfd_report), "보고서.pdf");
+    assert_eq!(compose_hangul_nfc(nfd_hwp), "한글.hwp");
+    assert_eq!(compose_hangul_nfc(nfd_hwpx), "공고문.hwpx");
+    // LV syllable + trailing Jamo composes cleanly into LVT.
+    assert_eq!(compose_hangul_nfc("\u{D558}\u{11AB}"), "한");
+
+    let f = Fixture::new();
+    f.file(&format!("docs/{nfd_report}"));
+    f.file(&format!("docs/{nfd_hwp}"));
+    f.file("docs/공고문.hwpx");
+
+    let matched_pdf = load(&f.0, "보고서").unwrap();
+    assert_eq!(matched_pdf["items"].as_array().unwrap().len(), 1);
+    assert!(
+        compose_hangul_nfc(matched_pdf["items"][0]["path"].as_str().unwrap())
+            .ends_with("보고서.pdf")
+    );
+
+    let matched_hwp = load(&f.0, "한글").unwrap();
+    assert_eq!(matched_hwp["items"].as_array().unwrap().len(), 1);
+    assert!(
+        compose_hangul_nfc(matched_hwp["items"][0]["path"].as_str().unwrap()).ends_with("한글.hwp")
+    );
+
+    // NFD query also matches NFC filename on disk.
+    let matched_hwpx = load(
+        &f.0,
+        "\u{1100}\u{1169}\u{11bc}\u{1100}\u{1169}\u{1106}\u{116e}\u{11ab}",
+    )
+    .unwrap();
+    assert_eq!(matched_hwpx["items"], json!([{"path":"docs/공고문.hwpx"}]));
+}

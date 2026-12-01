@@ -1008,18 +1008,23 @@ globalThis.MkTerminalCodec = (() => {
       this.sendButton.type = "submit";
       this.form.append(this.command, this.sendButton);
       inputRow.append(this.form);
-      if (this.options.onPhoto) {
+      if (this.options.onPhoto || this.options.onFile) {
+        const hasFile = typeof this.options.onFile === "function";
         const photo = (this.photo = button(
             "photo-attach",
-            "Attach photo",
+            hasFile ? "Attach photo or file" : "Attach photo",
             "photo",
           )),
           images = make("input", "photo-picker"),
           files = make("input", "file-picker");
         images.type = files.type = "file";
-        images.accept = files.accept = "image/*";
+        images.accept = "image/*";
+        files.accept = hasFile ? "" : "image/*";
         images.setAttribute("aria-label", translate("Choose photo"));
-        files.setAttribute("aria-label", translate("Choose image file"));
+        files.setAttribute(
+          "aria-label",
+          translate(hasFile ? "Choose file" : "Choose image file"),
+        );
         images.hidden = files.hidden = true;
         accessory.append(photo);
         accessory.append(images, files);
@@ -1044,10 +1049,28 @@ globalThis.MkTerminalCodec = (() => {
           );
         });
         this.listen(this.abort.signal, "abort", () => clearTimeout(timer));
+        const isImageFile = (file) => {
+          const type = String(file?.type || "").toLowerCase(),
+            name = String(file?.name || "");
+          return Boolean(
+            type.startsWith("image/") ||
+              ((!type || type === "application/octet-stream") &&
+                (!name ||
+                  /\.(?:jpe?g|png|gif|webp|heic|heif|avif|bmp)$/i.test(name))),
+          );
+        };
         for (const picker of [images, files])
           this.listen(picker, "change", () => {
             const file = picker.files?.[0];
-            if (file) this.guard(() => this.options.onPhoto(file));
+            if (file) {
+              this.guard(() =>
+                hasFile && !isImageFile(file)
+                  ? this.options.onFile(file)
+                  : this.options.onPhoto
+                  ? this.options.onPhoto(file)
+                  : this.options.onFile(file),
+              );
+            }
             picker.value = "";
           });
       }
