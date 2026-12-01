@@ -253,6 +253,8 @@ fn make_mock_rpc(state: Arc<Mutex<MockState>>) -> BotRpcCall {
                     working: false,
                     label: "Bot Chat".to_owned(),
                     created_at_ms: 1_700_000_000_000,
+                    kind: krill_proto::bots::BotSessionKind::Home,
+                    last_error: None,
                 });
                 Ok(BotRpcResponse::SessionStarted {
                     bot_id: bot_id.clone(),
@@ -1120,6 +1122,8 @@ fn connectors_slack_manifest_composio_access_and_tools_relay_and_escape(cx: &mut
             connected: true,
             tool_count: 5,
             last_error: None,
+            bot_id: None,
+            tool_id: None,
         }],
         last_error: None,
     };
@@ -1402,6 +1406,8 @@ fn v2_groups_settings_memory_undo_decisions_and_connectors(cx: &mut TestAppConte
         working: false,
         label: "Existing Review".to_owned(),
         created_at_ms: 1_700_000_000_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     });
 
     let state = Arc::new(Mutex::new(mock));
@@ -2261,6 +2267,8 @@ fn home_panel_selects_rows_steps_items_and_lists_asks(cx: &mut TestAppContext) {
         working: false,
         label: String::new(),
         created_at_ms: now,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     });
     mock.upcoming = Some(krill_proto::bots::BotUpcoming {
         look_around_next_ms: Some(now + 3_600_000),
@@ -3008,6 +3016,8 @@ fn switching_bot_provider_in_settings_refreshes_models_and_clears_old_sessions(
         working: false,
         label: "Switch Bot".to_owned(),
         created_at_ms: 1_000,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     });
     mock.agent_models.insert(
         "agy".to_owned(),

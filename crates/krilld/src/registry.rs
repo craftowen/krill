@@ -461,6 +461,16 @@ impl Registry {
             tracing::warn!(kind = ?error.kind(), "orphan agent launch cleanup failed");
         }
         reg.status.retain(&live);
+        // DAEMON-8: Rehydrate BotsManager synchronously before draining spooled hooks
+        // whenever bots exist on disk so spooled Stop/UserPromptSubmit events during restart
+        // are never silently dropped.
+        if reg
+            .state_dir()
+            .is_some_and(|dir| crate::bots::store::BotStore::index_exists_at(&dir))
+            && let Ok(bots) = reg.bots()
+        {
+            bots.ensure_runtime_rehydrated(&reg);
+        }
         reg.drain_spool();
         if kept_count > 0 {
             reg.emit_telemetry(krill_proto::telemetry::Event::DaemonReattached(
@@ -546,7 +556,7 @@ impl Registry {
         for (id, e) in &hooked {
             self.discover_hook_identity(*id, e);
             self.maybe_rename_from_hook(*id, &e.payload, e.id);
-            if let Some(bots) = self.bots_if_initialized() {
+            if let Some(bots) = self.bots_if_configured() {
                 bots.on_hook_event(self, *id, e);
             }
             if status::is_turn_stop(&e.payload)
@@ -571,11 +581,29 @@ impl Registry {
     /// 감시 스냅샷 뒤 세션이 지워졌으면 그 상태를 다시 만들지 않는다.
     /// 셸이 남은 세션에서 에이전트만 끝났다. 그때까지의 프롬프트를 다음 에이전트에 보여 주지 않는다.
     pub(crate) fn agent_exited(&self, id: SessionId) {
-        if self.with_status(id, |s| s.exited(id)).is_some()
-            && let Some(dir) = self.state_dir()
-        {
-            krill_proto::git::forget_session_prompts(&dir, id, status::now_ns()).ok();
+        if self.with_status(id, |s| s.exited(id)).is_some() {
+            if let Some(dir) = self.state_dir() {
+                krill_proto::git::forget_session_prompts(&dir, id, status::now_ns()).ok();
+            }
+            // DAEMON-7: Notify BotsManager when an agent exits mid-turn so hookless/crashed
+            // turns clear `owner_turn_pending`/`schedule_running` and fail group/connector turns.
+            if let Some(bots) = self.bots_if_configured() {
+                bots.on_session_exited(self, id, None);
+            }
         }
+    }
+
+    /// Notifies [`crate::bots::BotsManager`] when `status::monitor` infers a non-hook
+    /// `Working -> Done` transition (`DAEMON-7`).
+    pub(crate) fn on_inferred_turn_done(&self, id: SessionId) {
+        if let Some(bots) = self.bots_if_configured() {
+            bots.on_inferred_turn_done(self, id);
+        }
+    }
+
+    /// Returns the last observed [`control::AgentState`] for `id` (`DAEMON-8`).
+    pub(crate) fn session_agent_state(&self, id: SessionId) -> control::AgentState {
+        self.status.get(id).state
     }
 
     pub(crate) fn with_status<T>(
@@ -624,6 +652,10 @@ impl Registry {
     /// lost orchestration terminal workers if state exists on disk.
     pub fn bind_self_arc(self: &Arc<Self>) {
         self.self_ref.set(Arc::downgrade(self)).ok();
+        // DAEMON-8: Patch live Weak<Registry> if BotsManager was eagerly initialized in `new`.
+        if let Some(bots) = self.bots.get() {
+            bots.bind_registry(Arc::downgrade(self));
+        }
         self.maybe_spawn_bot_boot();
         crate::rejoin::recovery::recover_lost_terminal_workers_on_boot(self);
     }
@@ -981,7 +1013,7 @@ impl Registry {
             if let Some(id) = session {
                 self.discover_hook_identity(id, &e);
                 self.maybe_rename_from_hook(id, &e.payload, e.id);
-                if let Some(bots) = self.bots_if_initialized() {
+                if let Some(bots) = self.bots_if_configured() {
                     bots.on_hook_event(self, id, &e);
                 }
                 if status::is_turn_stop(&e.payload)
@@ -1878,7 +1910,13 @@ impl Registry {
                     self.discard_settings(session);
                     os(&e)
                 })?;
-                crate::agent::pre_trust_workspace(&profile, &c.cwd, account.as_ref());
+                crate::agent::pre_trust_workspace_with_state(
+                    &profile,
+                    &c.cwd,
+                    account.as_ref(),
+                    state.as_deref(),
+                    false,
+                );
                 if !cfg!(test) && canonical == "agy" {
                     agy_prewarm = Some(
                         account
@@ -1984,7 +2022,13 @@ impl Registry {
         let session = self
             .reserve_session_id(Some(old))
             .map_err(|error| os(&error))?;
-        crate::agent::pre_trust_workspace(profile, &c.cwd, account.as_ref());
+        crate::agent::pre_trust_workspace_with_state(
+            profile,
+            &c.cwd,
+            account.as_ref(),
+            state.as_deref(),
+            false,
+        );
         let (launch, session_id, account) = crate::agent::fork_in(
             profile,
             permission,
@@ -2191,7 +2235,31 @@ impl Registry {
                         );
                     }
                 }
-                crate::agent::pre_trust_workspace(&effective_profile, &c.cwd, account.as_ref());
+                let is_bot_home = bot_launch
+                    .as_ref()
+                    .and_then(|bl| bl.mcp_cfg.bot_home.as_deref())
+                    .is_some_and(|h| crate::agent::same_workspace_dir(&cwd_path, h));
+                crate::agent::pre_trust_workspace_with_state(
+                    &effective_profile,
+                    &c.cwd,
+                    account.as_ref(),
+                    state.as_deref(),
+                    is_bot_home,
+                );
+                if let Some(bot_home) = bot_launch
+                    .as_ref()
+                    .and_then(|bl| bl.mcp_cfg.bot_home.as_deref())
+                    && !is_bot_home
+                {
+                    use krill_proto::os::ffi::OsStrExt as _;
+                    crate::agent::pre_trust_workspace_with_state(
+                        &effective_profile,
+                        bot_home.as_os_str().as_bytes(),
+                        account.as_ref(),
+                        state.as_deref(),
+                        true,
+                    );
+                }
                 let instructions = bot_launch
                     .as_ref()
                     .map(|bl| bl.instructions.as_str())
@@ -2229,9 +2297,27 @@ impl Registry {
                     profile: canonical.to_owned(),
                     permission: effective_permission,
                 };
+                // DAEMON-4: preserve predecessor launched_at and transcript_path across resume
+                // so chat polling's min_birth filter and direct transcript lookup never drop
+                // pre-resume conversation turns.
+                let preserved_transcript =
+                    if session_id.is_none() || resume_id.is_none() || session_id == resume_id {
+                        s.transcript_path.clone()
+                    } else {
+                        None
+                    };
                 if let Err(e) = self
                     .agents
-                    .remember_session(session, &metadata, session_id, c.cwd.clone(), account)
+                    .remember_resumed_session(
+                        session,
+                        old,
+                        &metadata,
+                        session_id,
+                        preserved_transcript,
+                        c.cwd.clone(),
+                        account,
+                        s.launched_at,
+                    )
                     .and_then(|()| match instructions {
                         Some(text) => self.agents.remember_bot_instructions(session, text),
                         None => Ok(()),
@@ -2269,7 +2355,31 @@ impl Registry {
                             return Err(os(&e));
                         }
                     };
-                    crate::agent::pre_trust_workspace(&profile, &c.cwd, account.as_ref());
+                    let is_bot_home = bot_launch
+                        .as_ref()
+                        .and_then(|bl| bl.mcp_cfg.bot_home.as_deref())
+                        .is_some_and(|h| crate::agent::same_workspace_dir(&cwd_path, h));
+                    crate::agent::pre_trust_workspace_with_state(
+                        &profile,
+                        &c.cwd,
+                        account.as_ref(),
+                        state.as_deref(),
+                        is_bot_home,
+                    );
+                    if let Some(bot_home) = bot_launch
+                        .as_ref()
+                        .and_then(|bl| bl.mcp_cfg.bot_home.as_deref())
+                        && !is_bot_home
+                    {
+                        use krill_proto::os::ffi::OsStrExt as _;
+                        crate::agent::pre_trust_workspace_with_state(
+                            &profile,
+                            bot_home.as_os_str().as_bytes(),
+                            account.as_ref(),
+                            state.as_deref(),
+                            true,
+                        );
+                    }
                     let (launch, session_id, account) = match crate::agent::resume_in_with_bot_mcp(
                         &profile,
                         permission,
@@ -2341,13 +2451,20 @@ impl Registry {
                     return Err(e);
                 }
             };
+        // DAEMON-3: Carry over daemon-managed bot chat log for non-VaultAgent runtimes across resume.
+        if let Some(dir) = self.state_dir() {
+            crate::bots::chat_log::inherit_log(&dir, old, session).ok();
+        }
         // Rebind bot ownership BEFORE `self.remove(old)` so old's removal never drops the
         // resurrected session from `runtime-bindings.json`.
         if let (Some(bots), Some(bl)) = (bots_mgr.as_ref(), bot_launch.take()) {
-            if let Some(rebound) = bots.rebind_session(old, session, pid, bl.grant_token.clone()) {
+            if let Some(rebound) =
+                bots.rebind_session(self, old, session, pid, bl.grant_token.clone(), true)
+            {
                 bots.revoke_launch_token(rebound.previous_token.as_ref());
             } else {
                 bots.adopt_resumed_session(
+                    self,
                     bl.bot_id,
                     session,
                     pid,
@@ -3307,6 +3424,11 @@ impl Registry {
         self.status.exited(id);
         drop(commit);
         if !closing {
+            // DAEMON-7: Non-closing exit (process crashed or exited naturally) must still
+            // finalize/fail any in-flight bot turn so group/connector/cron state never hangs.
+            if let Some(bots) = self.bots_if_configured() {
+                bots.on_session_exited(self, id, Some(status));
+            }
             return;
         }
         if !lock(&self.ids).ensure_ready() {
@@ -3355,8 +3477,8 @@ impl Registry {
         lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
         self.clear_sleeping(id);
         self.forget_failed_account_handoff(id, ids_durable);
-        if let Some(bots) = self.bots_if_initialized() {
-            bots.on_session_removed(id);
+        if let Some(bots) = self.bots_if_configured() {
+            bots.on_session_removed(Some(self), id);
         }
     }
 
@@ -3953,6 +4075,9 @@ impl Registry {
         let path_refs: Vec<&str> = extra_paths.iter().map(String::as_str).collect();
         let res = self.agents.clear_chat_binding(id, &sid_refs, &path_refs);
         crate::agent_history::vault::clear_live_agy_cache(id);
+        if let Some(dir) = self.state_dir() {
+            crate::bots::chat_log::remove_log(&dir, id);
+        }
         res
     }
 
@@ -4031,12 +4156,15 @@ impl Registry {
                 VaultAgent::OpenCode | VaultAgent::Pi => None,
             }
         });
+        let stored_is_fallback = stored
+            .as_ref()
+            .is_some_and(|s| self.agents.is_fallback_binding(id, s.session_id.as_deref()));
         if let Some(provider) = provider
             && !exited
             && root_pid > 0
-            && stored
-                .as_ref()
-                .is_some_and(|s| s.session_id.is_none() || s.transcript_path.is_none())
+            && stored.as_ref().is_some_and(|s| {
+                s.session_id.is_none() || s.transcript_path.is_none() || stored_is_fallback
+            })
         {
             let discovered = self.discover_live_identity_excluding(
                 provider,
@@ -4051,10 +4179,12 @@ impl Registry {
             {
                 // A process-owned file also covers external account homes that are
                 // absent from the daemon's configured transcript search roots.
-                // Never replace a launch/hook-bound conversation with another ID.
-                if stored
-                    .as_ref()
-                    .is_some_and(|s| s.session_id.as_deref().is_some_and(|id| id != found.id))
+                // Never replace a launch/hook-bound conversation with another ID
+                // (CWD fallback bindings may be upgraded to authoritative process identity).
+                if !stored_is_fallback
+                    && stored
+                        .as_ref()
+                        .is_some_and(|s| s.session_id.as_deref().is_some_and(|id| id != found.id))
                 {
                     return krill_proto::agent_history::ChatPollSnapshot {
                         agent: stored
@@ -4067,7 +4197,7 @@ impl Registry {
                 self.agents
                     .bind_discovered_session(id, &found.id, Some(&found.path));
                 if let Some(s) = &mut stored {
-                    if s.session_id.is_none() {
+                    if s.session_id.is_none() || stored_is_fallback {
                         s.session_id = Some(found.id);
                     }
                     let should_upgrade_db = s
@@ -4077,7 +4207,7 @@ impl Registry {
                         .is_some_and(|(old, new_path)| {
                             crate::agent::control::should_upgrade_agy_transcript_path(old, new_path)
                         });
-                    if (s.transcript_path.is_none() || should_upgrade_db)
+                    if (s.transcript_path.is_none() || should_upgrade_db || stored_is_fallback)
                         && let Some(p) = found
                             .path
                             .to_str()
@@ -4124,16 +4254,18 @@ impl Registry {
             claimed.1.insert(PathBuf::from(old_path));
         }
         let (snapshot, resolved) = if resolve_only {
-            crate::agent_history::chat::resolve_session_bounded(
+            crate::agent_history::chat::resolve_session_bounded_for(
                 self.state_dir().as_deref(),
+                Some(id),
                 stored.as_ref(),
                 &cwd,
                 min_birth,
                 &claimed,
             )
         } else {
-            crate::agent_history::chat::poll_session_bounded(
+            crate::agent_history::chat::poll_session_bounded_for(
                 self.state_dir().as_deref(),
+                Some(id),
                 stored.as_ref(),
                 &cwd,
                 offset,
@@ -4141,8 +4273,11 @@ impl Registry {
                 &claimed,
             )
         };
-        if let Some((path, sid)) = resolved
-            && stored.as_ref().is_some_and(|s| {
+        if let Some((path, sid)) = resolved {
+            let stored_is_fallback = self
+                .agents
+                .is_fallback_binding(id, stored.as_ref().and_then(|s| s.session_id.as_deref()));
+            let same_sid_needs_path = stored.as_ref().is_some_and(|s| {
                 s.session_id.as_deref() == Some(&sid)
                     && (s.transcript_path.is_none()
                         || s.transcript_path.as_deref().zip(path.to_str()).is_some_and(
@@ -4152,12 +4287,20 @@ impl Registry {
                                 )
                             },
                         ))
-            })
-        {
-            // Cwd/recency fallback is for displaying history only. It must never become
-            // authority to replace a live conversation during an account switch.
-            self.agents
-                .bind_discovered_session(id, &sid, Some(path.as_path()));
+            });
+            if !stored_is_fallback && same_sid_needs_path {
+                self.agents
+                    .bind_discovered_session(id, &sid, Some(path.as_path()));
+            } else if stored.as_ref().is_some_and(|s| s.session_id.is_none())
+                || (stored_is_fallback && same_sid_needs_path)
+            {
+                // DAEMON-4: Persist or upgrade unambiguous CWD/recency-discovered identity for
+                // hookless runtimes (`opencode`, `pi`, hookless `codex`) as a non-authoritative
+                // fallback without ever self-promoting an existing fallback into an authoritative
+                // binding (preserving account-switch retirement invariants).
+                self.agents
+                    .bind_fallback_session(id, &sid, Some(path.as_path()));
+            }
         }
         if !snapshot.items.is_empty() {
             use krill_proto::agent_history::ChatItemKind;
@@ -4400,7 +4543,26 @@ impl Registry {
         let before_end = tap.pulse().end;
         let status = self.status.get(session);
         let was_working = status.state == control::AgentState::Working;
-        Self::deliver_input_to_tap(&tap, bytes, submit).map_err(|e| os(&e))?;
+        // DAEMON-2: Route `submit == true` prompts on bound bot sessions through `BotRuntime`'s
+        // serialized readiness-gated owner prompt path so they await `preamble_gate`/
+        // `delivery_lock` and honor startup failure (`auth_required`/blocking screen), while
+        // keeping `submit == false` and raw Attach `Input` untouched for Terminal View.
+        let mut delivered_via_bot_runtime = false;
+        if submit
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && !text.trim().is_empty()
+            && let Some(bots) = self.bots_if_configured()
+            && let Some(bot_id) = bots.bot_id_for_session_in(self, session)
+        {
+            bots.deliver_owner_prompt_in(self, &bot_id, session, text)
+                .map_err(|err| match err {
+                    crate::bots::runtime::BotStartError::Refused(_) => Failure::Denied,
+                    crate::bots::runtime::BotStartError::Other(_) => Failure::Os(libc::EIO),
+                })?;
+            delivered_via_bot_runtime = true;
+        } else {
+            Self::deliver_input_to_tap(&tap, bytes, submit).map_err(|e| os(&e))?;
+        }
         self.acknowledge_retained_handoff(session);
         if submit && let Ok(text) = std::str::from_utf8(bytes) {
             self.voice().observe_prompt(
@@ -4409,8 +4571,8 @@ impl Registry {
                 text,
                 self.session_cwd(session),
             );
-            if let Some(bots) = self.bots.get() {
-                bots.on_owner_prompt_submitted(session, text);
+            if !delivered_via_bot_runtime && let Some(bots) = self.bots_if_configured() {
+                bots.on_owner_prompt_submitted_in(self, session, text);
             }
             if !status.agent.is_empty()
                 && status.state != control::AgentState::Exited
@@ -4562,6 +4724,20 @@ impl Registry {
         self.bots.get()
     }
 
+    /// Returns the [`crate::bots::BotsManager`] if initialized OR if `bots.json` exists on disk
+    /// (`DAEMON-8`), keeping strictly zero initialization overhead for non-bot installations while
+    /// ensuring hooks, exits, and prompt events never miss a bot before the first RPC arrives.
+    pub fn bots_if_configured(&self) -> Option<&Arc<crate::bots::BotsManager>> {
+        if let Some(existing) = self.bots.get() {
+            return Some(existing);
+        }
+        let dir = self.state_dir()?;
+        if !crate::bots::store::BotStore::index_exists_at(&dir) {
+            return None;
+        }
+        self.bots().ok()
+    }
+
     /// 데몬 종료 시 대기 중인 상태·닫힘 원장·세그먼트 표식을 제한 시간 내에 안전하게 비운다.
     pub fn flush_persistence(&self, timeout: Duration) {
         if let Some(store) = &self.store {
@@ -4669,7 +4845,12 @@ impl Registry {
                         .observe_prompt(VoiceTargetKind::GroupChat, group_id, text, None);
                 }
             }
-            BotRpcRequest::PostBotReply { bot_id, text, .. } => {
+            BotRpcRequest::PostBotReply { bot_id, text, .. }
+            | BotRpcRequest::SendBotChatPrompt {
+                bot_id,
+                prompt: text,
+                ..
+            } => {
                 self.voice()
                     .observe_prompt(VoiceTargetKind::BotChat, bot_id.as_str(), text, None);
             }
@@ -4736,6 +4917,28 @@ impl Registry {
     /// Returns the OS root PID for `id`, if registered in `Registry`.
     pub(crate) fn session_pid(&self, id: SessionId) -> Option<u32> {
         lock(&self.state).sessions.get(&id).map(|e| e.pid)
+    }
+
+    /// Resumes a dormant bot session through the full [`Self::resume`] path (`DAEMON-10`),
+    /// preserving conversation history, `launched_at`, `transcript_path`, daemon chat log,
+    /// bot MCP config, and rebinding `old -> new` with a readiness gate waiter (`DAEMON-9`).
+    pub(crate) fn resume_bot_session(&self, old: SessionId) -> Result<(SessionId, u32), String> {
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let create = Create {
+            program: Program::Login,
+            cwd: Vec::new(),
+            cols: 120,
+            rows: 40,
+            account: None,
+        };
+        match self.resume(&peer, old, create) {
+            Ok(Reply::Resumed { session, pid }) => Ok((session, pid)),
+            Ok(other) => Err(format!("unexpected resume reply: {other:?}")),
+            Err(fail) => Err(format!("failed to resume bot session {}: {fail:?}", old.0)),
+        }
     }
 
     /// Closes/terminates a bot-managed PTY session cleanly, or permanently marks a dormant
@@ -4953,7 +5156,13 @@ impl Registry {
             stored.account.as_ref(),
             resume_id.as_deref(),
         )?;
-        crate::agent::pre_trust_workspace(profile, &cwd, account.as_ref());
+        crate::agent::pre_trust_workspace_with_state(
+            profile,
+            &cwd,
+            account.as_ref(),
+            state.as_deref(),
+            false,
+        );
         let (mut launch, session_id, account) = crate::agent::resume_in_with_bot_instructions(
             profile,
             stored.permission,
@@ -5154,7 +5363,28 @@ impl Registry {
                 canonical,
             )));
         }
-        crate::agent::pre_trust_workspace(&profile, &cwd_bytes, account.as_ref());
+        let is_bot_home = bot_mcp
+            .and_then(|m| m.bot_home.as_deref())
+            .is_some_and(|h| crate::agent::same_workspace_dir(cwd, h));
+        crate::agent::pre_trust_workspace_with_state(
+            &profile,
+            &cwd_bytes,
+            account.as_ref(),
+            state.as_deref(),
+            is_bot_home,
+        );
+        if let Some(bot_home) = bot_mcp.and_then(|m| m.bot_home.as_deref())
+            && !is_bot_home
+        {
+            use krill_proto::os::ffi::OsStrExt as _;
+            crate::agent::pre_trust_workspace_with_state(
+                &profile,
+                bot_home.as_os_str().as_bytes(),
+                account.as_ref(),
+                state.as_deref(),
+                true,
+            );
+        }
         let metadata = control::AgentLaunch {
             profile: canonical.to_owned(),
             permission,
@@ -5361,7 +5591,13 @@ impl Registry {
             account,
         )
         .inspect_err(|_| self.discard_settings(session))?;
-        crate::agent::pre_trust_workspace(&profile, &cwd, account.as_ref());
+        crate::agent::pre_trust_workspace_with_state(
+            &profile,
+            &cwd,
+            account.as_ref(),
+            Some(&dir),
+            false,
+        );
         let metadata = control::AgentLaunch {
             profile: canonical.to_owned(),
             permission: agents.permission,
@@ -6360,8 +6596,23 @@ fn resolve_bot_cli_executable(
     {
         return Some(found);
     }
-    krill_proto::os::home_dir()
-        .and_then(|home| krill_proto::agent::which(program, home.join(".local/bin").as_os_str()))
+    if let Some(found) = krill_proto::os::home_dir().and_then(|home| {
+        #[cfg(unix)]
+        {
+            let fallback = crate::shell::fallback_agent_path(Some(home.as_os_str().as_bytes()));
+            krill_proto::agent::which(program, std::ffi::OsStr::from_bytes(&fallback))
+        }
+        #[cfg(not(unix))]
+        {
+            krill_proto::agent::which(program, home.join(".local/bin").as_os_str())
+        }
+    }) {
+        return Some(found);
+    }
+    // DAEMON-12: Refresh cached login PATH on miss so freshly installed CLIs work without
+    // restarting krilld.
+    let refreshed_path = std::ffi::OsStr::from_bytes(crate::shell::refresh_login_path());
+    krill_proto::agent::which(program, refreshed_path)
 }
 
 /// Preflights native Antigravity credentials before spawning a background/bot/scheduled/resumed

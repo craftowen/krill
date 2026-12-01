@@ -1293,6 +1293,8 @@ mod tests {
             working: false,
             label: "Home".to_owned(),
             created_at_ms: 1_700_000_000_100,
+            kind: krill_proto::bots::BotSessionKind::Home,
+            last_error: None,
         };
         let sessions = vec![session];
 
@@ -1580,6 +1582,8 @@ mod tests {
             working: false,
             label: "크릴".to_owned(),
             created_at_ms: 1_700_000_001_000,
+            kind: krill_proto::bots::BotSessionKind::Home,
+            last_error: None,
         };
         let live_other = BotSessionSummary {
             session_id: SessionId(41_900),
@@ -1590,6 +1594,8 @@ mod tests {
             working: false,
             label: "Slack".to_owned(),
             created_at_ms: 1_700_000_002_000,
+            kind: krill_proto::bots::BotSessionKind::External,
+            last_error: None,
         };
 
         let snap = sidebar_snapshot(&[bot], &[], &[], &[live_other, dormant_home]);

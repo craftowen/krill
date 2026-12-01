@@ -1016,7 +1016,7 @@ fn merge_loopback_no_proxy(env: &mut Vec<(Vec<u8>, Vec<u8>)>) {
     env.push((b"no_proxy".to_vec(), merged));
 }
 
-fn same_workspace_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_workspace_dir(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -1217,6 +1217,10 @@ pub(crate) fn resume_in_with_bot_mcp(
         launch.argv.push(b"resume".to_vec());
         if let Some(id) = &kept_id {
             launch.argv.push(id.as_bytes().to_vec());
+        } else {
+            // DAEMON-4: bare `codex resume` opens an interactive picker TUI that stalls bot/chat
+            // resumes; `--last` resumes the most recent conversation in this cwd non-interactively.
+            launch.argv.push(b"--last".to_vec());
         }
         files_guard.disarm();
         return Ok((launch, kept_id, account));
@@ -1681,24 +1685,120 @@ pub(crate) fn is_trust_preset_enabled_in(state_dir: Option<&Path>) -> bool {
     krill_proto::git::is_workspace_trust_preset_enabled(state_dir)
 }
 
+/// Returns `true` when `cwd` is a Krill-owned bot home directory under `<state_dir>/bots/<slug>`.
+fn is_krill_managed_bot_home(state_dir: Option<&Path>, cwd: &Path) -> bool {
+    let Some(state) = state_dir else {
+        return false;
+    };
+    let bots_dir = state.join("bots");
+    let norm_bots = std::fs::canonicalize(&bots_dir).unwrap_or(bots_dir);
+    let norm_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    norm_cwd != norm_bots && norm_cwd.starts_with(&norm_bots)
+}
+
+/// Ensures Krill's async Antigravity (`agy`) hook bundle is installed in `<target_home>/.gemini/config/hooks.json`
+/// when missing or outdated (`DAEMON-7`). Existing user hooks in the same file are preserved.
+pub(crate) fn ensure_agy_hooks_installed_in(
+    target_home: &Path,
+    krill_exe: &Path,
+) -> io::Result<bool> {
+    if target_home.as_os_str().is_empty() || krill_exe.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    let Some(command) =
+        krill_proto::agent::hooks::command(krill_exe, krill_proto::agent::hooks::Agent::Agy)
+    else {
+        return Ok(false);
+    };
+    let _guard = crate::session::lock(&TRUST_LOCK);
+    let target = target_home.join(".gemini/config/hooks.json");
+    let orig_bytes = read_trust_file_snapshot(&target)?;
+    let orig_str = match orig_bytes.as_deref() {
+        Some(b) if !b.iter().all(u8::is_ascii_whitespace) => {
+            Some(std::str::from_utf8(b).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "hooks.json is not utf-8")
+            })?)
+        }
+        _ => None,
+    };
+    if let Some(text) = orig_str
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(krill_bundle) = val.as_object().and_then(|o| o.get("krill"))
+        && krill_bundle
+            .to_string()
+            .contains(krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER)
+    {
+        return Ok(false);
+    }
+    let next = krill_proto::agent::hooks::install_agent_json(
+        orig_str,
+        krill_proto::agent::hooks::Agent::Agy,
+        &command,
+    )?;
+    write_trust_file_cas(&target, orig_bytes.as_deref(), next.as_bytes(), None)
+}
+
 /// 에이전트 실행 전에 작업 디렉터리를 각 CLI의 로컬 trust 설정에 사전 등록해 첫 실행 trust
-/// 대화상자로 워커가 멈추지 않게 한다. Antigravity CLI(`agy`)는 항상 선택 계정 프로필 home의
-/// `~/.gemini/antigravity-cli/settings.json` `trustedWorkspaces`에 등록하고(OWE-706),
-/// Claude·Codex·Cursor는 사용자 동의(설정 토글 `workspace-trust-preset.enabled`, 기본 꺼짐)가
-/// 켜져 있을 때만 등록한다(OWE-737).
+/// 대화상자로 워커가 멈추지 않게 한다. Antigravity CLI(`agy`)와 Krill 소유 봇 홈 디렉터리
+/// (`<state_dir>/bots/<slug>/`)는 항상 사전 신뢰하고(OWE-706, `DAEMON-1`),
+/// 외부 사용자 워크스페이스의 Claude·Codex·Cursor는 사용자 동의(설정 토글
+/// `workspace-trust-preset.enabled`, 기본 꺼짐)가 켜져 있을 때만 등록한다(OWE-737).
 ///
 /// 참고: `.ref/orca/src/main/providers/claude.ts`, `codex.ts`, `cursor.ts`
 /// (Copyright (c) 2026 Lovecast Inc., MIT License, `.ref/orca/LICENSE`).
+#[cfg(all(test, unix))]
 pub(crate) fn pre_trust_workspace(profile: &Profile, cwd: &[u8], account: Option<&LaunchAccount>) {
+    pre_trust_workspace_with_state(
+        profile,
+        cwd,
+        account,
+        krill_proto::daemon::state_dir().as_deref(),
+        false,
+    );
+}
+
+/// Explicit-state variant of [`pre_trust_workspace`] used by [`crate::registry::Registry`] so
+/// bot home directories (`<state_dir>/bots/<slug>/`) are unconditionally pre-trusted for
+/// `claude`, `codex`, `cursor`, and `agy` while external workspaces remain consent-gated (`DAEMON-1`).
+pub(crate) fn pre_trust_workspace_with_state(
+    profile: &Profile,
+    cwd: &[u8],
+    account: Option<&LaunchAccount>,
+    state_dir: Option<&Path>,
+    is_bot_home: bool,
+) {
+    let host_home = trust_home_for_runtime();
+    let krill_exe = if host_home.is_some() {
+        mk_bin().ok()
+    } else {
+        None
+    };
+    let _ = pre_trust_workspace_for_home(
+        host_home.as_deref(),
+        krill_exe.as_deref(),
+        profile,
+        cwd,
+        account,
+        state_dir,
+        is_bot_home,
+    );
+}
+
+pub(crate) fn pre_trust_workspace_for_home(
+    host_home: Option<&Path>,
+    krill_exe: Option<&Path>,
+    profile: &Profile,
+    cwd: &[u8],
+    account: Option<&LaunchAccount>,
+    state_dir: Option<&Path>,
+    is_bot_home: bool,
+) -> bool {
     let agy = is(profile, "agy") || is(profile, "antigravity");
     let claude = is(profile, "claude");
     let codex = is(profile, "codex");
     let cursor = is(profile, "cursor") || is(profile, "cursor-agent");
     if !agy && !claude && !codex && !cursor {
-        return;
-    }
-    if !agy && !is_trust_preset_enabled_in(krill_proto::daemon::state_dir().as_deref()) {
-        return;
+        return false;
     }
     let account_dir = account
         .filter(|account| !account.dir.is_empty())
@@ -1706,27 +1806,37 @@ pub(crate) fn pre_trust_workspace(profile: &Profile, cwd: &[u8], account: Option
     let path = if cwd.is_empty() {
         match std::env::current_dir() {
             Ok(p) => p,
-            Err(_) => return,
+            Err(_) => return false,
         }
     } else {
         PathBuf::from(std::ffi::OsStr::from_bytes(cwd))
     };
+    let effective_bot_home = is_bot_home || is_krill_managed_bot_home(state_dir, &path);
+    if !agy && !effective_bot_home && !is_trust_preset_enabled_in(state_dir) {
+        return false;
+    }
     if agy {
-        if let (Some(host_home), Some(acc_home)) =
-            (trust_home_for_runtime(), account_dir.as_deref())
-        {
-            sync_agy_profile_hooks_in(&host_home, acc_home).ok();
+        if effective_bot_home && let Some(exe) = krill_exe {
+            if let Some(home) = host_home {
+                ensure_agy_hooks_installed_in(home, exe).ok();
+            }
+            if let Some(acc_home) = account_dir.as_deref() {
+                ensure_agy_hooks_installed_in(acc_home, exe).ok();
+            }
+        }
+        if let (Some(home), Some(acc_home)) = (host_home, account_dir.as_deref()) {
+            sync_agy_profile_hooks_in(home, acc_home).ok();
         }
         if let Some(acc_home) = account_dir.as_deref() {
             pre_trust_workspace_in(acc_home, &path).ok();
         }
-        if let Some(host_home) = trust_home_for_runtime() {
-            pre_trust_workspace_in(&host_home, &path).ok();
+        if let Some(home) = host_home {
+            pre_trust_workspace_in(home, &path).ok();
         }
-        return;
+        return host_home.is_some() || account_dir.is_some();
     }
-    let Some(home) = trust_home_for_runtime() else {
-        return;
+    let Some(home) = host_home else {
+        return false;
     };
     // 계정 프로필 폴더(CLAUDE_CONFIG_DIR·CODEX_HOME) → 프로필 env → 프로세스 env 순.
     let config_dir = |key: &str| {
@@ -1746,12 +1856,13 @@ pub(crate) fn pre_trust_workspace(profile: &Profile, cwd: &[u8], account: Option
             })
     };
     if claude {
-        pre_trust_claude_in(&home, config_dir("CLAUDE_CONFIG_DIR").as_deref(), &path).ok();
+        pre_trust_claude_in(home, config_dir("CLAUDE_CONFIG_DIR").as_deref(), &path).ok();
     } else if codex {
-        pre_trust_codex_in(&home, config_dir("CODEX_HOME").as_deref(), &path).ok();
+        pre_trust_codex_in(home, config_dir("CODEX_HOME").as_deref(), &path).ok();
     } else {
-        pre_trust_cursor_in(&home, &path).ok();
+        pre_trust_cursor_in(home, &path).ok();
     }
+    true
 }
 
 /// 새 워크트리 생성 시 동의 플래그가 켜져 있으면 Claude·Codex·Cursor·Antigravity 모두에 신뢰를 등록한다(OWE-737).

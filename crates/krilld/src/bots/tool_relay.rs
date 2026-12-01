@@ -461,6 +461,8 @@ impl BotToolRelay {
                 connected: true,
                 tool_count: BUILTIN_MCP_TOOL_COUNT,
                 last_error: None,
+                bot_id: None,
+                tool_id: None,
             });
         }
         for r in st.routes.values() {
@@ -476,6 +478,8 @@ impl BotToolRelay {
                 connected: addr.is_some() && err.is_none(),
                 tool_count,
                 last_error: err,
+                bot_id: Some(r.bot_id.clone()),
+                tool_id: Some(r.tool_id.clone()),
             });
         }
         BotToolRelayStatus {
@@ -2321,6 +2325,54 @@ mod tests {
             headers,
             vec![("x-api-key".to_owned(), "real-key".to_owned())]
         );
+
+        relay.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bots10_status_populates_bot_id_and_tool_id_on_registered_routes() {
+        let dir = std::env::temp_dir().join(format!("bots10-relay-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let secrets = Arc::new(SecretVault::with_static_key(dir.clone(), [0x55; 32]));
+        let relay = BotToolRelay::new(secrets);
+
+        let bot_id = BotId::new("bot-relay-id").unwrap();
+        let cred_id = make_cred_id(&bot_id, "sentry");
+        relay.register_route(ToolRoute {
+            cred_id: cred_id.clone(),
+            bot_id: bot_id.clone(),
+            tool_id: "sentry".to_owned(),
+            kind: RouteKind::McpTool,
+            name: "Sentry".to_owned(),
+            upstream_url: "https://mcp.sentry.dev/mcp".to_owned(),
+            auth_kind: BotMcpAuthKind::BearerHeader,
+            header_names: Vec::new(),
+            secret_ref: None,
+            fallback_secret_key: "mcp:sentry".to_owned(),
+        });
+        let _grant = relay
+            .mint_grant_for_creds(&bot_id, vec![cred_id.clone()])
+            .unwrap();
+
+        let status = relay.status();
+        assert!(status.running);
+        let builtin = status
+            .connected_tools
+            .iter()
+            .find(|t| t.id == BUILTIN_KRILL_CRED_ID)
+            .expect("built-in krill tool status");
+        assert_eq!(builtin.bot_id, None);
+        assert_eq!(builtin.tool_id, None);
+
+        let sentry = status
+            .connected_tools
+            .iter()
+            .find(|t| t.id == cred_id)
+            .expect("registered sentry tool status");
+        assert_eq!(sentry.bot_id.as_ref(), Some(&bot_id));
+        assert_eq!(sentry.tool_id.as_deref(), Some("sentry"));
 
         relay.shutdown();
         fs::remove_dir_all(&dir).ok();

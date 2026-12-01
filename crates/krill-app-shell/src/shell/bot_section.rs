@@ -556,6 +556,8 @@ impl Shell {
                             working: false,
                             label: String::new(),
                             created_at_ms: now_secs().saturating_mul(1000),
+                            kind: krill_proto::bots::BotSessionKind::Home,
+                            last_error: None,
                         };
                         if let Some(row) = this
                             .sidebar_bots

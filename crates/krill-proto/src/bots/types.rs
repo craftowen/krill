@@ -1568,15 +1568,128 @@ pub struct BotConnectorStatus {
 }
 
 /// Status of an upstream MCP server attached to the local bot tool relay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// On binary postcard wire formats, `bot_id` and `tool_id` are omitted from the frozen
+/// v0.4.4 6-field layout and carried as optional trailing wire metadata by
+/// [`super::BotRpcResponse::encode_wire_body`] / [`super::BotRpcResponse::decode_wire_body`]
+/// to preserve N-1 compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotToolServerStatus {
     pub id: String,
     pub name: String,
     pub endpoint_url: String,
     pub connected: bool,
     pub tool_count: u32,
-    #[serde(default)]
     pub last_error: Option<String>,
+    /// Owning bot identifier for this MCP server route (`None` for shared built-in relay).
+    pub bot_id: Option<BotId>,
+    /// Bot-local MCP tool identifier (`BotMcpToolConfig::id`) for UI correlation (`BOTS-10`).
+    pub tool_id: Option<String>,
+}
+
+impl Serialize for BotToolServerStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV044<'a> {
+            id: &'a str,
+            name: &'a str,
+            endpoint_url: &'a str,
+            connected: bool,
+            tool_count: u32,
+            last_error: &'a Option<String>,
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            id: &'a str,
+            name: &'a str,
+            endpoint_url: &'a str,
+            connected: bool,
+            tool_count: u32,
+            #[serde(default)]
+            last_error: &'a Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            bot_id: &'a Option<BotId>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            tool_id: &'a Option<String>,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                id: &self.id,
+                name: &self.name,
+                endpoint_url: &self.endpoint_url,
+                connected: self.connected,
+                tool_count: self.tool_count,
+                last_error: &self.last_error,
+                bot_id: &self.bot_id,
+                tool_id: &self.tool_id,
+            }
+            .serialize(serializer)
+        } else {
+            WireV044 {
+                id: &self.id,
+                name: &self.name,
+                endpoint_url: &self.endpoint_url,
+                connected: self.connected,
+                tool_count: self.tool_count,
+                last_error: &self.last_error,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotToolServerStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV044 {
+            id: String,
+            name: String,
+            endpoint_url: String,
+            connected: bool,
+            tool_count: u32,
+            #[serde(default)]
+            last_error: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            id: String,
+            name: String,
+            endpoint_url: String,
+            connected: bool,
+            tool_count: u32,
+            #[serde(default)]
+            last_error: Option<String>,
+            #[serde(default)]
+            bot_id: Option<BotId>,
+            #[serde(default)]
+            tool_id: Option<String>,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                id: h.id,
+                name: h.name,
+                endpoint_url: h.endpoint_url,
+                connected: h.connected,
+                tool_count: h.tool_count,
+                last_error: h.last_error,
+                bot_id: h.bot_id,
+                tool_id: h.tool_id,
+            })
+        } else {
+            let w = WireV044::deserialize(deserializer)?;
+            Ok(Self {
+                id: w.id,
+                name: w.name,
+                endpoint_url: w.endpoint_url,
+                connected: w.connected,
+                tool_count: w.tool_count,
+                last_error: w.last_error,
+                bot_id: None,
+                tool_id: None,
+            })
+        }
+    }
 }
 
 /// Status of Krill's local loopback MCP tool relay server.
@@ -1735,22 +1848,187 @@ pub struct BotMemoryTopicInfo {
     pub updated_at_ms: u64,
 }
 
+/// Purpose category of a PTY session associated with a bot (`DAEMON-6`).
+///
+/// Prevents Group, Schedule, Suggestion, External, or secondary Chat sessions from
+/// hijacking the bot's primary `Home` direct chat across UI reloads and daemon restarts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotSessionKind {
+    #[default]
+    Home,
+    Chat,
+    Group,
+    Schedule,
+    Suggestion,
+    External,
+}
+
 /// Live or recently tracked PTY session associated with a bot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// On binary postcard wire formats, `kind` and `last_error` are omitted from the frozen
+/// v0.4.4 8-field layout and carried as optional trailing wire metadata by
+/// [`super::BotRpcResponse::encode_wire_body`] / [`super::BotRpcResponse::decode_wire_body`]
+/// to preserve N-1 compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotSessionSummary {
     pub session_id: crate::SessionId,
     pub bot_id: BotId,
-    #[serde(default)]
     pub link_id: Option<String>,
     pub pid: u32,
-    #[serde(default)]
     pub live: bool,
-    #[serde(default)]
     pub working: bool,
-    #[serde(default)]
     pub label: String,
-    #[serde(default)]
     pub created_at_ms: u64,
+    /// Purpose category of this bot session (`Home`, `Chat`, `Group`, `Schedule`, `Suggestion`, `External`).
+    pub kind: BotSessionKind,
+    /// Most recent startup or turn failure reason for this session (`DAEMON-2`), if any.
+    pub last_error: Option<String>,
+}
+
+impl Serialize for BotSessionSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV044<'a> {
+            session_id: crate::SessionId,
+            bot_id: &'a BotId,
+            link_id: &'a Option<String>,
+            pid: u32,
+            live: bool,
+            working: bool,
+            label: &'a str,
+            created_at_ms: u64,
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            session_id: crate::SessionId,
+            bot_id: &'a BotId,
+            #[serde(default)]
+            link_id: &'a Option<String>,
+            pid: u32,
+            #[serde(default)]
+            live: bool,
+            #[serde(default)]
+            working: bool,
+            #[serde(default)]
+            label: &'a str,
+            #[serde(default)]
+            created_at_ms: u64,
+            #[serde(default)]
+            kind: BotSessionKind,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            last_error: &'a Option<String>,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                session_id: self.session_id,
+                bot_id: &self.bot_id,
+                link_id: &self.link_id,
+                pid: self.pid,
+                live: self.live,
+                working: self.working,
+                label: &self.label,
+                created_at_ms: self.created_at_ms,
+                kind: self.kind,
+                last_error: &self.last_error,
+            }
+            .serialize(serializer)
+        } else {
+            WireV044 {
+                session_id: self.session_id,
+                bot_id: &self.bot_id,
+                link_id: &self.link_id,
+                pid: self.pid,
+                live: self.live,
+                working: self.working,
+                label: &self.label,
+                created_at_ms: self.created_at_ms,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotSessionSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV044 {
+            session_id: crate::SessionId,
+            bot_id: BotId,
+            #[serde(default)]
+            link_id: Option<String>,
+            pid: u32,
+            #[serde(default)]
+            live: bool,
+            #[serde(default)]
+            working: bool,
+            #[serde(default)]
+            label: String,
+            #[serde(default)]
+            created_at_ms: u64,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            session_id: crate::SessionId,
+            bot_id: BotId,
+            #[serde(default)]
+            link_id: Option<String>,
+            pid: u32,
+            #[serde(default)]
+            live: bool,
+            #[serde(default)]
+            working: bool,
+            #[serde(default)]
+            label: String,
+            #[serde(default)]
+            created_at_ms: u64,
+            #[serde(default)]
+            kind: Option<BotSessionKind>,
+            #[serde(default)]
+            last_error: Option<String>,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            let kind = h.kind.unwrap_or_else(|| {
+                if h.link_id.is_some() {
+                    BotSessionKind::External
+                } else {
+                    BotSessionKind::Home
+                }
+            });
+            Ok(Self {
+                session_id: h.session_id,
+                bot_id: h.bot_id,
+                link_id: h.link_id,
+                pid: h.pid,
+                live: h.live,
+                working: h.working,
+                label: h.label,
+                created_at_ms: h.created_at_ms,
+                kind,
+                last_error: h.last_error,
+            })
+        } else {
+            let w = WireV044::deserialize(deserializer)?;
+            let kind = if w.link_id.is_some() {
+                BotSessionKind::External
+            } else {
+                BotSessionKind::Home
+            };
+            Ok(Self {
+                session_id: w.session_id,
+                bot_id: w.bot_id,
+                link_id: w.link_id,
+                pid: w.pid,
+                live: w.live,
+                working: w.working,
+                label: w.label,
+                created_at_ms: w.created_at_ms,
+                kind,
+                last_error: None,
+            })
+        }
+    }
 }
 
 /// Reply target selection mode when sending a message in a bot group chat.

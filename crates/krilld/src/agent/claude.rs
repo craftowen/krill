@@ -200,7 +200,9 @@ impl Settings {
         if let Some(id) = session_id.filter(|s| !s.is_empty()) {
             launch.argv.push(format!("--resume={id}").into_bytes());
         } else {
-            launch.argv.push(b"--resume".to_vec());
+            // DAEMON-4: bare `--resume` opens an interactive picker TUI; `--continue` resumes the
+            // most recent conversation in this cwd non-interactively.
+            launch.argv.push(b"--continue".to_vec());
         }
         Ok(launch)
     }

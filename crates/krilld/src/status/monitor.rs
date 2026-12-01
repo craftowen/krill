@@ -280,8 +280,10 @@ fn tick(
         {
             reg.agent_exited(id);
         }
-        if let Some(e) = evidence {
-            reg.with_status(id, |s| s.inferred(id, e, super::now_ns()));
+        if let Some(e) = evidence
+            && reg.with_status(id, |s| s.inferred(id, e, super::now_ns())) == Some(true)
+        {
+            reg.on_inferred_turn_done(id);
         }
     }
 }
