@@ -3488,6 +3488,8 @@ fn bot_for(session: SessionId, paused: bool) -> krill_bots_ui::bots::SidebarBot 
         working: false,
         label: String::new(),
         created_at_ms: 0,
+        kind: krill_proto::bots::BotSessionKind::Home,
+        last_error: None,
     };
     let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(
         &[cfg],
@@ -4556,6 +4558,8 @@ fn wave2b_bot_chat_flush_stage_banner_autohide_side_chat_and_resume_search(
             working: false,
             label: String::new(),
             created_at_ms: 0,
+            kind: krill_proto::bots::BotSessionKind::Home,
+            last_error: None,
         };
         let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(
             &[cfg],
@@ -4975,6 +4979,8 @@ fn s2_16_18_19_20_wave2b_permission_host_cards_steer_queue_and_lifecycle(cx: &mu
             working: false,
             label: String::new(),
             created_at_ms: 0,
+            kind: krill_proto::bots::BotSessionKind::Home,
+            last_error: None,
         };
         let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(
             &[cfg],

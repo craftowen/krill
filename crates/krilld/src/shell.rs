@@ -187,14 +187,58 @@ impl std::fmt::Debug for Launch {
 /// 실패한 PATH 탐색을 다시 시도하기까지의 대기. 그동안은 기본값을 즉시 쓴다.
 #[cfg(unix)]
 const PATH_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// CLI 미발견 시 강제 PATH 재탐침(`refresh_login_path`)의 최소 간격.
+#[cfg(unix)]
+const PATH_FORCE_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// 로그인 셸(`-l -i -c`)이 만든 `PATH`의 성공값만 캐시한다. 실패·타임아웃이면 기본값을 쓰고
-/// [`PATH_RETRY`] 뒤에 다시 시도한다(git 호출마다 최대 10초씩 재탐색하지 않는다).
+#[cfg(unix)]
+struct PathCache {
+    home: Option<std::path::PathBuf>,
+    fingerprint: Vec<(bool, u64, u64)>,
+    at: Option<std::time::Instant>,
+    path: Option<&'static [u8]>,
+    failed_at: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl PathCache {
+    const fn new() -> Self {
+        Self {
+            home: None,
+            fingerprint: Vec::new(),
+            at: None,
+            path: None,
+            failed_at: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+static UNIX_PATH_CACHE: std::sync::Mutex<PathCache> = std::sync::Mutex::new(PathCache::new());
+
+/// 로그인 셸(`-l -i -c`)이 만든 `PATH`를 rc 지문(`rc_fingerprint`)과 TTL([`ENV_CACHE_TTL`])로 캐시한다.
+/// rc 파일이 바뀌거나 TTL이 지나면 자동으로 재탐침해, 새 CLI 설치 후 krilld 재시작 없이 즉시 찾는다(`DAEMON-12`).
+/// 실패·타임아웃이면 직전 성공값 또는 기본값을 쓰고 [`PATH_RETRY`] 뒤에 다시 시도한다.
 #[cfg(unix)]
 pub(crate) fn login_path() -> &'static [u8] {
-    static PATH: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    static FAILED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    cached_path(&PATH, &FAILED_AT, PATH_RETRY, || Shell::Login.launch())
+    cached_path_with_ttl(&UNIX_PATH_CACHE, PATH_RETRY, ENV_CACHE_TTL, false, || {
+        Shell::Login.launch()
+    })
+}
+
+/// CLI 탐색 실패(miss) 시 rc 변경 여부와 무관하게 로그인 셸 `PATH`를 강제 재탐침한다(`DAEMON-12`).
+/// 짧은 쿨다운([`PATH_FORCE_REFRESH_COOLDOWN`])으로 연속 실패 시 폭주를 막는다.
+#[cfg(unix)]
+pub(crate) fn refresh_login_path() -> &'static [u8] {
+    cached_path_with_ttl(&UNIX_PATH_CACHE, PATH_RETRY, ENV_CACHE_TTL, true, || {
+        Shell::Login.launch()
+    })
+}
+
+/// Windows는 [`login_path`]가 이미 10초 주기로 레지스트리를 재탐침한다.
+#[cfg(windows)]
+pub(crate) fn refresh_login_path() -> &'static [u8] {
+    login_path()
 }
 
 #[cfg(unix)]
@@ -409,31 +453,53 @@ pub(crate) fn login_path() -> &'static [u8] {
 const PATH_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(unix)]
-fn cached_path<'a>(
-    cache: &'a std::sync::OnceLock<Vec<u8>>,
-    failed_at: &std::sync::Mutex<Option<std::time::Instant>>,
+fn cached_path_with_ttl(
+    cache: &std::sync::Mutex<PathCache>,
     retry_after: std::time::Duration,
+    ttl: std::time::Duration,
+    force_refresh: bool,
     login: impl FnOnce() -> Launch,
-) -> &'a [u8] {
-    if let Some(path) = cache.get() {
-        return path;
-    }
-    // 락을 잡은 채 탐색해 동시 호출이 각자 5초씩 탐색하지 않고 한 번의 결과를 공유한다.
-    let mut failed = failed_at
+) -> &'static [u8] {
+    let mut guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(path) = cache.get() {
-        return path;
-    }
-    if failed.is_none_or(|at| at.elapsed() >= retry_after) {
-        match probe_path(&login()) {
-            Some(path) => {
-                cache.set(path).ok();
+    let now = std::time::Instant::now();
+    if let (Some(path), Some(at)) = (guard.path, guard.at) {
+        let fp = guard
+            .home
+            .as_deref()
+            .map(rc_fingerprint)
+            .unwrap_or_default();
+        if guard.fingerprint == fp {
+            if !force_refresh && at.elapsed() < ttl {
+                return path;
             }
-            None => *failed = Some(std::time::Instant::now()),
+            if force_refresh && at.elapsed() < PATH_FORCE_REFRESH_COOLDOWN {
+                return path;
+            }
         }
     }
-    cache.get().map_or(LAUNCHD_PATH, Vec::as_slice)
+    if guard.failed_at.is_some_and(|at| at.elapsed() < retry_after) {
+        return guard.path.unwrap_or(LAUNCHD_PATH);
+    }
+    let probe_launch = login();
+    let home = env_value(&probe_launch.env, b"HOME").map(std::path::PathBuf::from_bytes_lossy);
+    let fp = home.as_deref().map(rc_fingerprint).unwrap_or_default();
+    if let Some(fresh) = probe_path(&probe_launch) {
+        let path = match guard.path {
+            Some(old) if old == fresh.as_slice() => old,
+            _ => Box::leak(fresh.into_boxed_slice()),
+        };
+        guard.home = home;
+        guard.fingerprint = fp;
+        guard.at = Some(now);
+        guard.failed_at = None;
+        guard.path = Some(path);
+        path
+    } else {
+        guard.failed_at = Some(now);
+        guard.path.unwrap_or(LAUNCHD_PATH)
+    }
 }
 
 impl Shell {

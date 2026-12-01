@@ -1769,6 +1769,8 @@ impl View {
                                     .map(|m| m.bot_name)
                                     .unwrap_or_default(),
                                 created_at_ms: now_unix_ms(),
+                                kind: krill_proto::bots::BotSessionKind::Home,
+                                last_error: None,
                             });
                         }
                         this.emit_sessions_changed(cx);

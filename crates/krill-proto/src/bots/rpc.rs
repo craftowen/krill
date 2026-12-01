@@ -23,9 +23,10 @@ use super::types::{
     BotId, BotItem, BotItemDecision, BotItemLink, BotItemStatus, BotItemsPage, BotItemsStale,
     BotLookAroundConfig, BotMcpOAuthState, BotMcpToolConfig, BotMember, BotMemoryHistoryEntry,
     BotMemoryTidyConfig, BotMemoryTidyStatus, BotMemoryTopicInfo, BotNotifications, BotOffer,
-    BotScheduleConfig, BotSessionSummary, BotSettingsExtras, BotSlug, BotSuggestion,
-    BotToolRelayStatus, ComposioConnectionInfo, DefaultTrackerBots, ExternalBotCandidate,
-    ExternalBotSourceApp, ExternalSource, LookAroundEvery, TidyEvery,
+    BotScheduleConfig, BotSessionKind, BotSessionSummary, BotSettingsExtras, BotSlug,
+    BotSuggestion, BotToolRelayStatus, BotToolServerStatus, ComposioConnectionInfo,
+    DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp, ExternalSource,
+    LookAroundEvery, TidyEvery,
 };
 
 /// Dedicated client-to-daemon frame kind for Krill Bots RPC.
@@ -924,6 +925,15 @@ pub enum BotRpcRequest {
         #[serde(default)]
         skip_remaining: bool,
     },
+    /// Delivers an owner chat prompt to a bot session through the serialized
+    /// readiness-gated bot delivery pipeline (`DAEMON-2`), awaiting startup readiness,
+    /// checking startup failures, and recording owner turn state + chat fallback history.
+    /// Appended at end for N-1 postcard safety.
+    SendBotChatPrompt {
+        bot_id: BotId,
+        session_id: SessionId,
+        prompt: String,
+    },
 }
 
 impl BotRpcRequest {
@@ -1541,6 +1551,16 @@ impl fmt::Debug for BotRpcRequest {
                 .field("request_id", request_id)
                 .field("skip_remaining", skip_remaining)
                 .finish_non_exhaustive(),
+            Self::SendBotChatPrompt {
+                bot_id,
+                session_id,
+                prompt,
+            } => f
+                .debug_struct("SendBotChatPrompt")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .field("prompt_bytes", &prompt.len())
+                .finish(),
         }
     }
 }
@@ -1894,8 +1914,12 @@ impl fmt::Debug for BotRpcResponse {
 pub(crate) const ITEMS_RESPONSE_TAG: u8 = 10;
 /// Postcard variant discriminant for [`BotRpcResponse::Item`] (0-indexed variant 11).
 pub(crate) const ITEM_RESPONSE_TAG: u8 = 11;
+/// Postcard variant discriminant for [`BotRpcResponse::ToolRelayStatus`] (0-indexed variant 21).
+pub(crate) const TOOL_RELAY_STATUS_RESPONSE_TAG: u8 = 21;
 /// Postcard variant discriminant for [`BotRpcResponse::ItemsPage`] (0-indexed variant 25).
 pub(crate) const ITEMS_PAGE_RESPONSE_TAG: u8 = 25;
+/// Postcard variant discriminant for [`BotRpcResponse::BotSessions`] (0-indexed variant 30).
+pub(crate) const BOT_SESSIONS_RESPONSE_TAG: u8 = 30;
 
 fn item_has_waiting_meta(item: &BotItem) -> bool {
     item.waiting_reason.is_some() || item.waiting_since_ms.is_some()
@@ -1920,10 +1944,72 @@ fn decode_waiting_meta<'a>(
     Ok(next)
 }
 
+fn session_default_kind(session: &BotSessionSummary) -> BotSessionKind {
+    if session.link_id.is_some() {
+        BotSessionKind::External
+    } else {
+        BotSessionKind::Home
+    }
+}
+
+fn session_has_v045_meta(session: &BotSessionSummary) -> bool {
+    session.kind != session_default_kind(session) || session.last_error.is_some()
+}
+
+fn append_session_v045_meta(
+    body: &mut Vec<u8>,
+    session: &BotSessionSummary,
+) -> Result<(), crate::ipc::Error> {
+    body.extend(
+        postcard::to_stdvec(&(session.kind, &session.last_error))
+            .map_err(crate::ipc::Error::Codec)?,
+    );
+    Ok(())
+}
+
+fn decode_session_v045_meta<'a>(
+    tail: &'a [u8],
+    session: &mut BotSessionSummary,
+) -> Result<&'a [u8], crate::ipc::Error> {
+    let ((kind, last_error), next) =
+        postcard::take_from_bytes::<(BotSessionKind, Option<String>)>(tail)
+            .map_err(crate::ipc::Error::Codec)?;
+    session.kind = kind;
+    session.last_error = last_error;
+    Ok(next)
+}
+
+fn tool_server_has_v045_meta(tool: &BotToolServerStatus) -> bool {
+    tool.bot_id.is_some() || tool.tool_id.is_some()
+}
+
+fn append_tool_server_v045_meta(
+    body: &mut Vec<u8>,
+    tool: &BotToolServerStatus,
+) -> Result<(), crate::ipc::Error> {
+    body.extend(
+        postcard::to_stdvec(&(&tool.bot_id, &tool.tool_id)).map_err(crate::ipc::Error::Codec)?,
+    );
+    Ok(())
+}
+
+fn decode_tool_server_v045_meta<'a>(
+    tail: &'a [u8],
+    tool: &mut BotToolServerStatus,
+) -> Result<&'a [u8], crate::ipc::Error> {
+    let ((bot_id, tool_id), next) =
+        postcard::take_from_bytes::<(Option<BotId>, Option<String>)>(tail)
+            .map_err(crate::ipc::Error::Codec)?;
+    tool.bot_id = bot_id;
+    tool.tool_id = tool_id;
+    Ok(next)
+}
+
 impl BotRpcResponse {
-    /// Encodes this response into postcard body bytes, preserving frozen v0.3.17/v0.3.23
-    /// layouts while appending trailing extensions (`waiting_reason`/`waiting_since_ms` on
-    /// `Item`/`Items`/`ItemsPage`) only when set.
+    /// Encodes this response into postcard body bytes, preserving frozen N-1 layouts while
+    /// appending trailing extensions (`waiting_reason`/`waiting_since_ms` on
+    /// `Item`/`Items`/`ItemsPage`, `kind`/`last_error` on `BotSessions`, and `bot_id`/`tool_id`
+    /// on `ToolRelayStatus`) only when non-default values are present.
     pub(crate) fn encode_wire_body(&self) -> Result<Vec<u8>, crate::ipc::Error> {
         let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
         match self {
@@ -1940,6 +2026,18 @@ impl BotRpcResponse {
                     append_waiting_meta(&mut body, item)?;
                 }
             }
+            Self::BotSessions(sessions) if sessions.iter().any(session_has_v045_meta) => {
+                for session in sessions {
+                    append_session_v045_meta(&mut body, session)?;
+                }
+            }
+            Self::ToolRelayStatus(status)
+                if status.connected_tools.iter().any(tool_server_has_v045_meta) =>
+            {
+                for tool in &status.connected_tools {
+                    append_tool_server_v045_meta(&mut body, tool)?;
+                }
+            }
             _ => {}
         }
         Ok(body)
@@ -1949,7 +2047,13 @@ impl BotRpcResponse {
     pub(crate) fn decode_wire_body(body: &[u8]) -> Result<Self, crate::ipc::Error> {
         if matches!(
             body.first().copied(),
-            Some(ITEMS_RESPONSE_TAG | ITEM_RESPONSE_TAG | ITEMS_PAGE_RESPONSE_TAG)
+            Some(
+                ITEMS_RESPONSE_TAG
+                    | ITEM_RESPONSE_TAG
+                    | TOOL_RELAY_STATUS_RESPONSE_TAG
+                    | ITEMS_PAGE_RESPONSE_TAG
+                    | BOT_SESSIONS_RESPONSE_TAG
+            )
         ) {
             let (mut resp, mut tail) =
                 postcard::take_from_bytes::<Self>(body).map_err(crate::ipc::Error::Codec)?;
@@ -1966,6 +2070,16 @@ impl BotRpcResponse {
                     Self::ItemsPage(page) => {
                         for item in &mut page.items {
                             tail = decode_waiting_meta(tail, item)?;
+                        }
+                    }
+                    Self::BotSessions(sessions) => {
+                        for session in sessions {
+                            tail = decode_session_v045_meta(tail, session)?;
+                        }
+                    }
+                    Self::ToolRelayStatus(status) => {
+                        for tool in &mut status.connected_tools {
+                            tail = decode_tool_server_v045_meta(tail, tool)?;
                         }
                     }
                     _ => {}

@@ -1737,8 +1737,8 @@ fn fork_creates_new_session_and_keeps_original_session_alive() {
             .collect();
         assert_eq!(
             args3.last().map(String::as_str),
-            Some("--resume"),
-            "resume before hook must use bare --resume, got {args3:?}"
+            Some("--continue"),
+            "resume before hook must use --continue, got {args3:?}"
         );
         assert!(
             !args3.iter().any(|a| a.starts_with("--resume=")),
@@ -5039,6 +5039,124 @@ fn clear_chat_session_stops_chat_poll_resurrection_and_binds_new_agy_conversatio
     assert_eq!(after_next_turn.items.len(), 1);
     assert_eq!(after_next_turn.items[0].text, "fresh question");
 
+    drop(reg);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn daemon8_registry_new_rehydrates_bots_before_draining_spooled_stop_hook() {
+    use krill_proto::bots::CreateBotParams;
+    use krill_proto::holder::{FromHolder, VERSION};
+    use krill_proto::hook::{EventId, HookEvent, Input};
+    use std::os::fd::OwnedFd;
+
+    let dir = std::env::temp_dir().join(format!("daemon8-spool-rehydrate-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Seed a bot + persisted live binding with `owner_turn_pending: true` in `runtime-bindings.json`.
+    let bots_root = dir.join("bots");
+    let store = crate::bots::store::BotStore::new(bots_root.clone());
+    let bot = store
+        .create_bot(
+            CreateBotParams {
+                name: "Spool Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    let sid = SessionId(808);
+    let pid = std::process::id();
+    let bindings_json = serde_json::json!([{
+        "session_id": sid.0,
+        "bot_id": bot.id.as_str(),
+        "link_id": null,
+        "kind": "home",
+        "chat_offset": 0,
+        "explicit_reply_posted": false,
+        "pid": pid,
+        "label": "Spool Bot",
+        "created_at_ms": 2_000,
+        "owner_turn_pending": true,
+        "last_prompt": "finish task",
+        "turn_seq": 1,
+        "active_turn_seq": 1
+    }]);
+    fs::write(
+        bots_root.join("runtime-bindings.json"),
+        serde_json::to_vec(&bindings_json).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Append a spooled `Stop` hook for that live session before daemon startup.
+    let stop_event = HookEvent {
+        id: EventId {
+            pid,
+            unix_ns: 9_000_000_000,
+        },
+        ppid: pid,
+        agent: "claude".to_owned(),
+        input: Input::Complete,
+        payload: br#"{"hook_event_name":"Stop"}"#.to_vec(),
+    };
+    hook::append_spool(
+        &dir.join(hook::SPOOL_FILE),
+        &stop_event.encode().unwrap(),
+        Instant::now() + Duration::from_secs(2),
+    )
+    .unwrap();
+
+    // 3. Construct Registry::new with the kept live session: BotsManager MUST rehydrate
+    //    synchronously BEFORE drain_spool() runs so the spooled Stop clears owner_turn_pending!
+    let (krilld_end, mut holder_end) = UnixStream::pair().unwrap();
+    for m in [
+        FromHolder::Hello {
+            version: VERSION,
+            holder_pid: 1,
+            inbox: false,
+        },
+        FromHolder::Ready,
+    ] {
+        holder_end.write_all(&m.encode().unwrap()).unwrap();
+    }
+    let (holder, _link, _, _) = Holder::connect(OwnedFd::from(krilld_end)).unwrap();
+    let (master, _pty) = UnixStream::pair().unwrap();
+    let kept = Kept {
+        id: sid,
+        pid,
+        status: None,
+        size: None,
+        master: OwnedFd::from(master),
+    };
+    let reg = Registry::new(Some((holder, vec![kept])), Some(&dir));
+
+    let bots = reg.bots_if_initialized().expect(
+        "BotsManager must initialize synchronously before drain_spool when bots.json exists",
+    );
+    assert!(
+        !bots.runtime_for_test().turn_running(sid),
+        "spooled Stop hook must finalize bot turn and clear owner_turn_pending during Registry::new"
+    );
+    assert!(
+        bots.store()
+            .get_bot(&bot.id)
+            .unwrap()
+            .unwrap()
+            .first_run_completed,
+        "spooled Stop hook must mark first_run_completed"
+    );
+
+    bots.shutdown();
     drop(reg);
     fs::remove_dir_all(&dir).ok();
 }

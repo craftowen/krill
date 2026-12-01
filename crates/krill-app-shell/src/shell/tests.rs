@@ -3632,6 +3632,8 @@ fn account_switch_closed_frame_keeps_bot_chat_tab_and_draft_in_place(cx: &mut Te
                     live: true,
                     pid: 1234,
                     created_at_ms: 1,
+                    kind: krill_proto::bots::BotSessionKind::Home,
+                    last_error: None,
                 }],
                 updated_at_ms: 1,
                 schedules: Vec::new(),
@@ -7586,6 +7588,12 @@ fn live_chat(bot: &str, sid: u64, link: Option<&str>) -> krill_proto::bots::BotS
         working: false,
         label: "Slack thread".to_owned(),
         created_at_ms: 1_700_000_000_000,
+        kind: if link.is_some() {
+            krill_proto::bots::BotSessionKind::External
+        } else {
+            krill_proto::bots::BotSessionKind::Home
+        },
+        last_error: None,
     }
 }
 
@@ -14726,6 +14734,8 @@ fn bots_link_up_refreshes_attention_badge_and_sidebar_sessions(cx: &mut TestAppC
                     working: false,
                     label: "Badge session".to_owned(),
                     created_at_ms: 1_700_000_000_000,
+                    kind: krill_proto::bots::BotSessionKind::Home,
+                    last_error: None,
                 }]))
             }
             _ => Ok(BotRpcResponse::Ok),
