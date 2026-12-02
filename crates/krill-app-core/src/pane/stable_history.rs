@@ -96,6 +96,27 @@ impl Cache {
         self.wanted = 0;
         self.shown = 0;
     }
+    /// Clamp a stopped cache to the closest composable offset <= `self.shown` when
+    /// the viewport grows taller than the cached slice, falling back to `0` so the
+    /// pane never freezes at stale dimensions (`TERM-UI-11`).
+    pub(super) fn fit_stopped_lines(&mut self, lines: usize) {
+        self.lines = lines;
+        if self.can_compose(lines) {
+            return;
+        }
+        let mut best = 0;
+        if lines > 0 {
+            for (&row, _) in self.rows.range(..self.shown).rev() {
+                let candidate = row.saturating_add(1);
+                if self.can_compose_with(candidate, lines) {
+                    best = candidate;
+                    break;
+                }
+            }
+        }
+        self.shown = best;
+        self.wanted = best;
+    }
     fn stop(&mut self, status: HistoryViewStatus) {
         use crate::i18n::catalog::link as text;
         self.stopped = true;

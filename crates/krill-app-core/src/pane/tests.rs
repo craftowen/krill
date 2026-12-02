@@ -3279,3 +3279,104 @@ fn clear_scrollback_and_unlink_cancel_pending_top_and_search_requests() {
     };
     assert!(!feed(&mut pane, &late_top2.encode().unwrap()).redraw);
 }
+
+#[test]
+fn stopped_stable_history_cache_unfreezes_when_resized_taller() {
+    use krill_proto::screen::{
+        HistoryIdentity, HistoryViewRequest, HistoryViewRows, HistoryViewStatus,
+    };
+
+    let mut pane = Pane::default();
+    assert!(
+        pane.link(
+            SessionId(7),
+            1,
+            Vec::new(),
+            input::FEAT_INPUT | krill_proto::screen::FEAT_HISTORY_VIEW,
+            Now::get(),
+        )
+        .is_empty()
+    );
+    // Start with a 3-line viewport.
+    update(&mut pane, 1, snapshot(["live-0", "live-1", "live-2"]));
+    assert_eq!(pane.shown().lines, 3);
+    sent(out(&mut pane));
+
+    // First open the stable history view so total=30 is known, then jump deep to offset 20
+    // where only rows 17..20 (3 rows) are cached for the 3-line viewport.
+    pane.scroll(3);
+    let frames = sent(out(&mut pane));
+    let req0 = HistoryViewRequest::decode(frames[0].0, &frames[0].1).unwrap();
+    let reply0 = HistoryViewRows {
+        req: req0.req,
+        view: 1,
+        session: SessionId(7),
+        epoch: [0; 3],
+        status: HistoryViewStatus::Ready,
+        identity: Some(HistoryIdentity {
+            session: SessionId(7),
+            source: Source::Hot,
+            start_seq: Seq(0),
+            end_seq: Seq(1),
+            digest: [0; 32],
+        }),
+        skip: 0,
+        total: 30,
+        complete: false,
+        rows: vec![row("hist-0"), row("hist-1"), row("hist-2")],
+        screen: None,
+    };
+    assert!(feed(&mut pane, &reply0.encode().unwrap()).redraw);
+    sent(out(&mut pane));
+
+    pane.scroll(17);
+    let frames = sent(out(&mut pane));
+    let (kind, body) = frames.last().unwrap();
+    let req = HistoryViewRequest::decode(*kind, body).unwrap();
+    let reply = HistoryViewRows {
+        req: req.req,
+        view: 1,
+        session: SessionId(7),
+        epoch: [0; 3],
+        status: HistoryViewStatus::Ready,
+        identity: Some(HistoryIdentity {
+            session: SessionId(7),
+            source: Source::Hot,
+            start_seq: Seq(0),
+            end_seq: Seq(1),
+            digest: [0; 32],
+        }),
+        skip: 17,
+        total: 30,
+        complete: false,
+        rows: vec![row("hist-17"), row("hist-18"), row("hist-19")],
+        screen: None,
+    };
+    assert!(feed(&mut pane, &reply.encode().unwrap()).redraw);
+    assert_eq!(pane.scroll_offset(), 20);
+    assert_eq!(pane.shown().lines, 3);
+    assert_eq!(pane.shown().rows[0], row("hist-19"));
+
+    // Stop the cache (simulating Invalidated/Capacity/Missing or closed pane).
+    pane.history.stable.as_mut().unwrap().expire();
+    assert!(pane.history.stable.as_ref().unwrap().is_stopped());
+
+    // Resize viewport taller (3 -> 6 lines): rows 14..17 are missing and the stopped cache
+    // cannot refetch them, so pane must NOT stay frozen at stale 3 lines.
+    let mut ops = vec![Op::Reset { cols: 10, lines: 6 }];
+    for line in 0..6u16 {
+        ops.push(Op::Line {
+            line,
+            cells: row(&format!("new-{line}")),
+        });
+    }
+    let ev = update(&mut pane, 2, ops);
+    assert!(ev.redraw);
+    assert_eq!(
+        pane.shown().lines,
+        6,
+        "stopped stable_history cache must unfreeze and adopt taller viewport dimensions"
+    );
+    assert_eq!(pane.scroll_offset(), 3);
+    assert_eq!(pane.shown().rows[0], row("hist-2"));
+}

@@ -300,6 +300,7 @@ impl Live {
 
     /// 복사할 글자: 지금 읽을 수 있으면 그 글자, 아니면 선택을 마칠 때 기록한 글자.
     fn selected_text(&self) -> Option<String> {
+        self.selection.as_ref()?;
         self.read_selection()
             .or_else(|| self.selection_text.clone())
     }
@@ -1294,6 +1295,13 @@ impl Shell {
                     cx,
                 );
                 this.switch_sidebar_session_account(target.clone(), cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &sidebar,
+            |this, _, target: &sidebar::CancelSessionAccountSwitch, cx| {
+                this.cancel_session_account_switch(target.host.clone(), target.session, cx);
             },
         )
         .detach();
@@ -2429,10 +2437,8 @@ impl Shell {
         self.dashboard = None;
         self.sync_sidebar_visibility(cx);
         self.files.close_quick_open();
-        if self.search.take().is_some()
-            && let Some(l) = self.focused_live()
-        {
-            l.pane.clear_search();
+        if self.search.take().is_some() {
+            self.clear_all_pane_searches(cx);
         }
         let view = if let Some(existing) = self.settings() {
             existing.update(cx, |v, cx| {
@@ -3002,9 +3008,13 @@ impl Shell {
         let options_supported = self
             .focused_live()
             .is_some_and(|l| l.pane.search_options_supported());
+        let result = self
+            .focused_live()
+            .and_then(|l| l.pane.search_result().cloned());
         bar.update(cx, |b, cx| {
             b.set_options_supported(options_supported);
             b.set_query(&self.last_search_query, window, cx);
+            b.set_result(result.as_ref(), cx);
             b.focus(window, cx);
         });
         let events = cx.subscribe_in(
@@ -3038,9 +3048,7 @@ impl Shell {
                     krill_app_core::search::Event::Dismiss => {
                         bar.read(cx).query().clone_into(&mut this.last_search_query);
                         this.search = None;
-                        if let Some(l) = this.focused_live() {
-                            l.pane.clear_search();
-                        }
+                        this.clear_all_pane_searches(cx);
                         window.focus(&this.focus, cx);
                     }
                 }
@@ -3049,6 +3057,38 @@ impl Shell {
         );
         self.search = Some((bar, events));
         cx.notify();
+    }
+
+    /// Clears terminal search highlights and detached search scrollback across every pane (`TERM-UI-6`).
+    pub(super) fn clear_all_pane_searches(&mut self, cx: &mut Context<Self>) {
+        let panes: Vec<PaneId> = self.live.keys().copied().collect();
+        for pane in panes {
+            if let Some(l) = self.live.get_mut(&pane) {
+                l.pane.clear_search();
+            }
+            self.notify_pane(pane, cx);
+        }
+    }
+
+    /// Syncs the window-global terminal Find Bar's capability flags and match counter to the focused pane (`TERM-UI-6`).
+    fn sync_search_bar_to_focused(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = self.search.as_ref().map(|(bar, _)| bar.clone()) else {
+            return;
+        };
+        let (options_supported, result) = self
+            .layout
+            .focused()
+            .and_then(|p| self.live.get(&p))
+            .map_or((false, None), |l| {
+                (
+                    l.pane.search_options_supported(),
+                    l.pane.search_result().cloned(),
+                )
+            });
+        bar.update(cx, |b, cx| {
+            b.set_options_supported(options_supported);
+            b.set_result(result.as_ref(), cx);
+        });
     }
 
     /// krilld에 붙어(없으면 띄운다) 감시 연결을 들고 있는다. 끊기면 바로 "재연결 중" 배너를 띄우고 조작 없이 다시
@@ -3414,6 +3454,14 @@ impl Shell {
                         for host in &invalidated {
                             krill_bots_ui::bots::invalidate_host_connections(host);
                             krill_app_core::agent_history::invalidate_host_connections(host);
+                            let disconnected = !this.host_targets.contains_key(host);
+                            this.sidebar.update(cx, |sidebar, cx| {
+                                sidebar.clear_transient_account_switches(host, disconnected, cx);
+                            });
+                            if disconnected {
+                                this.clear_disconnected_host_account_holds(host, cx);
+                            }
+                            this.invalidate_account_cancel(host);
                         }
                         this.gone_sessions
                             .retain(|(host, _)| !invalidated.contains(host));
@@ -3421,8 +3469,11 @@ impl Shell {
                             .retain(|(host, _)| !invalidated.contains(host));
                         this.remote_orch_generations
                             .retain(|host, _| !invalidated.contains(host));
+                        this.drain_deferred_account_mutations(cx);
                     }
                     if !repoll_hosts.is_empty() {
+                        this.workspace_closing
+                            .retain(|(host, _)| !repoll_hosts.contains(host));
                         // Cancel stale in-flight chat polls so reconnected/re-paired remote chats
                         // immediately re-poll on the new target (`BOT-19`).
                         this.chat
@@ -3451,6 +3502,7 @@ impl Shell {
                         .map(|(spec, _)| krill_app_core::hosts::HostId::Remote(spec.id.clone()))
                         .collect();
                     for host in connected_remotes {
+                        this.reconcile_account_hold_targets_for_host(&host, cx);
                         if !this.remote_accounts.contains_key(&host)
                             && this.host_targets.contains_key(&host)
                         {
@@ -3461,6 +3513,7 @@ impl Shell {
                             );
                         }
                     }
+                    popout::sync_floating_host_targets(&this.host_targets, cx);
                     if this.paths.is_some() {
                         let manager = this.host_manager.clone();
                         this.sidebar
@@ -4665,11 +4718,12 @@ impl Shell {
         snap: krill_proto::usage::AccountsSnapshot,
         cx: &mut Context<Self>,
     ) {
+        self.reconcile_account_hold_targets_for_host(&host, cx);
         self.observe_external_switches(&host, &snap, cx);
         if snap.details.supported {
             for handoff in &snap.details.handoffs {
                 if handoff.to.is_none() {
-                    self.observe_account_hold(&host, handoff);
+                    self.observe_account_hold(&host, handoff, cx);
                 }
             }
         }
@@ -4679,6 +4733,7 @@ impl Shell {
         self.prune_stale_account_dismissals(&host, cx);
         let mut input_notices = Vec::new();
         let mut failed_detached = Vec::new();
+        let mut cleared_holds = Vec::new();
         for (pane, live) in &mut self.live {
             if self.layout.host(*pane) != &host || !snap.details.supported {
                 continue;
@@ -4697,20 +4752,33 @@ impl Shell {
                     input_notices.extend(live.pane.resume_account_input(true, Now::get()));
                 }
                 None => {
-                    // Observations cannot authorize delivery to the original account. If a pane
-                    // was detached awaiting a switch with no held bytes and no pending RPC, let it
-                    // reconnect so it is never stranded disconnected after a cancelled switch.
-                    if live.pane.awaiting_account_replacement()
-                        && !live.pane.is_linked()
+                    // Observations cannot authorize delivery of held bytes to the original account.
+                    // When no input bytes are held and no local switch RPC is pending, release both
+                    // linked and detached panes so disappeared/cancelled handoffs never leave input
+                    // permanently locked (`ACCT-6`).
+                    if live.pane.account_switching()
                         && !live.pane.holds_account_input()
-                        && session.is_some_and(|sid| {
-                            !self.sidebar.read(cx).session_account_pending(&host, sid)
-                        })
+                        && let Some(sid) = session
+                        && !self.sidebar.read(cx).session_account_pending(&host, sid)
                     {
+                        let detached = !live.pane.is_linked();
                         input_notices.extend(live.pane.resume_account_input(false, Now::get()));
-                        failed_detached.push(*pane);
+                        if detached {
+                            failed_detached.push(*pane);
+                        }
+                        cleared_holds.push(sid);
                     }
                 }
+            }
+        }
+        for sid in cleared_holds {
+            let still_held = self.live.iter().any(|(pane, live)| {
+                self.layout.host(*pane) == &host
+                    && self.layout.session(*pane) == Some(sid)
+                    && live.pane.holds_account_input()
+            });
+            if !still_held {
+                self.account_holds.remove(&(host.clone(), sid));
             }
         }
         for pane in failed_detached {
@@ -4838,12 +4906,20 @@ impl Shell {
                     && self.link == Link::Up
                 {
                     self.account_handoff_poll = Some(cx.spawn(async move |this, cx| {
-                        for _ in 0..120 {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(500))
-                                .await;
+                        let mut tick: u32 = 0;
+                        loop {
+                            let delay = if tick < 120 {
+                                Duration::from_millis(500)
+                            } else {
+                                Duration::from_secs(3)
+                            };
+                            tick = tick.saturating_add(1);
+                            cx.background_executor().timer(delay).await;
                             let pending = this
                                 .update(cx, |this, cx| {
+                                    if this.paths.is_none() || this.link != Link::Up {
+                                        return false;
+                                    }
                                     this.refresh_accounts_for_host(
                                         krill_app_core::hosts::HostId::Local,
                                         krill_proto::usage::UsageRequest::ListAccounts,
@@ -4871,13 +4947,21 @@ impl Shell {
             {
                 let poll_host = host.clone();
                 let task = cx.spawn(async move |this, cx| {
-                    for _ in 0..120 {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(500))
-                            .await;
+                    let mut tick: u32 = 0;
+                    loop {
+                        let delay = if tick < 120 {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_secs(3)
+                        };
+                        tick = tick.saturating_add(1);
+                        cx.background_executor().timer(delay).await;
                         let host_for_update = poll_host.clone();
                         let pending = this
                             .update(cx, |this, cx| {
+                                if this.target_for_host(&host_for_update).is_none() {
+                                    return false;
+                                }
                                 this.refresh_accounts_for_host(
                                     host_for_update.clone(),
                                     krill_proto::usage::UsageRequest::ListAccounts,
@@ -5306,17 +5390,20 @@ impl Shell {
         self.outcome_unknown.retain(|p, _| layout.pane_exists(*p));
         self.split_launchers.retain(|p, _| layout.pane_exists(*p));
         self.pane_views.retain(|p, _| layout.pane_exists(*p));
+        let split_launchers = &self.split_launchers;
         let chat_prompt_tasks = &self.chat.prompt_tasks;
         self.live.retain(|p, live| {
-            visible.contains(p)
-                || layout.pane_exists(*p)
-                    && (live.pane.keep_account_input()
-                        || live.pane.has_pending_input()
-                        || live.pane.session().is_none()
-                        || paste_queue.has_pending_for(*p)
-                        || layout.session(*p).is_some_and(|sid| {
-                            chat_prompt_tasks.contains_key(&(layout.host(*p).clone(), sid))
-                        }))
+            layout.file(*p).is_none()
+                && !split_launchers.contains_key(p)
+                && (visible.contains(p)
+                    || layout.pane_exists(*p)
+                        && (live.pane.keep_account_input()
+                            || live.pane.has_pending_input()
+                            || live.pane.session().is_none()
+                            || paste_queue.has_pending_for(*p)
+                            || layout.session(*p).is_some_and(|sid| {
+                                chat_prompt_tasks.contains_key(&(layout.host(*p).clone(), sid))
+                            })))
         });
         self.fits.tasks.retain(|p, _| self.live.contains_key(p));
         let mut notices = Vec::new();
@@ -6184,7 +6271,7 @@ impl Shell {
             self.show(Some(n), cx);
         }
         self.flush_clipboard_pastes(cx);
-        self.rebind_account_input_target(pane);
+        self.rebind_account_input_target(pane, cx);
         self.recover_account_input(cx);
         self.notify_pane(pane, cx);
         cx.notify();
@@ -6454,6 +6541,7 @@ impl Shell {
         self.layout.pane_exists(pane)
             && self.layout.file(pane).is_none()
             && !self.is_group_pane(pane)
+            && !self.is_split_launcher(pane)
     }
 
     /// 세션 연결이 시작되기 전(`layout_loading` 중이거나 `target` 준비 전)에도 보이는 터미널 칸의
@@ -7072,7 +7160,9 @@ impl Shell {
                 .and_then(|pane| self.live.get(&pane))
                 .is_some_and(|l| {
                     let screen = l.pane.shown();
-                    screen.cursor.visible
+                    l.pane.is_linked()
+                        && !l.suspended
+                        && screen.cursor.visible
                         && krill_app_core::terminal::effective_cursor(
                             screen.cursor_style,
                             screen.cursor_explicit,
@@ -7257,12 +7347,17 @@ impl Shell {
             krill_app_core::onboarding::dismiss_welcome(cx);
         }
         self.forget_closed_file_tabs();
+        self.forget_closed_tab_targets();
         self.cancel_closed_pastes(cx);
         if policy == close::Policy::Terminate {
             for index in 0..before.tabs().len() {
                 for pane in before.tab_panes(index) {
                     if !self.layout.pane_exists(pane)
                         && let Some(session) = before.session(pane)
+                        && !self
+                            .layout
+                            .sessions_for_host(before.host(pane))
+                            .contains(&session)
                         && !self.is_bot_bound_session(before.host(pane), session, cx)
                     {
                         self.workspace_closing
@@ -7287,6 +7382,7 @@ impl Shell {
                 self.cancel_pending_paste_for(old, cx);
                 self.commit_ime(old, None, cx);
             }
+            self.sync_search_bar_to_focused(cx);
             self.diff
                 .update(cx, krill_app_core::diff::Panel::clear_selection);
         } else if self.layout != before {
@@ -8614,8 +8710,9 @@ impl Shell {
                     el.screen.cursor_explicit,
                     krill_app_core::settings::terminal_cursor(cx),
                 );
-                el.cursor_hidden = solid_cursor && self.cursor_blink.as_ref().is_some_and(|b| b.1);
-                el.cursor_hollow = !solid_cursor;
+                let live_cursor = solid_cursor && l.pane.is_linked() && !l.suspended;
+                el.cursor_hidden = live_cursor && self.cursor_blink.as_ref().is_some_and(|b| b.1);
+                el.cursor_hollow = !live_cursor;
                 el.painted = Some(Rc::clone(&l.painted));
                 el.selection = l.shown_selection();
                 el.highlight = l.pane.highlight();
@@ -8722,6 +8819,39 @@ impl Shell {
                                         .text_color(p.destructive)
                                         .child(krill_app_core::i18n::cached_notice(&err))
                                 })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(el),
+                        )
+                        .into_any_element()
+                } else if let Some(err) = l.error.clone() {
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id(("pane-error-strip", id.get()))
+                                .debug_selector(|| "pane-error".into())
+                                .flex_none()
+                                .w_full()
+                                .min_w_0()
+                                .mb_1()
+                                .px_2()
+                                .py_1()
+                                .rounded(krill_app_core::ui::RADIUS_SM)
+                                .border_1()
+                                .border_color(p.destructive.opacity(0.3))
+                                .bg(p.destructive.opacity(0.1))
+                                .text_size(krill_app_core::ui::TEXT_XS)
+                                .text_color(p.destructive)
+                                .truncate()
+                                .child(krill_app_core::i18n::cached_notice(&err)),
                         )
                         .child(
                             div()
@@ -10015,6 +10145,7 @@ impl Render for Shell {
                     l.clear_selection();
                     l.pane.clear_search();
                     l.pane.clear_scrollback();
+                    this.sync_search_bar_to_focused(cx);
                     this.notify_pane(pane, cx);
                 }
                 if let Some((target, session)) = unlinked_session {
@@ -11434,9 +11565,11 @@ impl EntityInputHandler for Shell {
         let Some(l) = self.ensure_input_live(pane) else {
             return;
         };
-        if !new_text.is_empty() && l.pane.scroll_offset() != 0 {
-            l.pane.scroll_to_offset(0, false);
-            l.selection = None;
+        if !new_text.is_empty() {
+            if l.pane.scroll_offset() != 0 {
+                l.pane.scroll_to_offset(0, false);
+            }
+            l.clear_selection();
         }
         l.ime.set_marked(new_text, new_selected_range);
         self.notify_pane(pane, cx);

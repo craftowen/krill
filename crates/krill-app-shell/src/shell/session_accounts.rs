@@ -81,6 +81,177 @@ impl Shell {
         })
         .detach();
     }
+
+    /// Explicitly cancels a pending or failed account switch for `(host, session)` from any UI
+    /// entry point (pane banner, chat composer, sidebar badge, or session context menu) (`ACCT-3`).
+    pub(super) fn cancel_session_account_switch(
+        &mut self,
+        host: krill_app_core::hosts::HostId,
+        session: krill_proto::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.preempt_auto_account_recovery(&host, session);
+        if self.defer_account_mutation(&host) {
+            let source = self.target_for_host(&host);
+            self.account_deferred.push((
+                source,
+                super::account_input::DeferredMutation::Cancel(
+                    sidebar::CancelSessionAccountSwitch { host, session },
+                ),
+            ));
+            return;
+        }
+        let daemon = if host.is_local() {
+            self.paths
+                .clone()
+                .filter(|_| self.link == Link::Up)
+                .map(krill_app_core::hosts::HostTarget::local)
+        } else {
+            self.target_for_host(&host)
+        };
+        let Some(daemon) = daemon else {
+            self.sidebar.update(cx, |s, cx| {
+                s.finish_session_account_switch(&host, session, cx);
+            });
+            self.release_unheld_paused_session(&host, session, cx);
+            self.notice = Some(
+                if host.is_local() {
+                    krill_app_core::i18n::catalog::settings::ACCOUNTS_DAEMON_REQUIRED.get()
+                } else {
+                    krill_app_core::i18n::catalog::sidebar::HOST_DISCONNECTED.get()
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        };
+        self.begin_account_mutation(&host);
+        let stamp = self.account_operation_stamp(&host);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    krill_app_core::accounts::request_target_with_features(
+                        &daemon,
+                        &UsageRequest::CancelAccountSwitch { session },
+                    )
+                    .map(|pair| (pair, daemon))
+                })
+                .await;
+            this.update(cx, |s, cx| {
+                let current = s.account_operation_is_current(&stamp);
+                s.finish_account_mutation(&host, cx);
+                s.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.finish_session_account_switch(&host, session, cx);
+                });
+                if !current {
+                    return;
+                }
+                match result {
+                    Ok(((snapshot, features), daemon)) => {
+                        let may_resume = snapshot.details.supported
+                            && !snapshot.details.handoffs.iter().any(|h| h.from == session);
+                        s.sidebar.update(cx, |sidebar, cx| {
+                            sidebar.set_session_account_features(host.clone(), features, cx);
+                        });
+                        s.apply_accounts_snapshot_for_host(host.clone(), snapshot, cx);
+                        if may_resume {
+                            let target_ok = s.account_hold_target_matches(&host, session);
+                            let mut notices = Vec::new();
+                            let mut detached = Vec::new();
+                            let mut any_still_held = false;
+                            for (pane, live) in &mut s.live {
+                                if s.layout.host(*pane) == &host
+                                    && s.layout.session(*pane) == Some(session)
+                                    && live.pane.session() == Some(session)
+                                    && !live.pane.is_closed()
+                                    && live.pane.account_switching()
+                                {
+                                    let allowed = !live.pane.holds_account_input()
+                                        || (target_ok && live.target.as_ref() == Some(&daemon));
+                                    if allowed {
+                                        let was_detached = !live.pane.is_linked();
+                                        notices.extend(
+                                            live.pane
+                                                .resume_account_input(false, super::Now::get()),
+                                        );
+                                        if was_detached {
+                                            detached.push(*pane);
+                                        }
+                                    } else {
+                                        any_still_held = true;
+                                    }
+                                }
+                            }
+                            if !any_still_held {
+                                s.account_holds.remove(&(host.clone(), session));
+                            }
+                            for pane in detached {
+                                if let Some(target) = s.target_for_pane(pane) {
+                                    let task = Self::spawn_pane(pane, target, None, cx);
+                                    if let Some(live) = s.live.get_mut(&pane) {
+                                        live.task = task;
+                                    }
+                                }
+                            }
+                            s.notice = None;
+                            for notice in &notices {
+                                s.show(Some(notice), cx);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        // A failed switch with no held input bytes can safely unblock the original
+                        // account locally even if an older remote daemon rejects CancelAccountSwitch.
+                        let mut notices = Vec::new();
+                        let mut detached = Vec::new();
+                        let mut any_still_held = false;
+                        for (pane, live) in &mut s.live {
+                            if s.layout.host(*pane) == &host
+                                && s.layout.session(*pane) == Some(session)
+                                && !live.pane.is_closed()
+                            {
+                                if live.pane.holds_account_input() {
+                                    any_still_held = true;
+                                } else if live.pane.account_switch_failed() {
+                                    let was_detached = !live.pane.is_linked();
+                                    notices.extend(
+                                        live.pane.resume_account_input(false, super::Now::get()),
+                                    );
+                                    if was_detached {
+                                        detached.push(*pane);
+                                    }
+                                }
+                            }
+                        }
+                        if !any_still_held
+                            && s.account_holds
+                                .get(&(host.clone(), session))
+                                .is_some_and(|h| h.error.is_some())
+                        {
+                            s.account_holds.remove(&(host.clone(), session));
+                        }
+                        for pane in detached {
+                            if let Some(target) = s.target_for_pane(pane) {
+                                let task = Self::spawn_pane(pane, target, None, cx);
+                                if let Some(live) = s.live.get_mut(&pane) {
+                                    live.task = task;
+                                }
+                            }
+                        }
+                        for notice in &notices {
+                            s.show(Some(notice), cx);
+                        }
+                        s.notice = Some(error);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
 }
 
 #[cfg(all(test, unix))]

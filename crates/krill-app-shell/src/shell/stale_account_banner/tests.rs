@@ -336,3 +336,218 @@ fn switching_banner_shows_in_place_progress_while_pending_and_clears_after_rebin
         assert_eq!(s.layout.session(pane), Some(replacement));
     });
 }
+
+/// ACCT-3: switching and failed banners expose an explicit Cancel button that sends
+/// `UsageRequest::CancelAccountSwitch` and restores input; even if the daemon returns an
+/// error for a Failed handoff with zero held bytes, Cancel unlocks the pane.
+#[gpui::test]
+fn switching_and_failed_banners_cancel_switch_and_unblock_input(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("acct-cancel-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::create_dir_all(&root).unwrap();
+    let socket = root.join("daemon.sock");
+    let listener = krill_proto::os::net::UnixListener::bind(&socket).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let capture = captured.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let hello = ServerHello {
+                proto_min: ipc::PROTO_MIN,
+                proto_max: ipc::PROTO_MAX,
+                features: FEATURES | krill_proto::usage::FEAT_ACCOUNT_CANCEL,
+                build: "synthetic".into(),
+                instance_id: 9997,
+            };
+            stream.write_all(&hello.encode().unwrap()).unwrap();
+            let (kind, body) = ipc::read_frame(&mut stream).unwrap().unwrap();
+            let client = ClientHello::decode(kind, &body).unwrap();
+            let negotiated = ipc::negotiate(&hello, &client).unwrap();
+            let Ok(Some((kind, body))) = ipc::read_frame(&mut stream) else {
+                continue;
+            };
+            let request = UsageRequest::decode(kind, &body);
+            let reply = if matches!(request, Ok(UsageRequest::CancelAccountSwitch { .. })) {
+                capture.lock().unwrap().push(request.unwrap());
+                // First Cancel succeeds; second Cancel returns an error (older daemon) to test local fallback.
+                if capture.lock().unwrap().len() == 1 {
+                    let mut clean = accounts("old");
+                    clean.details.supported = true;
+                    UsageReply::Accounts(clean).for_features(negotiated.features)
+                } else {
+                    UsageReply::Failed(krill_proto::control::Failure::BadRequest)
+                        .for_features(negotiated.features)
+                }
+            } else {
+                UsageReply::Accounts(accounts("old")).for_features(negotiated.features)
+            };
+            stream.write_all(&reply.encode().unwrap()).ok();
+            if capture.lock().unwrap().len() >= 2 {
+                return;
+            }
+        }
+    });
+
+    let (view, cx, pane, _peer) = setup(cx, "acct-cancel-banners");
+    view.update(cx, |s, _| {
+        s.host_targets
+            .insert(studio(), HostTarget::remote("studio", socket));
+    });
+
+    // 1. Pending switching banner -> Cancel button sends CancelAccountSwitch & unblocks.
+    let mut pending = accounts("new");
+    pending.details.supported = true;
+    pending.details.handoffs.push(SessionHandoff {
+        from: SESSION,
+        to: None,
+        account_id: "new".into(),
+        error: None,
+    });
+    apply(&view, cx, studio(), pending);
+    let cancel_sel: &'static str =
+        Box::leak(format!("account-switch-cancel-{}", pane.get()).into_boxed_str());
+    assert!(cx.debug_bounds(cancel_sel).is_some());
+    click(cx, cancel_sel.to_owned());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while view.read_with(cx, |s, cx| {
+        s.sidebar
+            .read(cx)
+            .session_account_pending(&studio(), SESSION)
+            || s.live[&pane].pane.account_switching()
+    }) {
+        cx.run_until_parked();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pending switch cancel did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // 2. Failed handoff banner with zero held bytes -> Cancel unblocks even if daemon errors.
+    let mut failed = accounts("new");
+    failed.details.supported = true;
+    failed.details.handoffs.push(SessionHandoff {
+        from: SESSION,
+        to: None,
+        account_id: "new".into(),
+        error: Some("handoff failed".into()),
+    });
+    apply(&view, cx, studio(), failed);
+    let failed_sel: &'static str =
+        Box::leak(format!("account-switch-failed-banner-{}", pane.get()).into_boxed_str());
+    assert!(
+        cx.debug_bounds(failed_sel).is_some(),
+        "failed handoff banner must render with Cancel action"
+    );
+    assert!(cx.debug_bounds(cancel_sel).is_some());
+    assert!(view.read_with(cx, |s, _| s.live[&pane].pane.account_switch_failed()));
+    click(cx, cancel_sel.to_owned());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while view.read_with(cx, |s, _| s.live[&pane].pane.account_switching()) {
+        cx.run_until_parked();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "failed switch with no held bytes must unblock on Cancel even if daemon errors"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    server.join().unwrap();
+    assert_eq!(
+        *captured.lock().unwrap(),
+        vec![
+            UsageRequest::CancelAccountSwitch { session: SESSION },
+            UsageRequest::CancelAccountSwitch { session: SESSION },
+        ]
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// ACCT-3: Chat composer explicitly blocks submit with a status strip + Cancel button during
+/// active or failed account switch instead of silently dropping/failing prompts.
+#[gpui::test]
+fn chat_composer_blocks_submit_with_cancel_action_during_account_switch(cx: &mut TestAppContext) {
+    let (view, cx, pane, _peer) = setup(cx, "acct-chat-composer-block");
+    let key = (studio(), SESSION);
+    // Put pane into Chat View with an idle agent so pause_account_input engages.
+    view.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.layout.set_chat_view(pane, true);
+        s.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_remote_snapshot_for_test(
+                "studio",
+                HostStatus::Connected,
+                sidebar::Snapshot {
+                    sessions: vec![sidebar::Session {
+                        id: SESSION,
+                        status: AgentStatus {
+                            state: AgentState::Done,
+                            agent: "claude".into(),
+                            ..AgentStatus::UNKNOWN
+                        },
+                        worktree: None,
+                        cwd: None,
+                        account: Some(SessionAccount {
+                            session: SESSION,
+                            account_id: "old".into(),
+                            label: "Old".into(),
+                        }),
+                    }],
+                    trees: std::collections::BTreeMap::new(),
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // Pending switch blocks chat submit with AccountSwitching and renders inline strip + Cancel.
+    let mut pending = accounts("new");
+    pending.details.supported = true;
+    pending.details.handoffs.push(SessionHandoff {
+        from: SESSION,
+        to: None,
+        account_id: "new".into(),
+        error: None,
+    });
+    apply(&view, cx, studio(), pending);
+    view.read_with(cx, |s, cx| {
+        assert_eq!(
+            s.chat_submit_blocked_reason(&key, cx),
+            Some(crate::shell::chat::ChatSubmitBlock::AccountSwitching)
+        );
+    });
+    assert!(cx.debug_bounds("chat-account-switch-block").is_some());
+    assert!(cx.debug_bounds("chat-account-switch-cancel").is_some());
+
+    // Failed handoff reports AccountSwitchFailed and clicking Cancel unblocks chat submit.
+    let mut failed = accounts("new");
+    failed.details.supported = true;
+    failed.details.handoffs.push(SessionHandoff {
+        from: SESSION,
+        to: None,
+        account_id: "new".into(),
+        error: Some("auth failed".into()),
+    });
+    apply(&view, cx, studio(), failed);
+    view.read_with(cx, |s, cx| {
+        assert_eq!(
+            s.chat_submit_blocked_reason(&key, cx),
+            Some(crate::shell::chat::ChatSubmitBlock::AccountSwitchFailed)
+        );
+    });
+    click(cx, "chat-account-switch-cancel".to_owned());
+    view.read_with(cx, |s, cx| {
+        assert_eq!(
+            s.chat_submit_blocked_reason(&key, cx),
+            None,
+            "cancelling failed switch from chat composer must restore chat submission"
+        );
+    });
+    assert!(cx.debug_bounds("chat-account-switch-block").is_none());
+}

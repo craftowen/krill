@@ -9,10 +9,14 @@ mod recovery_tests;
 
 /// Silent reconnect/rollback follows Orca's pty-input-recovery.ts and terminal-restart-state.ts.
 /// Copyright (c) 2026 Lovecast Inc., MIT License.
+const AUTO_RECOVERY_MAX_FAILURES: u8 = 3;
+const SILENT_HOLD_MAX_DURATION: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 pub(super) struct Recovery {
     automatic: bool,
     attempted: HashMap<Hold, Instant>,
+    failures: HashMap<Hold, u8>,
     blocked: std::collections::HashSet<Hold>,
 }
 
@@ -21,9 +25,10 @@ pub(super) struct Hold {
     pub host: HostId,
     pub session: SessionId,
     serial: u64,
-    account: String,
-    error: Option<String>,
+    pub account: String,
+    pub error: Option<String>,
     target: Option<HostTarget>,
+    machine_identity: Option<krill_proto::ipc::MachineIdentity>,
     observed_at: Instant,
 }
 
@@ -38,6 +43,7 @@ impl std::hash::Hash for Hold {
 pub(super) enum DeferredMutation {
     Refresh(HostId, UsageRequest),
     Sidebar(sidebar::SwitchSessionAccount),
+    Cancel(sidebar::CancelSessionAccountSwitch),
 }
 
 #[derive(Clone)]
@@ -55,10 +61,25 @@ pub(super) struct Cancel {
     pub epoch: u64,
 }
 
+fn same_account_hold_authority(
+    host: &HostId,
+    hold: &Hold,
+    target: &HostTarget,
+    current_machine_identity: Option<krill_proto::ipc::MachineIdentity>,
+) -> bool {
+    hold.target
+        .as_ref()
+        .is_some_and(|old| old.same_session_authority(target))
+        || (host.is_remote()
+            && hold.machine_identity.is_some()
+            && hold.machine_identity == current_machine_identity)
+}
+
 impl Shell {
     /// A successful attach may renew the transport of an existing hold. Host reconfiguration
-    /// is deliberately excluded: a matching numeric session ID on another endpoint is no proof.
-    pub(super) fn rebind_account_input_target(&mut self, pane: PaneId) {
+    /// is deliberately excluded: a matching numeric session ID on another endpoint is no proof,
+    /// unless the remote daemon presents the same cryptographic `MachineIdentity` (`ACCT-8c`).
+    pub(super) fn rebind_account_input_target(&mut self, pane: PaneId, cx: &App) {
         let Some(live) = self.live.get(&pane) else {
             return;
         };
@@ -73,6 +94,12 @@ impl Shell {
         let Some(target) = live.target.as_ref() else {
             return;
         };
+        let current_identity = self
+            .sidebar
+            .read(cx)
+            .machine_identities()
+            .get(&host)
+            .copied();
         if !live.pane.is_linked()
             || live.pane.session() != Some(session)
             || !live.pane.account_switching()
@@ -80,10 +107,7 @@ impl Shell {
             || !target.is_current()
             || self.target_for_pane(pane).as_ref() != Some(target)
             || hold.target.as_ref() == Some(target)
-            || !hold
-                .target
-                .as_ref()
-                .is_some_and(|old| old.same_session_authority(target))
+            || !same_account_hold_authority(&host, hold, target, current_identity)
         {
             return;
         }
@@ -95,6 +119,48 @@ impl Shell {
         self.invalidate_account_cancel(&host);
     }
 
+    /// After an SSH tunnel reconnect on the same remote daemon (`HostId` + `MachineIdentity`),
+    /// adopt the refreshed `HostTarget` on matching holds so completed handoffs still rebind
+    /// and recovery/cancel RPCs keep working (`ACCT-8c`).
+    pub(super) fn reconcile_account_hold_targets_for_host(&mut self, host: &HostId, cx: &App) {
+        if !host.is_remote() {
+            return;
+        }
+        let Some(target) = self.target_for_host(host).filter(HostTarget::is_current) else {
+            return;
+        };
+        let Some(current_identity) = self
+            .sidebar
+            .read(cx)
+            .machine_identities()
+            .get(host)
+            .copied()
+        else {
+            return;
+        };
+        let keys: Vec<(HostId, SessionId)> = self
+            .account_holds
+            .iter()
+            .filter(|(key, hold)| {
+                &key.0 == host
+                    && hold.target.as_ref() != Some(&target)
+                    && same_account_hold_authority(host, hold, &target, Some(current_identity))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            if let Some(hold) = self.account_holds.get_mut(&key) {
+                hold.target = Some(target.clone());
+                self.account_hold_serial = self.account_hold_serial.wrapping_add(1);
+                hold.serial = self.account_hold_serial;
+            }
+        }
+        self.invalidate_account_cancel(host);
+    }
+
     pub(super) fn can_recover_account_input(&self, hold: &Hold, cx: &App) -> bool {
         (hold.error.is_some() || hold.observed_at.elapsed() >= Duration::from_secs(5))
             && self.account_input_recovers_silently(hold, cx)
@@ -102,6 +168,7 @@ impl Shell {
 
     pub(super) fn account_input_recovers_silently(&self, hold: &Hold, cx: &App) -> bool {
         !self.account_recovery.blocked.contains(hold)
+            && hold.observed_at.elapsed() < SILENT_HOLD_MAX_DURATION
             && self
                 .sidebar
                 .read(cx)
@@ -157,6 +224,9 @@ impl Shell {
     pub(super) fn recover_account_input(&mut self, cx: &mut Context<Self>) {
         self.sync_queued_account_input(cx);
         self.account_recovery.attempted.retain(|hold, _| {
+            self.account_holds.get(&(hold.host.clone(), hold.session)) == Some(hold)
+        });
+        self.account_recovery.failures.retain(|hold, _| {
             self.account_holds.get(&(hold.host.clone(), hold.session)) == Some(hold)
         });
         self.account_recovery.blocked.retain(|hold| {
@@ -240,11 +310,27 @@ impl Shell {
         }
         if self.account_cancel_is_current(cancel) {
             match result {
-                Ok(Some(snapshot)) => self.finish_account_cancel(cancel, snapshot, cx),
+                Ok(Some(snapshot)) => {
+                    self.account_recovery.failures.remove(&cancel.hold);
+                    self.finish_account_cancel(cancel, snapshot, cx);
+                }
                 Ok(None) => {
                     self.account_recovery.blocked.insert(cancel.hold.clone());
                 }
-                Err(error) => tracing::debug!(%error, "account input recovery deferred"),
+                Err(error) => {
+                    let failures = self
+                        .account_recovery
+                        .failures
+                        .entry(cancel.hold.clone())
+                        .or_default();
+                    *failures = failures.saturating_add(1);
+                    if *failures >= AUTO_RECOVERY_MAX_FAILURES
+                        || cancel.hold.observed_at.elapsed() >= SILENT_HOLD_MAX_DURATION
+                    {
+                        self.account_recovery.blocked.insert(cancel.hold.clone());
+                    }
+                    tracing::debug!(%error, failures = *failures, "account input recovery deferred");
+                }
             }
         }
         self.account_cancel = None;
@@ -337,21 +423,35 @@ impl Shell {
         });
     }
 
-    pub(super) fn observe_account_hold(&mut self, host: &HostId, handoff: &SessionHandoff) {
+    pub(super) fn observe_account_hold(
+        &mut self,
+        host: &HostId,
+        handoff: &SessionHandoff,
+        cx: &App,
+    ) {
         let key = (host.clone(), handoff.from);
-        if self
-            .account_holds
-            .get(&key)
-            .is_some_and(|hold| hold.account == handoff.account_id && hold.error == handoff.error)
+        let observed_identity = self
+            .sidebar
+            .read(cx)
+            .machine_identities()
+            .get(host)
+            .copied();
+        if let Some(existing) = self.account_holds.get_mut(&key)
+            && existing.account == handoff.account_id
+            && existing.error == handoff.error
         {
+            if existing.machine_identity.is_none() {
+                existing.machine_identity = observed_identity;
+            }
             return;
         }
         self.account_hold_serial = self.account_hold_serial.wrapping_add(1);
         // Failure text and selected-account changes cannot re-authorize bytes already held
         // for a different connection. Preserve their original target until that hold ends.
-        let target = self.account_holds.get(&key).map_or_else(
+        let (target, machine_identity) = self.account_holds.get(&key).map_or_else(
             || {
-                self.live
+                let target = self
+                    .live
                     .iter()
                     .find_map(|(pane, live)| {
                         (self.layout.host(*pane) == host
@@ -359,9 +459,15 @@ impl Shell {
                         .then(|| live.target.clone())
                         .flatten()
                     })
-                    .or_else(|| self.target_for_host(host))
+                    .or_else(|| self.target_for_host(host));
+                (target, observed_identity)
             },
-            |hold| hold.target.clone(),
+            |hold| {
+                (
+                    hold.target.clone(),
+                    hold.machine_identity.or(observed_identity),
+                )
+            },
         );
         self.account_holds.insert(
             key,
@@ -372,6 +478,7 @@ impl Shell {
                 account: handoff.account_id.clone(),
                 error: handoff.error.clone(),
                 target,
+                machine_identity,
                 observed_at: Instant::now(),
             },
         );
@@ -471,6 +578,16 @@ impl Shell {
     }
 
     pub(super) fn continue_original_account(&mut self, hold: Hold, cx: &mut Context<Self>) {
+        if self.account_recovery.automatic
+            && self
+                .account_cancel
+                .as_ref()
+                .is_some_and(|c| c.hold.host == hold.host && c.hold.session == hold.session)
+        {
+            self.account_cancel = None;
+            self.account_recovery.automatic = false;
+            self.invalidate_account_cancel(&hold.host);
+        }
         if self.account_cancel.is_some() || self.cancellable_account_hold().as_ref() != Some(&hold)
         {
             return;
@@ -534,12 +651,13 @@ impl Shell {
         self.drain_deferred_account_mutations(cx);
         cx.notify();
     }
-    fn drain_deferred_account_mutations(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn drain_deferred_account_mutations(&mut self, cx: &mut Context<Self>) {
         let deferred = std::mem::take(&mut self.account_deferred);
         for (source, mutation) in deferred {
             let host = match &mutation {
                 DeferredMutation::Refresh(host, _) => host,
                 DeferredMutation::Sidebar(target) => &target.host,
+                DeferredMutation::Cancel(target) => &target.host,
             };
             if self.defer_account_mutation(host) {
                 self.account_deferred.push((source, mutation));
@@ -548,10 +666,52 @@ impl Shell {
             if source.as_ref().is_none_or(|target| !target.is_current())
                 || self.target_for_host(host) != source
             {
-                if let DeferredMutation::Sidebar(target) = mutation {
-                    self.sidebar.update(cx, |sidebar, cx| {
-                        sidebar.finish_session_account_switch(&target.host, target.session, cx);
-                    });
+                match mutation {
+                    DeferredMutation::Sidebar(target) => {
+                        self.sidebar.update(cx, |sidebar, cx| {
+                            sidebar.finish_session_account_switch(&target.host, target.session, cx);
+                        });
+                    }
+                    DeferredMutation::Cancel(target) => {
+                        self.sidebar.update(cx, |sidebar, cx| {
+                            sidebar.finish_session_account_switch(&target.host, target.session, cx);
+                        });
+                        self.release_unheld_paused_session(&target.host, target.session, cx);
+                    }
+                    DeferredMutation::Refresh(
+                        host,
+                        UsageRequest::SwitchSelectedSessions { sessions, .. },
+                    ) => {
+                        self.sidebar.update(cx, |sidebar, cx| {
+                            for sid in sessions {
+                                sidebar.finish_session_account_switch(&host, sid, cx);
+                            }
+                        });
+                    }
+                    DeferredMutation::Refresh(
+                        host,
+                        UsageRequest::SwitchAccount {
+                            provider,
+                            account_id,
+                        },
+                    ) => {
+                        let targets = self.sidebar.read(cx).live_sessions_for_account_switch(
+                            &host,
+                            provider,
+                            &account_id,
+                        );
+                        self.sidebar.update(cx, |sidebar, cx| {
+                            for sid in targets {
+                                sidebar.finish_session_account_switch(&host, sid, cx);
+                            }
+                            sidebar.clear_pending_account_switches_for_target(
+                                &host,
+                                &account_id,
+                                cx,
+                            );
+                        });
+                    }
+                    DeferredMutation::Refresh(_, _) => {}
                 }
                 self.notice = Some(
                     krill_app_core::i18n::catalog::sidebar::HOST_DISCONNECTED
@@ -567,7 +727,80 @@ impl Shell {
                 DeferredMutation::Sidebar(target) => {
                     self.switch_sidebar_session_account(target, cx);
                 }
+                DeferredMutation::Cancel(target) => {
+                    self.cancel_session_account_switch(target.host, target.session, cx);
+                }
             }
+        }
+    }
+
+    /// Resumes any pane on `(host, session)` that is paused/failed without held input bytes,
+    /// and removes its `account_holds` record if no pane on that session holds input (`ACCT-3`/`ACCT-8b`).
+    pub(super) fn release_unheld_paused_session(
+        &mut self,
+        host: &HostId,
+        session: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let mut notices = Vec::new();
+        let mut any_held = false;
+        for (pane, live) in &mut self.live {
+            if self.layout.host(*pane) == host
+                && self.layout.session(*pane) == Some(session)
+                && !live.pane.is_closed()
+            {
+                if live.pane.holds_account_input() {
+                    any_held = true;
+                } else if live.pane.account_switching() {
+                    notices.extend(live.pane.resume_account_input(false, Now::get()));
+                }
+            }
+        }
+        if !any_held {
+            self.account_holds.remove(&(host.clone(), session));
+        }
+        for notice in &notices {
+            self.show(Some(notice), cx);
+        }
+    }
+
+    /// Clears transient account holds and unheld paused panes on `host` after disconnect (`ACCT-8b`).
+    pub(super) fn clear_disconnected_host_account_holds(
+        &mut self,
+        host: &HostId,
+        cx: &mut Context<Self>,
+    ) {
+        let mut notices = Vec::new();
+        let mut held_sessions = std::collections::HashSet::new();
+        for (pane, live) in &mut self.live {
+            if self.layout.host(*pane) != host || live.pane.is_closed() {
+                continue;
+            }
+            if live.pane.holds_account_input() {
+                if let Some(session) = self.layout.session(*pane).or_else(|| live.pane.session()) {
+                    held_sessions.insert(session);
+                }
+            } else if live.pane.account_switching() {
+                notices.extend(live.pane.resume_account_input(false, Now::get()));
+            }
+        }
+        self.account_holds
+            .retain(|(h, sid), _| h != host || held_sessions.contains(sid));
+        for notice in &notices {
+            self.show(Some(notice), cx);
+        }
+    }
+
+    pub(super) fn preempt_auto_account_recovery(&mut self, host: &HostId, session: SessionId) {
+        if self.account_recovery.automatic
+            && self
+                .account_cancel
+                .as_ref()
+                .is_some_and(|c| &c.hold.host == host && c.hold.session == session)
+        {
+            self.account_cancel = None;
+            self.account_recovery.automatic = false;
+            self.invalidate_account_cancel(host);
         }
     }
 }
@@ -652,7 +885,7 @@ mod tests {
             let moved_cancel = Cancel { target: moved_target, ..valid.clone() };
             s.finish_account_cancel(&moved_cancel, empty.clone(), cx);
             assert!(s.live[&local_pane].pane.account_switching(), "new target cannot authorize an old hold");
-            s.observe_account_hold(&HostId::Local, &SessionHandoff { from: session, to: None, account_id: "new host account".into(), error: Some("different failure".into()) });
+            s.observe_account_hold(&HostId::Local, &SessionHandoff { from: session, to: None, account_id: "new host account".into(), error: Some("different failure".into()) }, cx);
             let moved_cancel = Cancel { hold: s.account_holds[&(HostId::Local, session)].clone(), ..moved_cancel };
             s.finish_account_cancel(&moved_cancel, empty.clone(), cx);
             assert!(s.live[&local_pane].pane.account_switching(), "new failure must preserve original hold target");
@@ -670,11 +903,11 @@ mod tests {
                 account_id: "new-selected".into(),
                 error: Some("new failure".into()),
             };
-            s.observe_account_hold(&HostId::Local, &newer);
+            s.observe_account_hold(&HostId::Local, &newer, cx);
             s.finish_account_cancel(&valid, empty.clone(), cx);
             assert!(s.live[&local_pane].pane.account_switching());
             newer.account_id = "last-selected".into();
-            s.observe_account_hold(&HostId::Local, &newer);
+            s.observe_account_hold(&HostId::Local, &newer, cx);
             let valid = make_cancel(s);
             let before_cancel = s.account_read_stamp(&HostId::Local).unwrap();
             s.account_cancel = Some(valid.clone());

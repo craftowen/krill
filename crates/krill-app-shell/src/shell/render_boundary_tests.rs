@@ -1685,3 +1685,106 @@ fn pane_rename_escape_cancels_respects_ime_and_rejects_non_terminal_panes(cx: &m
         });
     });
 }
+
+/// TERM-UI-4: closing a pane, switching tabs, or closing a tab while inline pane/tab rename
+/// is active must clear stale `pane_rename`/`tab_rename` and restore workspace focus.
+#[gpui::test]
+fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("term-ui-4-rename-cleanup"));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    // 1. Closing a split pane while renaming it clears pane_rename & workspace focus blocker.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.split(Axis::Horizontal);
+            });
+            let pane_b = s.layout.focused().unwrap();
+            s.begin_pane_rename(pane_b, window, cx);
+            assert!(s.pane_rename.is_some());
+            assert!(s.has_workspace_focus_blocker(cx));
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.close_pane();
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.pane_rename.is_none(),
+            "closing renamed pane must clear pane_rename"
+        );
+        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(
+            s.focus.is_focused(window),
+            "closing renamed pane must restore Shell workspace focus"
+        );
+    });
+
+    // 2. Switching away to another tab while pane_rename is open clears pane_rename.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let pane_a = s.layout.focused().unwrap();
+            s.change(true, cx, |l| {
+                l.new_tab();
+            });
+            s.change(true, cx, |l| {
+                l.activate(0);
+            });
+            s.begin_pane_rename(pane_a, window, cx);
+            assert!(s.pane_rename.is_some());
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.activate(1);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.pane_rename.is_none(),
+            "switching tabs while pane_rename is active must clear hidden pane_rename"
+        );
+        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(s.focus.is_focused(window));
+    });
+
+    // 3. Closing the tab being renamed clears tab_rename and restores focus.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.begin_tab_rename(1, window, cx);
+            assert!(s.tab_rename.is_some());
+            assert!(s.has_workspace_focus_blocker(cx));
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.close_tab(1);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.tab_rename.is_none(),
+            "closing renamed tab must clear tab_rename"
+        );
+        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(s.focus.is_focused(window));
+    });
+}

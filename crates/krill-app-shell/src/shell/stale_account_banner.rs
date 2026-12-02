@@ -16,8 +16,17 @@ struct Stale {
 }
 
 struct Switching {
+    host: HostId,
+    session: krill_proto::SessionId,
     next: String,
     waiting_for_turn: bool,
+}
+
+struct FailedSwitch {
+    host: HostId,
+    session: krill_proto::SessionId,
+    next: String,
+    error: String,
 }
 
 fn non_empty(value: &str) -> Option<&str> {
@@ -43,8 +52,37 @@ impl Shell {
             )
         });
         Some(Switching {
+            host: host.clone(),
+            session: session_id,
             next,
             waiting_for_turn: busy && !live.pane.awaiting_account_replacement(),
+        })
+    }
+
+    fn failed_account_switch(&self, id: PaneId, cx: &App) -> Option<FailedSwitch> {
+        let live = self.live.get(&id)?;
+        if live.pane.is_closed() {
+            return None;
+        }
+        let host = self.layout.host(id);
+        let session_id = self.layout.session(id).or_else(|| live.pane.session())?;
+        let sidebar = self.sidebar.read(cx);
+        let (next, error) = sidebar
+            .session_account_failed_target(host, session_id)
+            .or_else(|| {
+                self.account_holds
+                    .get(&(host.clone(), session_id))
+                    .and_then(|hold| {
+                        hold.error
+                            .as_ref()
+                            .map(|err| (hold.account.clone(), err.clone()))
+                    })
+            })?;
+        Some(FailedSwitch {
+            host: host.clone(),
+            session: session_id,
+            next,
+            error,
         })
     }
 
@@ -106,6 +144,8 @@ impl Shell {
         let p = krill_app_core::ui::palette(cx);
         let pane = id.get();
         if let Some(Switching {
+            host,
+            session,
             next,
             waiting_for_turn,
         }) = self.switching_account(id, cx)
@@ -142,6 +182,73 @@ impl Shell {
                             .text_size(krill_app_core::ui::TEXT_XS)
                             .text_color(p.foreground)
                             .child(message),
+                    )
+                    .child(
+                        krill_app_core::ui::ghost(
+                            ("account-switch-cancel", pane),
+                            text::ACCOUNT_SWITCH_CANCEL_BTN.get(),
+                        )
+                        .xsmall()
+                        .debug_selector(move || format!("account-switch-cancel-{pane}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_session_account_switch(host.clone(), session, cx);
+                        })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(FailedSwitch {
+            host,
+            session,
+            next,
+            error,
+        }) = self.failed_account_switch(id, cx)
+        {
+            let clean = krill_app_core::i18n::sanitize_handoff_error(&error);
+            let message = if clean.trim().is_empty() {
+                text::ACCOUNT_SWITCH_FAILED_BANNER.format(&[("next", &next)])
+            } else {
+                text::ACCOUNT_SWITCH_FAILED_DETAIL_BANNER
+                    .format(&[("next", &next), ("error", &clean)])
+            };
+            return Some(
+                div()
+                    .id(("account-switch-failed-banner", pane))
+                    .debug_selector(move || format!("account-switch-failed-banner-{pane}"))
+                    .w_full()
+                    .flex_none()
+                    .min_w_0()
+                    .px_3()
+                    .py_1p5()
+                    .when(rounded_top, |d| {
+                        d.rounded_t(krill_app_core::ui::PANE_CARD_INNER_RADIUS)
+                    })
+                    .bg(p.destructive.opacity(0.10))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(krill_app_core::ui::TEXT_XS)
+                            .text_color(p.foreground)
+                            .child(message),
+                    )
+                    .child(
+                        krill_app_core::ui::ghost(
+                            ("account-switch-cancel", pane),
+                            text::ACCOUNT_SWITCH_CANCEL_BTN.get(),
+                        )
+                        .xsmall()
+                        .debug_selector(move || format!("account-switch-cancel-{pane}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_session_account_switch(host.clone(), session, cx);
+                        })),
                     )
                     .into_any_element(),
             );

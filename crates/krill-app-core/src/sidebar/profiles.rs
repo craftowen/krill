@@ -9,7 +9,9 @@ use gpui::{Context, Task};
 use krill_proto::usage::{AccountInfo, AccountStatus, AccountsSnapshot, ProviderKind};
 use krill_proto::{SessionId, usage};
 
-use super::{HostId, Row, Session, Sidebar, Snapshot, SwitchSessionAccount};
+use super::{
+    CancelSessionAccountSwitch, HostId, Row, Session, Sidebar, Snapshot, SwitchSessionAccount,
+};
 
 const SPINNER_GRACE: Duration = Duration::from_secs(1);
 
@@ -352,7 +354,7 @@ impl Sidebar {
         }
     }
 
-    pub(super) fn session_account_error(&self, host: &HostId, session: SessionId) -> Option<&str> {
+    pub fn session_account_error(&self, host: &HostId, session: SessionId) -> Option<&str> {
         self.profiles
             .hosts
             .get(host)?
@@ -363,6 +365,37 @@ impl Sidebar {
             .find(|handoff| handoff.from == session && handoff.to.is_none())?
             .error
             .as_deref()
+    }
+
+    /// Friendly target label and error text for a failed handoff on `(host, session)`.
+    pub fn session_account_failed_target(
+        &self,
+        host: &HostId,
+        session: SessionId,
+    ) -> Option<(String, String)> {
+        let state = self.profiles.hosts.get(host)?;
+        let handoff = state.accounts.details.handoffs.iter().find(|handoff| {
+            handoff.from == session && handoff.to.is_none() && handoff.error.is_some()
+        })?;
+        let error = handoff.error.as_deref()?.to_owned();
+        let display = state
+            .accounts
+            .accounts
+            .iter()
+            .find(|a| a.id == handoff.account_id)
+            .and_then(|a| {
+                a.email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        let label = a.label.trim();
+                        (!label.is_empty()).then_some(label)
+                    })
+            })
+            .unwrap_or(handoff.account_id.as_str())
+            .to_owned();
+        Some((display, error))
     }
 
     pub fn session_account_pending(&self, host: &HostId, session: SessionId) -> bool {
@@ -720,6 +753,81 @@ impl Sidebar {
         self.start_spinner_grace(target.host.clone(), target.session, cx);
         cx.emit(target);
         cx.notify();
+    }
+
+    pub fn cancel_session_account_switch(
+        &mut self,
+        host: HostId,
+        session: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.session_account_pending(&host, session)
+            && self.session_account_error(&host, session).is_none()
+        {
+            return;
+        }
+        cx.emit(CancelSessionAccountSwitch { host, session });
+        cx.notify();
+    }
+
+    /// Clears optimistic local pending markers targeting `account_id` on `host`
+    /// when a deferred `SwitchAccount` request is discarded (`ACCT-7`).
+    pub fn clear_pending_account_switches_for_target(
+        &mut self,
+        host: &HostId,
+        target_account_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let sessions: Vec<SessionId> = self
+            .profiles
+            .hosts
+            .get(host)
+            .map(|state| {
+                state
+                    .pending_targets
+                    .iter()
+                    .filter(|(_, account_id)| account_id.as_str() == target_account_id)
+                    .map(|(&sid, _)| sid)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for sid in sessions {
+            self.finish_session_account_switch(host, sid, cx);
+        }
+    }
+
+    /// Clears transient client-only switch state on `host` after disconnect/invalidation
+    /// so reconnect starts cleanly from daemon truth (`ACCT-8b`).
+    pub fn clear_transient_account_switches(
+        &mut self,
+        host: &HostId,
+        reset_accounts: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.profiles.hosts.get_mut(host) else {
+            return;
+        };
+        let had_rows = !state.fallback.is_empty() || !state.held.is_empty();
+        let had_transient = !state.pending.is_empty()
+            || !state.pending_targets.is_empty()
+            || !state.spinner_grace.is_empty()
+            || had_rows
+            || state.seen.is_some();
+        state.pending.clear();
+        state.pending_targets.clear();
+        state.spinner_grace.clear();
+        state.fallback.clear();
+        state.held.clear();
+        state.seen = None;
+        let reset = reset_accounts && !state.accounts.details.handoffs.is_empty();
+        if reset_accounts {
+            state.accounts = Arc::default();
+        }
+        if had_rows || reset {
+            self.rebuild(cx);
+        } else if had_transient || reset_accounts {
+            cx.notify();
+        }
     }
 }
 

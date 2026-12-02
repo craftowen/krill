@@ -55,6 +55,7 @@ struct TreeMenuMeta {
 struct SessionMenuMeta {
     index: usize,
     id: SessionId,
+    account_cancellable: bool,
 }
 
 /// OWE-845: 저장소·폴더 헤더 메뉴 대상. `repo`면(로컬 저장소 헤더) '새 워크트리'도 붙인다.
@@ -137,6 +138,20 @@ fn row_menu(
                     .ok();
             },
         ));
+        if sess.account_cancellable {
+            let (cancel_this, cancel_host, cancel_id) = (this.clone(), host.clone(), sess.id);
+            menu = menu.item(
+                PopupMenuItem::new(text::SESSION_ACCOUNT_CANCEL.get())
+                    .icon(IconName::Close)
+                    .on_click(move |_, _, cx| {
+                        cancel_this
+                            .update(cx, |s, cx| {
+                                s.cancel_session_account_switch(cancel_host.clone(), cancel_id, cx);
+                            })
+                            .ok();
+                    }),
+            );
+        }
         let (close_this, close_index, close_id) = (this.clone(), sess.index, sess.id);
         menu = menu
             .item(
@@ -1605,16 +1620,25 @@ impl Sidebar {
                             let hover_only =
                                 account_label.is_none() && !pending && account_error.is_none();
                             let tip = self.session_account_tooltip(&account_host, id, &full);
+                            let loading = self.session_account_loading(&account_host, id);
                             let button = ui::button_with_tooltip(
                                 Button::new(("account-badge", index))
                                     .debug_selector(move || format!("account-badge-{index}"))
                                     .when_some(account_label, |button, label| {
-                                        button
-                                            .label(status::abbreviate_account_label(label))
-                                            .icon(IconName::ChevronDown)
+                                        let button =
+                                            button.label(status::abbreviate_account_label(label));
+                                        if loading {
+                                            button.icon(gpui_component::spinner::Spinner::new())
+                                        } else {
+                                            button.icon(IconName::ChevronDown)
+                                        }
                                     })
                                     .when(account_label.is_none(), |button| {
-                                        button.icon(IconName::User)
+                                        if loading {
+                                            button.icon(gpui_component::spinner::Spinner::new())
+                                        } else {
+                                            button.icon(IconName::User)
+                                        }
                                     })
                                     .ghost()
                                     .xsmall()
@@ -1623,28 +1647,53 @@ impl Sidebar {
                                         p.destructive
                                     } else {
                                         p.muted_foreground
-                                    })
-                                    .loading(self.session_account_loading(&account_host, id)),
+                                    }),
                                 format!("session-account-tooltip-{index}"),
                                 tip,
                             );
-                            if account_choices.is_empty() {
-                                return button.disabled(true).into_any_element();
+                            let cancellable = pending || account_error.is_some();
+                            if account_choices.is_empty() && !cancellable {
+                                return div()
+                                    .flex_none()
+                                    .child(button.disabled(true))
+                                    .into_any_element();
                             }
                             let sidebar = cx.weak_entity();
                             let button = button.dropdown_menu(move |mut menu, _, _| {
-                                menu = menu.label(text::SESSION_ACCOUNT_SWITCH.get());
-                                for account in &account_choices {
-                                    let target = super::SwitchSessionAccount {
-                                        host: account_host.clone(),
-                                        session: id,
-                                        provider: account.provider,
-                                        account_id: account.id.clone(),
-                                    };
-                                    let sidebar = sidebar.clone();
-                                    let current = current_account.as_ref() == Some(&account.id);
-                                    menu =
-                                        menu.item(
+                                if cancellable {
+                                    let cancel_sidebar = sidebar.clone();
+                                    let cancel_host = account_host.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(text::SESSION_ACCOUNT_CANCEL.get())
+                                            .icon(IconName::Close)
+                                            .on_click(move |_, _, cx| {
+                                                cancel_sidebar
+                                                    .update(cx, |s, cx| {
+                                                        s.cancel_session_account_switch(
+                                                            cancel_host.clone(),
+                                                            id,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .ok();
+                                            }),
+                                    );
+                                    if !account_choices.is_empty() {
+                                        menu = menu.separator();
+                                    }
+                                }
+                                if !account_choices.is_empty() {
+                                    menu = menu.label(text::SESSION_ACCOUNT_SWITCH.get());
+                                    for account in &account_choices {
+                                        let target = super::SwitchSessionAccount {
+                                            host: account_host.clone(),
+                                            session: id,
+                                            provider: account.provider,
+                                            account_id: account.id.clone(),
+                                        };
+                                        let sidebar = sidebar.clone();
+                                        let current = current_account.as_ref() == Some(&account.id);
+                                        menu = menu.item(
                                             PopupMenuItem::new(super::profiles::account_label(
                                                 account,
                                                 &account_choices,
@@ -1663,18 +1712,17 @@ impl Sidebar {
                                                     .ok();
                                             }),
                                         );
+                                    }
                                 }
                                 menu
                             });
+                            let wrap = div().flex_none().child(button);
                             if hover_only {
-                                div()
-                                    .flex_none()
-                                    .invisible()
+                                wrap.invisible()
                                     .group_hover(ROW_GROUP, Styled::visible)
-                                    .child(button)
                                     .into_any_element()
                             } else {
-                                button.into_any_element()
+                                wrap.into_any_element()
                             }
                         }),
                     )
@@ -3047,9 +3095,14 @@ impl Sidebar {
                                 None,
                             )
                         }
-                        Row::Session(s, _) => (
-                            s.worktree.clone().or_else(|| s.cwd.clone()),
-                            Some(SessionMenuMeta { index, id: s.id }),
+                        Row::Session(sess, _) => (
+                            sess.worktree.clone().or_else(|| sess.cwd.clone()),
+                            Some(SessionMenuMeta {
+                                index,
+                                id: sess.id,
+                                account_cancellable: s.session_account_pending(&host, sess.id)
+                                    || s.session_account_error(&host, sess.id).is_some(),
+                            }),
                             None,
                             None,
                         ),

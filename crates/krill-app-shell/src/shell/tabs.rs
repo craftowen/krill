@@ -1458,7 +1458,7 @@ impl Shell {
         index
     }
 
-    /// 닫힌 칸을 가리키는 탭 메뉴·닫기 확인을 비운다.
+    /// 닫힌 칸을 가리키는 탭 메뉴·닫기 확인·인라인 이름 변경을 비운다(`TERM-UI-4`).
     pub(super) fn forget_closed_tab_targets(&mut self) {
         let layout = &self.layout;
         self.confirm_close_tab = self.confirm_close_tab.filter(|p| layout.pane_exists(*p));
@@ -1469,6 +1469,26 @@ impl Shell {
             let (PendingRunningClose::Tab(p) | PendingRunningClose::Pane(p)) = target;
             layout.pane_exists(*p)
         });
+        let mut cleared_rename = false;
+        if self
+            .tab_rename
+            .as_ref()
+            .is_some_and(|r| !layout.pane_exists(r.pane))
+        {
+            self.tab_rename = None;
+            cleared_rename = true;
+        }
+        if self
+            .pane_rename
+            .as_ref()
+            .is_some_and(|r| !layout.pane_exists(r.pane) || !layout.visible().contains(&r.pane))
+        {
+            self.pane_rename = None;
+            cleared_rename = true;
+        }
+        if cleared_rename {
+            self.files.refocus = true;
+        }
     }
 
     /// OWE-734: 탭 우클릭 컨텍스트 메뉴를 연다.

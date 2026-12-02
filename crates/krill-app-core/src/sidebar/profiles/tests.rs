@@ -812,3 +812,129 @@ fn spinner_grace_global_handoff_is_host_and_session_scoped(cx: &mut TestAppConte
         s.session_account_loading(&HostId::Local, SessionId(20))
     }));
 }
+
+#[gpui::test]
+fn pending_and_failed_account_badge_opens_cancel_menu_and_never_clips_in_narrow_sidebar(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let cancelled = Rc::new(RefCell::new(Vec::new()));
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    vcx.update(|_, cx| {
+        let cancelled = cancelled.clone();
+        cx.subscribe(&view, move |_, e: &CancelSessionAccountSwitch, _| {
+            cancelled.borrow_mut().push(e.clone());
+        })
+        .detach();
+    });
+    view.update(vcx, |s, cx| {
+        s.apply(Ok((snapshot(), Meta::new())), BTreeMap::new(), cx);
+        s.sync_session_accounts(&HostId::Local, spinner_handoff().into(), cx);
+        s.set_session_account_features(
+            HostId::Local,
+            usage::FEAT_USAGE | usage::FEAT_SESSION_ACCOUNT_SWITCH | usage::FEAT_PROVIDER_DETAILS,
+            cx,
+        );
+        s.toggle_card_sessions(std::path::Path::new("/repo/tree"), cx);
+    });
+    // Advance past spinner grace so the loading spinner renders on the badge (ACCT-9).
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let index = view.read_with(vcx, |s, _| {
+        s.rows
+            .iter()
+            .position(|r| matches!(r, Row::Session(row, _) if row.id == SessionId(20)))
+            .unwrap()
+    });
+    let badge = vcx
+        .debug_bounds(format!("account-badge-{index}").leak())
+        .expect("pending account badge must render");
+    assert!(
+        badge.size.width > gpui::px(0.0),
+        "flex_none wrapper preserves non-zero pending badge width"
+    );
+
+    // Clicking the pending spinning badge must open the Cancel dropdown and emit CancelSessionAccountSwitch.
+    vcx.simulate_click(badge.center(), gpui::Modifiers::default());
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("down enter");
+    assert_eq!(
+        *cancelled.borrow(),
+        vec![CancelSessionAccountSwitch {
+            host: HostId::Local,
+            session: SessionId(20),
+        }],
+        "clicking pending account-badge must offer and dispatch Cancel account switch"
+    );
+
+    // Failed handoff badge must also offer Cancel account switch.
+    cancelled.borrow_mut().clear();
+    let mut failed = accounts();
+    failed.details.handoffs.push(SessionHandoff {
+        from: SessionId(20),
+        to: None,
+        account_id: "other".into(),
+        error: Some("failed fixture".into()),
+    });
+    view.update(vcx, |s, cx| {
+        s.sync_session_accounts(&HostId::Local, failed.into(), cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let failed_badge = vcx
+        .debug_bounds(format!("account-badge-{index}").leak())
+        .expect("failed account badge must render");
+    vcx.simulate_click(failed_badge.center(), gpui::Modifiers::default());
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("down enter");
+    assert_eq!(
+        *cancelled.borrow(),
+        vec![CancelSessionAccountSwitch {
+            host: HostId::Local,
+            session: SessionId(20),
+        }],
+        "clicking failed account-badge must offer Cancel account switch as the first menu action"
+    );
+}
+
+#[gpui::test]
+fn remote_profiles_observe_prunes_fallback_and_clear_transient_resets_host(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let view = cx.new(|_| Sidebar::new_loaded(None));
+    let remote = HostId::Remote("studio".into());
+    view.update(cx, |s, cx| {
+        s.set_remote_snapshot_for_test("studio", HostStatus::Connected, snapshot(), cx);
+        s.mark_session_account_pending(remote.clone(), SessionId(20), "other".into(), cx);
+        assert!(s.session_account_pending(&remote, SessionId(20)));
+        assert!(s.profiles.fallback(&remote, SessionId(20)).is_some());
+
+        // Clear transient state on disconnect (ACCT-8b): pending & fallback are removed cleanly.
+        s.clear_transient_account_switches(&remote, true, cx);
+        assert!(!s.session_account_pending(&remote, SessionId(20)));
+        assert!(s.profiles.fallback(&remote, SessionId(20)).is_none());
+
+        // Re-populate fallback via a completed replacement, then simulate remote poll observe (ACCT-8a).
+        let mut done = accounts();
+        done.details.handoffs.push(SessionHandoff {
+            from: SessionId(20),
+            to: Some(SessionId(90)),
+            account_id: "other".into(),
+            error: None,
+        });
+        s.sync_session_accounts(&remote, done.into(), cx);
+        assert!(s.profiles.fallback(&remote, SessionId(90)).is_some());
+        let empty = Snapshot::default();
+        assert!(!s.profiles.observe(&remote, &empty));
+        assert!(
+            s.profiles.observe(&remote, &empty),
+            "second remote poll without replacement must prune stale fallback"
+        );
+        assert!(s.profiles.fallback(&remote, SessionId(90)).is_none());
+    });
+}
