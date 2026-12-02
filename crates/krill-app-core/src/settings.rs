@@ -133,13 +133,13 @@ impl<'de> Deserialize<'de> for LanguageChoice {
     }
 }
 
-/// 테마 선택. 기본값은 Orca와 동일한 `System`이며, `System`은 적용 시점의 macOS 모양을 따른다.
+/// 테마 선택. 기본값은 `Dark`이며, `System`은 적용 시점의 OS 모양을 따른다.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeChoice {
-    #[default]
     System,
     Light,
+    #[default]
     Dark,
 }
 
@@ -482,7 +482,7 @@ fn default_agent_id() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::System,
+            theme: ThemeChoice::Dark,
             ui_theme_dark: crate::ui::DarkUiTheme::default(),
             ui_theme_light: crate::ui::LightUiTheme::default(),
             language: LanguageChoice::System,
