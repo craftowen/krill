@@ -103,6 +103,10 @@ fn ssh_options_argv_builder_includes_port_key_and_stability_flags() {
             "-i",
             "~/.ssh/id_ed25519_work",
             "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
             "ExitOnForwardFailure=yes",
             "-o",
             "StreamLocalBindUnlink=yes",
@@ -112,6 +116,13 @@ fn ssh_options_argv_builder_includes_port_key_and_stability_flags() {
             "alice@mac-studio.local",
             "cat >/dev/null",
         ]
+    );
+    // `common_args` must stay free of ControlMaster/ControlPath so `bridge.rs` can set its own private ControlMaster.
+    assert!(
+        !opts
+            .common_args(10)
+            .iter()
+            .any(|arg| arg.starts_with("ControlMaster=") || arg.starts_with("ControlPath="))
     );
 
     let home_query = opts.remote_home_args();
@@ -391,9 +402,10 @@ fn tunnel_owner_child() {
 #[test]
 fn sweep_removes_only_dead_forward_sockets() {
     let dir = std::env::temp_dir().join(format!("krill-sweep-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
-    let dead = dir.join("fwd-host-1-0.sock");
-    let live = dir.join("f-2-0.sock");
+    let dead = dir.join("fwd-host-999999-0.sock");
+    let live = dir.join("f-888888-0.sock");
     let daemon_sock = dir.join("krilld.sock");
     drop(UnixListener::bind(&dead).unwrap());
     let _live = UnixListener::bind(&live).unwrap();
@@ -808,5 +820,87 @@ fn tunnel_start_captures_stderr_on_auth_failure() {
         "stderr lost: {msg}"
     );
     assert!(is_ssh_auth_failure(&msg));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn forward_socket_pid_parses_short_and_hyphenated_slug_names() {
+    assert_eq!(forward_socket_pid("f-12345-0.sock"), Some(12345));
+    assert_eq!(
+        forward_socket_pid("fwd-owen@mac-studio.local-4242-7.sock"),
+        Some(4242)
+    );
+    assert_eq!(forward_socket_pid("fwd-host-999999-0.sock"), Some(999_999));
+    assert_eq!(forward_socket_pid("fwd-legacy.sock"), None);
+    assert_eq!(forward_socket_pid("f-0-0.sock"), None);
+    assert_eq!(forward_socket_pid("f-123-abc.sock"), None);
+    assert_eq!(forward_socket_pid("krilld.sock"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn sweep_skips_live_pid_forward_and_control_sockets_without_connecting() {
+    // Use `/tmp/...` to stay comfortably below macOS's 104-byte `SUN_LEN` limit.
+    let dir = PathBuf::from(format!("/tmp/krill-sw-live-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut child = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let child_pid = child.id();
+    let self_pid = std::process::id();
+
+    let live_paths = [
+        dir.join(format!("f-{self_pid}-0.sock")),
+        dir.join(format!("fwd-mac-studio-{self_pid}-1.sock")),
+        dir.join(format!("f-{child_pid}-0.sock")),
+        dir.join(format!("fwd-mac-studio-{child_pid}-1.sock")),
+        dir.join(format!("c-{child_pid}-0")),
+    ];
+    let mut listeners = Vec::new();
+    for path in &live_paths {
+        let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listeners.push((path.clone(), listener));
+    }
+
+    let dead_paths = [
+        dir.join("f-999999-0.sock"),
+        dir.join("fwd-mac-studio-999999-1.sock"),
+        dir.join("f-4294967295-0.sock"),
+        dir.join("fwd-unparseable.sock"),
+    ];
+    for path in &dead_paths {
+        drop(UnixListener::bind(path).unwrap());
+    }
+    assert!(!unix_pid_is_alive(0));
+    assert!(!unix_pid_is_alive(u32::MAX));
+
+    sweep_stale_forwards(&dir, Duration::ZERO);
+
+    for (path, listener) in &listeners {
+        assert!(path.exists(), "live-PID socket was removed: {path:?}");
+        let accept = listener.accept();
+        assert!(
+            matches!(accept, Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
+            "sweep must not connect() to live-PID socket {path:?}, got {accept:?}"
+        );
+    }
+    for path in &dead_paths {
+        assert!(
+            !path.exists(),
+            "dead/unparseable refused socket should be removed: {path:?}"
+        );
+    }
+
+    child.kill().ok();
+    child.wait().ok();
+    drop(listeners);
     std::fs::remove_dir_all(&dir).ok();
 }
