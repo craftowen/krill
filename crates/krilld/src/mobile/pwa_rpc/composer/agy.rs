@@ -630,13 +630,62 @@ fn ends_with_agy_mode_tag(segment: &str) -> bool {
     )
 }
 
-fn footer_with(screen: &Screen, families: Option<&[Family]>) -> Option<(String, Option<String>)> {
-    let row = (0..screen.rows.len())
-        .rev()
-        .map(|y| native::row(screen, y))
-        .find(|row| !row.trim().is_empty())?;
+fn looks_like_standalone_model_label(candidate: &str) -> bool {
+    plain_model_label(candidate)
+        && candidate
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && candidate
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|word| word.len() >= 2)
+}
+
+fn is_footer_boundary(screen: &Screen, y: usize, row: &str) -> bool {
+    let trimmed = row.trim();
+    trimmed.is_empty()
+        || native::border(screen, y)
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('┃')
+        || trimmed.starts_with('⎿')
+        || trimmed.contains("Navigate")
+        || trimmed.contains("↑/↓")
+}
+
+fn row_soft_wraps(screen: &Screen, y: usize) -> bool {
+    screen
+        .rows
+        .get(y)
+        .and_then(|cells| cells.last())
+        .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+}
+
+fn join_footer_rows(screen: &Screen, rows: &[(usize, String)]) -> String {
+    let mut joined = String::new();
+    for (idx, (_, text)) in rows.iter().enumerate() {
+        if idx == 0 {
+            joined.push_str(text.trim_start());
+        } else if rows
+            .get(idx.saturating_sub(1))
+            .is_some_and(|(prev_y, _)| row_soft_wraps(screen, *prev_y))
+        {
+            joined.push_str(text);
+        } else {
+            let piece = text.trim_start();
+            if !piece.is_empty() {
+                if !joined.is_empty() && !joined.ends_with(' ') {
+                    joined.push(' ');
+                }
+                joined.push_str(piece);
+            }
+        }
+    }
+    joined
+}
+
+fn parse_footer_text(row: &str, families: Option<&[Family]>) -> Option<(String, Option<String>)> {
     let status = row.split('│').next()?.trim();
-    if status.starts_with('>') {
+    if status.is_empty() || status.starts_with('>') {
         return None;
     }
     if let Some((label, effort)) = status.rsplit_once(" · ").or_else(|| {
@@ -675,7 +724,7 @@ fn footer_with(screen: &Screen, families: Option<&[Family]>) -> Option<(String, 
                 fams.iter()
                     .any(|f| f.label == candidate && f.levels.iter().all(|l| l.effort.is_none()))
             });
-            if known_standalone || plain_model_label(candidate) {
+            if known_standalone || looks_like_standalone_model_label(candidate) {
                 return Some((candidate.to_owned(), None));
             }
         }
@@ -685,11 +734,40 @@ fn footer_with(screen: &Screen, families: Option<&[Family]>) -> Option<(String, 
         fams.iter()
             .any(|f| f.label == candidate && f.levels.iter().all(|l| l.effort.is_none()))
     });
-    if known_standalone || (row.contains('│') && plain_model_label(candidate)) {
+    if known_standalone || (row.contains('│') && looks_like_standalone_model_label(candidate)) {
         Some((candidate.to_owned(), None))
     } else {
         None
     }
+}
+
+fn footer_with(screen: &Screen, families: Option<&[Family]>) -> Option<(String, Option<String>)> {
+    let last_y = (0..screen.rows.len())
+        .rev()
+        .find(|&y| !native::row(screen, y).trim().is_empty())?;
+    let floor = last_y.saturating_sub(3);
+    let mut block: Vec<(usize, String)> = Vec::new();
+    for y in (floor..=last_y).rev() {
+        let text = native::row(screen, y);
+        if is_footer_boundary(screen, y, &text) {
+            break;
+        }
+        block.push((y, text));
+    }
+    if block.is_empty() {
+        return None;
+    }
+    block.reverse();
+    for start in 0..block.len() {
+        let Some(slice) = block.get(start..) else {
+            break;
+        };
+        let candidate = join_footer_rows(screen, slice);
+        if let Some(parsed) = parse_footer_text(&candidate, families) {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 /// Reads from the newest `⎿` down, ignoring blank rows and sticky `┃` callout banners pinned
@@ -746,6 +824,81 @@ pub(super) struct Agy;
 fn agy_effort_supported(supported: bool, family: Option<&Family>, effort: Option<&str>) -> bool {
     supported
         && (family.is_none_or(|f| f.levels.iter().any(|l| l.effort.is_some())) || effort.is_some())
+}
+
+fn observe_screen_into(
+    screen: Option<&Screen>,
+    families: Option<&[Family]>,
+    supported: bool,
+    status: &mut Value,
+) {
+    if let Some((label, effort)) = screen.and_then(|screen| footer_with(screen, families)) {
+        let family = families.and_then(|fams| fams.iter().find(|family| family.label == label));
+        let effort_supported = agy_effort_supported(supported, family, effort.as_deref());
+        if let Some(family) = family {
+            observe_live_model(status, &family.id);
+        } else if let Some(raw_model) = status
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            let (stripped_family, stripped_effort) =
+                krill_proto::agent::strip_agy_effort_suffix(&raw_model);
+            if stripped_effort.is_some() {
+                set(status, "model", stripped_family.into());
+            }
+        }
+        set(status, "effort_supported", effort_supported.into());
+        set(status, "model_label", label.into());
+        set(status, "effort", effort.map_or(Value::Null, Into::into));
+        return;
+    }
+    if let Some(raw_model) = status
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    {
+        if let Some((family, level)) = families.and_then(|fams| {
+            fams.iter().find_map(|fam| {
+                fam.levels
+                    .iter()
+                    .find(|lvl| lvl.id == raw_model)
+                    .map(|lvl| (fam, lvl))
+            })
+        }) {
+            set(status, "model", family.id.as_str().into());
+            set(status, "model_label", family.label.as_str().into());
+            if let Some(ref eff) = level.effort {
+                set(status, "effort", eff.as_str().into());
+            }
+            let effort_supported =
+                agy_effort_supported(supported, Some(family), level.effort.as_deref());
+            set(status, "effort_supported", effort_supported.into());
+            return;
+        }
+        if let Some(family) = families.and_then(|fams| fams.iter().find(|fam| fam.id == raw_model))
+        {
+            set(status, "model_label", family.label.as_str().into());
+            let existing_effort = status
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let effort_supported =
+                agy_effort_supported(supported, Some(family), existing_effort.as_deref());
+            set(status, "effort_supported", effort_supported.into());
+            return;
+        }
+        let (stripped_family, stripped_effort) =
+            krill_proto::agent::strip_agy_effort_suffix(&raw_model);
+        if let Some(eff) = stripped_effort {
+            set(status, "model", stripped_family.into());
+            if status.get("effort").is_none_or(Value::is_null) {
+                set(status, "effort", eff.into());
+            }
+        }
+    }
+    set(status, "effort_supported", supported.into());
 }
 
 fn has_native_ui(screen: &Screen, families: &[Family]) -> bool {
@@ -1026,25 +1179,12 @@ impl Adapter for Agy {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let (families, _) = cached(context);
-        let Some((label, effort)) = live
-            .screen()
-            .as_ref()
-            .and_then(|screen| footer_with(screen, families.as_deref().map(Vec::as_slice)))
-        else {
-            set(status, "effort_supported", supported.into());
-            return;
-        };
-        let family = families
-            .iter()
-            .flat_map(|families| families.iter())
-            .find(|family| family.label == label);
-        let effort_supported = agy_effort_supported(supported, family, effort.as_deref());
-        if let Some(family) = family {
-            observe_live_model(status, &family.id);
-        }
-        set(status, "effort_supported", effort_supported.into());
-        set(status, "model_label", label.into());
-        set(status, "effort", effort.map_or(Value::Null, Into::into));
+        observe_screen_into(
+            live.screen().as_ref(),
+            families.as_deref().map(Vec::as_slice),
+            supported,
+            status,
+        );
     }
 
     fn settle(&self, context: &Context) {

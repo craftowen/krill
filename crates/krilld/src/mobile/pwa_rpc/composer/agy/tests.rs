@@ -836,3 +836,153 @@ fn effort_supported_is_false_when_session_control_is_unsupported() {
     assert!(agy_effort_supported(true, Some(standalone), Some("medium")));
     assert!(!agy_effort_supported(true, Some(standalone), None));
 }
+
+#[test]
+fn wrapped_footer_rows_reconstruct_model_and_effort_and_reject_time_fragments() {
+    let families = parse(MODELS);
+    let pair = |label: &str, effort: &str| Some((label.to_owned(), Some(effort.to_owned())));
+
+    // Custom statusLine wrapped onto 2 rows (hard wrap without WRAPLINE).
+    let wrapped_status = screen(
+        &[
+            "   Antigravity CLI 1.5.14",
+            RULE,
+            ">",
+            RULE,
+            "Gemini 4 Argon (High) (1.0M) │ 292k/1.0M │ 5h 25%",
+            "(1h 48m) │ 7d 25% (6d 5h)",
+            "",
+        ],
+        (2, 2),
+    );
+    assert_eq!(
+        footer_with(&wrapped_status, Some(&families)),
+        pair("Gemini 4 Argon", "high"),
+        "wrapped statusLine must reconstruct full row rather than parsing (1h 48m)"
+    );
+
+    // Wrapped long branch/worktree segment must not be misparsed as standalone model.
+    let wrapped_branch = screen(
+        &[
+            "   Antigravity CLI 1.5.14",
+            RULE,
+            ">",
+            RULE,
+            "Gemini 4 Argon (Medium) (1.0M) │ very-long-worktree-",
+            "fix-branch │ 292k/1.0M │ 5h 25% (1h 48m)",
+        ],
+        (2, 2),
+    );
+    assert_eq!(
+        footer_with(&wrapped_branch, Some(&families)),
+        pair("Gemini 4 Argon", "medium"),
+        "wrapped branch continuation row must not overshadow model label on first row"
+    );
+
+    // Default footer wrapped onto 2 rows.
+    let wrapped_default = screen(
+        &[
+            "   Antigravity CLI 1.5.14",
+            RULE,
+            ">",
+            RULE,
+            "? for shortcuts    auto  · Gemini 3.8 Flash",
+            "· low",
+        ],
+        (2, 2),
+    );
+    assert_eq!(
+        footer_with(&wrapped_default, Some(&families)),
+        pair("Gemini 3.8 Flash", "low"),
+        "wrapped default footer reconstructs effort on second row"
+    );
+
+    // Soft-wrapped (WRAPLINE) mid-token split across rows.
+    let mut soft_wrapped = screen(
+        &[
+            "   Antigravity CLI 1.5.14",
+            RULE,
+            ">",
+            RULE,
+            "Gemini 4 Argon (Me",
+            "dium) (1.0M) │ 292k/1.0M",
+        ],
+        (2, 2),
+    );
+    if let Some(last) = soft_wrapped.rows[4].last_mut() {
+        last.flags = Flags(last.flags.0 | Flags::WRAPLINE.0);
+    }
+    assert_eq!(
+        footer_with(&soft_wrapped, Some(&families)),
+        pair("Gemini 4 Argon", "medium"),
+        "WRAPLINE soft-wrapped footer concatenates without inserting a space"
+    );
+
+    // Orphaned time/token fragments alone on screen must never parse as a model label.
+    for junk in [
+        "(1h 48m) │ 7d 25% (6d 5h)",
+        "1h 48m │ 7d 25% (6d 5h)",
+        "6d 5h │ 292k/1.0M",
+        "292k │ 5h 25%",
+    ] {
+        assert_eq!(
+            footer_with(&screen(&[junk], (0, 0)), Some(&families)),
+            None,
+            "time/token fragment must be rejected: {junk}"
+        );
+    }
+}
+
+#[test]
+fn observe_folds_raw_transcript_model_and_effort_when_footer_is_unavailable() {
+    let families = parse(MODELS);
+
+    // Warm catalog, no screen footer -> folds level id to family + label + effort.
+    let mut warm_status = json!({
+        "agent": "agy",
+        "model": "gemini-4-argon-high",
+        "effort": null,
+        "supported": true,
+    });
+    observe_screen_into(None, Some(&families), true, &mut warm_status);
+    assert_eq!(warm_status["model"], "gemini-4-argon");
+    assert_eq!(warm_status["model_label"], "Gemini 4 Argon");
+    assert_eq!(warm_status["effort"], "high");
+    assert_eq!(warm_status["effort_supported"], true);
+
+    // Warm catalog, standalone model without effort -> sets label, keeps effort null & effort_supported false.
+    let mut standalone_status = json!({
+        "agent": "agy",
+        "model": "gemini-pro-orchestrator-neon",
+        "effort": null,
+        "supported": true,
+    });
+    observe_screen_into(None, Some(&families), true, &mut standalone_status);
+    assert_eq!(standalone_status["model"], "gemini-pro-orchestrator-neon");
+    assert_eq!(standalone_status["model_label"], "Orchestrator (Neon)");
+    assert!(standalone_status["effort"].is_null());
+    assert_eq!(standalone_status["effort_supported"], false);
+
+    // Cold catalog (families = None), no screen footer -> strips known effort suffix as fallback.
+    let mut cold_status = json!({
+        "agent": "agy",
+        "model": "gemini-4-neon-high",
+        "effort": null,
+        "supported": false,
+    });
+    observe_screen_into(None, None, false, &mut cold_status);
+    assert_eq!(cold_status["model"], "gemini-4-neon");
+    assert_eq!(cold_status["effort"], "high");
+    assert_eq!(cold_status["effort_supported"], false);
+
+    // Cold catalog, standalone model -> suffix not stripped because "neon" is not an effort.
+    let mut cold_standalone = json!({
+        "agent": "agy",
+        "model": "gemini-pro-orchestrator-neon",
+        "effort": null,
+        "supported": false,
+    });
+    observe_screen_into(None, None, false, &mut cold_standalone);
+    assert_eq!(cold_standalone["model"], "gemini-pro-orchestrator-neon");
+    assert!(cold_standalone["effort"].is_null());
+}

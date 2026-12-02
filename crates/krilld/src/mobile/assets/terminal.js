@@ -760,6 +760,8 @@ globalThis.MkTerminalCodec = (() => {
       this.resyncErrors = 0;
       this.lastScrollTop = 0;
       this.programmaticScroll = false;
+      this.programmaticScrollTarget = null;
+      this.programmaticScrollUntil = 0;
       this.pan = null;
       this.pinch = null;
       this.pinchTimer = null;
@@ -787,9 +789,7 @@ globalThis.MkTerminalCodec = (() => {
       this.updateMode();
       this.status("connecting", "Connecting…");
       this.routeUnsubscribe = options.onRouteChange?.(() => {
-        if (this.disposed || this.phase === "ended") return;
-        this.disconnect("connecting", "Reconnecting…");
-        this.open();
+        this.reconnect();
       });
       this.open();
     }
@@ -1100,12 +1100,23 @@ globalThis.MkTerminalCodec = (() => {
           if (!this.isVisible()) return;
           // 맨 아래에서는 화면 위 틈으로 스크롤백 끝줄이 비친다. 그 줄은 위로 스크롤해야 갱신되어 옛 내용이 남는다.
           const bottom = this.atBottom(2);
-          this.root.dataset.liveBottom = String(bottom);
           const top = this.port.scrollTop;
           this.lastScrollLeft = this.port.scrollLeft || 0;
-          if (this.programmaticScroll) {
+          if (
+            this.programmaticScroll ||
+            (this.programmaticScrollTarget !== null &&
+              this.now() <= this.programmaticScrollUntil &&
+              Math.abs(top - this.programmaticScrollTarget) <= 2)
+          ) {
+            this.programmaticScrollTarget = null;
+            this.programmaticScrollUntil = 0;
             this.lastScrollTop = top;
+            this.root.dataset.liveBottom = String(this.stick && bottom);
             return;
+          }
+          if (this.programmaticScrollTarget !== null) {
+            this.programmaticScrollTarget = null;
+            this.programmaticScrollUntil = 0;
           }
           const delta = top - this.lastScrollTop,
             up = delta < -0.5 && !this.alt,
@@ -1116,7 +1127,8 @@ globalThis.MkTerminalCodec = (() => {
               this.historyLoadedVersion !== this.historyVersion;
           if (down && this.historyWindowed) {
             this.lastScrollTop = top;
-            if (this.historyViewActive) {
+            this.root.dataset.liveBottom = "false";
+            if (this.historyViewActive || this.historyViewSupported) {
               if (
                 this.port.scrollHeight - top - this.port.clientHeight <
                 this.historyThreshold()
@@ -1137,7 +1149,8 @@ globalThis.MkTerminalCodec = (() => {
             up && elapsed > 0 ? -delta / elapsed : 0;
           this.historyScrollAt = now;
           this.lastScrollTop = top;
-          this.stick = bottom;
+          if (this.stick || down) this.stick = bottom;
+          this.root.dataset.liveBottom = String(this.stick && bottom);
           this.syncLatest();
           this.syncQuestion();
           if (refresh || (up && top < this.historyThreshold()))
@@ -1568,7 +1581,7 @@ globalThis.MkTerminalCodec = (() => {
         if (b.tagName.toLowerCase() === "button") b.disabled = disabled;
 
       if (layoutChanged && this.stick)
-        this.port.scrollTop = this.port.scrollHeight;
+        this.setScrollTop(this.port.scrollHeight);
     }
     getQuestion() {
       const menu =
@@ -3068,6 +3081,7 @@ globalThis.MkTerminalCodec = (() => {
           : {
               top: this.lastScrollTop || 0,
               left: this.lastScrollLeft ?? (this.port.scrollLeft || 0),
+              anchor: this.captureHistoryAnchor(),
             };
         this.resetGestures();
         this.invalidateInput();
@@ -3153,10 +3167,16 @@ globalThis.MkTerminalCodec = (() => {
     }
     setScrollTop(next) {
       if (!Number.isFinite(next)) return;
+      const prev = this.port.scrollTop || 0;
       this.programmaticScroll = true;
       try {
         this.port.scrollTop = next;
-        this.lastScrollTop = this.port.scrollTop;
+        const applied = this.port.scrollTop || 0;
+        this.lastScrollTop = applied;
+        if (Math.abs(applied - prev) > 0.01) {
+          this.programmaticScrollTarget = applied;
+          this.programmaticScrollUntil = this.now() + 120;
+        }
       } finally {
         this.programmaticScroll = false;
       }
@@ -3167,6 +3187,7 @@ globalThis.MkTerminalCodec = (() => {
         return null;
       const pr = this.port.getBoundingClientRect();
       if (!Number.isFinite(pr?.top)) return null;
+      if (pr.height === 0 && !this.port.clientHeight) return null;
       let lo = 0,
         hi = children.length - 1,
         best = 0;
@@ -3181,9 +3202,31 @@ globalThis.MkTerminalCodec = (() => {
       }
       const node = children[best],
         rect = node?.getBoundingClientRect?.();
-      return node && rect && Number.isFinite(rect.top)
-        ? { node, top: rect.top }
-        : null;
+      if (!node || !rect || !Number.isFinite(rect.top)) return null;
+      let lastVisibleIndex = best;
+      const portBottom = Number.isFinite(pr.bottom)
+        ? pr.bottom
+        : pr.top + (this.port.clientHeight || 0);
+      if (Number.isFinite(portBottom) && portBottom > pr.top) {
+        let vlo = best,
+          vhi = children.length - 1;
+        while (vlo <= vhi) {
+          const mid = (vlo + vhi) >> 1,
+            r = children[mid]?.getBoundingClientRect?.();
+          if (!r || !Number.isFinite(r.top)) break;
+          if (r.top < portBottom - 1) {
+            lastVisibleIndex = mid;
+            vlo = mid + 1;
+          } else vhi = mid - 1;
+        }
+      }
+      return {
+        node,
+        top: rect.top,
+        offset: rect.top - pr.top,
+        index: best,
+        lastVisibleIndex,
+      };
     }
     restoreHistoryAnchor(anchor, fallbackDelta = 0) {
       let delta = null;
@@ -3193,8 +3236,19 @@ globalThis.MkTerminalCodec = (() => {
         typeof anchor.node.getBoundingClientRect === "function"
       ) {
         const after = anchor.node.getBoundingClientRect()?.top;
-        if (Number.isFinite(after) && Number.isFinite(anchor.top))
-          delta = after - anchor.top;
+        if (Number.isFinite(after)) {
+          const afterPr = this.port.getBoundingClientRect?.();
+          if (
+            Number.isFinite(anchor.offset) &&
+            afterPr &&
+            Number.isFinite(afterPr.top) &&
+            !(afterPr.height === 0 && !this.port.clientHeight)
+          ) {
+            delta = after - afterPr.top - anchor.offset;
+          } else if (Number.isFinite(anchor.top)) {
+            delta = after - anchor.top;
+          }
+        }
       }
       if (delta === null && Number.isFinite(fallbackDelta)) delta = fallbackDelta;
       if (delta) this.setScrollTop((this.port.scrollTop || 0) + delta);
@@ -3211,7 +3265,19 @@ globalThis.MkTerminalCodec = (() => {
       if (this.port.scrollHeight === 0 && this.port.clientHeight === 0) return;
       const saved = this.savedScroll;
       this.savedScroll = null;
-      this.setScrollTop(saved.top);
+      const pr = this.port.getBoundingClientRect?.();
+      if (
+        saved.anchor?.node &&
+        saved.anchor.node.isConnected !== false &&
+        typeof saved.anchor.node.getBoundingClientRect === "function" &&
+        pr &&
+        Number.isFinite(pr.top) &&
+        !(pr.height === 0 && !this.port.clientHeight)
+      ) {
+        this.restoreHistoryAnchor(saved.anchor, 0);
+      } else {
+        this.setScrollTop(saved.top);
+      }
       if (!this.fit && saved.left) {
         this.port.scrollLeft = saved.left;
         this.lastScrollLeft = this.port.scrollLeft || 0;
@@ -3594,10 +3660,14 @@ globalThis.MkTerminalCodec = (() => {
         if (enabled) await this.resize(true);
         else await this.role(Uint8Array.from([0, 2, 0]));
         if (this.disposed || generation !== this.generation) return;
+        const nextFit = String(enabled),
+          fitChanged = this.root.dataset.fit !== nextFit,
+          anchor = !this.stick && fitChanged ? this.captureHistoryAnchor() : null;
         this.fit = enabled;
-        this.root.dataset.fit = String(enabled);
+        this.root.dataset.fit = nextFit;
         this.syncDisplayMode();
         if (enabled) this.port.scrollLeft = this.lastScrollLeft = 0;
+        if (!this.stick && anchor) this.restoreHistoryAnchor(anchor, 0);
         if (save) {
           this.autoFit = enabled;
           this.options.onPreferenceChange?.({ fitToPhone: enabled });
@@ -3819,11 +3889,16 @@ globalThis.MkTerminalCodec = (() => {
         !refresh &&
         !this.historyReplacing &&
         (!this.stick || reveal === true) &&
-        (this.historyViewActive || this.historySource !== null);
+        (this.historyViewActive ||
+          this.historySource !== null ||
+          this.historyWindowed ||
+          this.historyWindowEnd > 0);
       if (useView) {
         const opening = !this.historyViewActive,
           view = opening ? 0n : this.historyViewToken || 0n,
-          skip = opening ? this.historyRows.length : this.historyWindowEnd || 0;
+          skip = opening
+            ? Math.max(this.historyRows.length, this.historyWindowEnd || 0)
+            : this.historyWindowEnd || 0;
         this.historyPending = {
           req,
           view,
@@ -3878,7 +3953,7 @@ globalThis.MkTerminalCodec = (() => {
 
     loadNewerHistory(count = 300) {
       if (
-        !this.historyViewActive ||
+        !(this.historyViewActive || (this.historyWindowed && this.historyViewSupported)) ||
         !this.ready ||
         this.disposed ||
         this.alt ||
@@ -3887,7 +3962,8 @@ globalThis.MkTerminalCodec = (() => {
         return;
       this.expireStaleHistory();
       if (this.historyPending) return;
-      const seam = this.historySeam,
+      const opening = !this.historyViewActive,
+        seam = this.historySeam,
         base =
           seam &&
           seam.coldStart > seam.hotEnd &&
@@ -3903,12 +3979,13 @@ globalThis.MkTerminalCodec = (() => {
         want = Math.min(count, base - floor),
         skip = base - want,
         req = ++this.historyId,
-        view = this.historyViewToken || 0n;
+        view = opening ? 0n : this.historyViewToken || 0n;
       this.historyPending = {
         req,
         view,
         skip,
         count: want,
+        opening,
         targetEnd: base,
         direction: "newer",
         refresh: false,
@@ -4093,6 +4170,24 @@ globalThis.MkTerminalCodec = (() => {
       this.historyReplacing = false;
       if (reply.status !== 0) {
         if (reply.status === 2) {
+          if (!this.stick && this.historyRows.length && !pending.reveal) {
+            this.historyViewActive = false;
+            this.historyViewToken = 0n;
+            if (pending.direction === "older" && !pending.opening) {
+              this.guard(() => this.loadHistory(false));
+            } else if (pending.direction === "newer" && !pending.opening) {
+              this.guard(() => this.loadNewerHistory(pending.count));
+            } else {
+              this.historyButton.disabled = this.historyEnd;
+              this.historyStatus.textContent = translate(
+                this.historyEnd
+                  ? "Beginning of saved output"
+                  : "Scroll up for earlier output",
+              );
+              this.syncLatest();
+            }
+            return;
+          }
           this.resetHistory();
           if (!this.alt) this.guard(() => this.loadHistory(pending.reveal));
           return;
@@ -4109,21 +4204,25 @@ globalThis.MkTerminalCodec = (() => {
       }
       this.historyViewActive = true;
       this.historyViewToken = reply.view;
-      if (pending.opening) {
-        this.historyWindowStart = 0;
-        this.historyWindowEnd = pending.skip;
-        const hotLines = [
-          ...this.logicalLines(this.historyRows),
-          ...this.logicalLines(this.model.rows || []),
-        ];
-        this.historySeam = {
-          hotEnd: pending.skip,
-          coldStart: pending.skip,
-          resolved: hotLines.length === 0,
-          matched: false,
-          hotLines,
-          cursor: hotLines.length,
-        };
+      if (pending.opening && pending.direction !== "newer") {
+        if (!this.historyWindowed) {
+          this.historyWindowStart = 0;
+          this.historyWindowEnd = pending.skip;
+        }
+        if (!this.historySeam) {
+          const hotLines = [
+            ...this.logicalLines(this.historyRows),
+            ...this.logicalLines(this.model.rows || []),
+          ];
+          this.historySeam = {
+            hotEnd: pending.skip,
+            coldStart: pending.skip,
+            resolved: hotLines.length === 0,
+            matched: false,
+            hotLines,
+            cursor: hotLines.length,
+          };
+        }
       }
       const reveal = this.historyReveal,
         following = this.stick,
@@ -4172,7 +4271,14 @@ globalThis.MkTerminalCodec = (() => {
           const newerChron = reply.rows.slice(0, take).reverse(),
             anchor = this.captureHistoryAnchor(),
             combined = [...this.historyRows, ...newerChron],
-            overflow = Math.max(0, combined.length - 1000);
+            rawOverflow = Math.max(0, combined.length - 1000),
+            overflow =
+              !following && anchor
+                ? Math.min(rawOverflow, Math.max(0, anchor.index))
+                : rawOverflow,
+            keepNode =
+              overflow > 0 ? this.historyElement.children[overflow] : null,
+            beforeKeepTop = keepNode?.getBoundingClientRect?.()?.top;
           this.historyRows = combined.slice(overflow);
           this.historyWindowStart = reply.skip;
           const seam = this.historySeam;
@@ -4192,9 +4298,14 @@ globalThis.MkTerminalCodec = (() => {
           for (let i = 0; i < overflow; i++)
             this.historyElement.children[0]?.remove();
           this.historyElement.append(...newerChron.map(makeLine));
+          const afterKeepTop = keepNode?.getBoundingClientRect?.()?.top,
+            measuredDelta =
+              Number.isFinite(beforeKeepTop) && Number.isFinite(afterKeepTop)
+                ? afterKeepTop - beforeKeepTop
+                : null;
           this.restoreHistoryAnchor(
             anchor,
-            -overflow * (this.cellHeight || 18),
+            measuredDelta ?? -overflow * (this.cellHeight || 18),
           );
         }
         this.historyButton.disabled = this.historyEnd;
@@ -4290,10 +4401,22 @@ globalThis.MkTerminalCodec = (() => {
         }
         if (olderChron.length) {
           const before = this.canvas.offsetTop ?? this.port.scrollHeight,
+            beforeScrollHeight = this.port.scrollHeight,
+            firstChild = this.historyElement.children[0],
+            firstChildTop = firstChild?.getBoundingClientRect?.()?.top,
             anchor = this.captureHistoryAnchor(),
             combined = [...olderChron, ...this.historyRows],
-            overflow = Math.max(0, combined.length - 1000);
-          this.historyRows = combined.slice(0, 1000);
+            keep =
+              !following && !reveal && anchor
+                ? Math.max(
+                    1000,
+                    olderChron.length +
+                      (anchor.lastVisibleIndex ?? anchor.index) +
+                      1,
+                  )
+                : 1000,
+            overflow = Math.max(0, combined.length - keep);
+          this.historyRows = combined.slice(0, combined.length - overflow);
           const prevStart = this.historyWindowStart;
           let nextStart = prevStart + overflow;
           const seam = this.historySeam;
@@ -4313,15 +4436,31 @@ globalThis.MkTerminalCodec = (() => {
           this.canvas.hidden = this.textLayer.hidden = this.historyWindowed;
           if (this.historyWindowed) this.stick = false;
           this.historyElement.prepend(...olderChron.map(makeLine));
+          let measuredPrependDelta = null;
+          if (firstChild && Number.isFinite(firstChildTop)) {
+            const afterFirstTop = firstChild.getBoundingClientRect?.()?.top;
+            if (Number.isFinite(afterFirstTop))
+              measuredPrependDelta = afterFirstTop - firstChildTop;
+          }
+          if (
+            measuredPrependDelta === null &&
+            Number.isFinite(beforeScrollHeight) &&
+            Number.isFinite(this.port.scrollHeight) &&
+            this.port.scrollHeight > beforeScrollHeight
+          ) {
+            measuredPrependDelta = this.port.scrollHeight - beforeScrollHeight;
+          }
           for (let i = 0; i < overflow; i++)
             this.historyElement.children[
               this.historyElement.children.length - 1
             ]?.remove();
           if (following && !reveal && !this.historyWindowed) this.scrollBottom();
           else {
-            const fallback = this.historyWindowed
-              ? olderChron.length * (this.cellHeight || 18)
-              : (this.canvas.offsetTop ?? this.port.scrollHeight) - before;
+            const fallback =
+              measuredPrependDelta ??
+              (this.historyWindowed
+                ? olderChron.length * (this.cellHeight || 18)
+                : (this.canvas.offsetTop ?? this.port.scrollHeight) - before);
             this.restoreHistoryAnchor(anchor, fallback);
           }
         }
@@ -4341,6 +4480,14 @@ globalThis.MkTerminalCodec = (() => {
 
       const queued = this.historyQueued;
       this.historyQueued = null;
+      const postAnchor =
+        !reveal && !this.stick && !this.historyEnd && this.historyRows.length >= 1000
+          ? this.captureHistoryAnchor()
+          : null;
+      const viewportNearBottomOfHistory =
+        !!postAnchor &&
+        (postAnchor.lastVisibleIndex ?? postAnchor.index) >=
+          this.historyRows.length - 300;
       if (
         queued &&
         (queued.reveal ||
@@ -4358,6 +4505,7 @@ globalThis.MkTerminalCodec = (() => {
         !reveal &&
         !this.stick &&
         !this.historyEnd &&
+        !viewportNearBottomOfHistory &&
         this.port.scrollTop < this.historyThreshold()
       )
         this.guard(() => this.loadHistory());
@@ -4446,15 +4594,25 @@ globalThis.MkTerminalCodec = (() => {
         !this.mergeRefresh({ ...reply, rows }, following, prev)
       ) {
         const before = this.canvas.offsetTop ?? this.port.scrollHeight,
+          beforeScrollHeight = this.port.scrollHeight,
           prevTop = this.port.scrollTop || 0,
-          distFromCanvas = before - prevTop,
+          firstChild = !pending.replace ? this.historyElement.children[0] : null,
+          firstChildTop = firstChild?.getBoundingClientRect?.()?.top,
           anchor = !pending.replace ? this.captureHistoryAnchor() : null,
           oldRows = pending.replace ? [] : this.historyRows,
-          combined = [...rows, ...oldRows];
+          combined = [...rows, ...oldRows],
+          keep =
+            !pending.replace && !following && !reveal && anchor
+              ? Math.max(
+                  1000,
+                  rows.length + (anchor.lastVisibleIndex ?? anchor.index) + 1,
+                )
+              : 1000,
+          overflow = Math.max(0, combined.length - keep);
 
         this.historyWindowed =
-          (!pending.replace && this.historyWindowed) || combined.length > 1000;
-        this.historyRows = combined.slice(0, 1000);
+          (!pending.replace && this.historyWindowed) || overflow > 0;
+        this.historyRows = combined.slice(0, combined.length - overflow);
         this.historyElement.hidden = this.alt && !reveal;
         this.historyControls.hidden =
           (this.alt && !reveal) || !this.historyRows.length;
@@ -4468,10 +4626,26 @@ globalThis.MkTerminalCodec = (() => {
 
         if (pending.replace) this.historyElement.replaceChildren(...added);
         else this.historyElement.prepend(...added);
-        while (this.historyElement.children.length > 1000)
+        let measuredPrependDelta = null;
+        if (!pending.replace) {
+          if (firstChild && Number.isFinite(firstChildTop)) {
+            const afterFirstTop = firstChild.getBoundingClientRect?.()?.top;
+            if (Number.isFinite(afterFirstTop))
+              measuredPrependDelta = afterFirstTop - firstChildTop;
+          }
+          if (
+            measuredPrependDelta === null &&
+            Number.isFinite(beforeScrollHeight) &&
+            Number.isFinite(this.port.scrollHeight) &&
+            this.port.scrollHeight > beforeScrollHeight
+          ) {
+            measuredPrependDelta = this.port.scrollHeight - beforeScrollHeight;
+          }
+        }
+        for (let i = 0; i < overflow; i++)
           this.historyElement.children[
             this.historyElement.children.length - 1
-          ].remove();
+          ]?.remove();
         if (following && !this.historyReveal && !this.historyWindowed)
           this.scrollBottom();
         else if (pending.replace && !this.historyWindowed) {
@@ -4485,9 +4659,11 @@ globalThis.MkTerminalCodec = (() => {
             this.setScrollTop(Math.max(0, Math.min(maxTop, prevTop + delta)));
           }
         } else {
-          const fallback = this.historyWindowed
-            ? rows.length * (this.cellHeight || 18)
-            : (this.canvas.offsetTop ?? this.port.scrollHeight) - before;
+          const fallback =
+            measuredPrependDelta ??
+            (this.historyWindowed
+              ? rows.length * (this.cellHeight || 18)
+              : (this.canvas.offsetTop ?? this.port.scrollHeight) - before);
           this.restoreHistoryAnchor(anchor, fallback);
         }
       }
@@ -4506,6 +4682,14 @@ globalThis.MkTerminalCodec = (() => {
 
       const queued = this.historyQueued;
       this.historyQueued = null;
+      const postAnchor =
+        !reveal && !this.stick && !this.historyEnd && this.historyRows.length >= 1000
+          ? this.captureHistoryAnchor()
+          : null;
+      const viewportNearBottomOfHistory =
+        !!postAnchor &&
+        (postAnchor.lastVisibleIndex ?? postAnchor.index) >=
+          this.historyRows.length - 300;
       if (
         queued &&
         (queued.reveal ||
@@ -4523,6 +4707,7 @@ globalThis.MkTerminalCodec = (() => {
         !reveal &&
         !this.stick &&
         !this.historyEnd &&
+        !viewportNearBottomOfHistory &&
         this.port.scrollTop < this.historyThreshold()
       )
         this.guard(() => this.loadHistory());
@@ -4857,11 +5042,29 @@ globalThis.MkTerminalCodec = (() => {
         .replace(/[ \t]+$/gm, "")
         .replace(/\n+$/, "");
     }
+    reconnect() {
+      if (this.disposed || this.retired || this.phase === "ended") return;
+      this.disconnect("connecting", "Reconnecting…");
+      this.open();
+    }
     disconnect(phase = "disconnected", message = "Disconnected") {
       clearTimeout(this.connectionTimer);
       clearTimeout(this.fitTimer);
       clearTimeout(this.historyWarmTimer);
       this.historyWarmTimer = null;
+      this.programmaticScrollTarget = null;
+      this.programmaticScrollUntil = 0;
+      if (!this.stick && !this.savedScroll && !this.disposed) {
+        this.savedScroll = {
+          top: this.port.scrollTop || this.lastScrollTop || 0,
+          left: this.port.scrollLeft ?? this.lastScrollLeft ?? 0,
+          anchor: this.captureHistoryAnchor(),
+        };
+      }
+      const keepFitLayout =
+        !this.disposed &&
+        phase !== "ended" &&
+        (this.fit || this.autoFit || this.root.dataset.fit === "true");
       this.resetGestures();
       this.clearPendingHistory();
       this.generation++;
@@ -4872,10 +5075,13 @@ globalThis.MkTerminalCodec = (() => {
       this.termModes = null;
       this.modesSupported = false;
       this.historyViewSupported = false;
+      this.historyViewActive = false;
+      this.historyViewToken = 0n;
       this.resyncErrors = 0;
       this.applyModes();
       this.recoverButton.hidden = true;
-      delete this.root.dataset.fit;
+      if (keepFitLayout) this.root.dataset.fit = "true";
+      else delete this.root.dataset.fit;
       this.wasTyping = [this.capture, this.command].includes(
         globalThis.document?.activeElement,
       );
@@ -4997,6 +5203,7 @@ globalThis.MkTerminalCodec = (() => {
         Object.fromEntries(
           [
             "unmount",
+            "reconnect",
             "focus",
             "setInputActive",
             "setVisible",

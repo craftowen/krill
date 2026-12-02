@@ -5461,6 +5461,19 @@ impl Registry {
                 true,
             );
         }
+        let agy_prewarm = (!cfg!(test) && canonical == "agy").then(|| {
+            account
+                .as_ref()
+                .filter(|a| !a.dir.is_empty())
+                .map(|a| PathBuf::from(&a.dir))
+                .or_else(|| {
+                    profile
+                        .env
+                        .get("ANTIGRAVITY_CLI_HOME")
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from)
+                })
+        });
         let metadata = control::AgentLaunch {
             profile: canonical.to_owned(),
             permission,
@@ -5485,8 +5498,8 @@ impl Registry {
                 })?;
         }
         let instructions_given = given.is_some();
-        self.spawn_holder(holder, session, launch.argv, launch.env, cwd_bytes, 120, 40)
-            .map(|(sid, pid)| (sid, pid, instructions_given))
+        let (sid, pid) = self
+            .spawn_holder(holder, session, launch.argv, launch.env, cwd_bytes, 120, 40)
             .map_err(|fail| match fail {
                 Failure::Os(errno)
                     if io::Error::from_raw_os_error(errno).kind() == io::ErrorKind::NotFound =>
@@ -5497,7 +5510,13 @@ impl Registry {
                     canonical,
                     other.to_string(),
                 )),
-            })
+            })?;
+        if let Some(config) = agy_prewarm
+            && let Some(home) = krill_proto::os::home_dir()
+        {
+            crate::mobile::prewarm_agy_launch(&home, config);
+        }
+        Ok((sid, pid, instructions_given))
     }
 
     fn check_messages_wait(

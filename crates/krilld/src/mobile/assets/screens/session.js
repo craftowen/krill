@@ -1625,6 +1625,20 @@
       ++generation;
       const target = session,
         key = stateKey;
+      if (
+        owner?.id === target.id &&
+        !owner.dead &&
+        !parked.has(target.id) &&
+        typeof owner.handle?.reconnect === "function"
+      ) {
+        owner.phase = "connecting";
+        owner.message = "Reconnecting…";
+        terminalPhase = "connecting";
+        terminalMessage = "Reconnecting…";
+        owner.handle.reconnect();
+        syncSummary();
+        return;
+      }
       if (owner?.id === target.id && !parked.has(target.id)) {
         owner.dead = true;
         owner.handle?.unmount();
@@ -2060,6 +2074,18 @@
           )
             secondaryRetry = setTimeout(() => {
               secondaryRetry = null;
+              if (
+                !disposed &&
+                generation === secondaryGeneration &&
+                state.connection.phase === "ready" &&
+                typeof secondaryHandle?.reconnect === "function"
+              ) {
+                secondaryPhase = "connecting";
+                secondaryMessage = "Reconnecting…";
+                secondaryHandle.reconnect();
+                syncSummary();
+                return;
+              }
               stopSecondary();
               if (state.connection.phase === "ready") syncSplit();
             }, 1000);
@@ -2368,8 +2394,16 @@
         connectionPhase !== "ready" &&
         state.connection.phase === "ready" &&
         ["disconnected", "error"].includes(secondaryPhase)
-      )
-        stopSecondary();
+      ) {
+        if (typeof secondaryHandle?.reconnect === "function") {
+          clearTimeout(secondaryRetry);
+          secondaryRetry = null;
+          secondaryPhase = "connecting";
+          secondaryMessage = "Reconnecting…";
+          secondaryHandle.reconnect();
+          syncSummary();
+        } else stopSecondary();
+      }
       connectionPhase = state.connection.phase;
       if (splitSession) syncSplit();
     }

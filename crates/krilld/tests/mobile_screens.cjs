@@ -1195,6 +1195,60 @@ async function botsScreens(){
  assert(unmountedChats>0,'leaving Bot Workspace unmounts embedded chat cleanly');
  df.abort.abort();
 
+ // 5a-2. Folded agy bot (model='gemini-4-hydrogen', effort='low') formats cleanly in Provider & model row and matches bots.models in Agent edit sheet
+ {
+  const foldedBot={id:'b-agy',name:'Agy Bot',agent_id:'agy',model:'gemini-4-hydrogen',effort:'low',paused:false};
+  const af=fixture('bots',{
+   route:{botId:'b-agy'},
+   state:{snapshot:{capabilities:{bots:true}},ui:{search:'',filter:'all',botPendingTab:'settings'}},
+   rpc:req=>{
+    if(req.action==='bots.list')return {bots:[foldedBot]};
+    if(req.action==='bots.models')return {models:[
+     {id:'gemini-4-hydrogen-low',label:'Gemini 4 Hydrogen (Low)'},
+     {id:'gemini-4-hydrogen-high',label:'Gemini 4 Hydrogen (High)'},
+     {id:'gemini-pro-orchestrator-neon',label:'Orchestrator (Neon)'},
+    ]};
+    if(req.action==='bots.items')return {items:[]};
+    if(req.action==='bots.connectors.status')return {statuses:[]};
+    if(req.action==='bots.suggestions.list')return {suggestions:[]};
+    if(req.action==='bots.access.list')return {requests:[]};
+    if(req.action==='bots.sessions.list')return {sessions:[]};
+    if(req.action==='bots.groups.list')return {groups:[]};
+    if(req.action==='bots.soul.get')return {bot_id:'b-agy',content:''};
+    if(req.action==='bots.memory.get')return {bot_id:'b-agy',content:''};
+    return {};
+   }
+  });
+  await af.flush();
+  const pHost=af.ctx.el('div'),pAbort=new AbortController();
+  af.sheets.at(-1)[3](pHost,pAbort.signal);
+  await af.flush();
+  const summaryText=pHost.textContent;
+  assert(summaryText.includes('Antigravity · Gemini 4 Hydrogen · Low'),'Provider & model formats folded agy cleanly without raw slug or duplicate effort: '+summaryText);
+  assert(!summaryText.includes('gemini-4-hydrogen'),'Provider & model does not show ugly raw agy slug');
+  const agentBtn=pHost.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent');
+  assert(agentBtn,'Agent button present in Bot Settings');
+  await agentBtn.action();
+  const sheetBody=af.ctx.el('div'),sheetAbort=new AbortController();
+  af.sheets.at(-1)[3](sheetBody,sheetAbort.signal);
+  await af.flush();
+  const selects=sheetBody.querySelectorAll('select');
+  assert.equal(selects[1].value,'gemini-4-hydrogen-low','openEditAgentSheet matches folded agy (model, effort) to combined catalog level id');
+  assert.equal(selects[2].value,'low','effort select matches bot effort');
+  assert(!selects[1].children.some(o=>o.value==='gemini-4-hydrogen'),'no unmatched raw fallback option added');
+  // Changing modelSelect to High syncs effortSelect automatically; changing effortSelect syncs modelSelect.
+  selects[1].value='gemini-4-hydrogen-high';
+  emit(selects[1],'change');
+  assert.equal(selects[2].value,'high','switching agy level in modelSelect syncs effortSelect');
+  selects[2].value='low';
+  emit(selects[2],'change');
+  assert.equal(selects[1].value,'gemini-4-hydrogen-low','switching effortSelect syncs matching agy level in modelSelect');
+  sheetAbort.abort();
+  pAbort.abort();
+  af.view.cleanup?.();
+  af.abort.abort();
+ }
+
  // 5b. botPendingTab deep-link opens Bot Panel Sheet directly on requested tab, and 0 live sessions hides tab bar & 0 needs hides needs strip
  {
   const dl=fixture('bots',{

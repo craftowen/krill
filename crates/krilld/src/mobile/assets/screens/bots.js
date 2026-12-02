@@ -55,6 +55,114 @@ xhigh: "Extra high",
 max: "Max",
 ultra: "Ultra",
 };
+const AGY_EFFORT_SUFFIXES = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const stripAgyEffortSuffix = (modelId) => {
+const raw = String(modelId || "").trim();
+const lower = raw.toLowerCase();
+for (const eff of AGY_EFFORT_SUFFIXES) {
+const suffix = `-${eff}`;
+if (lower.endsWith(suffix) && raw.length > suffix.length) {
+return { family: raw.slice(0, raw.length - suffix.length), effort: eff };
+}
+}
+return { family: raw, effort: "" };
+};
+const stripEffortLabelSuffix = (label) =>
+String(label || "")
+.trim()
+.replace(/\s+\((?:none|off|minimal|low|medium|high|xhigh|extra\s+high|max|ultra)\)$/i, "")
+.trim();
+const resolveBotModelChoiceId = (agentId, selectedModel, selectedEffort, listItems) => {
+const model = String(selectedModel || "").trim();
+if (!model) return "";
+const items = Array.isArray(listItems) ? listItems : [];
+if (items.some((m) => m?.id === model)) return model;
+const canon = String(agentId || "").trim().toLowerCase();
+if (canon === "agy" || canon === "antigravity") {
+const eff = String(selectedEffort || "").trim().toLowerCase();
+if (eff) {
+const combined = `${model}-${eff}`;
+const byPair = items.find((m) => m?.id === combined);
+if (byPair) return byPair.id;
+const byStrip = items.find((m) => {
+const parsed = stripAgyEffortSuffix(m?.id);
+return parsed.family === model && parsed.effort === eff;
+});
+if (byStrip) return byStrip.id;
+}
+}
+return model;
+};
+const formatBotModelSlug = (modelId) => {
+const raw = String(modelId || "").trim();
+if (!raw) return "";
+if (/[A-Z]/.test(raw) || raw.includes(" ")) return raw;
+const claude = /^claude-(.+?)-(\d+)(?:-(\d+))?(?:-\d{8})?$/i.exec(raw);
+if (claude) {
+const fam = claude[1].charAt(0).toUpperCase() + claude[1].slice(1).toLowerCase();
+return `${fam} ${claude[2]}${claude[3] ? `.${claude[3]}` : ""}`;
+}
+const orch = /^gemini-pro-orchestrator(?:-([a-z0-9]+))?$/i.exec(raw);
+if (orch) {
+const variant = orch[1]
+? orch[1].charAt(0).toUpperCase() + orch[1].slice(1).toLowerCase()
+: "Carbon";
+return `Orchestrator (${variant})`;
+}
+if (/^gemini-/i.test(raw)) {
+return raw
+.split("-")
+.filter(Boolean)
+.map((part) => (/^\d/.test(part) ? part : part.charAt(0).toUpperCase() + part.slice(1)))
+.join(" ");
+}
+if (/^gpt-oss-/i.test(raw)) {
+return raw
+.split("-")
+.filter(Boolean)
+.map((part) => part.toUpperCase())
+.join("-")
+.replace(/^GPT-OSS-/, "GPT-OSS ");
+}
+return M.chat?.shortModel?.(raw) || raw;
+};
+const formatBotProviderSummary = (botObj, catalogModels, t) => {
+const agentId = botObj?.agent_id || "";
+const canon = String(agentId).trim().toLowerCase();
+const isAgy = canon === "agy" || canon === "antigravity";
+const rawModel = String(botObj?.model || "").trim();
+let eff = String(botObj?.effort || "").trim().toLowerCase();
+let modelText = "";
+if (!rawModel) {
+modelText = t("Default");
+} else {
+const items = Array.isArray(catalogModels) ? catalogModels : [];
+const matchedId = resolveBotModelChoiceId(agentId, rawModel, eff, items);
+const matched = items.find((m) => m?.id === matchedId);
+if (matched?.label) {
+modelText = eff ? stripEffortLabelSuffix(matched.label) : matched.label;
+if (!eff && isAgy) {
+const parsed = stripAgyEffortSuffix(matched.id);
+if (parsed.effort) {
+modelText = stripEffortLabelSuffix(matched.label);
+eff = parsed.effort;
+}
+}
+} else if (isAgy) {
+const parsed = stripAgyEffortSuffix(rawModel);
+if (parsed.effort) {
+modelText = formatBotModelSlug(parsed.family);
+if (!eff) eff = parsed.effort;
+} else {
+modelText = formatBotModelSlug(rawModel);
+}
+} else {
+modelText = formatBotModelSlug(rawModel);
+}
+}
+const effortText = eff ? t(BOT_EFFORT_LABEL[eff] || eff) : null;
+return [refusalAgentLabel(agentId, t), modelText, effortText].filter(Boolean).join(" · ");
+};
 const LINK_KIND_LABEL = {
 file: "File",
 url: "URL",
@@ -3472,6 +3580,8 @@ if (normAgent && !existing.agent) existing.agent = normAgent;
 }
 }
 let lastKnownBotSession = null;
+const botModelCatalogs = new Map();
+const botModelCatalogPending = new Set();
 let loaded = false;
 let wasReady = ready();
 const detailNoStatusHosts = new Set();
@@ -4075,24 +4185,12 @@ effortSelect.append(opt);
 effortSelect.value = levels.includes(selected) ? selected : "";
 };
 let modelSeq = 0;
-const fillModels = (agentId, selectedModel) => {
+let currentModelItems = [];
+const fillModels = (agentId, selectedModel, selectedEffort = "") => {
 const seq = ++modelSeq;
-modelSelect.replaceChildren();
-const defOpt = el("option", t("Default"));
-defOpt.value = "";
-modelSelect.append(defOpt);
-if (selectedModel) {
-const curOpt = el("option", selectedModel);
-curOpt.value = selectedModel;
-modelSelect.append(curOpt);
-modelSelect.value = selectedModel;
-} else {
-modelSelect.value = "";
-}
-rpcHost(ctx, null, { action: "bots.models", agent_id: agentId })
-.then((res) => {
-if (ctx.signal.aborted || sheetSignal?.aborted || seq !== modelSeq) return;
-const listItems = Array.isArray(res?.models) ? res.models : [];
+const canon = agentId === "antigravity" ? "agy" : agentId;
+const applyList = (listItems) => {
+currentModelItems = listItems;
 modelSelect.replaceChildren();
 const d = el("option", t("Default"));
 d.value = "";
@@ -4105,21 +4203,76 @@ const opt = el("option", m.label || m.id);
 opt.value = m.id;
 modelSelect.append(opt);
 }
-if (selectedModel && !ids.has(selectedModel)) {
-const curOpt = el("option", selectedModel);
-curOpt.value = selectedModel;
+const resolved = resolveBotModelChoiceId(canon, selectedModel, selectedEffort, listItems);
+if (resolved && !ids.has(resolved)) {
+const curOpt = el("option", formatBotModelSlug(resolved));
+curOpt.value = resolved;
 modelSelect.append(curOpt);
 }
-modelSelect.value = selectedModel || "";
+modelSelect.value = resolved || "";
+};
+const cachedList = botModelCatalogs.get(canon);
+if (cachedList?.length) {
+applyList(cachedList);
+} else {
+currentModelItems = [];
+modelSelect.replaceChildren();
+const defOpt = el("option", t("Default"));
+defOpt.value = "";
+modelSelect.append(defOpt);
+if (selectedModel) {
+const placeholderLabel =
+canon === "agy" && selectedEffort
+? `${formatBotModelSlug(selectedModel)} (${t(EFFORT_LABEL[selectedEffort] || selectedEffort)})`
+: formatBotModelSlug(selectedModel);
+const curOpt = el("option", placeholderLabel);
+curOpt.value = selectedModel;
+modelSelect.append(curOpt);
+modelSelect.value = selectedModel;
+} else {
+modelSelect.value = "";
+}
+}
+rpcHost(ctx, null, { action: "bots.models", agent_id: agentId })
+.then((res) => {
+if (ctx.signal.aborted || sheetSignal?.aborted || seq !== modelSeq) return;
+const listItems = Array.isArray(res?.models) ? res.models : [];
+if (listItems.length) botModelCatalogs.set(canon, listItems);
+applyList(listItems);
 })
 .catch(() => {});
 };
-fillModels(curAgent, bot.model || "");
+fillModels(curAgent, bot.model || "", bot.effort || "");
 fillEfforts(curAgent, bot.effort || "");
 agentSelect.addEventListener("change", () => {
 const next = agentSelect.value || "claude";
-fillModels(next, "");
+fillModels(next, "", "");
 fillEfforts(next, "");
+});
+modelSelect.addEventListener("change", () => {
+const activeAgent = agentSelect.value || "claude";
+if (activeAgent === "agy" || activeAgent === "antigravity") {
+const parsed = stripAgyEffortSuffix(modelSelect.value || "");
+if (parsed.effort) {
+effortSelect.value = parsed.effort;
+} else {
+effortSelect.value = "";
+}
+}
+});
+effortSelect.addEventListener("change", () => {
+const activeAgent = agentSelect.value || "claude";
+if (activeAgent === "agy" || activeAgent === "antigravity") {
+const nextEff = effortSelect.value || "";
+const curVal = modelSelect.value || "";
+if (curVal && nextEff && currentModelItems.length) {
+const baseFamily = stripAgyEffortSuffix(curVal).family;
+const matched = resolveBotModelChoiceId("agy", baseFamily, nextEff, currentModelItems);
+if (matched && currentModelItems.some((m) => m?.id === matched)) {
+modelSelect.value = matched;
+}
+}
+}
 });
 const save = guardedAction(
 async () => {
@@ -4739,19 +4892,31 @@ cfgGroup.append(statusRow);
 // Provider & Model (supports agy / Antigravity, claude, codex, etc.)
 const agentRow = el("div", undefined, "bots-row");
 const agentMain = el("div", undefined, "bots-row-main");
+const canonAgent = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
+const cachedModels = botModelCatalogs.get(canonAgent) || null;
+const agentSummary = el(
+"small",
+formatBotProviderSummary(bot, cachedModels, t),
+"muted",
+);
+if (canonAgent && bot.model && !cachedModels && !botModelCatalogPending.has(canonAgent) && ready()) {
+botModelCatalogPending.add(canonAgent);
+rpcHost(ctx, null, { action: "bots.models", agent_id: canonAgent })
+.then((res) => {
+const listItems = Array.isArray(res?.models) ? res.models : [];
+if (listItems.length) {
+botModelCatalogs.set(canonAgent, listItems);
+if (!ctx.signal.aborted && bot && (bot.agent_id === "antigravity" ? "agy" : bot.agent_id) === canonAgent) {
+agentSummary.textContent = formatBotProviderSummary(bot, listItems, t);
+}
+}
+})
+.catch(() => {})
+.finally(() => botModelCatalogPending.delete(canonAgent));
+}
 agentMain.append(
 el("strong", t("Provider & model")),
-el(
-"small",
-[
-refusalAgentLabel(bot.agent_id, t),
-bot.model || t("Default"),
-bot.effort
-? t(BOT_EFFORT_LABEL[String(bot.effort).toLowerCase()] || bot.effort)
-: null,
-].filter(Boolean).join(" · "),
-"muted",
-),
+agentSummary,
 );
 const agentBtn = button(t("Agent"), openEditAgentSheet, "secondary small");
 agentBtn.disabled = !ready();

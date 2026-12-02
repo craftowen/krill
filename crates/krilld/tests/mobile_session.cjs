@@ -2395,6 +2395,30 @@ async function main() {
   console.log(
     "PASS terminal-only reconnect backoff, generation/cleanup and main connection cancellation",
   );
+  // When Terminal handle exposes reconnect(), retry and transport recovery reconnect in-place without unmounting.
+  {
+    const rc = fixture();
+    let reconnects = 0;
+    rc.mounts[0].reconnect = () => {
+      reconnects++;
+    };
+    const mountCountBefore = rc.mounts.length;
+    rc.mounts[0].options.onStatus({ phase: "disconnected" });
+    rc.advance(1000);
+    assert.equal(rc.mounts.length, mountCountBefore, "retry reconnects in-place without remounting");
+    assert.equal(reconnects, 1, "retry invokes handle.reconnect() once");
+    assert.equal(rc.mounts[0].unmounted, false, "in-place retry never unmounts existing Terminal");
+    rc.mounts[0].options.onStatus({ phase: "disconnected" });
+    rc.state.connection.phase = "disconnected";
+    rc.view.update();
+    rc.state.connection.phase = "ready";
+    rc.view.update();
+    assert.equal(rc.mounts.length, mountCountBefore, "transport recovery reconnects in-place without remounting");
+    assert.equal(reconnects, 2, "transport recovery invokes handle.reconnect()");
+    assert.equal(rc.mounts[0].unmounted, false, "in-place transport recovery preserves Terminal instance");
+    rc.view.cleanup();
+    console.log("PASS session retry and transport recovery reconnect in-place when Terminal handle exposes reconnect()");
+  }
   f = fixture();
   const actions = f.buttons.find((b) => b.textContent === "Terminal actions");
   const replace = (state, branch = null) => {
