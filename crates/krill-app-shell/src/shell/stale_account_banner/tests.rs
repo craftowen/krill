@@ -205,7 +205,7 @@ fn switch_sends_the_session_to_the_active_account(cx: &mut TestAppContext) {
     let capture = captured.clone();
     // Other account reads may reach the daemon first; answer each until the switch arrives.
     let server = std::thread::spawn(move || {
-        for _ in 0..8 {
+        for _ in 0..32 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -350,7 +350,7 @@ fn switching_and_failed_banners_cancel_switch_and_unblock_input(cx: &mut TestApp
     let captured = Arc::new(Mutex::new(Vec::new()));
     let capture = captured.clone();
     let server = std::thread::spawn(move || {
-        for _ in 0..8 {
+        for _ in 0..32 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -392,6 +392,7 @@ fn switching_and_failed_banners_cancel_switch_and_unblock_input(cx: &mut TestApp
     });
 
     let (view, cx, pane, _peer) = setup(cx, "acct-cancel-banners");
+    cx.update(|_, cx| cx.set_reduce_motion(true));
     view.update(cx, |s, _| {
         s.host_targets
             .insert(studio(), HostTarget::remote("studio", socket));

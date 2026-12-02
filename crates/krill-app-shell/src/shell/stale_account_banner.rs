@@ -175,6 +175,18 @@ impl Shell {
                     .gap_2()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
+                        krill_app_core::ui::ghost(
+                            ("account-switch-cancel", pane),
+                            text::ACCOUNT_SWITCH_CANCEL_BTN.get(),
+                        )
+                        .xsmall()
+                        .flex_none()
+                        .debug_selector(move || format!("account-switch-cancel-{pane}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_session_account_switch(host.clone(), session, cx);
+                        })),
+                    )
+                    .child(
                         div()
                             .flex_1()
                             .min_w_0()
@@ -182,17 +194,6 @@ impl Shell {
                             .text_size(krill_app_core::ui::TEXT_XS)
                             .text_color(p.foreground)
                             .child(message),
-                    )
-                    .child(
-                        krill_app_core::ui::ghost(
-                            ("account-switch-cancel", pane),
-                            text::ACCOUNT_SWITCH_CANCEL_BTN.get(),
-                        )
-                        .xsmall()
-                        .debug_selector(move || format!("account-switch-cancel-{pane}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_session_account_switch(host.clone(), session, cx);
-                        })),
                     )
                     .into_any_element(),
             );
@@ -231,6 +232,18 @@ impl Shell {
                     .gap_2()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
+                        krill_app_core::ui::ghost(
+                            ("account-switch-cancel", pane),
+                            text::ACCOUNT_SWITCH_CANCEL_BTN.get(),
+                        )
+                        .xsmall()
+                        .flex_none()
+                        .debug_selector(move || format!("account-switch-cancel-{pane}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_session_account_switch(host.clone(), session, cx);
+                        })),
+                    )
+                    .child(
                         div()
                             .flex_1()
                             .min_w_0()
@@ -238,17 +251,6 @@ impl Shell {
                             .text_size(krill_app_core::ui::TEXT_XS)
                             .text_color(p.foreground)
                             .child(message),
-                    )
-                    .child(
-                        krill_app_core::ui::ghost(
-                            ("account-switch-cancel", pane),
-                            text::ACCOUNT_SWITCH_CANCEL_BTN.get(),
-                        )
-                        .xsmall()
-                        .debug_selector(move || format!("account-switch-cancel-{pane}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_session_account_switch(host.clone(), session, cx);
-                        })),
                     )
                     .into_any_element(),
             );
