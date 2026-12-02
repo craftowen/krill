@@ -331,7 +331,7 @@ impl RelayClient {
         registry: &Weak<Registry>,
         hello: &ServerHello,
     ) -> io::Result<Self> {
-        let (wake_tx, wake_rx) = UnixStream::pair()?;
+        let (wake_tx, wake_rx) = krill_proto::os::socket_pair()?;
         wake_tx.set_nonblocking(true)?;
         wake_rx.set_nonblocking(true)?;
         let wake_clone = wake_tx.try_clone()?;
@@ -810,7 +810,7 @@ fn handle_mux_frame(
             };
             let tx = Arc::new(Mailbox::new(PEER_QUEUE_BYTES, PEER_QUEUE_BYTES, 32));
             let rx = Arc::clone(&tx);
-            let Ok((local, server)) = UnixStream::pair() else {
+            let Ok((local, server)) = krill_proto::os::socket_pair() else {
                 outbox.send_close(conn_id, 1011);
                 return;
             };

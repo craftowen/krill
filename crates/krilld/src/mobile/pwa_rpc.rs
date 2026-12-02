@@ -4398,7 +4398,7 @@ impl Backend {
     fn wire(&self) -> io::Result<Wire> {
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let hello = self.hello.clone();
-        let (mut socket, server) = UnixStream::pair()?;
+        let (mut socket, server) = krill_proto::os::socket_pair()?;
         socket.set_read_timeout(Some(Duration::from_secs(20)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         let worker = thread::Builder::new()
