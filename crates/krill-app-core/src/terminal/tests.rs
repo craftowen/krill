@@ -655,3 +655,135 @@ fn ligatures_split_shaping_at_cursor_and_selection_and_invalidate_shape_cache(
     assert_eq!(misses_on, 1 + 5);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[gpui::test]
+fn preedit_scroll_aligns_wide_cjk_boundaries_and_paint_skips_out_of_bounds_origin(
+    cx: &mut TestAppContext,
+) {
+    let at = CellPoint { line: 0, column: 0 };
+    // Narrow 2-col pane with caret between two 2-col CJK chars: must snap to col 2 (not 1),
+    // otherwise both chars are skipped and nothing paints.
+    let narrow_caret = Preedit {
+        origin: at,
+        text: "あい".into(),
+        columns: 4,
+        selected: Some(2..2),
+    };
+    assert_eq!(narrow_caret.visible_scroll_columns(2), 2);
+
+    // 4-col pane with 3 CJK chars and caret at col 4: snaps to 2 so both 'い' and 'う' fit.
+    let four_col = Preedit {
+        origin: at,
+        text: "あいう".into(),
+        columns: 6,
+        selected: Some(4..4),
+    };
+    assert_eq!(four_col.visible_scroll_columns(4), 2);
+
+    // Odd 5-col pane with 4 CJK chars at tail: snaps to 4 (not 3), avoiding a dead blank col 0.
+    let odd_tail = Preedit {
+        origin: at,
+        text: "あいうえ".into(),
+        columns: 8,
+        selected: None,
+    };
+    assert_eq!(odd_tail.visible_scroll_columns(5), 4);
+
+    // Active 2-col conversion clause starting at col 1 in a 2-col pane stays visible (snaps to 1).
+    let active_clause = Preedit {
+        origin: at,
+        text: "aあいう".into(),
+        columns: 7,
+        selected: Some(1..3),
+    };
+    assert_eq!(active_clause.visible_scroll_columns(2), 1);
+
+    // Painting with an out-of-bounds preedit/pending origin (e.g. after vertical shrink)
+    // or a 0x0 screen must not panic or draw outside the grid.
+    let (_, vcx) = cx.add_window_view(|_, _| Terminal::new(Screen::blank(1, 1), DEFAULT));
+    let small = Rc::new(Screen::blank(4, 2));
+    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| {
+        let mut el = TerminalElement::new(small.clone(), DEFAULT);
+        el.preedit = Some(Preedit {
+            origin: CellPoint {
+                line: 10,
+                column: 0,
+            },
+            text: "한글".into(),
+            columns: 4,
+            selected: None,
+        });
+        el
+    });
+    let empty = Rc::new(Screen::blank(0, 0));
+    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| {
+        let mut el = TerminalElement::new(empty.clone(), DEFAULT);
+        el.pending = Some(Preedit {
+            origin: CellPoint { line: 0, column: 0 },
+            text: "a".into(),
+            columns: 1,
+            selected: None,
+        });
+        el
+    });
+}
+
+#[test]
+fn osc8_links_reject_empty_mailto_and_accept_uppercase_schemes() {
+    let painted: Painted = Rc::new(std::cell::Cell::new((
+        Bounds::new(point(px(0.), px(0.)), size(px(40.), px(18.))),
+        size(px(10.), px(18.)),
+    )));
+    let mut screen = Screen::blank(4, 1);
+    screen.links[0].push(krill_proto::screen::Link {
+        column: 0,
+        cols: 4,
+        uri: String::new(),
+    });
+
+    for empty_mailto in ["mailto:", "mailto:   ", "MAILTO:"] {
+        screen.links[0][0].uri = empty_mailto.into();
+        assert_eq!(
+            link_target(&screen, &painted, point(px(5.), px(5.))),
+            None,
+            "{empty_mailto}"
+        );
+        assert_eq!(
+            osc_link_highlight(&screen, &painted, point(px(5.), px(5.))),
+            None,
+            "{empty_mailto}"
+        );
+    }
+
+    for upper in [
+        "HTTPS://example.com/path",
+        "HTTP://localhost:3000/",
+        "CURSOR://vscode-remote/ssh-remote+dev/app",
+        "VSCODE://file/tmp/a.rs",
+        "MAILTO:user@example.com",
+    ] {
+        screen.links[0][0].uri = upper.into();
+        assert_eq!(
+            link_target(&screen, &painted, point(px(5.), px(5.))),
+            Some(upper),
+            "{upper}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        screen.links[0][0].uri = "FILE:///tmp/test%20file.txt".into();
+        assert_eq!(
+            file_link_target(&screen, &painted, point(px(5.), px(5.))),
+            Some(std::path::PathBuf::from("/tmp/test file.txt"))
+        );
+    }
+    #[cfg(windows)]
+    {
+        screen.links[0][0].uri = "FILE:///C:/Users/test%20file.txt".into();
+        assert_eq!(
+            file_link_target(&screen, &painted, point(px(5.), px(5.))),
+            Some(std::path::PathBuf::from(r"C:\Users\test file.txt"))
+        );
+    }
+}

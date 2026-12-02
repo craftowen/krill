@@ -433,3 +433,132 @@ fn chat_overlay_context_menu_omits_dead_rename_pane_item(cx: &mut TestAppContext
         "chat overlay context menu must omit dead Rename pane item"
     );
 }
+
+#[gpui::test]
+fn osc8_file_menu_survives_unrelated_screen_update_and_rejects_removed_link(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{InputEvent as _, MouseDownEvent, MouseUpEvent};
+
+    let dir = TempDir::new("osc8-live-update");
+    let file = dir.0.join("report.txt");
+    fs::write(&file, "hello").unwrap();
+    let uri = gpui::http_client::Url::from_file_path(&file)
+        .unwrap()
+        .to_string();
+    let (view, cx) = open(cx, state_path("terminal-menu-osc8-live"));
+    let (pane, at) = show_output(&view, &dir.0, "report link", Some(&uri), cx);
+
+    let dispatch_right_click_and_update = |cx: &mut VisualTestContext, ops: Vec<Op>, rev: u64| {
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        // Dispatch right-click and apply a terminal frame in the same foreground turn BEFORE
+        // `run_until_parked()` delivers the background file stat result back to `menu.update_in`.
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    button: MouseButton::Right,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    button: MouseButton::Right,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            view.update(cx, |s, cx| {
+                let frame = &encode_update(Revision(rev), Seq(rev - 1), ops).unwrap()[0];
+                let (kind, body) = ipc::read_frame(&mut &frame[..]).unwrap().unwrap();
+                assert!(s.on_frame(pane, kind, &body, cx));
+            });
+        });
+        cx.run_until_parked();
+    };
+
+    // 1. Mutating an unrelated row (line 0) while async stat is in flight must keep OSC 8 file items.
+    dispatch_right_click_and_update(
+        cx,
+        vec![Op::Line {
+            line: 0,
+            cells: "spinner tick"
+                .chars()
+                .map(|ch| Cell {
+                    ch,
+                    ..Cell::default()
+                })
+                .collect(),
+        }],
+        2,
+    );
+    assert!(
+        cx.debug_bounds("terminal-file-open").is_some(),
+        "unrelated screen update must not drop OSC 8 file menu items"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // 2. Clearing the OSC 8 link on line 1 while async stat is in flight must omit stale file items.
+    dispatch_right_click_and_update(
+        cx,
+        vec![Op::Links {
+            line: 1,
+            links: Vec::new(),
+        }],
+        3,
+    );
+    assert!(
+        cx.debug_bounds("terminal-file-open").is_none(),
+        "cleared OSC 8 link must not show stale file menu items"
+    );
+}
+
+#[gpui::test]
+fn closed_remote_pane_context_menu_does_not_open_loopback_url_locally(cx: &mut TestAppContext) {
+    let dir = TempDir::new("remote-closed-url");
+    let (view, cx) = open(cx, state_path("terminal-menu-remote-closed-url"));
+    let (pane, _) = show_output(&view, &dir.0, "http://127.0.0.1:48900/#pair=abc", None, cx);
+    view.update(cx, |s, cx| {
+        s.layout.set_host(
+            pane,
+            krill_app_core::hosts::HostId::Remote("other-host".into()),
+        );
+        s.change(true, cx, |l| {
+            l.split(Axis::Horizontal);
+            l.focus(pane);
+        });
+    });
+    cx.run_until_parked();
+    let (bounds, cell) = cx.update(|_, cx| view.read(cx).live[&pane].painted.get());
+    let at = point(
+        bounds.origin.x + cell.width * 4.5,
+        bounds.origin.y + cell.height * 1.5,
+    );
+    right_click(at, cx);
+    let open_bounds = cx
+        .debug_bounds("terminal-url-open")
+        .expect("terminal-url-open must be rendered");
+
+    // Simulate the remote pane closing right before the menu click fires (before the popup unmounts),
+    // so Layout::host(pane) would silently default to Local if unchecked.
+    view.update(cx, |s, _| {
+        s.layout.focus(pane);
+        s.layout.close_pane();
+    });
+    assert!(!layout_of(&view, cx).pane_exists(pane));
+    cx.simulate_click(open_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.opened_url(),
+        None,
+        "closing a remote pane while its context menu is open must never open its loopback URL locally"
+    );
+}

@@ -297,3 +297,87 @@ fn bridge_teardown_does_not_hang_when_grandchild_holds_stdio_open() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn bridge_teardown_does_not_hang_when_grandchild_holds_stdin_open() {
+    let dir = PathBuf::from(format!("/tmp/mk-br-stdin-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let pid_file = dir.join("grandchild.pid");
+    let pid_path = pid_file.display().to_string();
+    // Grandchild inherits stdin (without reading it) and outlives the killed relay ssh,
+    // mirroring ControlMaster (SCM_RIGHTS) or a wedged ProxyCommand holding stdin open.
+    let relay_body =
+        format!("sleep 30 &\n    echo $! > '{pid_path}'\n    printf 'READY'\n    exec sleep 30");
+    let ssh_bin = write_fake_bridge_ssh(&dir, &relay_body);
+    let sock = dir.join("fwd.sock");
+    let opts = SshOptions::new("user@win-pc");
+    let tunnel =
+        crate::ssh::Tunnel::start_bridge_with_program(&opts, sock, ssh_bin.as_os_str()).unwrap();
+    let mut client = UnixStream::connect(tunnel.socket()).unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let mut ready = [0_u8; 5];
+    client.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"READY");
+
+    // Pump enough data from the local client to saturate both the local UDS and the
+    // bridge -> ssh stdin socketpair so `from_local` blocks inside `stdin.write()`.
+    let chunk = vec![b'A'; 64 * 1024];
+    for _ in 0..32 {
+        if client.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+    thread::sleep(Duration::from_millis(50));
+
+    let (tx, rx) = mpsc::channel();
+    let started = std::time::Instant::now();
+    thread::spawn(move || {
+        drop(tunnel);
+        tx.send(started.elapsed()).ok();
+    });
+    let elapsed = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Tunnel::drop deadlocked on blocked stdin write held open by grandchild");
+    assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+    drop(client);
+    if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+        let pid = pid.trim();
+        if !pid.is_empty() {
+            std::process::Command::new("kill")
+                .args(["-KILL", pid])
+                .status()
+                .ok();
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_stdin_eof_propagates_to_remote_while_cancel_handle_exists() {
+    let dir = PathBuf::from(format!("/tmp/mk-br-stdin-eof-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    // `cat` exits only after seeing EOF on stdin; `stdin.shutdown(Shutdown::Write)` must
+    // deliver EOF even though `stdin_cancel` stays open until teardown.
+    let ssh_bin = write_fake_bridge_ssh(&dir, "exec cat");
+    let sock = dir.join("fwd.sock");
+    let opts = SshOptions::new("user@win-pc");
+    let tunnel =
+        crate::ssh::Tunnel::start_bridge_with_program(&opts, sock, ssh_bin.as_os_str()).unwrap();
+    let mut client = UnixStream::connect(tunnel.socket()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let payload = b"hello through socketpair stdin";
+    client.write_all(payload).unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut echoed = Vec::new();
+    client.read_to_end(&mut echoed).unwrap();
+    assert_eq!(echoed, payload);
+    drop(client);
+    drop(tunnel);
+    std::fs::remove_dir_all(&dir).ok();
+}

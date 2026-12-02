@@ -245,3 +245,60 @@ fn claude_code_styled_prefix_and_slash_boundary_hard_wrap_resolve_full_image_pat
     assert_eq!(resolve(&s, 0, col0, &dir).unwrap().path, img);
     assert_eq!(resolve(&s, 1, 5, &dir).unwrap().path, img);
 }
+
+#[test]
+fn long_indented_hard_joined_block_and_bottom_wrap_do_not_break_file_links() {
+    let dir = TempDir::new("long-hard-block");
+    let wrapped = dir.0.join("src/long-name.rs");
+    std::fs::write(&wrapped, "fn main() {}\n").unwrap();
+
+    // 40 indented lines that all qualify for hard_join (> MAX_ROWS = 32):
+    // single-line and 2-line hard-wrapped paths inside the block must still resolve.
+    let cols = 30u16;
+    let filler = "  xxxx yyyy zzzz aaaa bbbb cc";
+    assert_eq!(filler.len(), 29);
+    let mut lines: Vec<String> = (0..40).map(|_| filler.to_owned()).collect();
+    lines[19] = "  see src/main.rs. xxxx yyy z".to_owned();
+    lines[20] = "  aaaa bbbb cccc dddd src/long".to_owned();
+    lines[21] = "  -name.rs. xxxx yyyy zzzz aa".to_owned();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let s = screen(cols, &refs, false);
+
+    assert_eq!(
+        resolve(&s, 19, 10, &dir).unwrap().path,
+        dir.0.join("src/main.rs")
+    );
+    assert_eq!(resolve(&s, 20, 24, &dir).unwrap().path, wrapped);
+    assert_eq!(resolve(&s, 21, 5, &dir).unwrap().path, wrapped);
+
+    // An unrelated WRAPLINE on the bottom edge of the viewport must not break links above it.
+    let mut s_bottom = screen(cols, &refs[15..25], false);
+    let last_row = s_bottom.rows.last_mut().unwrap();
+    last_row.resize(
+        usize::from(cols),
+        Cell {
+            ch: 'x',
+            ..Cell::default()
+        },
+    );
+    last_row.last_mut().unwrap().flags |= Flags::WRAPLINE;
+    assert_eq!(
+        resolve(&s_bottom, 4, 10, &dir).unwrap().path,
+        dir.0.join("src/main.rs")
+    );
+}
+
+#[test]
+fn punctuation_trimmed_path_resolves_inside_hard_joined_block_with_tight_cap() {
+    let dir = TempDir::new("tight-cap-punct");
+    // 10 hard-joined lines shrink per-hard-group cap down to 2..4, yet a sentence-ending
+    // compiler path (`src/main.rs.`) preceded by multiple words must still resolve.
+    let cols = 34u16;
+    let filler = "  word1 word2 word3 word4 word5 x";
+    let mut lines = vec![filler; 10];
+    lines[5] = "  one two three four src/main.rs.";
+    let s = screen(cols, &lines, false);
+    let link = resolve(&s, 5, 24, &dir).unwrap();
+    assert_eq!(link.path, dir.0.join("src/main.rs"));
+    assert_eq!(link.cols, 11);
+}
