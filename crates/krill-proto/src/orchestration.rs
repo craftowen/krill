@@ -5126,16 +5126,25 @@ mod tests {
             .find(|s| s.name == "computer-use")
             .ok_or_else(|| not_found("computer-use skill"))?;
         assert!(!computer.content.contains("krill computer"));
-        for sub in [
-            "agent-desktop status",
-            "agent-desktop skills get platform",
+        for removed in [
             "agent-desktop skills get desktop",
-            "agent-desktop snapshot",
-            "agent-desktop click",
             "commands-observation",
             "commands-interaction",
             "commands-system",
-            "workflows",
+            "sshd-keygen-wrapper",
+        ] {
+            assert!(!computer.content.contains(removed), "{removed}");
+        }
+        for sub in [
+            "agent-desktop status",
+            "agent-desktop skills get platform",
+            "agent-desktop snapshot",
+            "agent-desktop click",
+            "agent-desktop batch",
+            "list-surfaces",
+            "wait --surface",
+            "data.disposition",
+            "agent-desktop-guest",
         ] {
             assert!(computer.content.contains(sub), "{sub}");
         }

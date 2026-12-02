@@ -226,7 +226,8 @@ fn agent_desktop_alias_installs_computer_use_and_cleans_stale_references() {
     let body = fs::read_to_string(&path).unwrap();
     assert!(body.starts_with("---\nname: krill-computer-use\n"));
     assert!(body.contains("agent-desktop snapshot"));
-    assert!(body.contains("agent-desktop skills get desktop"));
+    assert!(body.contains("agent-desktop skills get platform"));
+    assert!(!body.contains("agent-desktop skills get desktop"));
     assert!(!stale_refs.exists());
     fs::remove_dir_all(home).unwrap();
 }
