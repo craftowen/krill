@@ -29,8 +29,10 @@ impl<W: Write> Pane<W> {
             .map_or(0, |i| i + 1);
         screen.rows.truncate(used);
         let lines = usize::from(lines.clamp(1, MAX_LINES));
-        let mut history = if self.history.fixed {
+        let mut history = if self.history.fixed && !self.search.scrolled {
             self.history.clone()
+        } else if self.search.scrolled && self.out.is_none() {
+            History::fixed(Vec::new())
         } else {
             History::default()
         };
