@@ -1787,4 +1787,75 @@ fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut Tes
         assert!(!s.has_workspace_focus_blocker(cx));
         assert!(s.focus.is_focused(window));
     });
+
+    // 4. Switching workspaces while tab_rename is open unmounts the renamed tab -> must clear tab_rename.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let pane_a = s.layout.focused().unwrap();
+            s.layout.set_launch(
+                pane_a,
+                krill_proto::control::Create {
+                    account: None,
+                    program: krill_proto::control::Program::Login,
+                    cwd: b"/tmp/term-ui-4-ws-a".to_vec(),
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            s.change(true, cx, |l| {
+                l.new_tab();
+            });
+            let pane_b = s.layout.focused().unwrap();
+            s.layout.set_launch(
+                pane_b,
+                krill_proto::control::Create {
+                    account: None,
+                    program: krill_proto::control::Program::Login,
+                    cwd: b"/tmp/term-ui-4-ws-b".to_vec(),
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            s.change(true, cx, |l| {
+                l.activate(0);
+            });
+            assert_eq!(s.workspace_tabs(cx), vec![0]);
+            s.begin_tab_rename(0, window, cx);
+            assert!(s.tab_rename.is_some());
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.activate(1);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.tab_rename.is_none(),
+            "switching to another workspace must clear hidden tab_rename"
+        );
+        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(s.focus.is_focused(window));
+    });
+
+    // 5. Toggling Chat View on a pane being renamed must clear pane_rename.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_session(pane, SessionId(909));
+            s.begin_pane_rename(pane, window, cx);
+            assert!(s.pane_rename.is_some());
+            s.set_pane_chat_view(pane, true, cx);
+            assert!(
+                s.pane_rename.is_none(),
+                "entering Chat View must clear active pane_rename on that pane"
+            );
+            assert!(!s.has_workspace_focus_blocker(cx));
+        });
+    });
 }

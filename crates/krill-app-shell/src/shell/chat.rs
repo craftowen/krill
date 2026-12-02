@@ -3433,6 +3433,10 @@ impl Shell {
         };
         if chat {
             self.pane_views.remove(&pane);
+            if self.pane_rename.as_ref().is_some_and(|r| r.pane == pane) {
+                self.pane_rename = None;
+                self.files.refocus = true;
+            }
         }
         self.layout.set_chat_view(pane, chat);
         // CHAT-7: Entering or re-entering Chat view on the focused pane focuses the composer

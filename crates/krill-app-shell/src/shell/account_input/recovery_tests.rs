@@ -767,3 +767,160 @@ fn remote_disconnect_reconnect_identity_adoption_and_poll_stamp(cx: &mut TestApp
     let (kind, body) = ipc::read_frame(&mut peer_a).unwrap().unwrap();
     assert_eq!(Input::decode(kind, &body).unwrap().bytes, b"cmd\r");
 }
+
+/// ACCT-3 + ACCT-8c: hidden paused pane kept alive across SSH drop + late `MachineIdentity`
+/// arrival after reconnect reconciles both `account_holds` and `live.target`, rebinds a
+/// cached completed handoff, and cancels cleanly without stranding held bytes or leaving
+/// `suspended == true`.
+#[gpui::test]
+fn hidden_paused_pane_and_late_machine_identity_reconcile_after_reconnect(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("acct8c-hidden-late-identity"));
+    let (ours_a, _peer_a) = UnixStream::pair().unwrap();
+    let (ours_b, _peer_b) = UnixStream::pair().unwrap();
+    let host = HostId::Remote("studio".into());
+    let sid_rebind = SessionId(240);
+    let sid_cancel = SessionId(241);
+    let replacement = SessionId(242);
+    let id_a = krill_proto::ipc::MachineIdentity([7u8; 16]);
+
+    let make_target = |name: &str| {
+        HostTarget::remote_with_connector(
+            "studio",
+            state_path(name),
+            krill_app_core::hosts::RemoteConnector::new(
+                || Err(std::io::ErrorKind::ConnectionRefused.into()),
+                |_, _| {},
+            )
+            .with_lifetime(Arc::new(()), || true),
+        )
+    };
+
+    let (hidden_rebind_pane, hidden_cancel_pane, new_target) = view.update(cx, |s, cx| {
+        let pane_rebind = s.layout.focused().unwrap();
+        s.layout.split(Axis::Horizontal);
+        let pane_cancel = s.layout.focused().unwrap();
+
+        let old_target = make_target("acct8c-old");
+        let new_target = make_target("acct8c-new");
+
+        s.host_targets.insert(host.clone(), old_target.clone());
+        s.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_machine_identity_for_test(host.clone(), Some(id_a), cx);
+        });
+        for (pane, sid, sock) in [
+            (pane_rebind, sid_rebind, ours_a),
+            (pane_cancel, sid_cancel, ours_b),
+        ] {
+            s.layout.set_host(pane, host.clone());
+            s.layout.set_session(pane, sid);
+            s.attach_test(pane, sid, sock, cx);
+            s.live.get_mut(&pane).unwrap().target = Some(old_target.clone());
+        }
+
+        // Start failed handoffs with held bytes on both panes, then switch to Tab 1 so Tab 0 is hidden.
+        let mut failed = AccountsSnapshot::default();
+        failed.details.supported = true;
+        failed.details.handoffs.push(SessionHandoff {
+            from: sid_rebind,
+            to: None,
+            account_id: "next".into(),
+            error: Some("err".into()),
+        });
+        failed.details.handoffs.push(SessionHandoff {
+            from: sid_cancel,
+            to: None,
+            account_id: "next".into(),
+            error: Some("err".into()),
+        });
+        s.apply_accounts_snapshot_for_host(host.clone(), failed, cx);
+        s.live
+            .get_mut(&pane_rebind)
+            .unwrap()
+            .pane
+            .input(b"rebind\r", Now::get());
+        s.live
+            .get_mut(&pane_cancel)
+            .unwrap()
+            .pane
+            .input(b"cancel\r", Now::get());
+
+        // Hide Tab 0 behind Tab 1, then simulate SSH disconnect: `sync()` sets live.target = None, suspended = true.
+        s.layout.new_tab();
+        s.host_targets.remove(&host);
+        s.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_machine_identity_for_test(host.clone(), None, cx);
+        });
+        s.sync(cx);
+        assert!(s.live[&pane_rebind].target.is_none());
+        assert!(s.live[&pane_rebind].suspended);
+        assert!(s.live[&pane_cancel].target.is_none());
+        assert!(s.live[&pane_cancel].suspended);
+
+        // SSH reconnects with new_target; ListAccounts arrives BEFORE sidebar polls MachineIdentity!
+        s.host_targets.insert(host.clone(), new_target.clone());
+        let mut completed = AccountsSnapshot::default();
+        completed.details.supported = true;
+        completed.details.handoffs.push(SessionHandoff {
+            from: sid_rebind,
+            to: Some(replacement),
+            account_id: "next".into(),
+            error: None,
+        });
+        completed.details.handoffs.push(SessionHandoff {
+            from: sid_cancel,
+            to: None,
+            account_id: "next".into(),
+            error: Some("err".into()),
+        });
+        s.apply_accounts_snapshot_for_host(host.clone(), completed, cx);
+        assert_eq!(
+            s.layout.session(pane_rebind),
+            Some(sid_rebind),
+            "rebind waits while machine_identity is still unknown"
+        );
+        (pane_rebind, pane_cancel, new_target)
+    });
+
+    // Sidebar later delivers MachineIdentity -> cx.observe(&sidebar) reconciles holds + live.target
+    // and re-applies cached remote_accounts[&host], completing the deferred rebind automatically!
+    view.update(cx, |s, cx| {
+        s.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_machine_identity_for_test(host.clone(), Some(id_a), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    view.update(cx, |s, cx| {
+        assert_eq!(
+            s.layout.session(hidden_rebind_pane),
+            Some(replacement),
+            "late MachineIdentity arrival must reconcile hold and complete cached handoff rebind"
+        );
+        assert_eq!(
+            s.live[&hidden_cancel_pane].target.as_ref(),
+            Some(&new_target),
+            "hidden paused pane must adopt refreshed live.target once MachineIdentity matches"
+        );
+
+        // Cancelling the hidden detached paused pane must resume it, clear account_holds,
+        // and respawn with live.target = Some(new_target) and live.suspended = false.
+        let cancel = Cancel {
+            hold: s.account_holds[&(host.clone(), sid_cancel)].clone(),
+            target: new_target.clone(),
+            epoch: s.account_epochs[&host],
+        };
+        let mut clean = AccountsSnapshot::default();
+        clean.details.supported = true;
+        s.finish_account_cancel(&cancel, clean, cx);
+        assert!(!s.live[&hidden_cancel_pane].pane.account_switching());
+        assert!(!s.account_holds.contains_key(&(host, sid_cancel)));
+        assert_eq!(
+            s.live[&hidden_cancel_pane].target.as_ref(),
+            Some(&new_target)
+        );
+        assert!(
+            !s.live[&hidden_cancel_pane].suspended,
+            "detached respawn after cancel must clear suspended so sync() does not immediately cut it"
+        );
+    });
+}

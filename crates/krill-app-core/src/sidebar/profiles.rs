@@ -35,6 +35,9 @@ struct HostProfiles {
     seen: Option<BTreeSet<SessionId>>,
     /// Rows that appeared while one did. The next account snapshot may name them replacements.
     held: BTreeSet<SessionId>,
+    /// Failed handoffs `(account_id, error)` explicitly dismissed locally when an older daemon
+    /// rejected `CancelAccountSwitch` and no input bytes were held (`ACCT-3`).
+    dismissed_failed: BTreeMap<SessionId, (String, String)>,
 }
 
 struct SpinnerGrace {
@@ -63,6 +66,17 @@ impl HostProfiles {
         self.pending.contains(&session)
             || self.accounts.details.handoffs.iter().any(|handoff| {
                 handoff.from == session && handoff.to.is_none() && handoff.error.is_none()
+            })
+    }
+
+    fn is_failed_dismissed(&self, handoff: &usage::SessionHandoff) -> bool {
+        handoff.to.is_none()
+            && handoff.error.as_deref().is_some_and(|err| {
+                self.dismissed_failed.get(&handoff.from).is_some_and(
+                    |(account_id, dismissed_err)| {
+                        account_id == &handoff.account_id && dismissed_err == err
+                    },
+                )
             })
     }
 
@@ -344,6 +358,16 @@ impl Sidebar {
             }
             changed = true;
         }
+        if accounts.details.supported {
+            state.dismissed_failed.retain(|sid, (account_id, err)| {
+                accounts.details.handoffs.iter().any(|h| {
+                    h.from == *sid
+                        && h.to.is_none()
+                        && h.account_id == *account_id
+                        && h.error.as_deref() == Some(err.as_str())
+                })
+            });
+        }
         let updated = state.accounts != accounts;
         state.accounts = accounts;
         self.reconcile_spinner_grace(host, cx);
@@ -355,16 +379,61 @@ impl Sidebar {
     }
 
     pub fn session_account_error(&self, host: &HostId, session: SessionId) -> Option<&str> {
-        self.profiles
-            .hosts
-            .get(host)?
+        let state = self.profiles.hosts.get(host)?;
+        state
             .accounts
             .details
             .handoffs
             .iter()
-            .find(|handoff| handoff.from == session && handoff.to.is_none())?
+            .find(|handoff| {
+                handoff.from == session
+                    && handoff.to.is_none()
+                    && !state.is_failed_dismissed(handoff)
+            })?
             .error
             .as_deref()
+    }
+
+    /// Raw `(account_id, error)` for a non-dismissed failed handoff on `(host, session)`.
+    pub fn session_account_failed_raw(
+        &self,
+        host: &HostId,
+        session: SessionId,
+    ) -> Option<(String, String)> {
+        let state = self.profiles.hosts.get(host)?;
+        let handoff = state.accounts.details.handoffs.iter().find(|handoff| {
+            handoff.from == session
+                && handoff.to.is_none()
+                && handoff.error.is_some()
+                && !state.is_failed_dismissed(handoff)
+        })?;
+        Some((handoff.account_id.clone(), handoff.error.clone()?))
+    }
+
+    /// Locally dismiss a specific failed handoff `(account_id, error)` when an older daemon
+    /// rejects `CancelAccountSwitch` and no input bytes are held (`ACCT-3`).
+    pub fn dismiss_failed_session_account_switch(
+        &mut self,
+        host: &HostId,
+        session: SessionId,
+        account_id: String,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.profiles.hosts.entry(host.clone()).or_default();
+        state.dismissed_failed.insert(session, (account_id, error));
+        cx.notify();
+    }
+
+    pub fn is_failed_session_account_dismissed(
+        &self,
+        host: &HostId,
+        handoff: &usage::SessionHandoff,
+    ) -> bool {
+        self.profiles
+            .hosts
+            .get(host)
+            .is_some_and(|state| state.is_failed_dismissed(handoff))
     }
 
     /// Friendly target label and error text for a failed handoff on `(host, session)`.
@@ -375,7 +444,10 @@ impl Sidebar {
     ) -> Option<(String, String)> {
         let state = self.profiles.hosts.get(host)?;
         let handoff = state.accounts.details.handoffs.iter().find(|handoff| {
-            handoff.from == session && handoff.to.is_none() && handoff.error.is_some()
+            handoff.from == session
+                && handoff.to.is_none()
+                && handoff.error.is_some()
+                && !state.is_failed_dismissed(handoff)
         })?;
         let error = handoff.error.as_deref()?.to_owned();
         let display = state
@@ -509,6 +581,7 @@ impl Sidebar {
         }
         state.pending.insert(session);
         state.pending_targets.insert(session, account_id);
+        state.dismissed_failed.remove(&session);
         self.start_spinner_grace(host, session, cx);
         cx.notify();
     }
@@ -750,6 +823,7 @@ impl Sidebar {
         state
             .pending_targets
             .insert(target.session, target.account_id.clone());
+        state.dismissed_failed.remove(&target.session);
         self.start_spinner_grace(target.host.clone(), target.session, cx);
         cx.emit(target);
         cx.notify();
@@ -811,11 +885,13 @@ impl Sidebar {
         let had_transient = !state.pending.is_empty()
             || !state.pending_targets.is_empty()
             || !state.spinner_grace.is_empty()
+            || !state.dismissed_failed.is_empty()
             || had_rows
             || state.seen.is_some();
         state.pending.clear();
         state.pending_targets.clear();
         state.spinner_grace.clear();
+        state.dismissed_failed.clear();
         state.fallback.clear();
         state.held.clear();
         state.seen = None;

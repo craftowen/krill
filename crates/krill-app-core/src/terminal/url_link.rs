@@ -50,7 +50,13 @@ fn parse(
     let link = path_link::url_at(&cells, hit?)?;
     let link_start = usize::from(link.column);
     let link_end = link_start.checked_add(usize::from(link.cols))?;
-    if (clipped_top && link_start == 0) || (clipped_bottom && link_end >= cells.len()) {
+    let touches_top = clipped_top && link_start == 0;
+    let touches_bottom = clipped_bottom
+        && (link_end >= cells.len()
+            || cells
+                .get(link_end..)
+                .is_some_and(|tail| tail.iter().all(|c| !c.ch.is_whitespace() && c.ch != '\0')));
+    if touches_top || touches_bottom {
         return None;
     }
     let part = parts.iter().find(|p| p.line == usize::from(line))?;
@@ -205,10 +211,11 @@ pub(super) fn at(screen: &Screen, line: u16, column: u16) -> Option<(Highlight, 
         );
     }
     for first in (hit.saturating_sub(MAX_ROWS - 1)..=hit).rev() {
-        if let Some(parts) = hard_parts(screen, first, hit)
-            && let Some(link) = parse(&parts, line, column, false, false)
-        {
-            return Some(link);
+        if let Some(parts) = hard_parts(screen, first, hit) {
+            let clipped_bottom = parts.last().is_some_and(|p| wraps(screen, p.line));
+            if let Some(link) = parse(&parts, line, column, false, clipped_bottom) {
+                return Some(link);
+            }
         }
         if first < hit
             && screen

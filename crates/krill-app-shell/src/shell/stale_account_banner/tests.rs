@@ -454,6 +454,55 @@ fn switching_and_failed_banners_cancel_switch_and_unblock_input(cx: &mut TestApp
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(failed_sel).is_none(),
+        "local Cancel fallback must dismiss account-switch-failed-banner immediately"
+    );
+    view.read_with(cx, |s, cx| {
+        assert!(
+            s.sidebar
+                .read(cx)
+                .session_account_error(&studio(), SESSION)
+                .is_none(),
+            "sidebar failed error state must clear on local Cancel dismissal"
+        );
+    });
+    // Re-applying the exact same failed snapshot from a background poll must NOT re-lock input or re-show banner.
+    let mut same_failed = accounts("new");
+    same_failed.details.supported = true;
+    same_failed.details.handoffs.push(SessionHandoff {
+        from: SESSION,
+        to: None,
+        account_id: "new".into(),
+        error: Some("handoff failed".into()),
+    });
+    apply(&view, cx, studio(), same_failed);
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.live[&pane].pane.account_switching(),
+            "re-polling the same locally dismissed failed handoff must not re-lock input"
+        );
+    });
+    assert!(
+        cx.debug_bounds(failed_sel).is_none(),
+        "re-polling the same locally dismissed failed handoff must not re-show banner"
+    );
+
+    // A genuinely new/different failed handoff error must surface again.
+    let mut newer_failed = accounts("new");
+    newer_failed.details.supported = true;
+    newer_failed.details.handoffs.push(SessionHandoff {
+        from: SESSION,
+        to: None,
+        account_id: "new".into(),
+        error: Some("new failure reason".into()),
+    });
+    apply(&view, cx, studio(), newer_failed);
+    assert!(
+        cx.debug_bounds(failed_sel).is_some(),
+        "a distinct failure must supersede the previous local dismissal"
+    );
 
     server.join().unwrap();
     assert_eq!(

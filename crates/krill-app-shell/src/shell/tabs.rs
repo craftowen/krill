@@ -1459,7 +1459,8 @@ impl Shell {
     }
 
     /// 닫힌 칸을 가리키는 탭 메뉴·닫기 확인·인라인 이름 변경을 비운다(`TERM-UI-4`).
-    pub(super) fn forget_closed_tab_targets(&mut self) {
+    pub(super) fn forget_closed_tab_targets(&mut self, cx: &App) {
+        let visible_tabs = self.workspace_tabs(cx);
         let layout = &self.layout;
         self.confirm_close_tab = self.confirm_close_tab.filter(|p| layout.pane_exists(*p));
         self.tab_context_menu = self
@@ -1470,11 +1471,12 @@ impl Shell {
             layout.pane_exists(*p)
         });
         let mut cleared_rename = false;
-        if self
-            .tab_rename
-            .as_ref()
-            .is_some_and(|r| !layout.pane_exists(r.pane))
-        {
+        if self.tab_rename.as_ref().is_some_and(|r| {
+            !layout.pane_exists(r.pane)
+                || layout
+                    .tab_of_pane(r.pane)
+                    .is_none_or(|index| !visible_tabs.contains(&index))
+        }) {
             self.tab_rename = None;
             cleared_rename = true;
         }

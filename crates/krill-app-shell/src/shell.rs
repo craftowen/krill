@@ -1191,6 +1191,26 @@ impl Shell {
                 this.bot_ui.last_observed_remotes = connected_remotes;
                 this.refresh_bots_badge(cx);
             }
+            let remote_hold_hosts: Vec<krill_app_core::hosts::HostId> = this
+                .account_holds
+                .keys()
+                .filter(|(h, _)| h.is_remote())
+                .map(|(h, _)| h.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut reconciled_any = false;
+            for host in remote_hold_hosts {
+                if this.reconcile_account_hold_targets_for_host(&host, cx) {
+                    reconciled_any = true;
+                    if let Some(cached) = this.remote_accounts.get(&host).cloned() {
+                        this.apply_accounts_snapshot_for_host(host, (*cached).clone(), cx);
+                    }
+                }
+            }
+            if reconciled_any {
+                this.recover_account_input(cx);
+            }
             this.reconcile_workspace_sessions(cx);
             this.sync_chat_interrupt_latches(cx);
             this.sync_diff_workspace(cx);
@@ -1831,7 +1851,7 @@ impl Shell {
                             let edited = std::mem::replace(&mut this.layout, layout);
                             this.layout
                                 .absorb_startup_edits(&baseline, &edited, &retained_panes);
-                            this.forget_closed_tab_targets();
+                            this.forget_closed_tab_targets(cx);
                             if this
                                 .tab_rename
                                 .as_ref()
@@ -3024,9 +3044,12 @@ impl Shell {
                 match e {
                     krill_app_core::search::Event::Query(q) => {
                         let options = bar.read(cx).options();
-                        if let Some(l) = this.focused_live() {
+                        if let Some(pane) = this.layout.focused()
+                            && let Some(l) = this.live.get_mut(&pane)
+                        {
                             if q.is_empty() {
                                 l.pane.clear_search();
+                                this.notify_pane(pane, cx);
                             } else {
                                 l.pane.search_with_options(
                                     q,
@@ -4107,6 +4130,7 @@ impl Shell {
             for old in self.restore_on_reconnect.drain() {
                 self.restore_attempted.remove(&old);
             }
+            self.workspace_closing.retain(|(host, _)| !host.is_local());
         }
         self.link = link;
         if let Some(settings) = self.settings() {
@@ -4722,7 +4746,13 @@ impl Shell {
         self.observe_external_switches(&host, &snap, cx);
         if snap.details.supported {
             for handoff in &snap.details.handoffs {
-                if handoff.to.is_none() {
+                if handoff.to.is_none()
+                    && !(handoff.error.is_some()
+                        && self
+                            .sidebar
+                            .read(cx)
+                            .is_failed_session_account_dismissed(&host, handoff))
+                {
                     self.observe_account_hold(&host, handoff, cx);
                 }
             }
@@ -4744,7 +4774,15 @@ impl Shell {
             match handoff {
                 Some(h) if h.to.is_none() && h.error.is_none() => {} // sync_queued_account_input
                 Some(h) if h.to.is_some() => {} // moved below, retaining unsent input
-                Some(_) => {
+                Some(h) => {
+                    if !live.pane.holds_account_input()
+                        && self
+                            .sidebar
+                            .read(cx)
+                            .is_failed_session_account_dismissed(&host, h)
+                    {
+                        continue;
+                    }
                     // A pane that kept its picture for the replacement learns the original's fate again.
                     if live.pane.awaiting_account_replacement() && !live.pane.is_linked() {
                         failed_detached.push(*pane);
@@ -4783,9 +4821,12 @@ impl Shell {
         }
         for pane in failed_detached {
             if let Some(target) = self.target_for_pane(pane) {
-                let task = Self::spawn_pane(pane, target, None, cx);
+                let task = Self::spawn_pane(pane, target.clone(), None, cx);
                 if let Some(live) = self.live.get_mut(&pane) {
                     live.task = task;
+                    live.target = Some(target);
+                    live.suspended = false;
+                    live.error = None;
                 }
             }
         }
@@ -5382,7 +5423,7 @@ impl Shell {
         }
         let visible = self.layout.visible();
         self.restore_hidden_sessions(&visible, cx);
-        self.forget_closed_tab_targets();
+        self.forget_closed_tab_targets(cx);
         self.prune_chat_sessions();
         let layout = &self.layout;
         let paste_queue = &self.paste_queue;
@@ -6273,6 +6314,9 @@ impl Shell {
         self.flush_clipboard_pastes(cx);
         self.rebind_account_input_target(pane, cx);
         self.recover_account_input(cx);
+        if self.layout.focused() == Some(pane) {
+            self.sync_search_bar_to_focused(cx);
+        }
         self.notify_pane(pane, cx);
         cx.notify();
         Next::Read(linked.reader)
@@ -7347,7 +7391,7 @@ impl Shell {
             krill_app_core::onboarding::dismiss_welcome(cx);
         }
         self.forget_closed_file_tabs();
-        self.forget_closed_tab_targets();
+        self.forget_closed_tab_targets(cx);
         self.cancel_closed_pastes(cx);
         if policy == close::Policy::Terminate {
             for index in 0..before.tabs().len() {

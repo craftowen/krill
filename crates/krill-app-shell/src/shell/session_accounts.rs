@@ -188,9 +188,12 @@ impl Shell {
                             }
                             for pane in detached {
                                 if let Some(target) = s.target_for_pane(pane) {
-                                    let task = Self::spawn_pane(pane, target, None, cx);
+                                    let task = Self::spawn_pane(pane, target.clone(), None, cx);
                                     if let Some(live) = s.live.get_mut(&pane) {
                                         live.task = task;
+                                        live.target = Some(target);
+                                        live.suspended = false;
+                                        live.error = None;
                                     }
                                 }
                             }
@@ -225,18 +228,35 @@ impl Shell {
                                 }
                             }
                         }
-                        if !any_still_held
-                            && s.account_holds
+                        if !any_still_held {
+                            let failed_info = s
+                                .account_holds
                                 .get(&(host.clone(), session))
-                                .is_some_and(|h| h.error.is_some())
-                        {
-                            s.account_holds.remove(&(host.clone(), session));
+                                .and_then(|h| {
+                                    h.error.as_ref().map(|err| (h.account.clone(), err.clone()))
+                                })
+                                .or_else(|| {
+                                    s.sidebar
+                                        .read(cx)
+                                        .session_account_failed_raw(&host, session)
+                                });
+                            if let Some((account_id, failed_err)) = failed_info {
+                                s.account_holds.remove(&(host.clone(), session));
+                                s.sidebar.update(cx, |sidebar, cx| {
+                                    sidebar.dismiss_failed_session_account_switch(
+                                        &host, session, account_id, failed_err, cx,
+                                    );
+                                });
+                            }
                         }
                         for pane in detached {
                             if let Some(target) = s.target_for_pane(pane) {
-                                let task = Self::spawn_pane(pane, target, None, cx);
+                                let task = Self::spawn_pane(pane, target.clone(), None, cx);
                                 if let Some(live) = s.live.get_mut(&pane) {
                                     live.task = task;
+                                    live.target = Some(target);
+                                    live.suspended = false;
+                                    live.error = None;
                                 }
                             }
                         }

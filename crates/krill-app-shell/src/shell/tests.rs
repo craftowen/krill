@@ -16747,6 +16747,46 @@ fn search_dismiss_clears_all_panes_and_focus_or_clear_pane_syncs_find_bar(cx: &m
             "dismissing search must clear search state across all panes"
         );
     });
+
+    // Opening Artifacts modal while search is active on a non-focused pane must clear ALL panes too.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.live
+                .get_mut(&pane_b)
+                .unwrap()
+                .pane
+                .search("needle", Direction::Next);
+            let res = SearchResult {
+                req: 2,
+                snapshot: Snapshot::default(),
+                total: 2,
+                hit: Some(Hit {
+                    index: 0,
+                    source: SearchSource::Hot,
+                    row: 0,
+                    total_rows: 1,
+                    column: 0,
+                    cols: 6,
+                    cells: row_cells("needle match here"),
+                }),
+                wrapped: false,
+                stale: false,
+                incomplete: false,
+                approximate: false,
+            };
+            let frame = res.encode().unwrap();
+            let (rk, rb) = ipc::read_frame(&mut &frame[..]).unwrap().unwrap();
+            s.on_frame(pane_b, rk, &rb, cx);
+            s.toggle_search(window, cx);
+            assert!(s.live[&pane_b].pane.search_result().is_some());
+            s.open_artifacts(Some(window), cx);
+            assert!(s.search.is_none());
+            assert!(
+                s.live[&pane_b].pane.search_result().is_none(),
+                "open_artifacts must clear search state across non-focused split panes too"
+            );
+        });
+    });
 }
 
 /// TERM-UI-9: `workspace_closing` must not leak when closing one of two panes sharing a
@@ -16797,5 +16837,18 @@ fn workspace_closing_does_not_leak_for_shared_session_and_guards_offline_host(
             "disconnected remote close retains workspace_closing until host reconnects or user reopens"
         );
         assert!(s.notice.is_some());
+
+        // 3. Closing a local pane while Link::Down guards against stale snapshots, and local
+        //    daemon reconnect (`set_link(Link::Up)`) prunes `HostId::Local` from workspace_closing.
+        let local_sid = SessionId(808);
+        s.link = Link::Down;
+        s.workspace_closing
+            .insert((krill_app_core::hosts::HostId::Local, local_sid));
+        s.set_link(Link::Up, cx);
+        assert!(
+            !s.workspace_closing
+                .contains(&(krill_app_core::hosts::HostId::Local, local_sid)),
+            "local daemon reconnect must prune HostId::Local from workspace_closing"
+        );
     });
 }

@@ -120,14 +120,18 @@ impl Shell {
     }
 
     /// After an SSH tunnel reconnect on the same remote daemon (`HostId` + `MachineIdentity`),
-    /// adopt the refreshed `HostTarget` on matching holds so completed handoffs still rebind
-    /// and recovery/cancel RPCs keep working (`ACCT-8c`).
-    pub(super) fn reconcile_account_hold_targets_for_host(&mut self, host: &HostId, cx: &App) {
+    /// adopt the refreshed `HostTarget` on matching holds and paused panes so completed handoffs
+    /// still rebind and recovery/cancel RPCs keep working (`ACCT-8c`).
+    pub(super) fn reconcile_account_hold_targets_for_host(
+        &mut self,
+        host: &HostId,
+        cx: &App,
+    ) -> bool {
         if !host.is_remote() {
-            return;
+            return false;
         }
         let Some(target) = self.target_for_host(host).filter(HostTarget::is_current) else {
-            return;
+            return false;
         };
         let Some(current_identity) = self
             .sidebar
@@ -136,29 +140,49 @@ impl Shell {
             .get(host)
             .copied()
         else {
-            return;
+            return false;
         };
-        let keys: Vec<(HostId, SessionId)> = self
-            .account_holds
-            .iter()
-            .filter(|(key, hold)| {
-                &key.0 == host
-                    && hold.target.as_ref() != Some(&target)
-                    && same_account_hold_authority(host, hold, &target, Some(current_identity))
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        if keys.is_empty() {
-            return;
-        }
-        for key in keys {
-            if let Some(hold) = self.account_holds.get_mut(&key) {
-                hold.target = Some(target.clone());
-                self.account_hold_serial = self.account_hold_serial.wrapping_add(1);
-                hold.serial = self.account_hold_serial;
+        let mut adopted_holds = Vec::new();
+        let mut authorized_sessions = std::collections::HashSet::new();
+        for (key, hold) in &self.account_holds {
+            if &key.0 == host
+                && same_account_hold_authority(host, hold, &target, Some(current_identity))
+            {
+                authorized_sessions.insert(key.1);
+                if hold.target.as_ref() != Some(&target) {
+                    adopted_holds.push(key.clone());
+                }
             }
         }
-        self.invalidate_account_cancel(host);
+        let mut changed = false;
+        if !adopted_holds.is_empty() {
+            for key in adopted_holds {
+                if let Some(hold) = self.account_holds.get_mut(&key) {
+                    hold.target = Some(target.clone());
+                    self.account_hold_serial = self.account_hold_serial.wrapping_add(1);
+                    hold.serial = self.account_hold_serial;
+                }
+            }
+            self.invalidate_account_cancel(host);
+            changed = true;
+        }
+        if !authorized_sessions.is_empty() {
+            for (pane, live) in &mut self.live {
+                if self.layout.host(*pane) == host
+                    && self
+                        .layout
+                        .session(*pane)
+                        .is_some_and(|sid| authorized_sessions.contains(&sid))
+                    && !live.pane.is_closed()
+                    && live.pane.account_switching()
+                    && live.target.as_ref() != Some(&target)
+                {
+                    live.target = Some(target.clone());
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     pub(super) fn can_recover_account_input(&self, hold: &Hold, cx: &App) -> bool {
@@ -558,18 +582,41 @@ impl Shell {
             return;
         }
         let mut notices = Vec::new();
+        let mut detached = Vec::new();
+        let mut any_still_held = false;
         for (pane, live) in &mut self.live {
             if self.layout.host(*pane) == &cancel.hold.host
                 && self.layout.session(*pane) == Some(cancel.hold.session)
-                && live.pane.session() == Some(cancel.hold.session)
-                && live.target.as_ref() == Some(&cancel.target)
                 && !live.pane.is_closed()
             {
-                notices.extend(live.pane.resume_account_input(false, Now::get()));
+                if live.pane.session() == Some(cancel.hold.session)
+                    && live.target.as_ref() == Some(&cancel.target)
+                {
+                    let was_detached = !live.pane.is_linked();
+                    notices.extend(live.pane.resume_account_input(false, Now::get()));
+                    if was_detached {
+                        detached.push(*pane);
+                    }
+                } else if live.pane.holds_account_input() {
+                    any_still_held = true;
+                }
             }
         }
-        self.account_holds
-            .remove(&(cancel.hold.host.clone(), cancel.hold.session));
+        if !any_still_held {
+            self.account_holds
+                .remove(&(cancel.hold.host.clone(), cancel.hold.session));
+        }
+        for pane in detached {
+            if let Some(target) = self.target_for_pane(pane) {
+                let task = Self::spawn_pane(pane, target.clone(), None, cx);
+                if let Some(live) = self.live.get_mut(&pane) {
+                    live.task = task;
+                    live.target = Some(target);
+                    live.suspended = false;
+                    live.error = None;
+                }
+            }
+        }
         self.notice = None;
         for notice in &notices {
             self.show(Some(notice), cx);
