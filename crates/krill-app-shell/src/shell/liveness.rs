@@ -139,7 +139,8 @@ impl Shell {
             .notified
             .retain(|host| unhealthy_hosts.contains(host));
         for (host, notices) in notices {
-            if monitor.should_notify(&host) {
+            let first_for_host = monitor.should_notify(&host);
+            if first_for_host || !notices.is_empty() {
                 let notice = if notices.is_empty() {
                     text::HOST_SESSIONS_RECONNECTING.format(&[("host", &host.to_string())])
                 } else {

@@ -74,9 +74,11 @@ impl Cache {
                     .all(|i| self.rows.contains_key(&i)))
     }
     pub(super) fn can_compose_at(&self, wanted: usize) -> bool {
+        self.can_compose_with(wanted, self.lines)
+    }
+    pub(super) fn can_compose_with(&self, wanted: usize, lines: usize) -> bool {
         let wanted = self.complete.map_or(wanted, |total| wanted.min(total));
-        self.lines > 0
-            && (wanted.saturating_sub(self.lines)..wanted).all(|i| self.rows.contains_key(&i))
+        lines > 0 && (wanted.saturating_sub(lines)..wanted).all(|i| self.rows.contains_key(&i))
     }
     pub(super) fn row(&self, index: usize) -> Option<&Vec<Cell>> {
         self.rows.get(&index)
@@ -84,6 +86,15 @@ impl Cache {
     pub(super) fn expire(&mut self) {
         self.stop(HistoryViewStatus::Invalidated);
         self.pending = None;
+    }
+    /// Freeze the cache when its session closes so no more fetches run, without emitting an error notice.
+    pub(super) fn close(&mut self) {
+        self.stopped = true;
+        self.pending = None;
+    }
+    pub(super) fn reset_shown(&mut self) {
+        self.wanted = 0;
+        self.shown = 0;
     }
     fn stop(&mut self, status: HistoryViewStatus) {
         use crate::i18n::catalog::link as text;

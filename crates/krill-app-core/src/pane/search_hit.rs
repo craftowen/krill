@@ -62,12 +62,16 @@ fn locate(screen: &Screen, hit: &Hit) -> Option<u16> {
         return u16::try_from(line).ok();
     }
     // On row movement, require the whole textual row, not just another occurrence
-    // of the query at the same column in an unrelated output line.
-    screen.rows.iter().enumerate().find_map(|(line, row)| {
-        (matches(row) && same_text(trim(row), trim(&hit.cells)))
-            .then(|| u16::try_from(line).ok())
-            .flatten()
-    })
+    // of the query at the same column in an unrelated output line. Prefer the row
+    // nearest to `hit.row` (breaking ties upward, the normal scroll direction).
+    let target = usize::try_from(hit.row).unwrap_or(usize::MAX);
+    screen
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| matches(row) && same_text(trim(row), trim(&hit.cells)))
+        .min_by_key(|&(line, _)| (line.abs_diff(target), line > target, line))
+        .and_then(|(line, _)| u16::try_from(line).ok())
 }
 
 fn trim(row: &[Cell]) -> &[Cell] {

@@ -133,23 +133,58 @@ impl Input {
         }
         let soft_first = first;
         let soft_last = last;
-        while first > 0 && (wraps(screen, first - 1) || hard_join(screen, first - 1)) {
-            first -= 1;
-            if last - first >= MAX_ROWS {
-                return None;
-            }
-        }
-        while wraps(screen, last) || hard_join(screen, last) {
-            last += 1;
-            screen.rows.get(last)?;
-            if last - first >= MAX_ROWS {
-                return None;
-            }
-        }
-        if last - first >= MAX_ROWS
-            || (last - first + 1).checked_mul(usize::from(screen.cols))? > MAX_CELLS
-        {
+        let cols = usize::from(screen.cols);
+        let fits = |f: usize, l: usize| -> bool {
+            let count = l - f + 1;
+            count <= MAX_ROWS && count.checked_mul(cols).is_some_and(|n| n <= MAX_CELLS)
+        };
+        if !fits(soft_first, soft_last) {
             return None;
+        }
+        // Optional hard-join expansion stops cleanly at the budget/viewport boundary
+        // instead of discarding valid links inside long indented blocks.
+        let mut can_up = true;
+        let mut can_down = true;
+        while can_up || can_down {
+            if can_up {
+                if first > 0 && hard_join(screen, first - 1) {
+                    let mut cand_first = first - 1;
+                    while cand_first > 0 && wraps(screen, cand_first - 1) {
+                        cand_first -= 1;
+                        if last - cand_first >= MAX_ROWS {
+                            break;
+                        }
+                    }
+                    let complete = cand_first == 0 || !wraps(screen, cand_first - 1);
+                    if complete && fits(cand_first, last) {
+                        first = cand_first;
+                    } else {
+                        can_up = false;
+                    }
+                } else {
+                    can_up = false;
+                }
+            }
+            if can_down {
+                if hard_join(screen, last) {
+                    let mut cand_last = last + 1;
+                    let mut complete = screen.rows.get(cand_last).is_some();
+                    while complete && wraps(screen, cand_last) {
+                        cand_last += 1;
+                        if screen.rows.get(cand_last).is_none() || cand_last - first >= MAX_ROWS {
+                            complete = false;
+                            break;
+                        }
+                    }
+                    if complete && fits(first, cand_last) {
+                        last = cand_last;
+                    } else {
+                        can_down = false;
+                    }
+                } else {
+                    can_down = false;
+                }
+            }
         }
         let rows = (first..=last)
             .map(|index| {
@@ -292,8 +327,7 @@ impl Input {
         ))
     }
 
-    /// 전체 경로를 해석하고 포인터 행의 범위로 투영한다. 백그라운드에서 호출한다.
-    pub fn resolve(&self, cache: &mut Cache, cwd: Option<&Path>) -> Option<PathLink> {
+    fn candidate_groups(&self) -> Vec<(usize, usize)> {
         let mut groups = Vec::new();
         for first in 0..=self.soft_first {
             if first > 0 && self.wrapped(first - 1) {
@@ -303,13 +337,24 @@ impl Input {
                 if self.wrapped(last) {
                     continue;
                 }
-                groups.push((first, last));
+                if (first, last) != (self.soft_first, self.soft_last) {
+                    groups.push((first, last));
+                }
             }
         }
-        groups.sort_by_key(|&(a, b)| std::cmp::Reverse(b - a));
-        groups.retain(|g| *g != (self.soft_first, self.soft_last));
+        // Keep the tightest surrounding multi-line spans within MAX_GROUPS (2..5-line
+        // wrapped paths instead of huge spans), then evaluate longest-first so a longer
+        // wrapped path still wins over a shorter fragment.
+        groups.sort_by_key(|&(a, b)| (b - a, a, b));
         groups.truncate(MAX_GROUPS - 1);
+        groups.sort_by_key(|&(a, b)| std::cmp::Reverse(b - a));
         groups.push((self.soft_first, self.soft_last));
+        groups
+    }
+
+    /// 전체 경로를 해석하고 포인터 행의 범위로 투영한다. 백그라운드에서 호출한다.
+    pub fn resolve(&self, cache: &mut Cache, cwd: Option<&Path>) -> Option<PathLink> {
+        let groups = self.candidate_groups();
         let variants: usize = groups
             .iter()
             .map(|&(a, b)| {
@@ -320,7 +365,7 @@ impl Input {
                 }
             })
             .sum();
-        let cap = MAX_CANDIDATES / variants;
+        let cap = (MAX_CANDIDATES / variants.max(1)).max(1);
         let mut budget = MAX_FILE_CHECKS;
         let mut best: Option<(usize, PathLink)> = None;
         for (first, last) in groups {
@@ -329,6 +374,7 @@ impl Input {
                 break;
             }
             let hard = (first..last).any(|i| !self.wrapped(i));
+            let group_cap = if hard { cap } else { MAX_CANDIDATES };
             let mut found = None;
             for spaces in [false, true].into_iter().take(if hard { 2 } else { 1 }) {
                 let Some(flat) = self.flat(first, last, spaces) else {
@@ -340,7 +386,7 @@ impl Input {
                     None
                 };
                 let link = cache
-                    .bounded(&flat.cells, flat.hit, cwd, cap, &mut budget, crossing)
+                    .bounded(&flat.cells, flat.hit, cwd, group_cap, &mut budget, crossing)
                     .filter(|link| {
                         crossing.is_none_or(|(first_end, last_start)| {
                             link.column < first_end
@@ -385,22 +431,7 @@ impl Input {
         target: &krill_hosts::HostTarget,
         cwd: Option<&Path>,
     ) -> Option<PathLink> {
-        let mut groups = Vec::new();
-        for first in 0..=self.soft_first {
-            if first > 0 && self.wrapped(first - 1) {
-                continue;
-            }
-            for last in self.soft_last..self.rows.len() {
-                if self.wrapped(last) {
-                    continue;
-                }
-                groups.push((first, last));
-            }
-        }
-        groups.sort_by_key(|&(a, b)| std::cmp::Reverse(b - a));
-        groups.retain(|g| *g != (self.soft_first, self.soft_last));
-        groups.truncate(MAX_GROUPS - 1);
-        groups.push((self.soft_first, self.soft_last));
+        let groups = self.candidate_groups();
         let variants: usize = groups
             .iter()
             .map(|&(a, b)| {
@@ -463,6 +494,7 @@ impl Input {
                 break;
             }
             let hard = (first..last).any(|i| !self.wrapped(i));
+            let group_cap = if hard { cap } else { MAX_CANDIDATES };
             let mut found = None;
             for spaces in [false, true].into_iter().take(if hard { 2 } else { 1 }) {
                 let Some(flat) = self.flat(first, last, spaces) else {
@@ -473,7 +505,7 @@ impl Input {
                 } else {
                     None
                 };
-                let cands = bounded_candidates(&flat.cells, flat.hit, cap, crossing);
+                let cands = bounded_candidates(&flat.cells, flat.hit, group_cap, crossing);
                 let link = lookup_remote(&cands, flat.hit, &resolved)
                     .filter(|link| {
                         crossing.is_none_or(|(first_end, last_start)| {

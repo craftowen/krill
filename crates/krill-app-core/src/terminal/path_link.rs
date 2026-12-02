@@ -1124,7 +1124,8 @@ fn resolve(path: &str, cwd: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> 
 #[derive(Debug, Default)]
 pub struct Cache {
     last: Option<Cached>,
-    remote_probes: std::collections::HashMap<(Option<PathBuf>, String), Option<PathBuf>>,
+    remote_probes:
+        std::collections::HashMap<(krill_hosts::HostId, Option<PathBuf>, String), Option<PathBuf>>,
 }
 
 #[derive(Debug)]
@@ -1163,17 +1164,7 @@ impl Cache {
         crossing: Option<(u16, u16)>,
     ) -> Option<PathLink> {
         let home = krill_proto::os::home_dir();
-        let mut candidates = candidates_at(row, column);
-        if let Some((first_end, last_start)) = crossing {
-            candidates.retain(|candidate| {
-                candidate
-                    .starts
-                    .first()
-                    .is_some_and(|&start| start < first_end)
-                    && candidate.end > last_start
-            });
-        }
-        candidates.truncate(cap);
+        let candidates = bounded_candidates(row, column, cap, crossing);
         self.lookup(candidates, column, cwd, home.as_deref(), budget)
     }
 
@@ -1254,13 +1245,16 @@ impl Cache {
         cwd: Option<&Path>,
         query_paths: &[PathBuf],
     ) -> std::collections::HashMap<String, PathBuf> {
+        let host_key = target.host().clone();
         let cwd_key = cwd.map(Path::to_owned);
         let mut missing = Vec::new();
         for raw in query_paths {
             if let Some(raw_str) = raw.to_str()
-                && !self
-                    .remote_probes
-                    .contains_key(&(cwd_key.clone(), raw_str.to_owned()))
+                && !self.remote_probes.contains_key(&(
+                    host_key.clone(),
+                    cwd_key.clone(),
+                    raw_str.to_owned(),
+                ))
             {
                 missing.push(raw.clone());
             }
@@ -1269,17 +1263,19 @@ impl Cache {
             let probed = crate::remote_fs::probe_paths(target, cwd, &missing);
             for (raw, found) in missing.into_iter().zip(probed) {
                 if let Some(raw_str) = raw.to_str() {
-                    self.remote_probes
-                        .insert((cwd_key.clone(), raw_str.to_owned()), found);
+                    self.remote_probes.insert(
+                        (host_key.clone(), cwd_key.clone(), raw_str.to_owned()),
+                        found,
+                    );
                 }
             }
         }
         let mut resolved = std::collections::HashMap::new();
         for raw in query_paths {
             if let Some(raw_str) = raw.to_str()
-                && let Some(Some(found_path)) = self
-                    .remote_probes
-                    .get(&(cwd_key.clone(), raw_str.to_owned()))
+                && let Some(Some(found_path)) =
+                    self.remote_probes
+                        .get(&(host_key.clone(), cwd_key.clone(), raw_str.to_owned()))
             {
                 resolved.insert(raw_str.to_owned(), found_path.clone());
             }
@@ -1304,7 +1300,30 @@ fn bounded_candidates(
                 && candidate.end > last_start
         });
     }
-    candidates.truncate(cap);
+    if cap == 0 {
+        candidates.clear();
+        return candidates;
+    }
+    if candidates.len() > cap {
+        // Keep the trailing punctuation-stripped single-token candidate (e.g. `src/main.rs.`)
+        // in the final slot so tight multi-group caps never evict compiler-style paths.
+        let chars = row_chars(row);
+        let fallback = candidate_at(&chars, column).filter(|cand| {
+            crossing.is_none_or(|(first_end, last_start)| {
+                cand.starts.first().is_some_and(|&start| start < first_end) && cand.end > last_start
+            })
+        });
+        if let Some(fallback) = fallback
+            && candidates
+                .get(..cap)
+                .is_none_or(|head| !head.contains(&fallback))
+        {
+            candidates.truncate(cap - 1);
+            candidates.push(fallback);
+        } else {
+            candidates.truncate(cap);
+        }
+    }
     candidates
 }
 
