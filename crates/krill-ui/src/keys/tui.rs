@@ -74,11 +74,11 @@ fn shortcut_bytes(ks: &Keystroke, modes: Modes) -> Option<&'static [u8]> {
             _ => None,
         };
     }
-    if modes.kitty == 0 && !m.control {
-        if m.shift && !m.alt && ks.key == "enter" {
+    if !m.control {
+        if modes.kitty & (1 | 8) == 0 && m.shift && !m.alt && ks.key == "enter" {
             return Some(b"\x1b\r");
         }
-        if m.alt && !m.shift {
+        if modes.kitty == 0 && m.alt && !m.shift {
             return match ks.key.as_str() {
                 "left" => Some(b"\x1bb"),
                 "right" => Some(b"\x1bf"),
@@ -108,7 +108,7 @@ pub fn key_with_policy_and_meta(
     option_as_meta: bool,
 ) -> Option<Vec<u8>> {
     if policy == krill_term::paste::InputPolicy::WindowsPi
-        && modes.kitty == 0
+        && modes.kitty & (1 | 8) == 0
         && ks.key == "enter"
         && ks.modifiers.shift
         && !ks.modifiers.control
@@ -258,16 +258,26 @@ pub fn key_with_meta(
         }
         return Some(legacy);
     }
+    // Kitty `REPORT_ALTERNATE_KEYS` (flag 4): `:shifted_key` must reflect Shift alone, never
+    // macOS Option-composed glyphs (e.g. Option+Shift+a -> `"Å"`), and ASCII letters under
+    // Ctrl/Alt+Shift (where GPUI omits or Option-modifies `key_char`) still report `A`..`Z`.
     let alternate = if flags & 4 != 0 && m.shift && printable {
-        ks.key_char
-            .as_deref()
-            .and_then(|t| {
+        let shifted = if !m.alt && !m.control {
+            ks.key_char.as_deref().and_then(|t| {
                 let mut c = t.chars();
                 let first = c.next()?;
-                (c.next().is_none() && u32::from(first) != code)
-                    .then(|| format!(":{}", u32::from(first)))
+                (c.next().is_none() && u32::from(first) != code).then_some(u32::from(first))
             })
-            .unwrap_or_default()
+        } else {
+            None
+        }
+        .or_else(|| {
+            u8::try_from(code)
+                .ok()
+                .filter(u8::is_ascii_lowercase)
+                .map(|b| u32::from(b.to_ascii_uppercase()))
+        });
+        shifted.map(|cp| format!(":{cp}")).unwrap_or_default()
     } else {
         String::new()
     };
@@ -702,6 +712,75 @@ mod tests {
                     Some(b"\x1b[108;3:3u".as_slice())
                 );
             }
+        }
+    }
+
+    #[test]
+    fn kitty_alternate_key_reports_shift_letter_without_option_glyph_and_partial_kitty_shift_enter()
+    {
+        // macOS Option+Shift+a sets `key_char = Some("Å")` (U+00C5 = 197), not `'A'` (65).
+        let mut alt_shift_a = Keystroke::parse("alt-shift-a").unwrap();
+        alt_shift_a.key_char = Some("Å".to_owned());
+        let mut alt_shift_7 = Keystroke::parse("alt-shift-7").unwrap();
+        alt_shift_7.key_char = Some("‡".to_owned());
+        let mut ctrl_shift_a = Keystroke::parse("ctrl-shift-a").unwrap();
+        ctrl_shift_a.key_char = None;
+
+        for kitty in [5, 7, 31] {
+            let modes = Modes { kitty, flags: 0 };
+            assert_eq!(
+                key_with_meta(&alt_shift_a, modes, Event::Press, true).as_deref(),
+                Some(b"\x1b[97:65;4u".as_slice()),
+                "Option+Shift+a must report shifted `'A'` (65), not Option glyph `'Å'` (197)"
+            );
+            assert_eq!(
+                key_with_meta(&alt_shift_7, modes, Event::Press, true).as_deref(),
+                Some(b"\x1b[55;4u".as_slice()),
+                "Option+Shift+7 must not report Option glyph `'‡'` as shifted key"
+            );
+            assert_eq!(
+                key_with_meta(&ctrl_shift_a, modes, Event::Press, true).as_deref(),
+                Some(b"\x1b[97:65;6u".as_slice()),
+                "Ctrl+Shift+a must report shifted `'A'` (65) even when GPUI omits key_char"
+            );
+        }
+
+        // Kitty modes without DISAMBIGUATE (1) or REPORT_ALL (8) must still treat Shift+Enter as newline, never `\r`.
+        let shift_enter = Keystroke::parse("shift-enter").unwrap();
+        for kitty in [2, 4, 6] {
+            let modes = Modes { kitty, flags: 0 };
+            assert_eq!(
+                key_with_policy(
+                    &shift_enter,
+                    modes,
+                    Event::Press,
+                    krill_term::paste::InputPolicy::ByteStream,
+                )
+                .as_deref(),
+                Some(b"\x1b\r".as_slice()),
+                "kitty={kitty} must not submit Shift+Enter as bare CR"
+            );
+            assert_eq!(
+                key_with_policy(
+                    &shift_enter,
+                    modes,
+                    Event::Release,
+                    krill_term::paste::InputPolicy::ByteStream,
+                ),
+                None,
+                "kitty={kitty} must not leak Shift+Enter release"
+            );
+            assert_eq!(
+                key_with_policy(
+                    &shift_enter,
+                    modes,
+                    Event::Press,
+                    krill_term::paste::InputPolicy::WindowsPi,
+                )
+                .as_deref(),
+                Some(b"\x1b[13;2u".as_slice()),
+                "WindowsPi with kitty={kitty} must keep CSI-u Shift+Enter"
+            );
         }
     }
 }

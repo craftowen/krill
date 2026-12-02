@@ -217,3 +217,68 @@ fn lost_writer_closes_only_its_stream_and_preserves_buffered_input(cx: &mut gpui
     });
     assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
 }
+
+#[gpui::test]
+fn uncertain_input_notice_is_not_suppressed_by_earlier_host_reconnect_latch(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = open(cx, state_path("liveness-uncertain-after-latch"));
+    let (pane_a, pane_b, _peer_a, mut peer_b) = cx.update(|_, cx| {
+        view.update(cx, |shell, cx| {
+            // Drive recovery deterministically without racing the 500ms background poller.
+            shell.pane_liveness = Some(Task::ready(()));
+            let pane_a = shell.layout.focused().unwrap();
+            let peer_a = attach(shell, pane_a, 95, cx);
+            shell.layout.split(Axis::Horizontal);
+            let pane_b = shell.layout.focused().unwrap();
+            let peer_b = attach(shell, pane_b, 96, cx);
+
+            // Pane A loses transport cleanly (no pending input) and latches HostId::Local.
+            shell.live.get_mut(&pane_a).unwrap().pane.unlink();
+            shell.recover_stalled_panes(Now::get(), cx);
+            let reconnect_notice = shell.notice.take();
+            assert!(
+                reconnect_notice.is_some(),
+                "first transport loss must show host reconnecting notice"
+            );
+            assert!(shell.live[&pane_a].sock.is_none());
+
+            // While pane A is still reconnecting (keeping HostId::Local latched), pane B stalls with unacked input.
+            let old = Now {
+                awake: Instant::now()
+                    .checked_sub(krill_proto::input::PROBE)
+                    .unwrap(),
+                ..Now::get()
+            };
+            assert!(
+                shell
+                    .live
+                    .get_mut(&pane_b)
+                    .unwrap()
+                    .pane
+                    .input(b"deploy\r", old)
+                    .is_none()
+            );
+            (pane_a, pane_b, peer_a, peer_b)
+        })
+    });
+    let (kind, body) = ipc::read_frame(&mut peer_b).unwrap().unwrap();
+    assert_eq!(Input::decode(kind, &body).unwrap().bytes, b"deploy\r");
+
+    cx.update(|_, cx| {
+        view.update(cx, |shell, cx| {
+            // Tick 1: pane B becomes Suspect.
+            shell.recover_stalled_panes(Now::get(), cx);
+            assert!(shell.live[&pane_b].sock.is_some());
+            assert!(shell.notice.is_none());
+            // Tick 2: pane B becomes Stalled with unacknowledged input; must disclose even though host is latched.
+            shell.recover_stalled_panes(Now::get(), cx);
+            assert!(shell.live[&pane_a].sock.is_none());
+            assert!(shell.live[&pane_b].sock.is_none());
+            assert!(
+                shell.notice.is_some(),
+                "uncertain input notice must not be suppressed by an earlier clean reconnect latch"
+            );
+        });
+    });
+}
