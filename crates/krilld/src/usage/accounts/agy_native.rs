@@ -34,7 +34,7 @@ use super::{AccountsFile, StoredAccount, identity_from_credentials, write_atomic
 pub(crate) use backend::{antigravity_token_file_path, is_antigravity_file_storage_host};
 pub(crate) use service::{
     AntigravityAccountService, AntigravityUsageReadFinish, migrate_legacy_agy_profiles_once,
-    prepare_antigravity_account_for_launch,
+    prepare_antigravity_account_for_handoff, prepare_antigravity_account_for_launch,
 };
 use store::AntigravityAccountStore as _;
 pub(crate) use store::{StoredAntigravityAccount, vault_path};
@@ -161,6 +161,42 @@ pub(crate) fn vault_has_account(home: &Path, state_dir: Option<&Path>, id: &str)
     store::EncryptedAntigravityAccountStore::new(path)
         .read()
         .is_ok_and(|v| v.accounts.iter().any(|a| a.id == id))
+}
+
+/// Fast `(id, label)` projection from the encrypted native Antigravity vault for `SessionAccounts`
+/// badge labels (never spawns OS keyring probes; caller caches by vault file metadata stamp).
+/// Returns `None` when the vault file exists but cannot be read/decrypted (e.g. transiently locked
+/// OS keychain) so callers avoid caching an empty fallback.
+pub(crate) fn vault_account_labels(
+    home: &Path,
+    state_dir: Option<&Path>,
+) -> Option<Vec<(String, String)>> {
+    let path = vault_path(home, state_dir);
+    if !path.is_file() {
+        return Some(Vec::new());
+    }
+    let vault = store::EncryptedAntigravityAccountStore::new(path)
+        .read()
+        .ok()?;
+    Some(
+        vault
+            .accounts
+            .into_iter()
+            .filter_map(|acc| {
+                let label = acc
+                    .email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)?;
+                Some((acc.id, label))
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn is_host_agy_dir(dir: &Path, host_agy: &Path) -> bool {
+    !dir.as_os_str().is_empty() && same_path(dir, host_agy)
 }
 
 pub(crate) fn evict_host_agy_caches(home: &Path) {

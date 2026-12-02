@@ -236,8 +236,10 @@ impl AccountsFileStamp {
 }
 
 struct CachedAccountLabels {
-    path: PathBuf,
-    stamp: AccountsFileStamp,
+    accounts_path: PathBuf,
+    accounts_stamp: Option<AccountsFileStamp>,
+    agy_vault_path: PathBuf,
+    agy_vault_stamp: Option<AccountsFileStamp>,
     labels: Arc<HashMap<String, String>>,
 }
 
@@ -283,6 +285,11 @@ pub struct Registry {
     account_recovered: std::sync::atomic::AtomicBool,
     account_processing: std::sync::atomic::AtomicBool,
     account_replacements: Mutex<std::collections::BTreeSet<SessionId>>,
+    /// Original sessions currently holding an active `Replacement` guard mid-handoff.
+    account_active_handoffs: Mutex<BTreeMap<SessionId, usize>>,
+    /// Serializes native Antigravity (`agy`) handoffs so parallel workers never race on the
+    /// single shared OS Keychain credential slot.
+    agy_handoff_lock: Mutex<()>,
     account_switch_opt_out: Mutex<std::collections::BTreeSet<SessionId>>,
     /// `SessionAccounts` 요청용 `accounts.toml` 스탬프 캐시.
     session_accounts_cache: Mutex<AccountsLabelCache>,
@@ -384,6 +391,8 @@ impl Registry {
             account_recovered: std::sync::atomic::AtomicBool::new(false),
             account_processing: std::sync::atomic::AtomicBool::new(false),
             account_replacements: Mutex::default(),
+            account_active_handoffs: Mutex::default(),
+            agy_handoff_lock: Mutex::new(()),
             account_switch_opt_out: Mutex::default(),
             session_accounts_cache: Mutex::default(),
             exit: OnceLock::new(),
@@ -815,7 +824,13 @@ impl Registry {
                 generation,
                 offset,
             }) => self.orchestration_page(&peer, generation, offset, ipc::FEATURES),
-            other => self.handle_as(&peer, "mobile-pwa", other, &mut HashMap::new()),
+            other => self.handle_as(
+                &peer,
+                Role::Interactive,
+                "mobile-pwa",
+                other,
+                &mut HashMap::new(),
+            ),
         };
         match reply {
             Reply::Orchestration(response) => {
@@ -1303,7 +1318,7 @@ impl Registry {
                         Reply::Failed(Failure::Denied)
                     }
                 }
-                Ok(req) => self.handle_as(&peer, &client.name, req, &mut clients),
+                Ok(req) => self.handle_as(&peer, role, &client.name, req, &mut clients),
                 Err(_) => Reply::Failed(Failure::BadRequest),
             };
             let reply = match reply {
@@ -1344,9 +1359,10 @@ impl Registry {
                             roles::Request::decode(roles::kind::ROLE, &b)?
                         {
                             role = next;
-                            for client in clients.values() {
-                                client.request(roles::Request::Set(role));
-                            }
+                            clients.retain(|_, client| {
+                                !client.is_closed()
+                                    && client.request(roles::Request::Set(role)) != Ack::Closed
+                            });
                             Ack::Applied
                         } else {
                             Ack::Invalid // 제어 연결은 대상 세션이 없어 Focus/Resize를 받지 않는다.
@@ -1367,12 +1383,13 @@ impl Registry {
         req: Request,
         clients: &mut HashMap<SessionId, attach::roles::Client>,
     ) -> Reply {
-        self.handle_as(peer, "", req, clients)
+        self.handle_as(peer, Role::Interactive, "", req, clients)
     }
 
     fn handle_as(
         &self,
         peer: &Peer,
+        role: Role,
         client_name: &str,
         req: Request,
         clients: &mut HashMap<SessionId, attach::roles::Client>,
@@ -1437,30 +1454,46 @@ impl Registry {
                 session,
                 cols,
                 rows,
-            } => self
-                .tap(peer, session)
-                .ok_or(Failure::NoSession)
-                .and_then(|tap| {
-                    if cols == 0 || rows == 0 || cols > screen::MAX_COLS || rows > screen::MAX_LINES
-                    {
-                        return Err(Failure::BadRequest);
-                    }
-                    let client = match clients.entry(session) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => e.insert(
-                            attach::roles::Client::new(tap, Role::Interactive)
-                                .map_err(|e| os(&e))?,
-                        ),
-                    };
-                    // 세션을 지정하는 CLI resize는 명시적 포커스도 겸한다.
-                    if client.request(roles::Request::Resize { cols, rows }) == Ack::Applied
-                        && client.request(roles::Request::Focus) == Ack::Applied
-                    {
-                        Ok(Reply::Resized)
-                    } else {
-                        Err(Failure::Os(libc::EIO))
-                    }
-                }),
+            } => {
+                clients.retain(|_, client| !client.is_closed());
+                self.tap(peer, session)
+                    .ok_or(Failure::NoSession)
+                    .and_then(|tap| {
+                        if cols == 0
+                            || rows == 0
+                            || cols > screen::MAX_COLS
+                            || rows > screen::MAX_LINES
+                        {
+                            return Err(Failure::BadRequest);
+                        }
+                        let client = match clients.entry(session) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(attach::roles::Client::new(tap, role).map_err(|e| os(&e))?)
+                            }
+                        };
+                        // 세션을 지정하는 CLI resize는 명시적 포커스도 겸한다.
+                        let resized = client.request(roles::Request::Resize { cols, rows });
+                        if resized == Ack::Closed {
+                            clients.remove(&session);
+                            return Err(Failure::Os(libc::EIO));
+                        }
+                        let focused = if resized == Ack::Applied {
+                            client.request(roles::Request::Focus)
+                        } else {
+                            resized
+                        };
+                        if focused == Ack::Closed {
+                            clients.remove(&session);
+                            return Err(Failure::Os(libc::EIO));
+                        }
+                        if resized == Ack::Applied && focused == Ack::Applied {
+                            Ok(Reply::Resized)
+                        } else {
+                            Err(Failure::Os(libc::EIO))
+                        }
+                    })
+            }
             Request::Cold { session } => self.cold(peer, session),
             Request::ClearScrollback { session } => self.clear_scrollback(peer, session),
             Request::Resume { session, create } => self.resume(peer, session, create),
@@ -2730,46 +2763,86 @@ impl Registry {
         )
     }
 
-    /// `accounts.toml`의 파일 메타데이터 스탬프가 같으면 디스크 읽기·TOML 파싱을 생략하고 캐시를 돌려준다.
+    /// `accounts.toml`과 네이티브 Antigravity vault의 파일 메타데이터 스탬프가 같으면
+    /// 디스크 읽기·복호화·TOML 파싱을 생략하고 캐시를 돌려준다.
     fn cached_account_labels(&self) -> Arc<HashMap<String, String>> {
-        use crate::usage::accounts::{config_path, default_home, load_file_result};
-        let home = default_home();
+        self.cached_account_labels_in(&crate::usage::accounts::default_home())
+    }
+
+    fn cached_account_labels_in(&self, home: &Path) -> Arc<HashMap<String, String>> {
+        use crate::usage::accounts::{agy_native, config_path, load_file_result};
         let state = self.state_dir();
-        let path = config_path(&home, state.as_deref());
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let accounts_path = config_path(home, state.as_deref());
+        let accounts_stamp = std::fs::metadata(&accounts_path)
+            .ok()
+            .map(|m| AccountsFileStamp::from_metadata(&m));
+        let agy_vault_path = agy_native::vault_path(home, state.as_deref());
+        let agy_vault_stamp = std::fs::metadata(&agy_vault_path)
+            .ok()
+            .map(|m| AccountsFileStamp::from_metadata(&m));
+        if accounts_stamp.is_none() && agy_vault_stamp.is_none() {
             lock(&self.session_accounts_cache).cached = None;
             return Arc::new(HashMap::new());
-        };
-        let stamp = AccountsFileStamp::from_metadata(&meta);
+        }
         {
             let guard = lock(&self.session_accounts_cache);
             if let Some(entry) = &guard.cached
-                && entry.path == path
-                && entry.stamp == stamp
+                && entry.accounts_path == accounts_path
+                && entry.accounts_stamp == accounts_stamp
+                && entry.agy_vault_path == agy_vault_path
+                && entry.agy_vault_stamp == agy_vault_stamp
             {
                 return Arc::clone(&entry.labels);
             }
         }
-        let Ok(file) = load_file_result(&home, state.as_deref()) else {
-            lock(&self.session_accounts_cache).cached = None;
-            return Arc::new(HashMap::new());
-        };
-        let mut map = HashMap::with_capacity(file.accounts.len());
-        for account in file.accounts {
-            map.entry(account.id).or_insert(account.label);
+        let mut map = HashMap::new();
+        let mut complete = true;
+        if accounts_stamp.is_some() {
+            match load_file_result(home, state.as_deref()) {
+                Ok(file) => {
+                    map.reserve(file.accounts.len());
+                    for account in file.accounts {
+                        map.entry(account.id).or_insert(account.label);
+                    }
+                }
+                Err(_) => {
+                    complete = false;
+                }
+            }
+        }
+        if agy_vault_stamp.is_some() {
+            if let Some(entries) = agy_native::vault_account_labels(home, state.as_deref()) {
+                for (id, label) in entries {
+                    map.entry(id)
+                        .and_modify(|existing| {
+                            if existing.trim().is_empty() {
+                                existing.clone_from(&label);
+                            }
+                        })
+                        .or_insert(label);
+                }
+            } else {
+                complete = false;
+            }
         }
         let labels = Arc::new(map);
         {
             let mut guard = lock(&self.session_accounts_cache);
-            #[cfg(all(test, unix))]
-            {
-                guard.loads = guard.loads.saturating_add(1);
+            if complete {
+                #[cfg(all(test, unix))]
+                {
+                    guard.loads = guard.loads.saturating_add(1);
+                }
+                guard.cached = Some(CachedAccountLabels {
+                    accounts_path,
+                    accounts_stamp,
+                    agy_vault_path,
+                    agy_vault_stamp,
+                    labels: Arc::clone(&labels),
+                });
+            } else {
+                guard.cached = None;
             }
-            guard.cached = Some(CachedAccountLabels {
-                path,
-                stamp,
-                labels: Arc::clone(&labels),
-            });
         }
         labels
     }
@@ -3455,6 +3528,7 @@ impl Registry {
         self.status.exited(id);
         drop(commit);
         if !closing {
+            self.prune_ended_pending_account_handoff(id);
             // DAEMON-7: Non-closing exit (process crashed or exited naturally) must still
             // finalize/fail any in-flight bot turn so group/connector/cron state never hangs.
             if let Some(bots) = self.bots_if_configured() {

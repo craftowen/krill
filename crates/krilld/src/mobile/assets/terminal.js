@@ -1195,7 +1195,7 @@ globalThis.MkTerminalCodec = (() => {
             return;
           }
           if (e.deltaY > 0 && this.historyWindowed) {
-            if (this.historyViewActive) {
+            if (this.historyViewActive || this.historyViewSupported) {
               if (
                 this.port.scrollHeight -
                   this.port.scrollTop -
@@ -1393,7 +1393,7 @@ globalThis.MkTerminalCodec = (() => {
               );
             }
             if (dy < -6 && !pan.pulled && this.historyWindowed) {
-              if (this.historyViewActive) {
+              if (this.historyViewActive || this.historyViewSupported) {
                 if (
                   this.port.scrollHeight -
                     this.port.scrollTop -

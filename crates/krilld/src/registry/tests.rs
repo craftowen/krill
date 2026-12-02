@@ -5306,3 +5306,121 @@ fn chat_poll_self_heals_agy_session_hijacked_by_swarm_worker() {
     drop(reg);
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn session_accounts_resolves_native_antigravity_vault_email_and_caches_by_vault_stamp() {
+    use crate::usage::accounts::agy_native::store::{
+        AntigravityAccountStore as _, AntigravityAccountVault, EncryptedAntigravityAccountStore,
+        StoredAntigravityAccount,
+    };
+    use crate::usage::accounts::agy_native::vault_path;
+    use zeroize::Zeroizing;
+
+    let dir = std::env::temp_dir().join(format!(
+        "krill-sacc-agy-vault-labels-{}",
+        std::process::id()
+    ));
+    fs::remove_dir_all(&dir).ok();
+    let home = dir.join("home");
+    let state = dir.join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let reg = Registry::new(None, Some(&state));
+    let path = vault_path(&home, Some(&state));
+    let store = EncryptedAntigravityAccountStore::new(path.clone());
+    let cred = |email: &str, tok: &str| {
+        Zeroizing::new(
+            serde_json::json!({
+                "auth_method": "consumer",
+                "id_token_email": email,
+                "token": {
+                    "access_token": tok,
+                    "refresh_token": format!("ref-{tok}"),
+                    "token_type": "Bearer",
+                }
+            })
+            .to_string(),
+        )
+    };
+    let mut vault = AntigravityAccountVault {
+        accounts: vec![StoredAntigravityAccount {
+            id: "bc123456-7890-4abc-8def-0123456789ab".into(),
+            email: Some("owen@example.test".into()),
+            subject: Some("sub-bc".into()),
+            auth_method: "consumer".into(),
+            created_at: 1,
+            updated_at: 1,
+            credentials: cred("owen@example.test", "tok-bc"),
+            usage: None,
+        }],
+        selected_account_id: Some("bc123456-7890-4abc-8def-0123456789ab".into()),
+    };
+    store.write(&vault).unwrap();
+
+    // No accounts.toml exists; label must still resolve from the native Antigravity vault.
+    let labels = reg.cached_account_labels_in(&home);
+    assert_eq!(
+        labels
+            .get("bc123456-7890-4abc-8def-0123456789ab")
+            .map(String::as_str),
+        Some("owen@example.test")
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 1);
+
+    // Repeated lookups with unchanged vault stamp hit cache without reloading.
+    for _ in 0..3 {
+        let cached = reg.cached_account_labels_in(&home);
+        assert_eq!(
+            cached
+                .get("bc123456-7890-4abc-8def-0123456789ab")
+                .map(String::as_str),
+            Some("owen@example.test")
+        );
+    }
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 1);
+
+    // Updating the vault invalidates the stamp cache and reloads updated email labels.
+    vault.accounts.push(StoredAntigravityAccount {
+        id: "92abcdef-1234-4567-89ab-cdef01234567".into(),
+        email: Some("team@example.test".into()),
+        subject: Some("sub-92".into()),
+        auth_method: "consumer".into(),
+        created_at: 2,
+        updated_at: 2,
+        credentials: cred("team@example.test", "tok-92"),
+        usage: None,
+    });
+    store.write(&vault).unwrap();
+    let updated = reg.cached_account_labels_in(&home);
+    assert_eq!(
+        updated
+            .get("92abcdef-1234-4567-89ab-cdef01234567")
+            .map(String::as_str),
+        Some("team@example.test")
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 2);
+
+    // A transient vault read/decrypt error must NOT poison the cache under the current stamp.
+    let saved_bytes = fs::read(&path).unwrap();
+    fs::write(&path, b"corrupted-vault-ciphertext").unwrap();
+    let failed = reg.cached_account_labels_in(&home);
+    assert!(failed.is_empty());
+    assert!(
+        lock(&reg.session_accounts_cache).cached.is_none(),
+        "failed vault read must not cache an empty label map"
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 2);
+    fs::write(&path, &saved_bytes).unwrap();
+    let recovered = reg.cached_account_labels_in(&home);
+    assert_eq!(
+        recovered
+            .get("bc123456-7890-4abc-8def-0123456789ab")
+            .map(String::as_str),
+        Some("owen@example.test")
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 3);
+
+    drop(reg);
+    fs::remove_dir_all(&dir).ok();
+}

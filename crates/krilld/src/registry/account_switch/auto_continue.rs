@@ -252,12 +252,12 @@ impl Registry {
             if plan.provider != ProviderKind::Antigravity {
                 return true;
             }
-            let expected = if plan.target.host_default {
-                PathBuf::from(&plan.target.profile_dir)
+            let host_expected = accounts::host_default_dir(&plan.home, ProviderKind::Antigravity);
+            let expected = if super::transcript::is_host_agy_target(&plan.home, &plan.target) {
+                host_expected.clone()
             } else {
                 PathBuf::from(&plan.target.profile_dir).join(".gemini/antigravity-cli")
             };
-            let host_expected = accounts::host_default_dir(&plan.home, ProviderKind::Antigravity);
             let actual = found.home.canonicalize().ok();
             actual
                 .as_ref()

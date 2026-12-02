@@ -383,14 +383,19 @@ pub(crate) fn profile_dir_for_vault_target_in(
 }
 
 pub(crate) fn agy_candidate_dirs(dir: &Path, include_sibling: bool) -> Vec<PathBuf> {
-    let mut dirs = vec![
-        dir.to_path_buf(),
-        dir.join(".gemini/antigravity-cli"),
-        dir.join(".gemini/antigravity"),
-        dir.join(".gemini"),
-        dir.join("antigravity-cli"),
-        dir.join("antigravity"),
-    ];
+    let is_agy_leaf = dir
+        .file_name()
+        .is_some_and(|n| n == "antigravity-cli" || n == "antigravity");
+    let mut dirs = vec![dir.to_path_buf()];
+    if !is_agy_leaf {
+        dirs.extend([
+            dir.join(".gemini/antigravity-cli"),
+            dir.join(".gemini/antigravity"),
+            dir.join(".gemini"),
+            dir.join("antigravity-cli"),
+            dir.join("antigravity"),
+        ]);
+    }
     if include_sibling
         && dir.file_name().is_some_and(|n| n == "antigravity-cli")
         && let Some(parent) = dir.parent()

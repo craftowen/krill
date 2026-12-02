@@ -779,3 +779,185 @@ fn fit_phone_without_desktop_restores_original_size_on_release_and_disconnect() 
     drop(mobile);
     pty.size(80, 24);
 }
+
+#[test]
+fn control_resize_honors_connection_role_and_evicts_closed_clients() {
+    use krill_holder::link::Link as HolderLink;
+    use krill_proto::holder::{Frame, FromHolder, ToHolder, VERSION};
+    use krilld::holder::Holder;
+    use std::os::fd::AsFd as _;
+    use std::sync::mpsc;
+
+    let dir = std::env::temp_dir().join(format!("mk050-ctrl-resize-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+
+    let (daemon_end, holder_end) = UnixStream::pair().unwrap();
+    let mut holder_link = HolderLink::new(OwnedFd::from(holder_end));
+    for message in [
+        FromHolder::Hello {
+            version: VERSION,
+            holder_pid: 1,
+            inbox: false,
+        },
+        FromHolder::Ready,
+    ] {
+        holder_link.send(&message.encode().unwrap(), &[]).unwrap();
+    }
+    let (holder, link, _, _) = Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+    let reg = Arc::new(Registry::new(Some((holder, Vec::new())), Some(&dir)));
+    let reg_holder = Arc::clone(&reg);
+    let reader_thread = thread::spawn(move || reg_holder.run_holder(link));
+
+    let (master_tx, master_rx) = mpsc::channel::<OwnedFd>();
+    let holder_worker = thread::spawn(move || {
+        let mut children: Vec<(SessionId, Child)> = Vec::new();
+        while let Ok(Some(p)) = holder_link.recv() {
+            let msg = ToHolder::decode(Frame {
+                kind: p.kind,
+                body: &p.body,
+                fds: u8::try_from(p.fds.len()).unwrap(),
+            })
+            .unwrap();
+            match msg {
+                ToHolder::Spawn { req, id, size, .. } => {
+                    let pty = rustix_openpty::openpty(
+                        None,
+                        Some(&rustix::termios::Winsize {
+                            ws_row: size.rows,
+                            ws_col: size.cols,
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        }),
+                    )
+                    .unwrap();
+                    let child = Command::new("/bin/sh")
+                        .args(["-c", "stty -echo; printf 'READY\\n'; cat"])
+                        .stdin(Stdio::from(pty.user.try_clone().unwrap()))
+                        .stdout(Stdio::from(pty.user.try_clone().unwrap()))
+                        .stderr(Stdio::from(pty.user))
+                        .spawn()
+                        .unwrap();
+                    let pid = child.id();
+                    children.push((id, child));
+                    master_tx.send(pty.controller.try_clone().unwrap()).unwrap();
+                    holder_link
+                        .send(
+                            &FromHolder::Spawned { req, id, pid }.encode().unwrap(),
+                            &[pty.controller.as_fd()],
+                        )
+                        .unwrap();
+                }
+                ToHolder::Terminate { req, id } => {
+                    if let Some((_, child)) = children.iter_mut().find(|(cid, _)| *cid == id) {
+                        child.kill().ok();
+                        child.wait().ok();
+                    }
+                    holder_link
+                        .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                        .unwrap();
+                    holder_link
+                        .send(&FromHolder::Exited { id, status: 0 }.encode().unwrap(), &[])
+                        .unwrap();
+                }
+                ToHolder::Release { req, .. } => {
+                    holder_link
+                        .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        for (_, mut child) in children {
+            child.kill().ok();
+            child.wait().ok();
+        }
+    });
+
+    let reg_ctrl = Arc::clone(&reg);
+    let mut ctrl = Wire::new(ClientRole::Cli, move |s| {
+        reg_ctrl.serve(s, &hello()).unwrap();
+    });
+    let Reply::Created { session, .. } = ctrl.control(&Request::Create(Create {
+        account: None,
+        program: Program::Custom {
+            program: b"/bin/sh".to_vec(),
+            args: Vec::new(),
+        },
+        cwd: Vec::new(),
+        cols: 100,
+        rows: 30,
+    })) else {
+        panic!("create session failed");
+    };
+    let master = master_rx.recv_timeout(WAIT).unwrap();
+    let pty_size = |fd: &OwnedFd| -> (u16, u16) {
+        let ws = rustix::termios::tcgetwinsize(fd).unwrap();
+        (ws.ws_col, ws.ws_row)
+    };
+    assert_eq!(pty_size(&master), (100, 30));
+
+    // Switch a second control connection to mobile InteractiveWithSize { owns_size: false },
+    // then issue Request::Resize: it must honor that role (saving mobile_fallback = 100x30)
+    // and restore 100x30 when the control connection disconnects!
+    let reg_mobile = Arc::clone(&reg);
+    let mut mobile_ctrl = Wire::new(ClientRole::App, move |s| {
+        reg_mobile.serve(s, &hello()).unwrap();
+    });
+    assert_eq!(
+        mobile_ctrl.role(roles::Request::Set(Role::InteractiveWithSize {
+            owns_size: false
+        })),
+        Ack::Applied
+    );
+    assert_eq!(
+        mobile_ctrl.control(&Request::Resize {
+            session,
+            cols: 48,
+            rows: 22,
+        }),
+        Reply::Resized
+    );
+    assert_eq!(pty_size(&master), (48, 22));
+    drop(mobile_ctrl);
+    until(|| pty_size(&master) == (100, 30));
+
+    // Resize on `ctrl`, then close the session and verify `ctrl`'s clients map evicts the dead Tap.
+    assert_eq!(
+        ctrl.control(&Request::Resize {
+            session,
+            cols: 90,
+            rows: 28,
+        }),
+        Reply::Resized
+    );
+    assert_eq!(pty_size(&master), (90, 28));
+    assert_eq!(ctrl.control(&Request::Close { session }), Reply::Closed);
+    until(|| {
+        matches!(
+            ctrl.control(&Request::List),
+            Reply::Sessions(ref list) if !list.iter().any(|info| info.session == session)
+        )
+    });
+    // Sending another Resize (and Role::Set) on the reused control connection prunes dead clients.
+    assert_eq!(
+        ctrl.control(&Request::Resize {
+            session,
+            cols: 80,
+            rows: 24,
+        }),
+        Reply::Failed(Failure::NoSession)
+    );
+    assert_eq!(
+        ctrl.role(roles::Request::Set(Role::Interactive)),
+        Ack::Applied
+    );
+    drop(master);
+
+    drop(ctrl);
+    holder_worker.join().unwrap();
+    reader_thread.join().ok();
+    drop(reg);
+    fs::remove_dir_all(&dir).ok();
+}
