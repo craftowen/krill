@@ -1382,6 +1382,97 @@ async function testFailurePaths(){
  assert.deepEqual(pickedPhotos,['shot.png'],'image files still route to onPhoto');
  handle.unmount();
  console.log('PASS terminal general file picker: .pdf/.hwp/.hwpx Korean files route to onFile and images to onPhoto');}
+ {let triggerRoute;
+ ({root,handle,socket}=await mount(714,{preferences:{fitToPhone:true},onRouteChange:fn=>{triggerRoute=fn;return()=>{};}}));
+ socket.frame(0x2c,T.v(0));await flush();
+ assert.equal(root.dataset.fit,'true','fitToPhone starts with data-fit=true');
+ const port=find(root,'terminal-scroll'),hist=find(root,'terminal-history');
+ port.clientHeight=400;port.scrollHeight=4000;port.scrollTop=3600;event(port,'scroll');
+ // Load 100 initial rows so user can scroll up and read history.
+ const mkRow=text=>C.concat(T.v(text.length),...Array.from(text,ch=>C.concat(T.text(ch),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0))));
+ handle.loadHistory();
+ const hReq1=T.reader(socket.sent.findLast(a=>a[4]===0x12).slice(5)).n();
+ socket.frame(0x26,T.v(hReq1),T.v(100),T.v(0),T.v(0),T.v(100),...Array.from({length:100},(_,i)=>mkRow(`line-${i}`)));
+ port.scrollTop=1200;event(port,'scroll');
+ assert.equal(find(root,'terminal-latest').hidden,false,'scrolled up shows Latest output button');
+ // Periodic 0x21 frame + resize cssSize updates while scrolled up never move scrollTop or flip stick.
+ socket.screen('tick-1');await advance(32);
+ socket.frame(0x21,T.v(4),T.v(4),T.v(1),T.v(1),C.concat(T.v(0),T.v(48),T.v(30)));await advance(32);
+ assert.equal(port.scrollTop,1200,'periodic 0x21 / cssSize updates keep scrolled-up scrollTop intact');
+ assert.equal(find(root,'terminal-latest').hidden,false,'periodic updates never flip stick back to true');
+ // Zero-delta or upward clamp scroll event while scrolled up must NOT flip stick to true even if bottom gap < 2.
+ const savedHeight=port.scrollHeight;
+ port.scrollHeight=1600;event(port,'scroll');
+ assert.equal(find(root,'terminal-latest').hidden,false,'layout shrinkage without downward scroll never flips stick');
+ port.scrollHeight=savedHeight;
+ // Transient reconnect via onRouteChange keeps data-fit=true and preserves scrolled-up position.
+ triggerRoute();
+ assert.equal(root.dataset.fit,'true','transient reconnect preserves data-fit=true so wrapped history never unwraps');
+ await flush();
+ const sock2=context.sockets.at(-1);assert.notEqual(sock2,socket);
+ sock2.handshake();sock2.screen('reconnected');sock2.frame(0x2c,T.v(0));await advance(32);
+ assert.equal(root.dataset.fit,'true','data-fit stays true after reconnect');
+ assert.equal(port.scrollTop,1200,'scrollTop restored to reading position after reconnect');
+ assert.equal(find(root,'terminal-latest').hidden,false,'still scrolled up after reconnect');
+ // Explicit handle.reconnect() also preserves scrolled-up position & data-fit.
+ handle.reconnect();
+ assert.equal(root.dataset.fit,'true','handle.reconnect preserves data-fit=true');
+ await flush();
+ const sock3=context.sockets.at(-1);assert.notEqual(sock3,sock2);
+ sock3.handshake();sock3.screen('reconnected-2');sock3.frame(0x2c,T.v(0));await advance(32);
+ assert.equal(port.scrollTop,1200,'handle.reconnect preserves reading scrollTop');
+ // Async scroll event with fractional DPR drift right after programmatic scroll (restoreScroll) is ignored.
+ port.scrollHeight=1601;port.scrollTop=1200.5;event(port,'scroll');
+ assert.equal(find(root,'terminal-latest').hidden,false,'fractional DPR async scroll after setScrollTop does not flip stick');
+ handle.unmount();
+ // History prepend + overflow trim with wrapped rows (54px/row) keeps visible viewport rows connected and adjusts by actual wrapped height!
+ const wRoot=new Element('div'),wHandle=context.mountFixture(wRoot,715,{preferences:{fitToPhone:true}});
+ await flush();
+ const wSocket=context.sockets.at(-1);
+ wSocket.handshake(4096n|8192n|(1n<<24n));
+ wSocket.screen('wrapped-ready');
+ await flush();
+ wSocket.frame(0x2c,T.v(0));await flush();
+ const wrapped={root:wRoot,handle:wHandle,socket:wSocket};
+ const wPort=find(wrapped.root,'terminal-scroll'),wHist=find(wrapped.root,'terminal-history');
+ const ROW_H=54;
+ wPort.clientHeight=400;
+ Object.defineProperty(wPort,'scrollHeight',{configurable:true,get(){return wHist.children.length*ROW_H+432;}});
+ wPort.getBoundingClientRect=()=>({top:0,bottom:400,height:400});
+ const bindRects=()=>wHist.children.forEach((child)=>{
+  child.isConnected=true;
+  child.getBoundingClientRect=()=>{const i=wHist.children.indexOf(child);return {top:i*ROW_H-wPort.scrollTop,bottom:(i+1)*ROW_H-wPort.scrollTop,height:ROW_H};};
+ });
+ const origPrepend=wHist.prepend.bind(wHist);
+ wHist.prepend=(...nodes)=>{origPrepend(...nodes);bindRects();};
+ const origRemove=(node)=>{const p=node.parentElement;if(p){const i=p.children.indexOf(node);if(i>=0)p.children.splice(i,1);node.parentElement=null;node.isConnected=false;}};
+ wrapped.handle.loadHistory();
+ const h0=T.reader(wrapped.socket.sent.findLast(a=>a[4]===0x12).slice(5)).n();
+ wrapped.socket.frame(0x26,T.v(h0),T.v(900),T.v(2),T.v(0),T.v(900),...Array.from({length:900},(_,i)=>mkRow(`w-${i}`)));
+ bindRects();
+ for(const c of wHist.children)c.remove=()=>origRemove(c);
+ // Reader is at row 750 (scrollTop = 750 * 54 = 40500), well into history.
+ wPort.scrollTop=750*ROW_H;event(wPort,'scroll');
+ const readingNode=wHist.children[750];
+ assert.equal(readingNode.textContent,'w-750\n');
+ // Manually trigger older history load (300 rows -> combined 1200 > 1000).
+ wrapped.handle.loadHistory();
+ const h1Frame=wrapped.socket.sent.at(-1);
+ assert.equal(h1Frame[4],0x18,'upgraded to HistoryView 0x18');
+ const h1Req=T.reader(h1Frame.slice(5)).n();
+ // Reply with 300 older wrapped rows (newest-first on wire).
+ wrapped.socket.frame(0x2d,T.v(h1Req),T.v(99),T.v(715),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0),T.v(900),T.v(1500),T.v(0),T.v(300),...Array.from({length:300},(_,i)=>mkRow(`old-${299-i}`)));
+ assert.equal(readingNode.isConnected,true,'overflow trim must never evict the currently visible viewport row');
+ assert.equal(wPort.scrollTop,(750+300)*ROW_H,'scrollTop shifts by exact wrapped height (300*54), not unwrapped 300*18');
+ // Stale HistoryView status=2 while scrolled up does NOT wipe history DOM or jump scrollTop.
+ wrapped.handle.loadHistory();
+ const h2Req=T.reader(wrapped.socket.sent.at(-1).slice(5)).n();
+ const beforeCount=wHist.children.length,beforeScroll=wPort.scrollTop;
+ wrapped.socket.frame(0x2d,T.v(h2Req),T.v(99),T.v(715),T.v(0),T.v(0),T.v(0),T.v(2),T.v(0),T.v(1200),T.v(1500),T.v(0),T.v(0));
+ assert.equal(wHist.children.length,beforeCount,'stale HistoryView status=2 keeps rendered history intact while scrolled up');
+ assert.equal(wPort.scrollTop,beforeScroll,'stale HistoryView status=2 preserves scrollTop while scrolled up');
+ wrapped.handle.unmount();
+ console.log('PASS terminal scrolled-up stability: reconnect/data-fit preservation, async scroll DPR guard, wrapped overflow anchor, and stale view recovery');}
 }
 // These layout rules complement the real-browser port geometry probe.
 function stableStatusLayout(){const css=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.css'),'utf8');

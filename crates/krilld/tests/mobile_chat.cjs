@@ -8199,6 +8199,119 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(holds, 0);
       console.log("PASS general file attachments: .pdf/.hwp/.hwpx Korean filenames, empty-text send, mixed photo+file, chunking and host guard");
     }
+    // Bot chat initial model/effort convergence:
+    // 1) Initial chat_composer arriving before chat_poll (entry.generation === "") is NOT dropped even when data.generation is non-empty.
+    // 2) Cold agy catalog returning supported=false with transcript model still retries on short interval until settled.
+    // 3) Async scroll with fractional DPR drift right after restoreReader does not flip following or trigger spurious earlier fetch.
+    {
+      let now = 500000;
+      const Clock = { now: () => now };
+      const poll1 = deferred();
+      let composerCalls = 0;
+      let agyCatalogWarm = false;
+      const f = fixture({
+        Date: Clock,
+        botSession: true,
+        session: { id: 7, agent: "agy", state: "Waiting", cwd: "/work" },
+        capabilities: { chat_tail: true, chat_composer: true, composer_models: true, model_set: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") return poll1.promise;
+          if (req.action === "chat_composer") {
+            composerCalls++;
+            return agyCatalogWarm
+              ? {
+                  agent: "agy",
+                  generation: "sha-bot-1",
+                  supported: true,
+                  effort_supported: true,
+                  model: "gemini-4-neon",
+                  model_label: "Gemini 4 Neon",
+                  effort: "high",
+                  models: [
+                    { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["low", "medium", "high"] },
+                    { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+                  ],
+                }
+              : {
+                  agent: "agy",
+                  generation: "sha-bot-1",
+                  supported: false,
+                  effort_supported: false,
+                  model: "gemini-4-neon",
+                  model_label: null,
+                  effort: "high",
+                  reason: "Antigravity models are still loading. Try again in a moment.",
+                  models: [],
+                };
+          }
+          return {};
+        },
+      });
+      f.state.sessions.get(7).agent = "agy";
+      f.update();
+      await flush();
+      // Even BEFORE poll1 resolves (entry.generation === ""), chat_composer response was accepted!
+      assert.equal(f.find("composer-model-name").textContent, "gemini-4-neon", "initial chat_composer with non-empty data.generation is accepted when entry.generation is empty");
+      assert.equal(f.find("composer-model-effort").textContent, "High", "initial effort displays before chat_poll settles");
+      // Cold catalog MUST schedule short-interval retry instead of locking out for 15s!
+      const retryEntry = [...f.timers.entries()].find(([, fn]) => fn.ms === 700 || fn.ms === 1500);
+      assert(retryEntry, "cold agy catalog with transcript model schedules short-interval retry");
+      poll1.resolve({
+        generation: "sha-bot-1",
+        agent: "agy",
+        bound: true,
+        items: [],
+        next_offset: 0,
+      });
+      await flush();
+      agyCatalogWarm = true;
+      now += retryEntry[1].ms;
+      f.timers.delete(retryEntry[0]);
+      retryEntry[1]();
+      await flush();
+      assert.equal(f.find("composer-model-name").textContent, "Gemini 4 Neon", "short-interval retry converges to friendly model_label without tapping Model");
+      assert.equal(f.find("composer-model-effort").textContent, "High");
+      f.dispose();
+
+      // Async fractional-DPR scroll event right after restoreReader must not flip following or trigger earlier load.
+      const readerFx = fixture({
+        Date: Clock,
+        capabilities: { chat_tail: true },
+        handler: async (q) =>
+          q.end_offset !== undefined
+            ? {
+                ...historyPage(Math.max(0, q.end_offset - 10), q.end_offset),
+                items: Array.from({ length: 10 }, (_, i) => ({
+                  id: `r-${q.end_offset - 10 + i}`,
+                  kind: "assistant",
+                  text: `Row ${q.end_offset - 10 + i}`,
+                })),
+              }
+            : {
+                ...historyPage(90, 100),
+                items: Array.from({ length: 10 }, (_, i) => ({
+                  id: `r-${90 + i}`,
+                  kind: "assistant",
+                  text: `Row ${90 + i}`,
+                })),
+              },
+      });
+      await flush();
+      const feed = readerFx.find("chat-feed");
+      scroll(feed, 400);
+      scroll(feed, 200);
+      await flush();
+      const beforeScrollTop = feed.scrollTop;
+      const callsBefore = readerFx.calls.length;
+      // Simulate fractional DPR async scroll event at the restored scrollTop (+0.5px drift).
+      feed.scrollTop = beforeScrollTop + 0.5;
+      feed.dispatchEvent(new Event("scroll"));
+      await flush();
+      assert.equal(readerFx.calls.length, callsBefore, "async fractional-DPR scroll after restoreReader triggers no spurious fetch");
+      assert.equal(readerFx.button("Back to latest").hidden, false, "async fractional-DPR scroll keeps reader unpinned");
+      readerFx.dispose();
+      console.log("PASS bot initial chat_composer empty-generation acceptance, cold-catalog retry convergence, and chat async scroll guard");
+    }
   }
 }
 main().catch((error) => {

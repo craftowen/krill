@@ -66,13 +66,22 @@ const EFFORT_LABELS = new Map([
 ]);
 const titleWord = (word) =>
 word ? word.charAt(0).toUpperCase() + word.slice(1) : "";
+const STRIP_MODEL_TAG =
+/^(?:none|off|minimal|low|medium|high|xhigh|extra\s+high|max|ultra|recommended|default|\d+(?:\.\d+)?\s*[km](?:\s+context)?)$/i;
+function stripTrailingModelTags(text) {
+let out = text.replace(/\s*\[[^\]]*\]\s*$/g, "").trim();
+while (true) {
+const m = out.match(/^(.*)\s+\(([^()]+)\)$/);
+if (!m || !STRIP_MODEL_TAG.test(m[2].trim())) break;
+out = m[1].trim();
+}
+return out;
+}
 const fullModel = (text) => shortModel(text);
 function shortModel(text) {
 const raw = String(text || "").trim();
 if (!raw) return "";
-const clean = raw
-.replace(/\s*[([].*$/, "")
-.replace(/-\d{8}$/, ""),
+const clean = stripTrailingModelTags(raw).replace(/-\d{8}$/, ""),
 [, family, major, minor] =
 /^claude-(.+?)-(\d+)(?:-(\d+))?$/i.exec(clean) || [];
 if (family)
@@ -1247,7 +1256,29 @@ let lastTop = 0,
 lastHeight = 0,
 lastViewport = feed.clientHeight,
 programmaticScroll = false,
+programmaticScrollTarget = null,
+programmaticScrollUntil = 0,
 userScrollIntentAt = 0;
+function clearProgrammaticScroll() {
+programmaticScrollTarget = null;
+programmaticScrollUntil = 0;
+}
+function setFeedScrollTop(next) {
+if (!Number.isFinite(next)) return;
+const prev = feed.scrollTop || 0;
+programmaticScroll = true;
+try {
+feed.scrollTop = next;
+const applied = feed.scrollTop || 0;
+syncScroll();
+if (Math.abs(applied - prev) > 0.01) {
+programmaticScrollTarget = applied;
+programmaticScrollUntil = Date.now() + 120;
+}
+} finally {
+programmaticScroll = false;
+}
+}
 function syncScroll() {
 lastTop = feed.scrollTop;
 lastHeight = feed.scrollHeight;
@@ -1260,6 +1291,17 @@ feed.addEventListener("pointerdown", markUserScroll, { passive: true });
 feed.addEventListener("scroll", () => {
 const top = feed.scrollTop,
 gap = feed.scrollHeight - top - feed.clientHeight;
+if (
+programmaticScroll ||
+(programmaticScrollTarget !== null &&
+Date.now() <= programmaticScrollUntil &&
+Math.abs(top - programmaticScrollTarget) <= 2)
+) {
+clearProgrammaticScroll();
+syncScroll();
+return;
+}
+if (programmaticScrollTarget !== null) clearProgrammaticScroll();
 // Layout clamps and our own pins/prepends are not a new request to read backwards.
 const recentUserIntent = Date.now() - userScrollIntentAt < 1500;
 const upward =
@@ -1327,11 +1369,10 @@ syncJumpButton();
 }
 function pinLatest() {
 if (visible && following && !entry.live) {
-programmaticScroll = true;
-feed.scrollTop = feed.scrollHeight || 0;
-programmaticScroll = false;
-}
+setFeedScrollTop(feed.scrollHeight || 0);
+} else {
 syncScroll();
+}
 syncJumpButton();
 }
 function pinLatestSoon() {
@@ -1868,12 +1909,14 @@ if (raw === "open code" || raw === "opencode") return "opencode";
 return raw;
 }
 function chatAgent() {
+const sess = state.sessions?.get(sessionId);
 return (
 M.sessionAgent?.({
-...state.sessions?.get(sessionId),
+...sess,
 ...(entry.agent ? { agent: entry.agent } : {}),
 }) ||
 entry.agent ||
+sess?.agent ||
 ""
 );
 }
@@ -2494,6 +2537,7 @@ label: current.label || current.name || current.id,
 effort: status?.effort || null,
 statusBefore: status?.model,
 statusEffortBefore: status?.effort,
+fromPicker: true,
 }
 : null;
 syncAgent();
@@ -2765,25 +2809,52 @@ function clearStatusRetry() {
 clearTimeout(statusRetryTimer);
 statusRetryTimer = null;
 }
+function hasSettledComposerMeta(status) {
+if (!status) return false;
+const hasModel = Boolean(status.model || (status.supported && status.model_label));
+if (!hasModel) return false;
+if (state.sessions?.get(sessionId)?.exited) return true;
+const reason = String(status.reason || "");
+if (!status.supported && /still loading|try again in a moment/i.test(reason)) return false;
+const agent = chatAgent();
+if (
+["agy", "claude", "codex", "pi"].includes(agent) &&
+!status.supported &&
+(!status.model_label || !status.effort)
+) {
+return false;
+}
+return true;
+}
 async function refreshStatus(force = false) {
 if (!active() || !capability("chat_composer") || state.cached || state.connection?.phase !== "ready") return;
 const binding = scope(), generation = entry.generation, owner = ctx.transport, linkEpoch = state.connection?.generation;
 if (statusFlight?.binding === binding) return statusFlight.promise;
-const hasLiveMeta = Boolean(entry.composerStatus?.model || (entry.composerStatus?.supported && entry.composerStatus?.model_label)),
+const hasLiveMeta = hasSettledComposerMeta(entry.composerStatus),
 probes = entry.composerProbes || 0,
 ttl = hasLiveMeta || probes >= 12 ? 15000 : probes <= 1 ? 700 : 1500;
 if (!force && (!isVisible() || Date.now() - (entry.composerStatusAt || 0) < ttl)) return;
 const flight = {binding};
-const current = () => statusFlight === flight && active() && scope() === binding && entry.generation === generation && owner === ctx.transport && linkEpoch === state.connection?.generation;
+const stillActive = () => statusFlight === flight && active() && scope() === binding && owner === ctx.transport && linkEpoch === state.connection?.generation;
+const generationMatches = (observedGen) => {
+if (generation) {
+return entry.generation === generation && (!observedGen || observedGen === generation);
+}
+return !entry.generation || !observedGen || entry.generation === observedGen;
+};
+const current = () => stillActive() && entry.generation === generation;
+let applied = false;
 flight.promise = Promise.resolve().then(async () => {
 try {
 const data = await ctx.rpc({action:"chat_composer", session:sessionId});
-if (!current() || !matchesChatAgent(data?.agent) || data.generation && data.generation !== generation) return;
-if (entry.model && data.model && data.model !== entry.model.statusBefore && !matchesModel(chatAgent(), entry.model.id, data.model)) entry.model = null;
+if (!stillActive() || !matchesChatAgent(data?.agent) || !generationMatches(data?.generation)) return;
+if (entry.model?.fromPicker && (data.model || data.model_label)) {
+entry.model = null;
+} else if (entry.model && data.model && data.model !== entry.model.statusBefore && !matchesModel(chatAgent(), entry.model.id, data.model)) entry.model = null;
 else if (entry.model && ((data.effort && data.effort !== entry.model.statusEffortBefore) || (data.effort === null && data.model && matchesModel(chatAgent(), entry.model.id, data.model) && data.effort_supported === false))) entry.model.effort = data.effort;
-const gotModel = Boolean(data?.model || (data?.supported && data?.model_label));
+const gotModel = hasSettledComposerMeta(data);
 entry.composerProbes = gotModel ? 0 : (entry.composerProbes || 0) + 1;
-entry.composerStatus = data; entry.composerStatusAt = Date.now(); syncAgent();
+entry.composerStatus = data; entry.composerStatusAt = Date.now(); applied = true; syncAgent();
 if (opts.getQuestion) {
 const nextQ = opts.getQuestion();
 if (nextQ || (liveQuestion && liveQuestion._fromLivePrompt)) setQuestion(nextQ || null);
@@ -2802,7 +2873,7 @@ statusRetryTimer?.unref?.();
 } catch (error) {
 clearStatusRetry();
 if (current()) {entry.composerStatus = null; entry.composerStatusAt = Date.now(); syncAgent(); if (force) throw error;}
-} finally {if (statusFlight === flight) statusFlight = null; if (active() && scope() === binding && entry.generation !== generation) refreshStatus();}
+} finally {if (statusFlight === flight) statusFlight = null; if (active() && scope() === binding && entry.generation !== generation && !applied) refreshStatus();}
 });
 statusFlight = flight; return flight.promise;
 }
@@ -4536,10 +4607,7 @@ if (!following && anchor && anchor.node.parentElement) {
 const top = anchor.node.getBoundingClientRect
 ? anchor.node.getBoundingClientRect().top
 : (anchor.node.offsetTop || 0) - feed.scrollTop;
-programmaticScroll = true;
-feed.scrollTop += top - anchor.top;
-programmaticScroll = false;
-syncScroll();
+setFeedScrollTop((feed.scrollTop || 0) + top - anchor.top);
 }
 }
 function optimisticText() {
@@ -6604,6 +6672,7 @@ clearTimeout(pollTimer);
 clearTimeout(appliedTimer);
 clearTimeout(stopCooldownTimer);
 clearStatusRetry();
+clearProgrammaticScroll();
 pollTimer = null;
 stopCooldownTimer = null;
 if (entry.notifyComposer === updateComposer)
