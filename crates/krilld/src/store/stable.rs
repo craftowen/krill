@@ -31,6 +31,15 @@ struct ReplayCache {
     rolling_cp: Option<Checkpoint>,
 }
 
+fn hash_gaps(hash: &mut Sha256, gaps: &[super::Gap]) {
+    hash.update(b"gaps");
+    hash.update(u64::try_from(gaps.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for gap in gaps {
+        hash.update(gap.start.to_le_bytes());
+        hash.update(gap.len.to_le_bytes());
+    }
+}
+
 pub(crate) struct Manifest {
     history: History,
     files: Vec<FileStamp>,
@@ -359,9 +368,7 @@ impl Manifest {
                 }
                 super::HistoryEvent::End(result) => {
                     if let Ok(source) = result {
-                        if !source.gaps.is_empty() {
-                            failed = true;
-                        }
+                        hash_gaps(&mut hash, &source.gaps);
                         if let Some(entry) = entries.get_mut(page) {
                             entry.total = total;
                             entry.identity.start_seq = Seq(source.start_seq);
@@ -621,10 +628,8 @@ impl Manifest {
             return Err(io::ErrorKind::InvalidData.into());
         }
         drop(engine);
+        hash_gaps(&mut hash, &gaps);
         let digest: [u8; 32] = hash.finalize().into();
-        if !gaps.is_empty() {
-            return Err(io::ErrorKind::NotFound.into());
-        }
         let covered = tail
             .iter()
             .rev()
@@ -1059,6 +1064,102 @@ mod tests {
         assert_eq!(indexed[0].total, 0);
 
         drop(rec);
+        fs::remove_dir_all(path).ok();
+    }
+
+    #[test]
+    fn manifest_index_and_range_tolerate_crash_overflow_and_pause_gaps() {
+        // 1. Crash/unsealed Gap(0) + pause/resume Gap(n) + overflow Gap(n) all keep cold scrollback readable.
+        let (path, store, mut rec) = fixture("gaps-tolerant");
+        rec.append(&output(0, 60));
+        // Drop without seal so reopening leaves an unsealed segment -> next recorder writes Gap(0).
+        drop(rec);
+        let mut rec = store
+            .recorder(SessionId(701), WinSize { cols: 80, rows: 24 })
+            .unwrap();
+        rec.append(&output(60, 120));
+        // Pause/resume gap.
+        store.set_paused(true);
+        rec.append(b"PRIVATE-PAUSED-OUTPUT\r\n");
+        store.set_paused(false);
+        rec.append(&output(120, 180));
+        rec.seal();
+        // Overflow gap via AsyncRecorder.
+        let overflow_start = rec.seq();
+        rec.append(&output(180, 210));
+        let mut async_rec = super::super::recorder::AsyncRecorder::start(rec, |_| {})
+            .ok()
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let once = std::sync::atomic::AtomicBool::new(false);
+        let hook = super::super::recorder::write_hook::install(SessionId(701), move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                entered_tx.send(()).ok();
+                crate::session::lock(&release_rx).recv().ok();
+            }
+        });
+        let chunk = output(210, 240);
+        let mut seq = overflow_start + output(180, 210).len() as u64;
+        async_rec.record(seq, &chunk, None, None);
+        seq += chunk.len() as u64;
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Fill queue past MAX_ASYNC_QUEUE_BYTES so the next batch becomes DropSpan -> Record::Gap(n).
+        let big = vec![b'X'; super::super::recorder::MAX_ASYNC_QUEUE_BYTES];
+        async_rec.record(seq, &big, None, None);
+        seq += big.len() as u64;
+        let dropped = b"overflow-dropped-span\r\n";
+        async_rec.record(seq, dropped, None, None);
+        seq += dropped.len() as u64;
+        release_tx.send(()).unwrap();
+        drop(hook);
+        let post = output(240, 300);
+        async_rec.record(seq, &post, None, None);
+        seq += post.len() as u64;
+        async_rec.finish(None);
+
+        // Confirm at least one segment actually recorded a Gap.
+        let seg_paths = super::super::segments(&store.session_dir(SessionId(701))).unwrap();
+        let gap_count: usize = seg_paths
+            .iter()
+            .map(|p| {
+                super::super::segment::read(p, None)
+                    .unwrap()
+                    .unwrap()
+                    .records
+                    .iter()
+                    .filter(|r| matches!(r, super::super::Record::Gap(_)))
+                    .count()
+            })
+            .sum();
+        assert!(
+            gap_count >= 2,
+            "expected multiple Gap records, got {gap_count}"
+        );
+
+        let frozen = store
+            .stable_manifest(SessionId(701), seq, &|| false)
+            .unwrap();
+        let indexed = frozen
+            .index(&[], &|| false)
+            .expect("manifest index must tolerate Gap(0), pause, and overflow gaps");
+        assert!(indexed.iter().any(|e| e.total > 0));
+        for (page, entry) in indexed.iter().enumerate() {
+            let loaded = frozen
+                .range(page, 0, 24, None, &|| false)
+                .expect("manifest range must succeed across segments with gaps");
+            assert_eq!(entry.identity, loaded.identity);
+            assert_eq!(entry.total, loaded.total);
+        }
+
+        // Verify hash_gaps changes digest when gap metadata differs (tamper-evident identity).
+        let mut h1 = Sha256::new();
+        hash_gaps(&mut h1, &[super::super::Gap { start: 10, len: 5 }]);
+        let mut h2 = Sha256::new();
+        hash_gaps(&mut h2, &[super::super::Gap { start: 10, len: 6 }]);
+        assert_ne!(h1.finalize().as_slice(), h2.finalize().as_slice());
+
         fs::remove_dir_all(path).ok();
     }
 }

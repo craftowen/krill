@@ -19,13 +19,12 @@ pub(super) fn is_prunable_when_ended(
     is_ended: impl Fn(SessionId) -> bool,
 ) -> bool {
     match handoff.outcome() {
-        HandoffOutcome::RetryableFailure { .. } => is_ended(handoff.from),
+        HandoffOutcome::Pending | HandoffOutcome::RetryableFailure { .. } => is_ended(handoff.from),
         HandoffOutcome::RetainedReplacement {
             replacement: Some(rep),
             ..
         } => is_ended(handoff.from) && is_ended(rep),
-        HandoffOutcome::Pending
-        | HandoffOutcome::Completed { .. }
+        HandoffOutcome::Completed { .. }
         | HandoffOutcome::RetainedReplacement {
             replacement: None, ..
         } => false,

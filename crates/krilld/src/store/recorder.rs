@@ -439,6 +439,9 @@ impl Recorder {
             self.seq = self.seq.saturating_add(len);
             return;
         }
+        // Seal any open segment so the next post-gap batch opens a fresh segment and persists the
+        // `cold_keyframe()` captured when `AsyncRecorder::record` reset `projected_open = false`.
+        self.seal_open();
         self.keyframe.clear();
         self.lost = self.lost.saturating_add(len);
         self.seq = self.seq.saturating_add(len);

@@ -279,3 +279,40 @@ fn lone_esc_expires_after_grace_and_does_not_block_interrupt_or_guarded_commands
     drop(user);
     session.wait().expect("PTY fixture operation");
 }
+
+#[cfg(unix)]
+#[test]
+fn multi_chunk_bracketed_paste_clears_peer_and_owner_on_completion() {
+    use krill_proto::os::net::UnixStream;
+    use std::os::fd::AsFd as _;
+
+    let (session, mut user) = fixture();
+    let tap = session.tap();
+    let (peer_a, _peer_b) = UnixStream::pair().expect("unix stream pair");
+
+    let mut payload = Vec::with_capacity(4096 + 12);
+    payload.extend_from_slice(b"\x1b[200~");
+    payload.extend(std::iter::repeat_n(b'p', 4096));
+    payload.extend_from_slice(b"\x1b[201~");
+    let expected_len = payload.len();
+
+    let reader = thread::spawn(move || read_until(&mut user, expected_len));
+    write_input(&tap, &payload, Some(peer_a.as_fd())).expect("multi-chunk bracketed paste");
+
+    let state = lock(&tap.0.input);
+    assert!(!state.paste, "paste flag must be cleared on closing marker");
+    assert_eq!(state.matched, 0);
+    assert!(
+        state.peer.is_none(),
+        "completed bracketed paste must release duplicated client IPC fd"
+    );
+    assert!(
+        state.owner.is_none(),
+        "completed bracketed paste must clear state.owner"
+    );
+    drop(state);
+
+    let received = reader.join().expect("reader thread");
+    assert_eq!(received.len(), expected_len);
+    session.wait().expect("PTY fixture operation");
+}

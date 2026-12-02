@@ -354,7 +354,27 @@ fn requests(
                     )?);
                 }
                 if let Some(worker) = &history {
-                    worker.submit_view(req)?;
+                    let (req_id, view, skip) = (req.req, req.view, req.skip);
+                    if let Err(err) = worker.submit_view(req) {
+                        if err.kind() == io::ErrorKind::WouldBlock {
+                            let reply = krill_proto::screen::HistoryViewRows {
+                                req: req_id,
+                                view,
+                                session: tap.id(),
+                                epoch: [0; 3],
+                                status: krill_proto::screen::HistoryViewStatus::Capacity,
+                                identity: None,
+                                skip,
+                                total: 0,
+                                complete: false,
+                                rows: Vec::new(),
+                                screen: None,
+                            };
+                            conn.send(&reply.encode()?)?;
+                        } else {
+                            return Err(err);
+                        }
+                    }
                 }
             }
             (kind::HISTORY, Stream::Screen { .. }) => {
@@ -366,8 +386,11 @@ fn requests(
                         features,
                     )?);
                 }
-                if let Some(worker) = &history {
-                    worker.submit(req)?;
+                if let Some(worker) = &history
+                    && let Err(err) = worker.submit(req)
+                    && err.kind() != io::ErrorKind::WouldBlock
+                {
+                    return Err(err);
                 }
             }
             (krill_proto::control::kind::REQUEST, Stream::Screen { .. })

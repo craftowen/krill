@@ -383,3 +383,93 @@ fn pause_open_and_append_share_one_lock_order_without_deadlock() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn async_recorder_overflow_seals_open_segment_and_persists_post_gap_keyframe() {
+    let root = std::env::temp_dir().join(format!("mk024-overflow-keyframe-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    // Keep `seal_bytes` > `MAX_ASYNC_QUEUE_BYTES` so `filler` alone never triggers size-based seal;
+    // only `record_overflow_gap` sealing `self.open` can start the fresh post-gap keyframe segment.
+    let store = Store::open(
+        &root,
+        Limits {
+            seal_bytes: 2 * 1024 * 1024,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let id = SessionId(79);
+    let rec = store.recorder(id, SIZE).unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let write_count = std::sync::atomic::AtomicUsize::new(0);
+    let hook = recorder::write_hook::install(id, move || {
+        // Let write #0 complete so `Recorder.open` is `Some(...)`, then pause write #1 to fill queue.
+        if write_count.fetch_add(1, Ordering::SeqCst) == 1 {
+            entered_tx.send(()).ok();
+            crate::session::lock(&release_rx).recv().ok();
+        }
+    });
+
+    let mut async_rec = recorder::AsyncRecorder::start(rec, |_| {}).ok().unwrap();
+    let first = b"\x1b[32mopen-before-overflow\r\n";
+    async_rec.record(0, first, None, None);
+    let mut seq = first.len() as u64;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while async_rec.queued_bytes() > 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Trigger write #1 (blocks in hook after write #0 finished leaving `Recorder.open = Some`),
+    // then push `MAX_ASYNC_QUEUE_BYTES` so the next batch becomes `DropSpan` overflow.
+    let second = b"trigger-hook\r\n";
+    async_rec.record(seq, second, None, None);
+    seq += second.len() as u64;
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    let filler = vec![b'A'; recorder::MAX_ASYNC_QUEUE_BYTES];
+    async_rec.record(seq, &filler, None, None);
+    seq += filler.len() as u64;
+    let overflowed = b"overflow-dropped\r\n";
+    async_rec.record(seq, overflowed, None, None);
+    seq += overflowed.len() as u64;
+    assert!(
+        async_rec.needs_keyframe(),
+        "overflow must reset projected_open so the next batch requests a cold_keyframe"
+    );
+
+    // Unblock the worker so `filler` and `DropSpan` drain, then send the post-gap batch + keyframe.
+    release_tx.send(()).unwrap();
+    drop(hook);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while async_rec.queued_bytes() > 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let keyframe = b"\x1b[33mpost-overflow-keyframe".to_vec();
+    let post = b"after-overflow-batch\r\n";
+    async_rec.record(seq, post, None, Some(keyframe.clone()));
+    async_rec.finish(None);
+
+    let paths = segments(&store.session_dir(id)).unwrap();
+    assert!(
+        paths.len() >= 2,
+        "overflow must seal the open pre-gap segment so post-gap starts a fresh segment: {paths:?}"
+    );
+    let last = segment::read(paths.last().unwrap(), None).unwrap().unwrap();
+    assert_eq!(
+        last.keyframe_bytes, keyframe,
+        "post-overflow segment must persist the captured cold_keyframe instead of discarding it"
+    );
+    assert!(
+        last.records
+            .iter()
+            .any(|r| matches!(r, Record::Gap(n) if *n == overflowed.len() as u64)),
+        "post-overflow segment must contain the overflow Gap record: {:?}",
+        last.records
+    );
+    fs::remove_dir_all(root).unwrap();
+}

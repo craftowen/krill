@@ -1814,3 +1814,73 @@ exit 0
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[test]
+fn select_account_for_handoff_switches_native_slot_preserves_refreshed_tokens_and_rejects_sign_in()
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let vault_mem = Arc::new(Mutex::new(AntigravityAccountVault::default()));
+    let cred_a_v1 = agy_credential_json("sub-a", "a@example.test", "acc-a-v1", "ref-a", true);
+    let cred_a_v2 = agy_credential_json("sub-a", "a@example.test", "acc-a-v2", "ref-a", true);
+    let cred_b = agy_credential_json("sub-b", "b@example.test", "acc-b-v1", "ref-b", true);
+    let native = Arc::new(Mutex::new(Some(cred_a_v1)));
+    let sign_in_active = Arc::new(AtomicBool::new(false));
+    let guard_flag = Arc::clone(&sign_in_active);
+    let svc = AntigravityAccountService::new_with_launch_restore(
+        Box::new(MemoryStore {
+            vault: Arc::clone(&vault_mem),
+        }),
+        Box::new(MemoryBackend {
+            raw: Arc::clone(&native),
+        }),
+        Box::new(|| 1_700_000_000_000),
+        Box::new(|_| Err("offline".to_owned())),
+        Some(Box::new(move || guard_flag.load(Ordering::Acquire))),
+    );
+
+    let s1 = svc.add_current_account().unwrap();
+    let id_a = s1.accounts[0].id.clone();
+    *native.lock().unwrap() = Some(cred_b.clone());
+    let s2 = svc.add_current_account().unwrap();
+    let id_b = s2
+        .accounts
+        .iter()
+        .find(|a| a.id != id_a)
+        .unwrap()
+        .id
+        .clone();
+    // Active & selected is A, and running agy refreshed A's token in the native slot.
+    svc.select_account(&id_a).unwrap();
+    *native.lock().unwrap() = Some(cred_a_v2.clone());
+
+    // While an in-app sign-in is active, handoff credential switch must fail without overwriting.
+    sign_in_active.store(true, Ordering::Release);
+    let err = svc.select_account_for_handoff(&id_b).unwrap_err();
+    assert!(err.contains("sign-in is in progress"), "{err}");
+    assert_eq!(native.lock().unwrap().as_deref(), Some(cred_a_v2.as_str()));
+    sign_in_active.store(false, Ordering::Release);
+
+    // Switching for handoff writes B into the native slot, updates selected_account_id,
+    // and preserves A's refreshed token inside the vault.
+    assert!(svc.select_account_for_handoff(&id_b).unwrap());
+    assert_eq!(native.lock().unwrap().as_deref(), Some(cred_b.as_str()));
+    assert_eq!(
+        vault_mem.lock().unwrap().selected_account_id.as_deref(),
+        Some(id_b.as_str())
+    );
+    let saved_a = vault_mem
+        .lock()
+        .unwrap()
+        .accounts
+        .iter()
+        .find(|a| a.id == id_a)
+        .unwrap()
+        .credentials
+        .as_str()
+        .to_owned();
+    assert_eq!(saved_a, cred_a_v2);
+
+    // Selecting B again when already active is a no-op returning Ok(false).
+    assert!(!svc.select_account_for_handoff(&id_b).unwrap());
+}

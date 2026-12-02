@@ -739,8 +739,17 @@ pub(crate) fn launch_selected_in_with_bot_mcp(
     let mut login = Shell::Login.launch();
     let account = apply_account_env(&mut login, profile, state, selected.as_ref());
     if (is(profile, "agy") || is(profile, "antigravity"))
-        && account.as_ref().is_none_or(|a| a.dir.is_empty())
         && let Some(host_home) = trust_home_for_runtime()
+        && account.as_ref().is_none_or(|a| {
+            a.dir.is_empty()
+                || crate::usage::accounts::agy_native::is_host_agy_dir(
+                    Path::new(&a.dir),
+                    &crate::usage::accounts::host_default_dir(
+                        &host_home,
+                        krill_proto::usage::ProviderKind::Antigravity,
+                    ),
+                )
+        })
     {
         let launch_env: std::collections::BTreeMap<String, String> = login
             .env
@@ -1165,8 +1174,17 @@ pub(crate) fn resume_in_with_bot_mcp(
     let mut login = Shell::Login.launch();
     let account = apply_account_env(&mut login, profile, state, account);
     if (is(profile, "agy") || is(profile, "antigravity"))
-        && account.as_ref().is_none_or(|a| a.dir.is_empty())
         && let Some(host_home) = trust_home_for_runtime()
+        && account.as_ref().is_none_or(|a| {
+            a.dir.is_empty()
+                || crate::usage::accounts::agy_native::is_host_agy_dir(
+                    Path::new(&a.dir),
+                    &crate::usage::accounts::host_default_dir(
+                        &host_home,
+                        krill_proto::usage::ProviderKind::Antigravity,
+                    ),
+                )
+        })
     {
         let launch_env: std::collections::BTreeMap<String, String> = login
             .env

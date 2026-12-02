@@ -20,6 +20,8 @@ use crate::session::lock;
 
 // 설계 상한: 실행 하나 + 작은 FIFO. 과부하는 연결 오류로 드러내고 무상한 요청을 쌓지 않는다.
 const MAX_PENDING: usize = 8;
+/// Bounded worker pool so one stalled peer socket never HOL-blocks unrelated sessions.
+const MAX_WORKERS: usize = 4;
 
 enum Request {
     Legacy(HistoryRequest),
@@ -31,6 +33,8 @@ struct State {
     pending: VecDeque<Request>,
     generation: u64,
     closed: bool,
+    /// True while this queue is queued in `SharedPool.tasks` or being drained by a worker.
+    scheduled: bool,
 }
 
 #[derive(Default)]
@@ -40,12 +44,18 @@ struct Queue {
 }
 
 impl Queue {
-    fn pop_now(&self) -> Option<(u64, Request)> {
+    fn pop_or_unschedule(&self) -> Option<(u64, Request)> {
         let mut state = lock(&self.state);
         if state.closed {
+            state.scheduled = false;
             return None;
         }
-        state.pending.pop_front().map(|req| (state.generation, req))
+        if let Some(req) = state.pending.pop_front() {
+            Some((state.generation, req))
+        } else {
+            state.scheduled = false;
+            None
+        }
     }
 
     #[cfg(test)]
@@ -73,6 +83,7 @@ impl Queue {
     fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
+        state.scheduled = false;
         state.pending.clear();
         self.changed.notify_one();
     }
@@ -89,7 +100,7 @@ struct SharedTask {
 #[derive(Default)]
 struct SharedPoolState {
     tasks: VecDeque<SharedTask>,
-    running: bool,
+    workers: usize,
 }
 
 #[derive(Default)]
@@ -102,11 +113,12 @@ fn enqueue_shared(task: SharedTask) -> io::Result<()> {
     let pool = Arc::clone(POOL.get_or_init(Arc::default));
     let mut state = lock(&pool.state);
     state.tasks.push_back(task);
-    if !state.running {
-        state.running = true;
+    if state.workers < MAX_WORKERS {
+        let worker_id = state.workers + 1;
+        state.workers = worker_id;
         let worker_pool = Arc::clone(&pool);
         if let Err(err) = thread::Builder::new()
-            .name("history".into())
+            .name(format!("history-{worker_id}"))
             .stack_size(128 * 1024)
             .spawn(move || {
                 crate::alloc::mobile_thread().ok();
@@ -114,13 +126,13 @@ fn enqueue_shared(task: SharedTask) -> io::Result<()> {
                     let task = {
                         let mut state = lock(&worker_pool.state);
                         let Some(task) = state.tasks.pop_front() else {
-                            state.running = false;
+                            state.workers = state.workers.saturating_sub(1);
                             break;
                         };
                         task
                     };
                     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
-                        while let Some((generation, req)) = task.queue.pop_now() {
+                        while let Some((generation, req)) = task.queue.pop_or_unschedule() {
                             let mut stable = match &req {
                                 Request::View(req) => Some(lock(&task.views).load(
                                     &task.tap,
@@ -165,9 +177,11 @@ fn enqueue_shared(task: SharedTask) -> io::Result<()> {
                 crate::session::purge_soon();
             })
         {
-            state.running = false;
-            state.tasks.pop_back();
-            return Err(err);
+            state.workers = state.workers.saturating_sub(1);
+            if state.workers == 0 {
+                state.tasks.pop_back();
+                return Err(err);
+            }
         }
     }
     Ok(())
@@ -241,7 +255,7 @@ impl Worker {
         self.enqueue(Request::View(req))
     }
     fn enqueue(&self, req: Request) -> io::Result<()> {
-        {
+        let should_schedule = {
             let mut state = lock(&self.queue.state);
             if state.closed {
                 return Err(io::ErrorKind::BrokenPipe.into());
@@ -254,24 +268,41 @@ impl Worker {
             }
             state.pending.push_back(req);
             self.queue.changed.notify_one();
-        }
-        if let Some((tap, features, views)) = &self.shared {
-            enqueue_shared(SharedTask {
+            if self.shared.is_some() && !state.scheduled {
+                state.scheduled = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_schedule
+            && let Some((tap, features, views)) = &self.shared
+            && let Err(err) = enqueue_shared(SharedTask {
                 queue: Arc::clone(&self.queue),
                 conn: Arc::clone(&self.conn),
                 tap: tap.clone(),
                 features: *features,
                 views: Arc::clone(views),
-            })?;
+            })
+        {
+            let mut state = lock(&self.queue.state);
+            state.scheduled = false;
+            state.pending.pop_back();
+            return Err(err);
         }
         Ok(())
     }
 
     pub(super) fn invalidate(&self) {
-        let _out = lock(&self.conn.out);
-        let mut state = lock(&self.queue.state);
-        state.generation = state.generation.wrapping_add(1);
-        state.pending.clear();
+        {
+            let _out = lock(&self.conn.out);
+            let mut state = lock(&self.queue.state);
+            state.generation = state.generation.wrapping_add(1);
+            state.pending.clear();
+        }
+        if let Some((_, _, views)) = &self.shared {
+            lock(views).clear();
+        }
     }
 }
 

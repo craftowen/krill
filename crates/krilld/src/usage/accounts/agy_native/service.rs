@@ -492,6 +492,75 @@ impl AntigravityAccountService {
         })
     }
 
+    /// Ensures the native Antigravity credential slot holds `id` before spawning a handoff
+    /// replacement. Serialized by `run_account_op` + `op_lock`, preserving refreshed tokens of the
+    /// outgoing account via `reconcile(Some(id))`. Returns `Ok(true)` when the native slot changed.
+    pub(crate) fn select_account_for_handoff(&self, id: &str) -> Result<bool, String> {
+        if self.launch_restore.as_ref().is_some_and(|holds| holds()) {
+            return Err(
+                "Antigravity sign-in is in progress. Finish it, then retry switching.".to_owned(),
+            );
+        }
+        crate::usage::direct::agy::run_account_op(|| {
+            let _guard = lock(&self.op_lock);
+            let (mut vault, current) = match self.reconcile(Some(id)) {
+                Ok(pair) => pair,
+                Err(ReconcileError::LegacyVaultLocked { status }) => {
+                    warn_vault_locked_once(
+                        "select_account_for_handoff",
+                        status,
+                        "skipping Antigravity handoff credential switch because legacy vault is ACL-locked",
+                    );
+                    return Ok(false);
+                }
+                Err(ReconcileError::Other(msg)) => return Err(msg),
+            };
+            let selected = vault
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or_else(|| "Antigravity account was not found.".to_owned())?
+                .clone();
+            let already_active = current
+                .as_ref()
+                .is_some_and(|curr| account_matches(&selected, curr));
+            if already_active {
+                if vault.selected_account_id.as_deref() != Some(id) {
+                    vault.selected_account_id = Some(id.to_owned());
+                    self.store.write(&vault)?;
+                }
+                return Ok(false);
+            }
+            self.backend.write(
+                &selected.credentials,
+                current.as_ref().map(|c| c.contents.as_str()),
+            )?;
+            let readback = self.backend.read()?;
+            let Some(readback) = readback.filter(|rb| account_matches(&selected, rb)) else {
+                return Err(
+                    "Antigravity account switching could not be verified; refresh before retrying."
+                        .to_owned(),
+                );
+            };
+            let mut latest = self.store.read().map_err(VaultError::into_message)?;
+            if !latest
+                .accounts
+                .iter()
+                .any(|a| a.id == id && account_matches(a, &readback))
+            {
+                return Err(
+                    "Antigravity snapshots changed during selection; refresh before retrying."
+                        .to_owned(),
+                );
+            }
+            latest.selected_account_id = Some(id.to_owned());
+            self.update_snapshot(&mut latest, &readback);
+            self.store.write(&latest)?;
+            let _ = self.build_state(&latest, Some(&readback), false);
+            Ok(true)
+        })
+    }
+
     pub(crate) fn remove_account(&self, id: &str) -> Result<AntigravityAccountState, String> {
         let _guard = lock(&self.op_lock);
         let (mut vault, current) = self.reconcile(None).map_err(ReconcileError::into_message)?;
@@ -951,6 +1020,30 @@ pub(crate) fn prepare_antigravity_account_for_launch(
         AntigravityAccountService::for_host(home, state_dir)
             .prepare_for_launch_in_env(home, launch_env)
     }
+}
+
+/// Switches the native Antigravity OS credential slot to `account_id` before spawning a handoff
+/// replacement (used when `SwitchSessionAccount` / `SwitchSelectedSessions` targets a vault account
+/// directly without calling global `SwitchAccount`).
+pub(crate) fn prepare_antigravity_account_for_handoff(
+    home: &Path,
+    state_dir: Option<&Path>,
+    account_id: &str,
+) -> Result<(), String> {
+    let path = vault_path(home, state_dir);
+    if !path.is_file() {
+        return Ok(());
+    }
+    if super::sign_in::holds_native_login(home, state_dir) {
+        return Err(super::SIGN_IN_MUTATION_FENCE_ERR.to_owned());
+    }
+    let switched = AntigravityAccountService::for_host(home, state_dir)
+        .select_account_for_handoff(account_id)?;
+    if switched {
+        super::evict_host_agy_caches(home);
+        crate::mobile::evict_agy_models_cache();
+    }
+    Ok(())
 }
 
 /// Safe one-time migration of legacy Krill `accounts.toml` `agy` profiles whose token file still
