@@ -444,6 +444,8 @@ impl HostManager {
         for slot in &removed {
             if let Ok(mut s) = slot.lock() {
                 s.registration_active.store(false, Ordering::Release);
+                s.generation = s.generation.wrapping_add(1);
+                s.transport_epoch.fetch_add(1, Ordering::Release);
                 if let Some(tunnel) = s.tunnel.take() {
                     retired_tunnels.push(tunnel);
                 }
@@ -799,6 +801,13 @@ impl HostManager {
             .lock()
             .map_err(|_| io::Error::other("remote host slot poisoned"))?;
 
+        if !s.registration_active.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "remote host removed",
+            ));
+        }
+
         if s.suspended {
             s.status = HostStatus::Disconnected;
             return Err(io::Error::new(
@@ -813,6 +822,12 @@ impl HostManager {
             s = slot
                 .lock()
                 .map_err(|_| io::Error::other("remote host slot poisoned"))?;
+            if !s.registration_active.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "remote host removed",
+                ));
+            }
             if s.suspended {
                 s.status = HostStatus::Disconnected;
                 return Err(io::Error::new(
@@ -832,12 +847,19 @@ impl HostManager {
                             .is_none_or(|t| t.elapsed() >= AGENT_PROBE_INTERVAL))
                 {
                     let prev_fp = s.agent_fingerprint;
+                    let probe_gen = s.generation;
                     s.last_agent_probe = Some(Instant::now());
                     drop(s);
                     let now_fp = self.probe_agent();
                     s = slot
                         .lock()
                         .map_err(|_| io::Error::other("remote host slot poisoned"))?;
+                    if s.generation != probe_gen || !s.registration_active.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            "remote host settings changed while connecting",
+                        ));
+                    }
                     if s.suspended {
                         s.status = HostStatus::Disconnected;
                         return Err(io::Error::new(
@@ -888,12 +910,19 @@ impl HostManager {
             .and_then(|auth| auth.get(&key).cloned())
             .filter(|(until, _, _, _)| Instant::now() < *until)
         {
+            let probe_gen = s.generation;
             drop(s);
             let now_fp = self.probe_agent();
             let unlocked = now_fp.is_some() && now_fp != shared_fp;
             s = slot
                 .lock()
                 .map_err(|_| io::Error::other("remote host slot poisoned"))?;
+            if s.generation != probe_gen || !s.registration_active.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "remote host settings changed while connecting",
+                ));
+            }
             if s.suspended {
                 s.status = HostStatus::Disconnected;
                 return Err(io::Error::new(
@@ -959,7 +988,7 @@ impl HostManager {
         let mut s = slot
             .lock()
             .map_err(|_| io::Error::other("remote host slot poisoned"))?;
-        if s.generation != generation {
+        if s.generation != generation || !s.registration_active.load(Ordering::Acquire) {
             drop(s);
             drop(started);
             return Err(io::Error::new(
@@ -1005,13 +1034,16 @@ impl HostManager {
                     let auth_failures = s.auth_failures;
                     drop(s);
                     let fp = self.probe_agent();
+                    let mut still_current = false;
                     if let Ok(mut s) = slot.lock()
                         && s.generation == generation
+                        && s.registration_active.load(Ordering::Acquire)
                     {
                         s.agent_fingerprint = fp;
                         s.last_agent_probe = Some(Instant::now());
+                        still_current = true;
                     }
-                    if let Ok(mut auth) = AUTH_BACKOFF.lock() {
+                    if still_current && let Ok(mut auth) = AUTH_BACKOFF.lock() {
                         auth.insert(key, (until, auth_failures, message.clone(), fp));
                     }
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
@@ -1111,6 +1143,9 @@ impl HostManager {
             let Ok(mut s) = slot.lock() else {
                 return;
             };
+            if !s.registration_active.load(Ordering::Acquire) {
+                return;
+            }
             if let Some(reg) = expected_reg
                 && !Arc::ptr_eq(&s.registration, reg)
             {
@@ -1166,13 +1201,14 @@ impl HostManager {
                 dropped_tunnel |= retired_tunnel.is_some();
             }
             s.failures = s.failures.saturating_add(1);
-            // 터널은 살았는데 원격 krilld에 닿지 못했다(원격 소켓 없음·데몬 죽음·채널 시간 초과). 터널을 내려야
-            // 다음 시도에서 원격 경로를 다시 찾고 데몬을 깨운다. 그대로 두면 앱을 재시작할 때까지 계속 실패했다.
+            // 터널은 살았는데 원격 krilld에 닿지 못했다(원격 소켓 없음·데몬 죽음·채널 시간 초과·로컬 소켓 거부/소실).
+            // 터널을 내려야 다음 시도에서 원격 경로를 다시 찾고 데몬을 깨운다. 그대로 두면 앱을 재시작할 때까지 계속 실패했다.
             if (err.is_some_and(|e| {
                 matches!(
                     e.kind(),
                     io::ErrorKind::UnexpectedEof
                         | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
                         | io::ErrorKind::BrokenPipe
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::WouldBlock

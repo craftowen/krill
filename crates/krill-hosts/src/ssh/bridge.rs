@@ -503,25 +503,23 @@ fn forward(
     socket.set_write_timeout(Some(READ_POLL))?;
     let mut back = socket.try_clone()?;
     let cancel = socket.try_clone()?;
-    // Socket pairs provide safe read timeouts and shutdown() cancellation without unsafe FFI,
+    // Socket pairs provide safe read/write timeouts and shutdown() cancellation without unsafe FFI,
     // so ControlMaster (SCM_RIGHTS) or grandchild fd inheritance can never deadlock teardown.
+    let (mut stdin, child_stdin) = UnixStream::pair()?;
     let (mut stdout, child_stdout) = UnixStream::pair()?;
     let (mut stderr, child_stderr) = UnixStream::pair()?;
+    stdin.set_write_timeout(Some(READ_POLL))?;
     stdout.set_read_timeout(Some(READ_POLL))?;
     stderr.set_read_timeout(Some(READ_POLL))?;
+    let stdin_cancel = stdin.try_clone()?;
     let stdout_cancel = stdout.try_clone()?;
     let stderr_cancel = stderr.try_clone()?;
     let mut child = Command::new(program)
         .args(relay_args(opts, control))
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(OwnedFd::from(child_stdin)))
         .stdout(Stdio::from(OwnedFd::from(child_stdout)))
         .stderr(Stdio::from(OwnedFd::from(child_stderr)))
         .spawn()?;
-    let Some(mut stdin) = child.stdin.take() else {
-        child.kill().ok();
-        child.wait().ok();
-        return Err(io::Error::other("ssh stdio pipes are missing"));
-    };
     let finished = AtomicBool::new(false);
     let child_exited = AtomicBool::new(false);
     let remote_bytes = std::sync::atomic::AtomicUsize::new(0);
@@ -566,25 +564,49 @@ fn forward(
         let from_local = scope.spawn(move || {
             let mut socket = socket;
             let mut buffer = vec![0; 64 * 1024];
-            while !finished_ref.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) {
-                match socket.read(&mut buffer) {
+            'pump: while !finished_ref.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) {
+                let n = match socket.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(n) => {
-                        if stdin.write_all(&buffer[..n]).is_err() {
-                            break;
-                        }
-                    }
+                    Ok(n) => n,
                     Err(e)
                         if matches!(
                             e.kind(),
                             io::ErrorKind::TimedOut
                                 | io::ErrorKind::WouldBlock
                                 | io::ErrorKind::Interrupted
-                        ) => {}
+                        ) =>
+                    {
+                        if child_exited_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    }
                     Err(_) => break,
+                };
+                let mut offset = 0;
+                while offset < n {
+                    if finished_ref.load(Ordering::Acquire)
+                        || stopped.load(Ordering::Acquire)
+                        || child_exited_ref.load(Ordering::Acquire)
+                    {
+                        break 'pump;
+                    }
+                    match stdin.write(buffer.get(offset..n).unwrap_or_default()) {
+                        Ok(0) => break 'pump,
+                        Ok(written) => offset += written,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::TimedOut
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => break 'pump,
+                    }
                 }
             }
-            // stdin을 닫으면 원격 `krill __bridge`가 EOF를 보고 끝난다.
+            // stdin 쓰기 쪽을 닫아(`stdin_cancel` 사본이 남아 있어도) 원격 `krill __bridge`가 EOF를 보고 끝나게 한다.
+            stdin.shutdown(std::net::Shutdown::Write).ok();
             drop(stdin);
         });
         let from_remote = scope.spawn(move || {
@@ -643,12 +665,14 @@ fn forward(
         child_exited.store(true, Ordering::Release);
         if stopped.load(Ordering::Acquire) {
             cancel.shutdown(std::net::Shutdown::Both).ok();
+            stdin_cancel.shutdown(std::net::Shutdown::Both).ok();
             stdout_cancel.shutdown(std::net::Shutdown::Both).ok();
             stderr_cancel.shutdown(std::net::Shutdown::Both).ok();
         }
         while !from_remote.is_finished() {
             if stopped.load(Ordering::Acquire) {
                 cancel.shutdown(std::net::Shutdown::Both).ok();
+                stdin_cancel.shutdown(std::net::Shutdown::Both).ok();
                 stdout_cancel.shutdown(std::net::Shutdown::Both).ok();
                 stderr_cancel.shutdown(std::net::Shutdown::Both).ok();
                 break;
@@ -656,6 +680,7 @@ fn forward(
             thread::sleep(POLL);
         }
         finished.store(true, Ordering::Release);
+        stdin_cancel.shutdown(std::net::Shutdown::Both).ok();
         from_local.join().ok();
         from_remote.join().ok();
         if let Ok(tail) = stderr_drain.join() {
