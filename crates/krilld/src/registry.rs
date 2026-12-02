@@ -2796,6 +2796,7 @@ impl Registry {
             }
         }
         let mut map = HashMap::new();
+        let mut complete = true;
         if accounts_stamp.is_some() {
             match load_file_result(home, state.as_deref()) {
                 Ok(file) => {
@@ -2804,38 +2805,44 @@ impl Registry {
                         map.entry(account.id).or_insert(account.label);
                     }
                 }
-                Err(_) if agy_vault_stamp.is_none() => {
-                    lock(&self.session_accounts_cache).cached = None;
-                    return Arc::new(HashMap::new());
+                Err(_) => {
+                    complete = false;
                 }
-                Err(_) => {}
             }
         }
         if agy_vault_stamp.is_some() {
-            for (id, label) in agy_native::vault_account_labels(home, state.as_deref()) {
-                map.entry(id)
-                    .and_modify(|existing| {
-                        if existing.trim().is_empty() {
-                            existing.clone_from(&label);
-                        }
-                    })
-                    .or_insert(label);
+            if let Some(entries) = agy_native::vault_account_labels(home, state.as_deref()) {
+                for (id, label) in entries {
+                    map.entry(id)
+                        .and_modify(|existing| {
+                            if existing.trim().is_empty() {
+                                existing.clone_from(&label);
+                            }
+                        })
+                        .or_insert(label);
+                }
+            } else {
+                complete = false;
             }
         }
         let labels = Arc::new(map);
         {
             let mut guard = lock(&self.session_accounts_cache);
-            #[cfg(all(test, unix))]
-            {
-                guard.loads = guard.loads.saturating_add(1);
+            if complete {
+                #[cfg(all(test, unix))]
+                {
+                    guard.loads = guard.loads.saturating_add(1);
+                }
+                guard.cached = Some(CachedAccountLabels {
+                    accounts_path,
+                    accounts_stamp,
+                    agy_vault_path,
+                    agy_vault_stamp,
+                    labels: Arc::clone(&labels),
+                });
+            } else {
+                guard.cached = None;
             }
-            guard.cached = Some(CachedAccountLabels {
-                accounts_path,
-                accounts_stamp,
-                agy_vault_path,
-                agy_vault_stamp,
-                labels: Arc::clone(&labels),
-            });
         }
         labels
     }

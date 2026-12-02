@@ -5328,7 +5328,7 @@ fn session_accounts_resolves_native_antigravity_vault_email_and_caches_by_vault_
 
     let reg = Registry::new(None, Some(&state));
     let path = vault_path(&home, Some(&state));
-    let store = EncryptedAntigravityAccountStore::new(path);
+    let store = EncryptedAntigravityAccountStore::new(path.clone());
     let cred = |email: &str, tok: &str| {
         Zeroizing::new(
             serde_json::json!({
@@ -5400,6 +5400,26 @@ fn session_accounts_resolves_native_antigravity_vault_email_and_caches_by_vault_
         Some("team@example.test")
     );
     assert_eq!(lock(&reg.session_accounts_cache).loads, 2);
+
+    // A transient vault read/decrypt error must NOT poison the cache under the current stamp.
+    let saved_bytes = fs::read(&path).unwrap();
+    fs::write(&path, b"corrupted-vault-ciphertext").unwrap();
+    let failed = reg.cached_account_labels_in(&home);
+    assert!(failed.is_empty());
+    assert!(
+        lock(&reg.session_accounts_cache).cached.is_none(),
+        "failed vault read must not cache an empty label map"
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 2);
+    fs::write(&path, &saved_bytes).unwrap();
+    let recovered = reg.cached_account_labels_in(&home);
+    assert_eq!(
+        recovered
+            .get("bc123456-7890-4abc-8def-0123456789ab")
+            .map(String::as_str),
+        Some("owen@example.test")
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 3);
 
     drop(reg);
     fs::remove_dir_all(&dir).ok();

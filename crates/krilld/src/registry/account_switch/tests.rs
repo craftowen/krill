@@ -5338,7 +5338,33 @@ fn orphaned_pending_handoffs_are_pruned_or_failed_and_never_spin_forever() {
         "unrecognized live session must transition from Pending to Failed: {s62:?}"
     );
 
-    // 4. Snapshot hides ended Pending handoffs via ledger::is_prunable_when_ended,
+    // 4. An unrelated provider-wide switch dequeued for a different account must NOT falsely fail
+    // a live session's Pending handoff whose live agent is transiently unrecognized.
+    lock(&reg.account_handoffs).insert(
+        SessionId(62),
+        SessionHandoff {
+            from: SessionId(62),
+            to: None,
+            account_id: "claude-target".into(),
+            error: None,
+        },
+    );
+    lock(&reg.account_work.pending).insert(
+        SwitchScope::Provider(ProviderKind::Antigravity),
+        SwitchTarget::new("agy-other".into(), true, false),
+    );
+    reg.save_account_handoffs().unwrap();
+    reg.process_account_work_in(&home);
+    let s62_preserved = lock(&reg.account_handoffs)
+        .get(&SessionId(62))
+        .cloned()
+        .expect("unrelated provider switch must leave Pending handoff intact");
+    assert!(
+        s62_preserved.to.is_none() && s62_preserved.error.is_none(),
+        "unrelated provider switch must not mark other provider Pending handoff failed: {s62_preserved:?}"
+    );
+
+    // 5. Snapshot hides ended Pending handoffs via ledger::is_prunable_when_ended,
     // while keeping them visible if an active Replacement guard is mid-flight.
     lock(&reg.account_handoffs).insert(
         SessionId(61),

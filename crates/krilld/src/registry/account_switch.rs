@@ -1297,9 +1297,9 @@ impl Registry {
                 let has_dequeued_session_scope = pending
                     .keys()
                     .any(|scope| matches!(scope, SwitchScope::Session(id, _) if *id == h.from));
-                let has_dequeued_provider_scope = pending
-                    .keys()
-                    .any(|scope| matches!(scope, SwitchScope::Provider(_)));
+                let has_dequeued_provider_scope = pending.iter().any(|(scope, target)| {
+                    matches!(scope, SwitchScope::Provider(_)) && target.account_id == h.account_id
+                });
                 let Some(stored) = self.live_agent_for_switch_in(h.from, home) else {
                     let is_ended = {
                         let state = lock(&self.state);
@@ -1363,9 +1363,11 @@ impl Registry {
             let current_pending = lock(&self.account_work.pending);
             let mut handoffs = lock(&self.account_handoffs);
             for (session, account_id) in orphaned_ended {
-                let has_newer = current_pending
-                    .keys()
-                    .any(|scope| matches!(scope, SwitchScope::Session(id, _) if *id == session));
+                let has_newer = current_pending.iter().any(|(scope, target)| {
+                    matches!(scope, SwitchScope::Session(id, _) if *id == session)
+                        || (matches!(scope, SwitchScope::Provider(_))
+                            && target.account_id == account_id)
+                });
                 if !has_newer
                     && handoffs.get(&session).is_some_and(|h| {
                         h.to.is_none() && h.error.is_none() && h.account_id == account_id
@@ -1376,9 +1378,11 @@ impl Registry {
                 }
             }
             for (session, account_id) in orphaned_unrecognized {
-                let has_newer = current_pending
-                    .keys()
-                    .any(|scope| matches!(scope, SwitchScope::Session(id, _) if *id == session));
+                let has_newer = current_pending.iter().any(|(scope, target)| {
+                    matches!(scope, SwitchScope::Session(id, _) if *id == session)
+                        || (matches!(scope, SwitchScope::Provider(_))
+                            && target.account_id == account_id)
+                });
                 if !has_newer
                     && let Some(mut handoff) = handoffs.get(&session).cloned().filter(|h| {
                         h.to.is_none() && h.error.is_none() && h.account_id == account_id

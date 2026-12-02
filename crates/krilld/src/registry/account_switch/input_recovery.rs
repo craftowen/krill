@@ -99,18 +99,19 @@ impl Registry {
         if session_live {
             let mut handoffs = lock(&self.account_handoffs);
             if let Some(handoff) = handoffs.get(&session).filter(|h| h.to.is_none()).cloned() {
-                // Force-cancel: bump the per-session cancel epoch so any in-flight worker
-                // aborts cleanly before commit or EBUSY requeue, then clear durable handoff + pending.
-                self.account_work.bump_cancel_epoch(session);
                 handoffs.remove(&session);
                 if let Err(error) = self.write_account_handoffs(&handoffs) {
                     handoffs.insert(session, handoff);
                     return Err(super::super::os(&error));
                 }
-                drop(handoffs);
+                // Force-cancel: bump the per-session cancel epoch only after durable persistence
+                // succeeds (while still holding both `pending` and `handoffs` locks) so a write
+                // error never strands the restored `Pending` handoff.
+                self.account_work.bump_cancel_epoch(session);
                 pending.retain(
                     |scope, _| !matches!(scope, SwitchScope::Session(id, _) if *id == session),
                 );
+                drop(handoffs);
                 if self
                     .agents
                     .stored(session)
@@ -180,8 +181,6 @@ impl Registry {
         {
             return Err(Failure::Os(libc::EBUSY));
         }
-        self.account_work.bump_cancel_epoch(session);
-        pending.retain(|scope, _| !matches!(scope, SwitchScope::Session(id, _) if *id == session));
         if !lock(&self.ids).ensure_ready() {
             return Err(Failure::Os(libc::EIO));
         }
@@ -217,6 +216,8 @@ impl Registry {
             handoffs.insert(session, handoff);
             return Err(super::super::os(&error));
         }
+        self.account_work.bump_cancel_epoch(session);
+        pending.retain(|scope, _| !matches!(scope, SwitchScope::Session(id, _) if *id == session));
         Ok(())
     }
 }
@@ -361,5 +362,65 @@ mod tests {
         assert!(lock(&reg.state).closing.is_empty());
         drop(reg);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_cancel_write_failure_preserves_cancel_epoch_and_pending() {
+        for ended in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "kas-cancel-write-fail-{ended}-{}",
+                std::process::id()
+            ));
+            fs::remove_dir_all(&root).ok();
+            let (reg, _original) = kept_fixture(&root, SessionId(220));
+            let pending_handoff = SessionHandoff {
+                from: SessionId(220),
+                to: None,
+                account_id: "selected".into(),
+                error: None,
+            };
+            let scope = SwitchScope::Session(
+                SessionId(220),
+                krill_proto::usage::ProviderKind::Antigravity,
+            );
+            lock(&reg.account_handoffs).insert(SessionId(220), pending_handoff.clone());
+            lock(&reg.account_work.pending).insert(
+                scope,
+                crate::usage::accounts::switch_work::SwitchTarget::new(
+                    "selected".into(),
+                    false,
+                    false,
+                ),
+            );
+            reg.save_account_handoffs().unwrap();
+            if ended {
+                lock(&reg.state).exited.insert(SessionId(220), 0);
+            }
+            fs::remove_file(root.join(FILE)).unwrap();
+            fs::create_dir(root.join(FILE)).unwrap();
+
+            let before_epoch = reg.account_work.cancel_epoch(SessionId(220));
+            assert!(
+                reg.cancel_account_switch(SessionId(220), None).is_err(),
+                "ended={ended}: persistence failure must return error"
+            );
+            assert_eq!(
+                reg.account_work.cancel_epoch(SessionId(220)),
+                before_epoch,
+                "ended={ended}: cancel_epoch must not bump when handoff write fails"
+            );
+            assert_eq!(
+                lock(&reg.account_handoffs).get(&SessionId(220)),
+                Some(&pending_handoff),
+                "ended={ended}: Pending handoff must stay restored on write failure"
+            );
+            assert!(
+                lock(&reg.account_work.pending).contains_key(&scope),
+                "ended={ended}: pending switch target must stay queued on write failure"
+            );
+
+            drop(reg);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }

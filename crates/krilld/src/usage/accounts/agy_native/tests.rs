@@ -1821,6 +1821,8 @@ fn select_account_for_handoff_switches_native_slot_preserves_refreshed_tokens_an
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let vault_mem = Arc::new(Mutex::new(AntigravityAccountVault::default()));
+    let locked_status = Arc::new(Mutex::new(None));
+    let reset_calls = Arc::new(Mutex::new(0));
     let cred_a_v1 = agy_credential_json("sub-a", "a@example.test", "acc-a-v1", "ref-a", true);
     let cred_a_v2 = agy_credential_json("sub-a", "a@example.test", "acc-a-v2", "ref-a", true);
     let cred_b = agy_credential_json("sub-b", "b@example.test", "acc-b-v1", "ref-b", true);
@@ -1828,8 +1830,10 @@ fn select_account_for_handoff_switches_native_slot_preserves_refreshed_tokens_an
     let sign_in_active = Arc::new(AtomicBool::new(false));
     let guard_flag = Arc::clone(&sign_in_active);
     let svc = AntigravityAccountService::new_with_launch_restore(
-        Box::new(MemoryStore {
+        Box::new(LockableMemoryStore {
             vault: Arc::clone(&vault_mem),
+            locked_status: Arc::clone(&locked_status),
+            reset_calls,
         }),
         Box::new(MemoryBackend {
             raw: Arc::clone(&native),
@@ -1853,6 +1857,18 @@ fn select_account_for_handoff_switches_native_slot_preserves_refreshed_tokens_an
     // Active & selected is A, and running agy refreshed A's token in the native slot.
     svc.select_account(&id_a).unwrap();
     *native.lock().unwrap() = Some(cred_a_v2.clone());
+
+    // While the legacy vault is ACL-locked, an explicit handoff switch MUST fail closed
+    // (never return Ok(false) and spawn a replacement under the old credential slot).
+    *locked_status.lock().unwrap() = Some(-25308);
+    let locked_err = svc.select_account_for_handoff(&id_b).unwrap_err();
+    assert!(!locked_err.is_empty());
+    assert_eq!(native.lock().unwrap().as_deref(), Some(cred_a_v2.as_str()));
+    assert_eq!(
+        vault_mem.lock().unwrap().selected_account_id.as_deref(),
+        Some(id_a.as_str())
+    );
+    *locked_status.lock().unwrap() = None;
 
     // While an in-app sign-in is active, handoff credential switch must fail without overwriting.
     sign_in_active.store(true, Ordering::Release);

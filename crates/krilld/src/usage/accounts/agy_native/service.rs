@@ -503,18 +503,9 @@ impl AntigravityAccountService {
         }
         crate::usage::direct::agy::run_account_op(|| {
             let _guard = lock(&self.op_lock);
-            let (mut vault, current) = match self.reconcile(Some(id)) {
-                Ok(pair) => pair,
-                Err(ReconcileError::LegacyVaultLocked { status }) => {
-                    warn_vault_locked_once(
-                        "select_account_for_handoff",
-                        status,
-                        "skipping Antigravity handoff credential switch because legacy vault is ACL-locked",
-                    );
-                    return Ok(false);
-                }
-                Err(ReconcileError::Other(msg)) => return Err(msg),
-            };
+            let (mut vault, current) = self
+                .reconcile(Some(id))
+                .map_err(ReconcileError::into_message)?;
             let selected = vault
                 .accounts
                 .iter()

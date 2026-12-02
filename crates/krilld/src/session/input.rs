@@ -161,6 +161,9 @@ fn write_all(
             Ok(n) => {
                 state.record(bytes.get(..n).unwrap_or_default());
                 if state.paste || state.matched > 0 {
+                    if state.owner.is_none() {
+                        state.owner = Some(thread::current().id());
+                    }
                     if state.peer.is_none() {
                         state.peer = peer.map(|fd| fd.try_clone_to_owned()).transpose()?;
                     }
@@ -201,6 +204,9 @@ fn write_all(
     let (written, result) = tap.0.writer.write(bytes, || alive(tap, peer));
     state.record(bytes.get(..written).unwrap_or_default());
     if state.paste || state.matched > 0 {
+        if state.owner.is_none() {
+            state.owner = Some(thread::current().id());
+        }
         if state.peer.is_none() {
             state.peer = peer.map(|fd| fd.try_clone_to_owned()).transpose()?;
         }

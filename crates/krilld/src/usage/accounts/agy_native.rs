@@ -165,27 +165,34 @@ pub(crate) fn vault_has_account(home: &Path, state_dir: Option<&Path>, id: &str)
 
 /// Fast `(id, label)` projection from the encrypted native Antigravity vault for `SessionAccounts`
 /// badge labels (never spawns OS keyring probes; caller caches by vault file metadata stamp).
-pub(crate) fn vault_account_labels(home: &Path, state_dir: Option<&Path>) -> Vec<(String, String)> {
+/// Returns `None` when the vault file exists but cannot be read/decrypted (e.g. transiently locked
+/// OS keychain) so callers avoid caching an empty fallback.
+pub(crate) fn vault_account_labels(
+    home: &Path,
+    state_dir: Option<&Path>,
+) -> Option<Vec<(String, String)>> {
     let path = vault_path(home, state_dir);
     if !path.is_file() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let Ok(vault) = store::EncryptedAntigravityAccountStore::new(path).read() else {
-        return Vec::new();
-    };
-    vault
-        .accounts
-        .into_iter()
-        .filter_map(|acc| {
-            let label = acc
-                .email
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)?;
-            Some((acc.id, label))
-        })
-        .collect()
+    let vault = store::EncryptedAntigravityAccountStore::new(path)
+        .read()
+        .ok()?;
+    Some(
+        vault
+            .accounts
+            .into_iter()
+            .filter_map(|acc| {
+                let label = acc
+                    .email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)?;
+                Some((acc.id, label))
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn is_host_agy_dir(dir: &Path, host_agy: &Path) -> bool {

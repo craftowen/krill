@@ -316,3 +316,50 @@ fn multi_chunk_bracketed_paste_clears_peer_and_owner_on_completion() {
     assert_eq!(received.len(), expected_len);
     session.wait().expect("PTY fixture operation");
 }
+
+#[cfg(unix)]
+#[test]
+fn prefix_bytes_before_unclosed_bracketed_paste_retain_owner_for_finish_input() {
+    use krill_proto::os::net::UnixStream;
+    use std::os::fd::AsFd as _;
+
+    let (session, mut user) = fixture();
+    let tap = session.tap();
+    let (peer_a, _peer_b) = UnixStream::pair().expect("unix stream pair");
+
+    // Large normal prefix forces multiple partial PTY writes before the unclosed START marker.
+    let mut payload = vec![b'x'; 16 * 1024];
+    payload.extend_from_slice(b"\x1b[200~unclosed");
+    let expected_total = payload.len() + b"\x1b[201~".len();
+
+    let reader = thread::spawn(move || read_until(&mut user, expected_total));
+    write_input(&tap, &payload, Some(peer_a.as_fd())).expect("prefix + unclosed paste");
+
+    {
+        let state = lock(&tap.0.input);
+        assert!(state.paste, "unclosed paste must stay open");
+        assert_eq!(
+            state.owner,
+            Some(thread::current().id()),
+            "partial write clearing owner after prefix bytes must re-assign owner when paste opens"
+        );
+        assert!(state.peer.is_some(), "open paste must track client peer fd");
+    }
+
+    finish_input(&tap);
+
+    {
+        let state = lock(&tap.0.input);
+        assert!(!state.paste, "finish_input must close the open paste");
+        assert!(state.owner.is_none());
+        assert!(state.peer.is_none());
+    }
+
+    let received = reader.join().expect("reader thread");
+    assert_eq!(received.len(), expected_total);
+    assert!(
+        received.ends_with(b"\x1b[201~"),
+        "finish_input must write bracketed paste END marker"
+    );
+    session.wait().expect("PTY fixture operation");
+}
