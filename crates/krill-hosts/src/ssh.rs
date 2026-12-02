@@ -218,6 +218,10 @@ impl SshOptions {
         let forward = format!("{}:{}", local.display(), remote.display());
         args.extend([
             "-o".to_owned(),
+            "ControlMaster=no".to_owned(),
+            "-o".to_owned(),
+            "ControlPath=none".to_owned(),
+            "-o".to_owned(),
             "ExitOnForwardFailure=yes".to_owned(),
             "-o".to_owned(),
             "StreamLocalBindUnlink=yes".to_owned(),
@@ -1124,8 +1128,68 @@ fn is_control_socket_name(name: &str) -> Option<u32> {
     pid.parse::<u32>().ok().filter(|&p| p > 0)
 }
 
+#[cfg(unix)]
+fn forward_socket_pid(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(".sock")?;
+    if let Some(rest) = stem.strip_prefix("f-") {
+        let (pid, seq) = rest.split_once('-')?;
+        if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return pid.parse::<u32>().ok().filter(|&p| p > 0);
+    }
+    let rest = stem.strip_prefix("fwd-")?;
+    // `fwd-<slug>-<pid>-<seq>.sock`: `<slug>` may itself contain `-`, so parse from the right.
+    let (prefix, seq) = rest.rsplit_once('-')?;
+    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (slug, pid) = prefix.rsplit_once('-')?;
+    if slug.is_empty() {
+        return None;
+    }
+    pid.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+#[cfg(unix)]
+fn unix_pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || i32::try_from(pid).is_err() {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+        if std::path::Path::new("/proc/self").exists() {
+            return false;
+        }
+    }
+    // `krill-hosts` forbids `unsafe`, so probe liveness via POSIX `/bin/kill -0 <pid>`
+    // with `LC_ALL=C` (same semantics as `kill(pid, 0)`: exit 0 or EPERM => alive; ESRCH => dead).
+    let Ok(output) = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if output.status.success() {
+        return true;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    stderr.contains("operation not permitted") || stderr.contains("not owner")
+}
+
 /// 소유 프로세스가 SIGKILL로 죽어 `Drop`이 못 지운 포워딩 소켓(`fwd-*`·`f-*`)과
-/// `ControlMaster` 소켓(`c-<pid>-*`)을 지운다. 듣는 쪽이 없어 연결이 거부되는 것만 지우므로 살아 있는 다른 터널은 남는다.
+/// `ControlMaster` 소켓(`c-<pid>-*`)을 지운다. 소유 PID가 살아 있는 소켓은 연결 프로브를 생략해
+/// 다른 창·자신의 활성 터널에 불필요한 연결을 열지 않고, PID가 죽었거나 파싱할 수 없을 때만 연결 거부 여부를 확인해 지운다.
 #[cfg(unix)]
 fn sweep_stale_forwards(dir: &Path, min_age: Duration) {
     use std::os::unix::fs::FileTypeExt as _;
@@ -1133,6 +1197,7 @@ fn sweep_stale_forwards(dir: &Path, min_age: Duration) {
         return;
     };
     let self_pid = std::process::id();
+    let mut pid_alive = std::collections::HashMap::<u32, bool>::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -1142,7 +1207,8 @@ fn sweep_stale_forwards(dir: &Path, min_age: Duration) {
         if !is_forward && control_pid.is_none() {
             continue;
         }
-        if control_pid == Some(self_pid) {
+        let owner_pid = control_pid.or_else(|| forward_socket_pid(&name));
+        if owner_pid == Some(self_pid) {
             continue;
         }
         let old = entry
@@ -1151,6 +1217,14 @@ fn sweep_stale_forwards(dir: &Path, min_age: Duration) {
             .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= min_age));
         if !old {
             continue;
+        }
+        if let Some(pid) = owner_pid {
+            let alive = *pid_alive
+                .entry(pid)
+                .or_insert_with(|| unix_pid_is_alive(pid));
+            if alive {
+                continue;
+            }
         }
         let path = entry.path();
         let is_dead = match entry.file_type() {
