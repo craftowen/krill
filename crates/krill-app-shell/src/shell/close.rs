@@ -198,7 +198,9 @@ impl Shell {
         session: krill_proto::SessionId,
         cx: &mut Context<Self>,
     ) {
-        // Also cover a Create result published before the pane received its ID.
+        // Also cover a Create result published before the pane received its ID, and retain
+        // while disconnected so stale offline snapshots cannot resurrect the closed tab until
+        // the host reconnects or the user explicitly reopens the session.
         self.workspace_closing.insert((host.clone(), session));
         let call = self
             .target_for_host(host)

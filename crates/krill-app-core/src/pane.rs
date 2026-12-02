@@ -1428,6 +1428,10 @@ impl<W: Write> Pane<W> {
         )
     }
 
+    pub fn account_switch_failed(&self) -> bool {
+        self.account_input == AccountInput::Failed
+    }
+
     /// Keep a hidden pane alive until its held prompts have reached the replacement PTY.
     pub fn keep_account_input(&self) -> bool {
         self.account_switching()
@@ -1964,13 +1968,19 @@ impl<W: Write> Pane<W> {
     }
 
     fn refresh(&mut self) {
-        if self
-            .history
-            .stable
-            .as_ref()
-            .is_some_and(|cache| !cache.can_compose(usize::from(self.view.screen.lines)))
+        let lines = usize::from(self.view.screen.lines);
+        if let Some(cache) = self.history.stable.as_mut()
+            && !cache.can_compose(lines)
         {
-            return;
+            if cache.is_stopped() {
+                cache.fit_stopped_lines(lines);
+                self.history.offset = cache.visible();
+                if self.history.offset == 0 {
+                    self.history.reset();
+                }
+            } else {
+                return;
+            }
         }
         #[cfg(target_os = "macos")]
         let _work = crate::responsiveness::work("pane.refresh");

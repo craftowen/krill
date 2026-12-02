@@ -20,6 +20,8 @@ const GIVE_UP_AFTER_RELEASE: Duration = Duration::from_millis(600);
 
 pub(super) struct PendingClick {
     pane: PaneId,
+    host: krill_app_core::hosts::HostId,
+    session: Option<krill_proto::SessionId>,
     generation: u64,
     position: Point<Pixels>,
     modifiers: Modifiers,
@@ -58,12 +60,15 @@ impl Shell {
         let Some(call) = self.workflow_call_for_key(&key) else {
             return false;
         };
-        let remote = self.layout.host(pane).is_remote();
+        let host = self.layout.host(pane).clone();
+        let remote = host.is_remote();
         let cwd = self.pane_cwd(pane, cx);
         self.files.agent_click_generation = self.files.agent_click_generation.wrapping_add(1);
         let generation = self.files.agent_click_generation;
         self.files.agent_click = Some(PendingClick {
             pane,
+            host,
+            session: self.layout.session(pane),
             generation,
             position: e.position,
             modifiers: e.modifiers,
@@ -143,11 +148,26 @@ impl Shell {
         let Some(pending) = self.files.agent_click.take() else {
             return;
         };
+        if !self.layout.pane_exists(pending.pane)
+            || self.layout.host(pending.pane) != &pending.host
+            || self.layout.session(pending.pane) != pending.session
+        {
+            return;
+        }
         match target {
             Some(Target::File(link)) => {
-                self.activate_terminal_file(link, terminal_menu::FileAction::Open, cx);
+                self.activate_terminal_file_on(
+                    pending.pane,
+                    link,
+                    terminal_menu::FileAction::Open,
+                    cx,
+                );
             }
-            Some(Target::Folder(path)) => cx.reveal_path(&path),
+            Some(Target::Folder(path)) => {
+                if !pending.host.is_remote() && self.layout.focused() == Some(pending.pane) {
+                    cx.reveal_path(&path);
+                }
+            }
             None => {
                 self.mouse_input(
                     pending.pane,
@@ -400,5 +420,102 @@ mod tests {
         assert!(resolve("/definitely/missing.pdf", None, false).is_none());
         assert!(resolve("https://example.com/a.pdf", None, false).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// TERM-UI-7: async `finish_agent_click` must target the clicked remote pane's host even
+    /// after focus moved to a local pane, and abort cleanly if the pane was rebound or closed.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn finish_agent_click_scopes_to_clicked_pane_host_and_validates_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::shell::tests::{open, state_path};
+        use krill_app_core::hosts::HostId;
+        use krill_proto::SessionId;
+
+        let (view, cx) = open(cx, state_path("term-ui-7-agent-link"));
+        let remote = HostId::Remote("studio".into());
+        let remote_file = PathBuf::from("/remote/repo/src/lib.rs");
+
+        view.update(cx, |s, cx| {
+            let local_pane = s.layout.focused().unwrap();
+            s.layout.split(super::super::Axis::Horizontal);
+            let remote_pane = s.layout.focused().unwrap();
+            s.layout.set_host(remote_pane, remote.clone());
+            s.layout.set_session(remote_pane, SessionId(701));
+            // Focus moves back to local_pane while async lookup was in flight on remote_pane.
+            s.layout.focus(local_pane);
+            assert_eq!(s.layout.focused(), Some(local_pane));
+
+            // 1. Stale session: pane rebound to a different session -> abort without opening.
+            s.files.agent_click = Some(PendingClick {
+                pane: remote_pane,
+                host: remote.clone(),
+                session: Some(SessionId(700)),
+                generation: 1,
+                position: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                modifiers: Modifiers::default(),
+                released: None,
+            });
+            s.finish_agent_click(
+                1,
+                Some(Target::File(PathLink {
+                    column: 0,
+                    cols: 0,
+                    path: remote_file.clone(),
+                    line: Some(12),
+                    col: None,
+                })),
+                cx,
+            );
+            assert!(
+                s.layout.files().next().is_none(),
+                "mismatched session must abort without opening any file pane"
+            );
+
+            // 2. Remote Folder target: must never call local reveal_path or open a file pane.
+            s.files.agent_click = Some(PendingClick {
+                pane: remote_pane,
+                host: remote.clone(),
+                session: Some(SessionId(701)),
+                generation: 2,
+                position: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                modifiers: Modifiers::default(),
+                released: None,
+            });
+            s.finish_agent_click(2, Some(Target::Folder(PathBuf::from("/remote/dir"))), cx);
+            assert!(s.layout.files().next().is_none());
+
+            // 3. Valid remote File target while local pane is focused -> opens on remote host,
+            //    NOT on the focused local pane's host!
+            s.files.agent_click = Some(PendingClick {
+                pane: remote_pane,
+                host: remote.clone(),
+                session: Some(SessionId(701)),
+                generation: 3,
+                position: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                modifiers: Modifiers::default(),
+                released: None,
+            });
+            s.finish_agent_click(
+                3,
+                Some(Target::File(PathLink {
+                    column: 0,
+                    cols: 0,
+                    path: remote_file.clone(),
+                    line: Some(42),
+                    col: None,
+                })),
+                cx,
+            );
+            let opened: Vec<_> = s.layout.files().collect();
+            assert_eq!(opened.len(), 1);
+            assert_eq!(
+                s.layout.host(opened[0].0),
+                &remote,
+                "async remote file link must open on the clicked remote host, not focused local host"
+            );
+            assert_eq!(opened[0].1, remote_file.as_path());
+        });
     }
 }

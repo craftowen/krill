@@ -2316,6 +2316,16 @@ impl Shell {
         if self.session_agent_state(&key.0, key.1, cx) == krill_proto::control::AgentState::Exited {
             return Some(ChatSubmitBlock::ExitedSession);
         }
+        if let Some(pane) = self.chat_pane(key)
+            && let Some(live) = self.live.get(&pane)
+            && live.pane.account_switching()
+        {
+            return Some(if live.pane.account_switch_failed() {
+                ChatSubmitBlock::AccountSwitchFailed
+            } else {
+                ChatSubmitBlock::AccountSwitching
+            });
+        }
         // When routing via daemon Bot RPC (`SendBotChatPrompt`), `krilld` awaits `preamble_gate`
         // server-side even before the desktop PTY viewer finishes attaching. Otherwise, guard a
         // freshly attaching unlinked pane so Enter never clears & drops the draft (`CHAT-3`).
@@ -3423,6 +3433,10 @@ impl Shell {
         };
         if chat {
             self.pane_views.remove(&pane);
+            if self.pane_rename.as_ref().is_some_and(|r| r.pane == pane) {
+                self.pane_rename = None;
+                self.files.refocus = true;
+            }
         }
         self.layout.set_chat_view(pane, chat);
         // CHAT-7: Entering or re-entering Chat view on the focused pane focuses the composer
@@ -5892,6 +5906,8 @@ pub(super) enum ChatSubmitBlock {
     PausedBot,
     ExitedSession,
     Starting,
+    AccountSwitching,
+    AccountSwitchFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

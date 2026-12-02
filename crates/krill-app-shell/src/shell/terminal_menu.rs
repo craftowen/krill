@@ -29,16 +29,39 @@ impl Shell {
         action: FileAction,
         cx: &mut Context<Self>,
     ) {
+        if let Some(pane) = self.layout.focused() {
+            self.activate_terminal_file_on(pane, link, action, cx);
+        } else {
+            self.activate_terminal_file_inner(None, link, action, cx);
+        }
+    }
+
+    pub(super) fn activate_terminal_file_on(
+        &mut self,
+        pane: PaneId,
+        link: PathLink,
+        action: FileAction,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.layout.pane_exists(pane) {
+            return;
+        }
+        self.activate_terminal_file_inner(Some(pane), link, action, cx);
+    }
+
+    fn activate_terminal_file_inner(
+        &mut self,
+        pane: Option<PaneId>,
+        link: PathLink,
+        action: FileAction,
+        cx: &mut Context<Self>,
+    ) {
         let action = if matches!(action, FileAction::Open) && opens_in_default_app(&link.path) {
             FileAction::OpenDefault
         } else {
             action
         };
-        let remote = match self
-            .layout
-            .focused()
-            .map(|pane| self.file_host_for_pane(pane))
-        {
+        let remote = match pane.map(|p| self.file_host_for_pane(p)) {
             Some(super::files::FileHost::Remote(host, target)) => Some((host, *target)),
             // 전송이 없는 원격(끊김·시작 중): 같은 경로의 로컬 파일을 열거나 Finder에 보이지 않는다(APP-F01 후속).
             Some(super::files::FileHost::Unavailable(_))
@@ -55,7 +78,14 @@ impl Shell {
             _ => None,
         };
         match action {
-            FileAction::Open => self.open_path_link(link, cx),
+            FileAction::Open => {
+                if let Some(pane) = pane {
+                    let host = self.layout.host(pane).clone();
+                    self.open_path_link_on(host, link, cx);
+                } else {
+                    self.open_path_link(link, cx);
+                }
+            }
             FileAction::OpenDefault | FileAction::Reveal => {
                 if matches!(action, FileAction::Reveal) && remote.is_none() {
                     cx.reveal_path(&link.path);

@@ -17,7 +17,19 @@ struct Part<'a> {
     cells: &'a [Cell],
 }
 
-fn parse(parts: &[Part<'_>], line: u16, column: u16) -> Option<(Highlight, String)> {
+struct SoftParts<'a> {
+    parts: Vec<Part<'a>>,
+    clipped_top: bool,
+    clipped_bottom: bool,
+}
+
+fn parse(
+    parts: &[Part<'_>],
+    line: u16,
+    column: u16,
+    clipped_top: bool,
+    clipped_bottom: bool,
+) -> Option<(Highlight, String)> {
     let mut cells = Vec::new();
     let mut hit = None;
     let mut row_offset = 0;
@@ -36,10 +48,20 @@ fn parse(parts: &[Part<'_>], line: u16, column: u16) -> Option<(Highlight, Strin
         cells.extend_from_slice(part.cells);
     }
     let link = path_link::url_at(&cells, hit?)?;
+    let link_start = usize::from(link.column);
+    let link_end = link_start.checked_add(usize::from(link.cols))?;
+    let touches_top = clipped_top && link_start == 0;
+    let touches_bottom = clipped_bottom
+        && (link_end >= cells.len()
+            || cells
+                .get(link_end..)
+                .is_some_and(|tail| tail.iter().all(|c| !c.ch.is_whitespace() && c.ch != '\0')));
+    if touches_top || touches_bottom {
+        return None;
+    }
     let part = parts.iter().find(|p| p.line == usize::from(line))?;
-    let start = usize::from(link.column).max(row_offset);
-    let end =
-        (usize::from(link.column) + usize::from(link.cols)).min(row_offset + part.cells.len());
+    let start = link_start.max(row_offset);
+    let end = link_end.min(row_offset + part.cells.len());
     Some((
         Highlight {
             line,
@@ -57,23 +79,40 @@ fn wraps(screen: &Screen, line: usize) -> bool {
     })
 }
 
-fn soft_parts(screen: &Screen, line: usize) -> Option<Vec<Part<'_>>> {
+fn soft_parts(screen: &Screen, line: usize) -> Option<SoftParts<'_>> {
+    let mut total_cells = screen.rows.get(line)?.len();
+    if total_cells > MAX_CELLS {
+        return None;
+    }
     let mut first = line;
     let mut last = line;
-    while first > 0 && wraps(screen, first - 1) {
-        first -= 1;
-        if last - first >= MAX_ROWS {
-            return None;
+    loop {
+        let mut grew = false;
+        if last - first + 1 < MAX_ROWS
+            && first > 0
+            && wraps(screen, first - 1)
+            && let Some(row) = screen.rows.get(first - 1)
+            && total_cells.saturating_add(row.len()) <= MAX_CELLS
+        {
+            first -= 1;
+            total_cells += row.len();
+            grew = true;
+        }
+        if last - first + 1 < MAX_ROWS
+            && last + 1 < screen.rows.len()
+            && wraps(screen, last)
+            && let Some(row) = screen.rows.get(last + 1)
+            && total_cells.saturating_add(row.len()) <= MAX_CELLS
+        {
+            last += 1;
+            total_cells += row.len();
+            grew = true;
+        }
+        if !grew {
+            break;
         }
     }
-    while wraps(screen, last) {
-        last += 1;
-        if last - first >= MAX_ROWS {
-            return None;
-        }
-        screen.rows.get(last)?;
-    }
-    (first..=last)
+    let parts = (first..=last)
         .map(|line| {
             Some(Part {
                 line,
@@ -81,7 +120,14 @@ fn soft_parts(screen: &Screen, line: usize) -> Option<Vec<Part<'_>>> {
                 cells: screen.rows.get(line)?,
             })
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    let clipped_top = first > 0 && wraps(screen, first - 1);
+    let clipped_bottom = wraps(screen, last);
+    Some(SoftParts {
+        parts,
+        clipped_top,
+        clipped_bottom,
+    })
 }
 
 /// 들여쓰기 뒤 공백 없는 URL 문자만 남긴다. 일반 문장·숨긴 글자·OSC 8은 합치지 않는다.
@@ -155,14 +201,21 @@ fn hard_parts(screen: &Screen, first: usize, hit: usize) -> Option<Vec<Part<'_>>
 pub(super) fn at(screen: &Screen, line: u16, column: u16) -> Option<(Highlight, String)> {
     let hit = usize::from(line);
     let soft = soft_parts(screen, hit)?;
-    if soft.len() > 1 {
-        return parse(&soft, line, column);
+    if soft.parts.len() > 1 {
+        return parse(
+            &soft.parts,
+            line,
+            column,
+            soft.clipped_top,
+            soft.clipped_bottom,
+        );
     }
     for first in (hit.saturating_sub(MAX_ROWS - 1)..=hit).rev() {
-        if let Some(parts) = hard_parts(screen, first, hit)
-            && let Some(link) = parse(&parts, line, column)
-        {
-            return Some(link);
+        if let Some(parts) = hard_parts(screen, first, hit) {
+            let clipped_bottom = parts.last().is_some_and(|p| wraps(screen, p.line));
+            if let Some(link) = parse(&parts, line, column, false, clipped_bottom) {
+                return Some(link);
+            }
         }
         if first < hit
             && screen
@@ -173,7 +226,13 @@ pub(super) fn at(screen: &Screen, line: u16, column: u16) -> Option<(Highlight, 
             break;
         }
     }
-    parse(&soft, line, column)
+    parse(
+        &soft.parts,
+        line,
+        column,
+        soft.clipped_top,
+        soft.clipped_bottom,
+    )
 }
 
 #[cfg(test)]

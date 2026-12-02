@@ -1139,6 +1139,7 @@ impl Shell {
         });
 
         let blocked_reason = self.chat_submit_blocked_reason(&key, cx);
+        let cancel_account_key = key.clone();
         let submission = if self.chat.prompt_tasks.contains_key(&key)
             || self.paste_queue.has_pending_for(pane)
         {
@@ -2683,6 +2684,12 @@ impl Shell {
                                             Some(super::ChatSubmitBlock::Starting) => {
                                                 krill_app_core::i18n::catalog::bots::GRP_STARTING.get()
                                             }
+                                            Some(super::ChatSubmitBlock::AccountSwitching) => {
+                                                ctext::ACCOUNT_SWITCHING_BLOCKED.get()
+                                            }
+                                            Some(super::ChatSubmitBlock::AccountSwitchFailed) => {
+                                                ctext::ACCOUNT_SWITCH_FAILED_BLOCKED.get()
+                                            }
                                             None => ctext::SEND.get(),
                                         };
                                         Button::new(SharedString::from(format!(
@@ -2725,6 +2732,77 @@ impl Shell {
                     ),
             );
 
+        let account_switch_block_strip = match blocked_reason {
+            Some(
+                reason @ (super::ChatSubmitBlock::AccountSwitching
+                | super::ChatSubmitBlock::AccountSwitchFailed),
+            ) => {
+                let failed = reason == super::ChatSubmitBlock::AccountSwitchFailed;
+                let (cancel_host, cancel_session) = cancel_account_key;
+                let strip_bg = if failed {
+                    palette.destructive.opacity(0.10)
+                } else {
+                    palette.accent.opacity(0.10)
+                };
+                let message = if failed {
+                    ctext::ACCOUNT_SWITCH_FAILED_BLOCKED.get()
+                } else {
+                    ctext::ACCOUNT_SWITCHING_BLOCKED.get()
+                };
+                Some(
+                    div()
+                        .id(SharedString::from(format!(
+                            "chat-account-switch-block-{}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-account-switch-block".into())
+                        .w_full()
+                        .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                        .min_w_0()
+                        .mb_1p5()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(ui::RADIUS_SM)
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(strip_bg)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(palette.foreground)
+                                .child(message),
+                        )
+                        .child(
+                            ui::ghost(
+                                SharedString::from(format!(
+                                    "chat-account-switch-cancel-{}",
+                                    pane.get()
+                                )),
+                                krill_app_core::i18n::catalog::shell::ACCOUNT_SWITCH_CANCEL_BTN
+                                    .get(),
+                            )
+                            .xsmall()
+                            .debug_selector(|| "chat-account-switch-cancel".into())
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.cancel_session_account_switch(
+                                        cancel_host.clone(),
+                                        cancel_session,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                )
+            }
+            _ => None,
+        };
+
         div()
             .w_full()
             .min_w_0()
@@ -2738,6 +2816,7 @@ impl Shell {
             .items_center()
             .children(worker_dock)
             .children(queued_strip)
+            .children(account_switch_block_strip)
             .child(inner_card)
             .children(workspace_footer)
             .into_any_element()

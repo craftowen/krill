@@ -988,6 +988,13 @@ pub struct SwitchSessionAccount {
     pub account_id: String,
 }
 
+/// Request to cancel a pending or failed account switch for a specific session on `host`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelSessionAccountSwitch {
+    pub host: HostId,
+    pub session: SessionId,
+}
+
 /// OWE-854: 사이드바 세션 행 메뉴의 '이름 변경'. 셸이 그 세션의 탭을 열고 탭 이름 변경(OWE-870)을 띄운다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenameSession(pub SessionId);
@@ -1191,6 +1198,7 @@ impl EventEmitter<OpenWorkspace> for Sidebar {}
 impl EventEmitter<CloseSession> for Sidebar {}
 impl EventEmitter<ContinueSession> for Sidebar {}
 impl EventEmitter<SwitchSessionAccount> for Sidebar {}
+impl EventEmitter<CancelSessionAccountSwitch> for Sidebar {}
 impl EventEmitter<RenameSession> for Sidebar {}
 impl EventEmitter<OpenFolder> for Sidebar {}
 impl EventEmitter<ReconnectHost> for Sidebar {}
@@ -1885,6 +1893,19 @@ impl Sidebar {
         self.rebuild(cx);
     }
 
+    /// 테스트에서 호스트의 머신 식별자를 설정한다.
+    #[doc(hidden)]
+    pub fn set_machine_identity_for_test(
+        &mut self,
+        host: HostId,
+        identity: Option<krill_proto::ipc::MachineIdentity>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.observe_machine(host, identity) {
+            self.rebuild(cx);
+        }
+    }
+
     fn snapshot_contains(snapshot: &Snapshot, path: &Path) -> bool {
         snapshot
             .trees
@@ -2393,6 +2414,10 @@ impl Sidebar {
                                     s.remote_closed_sessions.insert(id.clone(), closed);
                                     changed = true;
                                 }
+                                let host_id = HostId::Remote(id.clone());
+                                if s.profiles.observe(&host_id, &entry.snapshot) {
+                                    changed = true;
+                                }
                                 let repo_keys: Vec<PathBuf> =
                                     entry.snapshot.trees.keys().cloned().collect();
                                 let probed = s.remote_probed_repos.entry(id.clone()).or_default();
@@ -2401,7 +2426,6 @@ impl Sidebar {
                                         probe_repos.push(repo);
                                     }
                                 }
-                                let host_id = HostId::Remote(id.clone());
                                 s.prune_read_done_for_host(&host_id, cx);
                             } else {
                                 s.remote_probed_repos.remove(&id);
