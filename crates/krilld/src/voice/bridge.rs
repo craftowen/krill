@@ -19,7 +19,29 @@ const STREAM_FEED_TIMEOUT: Duration = Duration::from_secs(3);
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(20);
 const LEARN_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STREAM_ID_BYTES: usize = 128;
 const BRIDGE_PATH_ENV: &str = "KRILL_PIPITO_BRIDGE_PATH";
+
+/// Validates a voice streaming session identifier (`1..=128` safe ASCII token bytes)
+/// to prevent HTTP header / CRLF injection into `X-Stream-Id`.
+pub(crate) fn validate_stream_id(stream_id: &str) -> io::Result<&str> {
+    if stream_id.is_empty()
+        || stream_id.len() > MAX_STREAM_ID_BYTES
+        || !stream_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid stream_id",
+        ));
+    }
+    Ok(stream_id)
+}
+
+fn is_valid_bridge_token(token: &str) -> bool {
+    !token.trim().is_empty() && !token.bytes().any(|b| b.is_ascii_control())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BridgeDiscovery {
@@ -163,7 +185,7 @@ impl BridgeClient {
         let raw = fs::read_to_string(&path)?;
         let info: BridgeDiscovery = serde_json::from_str(&raw)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid bridge.json"))?;
-        if info.version != 1 || info.port == 0 || info.token.trim().is_empty() {
+        if info.version != 1 || info.port == 0 || !is_valid_bridge_token(&info.token) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unsupported bridge.json schema",
@@ -339,6 +361,7 @@ impl BridgeClient {
     }
 
     pub fn stream_feed(&self, stream_id: &str, pcm_s16le: &[u8]) -> io::Result<()> {
+        let stream_id = validate_stream_id(stream_id)?;
         if pcm_s16le.is_empty() {
             return Ok(());
         }
@@ -565,6 +588,17 @@ fn http_raw_request(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> io::Result<(u16, Vec<u8>)> {
+    if !is_valid_bridge_token(&bridge.token) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bridge token",
+        ));
+    }
+    let validated_stream_id = match stream_id {
+        Some(sid) => Some(validate_stream_id(sid)?),
+        None => None,
+    };
+
     let addr = SocketAddr::from(([127, 0, 0, 1], bridge.port));
     let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
     stream.set_read_timeout(Some(read_timeout))?;
@@ -575,7 +609,7 @@ fn http_raw_request(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n",
         bridge.port, bridge.token
     );
-    if let Some(sid) = stream_id {
+    if let Some(sid) = validated_stream_id {
         use std::fmt::Write as _;
         writeln!(header, "X-Stream-Id: {sid}\r").ok();
     }

@@ -3718,6 +3718,7 @@ impl Backend {
                 stream_id,
                 pcm_s16le_b64,
             } => {
+                crate::voice::validate_stream_id(&stream_id).map_err(|_| invalid())?;
                 let pcm = crate::voice::bridge::base64_decode(&pcm_s16le_b64)?;
                 if pcm.len() > krill_proto::voice::MAX_VOICE_AUDIO_CHUNK_BYTES {
                     return Err(invalid());
@@ -3729,6 +3730,7 @@ impl Backend {
                 stream_id,
                 pcm_s16le_b64,
             } => {
+                crate::voice::validate_stream_id(&stream_id).map_err(|_| invalid())?;
                 let tail = match pcm_s16le_b64.as_deref().map(str::trim) {
                     Some(b64) if !b64.is_empty() => crate::voice::bridge::base64_decode(b64)?,
                     _ => Vec::new(),
@@ -3748,7 +3750,8 @@ impl Backend {
                 }))
             }
             Action::VoiceStreamCancel { stream_id } => {
-                self.voice_service().stream_cancel(&stream_id);
+                crate::voice::validate_stream_id(&stream_id).map_err(|_| invalid())?;
+                self.voice_service().stream_cancel(&stream_id)?;
                 Ok(json!({"ok": true}))
             }
             Action::VoiceFeedback {

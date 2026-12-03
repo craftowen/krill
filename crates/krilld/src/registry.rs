@@ -4059,6 +4059,10 @@ impl Registry {
         self.status.get(id).state == control::AgentState::Exited
     }
 
+    pub(crate) fn is_agent_session_active(&self, id: SessionId) -> bool {
+        self.is_session_live(id) && !self.is_agent_exited(id)
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn set_agent_state_for_test(&self, id: SessionId, state: control::AgentState) {
         self.status.set_state_for_test(id, state);
@@ -5376,6 +5380,12 @@ impl Registry {
         let tap = self
             .session_tap(id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "bot session not live"))?;
+        if self.is_agent_exited(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "bot agent exited",
+            ));
+        }
         if !submit {
             return Self::deliver_input_to_tap(&tap, bytes, false);
         }

@@ -77,7 +77,13 @@ impl StateWriter {
                 let mut retry = first_retry;
                 loop {
                     if let Some((version, bytes)) = state.latest.take() {
-                        state.last_error = None;
+                        if state
+                            .last_error
+                            .as_ref()
+                            .is_some_and(|(failed_ver, _, _)| *failed_ver == version)
+                        {
+                            state.last_error = None;
+                        }
                         drop(state);
                         let result = write(&bytes);
                         if let Err(err) = &result {
@@ -103,10 +109,17 @@ impl StateWriter {
                                     // Preserve this snapshot unless a newer save superseded it.
                                     state.latest.get_or_insert((version, bytes));
                                     let wait_result = changed
-                                        .wait_timeout_while(state, retry, |s| !s.closed)
+                                        .wait_timeout_while(state, retry, |s| {
+                                            !s.closed
+                                                && s.latest
+                                                    .as_ref()
+                                                    .is_none_or(|(v, _)| *v <= version)
+                                        })
                                         .unwrap_or_else(PoisonError::into_inner);
                                     state = wait_result.0;
-                                    retry = retry.saturating_mul(2).min(max_retry);
+                                    if wait_result.1.timed_out() {
+                                        retry = retry.saturating_mul(2).min(max_retry);
+                                    }
                                 }
                             }
                         }
@@ -362,6 +375,48 @@ mod tests {
         writer
             .flush_saved(Some(v1), Duration::from_secs(2))
             .unwrap();
+        writer.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn newer_snapshot_wakes_error_backoff_immediately_for_fast_flush_saved() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let writer = StateWriter::start_with_retry(
+            "fast-wakeup",
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            move |_bytes| {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "transient disk error",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+
+        let v1 = writer.save(b"snapshot-1".to_vec());
+        let err = writer
+            .flush_saved(Some(v1), Duration::from_millis(500))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+
+        // Disk has recovered: saving v2 must wake the 5s retry backoff immediately.
+        let started = Instant::now();
+        let v2 = writer.save(b"snapshot-2".to_vec());
+        writer
+            .flush_saved(Some(v2), Duration::from_millis(500))
+            .expect("newer snapshot must wake backoff and persist promptly");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "flush_saved waited too long during backoff: {:?}",
+            started.elapsed()
+        );
         writer.shutdown(Duration::from_secs(1));
     }
 }

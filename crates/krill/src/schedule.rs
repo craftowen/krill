@@ -3,8 +3,8 @@
 //! MK-101: atomically edit daemon schedule configuration and inspect launch history.
 
 use std::ffi::OsString;
-use std::fs;
 use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 
 use krill_proto::daemon::{self, Paths};
@@ -398,7 +398,7 @@ fn parse_entry_flags(entry: &mut Schedule, args: &[&str]) -> io::Result<bool> {
                     "--time" => time = Some(value),
                     "--day" => day = Some(value),
                     "--cwd" | "--workdir" | "--repo" | "--workspace" => {
-                        entry.cwd = fs::canonicalize(value)?
+                        entry.cwd = krill_proto::os::canonicalize(Path::new(value))?
                             .into_os_string()
                             .into_string()
                             .map_err(|_| error("cwd must be UTF-8"))?;
@@ -507,6 +507,7 @@ fn usage_error(e: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn automation_aliases_name_ids_presets_and_new_flags_roundtrip() {
@@ -764,6 +765,44 @@ mod tests {
         assert!(execute_in(&dir, &["bogus", "help"], false).is_err());
         assert!(execute_in(&dir, &["bogus", "--help"], false).is_err());
         assert!(execute_in(&dir, &["show", "--help"], false).is_ok());
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn schedule_add_canonicalizes_cwd_without_verbatim_prefix() {
+        let dir =
+            std::env::temp_dir().join(format!("krill-sched-canon-cwd-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+
+        execute_in(
+            &dir,
+            &[
+                "add",
+                "canon",
+                "--cron",
+                "0 9 * * *",
+                "--cwd",
+                dir.to_str().unwrap(),
+                "--prompt",
+                "check",
+                "--agent",
+                "claude",
+            ],
+            false,
+        )
+        .unwrap();
+        let saved = Schedules::load(&dir).unwrap();
+        let cwd = &saved.schedule[0].cwd;
+        assert!(
+            !cwd.starts_with(r"\\?\"),
+            "saved schedule cwd must never carry Windows verbatim prefix: {cwd}"
+        );
+        assert_eq!(
+            Path::new(cwd),
+            krill_proto::os::canonicalize(&dir).unwrap().as_path()
+        );
 
         drop(fs::remove_dir_all(&dir));
     }

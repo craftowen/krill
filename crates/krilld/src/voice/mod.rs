@@ -12,7 +12,7 @@ pub mod vocab;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +26,40 @@ use krill_proto::voice::{
 use bridge::{BridgeClient, StreamStartPayload, TranscribePayload, base64_encode};
 use context::ContextCache;
 use vocab::{VocabStore, now_unix_ms};
+
+pub(crate) use bridge::validate_stream_id;
+
+/// 동시 실행 가능한 비동기 음성 스트림 취소 스레드 상한.
+const MAX_CONCURRENT_CANCEL_THREADS: usize = 4;
+static ACTIVE_CANCEL_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct CancelThreadGuard(());
+
+impl CancelThreadGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_CANCEL_THREADS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_CANCEL_THREADS {
+                return None;
+            }
+            match ACTIVE_CANCEL_THREADS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(())),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for CancelThreadGuard {
+    fn drop(&mut self) {
+        ACTIVE_CANCEL_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// 청크 업로드 만료 시간.
 const CHUNK_UPLOAD_TTL: Duration = Duration::from_secs(60);
@@ -434,13 +468,7 @@ impl VoiceService {
 
     /// 진행 중인 스트리밍 세션에 원시 s16le 모노 PCM 조각을 공급한다.
     pub fn stream_feed(&self, stream_id: &str, pcm_s16le: &[u8]) -> io::Result<()> {
-        let id = stream_id.trim();
-        if id.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "stream_id required",
-            ));
-        }
+        let id = validate_stream_id(stream_id)?;
         self.bridge.stream_feed(id, pcm_s16le)
     }
 
@@ -450,13 +478,7 @@ impl VoiceService {
         stream_id: &str,
         tail_pcm_s16le: &[u8],
     ) -> io::Result<VoiceTranscribeResult> {
-        let id = stream_id.trim();
-        if id.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "stream_id required",
-            ));
-        }
+        let id = validate_stream_id(stream_id)?;
         let resp = self.bridge.stream_finish(id, tail_pcm_s16le)?;
         Ok(VoiceTranscribeResult {
             silence: resp.silence,
@@ -470,19 +492,22 @@ impl VoiceService {
     }
 
     /// 진행 중인 스트리밍 세션을 비차단으로 취소한다.
-    pub fn stream_cancel(&self, stream_id: &str) {
-        let id = stream_id.trim().to_owned();
-        if id.is_empty() {
-            return;
-        }
+    pub fn stream_cancel(&self, stream_id: &str) -> io::Result<()> {
+        let id = validate_stream_id(stream_id)?.to_owned();
+        let Some(guard) = CancelThreadGuard::try_acquire() else {
+            return Ok(());
+        };
         let bridge = self.bridge.clone();
+        // `guard` moves into the closure and drops either if spawning fails or when the thread exits.
         thread::Builder::new()
             .name("krill-voice-cancel".to_owned())
             .stack_size(128 * 1024)
             .spawn(move || {
+                let _guard = guard;
                 bridge.stream_cancel(&id).ok();
             })
             .ok();
+        Ok(())
     }
 
     /// 전송 전 수정 피드백을 즉시 `auto_vocab`에 반영하고 Pipito `/local/learn`에 비동기 전달한다.
@@ -612,10 +637,10 @@ impl VoiceService {
                 Ok(res) => VoiceReply::Transcribed(res),
                 Err(err) => VoiceReply::Error(err.to_string()),
             },
-            VoiceRequest::StreamCancel { stream_id } => {
-                self.stream_cancel(&stream_id);
-                VoiceReply::StreamCancelled
-            }
+            VoiceRequest::StreamCancel { stream_id } => match self.stream_cancel(&stream_id) {
+                Ok(()) => VoiceReply::StreamCancelled,
+                Err(err) => VoiceReply::Error(err.to_string()),
+            },
         }
     }
 
