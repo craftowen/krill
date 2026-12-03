@@ -5297,3 +5297,32 @@ fn opening_bot_home_with_exited_agent_state_resumes_in_place_even_if_summary_liv
         );
     });
 }
+
+#[test]
+fn line_words_deduplicates_matching_chat_title_and_activity_text() {
+    use krill_bots_ui::bots::sidebar_view::RowLine;
+
+    let same = RowLine::Activity {
+        place: Some("국내 데이터센터 보유 기업 리스트".to_owned()),
+        text: "국내 데이터센터 보유 기업 리스트".to_owned(),
+        at: Some(1_000),
+    };
+    assert_eq!(
+        super::rows::line_words(&same),
+        (None, "국내 데이터센터 보유 기업 리스트".to_owned()),
+        "identical place and status text must not duplicate as `title · title`"
+    );
+
+    let distinct = RowLine::Activity {
+        place: Some("세무회계 일정 등록".to_owned()),
+        text: "캘린더 확인 중".to_owned(),
+        at: Some(1_000),
+    };
+    assert_eq!(
+        super::rows::line_words(&distinct),
+        (
+            Some("세무회계 일정 등록".to_owned()),
+            "캘린더 확인 중".to_owned()
+        )
+    );
+}
