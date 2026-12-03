@@ -7,12 +7,12 @@ use krill_proto::SessionId;
 use krill_proto::bots::catalog::{BotMcpAppCatalogEntry, BotTemplate, ComposioAppCatalogEntry};
 use krill_proto::bots::home::{count_memory_lines, parse_memory_facts};
 use krill_proto::bots::{
-    BotAccessRequest, BotConfig, BotConnectorStatus, BotConnectorTestResult, BotGroupChat,
-    BotGroupMessage, BotGroupRoomView, BotGroupView, BotId, BotItem, BotItemActor, BotItemLink,
-    BotItemsPage, BotMcpOAuthState, BotMcpToolConfig, BotMemoryHistoryEntry, BotMemoryTidyStatus,
-    BotMemoryTopicInfo, BotScheduleConfig, BotSessionSummary, BotSuggestion, BotToolRelayStatus,
-    ComposioConnectionInfo, DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp,
-    ExternalSource,
+    AskAdvice, BotAccessRequest, BotConfig, BotConnectorStatus, BotConnectorTestResult,
+    BotGroupChat, BotGroupMessage, BotGroupRoomView, BotGroupView, BotId, BotItem, BotItemActor,
+    BotItemLink, BotItemsPage, BotMcpOAuthState, BotMcpToolConfig, BotMemoryHistoryEntry,
+    BotMemoryTidyStatus, BotMemoryTopicInfo, BotRecentChat, BotScheduleConfig, BotSessionKind,
+    BotSessionSummary, BotSuggestion, BotToolRelayStatus, ComposioConnectionInfo,
+    DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp, ExternalSource,
 };
 use krill_proto::orchestration::SkillEntry;
 use serde::Serialize;
@@ -670,7 +670,25 @@ pub(crate) fn format_items_page(page: &BotItemsPage, json: bool) -> Result<Strin
 }
 
 pub(crate) fn format_item_detail(item: &BotItem, json: bool) -> Result<String, CliError> {
+    format_item_detail_with_advice(item, None, json)
+}
+
+pub(crate) fn format_item_detail_with_advice(
+    item: &BotItem,
+    advice: Option<&AskAdvice>,
+    json: bool,
+) -> Result<String, CliError> {
     if json {
+        if let Some(adv) = advice {
+            let mut val = serde_json::to_value(item).map_err(|e| CliError::fail(e.to_string()))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "advice".to_owned(),
+                    serde_json::to_value(adv).map_err(|e| CliError::fail(e.to_string()))?,
+                );
+            }
+            return to_json(&val);
+        }
         return to_json(item);
     }
     let mut out = String::new();
@@ -738,6 +756,9 @@ pub(crate) fn format_item_detail(item: &BotItem, json: bool) -> Result<String, C
                 }
             }
         }
+    }
+    if let Some(adv) = advice {
+        writeln!(out, "\n{}", adv.tip).ok();
     }
     Ok(out.trim_end().to_owned())
 }
@@ -1289,6 +1310,89 @@ pub(crate) fn format_suggestions(
         .ok();
     }
     Ok(out.trim_end().to_owned())
+}
+
+pub(crate) fn format_recent_chats(
+    bot_name: &str,
+    chats: &[BotRecentChat],
+    now_ms: u64,
+    json: bool,
+) -> Result<String, CliError> {
+    if json {
+        return to_json(&chats);
+    }
+    if chats.is_empty() {
+        return Ok(format!("{bot_name} has no recent chats in the last 48h."));
+    }
+    let address = bot_address_argument(bot_name);
+    let mut blocks: Vec<String> = Vec::with_capacity(chats.len().saturating_add(1));
+    for chat in chats {
+        let mut lines = Vec::new();
+        let name = if chat.kind == BotSessionKind::Home {
+            "Home Chat".to_owned()
+        } else if chat.title.trim().is_empty() {
+            "(untitled)".to_owned()
+        } else {
+            serde_json::to_string(chat.title.trim()).unwrap_or_else(|_| "(untitled)".to_owned())
+        };
+        let age = format_relative_age(chat.last_activity_at_ms, now_ms);
+        let state = if chat.live { "" } else { "  (dormant)" };
+        lines.push(format!(
+            "chat:{}  {name}  active {age}{state}",
+            chat.session_id.0
+        ));
+        if let Some(ref said) = chat.last_said {
+            let trimmed = said.trim();
+            if !trimmed.is_empty() {
+                lines.push(format!("  last said:  {trimmed}"));
+            }
+        }
+        for worker in &chat.running_workers {
+            let trimmed = worker.trim();
+            if !trimmed.is_empty() {
+                lines.push(format!("  worker running: {trimmed}"));
+            }
+        }
+        blocks.push(lines.join("\n"));
+    }
+    blocks.push(format!(
+        "Titles only help match your owner's words; if more than one chat fits, ask them which.\n\
+         Ask one: krill orchestration send --to {address} --chat <id> --type question|handoff --subject \"<text>\""
+    ));
+    Ok(blocks.join("\n\n"))
+}
+
+fn bot_address_argument(name: &str) -> String {
+    let address = format!("bot:{name}");
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'));
+    if plain {
+        address
+    } else {
+        let mut escaped = String::with_capacity(address.len().saturating_add(4));
+        escaped.push('"');
+        for ch in address.chars() {
+            if matches!(ch, '"' | '\\' | '$' | '`') {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        escaped.push('"');
+        escaped
+    }
+}
+
+fn format_relative_age(last_activity_at_ms: u64, now_ms: u64) -> String {
+    let diff_ms = now_ms.saturating_sub(last_activity_at_ms);
+    let minutes = diff_ms.saturating_add(30_000) / 60_000;
+    if minutes < 60 {
+        format!("{minutes}m ago")
+    } else {
+        let hours = minutes.saturating_add(30) / 60;
+        format!("{hours}h ago")
+    }
 }
 
 pub(crate) fn format_sessions(

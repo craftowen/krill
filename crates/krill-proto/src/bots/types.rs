@@ -2031,6 +2031,23 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
     }
 }
 
+/// Summary of one recent chat belonging to a bot (active within the last 48 h, newest first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotRecentChat {
+    pub session_id: crate::SessionId,
+    #[serde(default)]
+    pub title: String,
+    pub last_activity_at_ms: u64,
+    #[serde(default)]
+    pub last_said: Option<String>,
+    #[serde(default)]
+    pub running_workers: Vec<String>,
+    #[serde(default)]
+    pub kind: BotSessionKind,
+    #[serde(default)]
+    pub live: bool,
+}
+
 /// Reply target selection mode when sending a message in a bot group chat.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
