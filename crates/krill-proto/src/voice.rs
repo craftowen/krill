@@ -214,6 +214,29 @@ pub enum VoiceRequest {
     },
     ConfigGet,
     ConfigSet(VoiceConfigPatch),
+    StreamStart {
+        target_kind: Option<VoiceTargetKind>,
+        #[serde(default, deserialize_with = "opt_word_text")]
+        target_id: Option<String>,
+        refine: Option<bool>,
+        sample_rate: u32,
+    },
+    StreamFeed {
+        #[serde(deserialize_with = "word_text")]
+        stream_id: String,
+        #[serde(deserialize_with = "audio_chunk")]
+        pcm_s16le: Vec<u8>,
+    },
+    StreamFinish {
+        #[serde(deserialize_with = "word_text")]
+        stream_id: String,
+        #[serde(deserialize_with = "audio_chunk")]
+        pcm_s16le: Vec<u8>,
+    },
+    StreamCancel {
+        #[serde(deserialize_with = "word_text")]
+        stream_id: String,
+    },
 }
 
 impl VoiceRequest {
@@ -241,6 +264,13 @@ pub enum VoiceReply {
     FeedbackRecorded(VoiceFeedbackResult),
     Config(VoiceConfig),
     Error(#[serde(deserialize_with = "voice_text")] String),
+    StreamStarted {
+        #[serde(deserialize_with = "word_text")]
+        stream_id: String,
+        live: bool,
+    },
+    StreamFed,
+    StreamCancelled,
 }
 
 fn bounded_string<'de, D: serde::Deserializer<'de>, const MAX: usize>(
@@ -406,6 +436,23 @@ mod tests {
                 add_pinned: Some("Pipito".to_owned()),
                 ..VoiceConfigPatch::default()
             }),
+            VoiceRequest::StreamStart {
+                target_kind: Some(VoiceTargetKind::Session),
+                target_id: Some("42".to_owned()),
+                refine: Some(true),
+                sample_rate: 16_000,
+            },
+            VoiceRequest::StreamFeed {
+                stream_id: "s-1-0".to_owned(),
+                pcm_s16le: vec![0, 1, 2, 3],
+            },
+            VoiceRequest::StreamFinish {
+                stream_id: "s-1-0".to_owned(),
+                pcm_s16le: vec![4, 5],
+            },
+            VoiceRequest::StreamCancel {
+                stream_id: "s-1-0".to_owned(),
+            },
         ];
 
         for req in requests {
@@ -446,6 +493,12 @@ mod tests {
             }),
             VoiceReply::Config(VoiceConfig::default()),
             VoiceReply::Error("Pipito is not running".to_owned()),
+            VoiceReply::StreamStarted {
+                stream_id: "s-1-0".to_owned(),
+                live: true,
+            },
+            VoiceReply::StreamFed,
+            VoiceReply::StreamCancelled,
         ];
 
         for rep in replies {

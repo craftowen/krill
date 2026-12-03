@@ -12,7 +12,7 @@ pub mod vocab;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,9 +23,43 @@ use krill_proto::voice::{
     VoiceTargetKind, VoiceTranscribeResult,
 };
 
-use bridge::{BridgeClient, TranscribePayload, base64_encode};
+use bridge::{BridgeClient, StreamStartPayload, TranscribePayload, base64_encode};
 use context::ContextCache;
 use vocab::{VocabStore, now_unix_ms};
+
+pub(crate) use bridge::validate_stream_id;
+
+/// 동시 실행 가능한 비동기 음성 스트림 취소 스레드 상한.
+const MAX_CONCURRENT_CANCEL_THREADS: usize = 4;
+static ACTIVE_CANCEL_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct CancelThreadGuard(());
+
+impl CancelThreadGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_CANCEL_THREADS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_CANCEL_THREADS {
+                return None;
+            }
+            match ACTIVE_CANCEL_THREADS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(())),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for CancelThreadGuard {
+    fn drop(&mut self) {
+        ACTIVE_CANCEL_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// 청크 업로드 만료 시간.
 const CHUNK_UPLOAD_TTL: Duration = Duration::from_secs(60);
@@ -152,6 +186,8 @@ enum ChunkOutcome {
 #[derive(Debug)]
 pub struct TranscribeInput<'a> {
     pub audio_wav: Vec<u8>,
+    /// 단일 프레임 모바일 RPC에서 이미 검증된 Base64 WAV 문자열을 이중 인코딩 없이 전달한다.
+    pub audio_wav_b64: Option<String>,
     pub target_kind: Option<VoiceTargetKind>,
     pub target_id: Option<&'a str>,
     pub refine_override: Option<bool>,
@@ -159,6 +195,16 @@ pub struct TranscribeInput<'a> {
     pub upload_id: Option<&'a str>,
     pub chunk_index: u16,
     pub total_chunks: u16,
+}
+
+#[derive(Debug)]
+pub struct StreamStartInput<'a> {
+    pub target_kind: Option<VoiceTargetKind>,
+    pub target_id: Option<&'a str>,
+    pub target_cwd: Option<PathBuf>,
+    pub refine_override: Option<bool>,
+    pub target_lang: Option<&'a str>,
+    pub sample_rate: u32,
 }
 
 #[derive(Debug)]
@@ -267,6 +313,7 @@ impl VoiceService {
     pub fn transcribe(&self, input: TranscribeInput<'_>) -> io::Result<VoiceReply> {
         let TranscribeInput {
             audio_wav,
+            audio_wav_b64,
             target_kind,
             target_id,
             refine_override,
@@ -275,7 +322,7 @@ impl VoiceService {
             chunk_index,
             total_chunks,
         } = input;
-        let wav_bytes = if total_chunks > 1 {
+        let audio_wav_b64 = if total_chunks > 1 {
             let uid = upload_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -290,7 +337,7 @@ impl VoiceService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .put(uid, chunk_index, total_chunks, audio_wav)?;
-            match outcome {
+            let wav_bytes = match outcome {
                 ChunkOutcome::Pending { received, total } => {
                     return Ok(VoiceReply::ChunkAccepted {
                         upload_id: uid.to_owned(),
@@ -299,23 +346,44 @@ impl VoiceService {
                     });
                 }
                 ChunkOutcome::Complete(assembled) => assembled,
+            };
+            if wav_bytes.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty audio payload",
+                ));
             }
+            if wav_bytes.len() > MAX_ASSEMBLED_WAV_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "audio exceeds size cap",
+                ));
+            }
+            base64_encode(&wav_bytes)
+        } else if let Some(b64) = audio_wav_b64.filter(|s| !s.trim().is_empty()) {
+            let approx_bytes = b64.len() / 4 * 3;
+            if approx_bytes > MAX_ASSEMBLED_WAV_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "audio exceeds size cap",
+                ));
+            }
+            b64
         } else {
-            audio_wav
+            if audio_wav.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty audio payload",
+                ));
+            }
+            if audio_wav.len() > MAX_ASSEMBLED_WAV_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "audio exceeds size cap",
+                ));
+            }
+            base64_encode(&audio_wav)
         };
-
-        if wav_bytes.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "empty audio payload",
-            ));
-        }
-        if wav_bytes.len() > MAX_ASSEMBLED_WAV_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "audio exceeds size cap",
-            ));
-        }
 
         // 0ms 핫 패스: 메모리 캐시에서만 문맥 스냅샷 + 병합 단어장을 읽는다.
         let snapshot = self.context.snapshot(target_kind, target_id);
@@ -334,7 +402,6 @@ impl VoiceService {
             (refine, vocab, effective_lang)
         };
 
-        let audio_wav_b64 = base64_encode(&wav_bytes);
         let payload = TranscribePayload {
             audio_wav_b64: &audio_wav_b64,
             refine,
@@ -355,6 +422,92 @@ impl VoiceService {
             asr_ms: resp.asr_ms,
             refine_ms: resp.refine_ms,
         }))
+    }
+
+    /// Pipito 로컬 브리지 실시간 스트리밍 세션을 연다(`/local/stream/start`).
+    pub fn stream_start(&self, input: StreamStartInput<'_>) -> io::Result<(String, bool)> {
+        if let (Some(kind), Some(id)) = (input.target_kind, input.target_id) {
+            self.context
+                .schedule_git_refresh(kind, id, input.target_cwd);
+        }
+        let sample_rate = if (8_000..=96_000).contains(&input.sample_rate) {
+            input.sample_rate
+        } else {
+            16_000
+        };
+        let snapshot = self.context.snapshot(input.target_kind, input.target_id);
+        let now_ms = now_unix_ms();
+        let (refine, vocab, effective_target_lang) = {
+            let guard = self
+                .vocab
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let refine = input
+                .refine_override
+                .unwrap_or_else(|| guard.refine_enabled());
+            let vocab = guard.merged_vocab(&snapshot.session_vocab, now_ms);
+            let effective_lang = match input.target_lang {
+                Some(raw) => vocab::normalize_target_lang(raw),
+                None => guard.target_lang().map(str::to_owned),
+            };
+            (refine, vocab, effective_lang)
+        };
+        let payload = StreamStartPayload {
+            sample_rate,
+            refine,
+            mode: "refine",
+            target_lang: effective_target_lang.as_deref(),
+            vocab: &vocab,
+            surrounding: &snapshot.surrounding,
+            app: "Krill",
+            app_category: snapshot.app_category,
+        };
+        let resp = self.bridge.stream_start(&payload)?;
+        Ok((resp.stream_id, resp.live))
+    }
+
+    /// 진행 중인 스트리밍 세션에 원시 s16le 모노 PCM 조각을 공급한다.
+    pub fn stream_feed(&self, stream_id: &str, pcm_s16le: &[u8]) -> io::Result<()> {
+        let id = validate_stream_id(stream_id)?;
+        self.bridge.stream_feed(id, pcm_s16le)
+    }
+
+    /// 진행 중인 스트리밍 세션을 마무리하고 마지막 꼬리 PCM을 붙여 전사 결과를 받는다.
+    pub fn stream_finish(
+        &self,
+        stream_id: &str,
+        tail_pcm_s16le: &[u8],
+    ) -> io::Result<VoiceTranscribeResult> {
+        let id = validate_stream_id(stream_id)?;
+        let resp = self.bridge.stream_finish(id, tail_pcm_s16le)?;
+        Ok(VoiceTranscribeResult {
+            silence: resp.silence,
+            raw: resp.raw,
+            text: resp.text,
+            refined: resp.refined,
+            refine_error: resp.refine_error,
+            asr_ms: resp.asr_ms,
+            refine_ms: resp.refine_ms,
+        })
+    }
+
+    /// 진행 중인 스트리밍 세션을 비차단으로 취소한다.
+    pub fn stream_cancel(&self, stream_id: &str) -> io::Result<()> {
+        let id = validate_stream_id(stream_id)?.to_owned();
+        let Some(guard) = CancelThreadGuard::try_acquire() else {
+            return Ok(());
+        };
+        let bridge = self.bridge.clone();
+        // `guard` moves into the closure and drops either if spawning fails or when the thread exits.
+        thread::Builder::new()
+            .name("krill-voice-cancel".to_owned())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let _guard = guard;
+                bridge.stream_cancel(&id).ok();
+            })
+            .ok();
+        Ok(())
     }
 
     /// 전송 전 수정 피드백을 즉시 `auto_vocab`에 반영하고 Pipito `/local/learn`에 비동기 전달한다.
@@ -420,6 +573,7 @@ impl VoiceService {
                 total_chunks,
             } => match self.transcribe(TranscribeInput {
                 audio_wav,
+                audio_wav_b64: None,
                 target_kind,
                 target_id: target_id.as_deref(),
                 refine_override: refine,
@@ -445,6 +599,46 @@ impl VoiceService {
             VoiceRequest::ConfigGet => VoiceReply::Config(self.config_get()),
             VoiceRequest::ConfigSet(patch) => match self.config_set(patch) {
                 Ok(cfg) => VoiceReply::Config(cfg),
+                Err(err) => VoiceReply::Error(err.to_string()),
+            },
+            VoiceRequest::StreamStart {
+                target_kind,
+                target_id,
+                refine,
+                sample_rate,
+            } => {
+                let cwd = match (target_kind, target_id.as_deref()) {
+                    (Some(kind), Some(id)) => resolve_cwd(kind, id),
+                    _ => None,
+                };
+                match self.stream_start(StreamStartInput {
+                    target_kind,
+                    target_id: target_id.as_deref(),
+                    target_cwd: cwd,
+                    refine_override: refine,
+                    target_lang: None,
+                    sample_rate,
+                }) {
+                    Ok((stream_id, live)) => VoiceReply::StreamStarted { stream_id, live },
+                    Err(err) => VoiceReply::Error(err.to_string()),
+                }
+            }
+            VoiceRequest::StreamFeed {
+                stream_id,
+                pcm_s16le,
+            } => match self.stream_feed(&stream_id, &pcm_s16le) {
+                Ok(()) => VoiceReply::StreamFed,
+                Err(err) => VoiceReply::Error(err.to_string()),
+            },
+            VoiceRequest::StreamFinish {
+                stream_id,
+                pcm_s16le,
+            } => match self.stream_finish(&stream_id, &pcm_s16le) {
+                Ok(res) => VoiceReply::Transcribed(res),
+                Err(err) => VoiceReply::Error(err.to_string()),
+            },
+            VoiceRequest::StreamCancel { stream_id } => match self.stream_cancel(&stream_id) {
+                Ok(()) => VoiceReply::StreamCancelled,
                 Err(err) => VoiceReply::Error(err.to_string()),
             },
         }

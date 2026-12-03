@@ -133,6 +133,42 @@ pub(super) fn prepare(
     prepare_bound(provider, home, None, source, target, id, cwd, None)
 }
 
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
+    strip_verbatim_prefix(a) == strip_verbatim_prefix(b)
+        || same_file::is_same_file(a, b).unwrap_or(false)
+        || a.canonicalize()
+            .ok()
+            .zip(b.canonicalize().ok())
+            .is_some_and(|(ca, cb)| ca == cb)
+}
+
+/// Native Antigravity vault accounts share the host's `~/.gemini/antigravity-cli` directory even
+/// though `AccountInfo.host_default` is `false`. Treating `profile_dir` as a separate HOME would
+/// nest `.gemini/antigravity-cli/.gemini/antigravity-cli` and self-collide on SQLite WAL writes.
+pub(super) fn is_host_agy_target(home: &Path, target: &AccountInfo) -> bool {
+    if target.host_default {
+        return true;
+    }
+    let host_agy = accounts::host_default_dir(home, ProviderKind::Antigravity);
+    !target.profile_dir.is_empty() && same_path(Path::new(&target.profile_dir), &host_agy)
+}
+
+/// Earlier broken switches could leave a stray `~/.gemini/antigravity-cli/.gemini/...` folder.
+/// Never read or write it as a conversation profile.
+fn is_stray_nested_agy_dir(host_agy: &Path, candidate: &Path) -> bool {
+    let nested_gemini = host_agy.join(".gemini");
+    let stripped_nested = strip_verbatim_prefix(&nested_gemini);
+    let stripped_cand = strip_verbatim_prefix(candidate);
+    if stripped_cand.starts_with(stripped_nested) {
+        return true;
+    }
+    nested_gemini
+        .canonicalize()
+        .ok()
+        .zip(candidate.canonicalize().ok())
+        .is_some_and(|(n, c)| c.starts_with(&n))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "account switch transcript bridge requires provider, home, state_dir, accounts, and bound identity"
@@ -201,8 +237,10 @@ pub(super) fn prepare_bound(
             Some(destination)
         }
         ProviderKind::Antigravity => {
-            let target_root = if target.host_default {
-                to.to_path_buf()
+            let host_agy = accounts::host_default_dir(home, ProviderKind::Antigravity);
+            let target_is_host_agy = is_host_agy_target(home, target);
+            let target_root = if target_is_host_agy {
+                host_agy.clone()
             } else {
                 to.join(".gemini/antigravity-cli")
             };
@@ -217,18 +255,19 @@ pub(super) fn prepare_bound(
                         "bound transcript names a different conversation",
                     ));
                 }
+                Some((root, _)) if is_stray_nested_agy_dir(&host_agy, &root) => None,
                 Some((root, _)) => Some(root),
                 None => None,
             };
             let mut roots = crate::agent_history::vault::agy_candidate_dirs(&from, true);
-            let host_agy = accounts::host_default_dir(home, ProviderKind::Antigravity);
-            if !roots.iter().any(|r| r == &host_agy) {
+            roots.retain(|r| !is_stray_nested_agy_dir(&host_agy, r));
+            if !roots.iter().any(|r| same_path(r, &host_agy)) {
                 roots.push(host_agy.clone());
             }
             let bridged = agy::prepare(bound_root.as_deref(), &roots, &target_root, id)?;
-            if !target.host_default {
+            if !target_is_host_agy {
                 accounts::agy_native::sync_account_dir(home, state_dir, to);
-                if target_root != host_agy {
+                if !same_path(&target_root, &host_agy) {
                     agy::prepare(
                         Some(&target_root),
                         std::slice::from_ref(&target_root),
@@ -1356,6 +1395,85 @@ mod bound_path_tests {
             fs::read(home.join(".gemini/antigravity-cli/antigravity-oauth-token")).unwrap(),
             tok2
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_agy_vault_target_uses_host_agy_one_path_and_ignores_stray_nested_dir() {
+        let root =
+            std::env::temp_dir().join(format!("kas-agy-native-host-path-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let home = root.join("home");
+        let host_agy = home.join(".gemini/antigravity-cli");
+        let stray_nested = host_agy.join(".gemini/antigravity-cli");
+        fs::create_dir_all(host_agy.join("conversations")).unwrap();
+
+        let id = "22222222-3333-4444-8555-666666666666";
+        let host_db = host_agy.join("conversations").join(format!("{id}.db"));
+        let host_wal = host_agy.join("conversations").join(format!("{id}.db-wal"));
+        fs::write(&host_db, b"SQLite format 3\0host-conversation-v1").unwrap();
+        fs::write(&host_wal, b"initial-wal").unwrap();
+
+        // Case 1: Clean host_agy, target mimics native Antigravity vault AccountInfo
+        // (`host_default: false`, `profile_dir == ~/.gemini/antigravity-cli`).
+        let source = LaunchAccount {
+            id: "vault-a".into(),
+            env_key: "ANTIGRAVITY_CLI_HOME".into(),
+            dir: String::new(),
+        };
+        let target = AccountInfo {
+            id: "vault-b".into(),
+            provider: ProviderKind::Antigravity,
+            label: "b@example.test".into(),
+            email: Some("b@example.test".into()),
+            profile_dir: host_agy.display().to_string(),
+            active: true,
+            host_default: false,
+            stale: false,
+            usage: krill_proto::usage::Snapshot::default(),
+        };
+        let prepared = prepare_bound(
+            ProviderKind::Antigravity,
+            &home,
+            None,
+            &source,
+            &target,
+            id,
+            b"",
+            None,
+        )
+        .unwrap();
+        assert_eq!(prepared.path.as_deref(), Some(host_db.as_path()));
+        assert!(
+            !host_agy.join(".gemini").exists(),
+            "native vault switch must never create nested .gemini/antigravity-cli"
+        );
+        // Simulate replacement `agy` opening host_db and updating its WAL frames.
+        fs::write(&host_wal, b"replacement-agy-wal-frames-updated").unwrap();
+        prepared
+            .verify()
+            .expect("one-path host_agy bridge must not self-collide on replacement WAL writes");
+
+        // Case 2: Even when an earlier broken attempt left a conflicting stray nested copy
+        // (and even if bound_path pointed inside it), prepare_bound ignores the stray dir.
+        fs::create_dir_all(stray_nested.join("conversations")).unwrap();
+        let stray_db = stray_nested.join("conversations").join(format!("{id}.db"));
+        fs::write(&stray_db, b"SQLite format 3\0stale-divergent-copy").unwrap();
+        let prepared2 = prepare_bound(
+            ProviderKind::Antigravity,
+            &home,
+            None,
+            &source,
+            &target,
+            id,
+            b"",
+            Some(stray_db.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(prepared2.path.as_deref(), Some(host_db.as_path()));
+        fs::write(&host_wal, b"replacement-agy-wal-frames-v2").unwrap();
+        prepared2.verify().unwrap();
+
         fs::remove_dir_all(root).unwrap();
     }
 }

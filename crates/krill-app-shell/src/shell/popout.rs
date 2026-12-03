@@ -280,11 +280,15 @@ fn open_floating(
                             return;
                         };
                         let host_changed = shell.layout.host(pane) != &want_host;
-                        let target_missing =
-                            want_host.is_remote() && !shell.host_targets.contains_key(&want_host);
+                        let target_changed = want_host.is_remote()
+                            && (shell.host_targets.get(&want_host) != target.as_ref()
+                                || shell
+                                    .host_targets
+                                    .get(&want_host)
+                                    .is_some_and(|t| !t.is_current()));
                         if shell.layout.session(pane) != Some(session)
                             || host_changed
-                            || target_missing
+                            || target_changed
                         {
                             shell.commit_ime(pane, Some(window), cx);
                             shell.live.clear();
@@ -347,6 +351,52 @@ fn open_floating(
     })
     .map(|_| ())
     .map_err(|error| error.to_string())
+}
+
+/// Propagates refreshed/disconnected remote `HostTarget`s from the main window into
+/// any open `Floating` terminal window so floating remote terminals reconnect automatically
+/// instead of staying permanently frozen after an SSH reconnect (`TERM-UI-8`).
+pub(super) fn sync_floating_host_targets(
+    targets: &std::collections::HashMap<
+        krill_app_core::hosts::HostId,
+        krill_app_core::hosts::HostTarget,
+    >,
+    cx: &mut App,
+) {
+    let Some(handle) = existing::<Floating>(cx) else {
+        return;
+    };
+    let targets = targets.clone();
+    cx.defer(move |cx| {
+        handle
+            .update(cx, |floating, _, cx| {
+                floating.shell.update(cx, |shell, cx| {
+                    let Some(pane) = shell.layout.focused() else {
+                        return;
+                    };
+                    let host = shell.layout.host(pane).clone();
+                    if !host.is_remote() {
+                        return;
+                    }
+                    let next = targets.get(&host).cloned();
+                    let changed = shell.host_targets.get(&host) != next.as_ref()
+                        || shell
+                            .host_targets
+                            .get(&host)
+                            .is_some_and(|existing| !existing.is_current());
+                    if !changed {
+                        return;
+                    }
+                    shell.host_targets.clear();
+                    if let Some(target) = next {
+                        shell.host_targets.insert(host, target);
+                    }
+                    shell.sync(cx);
+                    cx.notify();
+                });
+            })
+            .ok();
+    });
 }
 
 /// 이름과 리셋 안내를 서로 다른 flex 항목으로 둬 좁은 창·UI 줌에서는 줄바꿈한다.
@@ -940,36 +990,43 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(ACCOUNTS_POLL).await;
-                let Ok((local_paths, remote_targets)) = this.read_with(cx, |s, _| {
+                let Ok((local_paths, local_stamp, remote_targets)) = this.read_with(cx, |s, _| {
                     let local_paths = s.paths.clone().filter(|_| s.link == Link::Up);
+                    let local_stamp = s.account_read_stamp(&krill_app_core::hosts::HostId::Local);
                     let remote_targets: Vec<_> = s
                         .host_targets
                         .iter()
-                        .map(|(h, t)| (h.clone(), t.clone()))
+                        .filter_map(|(h, t)| {
+                            let stamp = s.account_read_stamp_for(h, t)?;
+                            Some((h.clone(), t.clone(), stamp))
+                        })
                         .collect();
-                    (local_paths, remote_targets)
+                    (local_paths, local_stamp, remote_targets)
                 }) else {
                     return;
                 };
                 let Some(paths) = local_paths else {
                     return;
                 };
+                let fetch_local = local_stamp.is_some();
                 let (local_res, remote_res) =
                     cx.background_executor()
                         .spawn(async move {
-                            let local = krill_app_core::accounts::request_target_with_features(
-                                &krill_app_core::hosts::HostTarget::local(paths),
-                                &UsageRequest::ListAccounts,
-                            );
+                            let local = fetch_local.then(|| {
+                                krill_app_core::accounts::request_target_with_features(
+                                    &krill_app_core::hosts::HostTarget::local(paths),
+                                    &UsageRequest::ListAccounts,
+                                )
+                            });
                             let mut remotes = Vec::with_capacity(remote_targets.len());
-                            for (host, target) in remote_targets {
+                            for (host, target, stamp) in remote_targets {
                                 if let Ok(snap) =
                                     krill_app_core::accounts::request_target_with_features(
                                         &target,
                                         &UsageRequest::ListAccounts,
                                     )
                                 {
-                                    remotes.push((host, snap));
+                                    remotes.push((host, stamp, snap));
                                 }
                             }
                             (local, remotes)
@@ -977,7 +1034,11 @@ impl Shell {
                         .await;
                 let keep_going = this
                     .update(cx, |s, cx| {
-                        if let Ok((snap, features)) = local_res {
+                        if let Some(Ok((snap, features))) = local_res
+                            && local_stamp
+                                .as_ref()
+                                .is_some_and(|stamp| s.account_read_is_current(stamp))
+                        {
                             s.sidebar.update(cx, |sidebar, cx| {
                                 sidebar.set_session_account_features(
                                     krill_app_core::hosts::HostId::Local,
@@ -987,7 +1048,10 @@ impl Shell {
                             });
                             s.apply_accounts_snapshot(snap, cx);
                         }
-                        for (host, (snap, features)) in remote_res {
+                        for (host, stamp, (snap, features)) in remote_res {
+                            if !s.account_read_is_current(&stamp) {
+                                continue;
+                            }
                             s.sidebar.update(cx, |sidebar, cx| {
                                 sidebar.set_session_account_features(host.clone(), features, cx);
                             });
@@ -1076,10 +1140,8 @@ impl Shell {
         self.continue_session = None;
         self.add_project = None;
         self.files.close_quick_open();
-        if self.search.take().is_some()
-            && let Some(l) = self.focused_live()
-        {
-            l.pane.clear_search();
+        if self.search.take().is_some() {
+            self.clear_all_pane_searches(cx);
         }
         let owner = cx.weak_entity();
         let sidebar = self.sidebar.clone();

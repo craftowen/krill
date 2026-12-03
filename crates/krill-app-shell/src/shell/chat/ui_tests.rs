@@ -9501,3 +9501,200 @@ fn chat_view_file_drop_stops_propagation_and_does_not_double_attach(cx: &mut Tes
         );
     });
 }
+
+#[gpui::test]
+fn chat_composer_single_escape_dismisses_selection_quote_without_aborting_working_turn(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::control::AgentState;
+    use std::sync::{Arc, Mutex};
+
+    let (shell, cx) = open(cx, state_path("chat-escape-selection-quote-no-abort"));
+    let key = local_key(SESSION);
+    let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&sent);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        shell.update(cx, |s, cx| {
+            s.sidebar_collapsed = true;
+            s.panel_collapsed = true;
+            let pane = s.layout.focused().unwrap();
+            attach_live_test_pane(s, pane, SESSION, cx);
+            s.layout.set_session(pane, SESSION);
+            s.layout.set_chat_view(pane, true);
+            s.chat.send_input = Some(Box::new(move |bytes| {
+                recorded.lock().unwrap().push(bytes);
+                true
+            }));
+            s.apply_chat_poll(SESSION, snapshot(Vec::new()));
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| state.focus(window, cx));
+            s.chat.selection_quote = Some(selection_quote::ActiveSelectionQuote {
+                key: key.clone(),
+                text: "Quoted reply snippet".into(),
+                _anchor: None,
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    set_phase2b_session_state(&shell, cx, AgentState::Working, 100);
+
+    // First Escape while focused in the composer must ONLY dismiss selection_quote, not interrupt.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.chat.selection_quote.is_none(),
+            "first Escape must clear active selection_quote"
+        );
+    });
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "first Escape dismissing selection_quote must NOT abort the running agent turn"
+    );
+
+    // Second Escape with no selection quote must now interrupt the running agent turn.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !sent.lock().unwrap().is_empty(),
+        "second Escape with no selection_quote must interrupt the running agent turn"
+    );
+}
+
+#[gpui::test]
+fn escape_during_voice_dictation_in_chat_composer_cancels_voice_instead_of_aborting_turn(
+    cx: &mut TestAppContext,
+) {
+    use crate::shell::voice::{VoiceComposerTarget, VoiceFinishKind, VoicePhase};
+    use krill_proto::control::AgentState;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    use std::time::Instant;
+
+    let (shell, cx) = open(cx, state_path("chat-escape-voice-cancels-first"));
+    let key = local_key(SESSION);
+    let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&sent);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        shell.update(cx, |s, cx| {
+            s.sidebar_collapsed = true;
+            s.panel_collapsed = true;
+            let pane = s.layout.focused().unwrap();
+            attach_live_test_pane(s, pane, SESSION, cx);
+            s.layout.set_session(pane, SESSION);
+            s.layout.set_chat_view(pane, true);
+            s.chat.send_input = Some(Box::new(move |bytes| {
+                recorded.lock().unwrap().push(bytes);
+                true
+            }));
+            s.apply_chat_poll(SESSION, snapshot(Vec::new()));
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| state.focus(window, cx));
+            s.voice.phase = VoicePhase::Starting {
+                session_id: 1,
+                target: VoiceComposerTarget::Chat(key.clone()),
+                started_at: Instant::now(),
+                level: krill_ui::platform::audio::AudioLevelHandle::new(),
+                aborted: Arc::new(AtomicBool::new(false)),
+            };
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    set_phase2b_session_state(&shell, cx, AgentState::Working, 100);
+
+    // Pressing Escape while composer is focused and voice dictation is active must cancel dictation
+    // via root capture_action(Escape) before composer aborts the working agent turn.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            matches!(
+                s.voice.phase,
+                VoicePhase::Finished {
+                    kind: VoiceFinishKind::Cancel,
+                    ..
+                }
+            ),
+            "Escape during active voice dictation must cancel voice dictation"
+        );
+    });
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "Escape cancelling voice dictation must NOT send an agent interrupt"
+    );
+}
+
+#[gpui::test]
+fn execute_chat_clear_is_blocked_on_exited_session(cx: &mut TestAppContext) {
+    struct StaticSource(krill_app_core::sidebar::Snapshot);
+    impl krill_app_core::sidebar::Source for StaticSource {
+        fn fetch(&self) -> std::io::Result<krill_app_core::sidebar::Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let (shell, cx) = fixture(
+        cx,
+        "chat-clear-blocked-exited",
+        vec![ChatItem {
+            kind: ChatItemKind::User,
+            text: "previous message".into(),
+            ..Default::default()
+        }],
+    );
+    let key = local_key(SESSION);
+    let sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent_ref = Arc::clone(&sent);
+
+    let snap = krill_app_core::sidebar::Snapshot {
+        sessions: vec![krill_app_core::sidebar::Session {
+            id: SESSION,
+            status: krill_proto::control::AgentStatus {
+                state: krill_proto::control::AgentState::Exited,
+                agent: "agy".into(),
+                ..krill_proto::control::AgentStatus::UNKNOWN
+            },
+            worktree: None,
+            cwd: None,
+            account: None,
+        }],
+        trees: std::collections::BTreeMap::new(),
+    };
+
+    cx.update(|_window, cx| {
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            attach_live_test_pane(s, pane, SESSION, cx);
+            s.chat.send_input = Some(Box::new(move |bytes| {
+                sent_ref.lock().unwrap().push(bytes);
+                true
+            }));
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(StaticSource(snap)), cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            s.execute_chat_clear(&key, pane, Some(window), cx);
+
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "execute_chat_clear must not send `/clear` into a bare shell when AgentState::Exited"
+            );
+            assert_eq!(
+                s.chat.logs[&key].items.len(),
+                1,
+                "blocked execute_chat_clear must preserve visible chat history"
+            );
+        });
+    });
+}

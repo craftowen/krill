@@ -1201,3 +1201,238 @@ fn is_current_and_other_host_reads_never_block_while_slot_lock_is_held() {
     manager.sync_specs(&[]);
     assert!(!target_a.is_current());
 }
+
+#[test]
+fn connection_refused_through_live_tunnel_immediately_drops_and_rebuilds_tunnel() {
+    for unlink_socket in [false, true] {
+        let tag = if unlink_socket { "unlinked" } else { "refused" };
+        let dir = PathBuf::from(format!("/tmp/krill-connref-{tag}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("ssh");
+        // Fake ssh binds the forwarding socket so `Tunnel::start` sees it exist, then drops
+        // the listener while keeping the ssh process alive. For `unlink_socket == true`, the
+        // test unlinks the forwarding socket after `Tunnel::start` completes so `dial_tunnel`
+        // observes `NotFound` -> normalized `ConnectionRefused` deterministically.
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-L" ]; then fwd="$a"; fi
+  prev="$a"
+done
+exec /usr/bin/perl -MIO::Socket::UNIX -e 'my $s = IO::Socket::UNIX->new(Local => $ARGV[0], Listen => 5) or exit 3; close $s; sleep 60;' "${fwd%%:*}"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let manager = HostManager::with_ssh_program(dir.clone(), script.into_os_string());
+        let mut host = spec(Some("/tmp/remote.sock"));
+        host.address = format!("owen@connrefused-{tag}-{}.local", std::process::id());
+        manager.sync_specs(&[host]);
+        let target = manager
+            .target_for(&HostId::Remote("studio".into()), None)
+            .unwrap();
+        let hello =
+            krill_proto::daemon::client_hello(krill_proto::ipc::ClientRole::App, "connrefused");
+
+        if unlink_socket {
+            let sock = manager.ensure_tunnel_socket("studio").unwrap();
+            assert!(manager.tunnel_pid("studio").is_some(), "{tag}");
+            fs::remove_file(&sock).unwrap();
+        }
+
+        let err = target.connect(&hello).unwrap_err();
+        assert!(
+            matches!(err, krill_proto::daemon::Error::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused),
+            "{tag}: unexpected error: {err:?}"
+        );
+        assert_eq!(manager.tunnel_starts("studio"), 1, "{tag}");
+        assert_eq!(
+            manager.tunnel_pid("studio"),
+            None,
+            "{tag}: ConnectionRefused on live tunnel must immediately drop the broken tunnel"
+        );
+        assert_eq!(manager.status("studio"), HostStatus::Disconnected, "{tag}");
+
+        thread::sleep(HostManager::backoff_delay(1) + Duration::from_millis(50));
+        assert!(target.connect(&hello).is_err());
+        assert_eq!(
+            manager.tunnel_starts("studio"),
+            2,
+            "{tag}: next retry must rebuild the tunnel instead of pinning the dead socket"
+        );
+        assert_eq!(manager.tunnel_pid("studio"), None, "{tag}");
+
+        drop(manager);
+        fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
+fn sync_specs_removal_during_inflight_connect_reaps_tunnel_and_preserves_global_backoffs() {
+    let dir = PathBuf::from(format!("/tmp/krill-rm-race-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+
+    // Part 1: In-flight connect succeeds AFTER sync_specs removes the host ->
+    // the spawned ssh process must be killed/reaped (never stored in the removed slot)
+    // and must NOT clear another window's global OFFLINE verdict for the same destination.
+    let script_ok = dir.join("ssh-ok");
+    fs::write(
+        &script_ok,
+        r#"#!/bin/sh
+base=$(dirname "$0")
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-L" ]; then fwd="$a"; fi
+  prev="$a"
+done
+printf '1\n' >> "$base/starts"
+printf '%s\n' "$$" > "$base/child.pid"
+touch "$base/entered"
+while [ ! -f "$base/release" ]; do sleep 0.01; done
+exec /usr/bin/perl -MIO::Socket::UNIX -e 'my $s = IO::Socket::UNIX->new(Local => $ARGV[0], Listen => 5) or exit 3; sleep 60;' "${fwd%%:*}"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script_ok, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let dest_ok = format!("owen@remove-ok-{}.local", std::process::id());
+    let mut host_ok = spec(Some("/tmp/remote.sock"));
+    host_ok.address = dest_ok;
+
+    let manager_ok = HostManager::with_ssh_program(dir.clone(), script_ok.into_os_string());
+    manager_ok.sync_specs(std::slice::from_ref(&host_ok));
+    let removed_slot = manager_ok.slot("studio").unwrap();
+    let offline_key = manager_ok.offline_key(&host_ok);
+    OFFLINE.lock().unwrap().insert(
+        offline_key.clone(),
+        (
+            Instant::now() + Duration::from_secs(60),
+            "other window offline".into(),
+        ),
+    );
+
+    let worker_mgr = manager_ok.clone();
+    let worker = thread::spawn(move || worker_mgr.ensure_tunnel_socket("studio"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dir.join("entered").exists() {
+        assert!(Instant::now() < deadline, "fake ssh never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Queue a second caller behind `connection_gate` BEFORE `sync_specs(&[])` removes the host,
+    // so it already holds the `slot` Arc and waits on `gate.lock()`.
+    let queued_mgr = manager_ok.clone();
+    let queued_worker = thread::spawn(move || queued_mgr.ensure_tunnel_socket("studio"));
+    thread::sleep(Duration::from_millis(50));
+
+    manager_ok.sync_specs(&[]);
+    fs::write(dir.join("release"), "").unwrap();
+
+    let err = worker.join().unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    let queued_err = queued_worker.join().unwrap().unwrap_err();
+    assert_eq!(queued_err.kind(), io::ErrorKind::ConnectionRefused);
+    assert_eq!(
+        fs::read_to_string(dir.join("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "queued caller on removed slot must bail before spawning ssh a second time"
+    );
+    assert!(
+        removed_slot.lock().unwrap().tunnel.is_none(),
+        "removed slot must not retain a live tunnel started before removal"
+    );
+    assert!(
+        OFFLINE.lock().unwrap().contains_key(&offline_key),
+        "removed host's stale connect must not clear global OFFLINE for other windows"
+    );
+    OFFLINE.lock().unwrap().remove(&offline_key);
+
+    // Also verify a stale `record_ipc_outcome_in_slot` with `OutcomeFence::None` on a removed slot
+    // cannot write into global `OFFLINE`.
+    removed_slot.lock().unwrap().failures = OFFLINE_AFTER_FAILURES;
+    let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "late eof");
+    manager_ok.record_ipc_outcome_in_slot(
+        &removed_slot,
+        None,
+        OutcomeFence::None,
+        false,
+        Some(&eof),
+    );
+    assert!(
+        !OFFLINE.lock().unwrap().contains_key(&offline_key),
+        "removed slot must not populate global OFFLINE via OutcomeFence::None"
+    );
+
+    // Verify the spawned ssh child was actually killed/reaped rather than leaked.
+    let pid_text = fs::read_to_string(dir.join("child.pid")).unwrap();
+    let child_pid: u32 = pid_text.trim().parse().unwrap();
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    while std::process::Command::new("/bin/kill")
+        .args(["-0", &child_pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        assert!(
+            Instant::now() < reap_deadline,
+            "removed host's in-flight ssh child {child_pid} leaked alive"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Part 2: In-flight connect fails with auth error AFTER sync_specs removes the host ->
+    // must NOT poison global AUTH_BACKOFF for another window using the same destination.
+    let script_auth = dir.join("ssh-auth");
+    fs::write(
+        &script_auth,
+        r#"#!/bin/sh
+base=$(dirname "$0")
+touch "$base/entered-auth"
+while [ ! -f "$base/release-auth" ]; do sleep 0.01; done
+echo 'owen@remove-auth: Permission denied (publickey).' >&2
+exit 255
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script_auth, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let dest_auth = format!("owen@remove-auth-{}.local", std::process::id());
+    let mut host_auth = spec(Some("/tmp/remote.sock"));
+    host_auth.address = dest_auth;
+
+    let manager_auth = HostManager::with_ssh_program(dir.clone(), script_auth.into_os_string());
+    manager_auth.sync_specs(std::slice::from_ref(&host_auth));
+    let auth_key = manager_auth.offline_key(&host_auth);
+    AUTH_BACKOFF.lock().unwrap().remove(&auth_key);
+
+    let worker_auth_mgr = manager_auth.clone();
+    let worker_auth = thread::spawn(move || worker_auth_mgr.ensure_tunnel_socket("studio"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dir.join("entered-auth").exists() {
+        assert!(Instant::now() < deadline, "auth fake ssh never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    manager_auth.sync_specs(&[]);
+    fs::write(dir.join("release-auth"), "").unwrap();
+
+    let err = worker_auth.join().unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(
+        !AUTH_BACKOFF.lock().unwrap().contains_key(&auth_key),
+        "removed host's stale auth failure must not poison global AUTH_BACKOFF"
+    );
+
+    drop(manager_ok);
+    drop(manager_auth);
+    fs::remove_dir_all(&dir).ok();
+}

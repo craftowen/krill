@@ -1685,3 +1685,271 @@ fn pane_rename_escape_cancels_respects_ime_and_rejects_non_terminal_panes(cx: &m
         });
     });
 }
+
+/// TERM-UI-4: closing a pane, switching tabs, or closing a tab while inline pane/tab rename
+/// is active must clear stale `pane_rename`/`tab_rename` and restore workspace focus.
+#[gpui::test]
+fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("term-ui-4-rename-cleanup"));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    // 1. Closing a split pane while renaming it clears pane_rename & workspace focus blocker.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.split(Axis::Horizontal);
+            });
+            let pane_b = s.layout.focused().unwrap();
+            s.begin_pane_rename(pane_b, window, cx);
+            assert!(s.pane_rename.is_some());
+            assert!(s.has_workspace_focus_blocker(cx));
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.close_pane();
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.pane_rename.is_none(),
+            "closing renamed pane must clear pane_rename"
+        );
+        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(
+            s.focus.is_focused(window),
+            "closing renamed pane must restore Shell workspace focus"
+        );
+    });
+
+    // 2. Switching away to another tab while pane_rename is open clears pane_rename.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let pane_a = s.layout.focused().unwrap();
+            s.change(true, cx, |l| {
+                l.new_tab();
+            });
+            s.change(true, cx, |l| {
+                l.activate(0);
+            });
+            s.begin_pane_rename(pane_a, window, cx);
+            assert!(s.pane_rename.is_some());
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.activate(1);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.pane_rename.is_none(),
+            "switching tabs while pane_rename is active must clear hidden pane_rename"
+        );
+        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(s.focus.is_focused(window));
+    });
+
+    // 3. Closing the tab being renamed clears tab_rename and restores focus.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.begin_tab_rename(1, window, cx);
+            assert!(s.tab_rename.is_some());
+            assert!(s.has_workspace_focus_blocker(cx));
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.close_tab(1);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.tab_rename.is_none(),
+            "closing renamed tab must clear tab_rename"
+        );
+        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(s.focus.is_focused(window));
+    });
+
+    // 4. Switching workspaces while tab_rename is open unmounts the renamed tab -> must clear tab_rename.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let pane_a = s.layout.focused().unwrap();
+            s.layout.set_launch(
+                pane_a,
+                krill_proto::control::Create {
+                    account: None,
+                    program: krill_proto::control::Program::Login,
+                    cwd: b"/tmp/term-ui-4-ws-a".to_vec(),
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            s.change(true, cx, |l| {
+                l.new_tab();
+            });
+            let pane_b = s.layout.focused().unwrap();
+            s.layout.set_launch(
+                pane_b,
+                krill_proto::control::Create {
+                    account: None,
+                    program: krill_proto::control::Program::Login,
+                    cwd: b"/tmp/term-ui-4-ws-b".to_vec(),
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            s.change(true, cx, |l| {
+                l.activate(0);
+            });
+            assert_eq!(s.workspace_tabs(cx), vec![0]);
+            s.begin_tab_rename(0, window, cx);
+            assert!(s.tab_rename.is_some());
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| {
+                l.activate(1);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.tab_rename.is_none(),
+            "switching to another workspace must clear hidden tab_rename"
+        );
+        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(s.focus.is_focused(window));
+    });
+
+    // 5. Toggling Chat View on a pane being renamed must clear pane_rename.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_session(pane, SessionId(909));
+            s.begin_pane_rename(pane, window, cx);
+            assert!(s.pane_rename.is_some());
+            s.set_pane_chat_view(pane, true, cx);
+            assert!(
+                s.pane_rename.is_none(),
+                "entering Chat View must clear active pane_rename on that pane"
+            );
+            assert!(!s.has_workspace_focus_blocker(cx));
+        });
+    });
+}
+
+#[gpui::test]
+fn bot_panel_chat_rename_blur_clears_input_and_updates_right_panel_view(cx: &mut TestAppContext) {
+    use krill_proto::SessionId;
+    use krill_proto::bots::{BotConfig, BotId, BotRpcResponse, BotSessionKind, BotSessionSummary};
+
+    let (view, cx) = open(cx, state_path("render-boundary-bot-panel-rename-blur"));
+    cx.update(|window, _| window.activate_window());
+    let bot_id = BotId::new("krill-blur").unwrap();
+    let home_sid = SessionId(910);
+    let side_sid = SessionId(911);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(|_| Ok(BotRpcResponse::Ok));
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            let cfg = BotConfig::new(bot_id.clone(), "Krill", "claude", 1_700_000_000_000).unwrap();
+            let sessions = vec![
+                BotSessionSummary {
+                    session_id: home_sid,
+                    bot_id: bot_id.clone(),
+                    link_id: None,
+                    pid: 1,
+                    live: true,
+                    working: false,
+                    label: String::new(),
+                    created_at_ms: 1_700_000_000_000,
+                    kind: BotSessionKind::Home,
+                    last_error: None,
+                },
+                BotSessionSummary {
+                    session_id: side_sid,
+                    bot_id: bot_id.clone(),
+                    link_id: None,
+                    pid: 2,
+                    live: true,
+                    working: false,
+                    label: "Original Title".to_owned(),
+                    created_at_ms: 1_700_000_000_100,
+                    kind: BotSessionKind::Chat,
+                    last_error: None,
+                },
+            ];
+            let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &sessions)
+                .bots
+                .remove(0);
+            row.sessions = sessions;
+            s.apply_sidebar_state(0, vec![row], Vec::new(), cx);
+            let p0 = s.layout.focused().unwrap();
+            s.layout.set_session(p0, side_sid);
+            s.bot_ui.panel.tab = crate::shell::bot_panel::BotPanelTab::Chats;
+            s.panel_collapsed = false;
+            s.begin_rename_bot_chat(
+                &krill_app_core::hosts::HostId::Local,
+                bot_id.clone(),
+                side_sid,
+                "Original Title",
+                true,
+                window,
+                cx,
+            );
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("bot-panel-chat-rename-911").is_some(),
+        "right panel inline chat rename input must render before blur"
+    );
+    let right_before = cx.update(|_, cx| view.read(cx).right_panel_view.read(cx).renders);
+
+    // Move focus elsewhere without pressing Enter/Escape (triggers InputEvent::Blur in DrawPhase::Focus).
+    let other_focus = cx.update(|_, cx| cx.focus_handle());
+    cx.update(|window, cx| window.focus(&other_focus, cx));
+    cx.run_until_parked();
+
+    let (renaming_after, right_after) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.bot_ui.renaming_chat.is_some(),
+            s.right_panel_view.read(cx).renders,
+        )
+    });
+    assert!(!renaming_after, "renaming_chat must clear on blur");
+    assert!(
+        right_after > right_before,
+        "RightPanelView must re-render after DrawPhase::Focus blur cancels bot chat rename"
+    );
+    assert!(
+        cx.debug_bounds("bot-panel-chat-rename-911").is_none(),
+        "stale bot-panel-chat-rename input must not remain in RightPanelView after blur"
+    );
+}

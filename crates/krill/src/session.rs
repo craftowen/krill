@@ -8,6 +8,7 @@ use krill_proto::os::net::UnixStream;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, IsTerminal as _, Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -532,7 +533,7 @@ fn create(target: &Target, args: &[OsString]) -> Result<()> {
                     }
                     c.cwd = bytes;
                 } else {
-                    c.cwd = std::fs::canonicalize(given)
+                    c.cwd = krill_proto::os::canonicalize(Path::new(&given))
                         .map_err(fail)?
                         .as_os_str()
                         .as_bytes()
@@ -722,7 +723,7 @@ fn parse_fork_args(
                     }
                     cwd = bytes;
                 } else {
-                    cwd = std::fs::canonicalize(given)
+                    cwd = krill_proto::os::canonicalize(Path::new(&given))
                         .map_err(fail)?
                         .as_os_str()
                         .as_bytes()

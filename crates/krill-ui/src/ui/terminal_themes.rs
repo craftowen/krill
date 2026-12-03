@@ -1160,6 +1160,9 @@ pub const BUILTIN_TERMINAL_THEMES: &[BuiltinTerminalTheme] = &[
 pub fn parse_hex_rgb(raw: &str) -> Option<Rgb> {
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\u{27}');
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(hex.get(0..1)?, 16).ok()?;
@@ -1342,14 +1345,13 @@ pub fn resolve_terminal_theme(
     {
         return found.to_terminal_theme();
     }
-    if let Some(found) = custom_themes
+    if let Some(builtin) = builtin_terminal_theme(trimmed) {
+        return Some(builtin.theme);
+    }
+    custom_themes
         .iter()
         .find(|c| c.id.eq_ignore_ascii_case(trimmed) || c.name.eq_ignore_ascii_case(trimmed))
-        && let Some(theme) = found.to_terminal_theme()
-    {
-        return Some(theme);
-    }
-    builtin_terminal_theme(trimmed).map(|b| b.theme)
+        .and_then(CustomTerminalTheme::to_terminal_theme)
 }
 
 /// 선택된 테마 식별자의 화면 표시용 이름을 돌려준다.
@@ -2340,5 +2342,58 @@ terminal_colors:
         assert_eq!(report.custom_themes.len(), 1);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn custom_theme_with_builtin_name_does_not_hijack_builtin_and_hex_rejects_signs() {
+        let custom_dracula = CustomTerminalTheme::from_terminal_theme(
+            "warp:dracula".to_owned(),
+            "Dracula".to_owned(),
+            "warp",
+            Some("dark"),
+            None,
+            TerminalTheme {
+                foreground: term_rgb(0xee, 0xee, 0xee),
+                background: term_rgb(0x11, 0x22, 0x33),
+                cursor: term_rgb(0xff, 0x00, 0x00),
+                ansi: TERMINAL_DARK.ansi,
+            },
+        );
+        let custom_unique = CustomTerminalTheme::from_terminal_theme(
+            "warp:oceanic".to_owned(),
+            "Oceanic Unique".to_owned(),
+            "warp",
+            Some("dark"),
+            None,
+            TerminalTheme {
+                foreground: term_rgb(0xdd, 0xee, 0xff),
+                background: term_rgb(0x01, 0x02, 0x03),
+                cursor: term_rgb(0x00, 0xff, 0x00),
+                ansi: TERMINAL_DARK.ansi,
+            },
+        );
+        let custom_list = vec![custom_dracula, custom_unique];
+
+        let builtin = builtin_terminal_theme("Dracula").unwrap().theme;
+        assert_eq!(
+            resolve_terminal_theme("Dracula", &custom_list),
+            Some(builtin),
+            "unprefixed built-in name must resolve to the built-in theme, not a same-named custom import"
+        );
+        assert_eq!(
+            resolve_terminal_theme("custom:warp:dracula", &custom_list).map(|t| t.background),
+            Some(term_rgb(0x11, 0x22, 0x33)),
+            "explicit custom: prefix must still resolve to the custom theme"
+        );
+        assert_eq!(
+            resolve_terminal_theme("Oceanic Unique", &custom_list).map(|t| t.background),
+            Some(term_rgb(0x01, 0x02, 0x03)),
+            "unprefixed custom names that do not collide with built-ins still resolve"
+        );
+
+        assert_eq!(parse_hex_rgb("+1+2+3"), None);
+        assert_eq!(parse_hex_rgb("#+1+2+3"), None);
+        assert_eq!(parse_hex_rgb("#+f0"), None);
+        assert_eq!(parse_hex_rgb("#abc"), Some(term_rgb(0xaa, 0xbb, 0xcc)));
     }
 }

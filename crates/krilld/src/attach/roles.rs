@@ -77,6 +77,10 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tap.pulse().closed
+    }
+
     pub(crate) fn new(tap: Tap, role: Role) -> io::Result<Self> {
         let mut clients = tap
             .clients()

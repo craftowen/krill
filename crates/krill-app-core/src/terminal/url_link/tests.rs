@@ -227,3 +227,68 @@ proptest::proptest! {
         }
     }
 }
+
+#[test]
+fn soft_wrapped_url_resolves_when_bottom_viewport_row_wraps_or_paragraph_exceeds_max_rows() {
+    // 1. Soft-wrapped paragraph whose bottom visible row still has WRAPLINE (e.g. scrolled up):
+    // a complete URL before the clipped bottom edge must still resolve, whereas a URL running
+    // off the clipped bottom edge is safely rejected instead of opening a truncated prefix.
+    let mut s = screen(
+        24,
+        &[
+            "see https://example.com/",
+            "docs/guide and more text",
+            "continuing off screen...",
+        ],
+        true,
+    );
+    s.rows[2].last_mut().unwrap().flags |= Flags::WRAPLINE;
+    assert_eq!(at(&s, 0, 8).unwrap().1, "https://example.com/docs/guide");
+    assert_eq!(at(&s, 1, 4).unwrap().1, "https://example.com/docs/guide");
+
+    let mut truncated = screen(
+        24,
+        &["prefix https://example.c", "om/long/unterminatedpath"],
+        true,
+    );
+    truncated.rows[1].last_mut().unwrap().flags |= Flags::WRAPLINE;
+    assert!(
+        at(&truncated, 0, 10).is_none(),
+        "URL touching clipped bottom edge must not open a truncated prefix"
+    );
+
+    // 2. Paragraph spanning > MAX_ROWS (160 wrapped rows) with a complete URL in the middle:
+    // symmetric bounded expansion still finds the URL cleanly.
+    let total_rows = MAX_ROWS + 32;
+    let mut big = Screen::blank(40, u16::try_from(total_rows).unwrap());
+    for i in 0..total_rows {
+        let text = if i == 80 {
+            "mid https://example.com/ok/path tail    "
+        } else {
+            "word word word word word word word word "
+        };
+        big.rows[i] = text
+            .chars()
+            .map(|ch| Cell {
+                ch,
+                ..Cell::default()
+            })
+            .collect();
+        if i + 1 < total_rows {
+            big.rows[i].last_mut().unwrap().flags |= Flags::WRAPLINE;
+        }
+    }
+    assert_eq!(at(&big, 80, 10).unwrap().1, "https://example.com/ok/path");
+
+    // 3. Hard-wrapped standalone URL whose bottom viewport row carries WRAPLINE (continuing
+    //    off-screen) must not resolve a truncated prefix via `hard_parts` (both alphanumeric
+    //    and punctuation edge characters).
+    for tail in ["continuing/off/the/edgex", "continuing/off/the/edge!"] {
+        let mut hard_clipped = screen(24, &["https://example.com/part", tail], false);
+        hard_clipped.rows[1].last_mut().unwrap().flags |= Flags::WRAPLINE;
+        assert!(
+            at(&hard_clipped, 1, 5).is_none(),
+            "hard_parts must reject a URL whose bottom viewport row wraps off-screen ({tail})"
+        );
+    }
+}

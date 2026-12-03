@@ -16462,3 +16462,393 @@ fn voice_transcription_uses_rebound_target_and_fails_when_composer_missing(
         });
     });
 }
+
+/// TERM-UI-1: Korean IME preedit after scrolling up and clearing selection must clear
+/// `selection_text` so `Live::selected_text()` is `None` and `Ctrl+C` sends SIGINT (`\x03`).
+#[gpui::test]
+fn ime_preedit_after_selection_clears_selection_text_so_ctrl_c_sends_sigint(
+    cx: &mut TestAppContext,
+) {
+    use gpui::EntityInputHandler as _;
+    use krill_proto::screen::Msg as _;
+
+    let (view, cx) = open(cx, state_path("term-ui-1-ime-selection"));
+    let (ours, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let pane = view.update(cx, |s, cx| {
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, SessionId(801));
+        s.attach_test(pane, SessionId(801), ours, cx);
+        let live = s.live.get_mut(&pane).unwrap();
+        live.selection = Some(Anchored {
+            anchor: (0, 0),
+            head: (0, 4),
+            block: false,
+        });
+        live.selection_text = Some("stale-selection".into());
+        assert_eq!(live.selected_text().as_deref(), Some("stale-selection"));
+        pane
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            // Start Korean IME preedit, then cancel it (empty preedit) so no commit bytes are sent.
+            s.replace_and_mark_text_in_range(None, "한", None, window, cx);
+            assert!(
+                s.live[&pane].selection.is_none(),
+                "IME preedit must clear selection"
+            );
+            assert!(
+                s.live[&pane].selection_text.is_none(),
+                "IME preedit must clear selection_text too (not leave zombie copy text)"
+            );
+            assert_eq!(s.live[&pane].selected_text(), None);
+            s.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    });
+
+    // Even if selection is absent while selection_text was somehow populated, selected_text() must gate on selection.
+    view.update(cx, |s, _| {
+        let live = s.live.get_mut(&pane).unwrap();
+        live.selection = None;
+        live.selection_text = Some("orphan".into());
+        assert_eq!(
+            live.selected_text(),
+            None,
+            "selected_text() must gate on active selection"
+        );
+    });
+
+    // Ctrl+C must send SIGINT (\x03) to PTY rather than copying zombie selection_text.
+    cx.simulate_keystrokes("ctrl-c");
+    let (kind, body) = ipc::read_frame(&mut peer).unwrap().unwrap();
+    assert_eq!(
+        krill_proto::input::Input::decode(kind, &body)
+            .unwrap()
+            .bytes,
+        b"\x03"
+    );
+}
+
+/// TERM-UI-2: a disconnected live pane with an existing session renders a non-destructive
+/// `pane-error` strip and stops cursor blink until re-linked.
+#[gpui::test]
+fn disconnected_live_pane_renders_error_strip_and_stops_cursor_blink(cx: &mut TestAppContext) {
+    use krill_proto::screen::{CursorShape, CursorStyle, Op, Revision, Seq, encode_update};
+
+    let (view, cx) = open(cx, state_path("term-ui-2-live-error"));
+    let (ours, _peer) = UnixStream::pair().unwrap();
+    let pane = view.update(cx, |s, cx| {
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, SessionId(802));
+        s.attach_test(pane, SessionId(802), ours, cx);
+        let init = encode_update(
+            Revision(1),
+            Seq(0),
+            vec![
+                Op::Reset {
+                    cols: 40,
+                    lines: 10,
+                },
+                Op::CursorStyle(CursorStyle {
+                    shape: CursorShape::Bar,
+                    blink: true,
+                }),
+            ],
+        )
+        .unwrap();
+        let (kind, body) = ipc::read_frame(&mut &init[0][..]).unwrap().unwrap();
+        s.on_frame(pane, kind, &body, cx);
+        s.sync_cursor_blink(true, cx);
+        assert!(s.live[&pane].pane.is_linked());
+        assert!(s.cursor_blink.is_some());
+
+        // Simulate disconnect: session remains present, pane is unlinked, and error is recorded.
+        let live = s.live.get_mut(&pane).unwrap();
+        live.pane.unlink();
+        live.error = Some("remote host disconnected".into());
+        s.sync_cursor_blink(true, cx);
+        assert!(
+            s.cursor_blink.is_none(),
+            "cursor blink must stop while focused pane is unlinked"
+        );
+        cx.notify();
+        pane
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("pane-error").is_some(),
+        "live pane with session + error must render non-destructive pane-error strip"
+    );
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.live[&pane].pane.session(), Some(SessionId(802)));
+    });
+}
+
+/// TERM-UI-3: `SplitLauncher` panes are not terminal panes and `sync()` prunes any stale
+/// `Live` entry on a split-launcher or file pane.
+#[gpui::test]
+fn split_launcher_is_not_terminal_pane_and_sync_prunes_stale_live_entry(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("term-ui-3-split-launcher"));
+    let (ours, _peer) = UnixStream::pair().unwrap();
+    view.update(cx, |s, cx| {
+        let pane = s.layout.focused().unwrap();
+        s.attach_test(pane, SessionId(803), ours, cx);
+        assert!(s.is_terminal_pane(pane));
+        assert!(s.live.contains_key(&pane));
+
+        // Convert pane into a SplitLauncher: must stop counting as terminal and be pruned by sync().
+        s.register_split_launcher(pane, None, None);
+        assert!(
+            !s.is_terminal_pane(pane),
+            "SplitLauncher pane must not be treated as a terminal pane"
+        );
+        s.sync(cx);
+        assert!(
+            !s.live.contains_key(&pane),
+            "sync() must prune stale Live entry for SplitLauncher pane"
+        );
+
+        // File pane must also not keep a stale Live entry after sync().
+        let file_pane = s
+            .layout
+            .open_file(std::path::PathBuf::from("/tmp/term-ui-3-file.rs"));
+        s.live
+            .insert(file_pane, Live::new(cx.spawn(async |_, _| {})));
+        assert!(!s.is_terminal_pane(file_pane));
+        s.sync(cx);
+        assert!(
+            !s.live.contains_key(&file_pane),
+            "sync() must prune stale Live entry for file pane"
+        );
+    });
+}
+
+/// TERM-UI-6: dismissing Find Bar clears search across ALL split panes, switching pane focus
+/// syncs Find Bar status/options, and `ClearPane` (`Cmd+K`) clears the Find Bar result.
+#[gpui::test]
+fn search_dismiss_clears_all_panes_and_focus_or_clear_pane_syncs_find_bar(cx: &mut TestAppContext) {
+    use krill_proto::screen::{Cell, Msg as _, Op, Revision, Seq, encode_update};
+    use krill_proto::search::{Direction, Hit, SearchResult, Snapshot, Source as SearchSource};
+
+    let row_cells = |text: &str| -> Vec<Cell> {
+        text.chars()
+            .map(|ch| Cell {
+                ch,
+                ..Cell::default()
+            })
+            .collect()
+    };
+
+    let (view, cx) = open(cx, state_path("term-ui-6-search-sync"));
+    let (ours_a, _peer_a) = UnixStream::pair().unwrap();
+    let (ours_b, _peer_b) = UnixStream::pair().unwrap();
+
+    let (pane_a, pane_b, bar) = cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let pane_a = s.layout.focused().unwrap();
+            s.layout.set_session(pane_a, SessionId(804));
+            s.attach_test(pane_a, SessionId(804), ours_a, cx);
+            s.change(true, cx, |l| {
+                l.split(Axis::Horizontal);
+            });
+            let pane_b = s.layout.focused().unwrap();
+            s.layout.set_session(pane_b, SessionId(805));
+            s.attach_test(pane_b, SessionId(805), ours_b, cx);
+
+            // Feed screens + search results to both panes.
+            for pane in [pane_a, pane_b] {
+                let init = encode_update(
+                    Revision(1),
+                    Seq(0),
+                    vec![
+                        Op::Reset { cols: 40, lines: 5 },
+                        Op::Line {
+                            line: 0,
+                            cells: row_cells("needle match here"),
+                        },
+                    ],
+                )
+                .unwrap();
+                let (kind, body) = ipc::read_frame(&mut &init[0][..]).unwrap().unwrap();
+                s.on_frame(pane, kind, &body, cx);
+                let live = s.live.get_mut(&pane).unwrap();
+                live.pane.set_searchable(true);
+                live.pane.search("needle", Direction::Next);
+                let res = SearchResult {
+                    req: 1,
+                    snapshot: Snapshot::default(),
+                    total: if pane == pane_a { 3 } else { 1 },
+                    hit: Some(Hit {
+                        index: 0,
+                        source: SearchSource::Hot,
+                        row: 0,
+                        total_rows: 1,
+                        column: 0,
+                        cols: 6,
+                        cells: row_cells("needle match here"),
+                    }),
+                    wrapped: false,
+                    stale: false,
+                    incomplete: false,
+                    approximate: false,
+                };
+                let frame = res.encode().unwrap();
+                let (rk, rb) = ipc::read_frame(&mut &frame[..]).unwrap().unwrap();
+                s.on_frame(pane, rk, &rb, cx);
+            }
+
+            // Open search bar on pane_b (1 result), then focus pane_a (3 results).
+            s.toggle_search(window, cx);
+            let bar = s.search.as_ref().unwrap().0.clone();
+            assert!(
+                bar.read(cx).status().contains('1'),
+                "bar initially shows focused pane_b count"
+            );
+
+            s.change(false, cx, |l| {
+                l.focus(pane_a);
+            });
+            assert!(
+                bar.read(cx).status().contains('3'),
+                "focus change must sync Find Bar counter to newly focused pane_a"
+            );
+            (pane_a, pane_b, bar)
+        })
+    });
+    cx.run_until_parked();
+
+    // ClearPane (Cmd+K) on pane_a must clear its search result and sync Find Bar.
+    cx.dispatch_action(ClearPane);
+    cx.run_until_parked();
+    view.read_with(cx, |_, cx| {
+        assert_eq!(
+            bar.read(cx).status(),
+            "",
+            "ClearPane must clear Find Bar status for focused pane"
+        );
+    });
+
+    // Dismissing search bar via real Event::Dismiss must clear search highlights on BOTH pane_a AND pane_b!
+    view.read_with(cx, |s, _| {
+        assert!(s.live[&pane_b].pane.search_result().is_some());
+    });
+    cx.update(|_, cx| {
+        bar.update(cx, |_, cx| {
+            cx.emit(krill_app_core::search::Event::Dismiss);
+        });
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(s.search.is_none());
+        assert!(
+            s.live[&pane_a].pane.search_result().is_none()
+                && s.live[&pane_b].pane.search_result().is_none(),
+            "dismissing search must clear search state across all panes"
+        );
+    });
+
+    // Opening Artifacts modal while search is active on a non-focused pane must clear ALL panes too.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.live
+                .get_mut(&pane_b)
+                .unwrap()
+                .pane
+                .search("needle", Direction::Next);
+            let res = SearchResult {
+                req: 2,
+                snapshot: Snapshot::default(),
+                total: 2,
+                hit: Some(Hit {
+                    index: 0,
+                    source: SearchSource::Hot,
+                    row: 0,
+                    total_rows: 1,
+                    column: 0,
+                    cols: 6,
+                    cells: row_cells("needle match here"),
+                }),
+                wrapped: false,
+                stale: false,
+                incomplete: false,
+                approximate: false,
+            };
+            let frame = res.encode().unwrap();
+            let (rk, rb) = ipc::read_frame(&mut &frame[..]).unwrap().unwrap();
+            s.on_frame(pane_b, rk, &rb, cx);
+            s.toggle_search(window, cx);
+            assert!(s.live[&pane_b].pane.search_result().is_some());
+            s.open_artifacts(Some(window), cx);
+            assert!(s.search.is_none());
+            assert!(
+                s.live[&pane_b].pane.search_result().is_none(),
+                "open_artifacts must clear search state across non-focused split panes too"
+            );
+        });
+    });
+}
+
+/// TERM-UI-9: `workspace_closing` must not leak when closing one of two panes sharing a
+/// session, and offline-host `workspace_closing` entries stay guarded while disconnected.
+#[gpui::test]
+fn workspace_closing_does_not_leak_for_shared_session_and_guards_offline_host(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open(cx, state_path("term-ui-9-workspace-closing"));
+    let remote = krill_app_core::hosts::HostId::Remote("offline-studio".into());
+    let shared_sid = SessionId(806);
+    let offline_sid = SessionId(807);
+
+    view.update(cx, |s, cx| {
+        // 1. Two panes sharing the same session: closing one must NOT add to workspace_closing.
+        let pane_a = s.layout.focused().unwrap();
+        s.layout.set_session(pane_a, shared_sid);
+        s.change(true, cx, |l| {
+            l.split(Axis::Horizontal);
+        });
+        let pane_b = s.layout.focused().unwrap();
+        s.layout.set_session(pane_b, shared_sid);
+
+        s.close_layout(cx, |l| {
+            l.close_pane();
+        });
+        assert!(
+            !s.workspace_closing
+                .contains(&(krill_app_core::hosts::HostId::Local, shared_sid)),
+            "closing one pane of a shared session must not mark the session workspace_closing"
+        );
+
+        // 2. Closing a pane on a disconnected remote host (no HostTarget) retains workspace_closing
+        //    to prevent stale offline snapshots from resurrecting the tab, and surfaces notice.
+        s.change(true, cx, |l| {
+            l.split(Axis::Horizontal);
+        });
+        let remote_pane = s.layout.focused().unwrap();
+        s.layout.set_host(remote_pane, remote.clone());
+        s.layout.set_session(remote_pane, offline_sid);
+        assert!(s.target_for_host(&remote).is_none());
+
+        s.close_layout(cx, |l| {
+            l.close_pane();
+        });
+        assert!(
+            s.workspace_closing.contains(&(remote, offline_sid)),
+            "disconnected remote close retains workspace_closing until host reconnects or user reopens"
+        );
+        assert!(s.notice.is_some());
+
+        // 3. Closing a local pane while Link::Down guards against stale snapshots, and local
+        //    daemon reconnect (`set_link(Link::Up)`) prunes `HostId::Local` from workspace_closing.
+        let local_sid = SessionId(808);
+        s.link = Link::Down;
+        s.workspace_closing
+            .insert((krill_app_core::hosts::HostId::Local, local_sid));
+        s.set_link(Link::Up, cx);
+        assert!(
+            !s.workspace_closing
+                .contains(&(krill_app_core::hosts::HostId::Local, local_sid)),
+            "local daemon reconnect must prune HostId::Local from workspace_closing"
+        );
+    });
+}

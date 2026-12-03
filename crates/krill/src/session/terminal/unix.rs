@@ -5,7 +5,7 @@ use krill_proto::os::net::UnixStream;
 use krill_proto::{ipc, screen};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::termios::{self, OptionalActions, Termios};
-use std::io::{self, IsTerminal as _, Read as _, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::time::{Duration, Instant};
 
 struct AckReader<'a> {
@@ -74,7 +74,10 @@ impl Drop for Host {
 }
 
 pub(super) fn size() -> Option<(u16, u16)> {
-    let s = termios::tcgetwinsize(io::stdin()).ok()?;
+    let s = termios::tcgetwinsize(io::stdin())
+        .or_else(|_| termios::tcgetwinsize(io::stdout()))
+        .or_else(|_| termios::tcgetwinsize(io::stderr()))
+        .ok()?;
     (s.ws_col > 0 && s.ws_row > 0).then_some((
         s.ws_col.min(screen::MAX_COLS),
         s.ws_row.min(screen::MAX_LINES),
@@ -138,8 +141,52 @@ impl Events {
 }
 
 fn read_input() -> Result<Event> {
+    read_input_from(&mut io::stdin())
+}
+
+fn read_input_from(reader: &mut impl io::Read) -> Result<Event> {
     let mut bytes = vec![0; 4096];
-    let n = io::stdin().read(&mut bytes).map_err(fail)?;
-    bytes.truncate(n);
-    Ok(Event::Input(bytes))
+    loop {
+        match reader.read(&mut bytes) {
+            Ok(n) => {
+                bytes.truncate(n);
+                return Ok(Event::Input(bytes));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(fail(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct InterruptOnceReader<'a> {
+        interrupted: bool,
+        data: &'a [u8],
+    }
+
+    impl io::Read for InterruptOnceReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let n = buf.len().min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_input_retries_eintr_without_aborting_attach() {
+        let mut reader = InterruptOnceReader {
+            interrupted: false,
+            data: b"hello",
+        };
+        let ev = read_input_from(&mut reader);
+        assert!(matches!(ev, Ok(Event::Input(ref b)) if b == b"hello"));
+    }
 }

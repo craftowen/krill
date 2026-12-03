@@ -232,3 +232,34 @@ fn screen_hit_compares_cell_width_and_combining_characters() {
         assert!(pane.highlight().is_none());
     }
 }
+
+#[test]
+fn active_screen_hit_tracks_nearest_duplicate_row_on_scroll() {
+    let mut pane = linked();
+    let mut ops = vec![Op::Reset { cols: 16, lines: 5 }];
+    for (line, text) in (0u16..).zip(["top", "a hit", "sep", "a hit", "tail"]) {
+        ops.push(Op::Line {
+            line,
+            cells: row(text),
+        });
+    }
+    update(&mut pane, 1, ops);
+    let response = result(&mut pane, 1, 3, row("a hit"));
+    feed(&mut pane, &response.encode().unwrap());
+    assert_eq!(pane.highlight().unwrap().line, 3);
+
+    // Scroll up 1 line: duplicate row now exists at both line 0 and line 2;
+    // the selected hit from line 3 moved to line 2, not line 0.
+    update(
+        &mut pane,
+        2,
+        vec![
+            Op::Scroll(1),
+            Op::Line {
+                line: 4,
+                cells: row("new"),
+            },
+        ],
+    );
+    assert_eq!(pane.highlight().unwrap().line, 2);
+}

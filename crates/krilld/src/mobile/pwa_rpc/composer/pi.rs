@@ -127,6 +127,15 @@ fn find_pi_exe() -> Option<PathBuf> {
 }
 
 fn run_pi_list_models(exe: &Path, root: &Path, env: &BTreeMap<String, String>) -> Option<String> {
+    run_pi_list_models_with_timeout(exe, root, env, LIST_TIMEOUT)
+}
+
+fn run_pi_list_models_with_timeout(
+    exe: &Path,
+    root: &Path,
+    env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Option<String> {
     let mut cmd = krill_proto::os::background_command(exe);
     cmd.arg("--list-models")
         .env("PI_CODING_AGENT_DIR", root)
@@ -136,10 +145,7 @@ fn run_pi_list_models(exe: &Path, root: &Path, env: &BTreeMap<String, String>) -
     for (k, v) in env {
         cmd.env(k, v);
     }
-    #[cfg(unix)]
     let mut child = crate::child::spawn(crate::child::own_group(&mut cmd)).ok()?;
-    #[cfg(not(unix))]
-    let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -147,20 +153,19 @@ fn run_pi_list_models(exe: &Path, root: &Path, env: &BTreeMap<String, String>) -
         stdout.take(MAX_BYTES).read_to_end(&mut buf).ok();
         tx.send(buf).ok();
     });
-    let deadline = Instant::now() + LIST_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
+            Ok(Some(st)) => break st,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
             _ => {
-                child.kill().ok();
-                child.wait().ok();
-                break None;
+                drop(child);
+                return None;
             }
         }
     };
     let bytes = rx.recv_timeout(Duration::from_millis(500)).ok()?;
-    if !status.is_some_and(|s| s.success()) {
+    if !status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -980,5 +985,66 @@ cloudflare-workers-ai  @cf/meta/llama-3.3-70b-instruct-fp8-fast      24K      24
         let cctx = custom.context.unwrap();
         assert_eq!(cctx["used"], 0);
         assert_eq!(cctx["limit"], 1_000_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_pi_list_models_timeout_kills_grandchild_promptly() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-pi-list-models-timeout-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("fake-pi.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let started = Instant::now();
+        let out = run_pi_list_models_with_timeout(
+            &script,
+            &dir,
+            &BTreeMap::new(),
+            Duration::from_millis(800),
+        );
+        assert!(out.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout must return immediately after dropping Process, elapsed={:?}",
+            started.elapsed()
+        );
+
+        let raw_pid = std::fs::read_to_string(&pid_file).expect("grandchild pid recorded");
+        let gpid_raw: i32 = raw_pid.trim().parse().expect("valid pid");
+        let gpid = rustix::process::Pid::from_raw(gpid_raw).expect("non-zero pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut dead = false;
+        while Instant::now() < deadline {
+            match rustix::process::test_kill_process(gpid) {
+                Err(rustix::io::Errno::SRCH) => {
+                    dead = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(
+            dead,
+            "grandchild pid {gpid_raw} must be killed on pi --list-models timeout"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

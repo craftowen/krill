@@ -4805,3 +4805,495 @@ fn chat14_and_chat18_split_pane_group_chat_renders_without_id_collisions(cx: &mu
     assert!(cx.debug_bounds("group-composer-card").is_some());
     assert!(cx.debug_bounds("group-composer-send").is_some());
 }
+
+#[gpui::test]
+fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContext) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotRpcRequest, BotRpcResponse, BotSessionKind, BotSessionSummary};
+
+    let (view, cx) = open(cx, state_path("bot-chat-title-gen-ui"));
+    let bot_id = BotId::new("krill").unwrap();
+    let home_sid = SessionId(910);
+    let side_sid = SessionId(911);
+
+    let sent_reqs: Arc<std::sync::Mutex<Vec<BotRpcRequest>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent_clone = Arc::clone(&sent_reqs);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req: &BotRpcRequest| {
+        sent_clone.lock().unwrap().push(req.clone());
+        match req {
+            BotRpcRequest::RenameBotChat { title, .. } => {
+                Ok(BotRpcResponse::Text(title.trim().to_owned()))
+            }
+            BotRpcRequest::RegenerateBotChatTitle { .. } => {
+                Ok(BotRpcResponse::Text("자동 생성 제목".to_owned()))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        }
+    });
+
+    let sessions = vec![
+        BotSessionSummary {
+            session_id: home_sid,
+            bot_id: bot_id.clone(),
+            link_id: None,
+            pid: 1,
+            live: true,
+            working: false,
+            label: "Krill".to_owned(),
+            created_at_ms: 100,
+            kind: BotSessionKind::Home,
+            last_error: None,
+        },
+        BotSessionSummary {
+            session_id: side_sid,
+            bot_id: bot_id.clone(),
+            link_id: None,
+            pid: 2,
+            live: true,
+            working: false,
+            label: "배포 파이프라인 점검".to_owned(),
+            created_at_ms: 200,
+            kind: BotSessionKind::Chat,
+            last_error: None,
+        },
+    ];
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            s.apply_sidebar_state(0, vec![bot("krill", "Krill", "", sessions)], Vec::new(), cx);
+            // Open Home Chat in tab 0 and secondary Chat in tab 1.
+            let p0 = s.layout.focused().unwrap();
+            s.layout.set_session(p0, home_sid);
+            s.layout.new_tab();
+            let p1 = s.layout.focused().unwrap();
+            s.layout.set_session(p1, side_sid);
+            s.bot_ui.panel.tab = crate::shell::bot_panel::BotPanelTab::Chats;
+            s.panel_collapsed = false;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Sidebar, right panel, and tab bar show generated title for non-home chat while Home stays Home.
+    view.read_with(cx, |s, cx| {
+        let bot_ref = s
+            .sidebar_bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .expect("krill bot");
+        let facts = s.bot_facts(bot_ref, Some(side_sid), cx);
+        let home_fact = facts.chats.iter().find(|c| c.session == home_sid).unwrap();
+        let side_fact = facts.chats.iter().find(|c| c.session == side_sid).unwrap();
+        assert!(home_fact.home);
+        assert!(!side_fact.home);
+        assert_eq!(side_fact.title.as_ref(), "배포 파이프라인 점검");
+        assert_eq!(
+            crate::shell::bot_panel::chat_title(bot_ref, &bot_ref.sessions[1]).as_ref(),
+            "배포 파이프라인 점검"
+        );
+        assert_eq!(
+            s.tab_display_label(0, cx),
+            krill_app_core::i18n::catalog::bots::BP_HOME.get()
+        );
+        assert_eq!(s.tab_display_label(1, cx), "배포 파이프라인 점검");
+    });
+
+    // 2. Non-home bot chat menu contains Rename + Regenerate (and Home Chat menu does NOT;
+    //    external/non-Chat sessions expose Rename without Regenerate).
+    let home_actions = super::chats::bot_chat_menu_actions(true, false);
+    assert!(!home_actions.contains(&super::chats::BotChatMenuAction::Rename));
+    assert!(!home_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
+    let side_actions = super::chats::bot_chat_menu_actions(false, true);
+    assert!(side_actions.contains(&super::chats::BotChatMenuAction::Rename));
+    assert!(side_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
+    let external_actions = super::chats::bot_chat_menu_actions(false, false);
+    assert!(external_actions.contains(&super::chats::BotChatMenuAction::Rename));
+    assert!(!external_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
+
+    // 3. Inline rename flow (sidebar): renders input, commits via RenameBotChat, updates label & tab!
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.begin_rename_bot_chat(
+                &HostId::Local,
+                bot_id.clone(),
+                side_sid,
+                "배포 파이프라인 점검",
+                false,
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("bot-chat-rename-911").is_some(),
+        "sidebar inline chat rename input must render"
+    );
+    // Clicking inside the inline rename input must not cancel or bubble.
+    click(cx, "bot-chat-rename-911");
+    view.read_with(cx, |s, _| assert!(s.bot_ui.renaming_chat.is_some()));
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.renaming_chat.as_ref().unwrap().3.clone();
+            input.update(cx, |st, cx| {
+                st.set_value("릴리스 체크리스트".to_owned(), window, cx);
+            });
+            s.commit_rename_bot_chat(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, cx| {
+        assert!(s.bot_ui.renaming_chat.is_none());
+        assert_eq!(s.tab_display_label(1, cx), "릴리스 체크리스트");
+    });
+    assert!(
+        sent_reqs.lock().unwrap().iter().any(|r| matches!(
+            r,
+            BotRpcRequest::RenameBotChat {
+                bot_id: bid,
+                session_id,
+                title,
+            } if *bid == bot_id && *session_id == side_sid && title == "릴리스 체크리스트"
+        )),
+        "RenameBotChat RPC must be dispatched with committed title"
+    );
+
+    // 4. Right panel inline rename renders & Escape cancels cleanly.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.begin_rename_bot_chat(
+                &HostId::Local,
+                bot_id.clone(),
+                side_sid,
+                "릴리스 체크리스트",
+                true,
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("bot-panel-chat-rename-911").is_some(),
+        "right panel inline chat rename input must render"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| assert!(s.bot_ui.renaming_chat.is_none()));
+
+    // 5. Regenerate title dispatches RegenerateBotChatTitle and updates displayed title!
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.regenerate_bot_chat_title(&HostId::Local, bot_id.clone(), side_sid, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |s, cx| {
+        assert_eq!(s.tab_display_label(1, cx), "자동 생성 제목");
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |s, _| {
+            // Drop follow-up timer task cleanly so TestAppContext doesn't hold pending timers.
+            s.bot_ui.title_refresh_tasks.clear();
+        });
+    });
+    assert!(
+        sent_reqs.lock().unwrap().iter().any(|r| matches!(
+            r,
+            BotRpcRequest::RegenerateBotChatTitle {
+                bot_id: bid,
+                session_id,
+            } if *bid == bot_id && *session_id == side_sid
+        )),
+        "RegenerateBotChatTitle RPC must be dispatched"
+    );
+}
+
+#[gpui::test]
+fn group_chat_mention_autocomplete_handles_up_down_and_tab_actions(cx: &mut TestAppContext) {
+    use crate::shell::bot_group_chat::{GroupRoomKey, RoomState};
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupReplyAudience, BotGroupRoomView, BotGroupSummary, BotRpcResponse,
+    };
+
+    let (view, cx) = open(cx, state_path("bot-group-mention-arrows-tab"));
+    let grp = BotGroupChat {
+        id: "grp-mention-nav".into(),
+        name: "Mention Nav Crew".into(),
+        bot_ids: vec![BotId::new("alice").unwrap(), BotId::new("bob").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let room_view = BotGroupRoomView {
+        group: grp.clone(),
+        reply_audience: BotGroupReplyAudience::All,
+        threads: Vec::new(),
+        active_thread_id: None,
+        messages: Vec::new(),
+        has_earlier: false,
+        active_turns: Vec::new(),
+    };
+    let rv_clone = room_view.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall =
+        Arc::new(move |_| Ok(BotRpcResponse::GroupRoom(rv_clone.clone())));
+    let room_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: None,
+    };
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc.clone());
+            s.apply_sidebar_state(
+                0,
+                vec![
+                    bot("alice", "Alice", "", vec![chat("alice", 61, "")]),
+                    bot("bob", "Bob", "", vec![chat("bob", 62, "")]),
+                ],
+                vec![BotGroupSummary {
+                    group: grp.clone(),
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                }],
+                cx,
+            );
+            s.bot_ui.group_chat.rooms.insert(
+                room_key.clone(),
+                RoomState {
+                    room: Some(room_view),
+                    last_poll_ms: 1,
+                    ..RoomState::default()
+                },
+            );
+            s.open_bot_group(&grp.id, None, Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.group_chat.rooms[&room_key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                st.set_value("@", window, cx);
+                st.set_cursor_position(gpui_component::input::Position::new(0, 1), window, cx);
+            });
+            s.bot_ui.group_chat.rooms.get_mut(&room_key).unwrap().draft = "@".into();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("group-mention-menu").is_some(),
+        "typing '@' in group composer must open group-mention-menu"
+    );
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.bot_ui.group_chat.rooms[&room_key].mention_selected, 1,
+            "Down must advance group mention selection via capture_action(MoveDown)"
+        );
+    });
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.bot_ui.group_chat.rooms[&room_key].mention_selected, 0,
+            "Up must move group mention selection back via capture_action(MoveUp)"
+        );
+    });
+
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        let val = s.bot_ui.group_chat.rooms[&room_key]
+            .composer
+            .as_ref()
+            .unwrap()
+            .0
+            .read(cx)
+            .value()
+            .to_string();
+        assert!(
+            val.starts_with('@')
+                && val.ends_with(' ')
+                && !val.contains('\t')
+                && val.trim().len() > 1,
+            "Tab must accept the highlighted mention instead of indenting, got: {val:?}"
+        );
+    });
+
+    // When the @mention popup is NOT open, Up/Down must still perform normal multiline cursor editing.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.group_chat.rooms[&room_key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                st.set_value("first line\nsecond line", window, cx);
+                st.set_cursor_position(gpui_component::input::Position::new(1, 3), window, cx);
+            });
+            s.bot_ui.group_chat.rooms.get_mut(&room_key).unwrap().draft =
+                "first line\nsecond line".into();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("group-mention-menu").is_none(),
+        "plain multiline text must not open group-mention-menu"
+    );
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        let pos = s.bot_ui.group_chat.rooms[&room_key]
+            .composer
+            .as_ref()
+            .unwrap()
+            .0
+            .read(cx)
+            .cursor_position();
+        assert_eq!(
+            pos.line, 0,
+            "Up without mention popup must move cursor to previous line"
+        );
+    });
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        let pos = s.bot_ui.group_chat.rooms[&room_key]
+            .composer
+            .as_ref()
+            .unwrap()
+            .0
+            .read(cx)
+            .cursor_position();
+        assert_eq!(
+            pos.line, 1,
+            "Down without mention popup must move cursor to next line"
+        );
+    });
+}
+
+#[gpui::test]
+fn opening_bot_home_with_exited_agent_state_resumes_in_place_even_if_summary_live_stale(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotRpcRequest, BotRpcResponse, BotSessionKind};
+    use krill_proto::control::{AgentState, AgentStatus};
+    use std::sync::Mutex;
+
+    let (view, cx) = open(cx, state_path("exited-agent-stale-live-home"));
+    let rpc_calls: Arc<Mutex<Vec<BotRpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_ref = Arc::clone(&rpc_calls);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        calls_ref.lock().unwrap().push(req.clone());
+        match req {
+            BotRpcRequest::StartBotSession { bot_id, .. } => Ok(BotRpcResponse::SessionStarted {
+                bot_id: bot_id.clone(),
+                session_id: SessionId(701),
+                pid: 9901,
+            }),
+            _ => Ok(BotRpcResponse::Ok),
+        }
+    });
+
+    // Simulate a stale bot snapshot where `live` is still `true` while sidebar already reports
+    // `AgentState::Exited` (bare fallback zsh PTY).
+    let mut stale_live_home = chat("fixer", 700, "크릴 에러 수정봇");
+    stale_live_home.live = true;
+    stale_live_home.kind = BotSessionKind::Home;
+    let fixer_row = bot("fixer", "크릴 에러 수정봇", "", vec![stale_live_home]);
+    let snap = sidebar::Snapshot {
+        sessions: vec![sidebar::Session {
+            id: SessionId(700),
+            status: AgentStatus {
+                state: AgentState::Exited,
+                agent: "agy".into(),
+                ..AgentStatus::UNKNOWN
+            },
+            worktree: None,
+            cwd: None,
+            account: None,
+        }],
+        trees: std::collections::BTreeMap::new(),
+    };
+
+    let initial_pane = view.update(cx, |s, cx| {
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(0, vec![fixer_row], Vec::new(), cx);
+        s.sidebar
+            .update(cx, |sb, cx| sb.connect_source(Arc::new(Memory(snap)), cx));
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, SessionId(700));
+        pane
+    });
+    cx.run_until_parked();
+
+    view.update(cx, |s, cx| {
+        s.open_bot_home_on(&HostId::Local, BotId::new("fixer").unwrap(), None, cx);
+    });
+    cx.run_until_parked();
+
+    let calls = rpc_calls.lock().unwrap();
+    let started: Vec<_> = calls
+        .iter()
+        .filter_map(|r| match r {
+            BotRpcRequest::StartBotSession { bot_id, .. } => Some(bot_id.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        vec!["fixer".to_owned()],
+        "clicking a bot whose Home Chat agent exited must route through StartBotSession even before s.live refreshes"
+    );
+
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.layout.session(initial_pane),
+            Some(SessionId(701)),
+            "existing Home Chat pane must be rebound in place to the resumed session"
+        );
+        let fixer = s
+            .sidebar_bots
+            .iter()
+            .find(|b| b.id.as_str() == "fixer")
+            .unwrap();
+        let resumed = fixer
+            .sessions
+            .iter()
+            .find(|sess| sess.session_id == SessionId(701))
+            .unwrap();
+        assert_eq!(
+            resumed.kind,
+            BotSessionKind::Home,
+            "resumed replacement must be tagged Home rather than secondary Chat"
+        );
+    });
+}

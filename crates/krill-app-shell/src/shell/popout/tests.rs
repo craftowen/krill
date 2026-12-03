@@ -2652,3 +2652,62 @@ fn floating_window_close_tab_and_close_window_detach_without_closing_session(
         assert!(s.closed_sessions.is_empty());
     });
 }
+
+/// TERM-UI-8: `open_floating` reuse and `sync_floating_host_targets` replace stale remote
+/// `HostTarget`s after an SSH reconnect instead of keeping the old socket frozen.
+#[gpui::test]
+fn floating_window_refreshes_stale_remote_host_target_on_reuse_and_reconnect(
+    cx: &mut TestAppContext,
+) {
+    let (_main, _main_window) = open(cx);
+    let dir = std::env::temp_dir().join(format!("term-ui-8-float-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = krill_app_core::hosts::HostId::Remote("studio".into());
+    let old_target = krill_app_core::hosts::HostTarget::remote("studio", dir.join("old.sock"));
+    let new_target = krill_app_core::hosts::HostTarget::remote("studio", dir.join("new.sock"));
+    let newer_target = krill_app_core::hosts::HostTarget::remote("studio", dir.join("newer.sock"));
+
+    // 1. Open floating window on remote session with old_target.
+    cx.update(|cx| {
+        let theme = ui::terminal_theme(cx);
+        open_floating(SessionId(515), Some(old_target.clone()), theme, cx).unwrap();
+    });
+    cx.run_until_parked();
+    let floating = cx.read(|cx| existing::<Floating>(cx).unwrap());
+    let child = floating.update(cx, |f, _, _| f.shell.clone()).unwrap();
+    child.read_with(cx, |s, _| {
+        assert_eq!(s.host_targets.get(&host), Some(&old_target));
+    });
+
+    // 2. Re-invoking open_floating for the SAME (host, session) with a refreshed HostTarget
+    //    must replace the stale remote HostTarget.
+    cx.update(|cx| {
+        let theme = ui::terminal_theme(cx);
+        open_floating(SessionId(515), Some(new_target.clone()), theme, cx).unwrap();
+    });
+    cx.run_until_parked();
+    child.read_with(cx, |s, _| {
+        assert_eq!(
+            s.host_targets.get(&host),
+            Some(&new_target),
+            "open_floating reuse must adopt refreshed remote HostTarget for same (host, session)"
+        );
+    });
+
+    // 3. Main window reconnect propagates refreshed HostTarget to open Floating window.
+    let mut targets = std::collections::HashMap::new();
+    targets.insert(host.clone(), newer_target.clone());
+    cx.update(|cx| {
+        sync_floating_host_targets(&targets, cx);
+    });
+    cx.run_until_parked();
+    child.read_with(cx, |s, _| {
+        assert_eq!(
+            s.host_targets.get(&host),
+            Some(&newer_target),
+            "sync_floating_host_targets must update open Floating window on remote reconnect"
+        );
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}

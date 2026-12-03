@@ -621,6 +621,45 @@ async function testMobtRegressions(){
   s2.frame(0x2d,T.v(nr),T.v(5),T.v(2409),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0),T.v(1500),T.v(1),T.v(0));
   assert.equal(s2.sent.filter(a=>a[4]===0x18).length,sentBefore,'MOBT-7: empty newer HistoryView reply stops without infinite loop');
   h2.unmount();
+  // TERM-UI-10: after reconnect or status=2 eviction in windowed scrollback, downward wheel & touchmove near bottom reopen HistoryView (0x18) instead of calling returnToLive().
+  {
+   let routeCb;
+   const r3=new Element('div'),h3=context.mountFixture(r3,2419,{preferences:{fitToPhone:false},onRouteChange:fn=>{routeCb=fn;return()=>{};}});
+   await flush();const s3=context.sockets.at(-1),p3=find(r3,'terminal-scroll'),hist3=find(r3,'terminal-history'),latest3=find(r3,'terminal-latest');
+   p3.clientHeight=400;p3.scrollHeight=20000;p3.scrollTop=19600;
+   const feats=(1n<<56n)|FEAT_HV|8192n|4096n|512n|5n;
+   s3.handshake(feats);s3.screen('hv');await flush();
+   const req12=T.reader(s3.sent.filter(a=>a[4]===0x12).at(-1).slice(5)).n();
+   s3.frame(0x26,T.v(req12),T.v(1000),T.v(2),T.v(0),T.v(1000),...mkRows(1000));
+   p3.scrollTop=0;event(p3,'scroll');
+   const req18=T.reader(s3.sent.filter(a=>a[4]===0x18).at(-1).slice(5)).n();
+   s3.frame(0x2d,T.v(req18),T.v(7),T.v(2419),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0),T.v(1000),T.v(1500),T.v(1),T.v(300),...mkRows(300));
+   assert.equal(hist3.children.length>0,true,'TERM-UI-10: windowed history populated');
+   // Reconnect: disconnect clears historyViewActive=false while keeping historyWindowed=true & historyRows; handshake restores historyViewSupported=true.
+   routeCb();await flush();
+   const s3b=context.sockets.at(-1);assert.notEqual(s3b,s3);
+   s3b.handshake(feats);s3b.screen('hv');await flush();
+   assert.equal(latest3.hidden,false,'TERM-UI-10: stayed scrolled up across reconnect');
+   // Downward wheel near window bottom must send 0x18 loadNewerHistory, NOT snap to live.
+   p3.scrollTop=19580;
+   const h18BeforeWheel=s3b.sent.filter(a=>a[4]===0x18).length;
+   event(p3,'wheel',{deltaY:120,deltaX:0});
+   assert.equal(s3b.sent.filter(a=>a[4]===0x18).length,h18BeforeWheel+1,'TERM-UI-10: downward wheel after reconnect reopens HistoryView via 0x18');
+   assert.equal(latest3.hidden,false,'TERM-UI-10: downward wheel did not snap to live');
+   assert.equal(hist3.children.length>0,true,'TERM-UI-10: downward wheel preserved history rows');
+   // Simulate status=2 eviction on that opening request (historyViewActive remains false, historyPending cleared, historyViewSupported true).
+   const openReq=T.reader(s3b.sent.filter(a=>a[4]===0x18).at(-1).slice(5)).n();
+   s3b.frame(0x2d,T.v(openReq),T.v(0),T.v(2419),T.v(0),T.v(0),T.v(0),T.v(2),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0));
+   // Downward touch drag (finger moving up, dy < -6) near window bottom must also send 0x18 loadNewerHistory, NOT returnToLive.
+   const h18BeforeTouch=s3b.sent.filter(a=>a[4]===0x18).length;
+   event(p3,'touchstart',{touches:[{clientX:120,clientY:220}]});
+   event(p3,'touchmove',{touches:[{clientX:120,clientY:180}]});
+   event(p3,'touchend',{touches:[]});
+   assert.equal(s3b.sent.filter(a=>a[4]===0x18).length,h18BeforeTouch+1,'TERM-UI-10: downward touchmove after eviction reopens HistoryView via 0x18');
+   assert.equal(latest3.hidden,false,'TERM-UI-10: downward touchmove did not snap to live');
+   assert.equal(hist3.children.length>0,true,'TERM-UI-10: downward touchmove preserved history rows');
+   h3.unmount();
+  }
  }
  // MOBT-8: stale resize() rejection finally cannot clobber newer connection's resizePending; session.js attach() enforces setInputActive(activePane===0) on reconnect in split mode.
  {

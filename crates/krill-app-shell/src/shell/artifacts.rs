@@ -63,10 +63,8 @@ impl Shell {
         self.dashboard = None;
         self.sync_sidebar_visibility(cx);
         self.files.close_quick_open();
-        if self.search.take().is_some()
-            && let Some(live) = self.focused_live()
-        {
-            live.pane.clear_search();
+        if self.search.take().is_some() {
+            self.clear_all_pane_searches(cx);
         }
         if !matches!(self.modal, Some(Modal::Artifacts(_))) {
             let view = if let Some(cached) = self.artifacts_cache.clone() {
@@ -116,10 +114,8 @@ impl Shell {
         self.dashboard = None;
         self.sync_sidebar_visibility(cx);
         self.files.close_quick_open();
-        if self.search.take().is_some()
-            && let Some(live) = self.focused_live()
-        {
-            live.pane.clear_search();
+        if self.search.take().is_some() {
+            self.clear_all_pane_searches(cx);
         }
         if let Some(Modal::Automations(view)) = &self.modal {
             view.update(cx, krill_app_core::automations::View::reload);
@@ -174,10 +170,8 @@ impl Shell {
         self.dashboard = None;
         self.sync_sidebar_visibility(cx);
         self.files.close_quick_open();
-        if self.search.take().is_some()
-            && let Some(live) = self.focused_live()
-        {
-            live.pane.clear_search();
+        if self.search.take().is_some() {
+            self.clear_all_pane_searches(cx);
         }
         let host = preferred_host.unwrap_or_else(|| {
             if self.sidebar_bots.iter().any(|b| b.host == self.launch_host) {

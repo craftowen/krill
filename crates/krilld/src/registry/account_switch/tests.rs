@@ -654,12 +654,7 @@ fn explicit_cancel_accepts_pending_or_failed_live_original_and_preserves_untrack
     lock(&reg.account_handoffs).insert(session, handoff.clone());
     lock(&reg.account_work.pending).insert(
         SwitchScope::Session(session, ProviderKind::Codex),
-        accounts::switch_work::SwitchTarget {
-            account_id: "selected".into(),
-            prepared: true,
-            not_before: None,
-            interrupt_busy: false,
-        },
+        accounts::switch_work::SwitchTarget::new("selected".into(), true, false),
     );
     reg.cancel_failed_account_switch(session).unwrap();
     assert!(lock(&reg.account_work.pending).is_empty());
@@ -2281,12 +2276,7 @@ fn unbound_session_skips_auto_switch_and_cancelled_opt_out_until_bound_and_prune
     // Automatic background switch (`prepared: false`) prunes 99 & 52 and skips unbound 51.
     lock(&reg.account_work.pending).insert(
         SwitchScope::Provider(ProviderKind::Codex),
-        crate::usage::accounts::switch_work::SwitchTarget {
-            account_id: target.clone(),
-            prepared: false,
-            not_before: None,
-            interrupt_busy: false,
-        },
+        crate::usage::accounts::switch_work::SwitchTarget::new(target.clone(), false, false),
     );
     reg.process_account_work_in(&home);
     assert!(
@@ -2941,13 +2931,7 @@ fn check_retirement_transfer(selection: TransferSelection, during_refresh: bool)
             };
             lock(&reg.account_work.pending).insert(
                 scope,
-                accounts::switch_work::SwitchTarget {
-                    account_id: stale.clone(),
-
-                    prepared: true,
-                    not_before: None,
-                    interrupt_busy: false,
-                },
+                accounts::switch_work::SwitchTarget::new(stale.clone(), true, false),
             );
             let chosen = match selection {
                 TransferSelection::FollowUp => &stale,
@@ -3865,23 +3849,15 @@ fn deferred_session_not_before_is_not_dispatched_early_by_provider_scope() {
     reg.save_account_handoffs().unwrap();
     {
         let mut pending = lock(&reg.account_work.pending);
+        let mut delayed = accounts::switch_work::SwitchTarget::new(target.clone(), true, false);
+        delayed.not_before = Some(Instant::now() + Duration::from_secs(60));
         pending.insert(
             SwitchScope::Session(SessionId(201), ProviderKind::Codex),
-            accounts::switch_work::SwitchTarget {
-                account_id: target.clone(),
-                prepared: true,
-                not_before: Some(Instant::now() + Duration::from_secs(60)),
-                interrupt_busy: false,
-            },
+            delayed,
         );
         pending.insert(
             SwitchScope::Provider(ProviderKind::Codex),
-            accounts::switch_work::SwitchTarget {
-                account_id: target,
-                prepared: true,
-                not_before: None,
-                interrupt_busy: false,
-            },
+            accounts::switch_work::SwitchTarget::new(target, true, false),
         );
     }
 
@@ -3957,12 +3933,7 @@ fn superseded_handoff_failure_does_not_overwrite_newer_pending_selection() {
     reg.save_account_handoffs().unwrap();
     lock(&reg.account_work.pending).insert(
         SwitchScope::Session(SessionId(202), ProviderKind::Codex),
-        accounts::switch_work::SwitchTarget {
-            account_id: newer_id.clone(),
-            prepared: true,
-            not_before: None,
-            interrupt_busy: false,
-        },
+        accounts::switch_work::SwitchTarget::new(newer_id.clone(), true, false),
     );
 
     // An older attempt for `missing-old-account` failing with BadRequest must not stamp a
@@ -4529,6 +4500,8 @@ fn bot_session_account_switch_rebinds_bot_runtime_and_preserves_instructions() {
             launch_token: Some(old_token.clone()),
             pid: 4100,
             label: "크릴".to_owned(),
+            label_source: crate::bots::runtime::BotChatLabelSource::Default,
+            first_prompt: None,
             created_at_ms: 1_795_400_000_000,
             owner_turn_pending: false,
             last_prompt: None,
@@ -4917,4 +4890,516 @@ fn recover_account_work_unlinks_committed_journal_after_retiring_original() {
         drop(procs);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn native_agy_session_switch_switches_vault_slot_sets_empty_dir_and_does_not_nest() {
+    use crate::usage::accounts::agy_native::{antigravity_token_file_path, handle_op};
+    use krill_proto::usage::AntigravityAccountOp;
+
+    let root = Path::new("/tmp").join(format!("kas-agy-native-e2e-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let state = root.join("state");
+    let home = root.join("home");
+    let host_agy = home.join(".gemini/antigravity-cli");
+    let sid = "9f870a24-4055-4bdb-8c26-bd8d72c64bc9";
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(host_agy.join("conversations")).unwrap();
+    fs::create_dir_all(
+        host_agy
+            .join("brain")
+            .join(sid)
+            .join(".system_generated/logs"),
+    )
+    .unwrap();
+    let host_db = host_agy.join("conversations").join(format!("{sid}.db"));
+    let host_wal = host_agy.join("conversations").join(format!("{sid}.db-wal"));
+    let tp = host_agy
+        .join("brain")
+        .join(sid)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::write(&host_db, b"SQLite format 3\0native-vault-conversation").unwrap();
+    fs::write(&host_wal, b"initial-wal").unwrap();
+    fs::write(&tp, "{\"role\":\"user\",\"content\":\"hello\"}\n").unwrap();
+
+    // Seed two native Antigravity vault accounts via file-backed temp HOME credential store.
+    let token_path = antigravity_token_file_path(&home);
+    let b64url = |raw: &[u8]| -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in raw.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            }
+        }
+        out
+    };
+    let make_cred = |sub: &str, email: &str, tok: &str| {
+        let payload = serde_json::json!({
+            "iss": "https://accounts.google.com",
+            "sub": sub,
+            "email": email,
+            "email_verified": true,
+        });
+        let jwt = format!("e30.{}.sig", b64url(&serde_json::to_vec(&payload).unwrap()));
+        serde_json::json!({
+            "auth_method": "consumer",
+            "id_token": jwt,
+            "id_token_email": email,
+            "token": {
+                "access_token": tok,
+                "refresh_token": format!("ref-{sub}"),
+                "token_type": "Bearer",
+            }
+        })
+        .to_string()
+    };
+    let cred_a = make_cred("sub-a", "alpha@example.test", "tok-alpha");
+    let cred_b = make_cred("sub-b", "beta@example.test", "tok-beta");
+    accounts::write_atomic_0600(&token_path, cred_a.as_bytes()).unwrap();
+    let st_a = handle_op(&home, Some(&state), &AntigravityAccountOp::AddCurrent).unwrap();
+    let id_a = st_a.accounts[0].id.clone();
+    accounts::write_atomic_0600(&token_path, cred_b.as_bytes()).unwrap();
+    let st_b = handle_op(&home, Some(&state), &AntigravityAccountOp::AddCurrent).unwrap();
+    let id_b = st_b
+        .accounts
+        .iter()
+        .find(|a| a.id != id_a)
+        .unwrap()
+        .id
+        .clone();
+    // Leave Account A active in the native slot (so SwitchSessionAccount to B must switch it!).
+    handle_op(
+        &home,
+        Some(&state),
+        &AntigravityAccountOp::Select {
+            account_id: id_a.clone(),
+        },
+    )
+    .unwrap();
+
+    let (daemon_end, holder_end) = UnixStream::pair().unwrap();
+    let mut holder_link = Link::new(OwnedFd::from(holder_end));
+    for message in [
+        FromHolder::Hello {
+            version: VERSION,
+            holder_pid: 1,
+            inbox: false,
+        },
+        FromHolder::Ready,
+    ] {
+        holder_link.send(&message.encode().unwrap(), &[]).unwrap();
+    }
+    let (master, _old_process) = UnixStream::pair().unwrap();
+    let (holder, link, _, _) = Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+    let reg = Arc::new(Registry::new(
+        Some((
+            holder,
+            vec![Kept {
+                id: SessionId(31),
+                pid: 3100,
+                status: None,
+                size: None,
+                master: OwnedFd::from(master),
+            }],
+        )),
+        Some(&state),
+    ));
+    reg.agents
+        .remember_session(
+            SessionId(31),
+            &AgentLaunch {
+                profile: "agy".into(),
+                permission: Permission::Yolo,
+            },
+            Some(sid.into()),
+            root.as_os_str().as_encoded_bytes().to_vec(),
+            Some(LaunchAccount {
+                id: id_a,
+                env_key: "ANTIGRAVITY_CLI_HOME".into(),
+                dir: String::new(),
+            }),
+        )
+        .unwrap();
+    reg.agents
+        .bind_discovered_session(SessionId(31), sid, Some(&tp));
+
+    let reader = Arc::clone(&reg);
+    let reader_worker =
+        std::thread::spawn(move || reader.holder.as_ref().unwrap().run(link, |_, _| {}));
+    let hook_reg = Arc::clone(&reg);
+    let wal_for_mock = host_wal.clone();
+    let token_for_mock = token_path.clone();
+    let mock = std::thread::spawn(move || {
+        let packet = holder_link.recv().unwrap().unwrap();
+        let ToHolder::Spawn {
+            req, id, argv, env, ..
+        } = ToHolder::decode(packet.frame()).unwrap()
+        else {
+            panic!("expected replacement spawn");
+        };
+        assert!(argv.iter().any(|arg| arg == b"--conversation"));
+        assert!(argv.iter().any(|arg| arg == sid.as_bytes()));
+        assert!(
+            env.iter()
+                .any(|(key, val)| key == b"KRILL_ACCOUNT_DIR" && val.is_empty()),
+            "native Antigravity vault handoff must set empty KRILL_ACCOUNT_DIR"
+        );
+        // Verify native credential slot was switched to Account B BEFORE spawning replacement agy!
+        let active_token = fs::read_to_string(&token_for_mock).unwrap();
+        assert!(
+            active_token.contains("tok-beta"),
+            "native credential slot must hold target account B before spawn, got: {active_token}"
+        );
+        let (master, mut process) = UnixStream::pair().unwrap();
+        holder_link
+            .send(
+                &FromHolder::Spawned {
+                    req,
+                    id,
+                    pid: u32::MAX,
+                }
+                .encode()
+                .unwrap(),
+                &[master.as_fd()],
+            )
+            .unwrap();
+        // Simulate replacement `agy` opening host_agy/conversations/<sid>.db and updating -wal!
+        fs::write(&wal_for_mock, b"replacement-agy-mutated-wal-frames").unwrap();
+        process.write_all(b"Antigravity resumed prompt > ").unwrap();
+        let packet = holder_link.recv().unwrap().unwrap();
+        let ToHolder::Terminate { req, id: old } = ToHolder::decode(packet.frame()).unwrap() else {
+            panic!("expected old process retirement");
+        };
+        assert_eq!(old, SessionId(31));
+        holder_link
+            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+            .unwrap();
+        lock(&hook_reg.state).exited.insert(old, 0);
+        (id, process)
+    });
+
+    // Single-session switch (does NOT call SwitchAccount): must switch native slot + succeed!
+    let snap = accounts::refresh_accounts(&home, Some(&state));
+    reg.queue_session_account_switch_in(
+        SessionId(31),
+        ProviderKind::Antigravity,
+        &id_b,
+        &snap,
+        &home,
+    )
+    .unwrap();
+    reg.process_account_work_in(&home);
+    let (new_id, _rep_proc) = mock.join().unwrap();
+
+    let saved = load(Some(&state));
+    let handoff = saved.get(&SessionId(31)).unwrap();
+    assert_eq!(
+        handoff.to,
+        Some(new_id),
+        "handoff must commit without EBUSY"
+    );
+    assert_eq!(handoff.error, None);
+    assert!(
+        !host_agy.join(".gemini").exists(),
+        "must never create stray nested ~/.gemini/antigravity-cli/.gemini/antigravity-cli"
+    );
+    let new_stored = reg.agents.stored(new_id).unwrap().unwrap();
+    let new_acct = new_stored.account.unwrap();
+    assert_eq!(new_acct.id, id_b);
+    assert!(new_acct.dir.is_empty());
+
+    drop(reg);
+    reader_worker.join().ok();
+    fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn preparation_ebusy_retries_are_bounded_with_backoff_and_explicit_cancel_aborts_retrying_switch() {
+    let root = Path::new("/tmp").join(format!("kas-ebusy-bounded-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let state = root.join("state");
+    let home = root.join("home");
+    let from = root.join("from");
+    let to = root.join("to");
+    let sid = "7f870a24-4055-4bdb-8c26-bd8d72c64bc7";
+    let from_agy = from.join(".gemini/antigravity-cli");
+    let to_agy = to.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(from_agy.join("conversations")).unwrap();
+    fs::create_dir_all(&to_agy).unwrap();
+    let db = from_agy.join("conversations").join(format!("{sid}.db"));
+    let journal = from_agy
+        .join("conversations")
+        .join(format!("{sid}.db-journal"));
+    fs::write(&db, b"SQLite format 3\0fixture-db").unwrap();
+    fs::write(&journal, b"persistent-rollback-journal").unwrap();
+    fs::write(
+        to_agy.join("antigravity-oauth-token"),
+        r#"{"access_token":"tok","expiry_date":4102444800000,"email":"agy2@example.com"}"#,
+    )
+    .unwrap();
+    let snap = accounts::add_account(
+        &home,
+        Some(&state),
+        ProviderKind::Antigravity,
+        "Agy Target",
+        Some("agy2@example.com".into()),
+        to.to_str().unwrap(),
+    )
+    .unwrap();
+    let target = snap
+        .accounts
+        .iter()
+        .find(|a| a.label == "Agy Target")
+        .unwrap()
+        .id
+        .clone();
+
+    let (reg, _procs) = kept_sessions_fixture(&state, &[SessionId(41), SessionId(42)]);
+    for id in [SessionId(41), SessionId(42)] {
+        reg.agents
+            .remember_session(
+                id,
+                &AgentLaunch {
+                    profile: "agy".into(),
+                    permission: Permission::Yolo,
+                },
+                Some(sid.into()),
+                root.as_os_str().as_encoded_bytes().to_vec(),
+                Some(LaunchAccount {
+                    id: "agy-from".into(),
+                    env_key: "ANTIGRAVITY_CLI_HOME".into(),
+                    dir: from.display().to_string(),
+                }),
+            )
+            .unwrap();
+    }
+
+    // 1. Preparation EBUSY retries cap at MAX_PREP_BUSY_ATTEMPTS with exponential backoff,
+    // then transition to RetryableFailure (so RecoverAccountInput can unblock it).
+    reg.queue_session_account_switch_in(
+        SessionId(41),
+        ProviderKind::Antigravity,
+        &target,
+        &snap,
+        &home,
+    )
+    .unwrap();
+    for attempt in 1..MAX_PREP_BUSY_ATTEMPTS {
+        reg.process_account_work_in(&home);
+        let mut pending = lock(&reg.account_work.pending);
+        let entry = pending
+            .get_mut(&SwitchScope::Session(
+                SessionId(41),
+                ProviderKind::Antigravity,
+            ))
+            .unwrap_or_else(|| panic!("expected retry queued on attempt {attempt}"));
+        assert_eq!(entry.attempts, attempt);
+        assert_eq!(entry.last_busy_stage, Some(BusyStage::PreparationBusy));
+        assert!(entry.not_before.is_some());
+        // Clear not_before so the test doesn't sleep for wall-clock backoff.
+        entry.not_before = None;
+    }
+    // Final attempt exhausts budget -> fails durably instead of spinning forever.
+    reg.process_account_work_in(&home);
+    assert!(
+        !lock(&reg.account_work.pending).contains_key(&SwitchScope::Session(
+            SessionId(41),
+            ProviderKind::Antigravity,
+        )),
+        "exhausted preparation EBUSY must stop re-queueing"
+    );
+    let failed = load(Some(&state)).get(&SessionId(41)).cloned().unwrap();
+    assert!(failed.to.is_none());
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("busy")),
+        "expected busy timeout failure message, got {:?}",
+        failed.error
+    );
+    reg.recover_failed_account_input(SessionId(41), &target)
+        .expect("RecoverAccountInput must succeed once EBUSY retries transition to Failed");
+
+    // 2. Explicit CancelAccountSwitch force-cancels a retrying/in-flight switch even when
+    // `account_processing` is true, and stale epoch completion cannot resurrect pending or error.
+    reg.queue_session_account_switch_in(
+        SessionId(42),
+        ProviderKind::Antigravity,
+        &target,
+        &snap,
+        &home,
+    )
+    .unwrap();
+    let old_epoch = reg.account_work.cancel_epoch(SessionId(42));
+    reg.process_account_work_in(&home);
+    assert!(
+        lock(&reg.account_work.pending).contains_key(&SwitchScope::Session(
+            SessionId(42),
+            ProviderKind::Antigravity,
+        ))
+    );
+    reg.account_processing
+        .store(true, std::sync::atomic::Ordering::Release);
+    reg.cancel_failed_account_switch(SessionId(42))
+        .expect("explicit CancelAccountSwitch must succeed even while account_processing is true");
+    reg.account_processing
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_ne!(reg.account_work.cancel_epoch(SessionId(42)), old_epoch);
+    assert!(lock(&reg.account_handoffs).get(&SessionId(42)).is_none());
+    assert!(
+        !lock(&reg.account_work.pending).contains_key(&SwitchScope::Session(
+            SessionId(42),
+            ProviderKind::Antigravity,
+        ))
+    );
+    // Simulate a stale in-flight worker finishing with the pre-cancel epoch.
+    reg.process_account_handoff_with_retry(
+        SessionId(42),
+        ProviderKind::Antigravity,
+        &target,
+        false,
+        0,
+        Instant::now(),
+        None,
+        old_epoch,
+        &home,
+    );
+    assert!(lock(&reg.account_handoffs).get(&SessionId(42)).is_none());
+    assert!(lock(&reg.account_work.pending).is_empty());
+
+    drop(reg);
+    fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn orphaned_pending_handoffs_are_pruned_or_failed_and_never_spin_forever() {
+    let root = Path::new("/tmp").join(format!("kas-orphan-pending-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let state = root.join("state");
+    let home = root.join("home");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    // Sessions 61 (ended before worker runs), 62 (live unrecognized shell), 63 (natural exit).
+    let (reg, _procs) =
+        kept_sessions_fixture(&state, &[SessionId(61), SessionId(62), SessionId(63)]);
+    for sid in [SessionId(61), SessionId(62), SessionId(63)] {
+        lock(&reg.account_handoffs).insert(
+            sid,
+            SessionHandoff {
+                from: sid,
+                to: None,
+                account_id: "target-acct".into(),
+                error: None,
+            },
+        );
+        lock(&reg.account_work.pending).insert(
+            SwitchScope::Session(sid, ProviderKind::Codex),
+            SwitchTarget::new("target-acct".into(), true, false),
+        );
+    }
+    reg.save_account_handoffs().unwrap();
+
+    // 1. Mark 61 exited before worker runs; keep 62 live with NO stored agent record.
+    lock(&reg.state).exited.insert(SessionId(61), 0);
+    // 2. Natural non-closing exit on 63 via `on_exited`: immediately prunes its Pending handoff.
+    reg.on_exited(SessionId(63), 0);
+    assert!(
+        lock(&reg.account_handoffs).get(&SessionId(63)).is_none(),
+        "natural exit must prune queued Pending handoff"
+    );
+    assert!(
+        !lock(&reg.account_work.pending)
+            .contains_key(&SwitchScope::Session(SessionId(63), ProviderKind::Codex))
+    );
+
+    // 3. Running `process_account_work_in` must remove ended 61 and fail unrecognized live 62.
+    reg.process_account_work_in(&home);
+    let saved = load(Some(&state));
+    assert!(
+        saved.get(&SessionId(61)).is_none(),
+        "ended session Pending handoff must be removed instead of orphaned"
+    );
+    let s62 = saved
+        .get(&SessionId(62))
+        .expect("live unrecognized session gets Failed handoff");
+    assert!(
+        s62.to.is_none() && s62.error.is_some(),
+        "unrecognized live session must transition from Pending to Failed: {s62:?}"
+    );
+
+    // 4. An unrelated provider-wide switch dequeued for a different account must NOT falsely fail
+    // a live session's Pending handoff whose live agent is transiently unrecognized.
+    lock(&reg.account_handoffs).insert(
+        SessionId(62),
+        SessionHandoff {
+            from: SessionId(62),
+            to: None,
+            account_id: "claude-target".into(),
+            error: None,
+        },
+    );
+    lock(&reg.account_work.pending).insert(
+        SwitchScope::Provider(ProviderKind::Antigravity),
+        SwitchTarget::new("agy-other".into(), true, false),
+    );
+    reg.save_account_handoffs().unwrap();
+    reg.process_account_work_in(&home);
+    let s62_preserved = lock(&reg.account_handoffs)
+        .get(&SessionId(62))
+        .cloned()
+        .expect("unrelated provider switch must leave Pending handoff intact");
+    assert!(
+        s62_preserved.to.is_none() && s62_preserved.error.is_none(),
+        "unrelated provider switch must not mark other provider Pending handoff failed: {s62_preserved:?}"
+    );
+
+    // 5. Snapshot hides ended Pending handoffs via ledger::is_prunable_when_ended,
+    // while keeping them visible if an active Replacement guard is mid-flight.
+    lock(&reg.account_handoffs).insert(
+        SessionId(61),
+        SessionHandoff {
+            from: SessionId(61),
+            to: None,
+            account_id: "target-acct".into(),
+            error: None,
+        },
+    );
+    let mut snap = AccountsSnapshot::default();
+    reg.account_switch_snapshot(&mut snap);
+    assert!(
+        !snap
+            .details
+            .handoffs
+            .iter()
+            .any(|h| h.from == SessionId(61))
+    );
+    *lock(&reg.account_active_handoffs)
+        .entry(SessionId(61))
+        .or_insert(0) += 1;
+    let mut snap_active = AccountsSnapshot::default();
+    reg.account_switch_snapshot(&mut snap_active);
+    assert!(
+        snap_active
+            .details
+            .handoffs
+            .iter()
+            .any(|h| h.from == SessionId(61))
+    );
+    lock(&reg.account_active_handoffs).remove(&SessionId(61));
+
+    drop(reg);
+    fs::remove_dir_all(root).ok();
 }

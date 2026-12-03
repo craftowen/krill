@@ -275,6 +275,7 @@ fn bridge_transcribe_single_and_chunked_with_context_vocab_and_refine_toggle() {
     let reply = svc
         .transcribe(TranscribeInput {
             audio_wav: b"RIFF0000WAVE".to_vec(),
+            audio_wav_b64: None,
             target_kind: Some(VoiceTargetKind::Session),
             target_id: Some("42"),
             refine_override: None,
@@ -320,6 +321,7 @@ fn bridge_transcribe_single_and_chunked_with_context_vocab_and_refine_toggle() {
     let first = svc
         .transcribe(TranscribeInput {
             audio_wav: b"RIFF11".to_vec(),
+            audio_wav_b64: None,
             target_kind: Some(VoiceTargetKind::BotChat),
             target_id: Some("bot1:chat1"),
             refine_override: Some(false),
@@ -340,6 +342,7 @@ fn bridge_transcribe_single_and_chunked_with_context_vocab_and_refine_toggle() {
     let second = svc
         .transcribe(TranscribeInput {
             audio_wav: b"22WAVE".to_vec(),
+            audio_wav_b64: None,
             target_kind: Some(VoiceTargetKind::BotChat),
             target_id: Some("bot1:chat1"),
             refine_override: Some(false),
@@ -429,6 +432,7 @@ fn bridge_rejects_bad_auth_token() {
     let err = svc
         .transcribe(TranscribeInput {
             audio_wav: b"RIFFWAVE".to_vec(),
+            audio_wav_b64: None,
             target_kind: None,
             target_id: None,
             refine_override: None,
@@ -818,4 +822,219 @@ fn voice_git_refresh_invalidates_on_turn_cwd_change_discards_stale_and_recovers_
         );
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn merged_vocab_caps_at_40_filters_noise_and_keeps_static_prefix_before_session() {
+    let dir = temp_dir("vocab-order");
+    let mut store = VocabStore::load(Some(&dir));
+    store
+        .apply_patch(VoiceConfigPatch {
+            add_pinned: Some("KrillApp".to_owned()),
+            ..VoiceConfigPatch::default()
+        })
+        .unwrap();
+    let now = now_unix_ms();
+    let noisy: Vec<String> = (0..60)
+        .map(|i| format!("DomainTerm{i:02}"))
+        .chain(
+            ["Read", "Task", "again", "작업", "보내라"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .collect();
+    store.record_tokens(&noisy, 5, now);
+
+    let session_vocab = vec!["current_branch.rs".to_owned(), "hot_symbol".to_owned()];
+    let merged = store.merged_vocab(&session_vocab, now);
+    assert_eq!(merged.len(), vocab::MAX_SENT_VOCAB);
+    assert_eq!(merged.first().map(String::as_str), Some("KrillApp"));
+    assert!(
+        merged
+            .iter()
+            .rev()
+            .take(2)
+            .any(|w| w == "current_branch.rs"),
+        "session_vocab should sit at the tail to keep static prefix cacheable: {merged:?}"
+    );
+    for noise in ["Read", "Task", "again", "작업", "보내라"] {
+        assert!(
+            !merged.iter().any(|w| w.eq_ignore_ascii_case(noise)),
+            "noise token {noise} must be filtered"
+        );
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn bridge_streaming_start_feed_finish_and_cancel_roundtrip() {
+    let dir = temp_dir("stream-roundtrip");
+    let bridge_path = dir.join("bridge.json");
+    let mock = MockPipito::start("stream-tok", |req| match req.path.as_str() {
+        "/local/stream/start" => {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(body["sample_rate"], 16_000);
+            assert_eq!(body["app_category"], "code");
+            (
+                200,
+                r#"{"ok":true,"stream_id":"s-mock-1","live":true}"#.to_owned(),
+            )
+        }
+        "/local/stream/feed" => {
+            assert_eq!(
+                req.headers.get("x-stream-id").map(String::as_str),
+                Some("s-mock-1")
+            );
+            assert_eq!(
+                req.headers.get("content-type").map(String::as_str),
+                Some("application/octet-stream")
+            );
+            (200, r#"{"ok":true}"#.to_owned())
+        }
+        "/local/stream/finish" => {
+            assert_eq!(
+                req.headers.get("x-stream-id").map(String::as_str),
+                Some("s-mock-1")
+            );
+            (
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "silence": false,
+                    "raw": "스트리밍 테스트",
+                    "text": "스트리밍 테스트.",
+                    "refined": true,
+                    "refine_error": null,
+                    "asr_ms": 62,
+                    "refine_ms": 140
+                })
+                .to_string(),
+            )
+        }
+        "/local/stream/cancel" => (200, r#"{"ok":true}"#.to_owned()),
+        _ => (404, r#"{"ok":false}"#.to_owned()),
+    });
+    mock.write_bridge_file(&bridge_path);
+
+    let svc = VoiceService::with_bridge_override(Some(&dir), Some(bridge_path));
+    let (sid, live) = svc
+        .stream_start(StreamStartInput {
+            target_kind: Some(VoiceTargetKind::Session),
+            target_id: Some("12"),
+            target_cwd: None,
+            refine_override: Some(true),
+            target_lang: None,
+            sample_rate: 16_000,
+        })
+        .unwrap();
+    assert_eq!(sid, "s-mock-1");
+    assert!(live);
+
+    svc.stream_feed(&sid, &[1, 2, 3, 4]).unwrap();
+    let res = svc.stream_finish(&sid, &[5, 6]).unwrap();
+    assert_eq!(res.text, "스트리밍 테스트.");
+    assert_eq!(res.asr_ms, 62);
+
+    svc.stream_cancel("s-mock-1").unwrap();
+    for _ in 0..40 {
+        if mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == "/local/stream/cancel")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == "/local/stream/cancel")
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stream_id_and_bridge_token_reject_crlf_header_injection() {
+    let dir = temp_dir("stream-crlf-injection");
+    let bridge_path = dir.join("bridge.json");
+    let mock = MockPipito::start("valid-tok", |_| (200, r#"{"ok":true}"#.to_owned()));
+    mock.write_bridge_file(&bridge_path);
+
+    let svc = VoiceService::with_bridge_override(Some(&dir), Some(bridge_path.clone()));
+    let too_long = "a".repeat(129);
+    let bad_ids = [
+        "",
+        "s1\r\nOrigin: evil",
+        "s1\nInjected: 1",
+        "s1\rInjected: 1",
+        "s1 with space",
+        "s1/slash",
+        too_long.as_str(),
+    ];
+    for bad in bad_ids {
+        assert_eq!(
+            svc.stream_feed(bad, &[1, 2]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "stream_feed must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.stream_finish(bad, &[3, 4]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "stream_finish must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.stream_cancel(bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "stream_cancel must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.bridge.stream_feed(bad, &[1, 2]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "bridge.stream_feed must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.bridge.stream_finish(bad, &[3, 4]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "bridge.stream_finish must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.bridge.stream_cancel(bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "bridge.stream_cancel must reject invalid stream_id: {bad:?}"
+        );
+    }
+
+    // Give any hypothetical background thread a brief moment and confirm ZERO requests reached Pipito.
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        mock.requests.lock().unwrap().is_empty(),
+        "invalid stream_ids must never send HTTP requests to Pipito"
+    );
+
+    // Bridge token containing CR/LF or control chars in bridge.json must be rejected cleanly.
+    fs::write(
+        &bridge_path,
+        serde_json::json!({
+            "version": 1,
+            "pid": 1,
+            "port": mock.port,
+            "token": "tok\r\nOrigin: https://evil.example",
+            "started_at_ms": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = svc.stream_feed("safe_id-1.0", &[1, 2]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        mock.requests.lock().unwrap().is_empty(),
+        "malformed bridge.token must never send HTTP requests to Pipito"
+    );
+
+    fs::remove_dir_all(&dir).ok();
 }

@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -20,16 +22,17 @@ use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::input::TextareaState;
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
 use krill_app_core::i18n::catalog::settings as stext;
-use krill_app_core::platform::audio::{AudioLevelHandle, AudioRecorder};
+use krill_app_core::platform::audio::{AudioLevelHandle, AudioPcmTap, AudioRecorder, StoppedAudio};
 use krill_app_core::ui;
-use krill_app_core::voice::{self, VoiceCall};
-use krill_proto::voice::{DEFAULT_DESKTOP_SHORTCUT, VoiceTargetKind};
+use krill_app_core::voice::{self, VoiceCall, VoiceStreamClient};
+use krill_proto::voice::{DEFAULT_DESKTOP_SHORTCUT, VoiceTargetKind, VoiceTranscribeResult};
 
 use super::bot_group_chat::GroupRoomKey;
 use super::chat::ChatKey;
 use super::{PaneId, Shell};
 
 const VOICE_TICK_INTERVAL: Duration = Duration::from_millis(60);
+const VOICE_STREAM_FEED_INTERVAL: Duration = Duration::from_millis(180);
 const VOICE_MAX_DURATION: Duration = Duration::from_secs(60);
 const VOICE_FLASH_DONE: Duration = Duration::from_millis(900);
 const VOICE_FLASH_CANCEL: Duration = Duration::from_millis(650);
@@ -85,6 +88,134 @@ pub(super) enum VoicePhase {
     },
 }
 
+enum StreamCmd {
+    AttachTap(AudioPcmTap),
+    Finish {
+        stopped: StoppedAudio,
+        reply: mpsc::Sender<Result<VoiceTranscribeResult, String>>,
+    },
+    Cancel,
+}
+
+pub(super) struct VoiceStreamHandle {
+    tx: mpsc::Sender<StreamCmd>,
+}
+
+impl VoiceStreamHandle {
+    fn spawn(kind: VoiceTargetKind, tid: String, fallback_call: VoiceCall) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<StreamCmd>();
+        let spawned = thread::Builder::new()
+            .name("krill-voice-stream".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                run_voice_stream_worker(kind, &tid, &fallback_call, &rx);
+            });
+        spawned.ok().map(|_| Self { tx })
+    }
+
+    fn attach_tap(&self, tap: AudioPcmTap) {
+        self.tx.send(StreamCmd::AttachTap(tap)).ok();
+    }
+
+    fn finish(self, stopped: StoppedAudio) -> Result<VoiceTranscribeResult, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(StreamCmd::Finish {
+                stopped,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Voice stream worker stopped".to_owned())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "Voice transcription timed out".to_owned())?
+    }
+
+    fn cancel(self) {
+        self.tx.send(StreamCmd::Cancel).ok();
+    }
+}
+
+fn run_voice_stream_worker(
+    kind: VoiceTargetKind,
+    tid: &str,
+    fallback_call: &VoiceCall,
+    rx: &mpsc::Receiver<StreamCmd>,
+) {
+    let mut client = if let Ok(c) =
+        VoiceStreamClient::start(None, Some(kind), Some(tid.to_owned()), None, 16_000)
+    {
+        Some(c)
+    } else {
+        // 구버전 Pipito(<= v0.4.13) 또는 구버전 krilld: 릴레이 워밍업 후 배치 폴백 경로 사용.
+        voice::send_warm(fallback_call, Some(kind), Some(tid.to_owned())).ok();
+        None
+    };
+    let mut tap: Option<AudioPcmTap> = None;
+    let mut sent_bytes: usize = 0;
+
+    loop {
+        let cmd = if client.is_some() && tap.is_some() {
+            match rx.recv_timeout(VOICE_STREAM_FEED_INTERVAL) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let (Some(c), Some(t)) = (client.as_mut(), tap.as_ref()) {
+                        let chunk = t.read_s16le_since(&mut sent_bytes);
+                        if !chunk.is_empty()
+                            && c.feed(&chunk).is_err()
+                            && let Some(failed) = client.take()
+                        {
+                            failed.cancel();
+                        }
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            rx.recv().ok()
+        };
+
+        match cmd {
+            Some(StreamCmd::AttachTap(t)) => {
+                tap = Some(t);
+            }
+            Some(StreamCmd::Finish { stopped, reply }) => {
+                let res = if let Some(c) = client.take() {
+                    let tail = stopped.tail_s16le(sent_bytes);
+                    match c.finish(&tail) {
+                        Ok(out) => Ok(out),
+                        Err(_) => voice::transcribe_wav(
+                            fallback_call,
+                            &stopped.into_wav(),
+                            Some(kind),
+                            Some(tid.to_owned()),
+                            None,
+                        )
+                        .map_err(|e| e.to_string()),
+                    }
+                } else {
+                    voice::transcribe_wav(
+                        fallback_call,
+                        &stopped.into_wav(),
+                        Some(kind),
+                        Some(tid.to_owned()),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
+                };
+                reply.send(res).ok();
+                return;
+            }
+            Some(StreamCmd::Cancel) | None => {
+                if let Some(c) = client.take() {
+                    c.cancel();
+                }
+                return;
+            }
+        }
+    }
+}
+
 pub(super) struct ShellVoiceState {
     pub(super) phase: VoicePhase,
     pub(super) next_session_id: u64,
@@ -98,6 +229,7 @@ pub(super) struct ShellVoiceState {
     pub(super) error: Option<SharedString>,
     pub(super) last_dictated: HashMap<VoiceComposerTarget, String>,
     pub(super) call: Option<VoiceCall>,
+    pub(super) stream: Option<VoiceStreamHandle>,
     pub(super) ticker: Option<Task<()>>,
     pub(super) open_task: Option<Task<()>>,
     pub(super) task: Option<Task<()>>,
@@ -119,6 +251,7 @@ impl Default for ShellVoiceState {
             error: None,
             last_dictated: HashMap::new(),
             call: None,
+            stream: None,
             ticker: None,
             open_task: None,
             task: None,
@@ -128,6 +261,11 @@ impl Default for ShellVoiceState {
 }
 
 impl ShellVoiceState {
+    fn cancel_stream(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            stream.cancel();
+        }
+    }
     fn caller(&self) -> VoiceCall {
         self.call
             .clone()
@@ -437,6 +575,7 @@ impl Shell {
         self.voice.flash_task = None;
         self.voice.open_task = None;
         self.voice.ticker = None;
+        self.voice.cancel_stream();
         self.voice.error = None;
         self.voice.smoothed_level = 0.0;
         self.voice.wave_tick = 0;
@@ -449,11 +588,16 @@ impl Shell {
 
         let (kind, tid) = target.rpc_target();
         let warm_call = self.voice.caller();
-        cx.background_executor()
-            .spawn(async move {
-                voice::send_warm(&warm_call, Some(kind), Some(tid)).ok();
-            })
-            .detach();
+        if self.voice.call.is_none() {
+            // 마이크 오픈과 병렬로 Pipito 실시간 스트리밍 세션을 시작(릴레이 워밍업 포함)한다.
+            self.voice.stream = VoiceStreamHandle::spawn(kind, tid, warm_call);
+        } else {
+            cx.background_executor()
+                .spawn(async move {
+                    voice::send_warm(&warm_call, Some(kind), Some(tid)).ok();
+                })
+                .detach();
+        }
 
         // 0ms에 즉시 플로팅 필을 표시하고, 실제 마이크 장치 열기는 백그라운드 스레드에서 진행한다.
         self.voice.phase = VoicePhase::Starting {
@@ -513,6 +657,9 @@ impl Shell {
                             ..
                         } = prev
                         {
+                            if let Some(stream) = &this.voice.stream {
+                                stream.attach_tap(recorder.pcm_tap());
+                            }
                             this.voice.phase = VoicePhase::Recording {
                                 session_id,
                                 target,
@@ -528,6 +675,7 @@ impl Shell {
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        this.voice.cancel_stream();
                         let localized = krill_app_core::i18n::cached_notice(&err);
                         this.notice = Some(localized.clone());
                         this.voice.error = Some(SharedString::from(localized));
@@ -583,6 +731,7 @@ impl Shell {
                     return;
                 }
                 aborted.store(true, Ordering::Release);
+                self.voice.cancel_stream();
                 self.voice.ticker = None;
                 self.voice.open_task = None;
                 self.voice.error = None;
@@ -623,6 +772,7 @@ impl Shell {
                 }
                 self.voice.ticker = None;
                 if cancel {
+                    self.voice.cancel_stream();
                     cx.background_executor()
                         .spawn(async move {
                             recorder.cancel();
@@ -638,7 +788,7 @@ impl Shell {
                     );
                     return;
                 }
-                // 즉시 변환 중 상태로 전환하고, recorder.stop()과 transcribe_wav()를 모두 백그라운드에서 실행한다.
+                // 즉시 변환 중 상태로 전환하고, recorder.stop_raw()(비동기 큐 해제)와 스트리밍 마무리를 백그라운드에서 실행한다.
                 self.voice.phase = VoicePhase::Transcribing {
                     session_id,
                     target: target.clone(),
@@ -651,13 +801,32 @@ impl Shell {
 
                 let (kind, tid) = target.rpc_target();
                 let call = self.voice.caller();
+                let stream = self.voice.stream.take();
                 self.voice.task = Some(cx.spawn_in(window, async move |this, cx| {
                     let res = cx
                         .background_executor()
                         .spawn(async move {
-                            let wav_bytes = recorder.stop()?;
-                            voice::transcribe_wav(&call, &wav_bytes, Some(kind), Some(tid), None)
+                            let stopped = match recorder.stop_raw() {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    if let Some(s) = stream {
+                                        s.cancel();
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                            if let Some(s) = stream {
+                                s.finish(stopped)
+                            } else {
+                                voice::transcribe_wav(
+                                    &call,
+                                    &stopped.into_wav(),
+                                    Some(kind),
+                                    Some(tid),
+                                    None,
+                                )
                                 .map_err(|e| e.to_string())
+                            }
                         })
                         .await;
                     this.update_in(cx, |this, window, cx| {

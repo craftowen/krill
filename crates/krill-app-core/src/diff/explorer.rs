@@ -2141,6 +2141,7 @@ impl Panel {
                             return;
                         }
                         if ev.keystroke.modifiers.shift
+                            && !ev.keystroke.modifiers.alt
                             && matches!(ev.keystroke.key.as_str(), "up" | "down")
                         {
                             let prior = this.explorer.selection.clone();
@@ -2166,8 +2167,10 @@ impl Panel {
                             }
                             cx.stop_propagation();
                             cx.notify();
-                        } else {
+                        } else if !ev.keystroke.modifiers.modified() {
                             this.on_explorer_tree_key(ev.keystroke.key.as_str(), window, cx);
+                        } else {
+                            return;
                         }
                         if let Some(index) = this.explorer.selected_index() {
                             this.explorer
@@ -3655,5 +3658,98 @@ mod hardening_tests {
                 panel.explorer.rows
             );
         });
+    }
+
+    #[gpui::test]
+    fn explorer_tree_does_not_hijack_modified_arrow_or_enter_keys(cx: &mut gpui::TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        struct Host {
+            panel: Entity<Panel>,
+            parent_keys: Arc<Mutex<Vec<String>>>,
+        }
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let keys = Arc::clone(&self.parent_keys);
+                div()
+                    .size_full()
+                    .on_key_down(move |ev: &gpui::KeyDownEvent, _, _| {
+                        keys.lock().unwrap().push(ev.keystroke.unparse());
+                    })
+                    .child(self.panel.clone())
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let repo = TempDir::new("explorer-mod-keys");
+        fs::write(repo.0.join("a.rs"), "fn a() {}\n").unwrap();
+        fs::write(repo.0.join("b.rs"), "fn b() {}\n").unwrap();
+
+        let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened_bg = Arc::clone(&opened);
+        let parent_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let parent_keys_bg = Arc::clone(&parent_keys);
+
+        let (host, vcx) = cx.add_window_view(|_, cx| {
+            let panel = cx.new(|cx| {
+                let mut panel = Panel::unconnected(repo.0.clone(), cx);
+                panel.set_tab(super::super::PanelTab::Files, cx);
+                panel
+            });
+            cx.subscribe(&panel, move |_, _, ev: &OpenFile, _| {
+                opened_bg.lock().unwrap().push(ev.0.clone());
+            })
+            .detach();
+            Host {
+                panel,
+                parent_keys: parent_keys_bg,
+            }
+        });
+        vcx.run_until_parked();
+
+        // Select the first row and focus the explorer tree.
+        let first_path = vcx.update(|window, cx| {
+            let panel = host.read(cx).panel.clone();
+            panel.update(cx, |panel, cx| {
+                assert!(panel.explorer.rows.len() >= 2);
+                let first = panel.explorer.rows[0].path.clone();
+                panel.explorer.selected = Some(first.clone());
+                let tree_focus = panel
+                    .explorer
+                    .tree_focus
+                    .clone()
+                    .expect("explorer tree_focus must be initialized after render");
+                window.focus(&tree_focus, cx);
+                cx.notify();
+                first
+            })
+        });
+        vcx.run_until_parked();
+
+        // Modified keys (Cmd+Down, Cmd+Enter, Alt+Shift+Down) must NOT move selection or open files,
+        // and must propagate up to the parent container.
+        vcx.simulate_keystrokes("cmd-down");
+        vcx.simulate_keystrokes("cmd-enter");
+        vcx.simulate_keystrokes("alt-shift-down");
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let panel = host.read(cx).panel.read(cx);
+            assert_eq!(
+                panel.explorer.selected.as_ref(),
+                Some(&first_path),
+                "modified arrow keys must not move explorer selection"
+            );
+        });
+        assert!(
+            opened.lock().unwrap().is_empty(),
+            "Cmd+Enter must not emit OpenFile from explorer tree"
+        );
+        let propagated = parent_keys.lock().unwrap().clone();
+        assert_eq!(
+            propagated.len(),
+            3,
+            "modified keys must propagate to parent on_key_down, got: {propagated:?}"
+        );
     }
 }

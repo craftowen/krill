@@ -2974,3 +2974,409 @@ fn fresh_create_and_attach_with_launch_reuse_control_socket_without_extra_roundt
     server.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn closed_pane_with_stable_history_stops_fetches_and_supports_jump_to_bottom() {
+    use krill_proto::screen::{
+        Closed, HistoryIdentity, HistoryScreen, HistoryViewRequest, HistoryViewRows,
+        HistoryViewStatus,
+    };
+    let snapshot4 = |lines: [&str; 4]| {
+        let mut ops = vec![Op::Reset { cols: 16, lines: 4 }];
+        ops.extend((0u16..).zip(lines).map(|(line, t)| Op::Line {
+            line,
+            cells: row(t),
+        }));
+        ops
+    };
+
+    let mut pane = Pane::default();
+    pane.link(
+        SessionId(1),
+        9,
+        Vec::new(),
+        input::FEAT_INPUT | krill_proto::screen::FEAT_HISTORY_VIEW,
+        Now::get(),
+    );
+    update(&mut pane, 1, snapshot4(["s0", "s1", "s2", "s3"]));
+    sent(out(&mut pane));
+
+    pane.scroll(2);
+    let frames = sent(out(&mut pane));
+    let req = HistoryViewRequest::decode(frames[0].0, &frames[0].1).unwrap();
+    let reply = HistoryViewRows {
+        req: req.req,
+        view: 5,
+        session: SessionId(1),
+        epoch: [0; 3],
+        status: HistoryViewStatus::Ready,
+        identity: Some(HistoryIdentity {
+            session: SessionId(1),
+            source: Source::Hot,
+            start_seq: Seq(0),
+            end_seq: Seq(1),
+            digest: [0; 32],
+        }),
+        skip: 0,
+        total: 100,
+        complete: false,
+        rows: vec![row("h0"), row("h1")],
+        screen: Some(HistoryScreen::from_screen(pane.screen())),
+    };
+    assert!(feed(&mut pane, &reply.encode().unwrap()).redraw);
+    assert_eq!(pane.scroll_offset(), 2);
+
+    // Start an in-flight upward scroll before the session closes.
+    pane.scroll(50);
+    assert_eq!(pane.history.offset, 52);
+    assert_eq!(pane.scroll_offset(), 2);
+
+    let closed_ev = feed(&mut pane, &Closed { seq: Seq(2) }.encode().unwrap());
+    assert!(closed_ev.closed);
+    assert_eq!(
+        closed_ev.history_notice, None,
+        "closing a session must freeze stable history silently"
+    );
+    assert!(pane.is_closed());
+    assert_eq!(pane.scroll_offset(), 2);
+    assert_eq!(pane.history.offset, 2);
+
+    // Scrolling past cached rows or calling scroll_top on a closed pane must not accumulate phantom offset.
+    assert!(!pane.scroll(50));
+    pane.scroll_top();
+    assert_eq!(pane.scroll_offset(), 2);
+    assert_eq!(pane.history.offset, 2);
+
+    // Stepping down works immediately without fighting phantom offset debt.
+    assert!(pane.scroll(-1));
+    assert_eq!(pane.scroll_offset(), 1);
+    assert_eq!(texts(&pane.shown()), ["h0", "s0", "s1", "s2"]);
+
+    // Jumping via scrollbar to an uncached offset keeps the current anchor instead of corrupting offset.
+    assert!(!pane.scroll_to_offset(80, true));
+    assert_eq!(pane.scroll_offset(), 1);
+    assert_eq!(pane.history.offset, 1);
+
+    // Jump to Bottom (`scroll_to_offset(0, false)`) must reset visible scroll offset and show final screen.
+    assert!(pane.scroll_to_offset(0, false));
+    assert_eq!(pane.scroll_offset(), 0);
+    assert_eq!(texts(&pane.shown()), ["s0", "s1", "s2", "s3"]);
+    assert!(
+        !pane.finish_scroll_drag(),
+        "already-bottom fixed pane must not report spurious drag cleanup"
+    );
+
+    // Cached rows remain scrollable on the closed pane, while uncached offsets stay bounded.
+    assert!(pane.scroll(2));
+    assert_eq!(pane.scroll_offset(), 2);
+    assert_eq!(texts(&pane.shown()), ["h1", "h0", "s0", "s1"]);
+    assert!(!pane.scroll(500));
+    assert_eq!(pane.history.offset, 2);
+}
+
+#[test]
+fn linking_same_session_after_cold_restores_live_scrollback_fetching() {
+    use krill_proto::screen::HistoryViewRequest;
+
+    for features in [
+        input::FEAT_INPUT | krill_proto::screen::FEAT_HISTORY_VIEW,
+        input::FEAT_INPUT,
+    ] {
+        let mut pane = Pane::<Vec<u8>>::default();
+        pane.show_cold(
+            SessionId(5),
+            Cold {
+                screen: snapshot(["cold-0", "cold-1", "cold-2"]),
+                history: vec![row("cold-h0")],
+            },
+        )
+        .unwrap();
+        assert!(pane.is_cold());
+        assert!(pane.history.fixed);
+
+        // Reattaching to the same SessionId transitions Cold -> Live and must unlock scrollback fetching.
+        pane.link(SessionId(5), 42, Vec::new(), features, Now::get());
+        assert!(!pane.is_cold());
+        assert!(!pane.history.fixed);
+        update(&mut pane, 1, snapshot(["live-0", "live-1", "live-2"]));
+        sent(out(&mut pane));
+
+        pane.scroll(2);
+        let frames = sent(out(&mut pane));
+        assert_eq!(
+            frames.len(),
+            1,
+            "live pane reattached from cold must fetch scrollback (features={features:#x})"
+        );
+        if features & krill_proto::screen::FEAT_HISTORY_VIEW != 0 {
+            let req = HistoryViewRequest::decode(frames[0].0, &frames[0].1).unwrap();
+            assert_eq!(req.view, 0);
+        } else {
+            let req = HistoryRequest::decode(frames[0].0, &frames[0].1).unwrap();
+            assert_eq!(req.source, Source::Hot);
+        }
+    }
+}
+
+#[test]
+fn copy_context_ignores_temporary_search_fixed_view_and_fetches_live_history() {
+    use krill_proto::screen::Closed;
+
+    let mut pane = linked();
+    update(&mut pane, 1, snapshot(["live-1", "live-2", ""]));
+    pane.search.hist_req = Some(10);
+    pane.search.hist_target = Some(SearchTarget {
+        row: 0,
+        column: 0,
+        cols: 4,
+    });
+    let search_reply = HistoryRows {
+        req: 10,
+        total: 1,
+        pages: 0,
+        skip: 0,
+        rows: vec![row("ancient-hit")],
+    };
+    assert!(feed(&mut pane, &search_reply.encode().unwrap()).redraw);
+    assert!(pane.history.fixed && pane.search.scrolled);
+    let shown_before = pane.shown();
+    sent(out(&mut pane));
+
+    // Live copy_context must ask krilld for real recent history rather than stitching ancient search rows.
+    assert_eq!(pane.copy_context(3).unwrap(), None);
+    let frames = sent(out(&mut pane));
+    assert_eq!(frames.len(), 1);
+    let req = HistoryRequest::decode(frames[0].0, &frames[0].1).unwrap();
+    assert_eq!(req.source, Source::Hot);
+
+    let hot_reply = HistoryRows {
+        req: req.req,
+        skip: 0,
+        total: 1,
+        pages: 0,
+        rows: vec![row("recent-0")],
+    };
+    let ev = feed(&mut pane, &hot_reply.encode().unwrap());
+    assert_eq!(ev.clipboard.as_deref(), Some("recent-0\nlive-1\nlive-2"));
+    assert_eq!(pane.shown(), shown_before);
+
+    // If the session closes while still viewing a detached search window, never fabricate ancient rows as context.
+    feed(&mut pane, &Closed { seq: Seq(2) }.encode().unwrap());
+    assert_eq!(
+        pane.copy_context(3).unwrap().as_deref(),
+        Some("live-1\nlive-2")
+    );
+}
+
+#[test]
+fn search_hist_rows_does_not_highlight_wrong_row_when_target_exceeds_returned_slice() {
+    let mut pane = linked();
+    update(&mut pane, 1, snapshot(["s0", "s1", "s2"]));
+
+    // Case 1: target.row (95) is newer than newest row in reply (49).
+    pane.search.hist_req = Some(11);
+    pane.search.hist_target = Some(SearchTarget {
+        row: 95,
+        column: 0,
+        cols: 3,
+    });
+    let reply = HistoryRows {
+        req: 11,
+        total: 50,
+        skip: 0,
+        pages: 0,
+        rows: vec![row("r48"), row("r49")],
+    };
+    assert!(feed(&mut pane, &reply.encode().unwrap()).redraw);
+    assert_eq!(
+        pane.highlight(),
+        None,
+        "out-of-range target.row must not saturate to highlight the newest row"
+    );
+
+    // Case 2: reply.total <= reply.skip.
+    pane.search.hist_req = Some(12);
+    pane.search.hist_target = Some(SearchTarget {
+        row: 0,
+        column: 0,
+        cols: 2,
+    });
+    let empty_range = HistoryRows {
+        req: 12,
+        total: 5,
+        skip: 5,
+        pages: 0,
+        rows: vec![row("r0")],
+    };
+    assert!(feed(&mut pane, &empty_range.encode().unwrap()).redraw);
+    assert_eq!(pane.highlight(), None);
+}
+
+#[test]
+fn clear_scrollback_and_unlink_cancel_pending_top_and_search_requests() {
+    use krill_proto::search::{
+        Direction, Hit, SearchRequest, SearchResult, Snapshot, Source as SearchSource,
+    };
+
+    // 1. clear_scrollback cancels in-flight top_request and search.pending.
+    let mut pane = linked();
+    update(&mut pane, 1, snapshot(["live-0", "live-1", "live-2"]));
+    pane.scroll_top();
+    let top_frames = sent(out(&mut pane));
+    let top_req = HistoryRequest::decode(top_frames[0].0, &top_frames[0].1).unwrap();
+    pane.clear_scrollback();
+    sent(out(&mut pane));
+    let late_top = HistoryRows {
+        req: top_req.req,
+        skip: 0,
+        total: 10,
+        pages: 0,
+        rows: vec![row("old-top")],
+    };
+    assert!(!feed(&mut pane, &late_top.encode().unwrap()).redraw);
+    assert_eq!(pane.scroll_offset(), 0);
+    assert!(sent(out(&mut pane)).is_empty());
+
+    pane.set_searchable(true);
+    assert!(pane.search("live", Direction::Next));
+    let search_frames = sent(out(&mut pane));
+    let search_req = SearchRequest::decode(search_frames[0].0, &search_frames[0].1).unwrap();
+    pane.clear_scrollback();
+    sent(out(&mut pane));
+    let late_search = SearchResult {
+        req: search_req.req,
+        snapshot: Snapshot::default(),
+        total: 1,
+        hit: Some(Hit {
+            index: 0,
+            source: SearchSource::Hot,
+            row: 0,
+            total_rows: 1,
+            column: 0,
+            cols: 4,
+            cells: row("live"),
+        }),
+        wrapped: false,
+        stale: false,
+        incomplete: false,
+        approximate: false,
+    };
+    assert!(!feed(&mut pane, &late_search.encode().unwrap()).redraw);
+    assert!(sent(out(&mut pane)).is_empty());
+
+    // 2. unlink cancels in-flight top_request.
+    pane.scroll_top();
+    let top_frames = sent(out(&mut pane));
+    let top_req2 = HistoryRequest::decode(top_frames[0].0, &top_frames[0].1).unwrap();
+    pane.unlink();
+    assert!(pane.search.top_request.is_none());
+    let late_top2 = HistoryRows {
+        req: top_req2.req,
+        skip: 0,
+        total: 10,
+        pages: 0,
+        rows: vec![row("old-top-2")],
+    };
+    assert!(!feed(&mut pane, &late_top2.encode().unwrap()).redraw);
+}
+
+#[test]
+fn stopped_stable_history_cache_unfreezes_when_resized_taller() {
+    use krill_proto::screen::{
+        HistoryIdentity, HistoryViewRequest, HistoryViewRows, HistoryViewStatus,
+    };
+
+    let mut pane = Pane::default();
+    assert!(
+        pane.link(
+            SessionId(7),
+            1,
+            Vec::new(),
+            input::FEAT_INPUT | krill_proto::screen::FEAT_HISTORY_VIEW,
+            Now::get(),
+        )
+        .is_empty()
+    );
+    // Start with a 3-line viewport.
+    update(&mut pane, 1, snapshot(["live-0", "live-1", "live-2"]));
+    assert_eq!(pane.shown().lines, 3);
+    sent(out(&mut pane));
+
+    // First open the stable history view so total=30 is known, then jump deep to offset 20
+    // where only rows 17..20 (3 rows) are cached for the 3-line viewport.
+    pane.scroll(3);
+    let frames = sent(out(&mut pane));
+    let req0 = HistoryViewRequest::decode(frames[0].0, &frames[0].1).unwrap();
+    let reply0 = HistoryViewRows {
+        req: req0.req,
+        view: 1,
+        session: SessionId(7),
+        epoch: [0; 3],
+        status: HistoryViewStatus::Ready,
+        identity: Some(HistoryIdentity {
+            session: SessionId(7),
+            source: Source::Hot,
+            start_seq: Seq(0),
+            end_seq: Seq(1),
+            digest: [0; 32],
+        }),
+        skip: 0,
+        total: 30,
+        complete: false,
+        rows: vec![row("hist-0"), row("hist-1"), row("hist-2")],
+        screen: None,
+    };
+    assert!(feed(&mut pane, &reply0.encode().unwrap()).redraw);
+    sent(out(&mut pane));
+
+    pane.scroll(17);
+    let frames = sent(out(&mut pane));
+    let (kind, body) = frames.last().unwrap();
+    let req = HistoryViewRequest::decode(*kind, body).unwrap();
+    let reply = HistoryViewRows {
+        req: req.req,
+        view: 1,
+        session: SessionId(7),
+        epoch: [0; 3],
+        status: HistoryViewStatus::Ready,
+        identity: Some(HistoryIdentity {
+            session: SessionId(7),
+            source: Source::Hot,
+            start_seq: Seq(0),
+            end_seq: Seq(1),
+            digest: [0; 32],
+        }),
+        skip: 17,
+        total: 30,
+        complete: false,
+        rows: vec![row("hist-17"), row("hist-18"), row("hist-19")],
+        screen: None,
+    };
+    assert!(feed(&mut pane, &reply.encode().unwrap()).redraw);
+    assert_eq!(pane.scroll_offset(), 20);
+    assert_eq!(pane.shown().lines, 3);
+    assert_eq!(pane.shown().rows[0], row("hist-19"));
+
+    // Stop the cache (simulating Invalidated/Capacity/Missing or closed pane).
+    pane.history.stable.as_mut().unwrap().expire();
+    assert!(pane.history.stable.as_ref().unwrap().is_stopped());
+
+    // Resize viewport taller (3 -> 6 lines): rows 14..17 are missing and the stopped cache
+    // cannot refetch them, so pane must NOT stay frozen at stale 3 lines.
+    let mut ops = vec![Op::Reset { cols: 10, lines: 6 }];
+    for line in 0..6u16 {
+        ops.push(Op::Line {
+            line,
+            cells: row(&format!("new-{line}")),
+        });
+    }
+    let ev = update(&mut pane, 2, ops);
+    assert!(ev.redraw);
+    assert_eq!(
+        pane.shown().lines,
+        6,
+        "stopped stable_history cache must unfreeze and adopt taller viewport dimensions"
+    );
+    assert_eq!(pane.scroll_offset(), 3);
+    assert_eq!(pane.shown().rows[0], row("hist-2"));
+}

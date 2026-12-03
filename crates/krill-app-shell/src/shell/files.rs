@@ -1285,6 +1285,19 @@ impl Shell {
         self.open_file(link.path, cx);
     }
 
+    pub(super) fn open_path_link_on(
+        &mut self,
+        host: krill_app_core::hosts::HostId,
+        link: PathLink,
+        cx: &mut Context<Self>,
+    ) {
+        self.files.goto = link
+            .line
+            .map(|line| (link.path.clone(), line, link.col.unwrap_or(1)));
+        self.files.hover = None;
+        self.open_file_on(host, link.path, cx);
+    }
+
     /// 파일 칸 하나를 그린다: 경로 줄, 디스크 변경 띠, 에디터(또는 열 수 없음 안내).
     pub(super) fn render_file_pane(
         &self,

@@ -1308,6 +1308,7 @@ impl<W: Write> Pane<W> {
         now: Now,
     ) -> Vec<Notice> {
         let was_cold = self.state == State::Cold;
+        let was_static = matches!(self.state, State::Cold | State::Closed);
         // 처음 붙는 칸(아직 세션 없음)에서 친 입력은 그 첫 세션에 간다.
         let same = if self.session.is_none_or(|s| s == session) {
             input::Incarnation::Same
@@ -1335,6 +1336,11 @@ impl<W: Write> Pane<W> {
                 self.history.clear_all();
             }
             self.search.clear();
+        } else if was_static {
+            // Reattaching to the same session after a transient cold/closed view must
+            // release the fixed history lock so live scrollback fetching resumes.
+            self.forget_search_view();
+            self.history.clear_all();
         }
         self.search.supported = true;
         self.search.pending = None;
@@ -1355,7 +1361,7 @@ impl<W: Write> Pane<W> {
         self.features = features;
         self.roles = features & FEAT_ROLES != 0;
         self.sent = None;
-        if self.state == State::Cold {
+        if matches!(self.state, State::Cold | State::Closed) {
             self.state = State::Live;
         }
         let mut notices = if features & krill_proto::input::FEAT_INPUT == 0 {
@@ -1396,6 +1402,7 @@ impl<W: Write> Pane<W> {
         self.out = None;
         self.context = None;
         self.history.pending = None;
+        self.search.top_request = None;
         self.search.pending = None;
         self.search.cursor = None;
         self.search.hist_req = None;
@@ -1419,6 +1426,10 @@ impl<W: Write> Pane<W> {
             self.account_input,
             AccountInput::Switching | AccountInput::Failed
         )
+    }
+
+    pub fn account_switch_failed(&self) -> bool {
+        self.account_input == AccountInput::Failed
     }
 
     /// Keep a hidden pane alive until its held prompts have reached the replacement PTY.
@@ -1671,9 +1682,10 @@ impl<W: Write> Pane<W> {
     /// 스크롤바 드래그를 마쳤을 때 바닥(0)에 멈춰 있으면 보류했던 스크롤백을 정리한다.
     pub fn finish_scroll_drag(&mut self) -> bool {
         if self.history.offset == 0
-            && (!self.history.rows.is_empty()
-                || self.history.stable.is_some()
-                || self.history.frozen_screen.is_some())
+            && (self.history.frozen_screen.is_some()
+                || self.history.visible() > 0
+                || (!self.history.fixed
+                    && (!self.history.rows.is_empty() || self.history.stable.is_some())))
         {
             self.history.reset();
             self.refresh();
@@ -1714,6 +1726,8 @@ impl<W: Write> Pane<W> {
     /// 데몬이 [`FEAT_CLEAR_SCROLLBACK`]을 협상했으면 [`Request::ClearScrollback`]을 함께 보내
     /// 핫·콜드 스크롤백을 비우고, 구버전 데몬이면 로컬 히스토리만 비운다.
     pub fn clear_scrollback(&mut self) {
+        self.search.top_request = None;
+        self.search.pending = None;
         self.search.hist_req = None;
         self.search.hist_target = None;
         self.search.track_screen_hit = false;
@@ -1721,7 +1735,9 @@ impl<W: Write> Pane<W> {
         let view_dropped = self.forget_search_view();
         let had_local = self.history.offset != 0
             || !self.history.rows.is_empty()
-            || !self.history.prior.is_empty();
+            || !self.history.prior.is_empty()
+            || self.history.stable.is_some()
+            || self.history.frozen_screen.is_some();
         self.history.clear_scrollback();
         if had_local || view_dropped || had_mark {
             self.refresh();
@@ -1875,6 +1891,10 @@ impl<W: Write> Pane<W> {
                 ev.notice = self.unlink();
                 self.history.fixed = true;
                 self.history.phase = Phase::Done;
+                if let Some(cache) = self.history.stable.as_mut() {
+                    cache.close();
+                    self.history.offset = cache.visible();
+                }
                 self.view.screen.cursor.visible = false;
                 self.refresh();
                 ev.closed = true;
@@ -1948,13 +1968,19 @@ impl<W: Write> Pane<W> {
     }
 
     fn refresh(&mut self) {
-        if self
-            .history
-            .stable
-            .as_ref()
-            .is_some_and(|cache| !cache.can_compose(usize::from(self.view.screen.lines)))
+        let lines = usize::from(self.view.screen.lines);
+        if let Some(cache) = self.history.stable.as_mut()
+            && !cache.can_compose(lines)
         {
-            return;
+            if cache.is_stopped() {
+                cache.fit_stopped_lines(lines);
+                self.history.offset = cache.visible();
+                if self.history.offset == 0 {
+                    self.history.reset();
+                }
+            } else {
+                return;
+            }
         }
         #[cfg(target_os = "macos")]
         let _work = crate::responsiveness::work("pane.refresh");
@@ -2077,12 +2103,17 @@ impl<W: Write> Pane<W> {
             return true;
         }
         // 답 끝(아래에서 `skip`행 위)이 출처 끝에서 몇 번째인지를 세어 일치 행의 깊이를 잰다.
-        let newest = rows.total.saturating_sub(rows.skip).saturating_sub(1);
-        let depth = usize::try_from(newest.saturating_sub(target.row))
-            .unwrap_or(usize::MAX)
-            .saturating_add(1);
+        let depth = rows
+            .total
+            .checked_sub(rows.skip)
+            .and_then(|end| end.checked_sub(1))
+            .and_then(|newest| newest.checked_sub(target.row))
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|d| d.checked_add(1));
         let lines = usize::from(self.view.screen.lines.max(1));
-        let offset = rows.rows.len().min(depth.saturating_add(lines / 2));
+        let offset = depth.map_or(rows.rows.len(), |depth| {
+            rows.rows.len().min(depth.saturating_add(lines / 2))
+        });
         let req = self.history.req;
         let prior = std::mem::take(&mut self.history.prior);
         let frozen_screen = self.history.frozen_screen.take().or_else(|| {
@@ -2095,7 +2126,10 @@ impl<W: Write> Pane<W> {
         self.history.frozen_screen = frozen_screen;
         self.history.offset = offset;
         self.search.scrolled = true;
-        if depth >= 1 && depth <= offset {
+        if let Some(depth) = depth
+            && depth >= 1
+            && depth <= offset
+        {
             self.search.highlight = Some(crate::terminal::Highlight {
                 line: u16::try_from(offset - depth).unwrap_or(u16::MAX),
                 column: target.column,
@@ -2308,6 +2342,9 @@ impl History {
         if self.fixed {
             self.offset = 0;
             self.frozen_screen = None;
+            if let Some(cache) = self.stable.as_mut() {
+                cache.reset_shown();
+            }
             return;
         }
         let prior = std::mem::take(&mut self.prior);
@@ -2378,7 +2415,10 @@ impl History {
 
     fn scroll(&mut self, lines: isize) {
         if let Some(cache) = &self.stable {
-            if (cache.is_stopped() || cache.complete_total() == Some(0)) && cache.visible() == 0 {
+            if !self.fixed
+                && (cache.is_stopped() || cache.complete_total() == Some(0))
+                && cache.visible() == 0
+            {
                 self.reset();
                 if lines <= 0 {
                     return;
@@ -2429,10 +2469,15 @@ impl History {
         if let Some(cache) = &mut self.stable {
             let total = cache.complete_total().unwrap_or_else(|| cache.total());
             let clamped = target_offset.min(total);
-            self.offset = clamped;
             if clamped == 0 && !retain_at_bottom {
                 self.reset();
+            } else if cache.is_stopped()
+                && clamped > 0
+                && !cache.can_compose_with(clamped, screen_lines)
+            {
+                self.offset = cache.visible();
             } else {
+                self.offset = clamped;
                 cache.show(clamped, screen_lines);
             }
             return;

@@ -199,21 +199,58 @@ fn run_push(program: &Path, repo: &Path) -> Result<(), String> {
     checked(super::run(program, repo, &args).map_err(|e| e.to_string())?).map(|_| ())
 }
 
-fn run_pull(program: &Path, repo: &Path) -> Result<(), String> {
-    let rebase_cfg = super::run(
+fn git_config_get(program: &Path, repo: &Path, key: &str) -> Result<Option<String>, String> {
+    let out = super::run(
         program,
         repo,
-        &["config".into(), "--get".into(), "pull.rebase".into()],
+        &["config".into(), "--get".into(), key.into()],
     )
     .map_err(|e| e.to_string())?;
-    let use_rebase = rebase_cfg.status.success()
-        && String::from_utf8_lossy(&rebase_cfg.stdout)
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok((!value.is_empty()).then_some(value))
+}
+
+fn pull_rebase_config(program: &Path, repo: &Path) -> Result<Option<String>, String> {
+    let branch_out = super::run(
+        program,
+        repo,
+        &["symbolic-ref".into(), "--short".into(), "HEAD".into()],
+    )
+    .map_err(|e| e.to_string())?;
+    if branch_out.status.success() {
+        let branch = String::from_utf8_lossy(&branch_out.stdout)
             .trim()
-            .eq_ignore_ascii_case("true");
-    let args: Vec<OsString> = if use_rebase {
-        vec!["pull".into(), "--rebase".into()]
-    } else {
-        vec!["pull".into(), "--no-rebase".into(), "--no-edit".into()]
+            .to_owned();
+        if !branch.is_empty()
+            && let Some(val) = git_config_get(program, repo, &format!("branch.{branch}.rebase"))?
+        {
+            return Ok(Some(val));
+        }
+    }
+    git_config_get(program, repo, "pull.rebase")
+}
+
+fn run_pull(program: &Path, repo: &Path) -> Result<(), String> {
+    let args: Vec<OsString> = match pull_rebase_config(program, repo)?
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("true" | "yes" | "on" | "1") => vec!["pull".into(), "--rebase".into()],
+        Some("merges") => vec!["pull".into(), "--rebase=merges".into()],
+        Some("interactive") => {
+            return Err(
+                "git pull aborted: pull.rebase=interactive requires an interactive terminal"
+                    .to_owned(),
+            );
+        }
+        Some("false" | "no" | "off" | "0") | None => {
+            vec!["pull".into(), "--no-rebase".into(), "--no-edit".into()]
+        }
+        Some(other) => vec!["pull".into(), format!("--rebase={other}").into()],
     };
     checked(super::run(program, repo, &args).map_err(|e| e.to_string())?).map(|_| ())
 }

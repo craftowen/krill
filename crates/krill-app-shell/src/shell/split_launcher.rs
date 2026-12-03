@@ -260,9 +260,7 @@ impl Shell {
                 l.focus(pane);
                 l.split(axis);
                 let new_pane = l.focused()?;
-                if host.is_remote() {
-                    l.set_host(new_pane, host);
-                }
+                l.set_host(new_pane, host);
                 l.set_launch(
                     new_pane,
                     Create {
@@ -298,9 +296,7 @@ impl Shell {
         self.change_with_launcher(Some(bot.id), bot_folder, cx, |l| {
             l.new_tab();
             let new_pane = l.focused()?;
-            if host.is_remote() {
-                l.set_host(new_pane, host);
-            }
+            l.set_host(new_pane, host);
             l.set_launch(
                 new_pane,
                 Create {
@@ -710,6 +706,9 @@ impl Shell {
         pane: PaneId,
         cx: &mut Context<Self>,
     ) {
+        if !self.layout.pane_exists(pane) {
+            return;
+        }
         if self
             .split_launchers
             .get(&pane)
@@ -742,6 +741,9 @@ impl Shell {
         agent_id: String,
         cx: &mut Context<Self>,
     ) {
+        if !self.layout.pane_exists(pane) {
+            return;
+        }
         if self
             .split_launchers
             .get(&pane)
@@ -794,6 +796,9 @@ impl Shell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if !self.layout.pane_exists(pane) {
+            return;
+        }
         if self
             .split_launchers
             .get(&pane)
@@ -831,6 +836,9 @@ impl Shell {
         rel_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        if !self.layout.pane_exists(pane) {
+            return;
+        }
         if self
             .split_launchers
             .get(&pane)
@@ -1099,7 +1107,15 @@ impl Shell {
                     return;
                 }
                 cx.stop_propagation();
-                let selected = this.split_launchers.get(&id).map_or(0, |l| l.selected);
+                let count = this.launcher_rows(id, cx).len();
+                if count == 0 {
+                    return;
+                }
+                let selected = this
+                    .split_launchers
+                    .get(&id)
+                    .map_or(0, |l| l.selected)
+                    .min(count - 1);
                 this.activate_launcher_row(id, selected, window, cx);
             }))
             .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
@@ -2038,6 +2054,48 @@ mod tests {
         vcx.run_until_parked();
         shell.read_with(vcx, |s, _| {
             assert_eq!(s.split_launchers.get(&pane).unwrap().selected, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn launcher_enter_clamps_stale_selection_and_ignores_closed_pane(cx: &mut TestAppContext) {
+        let (shell, vcx, _calls, _home) = setup_bot_shell(cx, "stale-selection-clamp");
+        shell.update(vcx, |s, cx| {
+            s.split_active(Axis::Horizontal, cx);
+        });
+        vcx.run_until_parked();
+        let pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
+
+        // Set selection beyond the current row count (as when rows shrink while open), then press Enter.
+        shell.update(vcx, |s, cx| {
+            let l = s.split_launchers.get_mut(&pane).unwrap();
+            l.query = "term".to_owned();
+            l.selected = 99;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.dispatch_action(Enter {
+            secondary: false,
+            shift: false,
+        });
+        vcx.run_until_parked();
+        assert!(
+            !shell.read_with(vcx, |s, _| s.is_split_launcher(pane)),
+            "Enter must clamp out-of-bounds selection to the highlighted last row and activate Terminal"
+        );
+        assert_eq!(
+            shell.read_with(vcx, |s, _| s.layout.chat_view(pane)),
+            Some(false)
+        );
+
+        // Launching on an already-closed pane must be a safe no-op.
+        let closed_pane = pane;
+        shell.update(vcx, |s, cx| {
+            s.do_close_pane(closed_pane, cx);
+            assert!(!s.layout.pane_exists(closed_pane));
+            s.open_terminal_in_launcher_pane(closed_pane, None, cx);
+            s.launch_agent_in_launcher_pane(closed_pane, "codex".to_owned(), cx);
+            assert!(!s.layout.pane_exists(closed_pane));
         });
     }
 }

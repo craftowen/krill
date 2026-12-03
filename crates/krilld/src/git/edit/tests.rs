@@ -238,3 +238,87 @@ fn push_pull_sync_and_commit_and_push_roundtrip_against_local_remote() {
     assert_eq!(fs::read(b.0.join("local.txt")).unwrap(), b"from-a\n");
     assert_eq!(fs::read(a.0.join("other.txt")).unwrap(), b"from-b\n");
 }
+
+#[test]
+fn pull_respects_pull_rebase_merges_branch_rebase_and_rejects_interactive() {
+    let setup_diverged = || {
+        let remote = Repo::new();
+        let bare = remote.0.join("origin.git");
+        remote.git(&["init", "--bare", "-q", bare.to_str().unwrap()]);
+
+        let a = Repo::new();
+        a.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        fs::write(a.0.join("base.txt"), "v1\n").unwrap();
+        a.edit(stage("base.txt")).unwrap();
+        a.edit(Edit::CommitAndPush {
+            message: "base".into(),
+        })
+        .unwrap();
+
+        let branch = String::from_utf8(a.git(&["rev-parse", "--abbrev-ref", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let b = Repo::new();
+        b.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        b.git(&["fetch", "-q", "origin"]);
+        b.git(&[
+            "checkout",
+            "-qb",
+            &branch,
+            "--track",
+            &format!("origin/{branch}"),
+        ]);
+
+        // Diverge: B pushes remote.txt, A commits local.txt without pulling.
+        fs::write(b.0.join("remote.txt"), "from-b\n").unwrap();
+        b.edit(stage("remote.txt")).unwrap();
+        b.edit(Edit::CommitAndPush {
+            message: "remote commit".into(),
+        })
+        .unwrap();
+
+        fs::write(a.0.join("local.txt"), "from-a\n").unwrap();
+        a.edit(stage("local.txt")).unwrap();
+        a.edit(commit("local commit")).unwrap();
+
+        (remote, a, b, branch)
+    };
+
+    // 1. pull.rebase = merges must rebase instead of creating a merge commit.
+    let (_remote1, a1, _b1, _branch1) = setup_diverged();
+    a1.git(&["config", "pull.rebase", "merges"]);
+    a1.edit(Edit::Pull).unwrap();
+    let parents1 =
+        String::from_utf8(a1.git(&["rev-list", "--parents", "-n", "1", "HEAD"])).unwrap();
+    assert_eq!(
+        parents1.split_whitespace().count(),
+        2,
+        "pull.rebase=merges must produce a linear single-parent commit, got: {parents1}"
+    );
+    assert_eq!(fs::read(a1.0.join("remote.txt")).unwrap(), b"from-b\n");
+    assert_eq!(fs::read(a1.0.join("local.txt")).unwrap(), b"from-a\n");
+
+    // 2. branch.<current>.rebase = true overrides pull.rebase = false.
+    let (_remote2, a2, _b2, branch2) = setup_diverged();
+    a2.git(&["config", "pull.rebase", "false"]);
+    a2.git(&["config", &format!("branch.{branch2}.rebase"), "true"]);
+    a2.edit(Edit::Pull).unwrap();
+    let parents2 =
+        String::from_utf8(a2.git(&["rev-list", "--parents", "-n", "1", "HEAD"])).unwrap();
+    assert_eq!(
+        parents2.split_whitespace().count(),
+        2,
+        "branch.<name>.rebase=true must override pull.rebase=false and rebase, got: {parents2}"
+    );
+
+    // 3. pull.rebase = interactive must return a clear non-interactive error instead of merging.
+    let (_remote3, a3, _b3, _branch3) = setup_diverged();
+    a3.git(&["config", "pull.rebase", "interactive"]);
+    let err = a3.edit(Edit::Pull).unwrap_err();
+    assert!(
+        err.contains("interactive"),
+        "expected interactive error, got: {err}"
+    );
+}

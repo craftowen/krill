@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 
 pub use krill_holder::link;
@@ -51,9 +51,9 @@ type Pending = Option<HashMap<u32, Sender<Answer>>>;
 /// krilld 쪽 holder 링크. 보내기는 여러 스레드가 나눠 쓰고 받기는 [`Holder::run`] 하나가 한다.
 #[derive(Debug)]
 pub struct Holder {
-    version: u16,
+    version: AtomicU16,
     #[cfg(windows)]
-    pid: u32,
+    pid: AtomicU32,
     /// 받는 쪽과 같은 소켓의 사본. 프레임 하나를 한 번에 보내도록 잠근다.
     out: Mutex<Link>,
     pending: Mutex<Pending>,
@@ -73,7 +73,7 @@ impl Holder {
         let mut link = Link::new(sock);
         let (version, kept, listener) = receive(&mut link)?;
         let holder = Self {
-            version,
+            version: AtomicU16::new(version),
             out: Mutex::new(out),
             pending: Mutex::new(Some(HashMap::new())),
             next: AtomicU32::new(1),
@@ -89,8 +89,8 @@ impl Holder {
         let (version, kept, listener) = receive(&mut link)?;
         Ok((
             Self {
-                version,
-                pid: link.peer_pid.ok_or(io::ErrorKind::InvalidData)?,
+                version: AtomicU16::new(version),
+                pid: AtomicU32::new(link.peer_pid.ok_or(io::ErrorKind::InvalidData)?),
                 out: Mutex::new(out),
                 pending: Mutex::new(Some(HashMap::new())),
                 next: AtomicU32::new(1),
@@ -109,7 +109,7 @@ impl Holder {
 
     /// holder의 프로토콜 버전(`Hello.version`). v3 미만이면 `Terminate`가 없다.
     pub fn version(&self) -> u16 {
-        self.version
+        self.version.load(Ordering::Acquire)
     }
 
     /// An orphan daemon must not claim scheduled work for a disconnected holder.
@@ -215,7 +215,7 @@ impl Holder {
         return self.send(
             &ToHolder::HoldListener {
                 req,
-                info: link::duplicate_socket(fd, self.pid)?,
+                info: link::duplicate_socket(fd, self.pid.load(Ordering::Acquire))?,
             },
             &[],
         );
@@ -247,7 +247,7 @@ impl Holder {
         use std::os::windows::io::AsHandle as _;
         let (req, rx) = self.register()?;
         let sent = (|| {
-            let target = link::duplicate_target(self.pid)?;
+            let target = link::duplicate_target(self.pid.load(Ordering::Acquire))?;
             let remote = link::Remote::duplicate(target.as_handle(), &master.handles())?;
             let frame = remote.request(&ToHolder::Adopt { req, id, pid, size })?;
             lock(&self.out).send(&frame, &[])?;
@@ -328,6 +328,22 @@ impl Holder {
                 }
             };
             match m {
+                Some((
+                    FromHolder::Hello {
+                        version,
+                        #[cfg(windows)]
+                        holder_pid,
+                        ..
+                    },
+                    _,
+                )) => {
+                    self.version.store(version, Ordering::Release);
+                    #[cfg(windows)]
+                    {
+                        self.pid.store(holder_pid, Ordering::Release);
+                        link.peer_pid = Some(holder_pid);
+                    }
+                }
                 Some((FromHolder::Exited { id, status }, _)) => exited(id, status),
                 Some((
                     m @ (FromHolder::Spawned { req, .. }

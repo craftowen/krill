@@ -26,9 +26,45 @@ use krill_proto::usage::{
 
 use super::{Peer, Registry, Scope, lock};
 use crate::usage::accounts;
-use accounts::switch_work::SwitchScope;
+use accounts::switch_work::{BusyStage, SwitchScope, SwitchTarget};
 
 const MAX_HANDOFF_WORKERS: usize = 4;
+/// Cap transient preparation/database `EBUSY` retries so a wedged DB never loops forever.
+const MAX_PREP_BUSY_ATTEMPTS: u32 = 10;
+const MAX_PREP_BUSY_DURATION: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq, Eq)]
+enum HandoffError {
+    Busy(BusyStage),
+    Failure(Failure),
+}
+
+impl From<Failure> for HandoffError {
+    fn from(failure: Failure) -> Self {
+        Self::Failure(failure)
+    }
+}
+
+fn busy_retry_backoff(stage: BusyStage, attempts: u32) -> Duration {
+    match (stage, attempts) {
+        (_, 0 | 1) => Duration::from_millis(500),
+        (_, 2) => Duration::from_secs(1),
+        (_, 3) => Duration::from_secs(2),
+        (BusyStage::PreparationBusy, 4) => Duration::from_secs(4),
+        _ => Duration::from_secs(5),
+    }
+}
+
+fn prepare_handoff_error(
+    original: SessionId,
+    stage: &'static str,
+    error: &std::io::Error,
+) -> HandoffError {
+    match prepare_failure(original, stage, error) {
+        Failure::Os(libc::EBUSY) => HandoffError::Busy(BusyStage::PreparationBusy),
+        other => HandoffError::Failure(other),
+    }
+}
 
 const FILE: &str = "account-handoffs.json";
 const PREPARED_FILE: &str = "account-replacement.json";
@@ -278,12 +314,7 @@ impl Registry {
             let mut pending = lock(&self.account_work.pending);
             pending.insert(
                 SwitchScope::Session(session, provider),
-                accounts::switch_work::SwitchTarget {
-                    account_id: account_id.into(),
-                    prepared: true,
-                    not_before: None,
-                    interrupt_busy,
-                },
+                SwitchTarget::new(account_id.into(), true, interrupt_busy),
             );
             self.account_work.wake.notify_one();
             return Ok(());
@@ -316,12 +347,7 @@ impl Registry {
         let mut pending = lock(&self.account_work.pending);
         pending.insert(
             SwitchScope::Session(session, provider),
-            accounts::switch_work::SwitchTarget {
-                account_id: account_id.into(),
-                prepared: true,
-                not_before: None,
-                interrupt_busy,
-            },
+            SwitchTarget::new(account_id.into(), true, interrupt_busy),
         );
         self.account_work.wake.notify_one();
         Ok(())
@@ -826,12 +852,7 @@ impl Registry {
         );
         pending.insert(
             SwitchScope::Provider(provider),
-            crate::usage::accounts::switch_work::SwitchTarget {
-                account_id: account_id.into(),
-                prepared: true,
-                not_before: None,
-                interrupt_busy: false,
-            },
+            SwitchTarget::new(account_id.into(), true, false),
         );
         self.account_work.wake.notify_one();
     }
@@ -994,14 +1015,22 @@ impl Registry {
 
     pub(super) fn forget_failed_account_handoff(&self, session: SessionId, ids_durable: bool) {
         lock(&self.account_switch_opt_out).remove(&session);
+        self.account_work.forget_session(session);
         if !ids_durable {
             return;
         }
+        let active_handoff = self.agents.account_binding_retiring(session)
+            || lock(&self.account_active_handoffs).contains_key(&session);
         let inspect = {
             let handoffs = lock(&self.account_handoffs);
             let mut ids = std::collections::BTreeSet::new();
             if let Some(handoff) = handoffs.get(&session) {
                 match handoff.outcome() {
+                    HandoffOutcome::Pending => {
+                        if !active_handoff {
+                            ids.insert((session, false));
+                        }
+                    }
                     HandoffOutcome::RetryableFailure { .. } => {
                         ids.insert((session, false));
                     }
@@ -1035,7 +1064,37 @@ impl Registry {
         let removed =
             lock(&self.account_handoffs).on_session_removed(session, |id| ended.contains(&id));
         if removed {
+            lock(&self.account_work.pending)
+                .retain(|scope, _| !matches!(scope, SwitchScope::Session(id, _) if *id == session));
             self.save_account_handoffs().ok();
+        }
+    }
+
+    /// Prunes a queued `Pending` handoff when the original session exits naturally (without
+    /// `Close`) and is not actively mid-replacement so ended sessions never keep spinning.
+    pub(super) fn prune_ended_pending_account_handoff(&self, session: SessionId) {
+        if self.agents.account_binding_retiring(session)
+            || lock(&self.account_active_handoffs).contains_key(&session)
+        {
+            return;
+        }
+        let removed = {
+            let mut handoffs = lock(&self.account_handoffs);
+            if handoffs
+                .get(&session)
+                .is_some_and(|h| matches!(h.outcome(), HandoffOutcome::Pending))
+            {
+                handoffs.remove(&session);
+                self.write_account_handoffs(&handoffs).ok();
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.account_work.bump_cancel_epoch(session);
+            lock(&self.account_work.pending)
+                .retain(|scope, _| !matches!(scope, SwitchScope::Session(id, _) if *id == session));
         }
     }
 
@@ -1052,6 +1111,7 @@ impl Registry {
                 .get(&session)
                 .is_some_and(|h| h.to.is_none() && h.error.is_none())
             {
+                self.account_work.bump_cancel_epoch(session);
                 handoffs.remove(&session);
                 self.write_account_handoffs(&handoffs).ok();
                 true
@@ -1068,6 +1128,7 @@ impl Registry {
     pub(super) fn account_switch_snapshot(&self, snapshot: &mut AccountsSnapshot) {
         let handoffs = lock(&self.account_handoffs);
         let replacements = lock(&self.account_replacements);
+        let active_handoffs = lock(&self.account_active_handoffs);
         let state = lock(&self.state);
         let has_holder = self.holder.is_some();
         let is_ended = |id: SessionId| {
@@ -1076,7 +1137,18 @@ impl Registry {
         };
         snapshot.details.handoffs = handoffs
             .values()
-            .filter(|handoff| !has_holder || !ledger::is_prunable_when_ended(handoff, is_ended))
+            .filter(|handoff| {
+                if !has_holder {
+                    return true;
+                }
+                if matches!(handoff.outcome(), HandoffOutcome::Pending)
+                    && (active_handoffs.contains_key(&handoff.from)
+                        || self.agents.account_binding_retiring(handoff.from))
+                {
+                    return true;
+                }
+                !ledger::is_prunable_when_ended(handoff, is_ended)
+            })
             .cloned()
             .map(|mut handoff| {
                 // The durable recovery alias precedes retirement. Keep clients on the original
@@ -1217,11 +1289,44 @@ impl Registry {
             .filter(|h| h.to.is_none() && h.error.is_none())
             .cloned()
             .collect();
+        let mut orphaned_ended = Vec::new();
+        let mut orphaned_unrecognized = Vec::new();
         let jobs: Vec<_> = handoffs
             .into_iter()
             .filter_map(|h| {
-                let stored = self.live_agent_for_switch_in(h.from, home)?;
-                let provider = self.switch_provider(&stored)?;
+                let has_dequeued_session_scope = pending
+                    .keys()
+                    .any(|scope| matches!(scope, SwitchScope::Session(id, _) if *id == h.from));
+                let has_dequeued_provider_scope = pending.iter().any(|(scope, target)| {
+                    matches!(scope, SwitchScope::Provider(_)) && target.account_id == h.account_id
+                });
+                let Some(stored) = self.live_agent_for_switch_in(h.from, home) else {
+                    let is_ended = {
+                        let state = lock(&self.state);
+                        !state.sessions.contains_key(&h.from)
+                            || state.exited.contains_key(&h.from)
+                            || state.closing.contains(&h.from)
+                    };
+                    if is_ended
+                        && !self.agents.account_binding_retiring(h.from)
+                        && !lock(&self.account_active_handoffs).contains_key(&h.from)
+                    {
+                        orphaned_ended.push((h.from, h.account_id));
+                    } else if has_dequeued_session_scope
+                        || (has_dequeued_provider_scope && !excluded.contains(&h.from))
+                    {
+                        orphaned_unrecognized.push((h.from, h.account_id));
+                    }
+                    return None;
+                };
+                let Some(provider) = self.switch_provider(&stored) else {
+                    if has_dequeued_session_scope
+                        || (has_dequeued_provider_scope && !excluded.contains(&h.from))
+                    {
+                        orphaned_unrecognized.push((h.from, h.account_id));
+                    }
+                    return None;
+                };
                 // Recovery and explicit requests are always scoped to the saved original.
                 // A session with an unready `not_before` retry remains excluded from provider-wide sweeps.
                 let matched = pending.keys().any(|scope| match scope {
@@ -1232,17 +1337,99 @@ impl Registry {
                     }
                     SwitchScope::Session(id, p) => *id == h.from && *p == provider,
                 });
-                let interrupt_busy = pending
+                let session_target = pending
                     .get(&SwitchScope::Session(h.from, provider))
-                    .is_some_and(|t| t.interrupt_busy && t.account_id == h.account_id);
-                matched.then_some((h.from, provider, h.account_id, interrupt_busy))
+                    .filter(|t| t.account_id == h.account_id);
+                let interrupt_busy = session_target.is_some_and(|t| t.interrupt_busy);
+                let attempts = session_target.map_or(0, |t| t.attempts);
+                let first_queued_at =
+                    session_target.map_or_else(Instant::now, |t| t.first_queued_at);
+                let last_busy_stage = session_target.and_then(|t| t.last_busy_stage);
+                let cancel_epoch = self.account_work.cancel_epoch(h.from);
+                matched.then_some((
+                    h.from,
+                    provider,
+                    h.account_id,
+                    interrupt_busy,
+                    attempts,
+                    first_queued_at,
+                    last_busy_stage,
+                    cancel_epoch,
+                ))
             })
             .collect();
-        run_bounded(&jobs, |(old, provider, account_id, interrupt_busy)| {
-            self.process_account_handoff(*old, *provider, account_id, *interrupt_busy, home);
-        });
+        if !orphaned_ended.is_empty() || !orphaned_unrecognized.is_empty() {
+            let mut changed = false;
+            let current_pending = lock(&self.account_work.pending);
+            let mut handoffs = lock(&self.account_handoffs);
+            for (session, account_id) in orphaned_ended {
+                let has_newer = current_pending.iter().any(|(scope, target)| {
+                    matches!(scope, SwitchScope::Session(id, _) if *id == session)
+                        || (matches!(scope, SwitchScope::Provider(_))
+                            && target.account_id == account_id)
+                });
+                if !has_newer
+                    && handoffs.get(&session).is_some_and(|h| {
+                        h.to.is_none() && h.error.is_none() && h.account_id == account_id
+                    })
+                {
+                    handoffs.remove(&session);
+                    changed = true;
+                }
+            }
+            for (session, account_id) in orphaned_unrecognized {
+                let has_newer = current_pending.iter().any(|(scope, target)| {
+                    matches!(scope, SwitchScope::Session(id, _) if *id == session)
+                        || (matches!(scope, SwitchScope::Provider(_))
+                            && target.account_id == account_id)
+                });
+                if !has_newer
+                    && let Some(mut handoff) = handoffs.get(&session).cloned().filter(|h| {
+                        h.to.is_none() && h.error.is_none() && h.account_id == account_id
+                    })
+                {
+                    handoff.error = Some(format!(
+                        "Session {}: could not identify a live agent to switch accounts; original session preserved",
+                        session.0
+                    ));
+                    handoffs.insert(session, handoff);
+                    changed = true;
+                }
+            }
+            drop(handoffs);
+            drop(current_pending);
+            if changed {
+                self.save_account_handoffs().ok();
+            }
+        }
+        run_bounded(
+            &jobs,
+            |(
+                old,
+                provider,
+                account_id,
+                interrupt_busy,
+                attempts,
+                first_queued_at,
+                last_busy_stage,
+                cancel_epoch,
+            )| {
+                self.process_account_handoff_with_retry(
+                    *old,
+                    *provider,
+                    account_id,
+                    *interrupt_busy,
+                    *attempts,
+                    *first_queued_at,
+                    *last_busy_stage,
+                    *cancel_epoch,
+                    home,
+                );
+            },
+        );
     }
 
+    #[cfg(all(test, unix))]
     fn process_account_handoff(
         self: &std::sync::Arc<Self>,
         old: SessionId,
@@ -1251,27 +1438,100 @@ impl Registry {
         interrupt_busy: bool,
         home: &Path,
     ) {
+        let cancel_epoch = self.account_work.cancel_epoch(old);
+        self.process_account_handoff_with_retry(
+            old,
+            provider,
+            account_id,
+            interrupt_busy,
+            0,
+            Instant::now(),
+            None,
+            cancel_epoch,
+            home,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "account handoff retry state")]
+    fn process_account_handoff_with_retry(
+        self: &std::sync::Arc<Self>,
+        old: SessionId,
+        provider: ProviderKind,
+        account_id: &str,
+        interrupt_busy: bool,
+        attempts: u32,
+        first_queued_at: Instant,
+        last_busy_stage: Option<BusyStage>,
+        cancel_epoch: u64,
+        home: &Path,
+    ) {
         let peer = Peer {
             pid: None,
             scope: Scope::Full,
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.handoff_account(&peer, old, provider, account_id, interrupt_busy, home)
+            self.handoff_account_for_epoch(
+                &peer,
+                old,
+                provider,
+                account_id,
+                interrupt_busy,
+                cancel_epoch,
+                home,
+            )
         }))
-        .unwrap_or(Err(Failure::BadRequest));
-        if result == Err(Failure::Os(libc::EBUSY)) {
-            let mut pending = lock(&self.account_work.pending);
-            if !self.account_selection_current(old, provider, account_id, &pending) {
-                return;
+        .unwrap_or(Err(HandoffError::Failure(Failure::BadRequest)));
+        let result = match result {
+            Ok(new) => Ok(new),
+            Err(HandoffError::Busy(stage)) => {
+                let mut pending = lock(&self.account_work.pending);
+                if self.account_work.cancel_epoch(old) != cancel_epoch
+                    || !self.account_selection_current_for_epoch(
+                        old,
+                        provider,
+                        account_id,
+                        cancel_epoch,
+                        &pending,
+                    )
+                {
+                    return;
+                }
+                let (next_attempts, stage_started) = if last_busy_stage == Some(stage) {
+                    (attempts.saturating_add(1), first_queued_at)
+                } else {
+                    (1, Instant::now())
+                };
+                let prep_exhausted = stage == BusyStage::PreparationBusy
+                    && (next_attempts >= MAX_PREP_BUSY_ATTEMPTS
+                        || stage_started.elapsed() >= MAX_PREP_BUSY_DURATION);
+                if !prep_exhausted {
+                    let backoff = busy_retry_backoff(stage, next_attempts);
+                    pending
+                        .entry(SwitchScope::Session(old, provider))
+                        .or_insert_with(|| SwitchTarget {
+                            account_id: account_id.to_owned(),
+                            prepared: true,
+                            not_before: Some(Instant::now() + backoff),
+                            interrupt_busy,
+                            attempts: next_attempts,
+                            first_queued_at: stage_started,
+                            last_busy_stage: Some(stage),
+                        });
+                    return;
+                }
+                tracing::warn!(
+                    original = old.0,
+                    provider = provider.as_str(),
+                    attempts = next_attempts,
+                    elapsed_ms =
+                        u64::try_from(stage_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "account handoff exceeded preparation EBUSY retry budget"
+                );
+                Err(Failure::Os(libc::EBUSY))
             }
-            pending
-                .entry(SwitchScope::Session(old, provider))
-                .or_insert_with(|| accounts::switch_work::SwitchTarget {
-                    account_id: account_id.to_owned(),
-                    prepared: true,
-                    not_before: Some(Instant::now() + Duration::from_millis(500)),
-                    interrupt_busy,
-                });
+            Err(HandoffError::Failure(error)) => Err(error),
+        };
+        if self.account_work.cancel_epoch(old) != cancel_epoch {
             return;
         }
         // A repeated selection made during CLI IO is a new retry. Do not let this
@@ -1295,6 +1555,9 @@ impl Registry {
                         Failure::Denied => {
                             "selected account login or credential scope could not be verified"
                                 .into()
+                        }
+                        Failure::Os(libc::EBUSY) => {
+                            "conversation database stayed busy after retries".into()
                         }
                         Failure::Os(libc::EAGAIN) => {
                             "conversation identity is not bound; wait for the original agent's session-start hook before retrying"
@@ -1336,13 +1599,29 @@ impl Registry {
         self.save_account_handoffs().ok();
     }
 
+    #[cfg(all(test, unix))]
     fn account_selection_current(
         &self,
         old: SessionId,
         provider: ProviderKind,
         account_id: &str,
-        pending: &BTreeMap<SwitchScope, accounts::switch_work::SwitchTarget>,
+        pending: &BTreeMap<SwitchScope, SwitchTarget>,
     ) -> bool {
+        let cancel_epoch = self.account_work.cancel_epoch(old);
+        self.account_selection_current_for_epoch(old, provider, account_id, cancel_epoch, pending)
+    }
+
+    fn account_selection_current_for_epoch(
+        &self,
+        old: SessionId,
+        provider: ProviderKind,
+        account_id: &str,
+        cancel_epoch: u64,
+        pending: &BTreeMap<SwitchScope, SwitchTarget>,
+    ) -> bool {
+        if self.account_work.cancel_epoch(old) != cancel_epoch {
+            return false;
+        }
         let desired = pending
             .get(&SwitchScope::Session(old, provider))
             .or_else(|| pending.get(&SwitchScope::Provider(provider)));
@@ -1382,7 +1661,7 @@ impl Registry {
             let mut ended = std::collections::BTreeSet::new();
             for (id, is_rep) in candidates {
                 let busy = is_rep && lock(&self.account_replacements).contains(&id);
-                if !busy && self.account_original_ended(id) {
+                if !busy && !recovery.blocks(id) && self.account_original_ended(id) {
                     ended.insert(id);
                 }
             }
@@ -1408,8 +1687,11 @@ impl Registry {
                 (live(&handoff.from), handoff.to.is_some_and(|id| live(&id)))
             };
             if !old_live {
-                if matches!(handoff.outcome(), HandoffOutcome::RetryableFailure { .. })
-                    && ids_durable
+                if matches!(
+                    handoff.outcome(),
+                    HandoffOutcome::Pending | HandoffOutcome::RetryableFailure { .. }
+                ) && ids_durable
+                    && !recovery.blocks(handoff.from)
                 {
                     lock(&self.account_handoffs).remove(&handoff.from);
                 } else if handoff.to.is_none() && handoff.error.is_none() {
@@ -1489,12 +1771,7 @@ impl Registry {
             {
                 lock(&self.account_work.pending)
                     .entry(SwitchScope::Session(handoff.from, account.provider))
-                    .or_insert_with(|| crate::usage::accounts::switch_work::SwitchTarget {
-                        account_id: account.id.clone(),
-                        prepared: true,
-                        not_before: None,
-                        interrupt_busy: false,
-                    });
+                    .or_insert_with(|| SwitchTarget::new(account.id.clone(), true, false));
             } else {
                 handoff.error =
                     Some("Selected account is unavailable; original session preserved".into());
@@ -1695,6 +1972,7 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg(all(test, unix))]
     fn handoff_account(
         self: &std::sync::Arc<Self>,
         peer: &Peer,
@@ -1704,18 +1982,49 @@ impl Registry {
         interrupt_busy: bool,
         home: &Path,
     ) -> Result<SessionId, Failure> {
-        let _claim = self.claim_resume(old).ok_or(Failure::BadRequest)?;
-        self.ensure_no_unresolved_account_replacement(old)?;
-        if !self.account_selection_current(
+        let cancel_epoch = self.account_work.cancel_epoch(old);
+        self.handoff_account_for_epoch(
+            peer,
             old,
             provider,
             account_id,
+            interrupt_busy,
+            cancel_epoch,
+            home,
+        )
+        .map_err(|err| match err {
+            HandoffError::Busy(_) => Failure::Os(libc::EBUSY),
+            HandoffError::Failure(failure) => failure,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "account handoff execution context"
+    )]
+    fn handoff_account_for_epoch(
+        self: &std::sync::Arc<Self>,
+        peer: &Peer,
+        old: SessionId,
+        provider: ProviderKind,
+        account_id: &str,
+        interrupt_busy: bool,
+        cancel_epoch: u64,
+        home: &Path,
+    ) -> Result<SessionId, HandoffError> {
+        let _claim = self.claim_resume(old).ok_or(Failure::BadRequest)?;
+        self.ensure_no_unresolved_account_replacement(old)?;
+        if !self.account_selection_current_for_epoch(
+            old,
+            provider,
+            account_id,
+            cancel_epoch,
             &lock(&self.account_work.pending),
         ) {
-            return Err(Failure::BadRequest);
+            return Err(Failure::BadRequest.into());
         }
         if !interrupt_busy && self.account_switch_busy(old) {
-            return Err(Failure::Os(libc::EBUSY));
+            return Err(HandoffError::Busy(BusyStage::AgentBusy));
         }
         let holder = self.holder.as_ref().ok_or(Failure::NoHolder)?;
         let mut stored = self
@@ -1727,7 +2036,7 @@ impl Registry {
                 stage = "provider_recheck",
                 "account handoff rejected a changed provider"
             );
-            return Err(Failure::BadRequest);
+            return Err(Failure::BadRequest.into());
         }
         if stored.permission == krill_proto::agent::Permission::Manual
             && self.live_agent_has_yolo_args(old, &stored.profile)
@@ -1756,19 +2065,21 @@ impl Registry {
                     | ConnectionStatus::Checking
             )
         {
-            return Err(Failure::Denied);
+            return Err(Failure::Denied.into());
         }
         let agents = self.agents.agents().map_err(|_| Failure::UnknownAgent)?;
         let (canonical, profile) = agents
             .resolve(&stored.profile)
             .ok_or(Failure::UnknownAgent)?;
         if !target.host_default && !Path::new(&target.profile_dir).is_dir() {
-            return Err(Failure::BadRequest);
+            return Err(Failure::BadRequest.into());
         }
+        let is_native_agy =
+            provider == ProviderKind::Antigravity && transcript::is_host_agy_target(home, target);
         let account = Some(crate::agent::control::LaunchAccount {
             id: target.id.clone(),
             env_key: provider.env_var().into(),
-            dir: if target.host_default {
+            dir: if target.host_default || is_native_agy {
                 String::new()
             } else {
                 target.profile_dir.clone()
@@ -1782,7 +2093,7 @@ impl Registry {
         ) = {
             let state = lock(&self.state);
             if state.exited.contains_key(&old) {
-                return Err(Failure::NoSession);
+                return Err(Failure::NoSession.into());
             }
             let entry = state.sessions.get(&old).ok_or(Failure::NoSession)?;
             let cwd = if stored.cwd.is_empty() {
@@ -1885,7 +2196,7 @@ impl Registry {
                         .map_err(|e| prepare_failure(old, "process_identity", &e))?
                         != found.id
                 {
-                    return Err(Failure::Os(libc::EILSEQ));
+                    return Err(Failure::Os(libc::EILSEQ).into());
                 }
                 stored.session_id = Some(found.id);
                 stored.transcript_path = found.path.to_str().map(str::to_owned);
@@ -1896,7 +2207,7 @@ impl Registry {
                 break;
             }
             if self.account_original_ended(old) {
-                return Err(Failure::NoSession);
+                return Err(Failure::NoSession.into());
             }
             if Instant::now() >= binding_deadline {
                 break;
@@ -1941,11 +2252,41 @@ impl Registry {
             &cwd,
             bound_path.as_deref(),
         )
-        .map_err(|error| prepare_failure(old, "transcript_preparation", &error))?;
+        .map_err(|error| prepare_handoff_error(old, "transcript_preparation", &error))?;
+        // Native Antigravity shares one OS credential slot across the host. Serialize slot
+        // selection + replacement spawn + startup confirmation so parallel workers never race.
+        let agy_slot = is_native_agy.then(|| lock(&self.agy_handoff_lock));
+        if !self.account_selection_current_for_epoch(
+            old,
+            provider,
+            account_id,
+            cancel_epoch,
+            &lock(&self.account_work.pending),
+        ) {
+            return Err(Failure::BadRequest.into());
+        }
+        if is_native_agy
+            && accounts::agy_native::vault_has_account(home, state_dir.as_deref(), &target.id)
+        {
+            accounts::agy_native::prepare_antigravity_account_for_handoff(
+                home,
+                state_dir.as_deref(),
+                &target.id,
+            )
+            .map_err(|_| {
+                tracing::warn!(
+                    original = old.0,
+                    provider = provider.as_str(),
+                    "native Antigravity credential switch failed during handoff"
+                );
+                Failure::Denied
+            })?;
+        }
         let new = self
             .reserve_session_id(Some(old))
             .map_err(|error| super::os(&error))?;
         lock(&self.account_replacements).insert(new);
+        *lock(&self.account_active_handoffs).entry(old).or_insert(0) += 1;
         let mut replacement = Replacement {
             registry: self,
             original: old,
@@ -2019,7 +2360,7 @@ impl Registry {
         .map_err(|e| prepare_failure(old, "resume_launch", &e))?;
         if applied.as_ref().is_none_or(|a| a.id != account_id) {
             self.discard_settings(new);
-            return Err(Failure::Denied);
+            return Err(Failure::Denied.into());
         }
         if let Some(ref bl) = bot_launch {
             for (k, v) in &bl.extra_env {
@@ -2100,7 +2441,7 @@ impl Registry {
                 if not_spawned {
                     replacement.mark_not_spawned();
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         let (tap, new_pid) = {
@@ -2113,16 +2454,17 @@ impl Registry {
         let mut confirmed_at = None;
         let mut next_identity_probe = Instant::now();
         while Instant::now() < deadline {
-            if !self.account_selection_current(
+            if !self.account_selection_current_for_epoch(
                 old,
                 provider,
                 &target.id,
+                cancel_epoch,
                 &lock(&self.account_work.pending),
             ) {
                 break;
             }
             if lock(&self.state).exited.contains_key(&new) || tap.pulse().closed {
-                return Err(Failure::BadRequest);
+                return Err(Failure::BadRequest.into());
             }
             if !self.agents.account_resume_observed(new, &session_id)
                 && Instant::now() >= next_identity_probe
@@ -2158,13 +2500,13 @@ impl Registry {
                         if provider != ProviderKind::Antigravity {
                             return true;
                         }
-                        let expected = if target.host_default {
-                            std::path::PathBuf::from(&target.profile_dir)
+                        let host_expected =
+                            accounts::host_default_dir(home, ProviderKind::Antigravity);
+                        let expected = if is_native_agy {
+                            host_expected.clone()
                         } else {
                             Path::new(&target.profile_dir).join(".gemini/antigravity-cli")
                         };
-                        let host_expected =
-                            accounts::host_default_dir(home, ProviderKind::Antigravity);
                         let actual = found.home.canonicalize().ok();
                         actual
                             .as_ref()
@@ -2199,6 +2541,7 @@ impl Registry {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        drop(agy_slot);
         if !ready {
             tracing::warn!(
                 original = old.0,
@@ -2209,7 +2552,7 @@ impl Registry {
                 stage = "resume_confirmation",
                 "account handoff timed out before the replacement started"
             );
-            return Err(Failure::Os(libc::ETIMEDOUT));
+            return Err(Failure::Os(libc::ETIMEDOUT).into());
         }
         // Serialize the final commit with a later user selection. A -> B -> C must never
         // strand this pane on B or erase the A -> B handoff.
@@ -2217,15 +2560,21 @@ impl Registry {
         // before releasing hook_commit, then let the holder's exit observer run.
         let hook_commit = lock(&self.hook_commit);
         let pending = lock(&self.account_work.pending);
-        if !self.account_selection_current(old, provider, account_id, &pending) {
-            return Err(Failure::BadRequest);
+        if !self.account_selection_current_for_epoch(
+            old,
+            provider,
+            account_id,
+            cancel_epoch,
+            &pending,
+        ) {
+            return Err(Failure::BadRequest.into());
         }
         if !interrupt_busy && self.account_switch_busy(old) {
-            return Err(Failure::Os(libc::EBUSY));
+            return Err(HandoffError::Busy(BusyStage::AgentBusy));
         }
         prepared_transcript
             .verify()
-            .map_err(|error| prepare_failure(old, "transcript_preparation", &error))?;
+            .map_err(|error| prepare_handoff_error(old, "transcript_preparation", &error))?;
         for session in [old, new] {
             let current = self
                 .agents
@@ -2238,13 +2587,13 @@ impl Registry {
                     stage = "provider_recheck",
                     "account handoff rejected a changed provider"
                 );
-                return Err(Failure::BadRequest);
+                return Err(Failure::BadRequest.into());
             }
             if transcript::session_id(provider, &current)
                 .map_err(|e| prepare_failure(old, "conversation_recheck", &e))?
                 != session_id
             {
-                return Err(Failure::Os(libc::EILSEQ));
+                return Err(Failure::Os(libc::EILSEQ).into());
             }
         }
         // Persist the recovery alias before retirement; snapshots hide it while the guard lives.
@@ -2257,7 +2606,7 @@ impl Registry {
             },
             |handoffs| self.write_account_handoffs(handoffs),
         ) {
-            return Err(super::os(&error));
+            return Err(super::os(&error).into());
         }
         let (old_had_clients, old_showed_agy_interrupted) = {
             let state = lock(&self.state);
@@ -2306,7 +2655,7 @@ impl Registry {
                 },
             );
             self.save_account_handoffs().ok();
-            return Err(error);
+            return Err(error.into());
         }
         // Holder Done acknowledges the teardown request, not process exit.
         let deadline = Instant::now() + Duration::from_secs(7);
@@ -2329,7 +2678,7 @@ impl Registry {
             let persisted = self.save_account_handoffs().is_ok();
             replacement.mark_retained(persisted);
             self.agents.finish_account_resume(new);
-            return Err(Failure::Os(libc::ETIMEDOUT));
+            return Err(Failure::Os(libc::ETIMEDOUT).into());
         }
         if let (Some(bots), Some(rebound)) = (self.bots_if_initialized(), rebound_bot) {
             bots.revoke_launch_token(rebound.previous_token.as_ref());
@@ -2573,6 +2922,13 @@ impl Drop for Replacement<'_> {
         }
         if resolved && let Some(dir) = self.registry.dir.as_deref() {
             std::fs::remove_file(replacement_journal(dir, self.session)).ok();
+        }
+        let mut active = lock(&self.registry.account_active_handoffs);
+        if let Some(count) = active.get_mut(&self.original) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.original);
+            }
         }
     }
 }

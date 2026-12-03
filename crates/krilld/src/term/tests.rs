@@ -1193,3 +1193,264 @@ fn screen_and_history_normalize_overcaptured_osc8_and_sgr4_links() {
     assert!(hist[0][9].flags.contains(Flags::LINK));
     assert!(!hist[1][0].flags.contains(Flags::LINK));
 }
+
+fn plain_row_texts(rows: Vec<Vec<Cell>>) -> Vec<String> {
+    rows.into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn raw_scan_matches_alacritty_on_alt_modes_multi_param_csi_j_and_alt_ris() {
+    let look = Appearance::load(PathBuf::new());
+    let size = WinSize { cols: 20, rows: 2 };
+
+    // Modes 47 and 1047 are ignored by vte/alacritty; RawScan must stay on primary screen
+    // so subsequent CSI 3 J still preserves hot scrollback.
+    for ignored_alt in [&b"\x1b[?47h"[..], &b"\x1b[?1047h"[..]] {
+        let mut engine = Engine::new(size);
+        engine.feed(b"row-1\r\nrow-2\r\nrow-3\r\nrow-4", Feed::Live, &look);
+        engine.feed(ignored_alt, Feed::Live, &look);
+        assert_eq!(
+            engine.input_modes().flags & krill_proto::term_modes::Modes::ALT_SCREEN,
+            0
+        );
+        engine.feed(b"\x1b[3J", Feed::Live, &look);
+        assert_eq!(
+            plain_row_texts(engine.snapshot_hot_rows()),
+            vec!["row-2", "row-1"],
+            "ignored alt mode {ignored_alt:?} must not disable CSI 3 J preservation"
+        );
+    }
+
+    // Multi-param CSI 0;3 J and CSI 2;3 J only execute param 0 / 2 in vte (not 3J),
+    // so hot scrollback must not be duplicated into parked_hot.
+    let mut csi_0_3 = Engine::new(size);
+    csi_0_3.feed(
+        b"row-1\r\nrow-2\r\nrow-3\r\nrow-4\x1b[0;3J",
+        Feed::Live,
+        &look,
+    );
+    assert_eq!(
+        plain_row_texts(csi_0_3.snapshot_hot_rows()),
+        vec!["row-2", "row-1"]
+    );
+    assert_eq!(
+        plain_row_texts(csi_0_3.history_rows(0, 10).1),
+        vec!["row-1", "row-2"]
+    );
+
+    let mut csi_2_3 = Engine::new(size);
+    csi_2_3.feed(
+        b"row-1\r\nrow-2\r\nrow-3\r\nrow-4\x1b[2;3J",
+        Feed::Live,
+        &look,
+    );
+    assert_eq!(
+        plain_row_texts(csi_2_3.snapshot_hot_rows()),
+        vec!["row-4", "row-3", "row-2", "row-1"]
+    );
+
+    // RIS while on alt screen resets both grids; primary history from inactive_grid is preserved.
+    let mut alt_ris = Engine::new(size);
+    alt_ris.feed(
+        b"row-1\r\nrow-2\r\nrow-3\r\nrow-4\x1b[?1049hALT",
+        Feed::Live,
+        &look,
+    );
+    alt_ris.feed(b"\x1bc", Feed::Live, &look);
+    assert_eq!(
+        plain_row_texts(alt_ris.snapshot_hot_rows()),
+        vec!["row-2", "row-1"]
+    );
+
+    // Synchronized leave-alt + CSI 3 J also preserves primary history from inactive_grid.
+    let mut sync_alt_3j = Engine::new(size);
+    sync_alt_3j.feed(
+        b"row-1\r\nrow-2\r\nrow-3\r\nrow-4\x1b[?1049hALT",
+        Feed::Live,
+        &look,
+    );
+    sync_alt_3j.feed(
+        b"\x1b[?2026h\x1b[?1049l\x1b[3J\x1b[?2026l",
+        Feed::Live,
+        &look,
+    );
+    assert_eq!(
+        plain_row_texts(sync_alt_3j.snapshot_hot_rows()),
+        vec!["row-2", "row-1"]
+    );
+}
+
+#[test]
+fn demoted_hot_scrollback_survives_open_sync_split_2j_3j_and_ascii_sync_overflow() {
+    let look = Appearance::load(PathBuf::new());
+    let size = WinSize { cols: 20, rows: 2 };
+
+    // 1. Demoted output scrolled before an open DEC 2026 sync must not be dropped by set_history(0).
+    let mut open_sync = Engine::new(size);
+    open_sync.demote(&look);
+    open_sync.feed(
+        b"line-1\r\nline-2\r\nline-3\r\n\x1b[?2026hbuffered",
+        Feed::Live,
+        &look,
+    );
+    assert_eq!(
+        plain_row_texts(open_sync.snapshot_hot_rows()),
+        vec!["line-2", "line-1"]
+    );
+    open_sync.feed(b"\x1b[?2026l", Feed::Live, &look);
+    assert_eq!(
+        plain_row_texts(open_sync.snapshot_hot_rows()),
+        vec!["line-2", "line-1"]
+    );
+
+    // 2. Demoted split CSI 2 J then CSI 3 J preserves only pre-2J rows without duplication.
+    let mut split_2j_3j = Engine::new(size);
+    split_2j_3j.demote(&look);
+    split_2j_3j.feed(
+        b"row-1\r\nrow-2\r\nrow-3\r\nrow-4\x1b[2J",
+        Feed::Live,
+        &look,
+    );
+    assert_eq!(
+        plain_row_texts(split_2j_3j.snapshot_hot_rows()),
+        vec!["row-4", "row-3", "row-2", "row-1"]
+    );
+    split_2j_3j.feed(b"\x1b[3J", Feed::Live, &look);
+    assert_eq!(
+        plain_row_texts(split_2j_3j.snapshot_hot_rows()),
+        vec!["row-2", "row-1"]
+    );
+
+    // 3. Demoted standalone CSI 2 J followed by normal scrolling commits 2J rows in order.
+    let mut split_2j_text = Engine::new(size);
+    split_2j_text.demote(&look);
+    split_2j_text.feed(
+        b"row-1\r\nrow-2\r\nrow-3\r\nrow-4\x1b[2J",
+        Feed::Live,
+        &look,
+    );
+    split_2j_text.feed(b"\x1b[Hrow-5\r\nrow-6\r\nrow-7", Feed::Live, &look);
+    assert_eq!(
+        plain_row_texts(split_2j_text.snapshot_hot_rows()),
+        vec!["row-5", "row-4", "row-3", "row-2", "row-1"]
+    );
+
+    // Pure-ASCII output breaking After2J on the fast path matches a non-demoted engine.
+    let mut ascii_demoted = Engine::new(size);
+    let mut ascii_live = Engine::new(size);
+    ascii_demoted.demote(&look);
+    for chunk in [
+        &b"row-1\r\nrow-2\r\nrow-3\r\nrow-4\x1b[2J"[..],
+        &b"row-5\r\nrow-6\r\nrow-7"[..],
+    ] {
+        ascii_demoted.feed(chunk, Feed::Live, &look);
+        ascii_live.feed(chunk, Feed::Live, &look);
+    }
+    assert_eq!(
+        plain_row_texts(ascii_demoted.snapshot_hot_rows()),
+        plain_row_texts(ascii_live.snapshot_hot_rows())
+    );
+
+    // 4. Demoted CSI 3 J inside open sync stays visible mid-sync and does not duplicate on ESU.
+    let mut sync_3j = Engine::new(size);
+    sync_3j.demote(&look);
+    sync_3j.feed(
+        b"row-1\r\nrow-2\r\nrow-3\r\nrow-4\x1b[?2026h\x1b[3J",
+        Feed::Live,
+        &look,
+    );
+    assert_eq!(
+        plain_row_texts(sync_3j.snapshot_hot_rows()),
+        vec!["row-2", "row-1"]
+    );
+    sync_3j.feed(b"\x1b[?2026l", Feed::Live, &look);
+    assert_eq!(
+        plain_row_texts(sync_3j.snapshot_hot_rows()),
+        vec!["row-2", "row-1"]
+    );
+
+    // 5. Pure-ASCII DEC 2026 sync-buffer overflow (>2 MiB) commits buffered pre-3J rows.
+    let mut overflow = Engine::new(WinSize { cols: 20, rows: 2 });
+    overflow.feed(b"keep-1\r\nkeep-2\r\nkeep-3\r\nkeep-4", Feed::Live, &look);
+    overflow.feed(b"\x1b[?2026h\x1b[3J", Feed::Live, &look);
+    let pure_ascii_overflow = vec![b'\r'; 2 * 1024 * 1024];
+    overflow.feed(&pure_ascii_overflow, Feed::Live, &look);
+    assert!(overflow.sync_deadline().is_none());
+    assert_eq!(
+        plain_row_texts(overflow.snapshot_hot_rows()),
+        vec!["keep-2", "keep-1"]
+    );
+}
+
+#[test]
+fn clone_ground_and_cold_keyframe_preserve_sync_2j_rep_and_inactive_kitty_stack() {
+    let look = Appearance::load(PathBuf::new());
+    let size = WinSize { cols: 20, rows: 2 };
+
+    // Active DEC 2026 sync with 0 buffered bytes is NOT quiescent.
+    let mut bsu_only = Engine::new(size);
+    bsu_only.feed(b"hello\x1b[?2026h", Feed::Live, &look);
+    assert_eq!(bsu_only.capture_rewind(), 0);
+    assert!(bsu_only.sync_deadline().is_some());
+    assert!(bsu_only.clone_ground().is_none());
+    assert!(bsu_only.cold_keyframe().unwrap().is_none());
+
+    // clone_ground after CSI 2 J preserves pre_2j_hot so following CSI 3 J matches linear replay.
+    let mut linear = Engine::new(size);
+    linear.feed(
+        b"row-1\r\nrow-2\r\nrow-3\r\nrow-4\x1b[2J",
+        Feed::Replay,
+        &look,
+    );
+    let mut cloned = linear.clone_ground().expect("ground after CSI 2 J");
+    linear.feed(b"\x1b[3J", Feed::Replay, &look);
+    cloned.feed(b"\x1b[3J", Feed::Replay, &look);
+    assert_eq!(
+        plain_row_texts(cloned.snapshot_hot_rows()),
+        plain_row_texts(linear.snapshot_hot_rows())
+    );
+    assert_eq!(
+        plain_row_texts(cloned.snapshot_hot_rows()),
+        vec!["row-2", "row-1"]
+    );
+
+    // clone_ground preserves parked_hot after CSI 3 J and preceding_char for REP (CSI b).
+    let mut rep_linear = Engine::new(size);
+    rep_linear.feed(b"row-1\r\nrow-2\r\nrow-3\r\nA\x1b[3J", Feed::Replay, &look);
+    let mut rep_cloned = rep_linear.clone_ground().expect("ground after CSI 3 J");
+    rep_linear.feed(b"\x1b[3b", Feed::Replay, &look);
+    rep_cloned.feed(b"\x1b[3b", Feed::Replay, &look);
+    assert_eq!(rep_cloned.screen(), rep_linear.screen());
+    assert_eq!(
+        plain_row_texts(rep_cloned.snapshot_hot_rows()),
+        plain_row_texts(rep_linear.snapshot_hot_rows())
+    );
+
+    // cold_keyframe must skip when inactive_keyboard_mode_stack is non-empty.
+    let mut kitty_inactive = Engine::new(size);
+    kitty_inactive.feed(b"\x1b[?1049h\x1b[>1u\x1b[?1049l", Feed::Replay, &look);
+    assert!(kitty_inactive.cold_keyframe().unwrap().is_none());
+}
+
+#[test]
+fn ris_clears_engine_title_and_allows_cold_keyframe() {
+    let look = Appearance::load(PathBuf::new());
+    let mut engine = Engine::new(WinSize { cols: 20, rows: 2 });
+    engine.feed(b"\x1b]2;stale-title\x07", Feed::Live, &look);
+    assert_eq!(engine.title(), "stale-title");
+    assert_eq!(engine.screen().title, "stale-title");
+    assert!(engine.cold_keyframe().unwrap().is_none());
+
+    engine.feed(b"\x1bc", Feed::Live, &look);
+    assert_eq!(engine.title(), "");
+    assert_eq!(engine.screen().title, "");
+    assert!(engine.cold_keyframe().unwrap().is_some());
+}

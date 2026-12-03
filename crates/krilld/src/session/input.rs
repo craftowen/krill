@@ -160,8 +160,16 @@ fn write_all(
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => {
                 state.record(bytes.get(..n).unwrap_or_default());
-                if state.peer.is_none() && (state.paste || state.matched > 0) {
-                    state.peer = peer.map(|fd| fd.try_clone_to_owned()).transpose()?;
+                if state.paste || state.matched > 0 {
+                    if state.owner.is_none() {
+                        state.owner = Some(thread::current().id());
+                    }
+                    if state.peer.is_none() {
+                        state.peer = peer.map(|fd| fd.try_clone_to_owned()).transpose()?;
+                    }
+                } else {
+                    state.peer = None;
+                    state.owner = None;
                 }
                 bytes = bytes.get(n..).unwrap_or_default();
             }
@@ -195,8 +203,16 @@ fn write_all(
     alive(tap, None)?;
     let (written, result) = tap.0.writer.write(bytes, || alive(tap, peer));
     state.record(bytes.get(..written).unwrap_or_default());
-    if state.peer.is_none() && (state.paste || state.matched > 0) {
-        state.peer = peer.map(|fd| fd.try_clone_to_owned()).transpose()?;
+    if state.paste || state.matched > 0 {
+        if state.owner.is_none() {
+            state.owner = Some(thread::current().id());
+        }
+        if state.peer.is_none() {
+            state.peer = peer.map(|fd| fd.try_clone_to_owned()).transpose()?;
+        }
+    } else {
+        state.peer = None;
+        state.owner = None;
     }
     result
 }

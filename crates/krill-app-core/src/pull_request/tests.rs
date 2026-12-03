@@ -1380,3 +1380,179 @@ fn view_reads_a_pr_url_state_and_title() {
     );
     assert_eq!(parse_view(b"[]"), None);
 }
+
+#[test]
+fn collect_pr_draft_context_uses_base_branch_for_pushed_and_partially_pushed_branches() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "krill-pr-draft-pushed-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let remote = root.join("remote.git");
+    let work = root.join("work");
+    std::fs::create_dir_all(&remote).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&remote, &["init", "--bare", "-b", "main"]);
+    run_git(&root, &["clone", remote.to_str().unwrap(), "work"]);
+    run_git(&work, &["config", "user.name", "Krill Test"]);
+    run_git(&work, &["config", "user.email", "test@krill.invalid"]);
+
+    std::fs::write(work.join("README.md"), "base\n").unwrap();
+    run_git(&work, &["add", "README.md"]);
+    run_git(&work, &["commit", "-m", "chore: initial base"]);
+    run_git(&work, &["push", "-u", "origin", "main"]);
+    run_git(&work, &["remote", "set-head", "origin", "main"]);
+
+    // Create a feature branch, commit, and push with upstream tracking (`@{u} == HEAD`).
+    run_git(&work, &["checkout", "-b", "feat/x"]);
+    std::fs::write(work.join("feature.txt"), "first feature line\n").unwrap();
+    run_git(&work, &["add", "feature.txt"]);
+    run_git(&work, &["commit", "-m", "feat: pushed feature commit"]);
+    run_git(&work, &["push", "-u", "origin", "feat/x"]);
+
+    let (commits, diff_stat, diff_patch) =
+        collect_pr_draft_context(&work).expect("pushed branch must not fail with AI_EMPTY_DIFF");
+    assert!(
+        commits.contains("feat: pushed feature commit"),
+        "expected pushed commit in log, got: {commits:?}"
+    );
+    assert!(
+        diff_stat.contains("feature.txt"),
+        "expected feature.txt in diff_stat, got: {diff_stat:?}"
+    );
+    assert!(
+        diff_patch.contains("first feature line"),
+        "expected feature diff in patch, got: {diff_patch:?}"
+    );
+
+    // Add an unpushed local commit on top of the pushed branch; both commits must appear.
+    std::fs::write(
+        work.join("feature.txt"),
+        "first feature line\nsecond local line\n",
+    )
+    .unwrap();
+    run_git(&work, &["add", "feature.txt"]);
+    run_git(&work, &["commit", "-m", "feat: local followup commit"]);
+
+    let (commits2, diff_stat2, diff_patch2) =
+        collect_pr_draft_context(&work).expect("partially pushed branch must collect full diff");
+    assert!(
+        commits2.contains("feat: pushed feature commit")
+            && commits2.contains("feat: local followup commit"),
+        "expected both pushed and unpushed commits, got: {commits2:?}"
+    );
+    assert!(diff_stat2.contains("feature.txt"));
+    assert!(
+        diff_patch2.contains("first feature line") && diff_patch2.contains("second local line"),
+        "expected full branch diff against base, got: {diff_patch2:?}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn collect_pr_draft_context_handles_origin_dev_without_origin_head_and_detached_head() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "krill-pr-draft-dev-detached-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let remote = root.join("remote.git");
+    let work = root.join("work");
+    std::fs::create_dir_all(&remote).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Repo with `dev` as base branch and NO `origin/HEAD` symref.
+    run_git(&remote, &["init", "--bare", "-b", "dev"]);
+    run_git(&root, &["clone", remote.to_str().unwrap(), "work"]);
+    run_git(&work, &["config", "user.name", "Krill Test"]);
+    run_git(&work, &["config", "user.email", "test@krill.invalid"]);
+
+    std::fs::write(work.join("base.txt"), "base\n").unwrap();
+    run_git(&work, &["add", "base.txt"]);
+    run_git(&work, &["commit", "-m", "chore: dev base"]);
+    run_git(&work, &["push", "-u", "origin", "dev"]);
+    // Ensure origin/HEAD is absent.
+    drop(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["remote", "set-head", "origin", "-d"])
+            .output(),
+    );
+
+    // Two pushed commits on feat/dev-branch -> both must be collected against origin/dev.
+    run_git(&work, &["checkout", "-b", "feat/dev-branch"]);
+    std::fs::write(work.join("one.txt"), "one\n").unwrap();
+    run_git(&work, &["add", "one.txt"]);
+    run_git(&work, &["commit", "-m", "feat: first dev commit"]);
+    std::fs::write(work.join("two.txt"), "two\n").unwrap();
+    run_git(&work, &["add", "two.txt"]);
+    run_git(&work, &["commit", "-m", "feat: second dev commit"]);
+    run_git(&work, &["push", "-u", "origin", "feat/dev-branch"]);
+
+    let (commits, diff_stat, diff_patch) = collect_pr_draft_context(&work)
+        .expect("pushed branch against origin/dev without origin/HEAD must collect full diff");
+    assert!(
+        commits.contains("feat: first dev commit") && commits.contains("feat: second dev commit"),
+        "expected both commits against origin/dev, got: {commits:?}"
+    );
+    assert!(diff_stat.contains("one.txt") && diff_stat.contains("two.txt"));
+    assert!(diff_patch.contains("one") && diff_patch.contains("two"));
+
+    // Detached HEAD on the same commit must also resolve against origin/dev cleanly.
+    run_git(&work, &["checkout", "--detach", "HEAD"]);
+    let (det_commits, det_stat, det_patch) = collect_pr_draft_context(&work)
+        .expect("detached HEAD ahead of base must collect full diff");
+    assert!(
+        det_commits.contains("feat: first dev commit")
+            && det_commits.contains("feat: second dev commit"),
+        "expected both commits on detached HEAD, got: {det_commits:?}"
+    );
+    assert!(det_stat.contains("one.txt") && det_stat.contains("two.txt"));
+    assert!(det_patch.contains("one") && det_patch.contains("two"));
+
+    std::fs::remove_dir_all(&root).ok();
+}

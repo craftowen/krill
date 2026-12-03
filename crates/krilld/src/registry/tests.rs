@@ -5306,3 +5306,271 @@ fn chat_poll_self_heals_agy_session_hijacked_by_swarm_worker() {
     drop(reg);
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn session_accounts_resolves_native_antigravity_vault_email_and_caches_by_vault_stamp() {
+    use crate::usage::accounts::agy_native::store::{
+        AntigravityAccountStore as _, AntigravityAccountVault, EncryptedAntigravityAccountStore,
+        StoredAntigravityAccount,
+    };
+    use crate::usage::accounts::agy_native::vault_path;
+    use zeroize::Zeroizing;
+
+    let dir = std::env::temp_dir().join(format!(
+        "krill-sacc-agy-vault-labels-{}",
+        std::process::id()
+    ));
+    fs::remove_dir_all(&dir).ok();
+    let home = dir.join("home");
+    let state = dir.join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let reg = Registry::new(None, Some(&state));
+    let path = vault_path(&home, Some(&state));
+    let store = EncryptedAntigravityAccountStore::new(path.clone());
+    let cred = |email: &str, tok: &str| {
+        Zeroizing::new(
+            serde_json::json!({
+                "auth_method": "consumer",
+                "id_token_email": email,
+                "token": {
+                    "access_token": tok,
+                    "refresh_token": format!("ref-{tok}"),
+                    "token_type": "Bearer",
+                }
+            })
+            .to_string(),
+        )
+    };
+    let mut vault = AntigravityAccountVault {
+        accounts: vec![StoredAntigravityAccount {
+            id: "bc123456-7890-4abc-8def-0123456789ab".into(),
+            email: Some("owen@example.test".into()),
+            subject: Some("sub-bc".into()),
+            auth_method: "consumer".into(),
+            created_at: 1,
+            updated_at: 1,
+            credentials: cred("owen@example.test", "tok-bc"),
+            usage: None,
+        }],
+        selected_account_id: Some("bc123456-7890-4abc-8def-0123456789ab".into()),
+    };
+    store.write(&vault).unwrap();
+
+    // No accounts.toml exists; label must still resolve from the native Antigravity vault.
+    let labels = reg.cached_account_labels_in(&home);
+    assert_eq!(
+        labels
+            .get("bc123456-7890-4abc-8def-0123456789ab")
+            .map(String::as_str),
+        Some("owen@example.test")
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 1);
+
+    // Repeated lookups with unchanged vault stamp hit cache without reloading.
+    for _ in 0..3 {
+        let cached = reg.cached_account_labels_in(&home);
+        assert_eq!(
+            cached
+                .get("bc123456-7890-4abc-8def-0123456789ab")
+                .map(String::as_str),
+            Some("owen@example.test")
+        );
+    }
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 1);
+
+    // Updating the vault invalidates the stamp cache and reloads updated email labels.
+    vault.accounts.push(StoredAntigravityAccount {
+        id: "92abcdef-1234-4567-89ab-cdef01234567".into(),
+        email: Some("team@example.test".into()),
+        subject: Some("sub-92".into()),
+        auth_method: "consumer".into(),
+        created_at: 2,
+        updated_at: 2,
+        credentials: cred("team@example.test", "tok-92"),
+        usage: None,
+    });
+    store.write(&vault).unwrap();
+    let updated = reg.cached_account_labels_in(&home);
+    assert_eq!(
+        updated
+            .get("92abcdef-1234-4567-89ab-cdef01234567")
+            .map(String::as_str),
+        Some("team@example.test")
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 2);
+
+    // A transient vault read/decrypt error must NOT poison the cache under the current stamp.
+    let saved_bytes = fs::read(&path).unwrap();
+    fs::write(&path, b"corrupted-vault-ciphertext").unwrap();
+    let failed = reg.cached_account_labels_in(&home);
+    assert!(failed.is_empty());
+    assert!(
+        lock(&reg.session_accounts_cache).cached.is_none(),
+        "failed vault read must not cache an empty label map"
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 2);
+    fs::write(&path, &saved_bytes).unwrap();
+    let recovered = reg.cached_account_labels_in(&home);
+    assert_eq!(
+        recovered
+            .get("bc123456-7890-4abc-8def-0123456789ab")
+            .map(String::as_str),
+        Some("owen@example.test")
+    );
+    assert_eq!(lock(&reg.session_accounts_cache).loads, 3);
+
+    drop(reg);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Resuming a bot session whose inner agent exited to a bare login shell (`AgentState::Exited`)
+/// succeeds via `resume_bot_session`, spawns the replacement session, and terminates the leftover
+/// shell PTY — while refusing when the agent is still running and preserving K-26 on normal IPC
+/// `Request::Resume`.
+#[test]
+fn resume_bot_session_replaces_live_pty_when_agent_exited_and_refuses_when_agent_running() {
+    use crate::holder::link::Link;
+    use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+    use krill_proto::os::net::UnixStream;
+    use std::os::fd::AsFd as _;
+
+    let dir = std::env::temp_dir().join(format!("mk-resume-exited-bot-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("agent-launches")).unwrap();
+
+    let (daemon_end, holder_end) = UnixStream::pair().unwrap();
+    let mut holder_link = Link::new(OwnedFd::from(holder_end));
+    for m in [
+        FromHolder::Hello {
+            version: VERSION,
+            holder_pid: 1,
+            inbox: false,
+        },
+        FromHolder::Ready,
+    ] {
+        holder_link.send(&m.encode().unwrap(), &[]).unwrap();
+    }
+    let (holder, link_for_reader, kept, _) =
+        crate::holder::Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+    let reg = std::sync::Arc::new(Registry::new(Some((holder, kept)), Some(&dir)));
+    let reg_reader = std::sync::Arc::clone(&reg);
+    let reader_worker = std::thread::spawn(move || {
+        reg_reader
+            .holder
+            .as_ref()
+            .unwrap()
+            .run(link_for_reader, |_, _| {});
+    });
+
+    let old = SessionId(700);
+    let _old_peer = reg
+        .insert_mock_live_session_for_test(old, dir.clone())
+        .unwrap();
+    std::fs::write(
+        dir.join(format!("agent-launches/{}.json", old.0)),
+        serde_json::json!({
+            "profile": "claude",
+            "permission": "yolo",
+            "session_id": "conv-exited-bot-700",
+            "cwd": dir.to_string_lossy().as_bytes(),
+            "hibernation_blocked": false,
+            "launched_at": 1_700_000_000_u64
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1) While the agent is still running (Done), `resume_bot_session` refuses with BadRequest.
+    reg.set_agent_state_for_test(old, control::AgentState::Done);
+    let err = reg
+        .resume_bot_session(old)
+        .expect_err("live non-exited agent must refuse bot resume");
+    assert!(err.contains("BadRequest"), "unexpected error: {err}");
+
+    // 2) Once the agent exits to bare zsh, normal IPC `Request::Resume` STILL enforces K-26.
+    reg.set_agent_state_for_test(old, control::AgentState::Exited);
+    let full = Peer {
+        pid: None,
+        scope: Scope::Full,
+    };
+    assert_eq!(
+        reg.handle(
+            &full,
+            Request::Resume {
+                session: old,
+                create: Create {
+                    account: None,
+                    program: Program::Login,
+                    cwd: Vec::new(),
+                    cols: 80,
+                    rows: 24,
+                },
+            },
+            &mut HashMap::new(),
+        ),
+        Reply::Failed(Failure::BadRequest)
+    );
+
+    // 3) `resume_bot_session` spawns a replacement and terminates the leftover bare-shell PTY.
+    let holder_worker = std::thread::spawn(move || {
+        let pkt_spawn = holder_link.recv().unwrap().unwrap();
+        let ToHolder::Spawn {
+            req: req_spawn,
+            id: new_id,
+            ..
+        } = ToHolder::decode(pkt_spawn.frame()).unwrap()
+        else {
+            panic!("expected Spawn for resumed bot session");
+        };
+        assert_ne!(new_id, old);
+        let (master, _peer) = UnixStream::pair().unwrap();
+        holder_link
+            .send(
+                &FromHolder::Spawned {
+                    req: req_spawn,
+                    id: new_id,
+                    pid: u32::MAX - 2,
+                }
+                .encode()
+                .unwrap(),
+                &[master.as_fd()],
+            )
+            .unwrap();
+
+        let pkt_term = holder_link.recv().unwrap().unwrap();
+        let ToHolder::Terminate {
+            req: req_term,
+            id: term_id,
+        } = ToHolder::decode(pkt_term.frame()).unwrap()
+        else {
+            panic!("expected Terminate for leftover bare-shell PTY");
+        };
+        assert_eq!(term_id, old);
+        holder_link
+            .send(&FromHolder::Done { req: req_term }.encode().unwrap(), &[])
+            .unwrap();
+        drop(holder_link);
+        new_id
+    });
+
+    let (resumed_id, pid) = reg
+        .resume_bot_session(old)
+        .expect("resume_bot_session must succeed when agent exited inside live PTY");
+    assert_eq!(pid, u32::MAX - 2);
+    let expected_new = holder_worker.join().unwrap();
+    assert_eq!(resumed_id, expected_new);
+    assert!(
+        lock(&reg.state).resumed.contains(&old),
+        "old bare-shell session must be recorded as resumed"
+    );
+    assert!(
+        lock(&reg.state).closing.contains(&old),
+        "old bare-shell session must be marked closing while terminating"
+    );
+
+    drop(reg);
+    reader_worker.join().ok();
+    std::fs::remove_dir_all(&dir).ok();
+}

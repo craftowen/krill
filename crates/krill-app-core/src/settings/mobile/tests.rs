@@ -846,3 +846,112 @@ fn mobile_account_action_rejects_unsanitized_verification_url(cx: &mut gpui::Tes
         assert_eq!(v.mobile.error.as_deref(), Some(text::ACCOUNT_ERROR.get()));
     });
 }
+
+#[gpui::test]
+fn hidden_standalone_mobile_page_stops_auto_minting_and_polling_after_offer_expires(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let expired = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<MobileRequest>::new()));
+    let expired_bg = Arc::clone(&expired);
+    let requests_bg = Arc::clone(&requests);
+    let call: Call = Arc::new(move |req| {
+        requests_bg.lock().unwrap().push(req.clone());
+        match req {
+            MobileRequest::Status => Ok(MobileReply::GatewayStatus {
+                listening: true,
+                bind_addrs: Vec::new(),
+                mode: ConnectMode::Tailscale,
+                tunnel_url: None,
+                active_offer: !expired_bg.load(Ordering::Relaxed),
+                devices: Vec::new(),
+            }),
+            MobileRequest::ConnectedDevices => Ok(MobileReply::ConnectedDevices(Vec::new())),
+            MobileRequest::CurrentPairingOffer => {
+                if expired_bg.load(Ordering::Relaxed) {
+                    Ok(MobileReply::PairingOffer {
+                        url: "http://100.64.1.2:4123/#pair=expired".into(),
+                        host: "100.64.1.2".into(),
+                        port: 4123,
+                        expires_at_ms: 1,
+                        mode: ConnectMode::Tailscale,
+                        interfaces: Vec::new(),
+                    })
+                } else {
+                    Ok(MobileReply::PairingOffer {
+                        url: "http://100.64.1.2:4123/#pair=active".into(),
+                        host: "100.64.1.2".into(),
+                        port: 4123,
+                        expires_at_ms: u64::MAX,
+                        mode: ConnectMode::Tailscale,
+                        interfaces: Vec::new(),
+                    })
+                }
+            }
+            MobileRequest::MintPairingTicket { .. } => Ok(MobileReply::PairingOffer {
+                url: "http://100.64.1.2:4123/#pair=reminted".into(),
+                host: "100.64.1.2".into(),
+                port: 4123,
+                expires_at_ms: u64::MAX,
+                mode: ConnectMode::Tailscale,
+                interfaces: Vec::new(),
+            }),
+            MobileRequest::Workflow(_) => Ok(MobileReply::Workflow(
+                serde_json::json!({"ok": true, "data": {"requires_sign_in": false, "signed_in": false}})
+                    .to_string(),
+            )),
+            other => Err(format!("unexpected request: {other:?}")),
+        }
+    });
+
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|_, cx| {
+        let mut view = SettingsView::new(cx);
+        view.mobile = Panel::new(call);
+        view.mobile.mode = ConnectMode::Tailscale;
+        view.set_mobile_page(true, cx);
+        view
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            view.read(cx).mobile.offer.is_some(),
+            "initial standalone mobile page should load an active pairing offer"
+        );
+    });
+
+    // Hide the standalone mobile page and expire the current pairing offer.
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.set_visible(false, cx)));
+    expired.store(true, Ordering::Relaxed);
+    requests.lock().unwrap().clear();
+
+    // Advance past one poll tick so CurrentPairingOffer sees the expired offer and clears it.
+    vcx.executor().advance_clock(Duration::from_secs(2));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            view.read(cx).mobile.offer.is_none(),
+            "expired offer should clear while standalone mobile page is hidden"
+        );
+    });
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, MobileRequest::MintPairingTicket { .. })),
+        "hidden standalone mobile page must not auto-mint a fresh pairing ticket"
+    );
+
+    // Advance additional seconds and verify background polling has stopped completely.
+    requests.lock().unwrap().clear();
+    vcx.executor().advance_clock(Duration::from_secs(5));
+    vcx.run_until_parked();
+    let after_clear = requests.lock().unwrap().clone();
+    assert!(
+        after_clear.is_empty(),
+        "hidden standalone mobile page must stop polling once offer clears, got: {after_clear:?}"
+    );
+}

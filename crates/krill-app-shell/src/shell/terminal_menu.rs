@@ -29,16 +29,39 @@ impl Shell {
         action: FileAction,
         cx: &mut Context<Self>,
     ) {
+        if let Some(pane) = self.layout.focused() {
+            self.activate_terminal_file_on(pane, link, action, cx);
+        } else {
+            self.activate_terminal_file_inner(None, link, action, cx);
+        }
+    }
+
+    pub(super) fn activate_terminal_file_on(
+        &mut self,
+        pane: PaneId,
+        link: PathLink,
+        action: FileAction,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.layout.pane_exists(pane) {
+            return;
+        }
+        self.activate_terminal_file_inner(Some(pane), link, action, cx);
+    }
+
+    fn activate_terminal_file_inner(
+        &mut self,
+        pane: Option<PaneId>,
+        link: PathLink,
+        action: FileAction,
+        cx: &mut Context<Self>,
+    ) {
         let action = if matches!(action, FileAction::Open) && opens_in_default_app(&link.path) {
             FileAction::OpenDefault
         } else {
             action
         };
-        let remote = match self
-            .layout
-            .focused()
-            .map(|pane| self.file_host_for_pane(pane))
-        {
+        let remote = match pane.map(|p| self.file_host_for_pane(p)) {
             Some(super::files::FileHost::Remote(host, target)) => Some((host, *target)),
             // 전송이 없는 원격(끊김·시작 중): 같은 경로의 로컬 파일을 열거나 Finder에 보이지 않는다(APP-F01 후속).
             Some(super::files::FileHost::Unavailable(_))
@@ -55,7 +78,14 @@ impl Shell {
             _ => None,
         };
         match action {
-            FileAction::Open => self.open_path_link(link, cx),
+            FileAction::Open => {
+                if let Some(pane) = pane {
+                    let host = self.layout.host(pane).clone();
+                    self.open_path_link_on(host, link, cx);
+                } else {
+                    self.open_path_link(link, cx);
+                }
+            }
             FileAction::OpenDefault | FileAction::Reveal => {
                 if matches!(action, FileAction::Reveal) && remote.is_none() {
                     cx.reveal_path(&link.path);
@@ -130,6 +160,7 @@ impl MenuState {
             ] {
                 let shell = shell.clone();
                 let pane = self.pane;
+                let is_remote = self.is_remote;
                 let uri = uri.to_owned();
                 menu = menu.item(
                     PopupMenuItem::element(move |_, _| {
@@ -137,9 +168,16 @@ impl MenuState {
                     })
                     .on_click(move |_, _, cx| {
                         if open {
-                            if shell
-                                .update(cx, |s, cx| s.open_terminal_url(pane, &uri, cx))
-                                .is_err()
+                            let handled = shell.update(cx, |s, cx| {
+                                if !s.layout.pane_exists(pane)
+                                    || s.layout.host(pane).is_remote() != is_remote
+                                {
+                                    return;
+                                }
+                                s.open_terminal_url(pane, &uri, cx);
+                            });
+                            if handled.is_err()
+                                && !is_remote
                                 && let Some(clean) =
                                     krill_app_core::terminal::path_link::sanitize_external_url(&uri)
                             {
@@ -178,14 +216,26 @@ impl MenuState {
             ] {
                 let shell = shell.clone();
                 let pane = self.pane;
+                let is_remote = self.is_remote;
                 let link = link.clone();
                 menu = menu.item(
                     PopupMenuItem::element(move |_, _| {
                         div().id(id).debug_selector(move || id.into()).child(label)
                     })
                     .on_click(move |_, _, cx| {
+                        if matches!(action, FileAction::CopyPath) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                link.path.display().to_string(),
+                            ));
+                            return;
+                        }
                         shell
                             .update(cx, |shell, cx| {
+                                if !shell.layout.pane_exists(pane)
+                                    || shell.layout.host(pane).is_remote() != is_remote
+                                {
+                                    return;
+                                }
                                 if shell.layout.focused() != Some(pane) {
                                     shell.change(true, cx, |l| l.focus(pane));
                                 }
@@ -301,10 +351,10 @@ pub(super) fn build(
     } else {
         None
     };
+    let position = window.mouse_position();
     let target = (|| {
         let live = s.live.get(&pane)?;
         let screen = live.pane.shown();
-        let position = window.mouse_position();
         let (column, line) = cell_at(&live.painted, &screen, position)?;
         if let Some(path) = file_link_target(&screen, &live.painted, position) {
             Some(Target::File { path, remote })
@@ -322,10 +372,9 @@ pub(super) fn build(
         let shell = shell.clone();
         let live = s.live.get(&pane);
         let session = live.and_then(|l| l.pane.session());
-        let shown = live.map(|l| l.pane.shown());
-        let input = match &target {
-            Target::Text { input, .. } => Some(input.clone()),
-            Target::File { .. } => None,
+        let (input, expected_file) = match &target {
+            Target::Text { input, .. } => (Some(input.clone()), None),
+            Target::File { path, .. } => (None, Some(path.clone())),
         };
         let cwd = s.pane_cwd(pane, cx);
         // 확인 중인 메뉴에 행을 끼워 넣으면 포인터 아래 동작이 바뀐다. 항목을 확정한 뒤 한 번에 연다.
@@ -337,12 +386,19 @@ pub(super) fn build(
             menu.update_in(cx, |menu, window, cx| {
                 let valid = shell.upgrade().is_some_and(|shell| {
                     let s = shell.read(cx);
-                    *s.layout.host(pane) == host
+                    s.layout.pane_exists(pane)
+                        && *s.layout.host(pane) == host
                         && s.pane_cwd(pane, cx) == cwd
                         && s.live.get(&pane).is_some_and(|l| {
                             l.pane.session() == session
                                 && input.as_ref().map_or_else(
-                                    || shown.as_ref().is_some_and(|old| **old == *l.pane.shown()),
+                                    || {
+                                        expected_file.as_ref().is_some_and(|path| {
+                                            file_link_target(&l.pane.shown(), &l.painted, position)
+                                                .as_ref()
+                                                == Some(path)
+                                        })
+                                    },
                                     |input| input.matches(&l.pane.shown()),
                                 )
                         })
@@ -395,6 +451,9 @@ pub(super) fn build_chat_overlay(
     })
     .on_click(move |_, window, cx| {
         weak.update(cx, |s, cx| {
+            if !s.layout.pane_exists(pane) {
+                return;
+            }
             if s.layout.focused() != Some(pane) {
                 s.change(true, cx, |l| l.focus(pane));
             }

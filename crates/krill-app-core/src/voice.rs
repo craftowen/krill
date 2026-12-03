@@ -5,12 +5,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use krill_proto::control::{FEAT_CONTROL, Failure, Reply, Request};
-use krill_proto::daemon;
+use krill_proto::daemon::{self, Connection};
 use krill_proto::ipc::{self, ClientRole};
 use krill_proto::screen::Msg as _;
 use krill_proto::voice::{
-    DEFAULT_DESKTOP_SHORTCUT, VoiceConfig, VoiceConfigPatch, VoiceFeedbackResult, VoiceReply,
-    VoiceRequest, VoiceStatusInfo, VoiceTargetKind, VoiceTranscribeResult,
+    DEFAULT_DESKTOP_SHORTCUT, MAX_VOICE_AUDIO_CHUNK_BYTES, VoiceConfig, VoiceConfigPatch,
+    VoiceFeedbackResult, VoiceReply, VoiceRequest, VoiceStatusInfo, VoiceTargetKind,
+    VoiceTranscribeResult,
 };
 
 use crate::hosts::HostTarget;
@@ -21,6 +22,179 @@ pub const SINGLE_FRAME_WAV_MAX: usize = 384 * 1024;
 pub const CHUNK_WAV_BYTES: usize = 256 * 1024;
 
 pub type VoiceCall = Arc<dyn Fn(&VoiceRequest) -> io::Result<VoiceReply> + Send + Sync>;
+
+/// 단일 녹음 동안 `krilld` 제어 소켓 하나를 재사용하는 실시간 음성 스트리밍 클라이언트.
+pub struct VoiceStreamClient {
+    conn: Connection,
+    stream_id: String,
+    live: bool,
+}
+
+impl std::fmt::Debug for VoiceStreamClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceStreamClient")
+            .field("stream_id", &self.stream_id)
+            .field("live", &self.live)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VoiceStreamClient {
+    /// 새 `krilld` 연결을 열고 `VoiceRequest::StreamStart`를 전송한다.
+    pub fn start(
+        target: Option<&HostTarget>,
+        target_kind: Option<VoiceTargetKind>,
+        target_id: Option<String>,
+        refine: Option<bool>,
+        sample_rate: u32,
+    ) -> io::Result<Self> {
+        #[cfg(test)]
+        if target.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "daemon disabled in unit tests",
+            ));
+        }
+        let resolved = match target {
+            Some(t) => t.clone(),
+            None => HostTarget::local_dev()?,
+        };
+        let hello = daemon::client_hello(ClientRole::App, "krill-app-voice-stream");
+        let mut conn = resolved.connect(&hello).map_err(io::Error::other)?;
+        if conn.negotiated.features & FEAT_CONTROL == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "krilld does not support FEAT_CONTROL",
+            ));
+        }
+        let reply = send_voice_on_conn(
+            &mut conn,
+            &VoiceRequest::StreamStart {
+                target_kind,
+                target_id,
+                refine,
+                sample_rate,
+            },
+            Duration::from_secs(5),
+        )?;
+        match reply {
+            VoiceReply::StreamStarted { stream_id, live } => Ok(Self {
+                conn,
+                stream_id,
+                live,
+            }),
+            VoiceReply::Error(msg) => Err(io::Error::other(msg)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected reply for VoiceRequest::StreamStart",
+            )),
+        }
+    }
+
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// 16kHz 모노 s16le PCM 청크를 진행 중인 스트림에 공급한다.
+    pub fn feed(&mut self, pcm_s16le: &[u8]) -> io::Result<()> {
+        if pcm_s16le.is_empty() {
+            return Ok(());
+        }
+        for chunk in pcm_s16le.chunks(MAX_VOICE_AUDIO_CHUNK_BYTES) {
+            let reply = send_voice_on_conn(
+                &mut self.conn,
+                &VoiceRequest::StreamFeed {
+                    stream_id: self.stream_id.clone(),
+                    pcm_s16le: chunk.to_vec(),
+                },
+                Duration::from_secs(5),
+            )?;
+            match reply {
+                VoiceReply::StreamFed => {}
+                VoiceReply::Error(msg) => return Err(io::Error::other(msg)),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected reply for VoiceRequest::StreamFeed",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 마지막 꼬리 PCM을 보내고 스트리밍 전사 결과를 받는다.
+    pub fn finish(mut self, tail_pcm_s16le: &[u8]) -> io::Result<VoiceTranscribeResult> {
+        // 꼬리가 단일 프레임 상한을 넘으면 앞부분을 먼저 feed로 흘려 보낸다.
+        let (prefix, last_tail) = if tail_pcm_s16le.len() > MAX_VOICE_AUDIO_CHUNK_BYTES {
+            let split = tail_pcm_s16le
+                .len()
+                .saturating_sub(MAX_VOICE_AUDIO_CHUNK_BYTES)
+                & !1;
+            tail_pcm_s16le.split_at(split)
+        } else {
+            (&[][..], tail_pcm_s16le)
+        };
+        if !prefix.is_empty() {
+            self.feed(prefix)?;
+        }
+        let reply = send_voice_on_conn(
+            &mut self.conn,
+            &VoiceRequest::StreamFinish {
+                stream_id: self.stream_id.clone(),
+                pcm_s16le: last_tail.to_vec(),
+            },
+            Duration::from_secs(25),
+        )?;
+        match reply {
+            VoiceReply::Transcribed(res) => Ok(res),
+            VoiceReply::Error(msg) => Err(io::Error::other(msg)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected reply for VoiceRequest::StreamFinish",
+            )),
+        }
+    }
+
+    /// 진행 중인 스트림을 취소한다.
+    pub fn cancel(mut self) {
+        send_voice_on_conn(
+            &mut self.conn,
+            &VoiceRequest::StreamCancel {
+                stream_id: self.stream_id.clone(),
+            },
+            Duration::from_secs(2),
+        )
+        .ok();
+    }
+}
+
+fn send_voice_on_conn(
+    conn: &mut Connection,
+    req: &VoiceRequest,
+    read_timeout: Duration,
+) -> io::Result<VoiceReply> {
+    conn.stream.set_read_timeout(Some(read_timeout)).ok();
+    conn.stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .ok();
+    let frame = Request::Voice(req.clone()).encode()?;
+    conn.stream.write_all(&frame)?;
+    let (kind, body) = ipc::read_frame(&mut conn.stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
+    match Reply::decode(kind, &body)? {
+        Reply::Voice(reply) => Ok(reply),
+        Reply::Failed(Failure::BadRequest) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "krilld does not support voice RPC (restart daemon to update)",
+        )),
+        Reply::Failed(failure) => Err(io::Error::other(failure.to_string())),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply for VoiceRequest",
+        )),
+    }
+}
 
 /// `krilld`에 `Request::Voice`를 보내는 라이브 IPC 호출기.
 #[must_use]
@@ -48,29 +222,12 @@ pub fn daemon_voice_call(target: Option<HostTarget>) -> VoiceCall {
             ));
         }
         let read_timeout = match req {
-            VoiceRequest::Transcribe { .. } => Duration::from_secs(25),
+            VoiceRequest::Transcribe { .. } | VoiceRequest::StreamFinish { .. } => {
+                Duration::from_secs(25)
+            }
             _ => Duration::from_secs(5),
         };
-        conn.stream.set_read_timeout(Some(read_timeout)).ok();
-        conn.stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .ok();
-        let frame = Request::Voice(req.clone()).encode()?;
-        conn.stream.write_all(&frame)?;
-        let (kind, body) =
-            ipc::read_frame(&mut conn.stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
-        match Reply::decode(kind, &body)? {
-            Reply::Voice(reply) => Ok(reply),
-            Reply::Failed(Failure::BadRequest) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "krilld does not support voice RPC (restart daemon to update)",
-            )),
-            Reply::Failed(failure) => Err(io::Error::other(failure.to_string())),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected reply for VoiceRequest",
-            )),
-        }
+        send_voice_on_conn(&mut conn, req, read_timeout)
     })
 }
 

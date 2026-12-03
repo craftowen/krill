@@ -33,6 +33,10 @@ struct View {
 }
 
 impl Service {
+    pub(super) fn clear(&mut self) {
+        self.view = None;
+    }
+
     pub(super) fn load(
         &mut self,
         tap: &Tap,
@@ -417,6 +421,98 @@ mod tests {
         );
         assert_eq!(cold.status, HistoryViewStatus::Ready);
         assert!(!cold.rows.is_empty());
+
+        drop(output);
+        session.wait().unwrap();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn service_load_returns_ready_across_segment_with_gap() {
+        let root = std::env::temp_dir().join(format!("krill-hv-gap-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let store = Store::open(
+            &root,
+            Limits {
+                seal_bytes: 2048,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        let id = SessionId(9703);
+        let size = WinSize { cols: 80, rows: 10 };
+        let pty = rustix_openpty::openpty(None, None).unwrap();
+        let mut mode = rustix::termios::tcgetattr(&pty.user).unwrap();
+        mode.make_raw();
+        rustix::termios::tcsetattr(&pty.user, rustix::termios::OptionalActions::Now, &mode)
+            .unwrap();
+        let session = Session::start(
+            id,
+            pty.controller,
+            size,
+            Arc::new(Appearance::load(std::path::PathBuf::new())),
+            Some(store.recorder(id, size).unwrap()),
+        )
+        .unwrap();
+        let mut output = std::fs::File::from(pty.user);
+        let tap = session.tap();
+
+        let mut chunk1 = Vec::new();
+        for i in 0..600_u32 {
+            chunk1.extend_from_slice(format!("before-gap-{i:04}\r\n").as_bytes());
+        }
+        output.write_all(&chunk1).unwrap();
+        tap.wait_timeout(Duration::from_secs(5), |p| p.end >= chunk1.len() as u64);
+
+        // Trigger a real pause/resume Record::Gap in the middle of cold history.
+        store.set_paused(true);
+        let paused = b"secret-during-pause\r\n";
+        output.write_all(paused).unwrap();
+        let after_paused = chunk1.len() as u64 + paused.len() as u64;
+        tap.wait_timeout(Duration::from_secs(5), |p| p.end >= after_paused);
+        store.set_paused(false);
+
+        let mut chunk2 = Vec::new();
+        for i in 0..1050_u32 {
+            chunk2.extend_from_slice(format!("after-gap-{i:04}\r\n").as_bytes());
+        }
+        output.write_all(&chunk2).unwrap();
+        let total_len = after_paused + chunk2.len() as u64;
+        tap.wait_timeout(Duration::from_secs(5), |p| p.end >= total_len);
+
+        let mut service = Service::default();
+        let hot = service.load(
+            &tap,
+            &HistoryViewRequest {
+                req: 1,
+                view: 0,
+                skip: 0,
+                count: 10,
+            },
+            &|| false,
+        );
+        assert_eq!(hot.status, HistoryViewStatus::Ready);
+        assert!(!hot.complete);
+
+        let cold = service.load(
+            &tap,
+            &HistoryViewRequest {
+                req: 2,
+                view: hot.view,
+                skip: hot.total,
+                count: 20,
+            },
+            &|| false,
+        );
+        assert_eq!(
+            cold.status,
+            HistoryViewStatus::Ready,
+            "cold history must remain Ready across a segment with Record::Gap"
+        );
+        assert!(!cold.rows.is_empty());
+
+        service.clear();
+        assert!(service.view.is_none());
 
         drop(output);
         session.wait().unwrap();

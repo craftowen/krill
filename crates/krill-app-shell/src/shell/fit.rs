@@ -3,11 +3,38 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use gpui::{Context, Task, canvas, prelude::*};
+use gpui::{Context, Pixels, Size, Task, canvas, prelude::*, px};
 use krill_app_core::layout::PaneId;
 use krill_app_core::terminal::{cell_size, grid};
 
 use super::Shell;
+
+fn clamp_grid(want: (u16, u16)) -> (u16, u16) {
+    (
+        want.0.clamp(1, krill_proto::screen::MAX_COLS),
+        want.1.clamp(1, krill_proto::screen::MAX_LINES),
+    )
+}
+
+/// Converts measured pane bounds and cell metrics into a clamped PTY grid, returning `None`
+/// for minimized/unlaid-out zero, negative, or non-finite bounds/cells so transient zero-size
+/// frames never resize a live PTY to `1×1` or poison `full_tab_grid`.
+pub(super) fn measured_grid(area: Size<Pixels>, cell: Size<Pixels>) -> Option<(u16, u16)> {
+    let (aw, ah) = (f32::from(area.width), f32::from(area.height));
+    let (cw, ch) = (f32::from(cell.width), f32::from(cell.height));
+    if !aw.is_finite()
+        || !ah.is_finite()
+        || !cw.is_finite()
+        || !ch.is_finite()
+        || area.width <= px(0.)
+        || area.height <= px(0.)
+        || cell.width <= px(0.)
+        || cell.height <= px(0.)
+    {
+        return None;
+    }
+    Some(clamp_grid(grid(area, cell)))
+}
 
 #[derive(Default)]
 pub(super) struct Pending {
@@ -40,11 +67,9 @@ impl Shell {
     }
 
     pub(super) fn schedule_fit(&mut self, pane: PaneId, want: (u16, u16), cx: &mut Context<Self>) {
+        let want = clamp_grid(want);
         if self.is_full_tab_pane(pane) && !cx.has_active_drag() {
-            self.fits.full_tab_grid = Some((
-                want.0.clamp(1, krill_proto::screen::MAX_COLS),
-                want.1.clamp(1, krill_proto::screen::MAX_LINES),
-            ));
+            self.fits.full_tab_grid = Some(want);
         }
         let Some(live) = self.live.get_mut(&pane) else {
             return;
@@ -105,7 +130,9 @@ impl Shell {
         let me = cx.weak_entity();
         let probe = canvas(
             move |bounds, window, cx| {
-                let want = grid(bounds.size, cell_size(window, cx));
+                let Some(want) = measured_grid(bounds.size, cell_size(window, cx)) else {
+                    return;
+                };
                 cx.defer(move |cx| {
                     me.update(cx, |t, cx| {
                         t.schedule_fit(pane, want, cx);
@@ -116,5 +143,84 @@ impl Shell {
             |_, (), _, _| {},
         );
         Some(probe.absolute().size_full())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::size;
+
+    #[test]
+    fn measured_grid_ignores_zero_negative_and_non_finite_bounds_and_clamps_max() {
+        let cell = size(px(8.), px(16.));
+        assert_eq!(measured_grid(size(px(0.), px(400.)), cell), None);
+        assert_eq!(measured_grid(size(px(800.), px(0.)), cell), None);
+        assert_eq!(measured_grid(size(px(-10.), px(400.)), cell), None);
+        assert_eq!(measured_grid(size(px(f32::NAN), px(400.)), cell), None);
+        assert_eq!(measured_grid(size(px(800.), px(f32::INFINITY)), cell), None);
+        assert_eq!(
+            measured_grid(size(px(800.), px(400.)), size(px(0.), px(16.))),
+            None
+        );
+        assert_eq!(
+            measured_grid(size(px(800.), px(400.)), size(px(8.), px(f32::NAN))),
+            None
+        );
+        assert_eq!(
+            measured_grid(size(px(640.), px(384.)), cell),
+            Some((80, 24))
+        );
+        assert_eq!(
+            measured_grid(size(px(100_000.), px(100_000.)), cell),
+            Some((
+                krill_proto::screen::MAX_COLS,
+                krill_proto::screen::MAX_LINES
+            ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn schedule_fit_clamps_oversized_grid_and_converges_without_retriggering(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) =
+            super::super::tests::open(cx, super::super::tests::state_path("fit-clamp-converge"));
+        let (ours, _theirs) = krill_proto::os::net::UnixStream::pair().unwrap();
+        let pane = cx.update(|_, cx| view.read(cx).layout.focused().unwrap());
+        let oversized = (
+            krill_proto::screen::MAX_COLS.saturating_add(200),
+            krill_proto::screen::MAX_LINES.saturating_add(100),
+        );
+        let max_grid = (
+            krill_proto::screen::MAX_COLS,
+            krill_proto::screen::MAX_LINES,
+        );
+        cx.update(|_, cx| {
+            view.update(cx, |s, cx| {
+                s.attach_test(pane, krill_proto::SessionId(401), ours, cx);
+                s.schedule_fit(pane, oversized, cx);
+                assert_eq!(s.fits.full_tab_grid, Some(max_grid));
+                assert_eq!(
+                    s.fits.tasks.get(&pane).map(|(g, _)| *g),
+                    Some(max_grid),
+                    "pending fit task must store clamped grid"
+                );
+                // Once Pane::fit applies the clamped size, re-probing with the same unclamped
+                // oversized dimensions must clear/skip scheduling instead of looping forever.
+                s.live
+                    .get_mut(&pane)
+                    .unwrap()
+                    .pane
+                    .fit(oversized.0, oversized.1);
+                assert_eq!(s.live[&pane].pane.grid(), Some(max_grid));
+                s.schedule_fit(pane, oversized, cx);
+                assert!(
+                    !s.fits.tasks.contains_key(&pane),
+                    "matching clamped grid must clear pending task and not loop"
+                );
+            });
+        });
     }
 }

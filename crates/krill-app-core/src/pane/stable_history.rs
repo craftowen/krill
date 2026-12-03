@@ -74,9 +74,11 @@ impl Cache {
                     .all(|i| self.rows.contains_key(&i)))
     }
     pub(super) fn can_compose_at(&self, wanted: usize) -> bool {
+        self.can_compose_with(wanted, self.lines)
+    }
+    pub(super) fn can_compose_with(&self, wanted: usize, lines: usize) -> bool {
         let wanted = self.complete.map_or(wanted, |total| wanted.min(total));
-        self.lines > 0
-            && (wanted.saturating_sub(self.lines)..wanted).all(|i| self.rows.contains_key(&i))
+        lines > 0 && (wanted.saturating_sub(lines)..wanted).all(|i| self.rows.contains_key(&i))
     }
     pub(super) fn row(&self, index: usize) -> Option<&Vec<Cell>> {
         self.rows.get(&index)
@@ -84,6 +86,36 @@ impl Cache {
     pub(super) fn expire(&mut self) {
         self.stop(HistoryViewStatus::Invalidated);
         self.pending = None;
+    }
+    /// Freeze the cache when its session closes so no more fetches run, without emitting an error notice.
+    pub(super) fn close(&mut self) {
+        self.stopped = true;
+        self.pending = None;
+    }
+    pub(super) fn reset_shown(&mut self) {
+        self.wanted = 0;
+        self.shown = 0;
+    }
+    /// Clamp a stopped cache to the closest composable offset <= `self.shown` when
+    /// the viewport grows taller than the cached slice, falling back to `0` so the
+    /// pane never freezes at stale dimensions (`TERM-UI-11`).
+    pub(super) fn fit_stopped_lines(&mut self, lines: usize) {
+        self.lines = lines;
+        if self.can_compose(lines) {
+            return;
+        }
+        let mut best = 0;
+        if lines > 0 {
+            for (&row, _) in self.rows.range(..self.shown).rev() {
+                let candidate = row.saturating_add(1);
+                if self.can_compose_with(candidate, lines) {
+                    best = candidate;
+                    break;
+                }
+            }
+        }
+        self.shown = best;
+        self.wanted = best;
     }
     fn stop(&mut self, status: HistoryViewStatus) {
         use crate::i18n::catalog::link as text;

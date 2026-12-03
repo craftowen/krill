@@ -82,3 +82,28 @@ fn fds_stay_with_their_frames() {
         assert_eq!(want[usize::try_from(id).unwrap()], i, "session {id}");
     }
 }
+
+#[test]
+fn truncated_frame_fails_with_unexpected_eof() {
+    let (a, b) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::empty(),
+        None,
+    )
+    .unwrap();
+    let frame = FromHolder::Hello {
+        version: krill_proto::holder::VERSION,
+        holder_pid: 1,
+        inbox: false,
+    }
+    .encode()
+    .unwrap();
+    let prefix = frame.get(..frame.len() - 1).unwrap();
+    rustix::io::write(&a, prefix).unwrap();
+    drop(a);
+
+    let mut rx = Link::new(b);
+    let err = rx.recv().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}

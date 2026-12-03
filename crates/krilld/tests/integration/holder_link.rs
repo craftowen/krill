@@ -113,3 +113,61 @@ fn exited_handler_panic_does_not_stop_worker() {
     drop(peer);
     reading.join().unwrap();
 }
+
+#[test]
+fn upgrade_holder_hello_updates_protocol_version() {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let mut peer = Link::new(OwnedFd::from(theirs));
+    for m in [
+        FromHolder::Hello {
+            version: 2,
+            holder_pid: 100,
+            inbox: false,
+        },
+        FromHolder::Ready,
+    ] {
+        peer.send(&m.encode().unwrap(), &[]).unwrap();
+    }
+    let (holder, link, _, _) = Holder::connect(OwnedFd::from(ours)).unwrap();
+    assert_eq!(holder.version(), 2);
+    let holder = Arc::new(holder);
+    let reader = Arc::clone(&holder);
+    let reading = thread::spawn(move || {
+        reader.run(link, |_, _| {});
+    });
+
+    let upgrading = Arc::clone(&holder);
+    let (finished, result) = mpsc::channel();
+    let upgrade = thread::spawn(move || {
+        let answer = upgrading.upgrade_holder(b"/new-holder".to_vec()).unwrap();
+        finished.send(answer.0).unwrap();
+    });
+
+    let packet = peer.recv().unwrap().unwrap();
+    let ToHolder::UpgradeHolder { req, .. } = ToHolder::decode(packet.frame()).unwrap() else {
+        panic!("expected UpgradeHolder");
+    };
+    peer.send(
+        &FromHolder::Hello {
+            version: VERSION,
+            holder_pid: 200,
+            inbox: false,
+        }
+        .encode()
+        .unwrap(),
+        &[],
+    )
+    .unwrap();
+    peer.send(&FromHolder::Done { req }.encode().unwrap(), &[])
+        .unwrap();
+
+    assert_eq!(
+        result.recv_timeout(Duration::from_secs(2)).unwrap(),
+        FromHolder::Done { req }
+    );
+    assert_eq!(holder.version(), VERSION);
+
+    drop(peer);
+    upgrade.join().unwrap();
+    reading.join().unwrap();
+}

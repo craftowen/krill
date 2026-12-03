@@ -8,7 +8,7 @@
 use super::SshOptions;
 use krill_proto::os::net::{UnixListener, UnixStream};
 use std::ffi::OsStr;
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub(crate) mod stdio;
-use stdio::{ChildGuard, Pipe, Process};
+use stdio::{Cancel, ChildGuard, Pipe, Process};
 
 const READY: &[u8] = b"__KRILL_SSH_READY__";
 const POLL: Duration = Duration::from_millis(50);
@@ -66,12 +66,7 @@ impl Tunnel {
         listener: UnixListener,
     ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
-        let mut args = opts.common_args(10);
-        args.extend([
-            "-T".to_owned(),
-            opts.destination.clone(),
-            "printf __KRILL_SSH_READY__; cat >/dev/null".to_owned(),
-        ]);
+        let args = keepalive_args(opts);
         let Process {
             child,
             stdin,
@@ -212,11 +207,40 @@ fn accept(
     }
 }
 
+fn keepalive_args(opts: &SshOptions) -> Vec<String> {
+    let mut args = opts.common_args(10);
+    args.extend([
+        "-o".to_owned(),
+        "ControlMaster=no".to_owned(),
+        "-o".to_owned(),
+        "ControlPath=none".to_owned(),
+        "-T".to_owned(),
+        opts.destination.clone(),
+        "printf __KRILL_SSH_READY__; cat >/dev/null".to_owned(),
+    ]);
+    args
+}
+
+fn bridge_args(opts: &SshOptions, remote: &Path) -> Vec<String> {
+    let mut args = opts.common_args(10);
+    args.extend([
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+        "-T".into(),
+        "-W".into(),
+        remote.to_string_lossy().into_owned(),
+        opts.destination.clone(),
+    ]);
+    args
+}
+
 fn prepare_accepted_socket(socket: &UnixStream) -> io::Result<UnixStream> {
     // Winsock2 accept() inherits FIONBIO from the non-blocking listener.
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(READ_POLL))?;
-    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(READ_POLL))?;
     socket.try_clone()
 }
 
@@ -228,50 +252,140 @@ fn bridge(
     stopped: &AtomicBool,
 ) -> io::Result<()> {
     let mut back = prepare_accepted_socket(&socket)?;
-    let mut args = opts.common_args(10);
-    args.extend([
-        "-T".into(),
-        "-W".into(),
-        remote.to_string_lossy().into_owned(),
-        opts.destination.clone(),
-    ]);
+    let socket_cancel = socket.try_clone()?;
+    let args = bridge_args(opts, remote);
     let Process {
         mut child,
         mut stdin,
         mut stdout,
         mut stderr,
     } = stdio::spawn(program, &args)?;
+    let cancel_io = Cancel::default();
     let finished = AtomicBool::new(false);
+    let child_exited = AtomicBool::new(false);
     thread::scope(|scope| {
-        let from_local = scope.spawn(|| {
+        let cancel_local = cancel_io.clone();
+        let cancel_remote = cancel_io.clone();
+        let cancel_stderr = cancel_io.clone();
+        let finished_ref = &finished;
+        let child_exited_ref = &child_exited;
+        let from_local = scope.spawn(move || {
             let mut buffer = vec![0; 64 * 1024];
-            while !finished.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) {
-                match socket.read(&mut buffer) {
+            'pump: while !finished_ref.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) {
+                let n = match socket.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(n) => {
-                        if std::io::Write::write_all(&mut stdin, &buffer[..n]).is_err() {
-                            break;
-                        }
-                    }
+                    Ok(n) => n,
                     Err(e)
                         if matches!(
                             e.kind(),
                             io::ErrorKind::TimedOut
                                 | io::ErrorKind::WouldBlock
                                 | io::ErrorKind::Interrupted
-                        ) => {}
+                        ) =>
+                    {
+                        if child_exited_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    }
                     Err(_) => break,
+                };
+                let mut offset = 0;
+                while offset < n {
+                    if finished_ref.load(Ordering::Acquire)
+                        || stopped.load(Ordering::Acquire)
+                        || child_exited_ref.load(Ordering::Acquire)
+                    {
+                        break 'pump;
+                    }
+                    match stdin.write_cancellable(
+                        buffer.get(offset..n).unwrap_or_default(),
+                        READ_POLL,
+                        &cancel_local,
+                    ) {
+                        Ok(0) => break 'pump,
+                        Ok(written) => offset += written,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::TimedOut
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => break 'pump,
+                    }
                 }
             }
             drop(stdin);
         });
-        let from_remote = scope.spawn(|| {
-            io::copy(&mut stdout, &mut back).ok();
+        let from_remote = scope.spawn(move || {
+            let mut buffer = vec![0; 64 * 1024];
+            'pump: while !stopped.load(Ordering::Acquire) {
+                let n = match stdout.read_cancellable(&mut buffer, READ_POLL, &cancel_remote) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        if stopped.load(Ordering::Acquire)
+                            || child_exited_ref.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut offset = 0;
+                while offset < n {
+                    if stopped.load(Ordering::Acquire) {
+                        break 'pump;
+                    }
+                    match back.write(buffer.get(offset..n).unwrap_or_default()) {
+                        Ok(0) => break 'pump,
+                        Ok(written) => offset += written,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::TimedOut
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => break 'pump,
+                    }
+                }
+            }
             back.shutdown(Shutdown::Write).ok();
-            finished.store(true, Ordering::Release);
+            finished_ref.store(true, Ordering::Release);
         });
-        let errors = scope.spawn(|| {
-            io::copy(&mut stderr, &mut io::sink()).ok();
+        let errors = scope.spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            while !stopped.load(Ordering::Acquire) {
+                match stderr.read_cancellable(&mut chunk, READ_POLL, &cancel_stderr) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        if stopped.load(Ordering::Acquire)
+                            || child_exited_ref.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         });
         while !stopped.load(Ordering::Acquire) && !finished.load(Ordering::Acquire) {
             if !matches!(child.0.try_wait(), Ok(None)) {
@@ -280,7 +394,22 @@ fn bridge(
             thread::sleep(POLL);
         }
         child.stop();
+        child_exited.store(true, Ordering::Release);
+        if stopped.load(Ordering::Acquire) {
+            cancel_io.trigger();
+            socket_cancel.shutdown(Shutdown::Both).ok();
+        }
+        while !from_remote.is_finished() {
+            if stopped.load(Ordering::Acquire) {
+                cancel_io.trigger();
+                socket_cancel.shutdown(Shutdown::Both).ok();
+                break;
+            }
+            thread::sleep(POLL);
+        }
         finished.store(true, Ordering::Release);
+        cancel_io.trigger();
+        socket_cancel.shutdown(Shutdown::Both).ok();
         from_local.join().ok();
         from_remote.join().ok();
         errors.join().ok();
@@ -293,7 +422,26 @@ mod tests {
     use super::*;
     use krill_proto::screen::Msg as _;
     use krill_proto::{daemon, ipc, screen};
-    use std::io::Write as _;
+
+    #[test]
+    fn keepalive_and_bridge_args_disable_control_master() {
+        let mut opts = SshOptions::new("owen@mac-studio.local");
+        opts.port = Some(2222);
+        for args in [
+            keepalive_args(&opts),
+            bridge_args(&opts, Path::new("/tmp/krilld.sock")),
+        ] {
+            let pairs: Vec<_> = args.windows(2).collect();
+            assert!(
+                pairs.contains(&["-o".to_owned(), "ControlMaster=no".to_owned()].as_slice()),
+                "missing ControlMaster=no in {args:?}"
+            );
+            assert!(
+                pairs.contains(&["-o".to_owned(), "ControlPath=none".to_owned()].as_slice()),
+                "missing ControlPath=none in {args:?}"
+            );
+        }
+    }
 
     #[test]
     fn missing_ssh_removes_only_new_forward_socket() {

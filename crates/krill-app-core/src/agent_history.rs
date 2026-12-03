@@ -233,6 +233,13 @@ pub fn daemon_call_for(target: Option<HostTarget>) -> Call {
     daemon_call_with_timeouts(target, Duration::from_secs(10), Duration::from_secs(2))
 }
 
+fn is_retryable_request(req: &Request) -> bool {
+    !matches!(
+        req,
+        Request::AgentHistory(Action::Resume(_) | Action::ResumeVault(_))
+    )
+}
+
 fn daemon_call_with_timeouts(
     target: Option<HostTarget>,
     read_timeout: Duration,
@@ -281,12 +288,13 @@ fn daemon_call_with_timeouts(
                 }
                 Err(err) => {
                     drop(conn);
-                    let retryable = should_reconnect_ipc(&err)
-                        || (from_pool
-                            && matches!(
-                                err.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ));
+                    let retryable = is_retryable_request(req)
+                        && (should_reconnect_ipc(&err)
+                            || (from_pool
+                                && matches!(
+                                    err.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                )));
                     if attempt == 0 && retryable {
                         if !from_pool {
                             resolved.record_outcome_for_epoch(epoch, false, Some(&err));
@@ -1593,6 +1601,122 @@ mod reconnect_tests {
         stop.store(true, Ordering::Relaxed);
         // Wake accept loop if needed
         krill_proto::os::net::UnixStream::connect(target.socket()).ok();
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_call_does_not_retry_non_idempotent_resume_after_pooled_timeout() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let dir = PathBuf::from(format!(
+            "/tmp/kr-rnr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("d.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let resume_count = Arc::new(AtomicUsize::new(0));
+        let resume_count_bg = Arc::clone(&resume_count);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let features = FEAT_CONTROL | FEAT_AGENT_HISTORY | FEAT_AI_VAULT;
+
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while done_rx.try_recv().is_err() {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let resume_count_w = Arc::clone(&resume_count_bg);
+                workers.push(std::thread::spawn(move || {
+                    stream.set_nonblocking(false).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                    if handshake(&mut stream, features).is_err() {
+                        return;
+                    }
+                    while let Ok(Some((rk, rb))) = ipc::read_frame(&mut stream) {
+                        let Ok(req) = Request::decode(rk, &rb) else {
+                            break;
+                        };
+                        match req {
+                            Request::AgentHistory(Action::Scan) => {
+                                let rep = Reply::AgentHistory(Response::Scanned(
+                                    krill_proto::agent_history::Snapshot {
+                                        entries: Vec::new(),
+                                        skipped: false,
+                                        truncated: false,
+                                    },
+                                ));
+                                if stream.write_all(&rep.encode().unwrap()).is_err() {
+                                    break;
+                                }
+                            }
+                            Request::AgentHistory(Action::Resume(_) | Action::ResumeVault(_)) => {
+                                resume_count_w.fetch_add(1, Ordering::SeqCst);
+                                // Sleep past client read timeout to simulate slow session hydration.
+                                std::thread::sleep(Duration::from_millis(250));
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }));
+            }
+            for w in workers {
+                w.join().ok();
+            }
+        });
+
+        let target = HostTarget::remote("resume-no-retry-host", socket);
+        let call = daemon_call_with_timeouts(
+            Some(target.clone()),
+            Duration::from_millis(60),
+            Duration::from_secs(1),
+        );
+
+        // Warm PoolChannel::History with an idempotent Scan so Resume runs with from_pool == true.
+        let scan = call(&Request::AgentHistory(Action::Scan)).unwrap();
+        assert!(matches!(scan, Reply::AgentHistory(Response::Scanned(_))));
+
+        let entry = Entry {
+            agent: krill_proto::agent_history::Agent::Claude,
+            id: "sess-1".into(),
+            cwd: "/tmp".into(),
+            modified: 0,
+        };
+        let err = call(&Request::AgentHistory(Action::Resume(entry.clone()))).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "expected timeout error, got: {err:?}"
+        );
+        assert_eq!(
+            resume_count.load(Ordering::SeqCst),
+            1,
+            "non-idempotent Resume must not be retried after a pooled read timeout"
+        );
+        assert!(!is_retryable_request(&Request::AgentHistory(
+            Action::ResumeVault(VaultTarget::from(&entry))
+        )));
+
+        invalidate_host_connections(target.host());
+        done_tx.send(()).ok();
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
