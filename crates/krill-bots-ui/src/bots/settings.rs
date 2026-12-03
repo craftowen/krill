@@ -88,6 +88,7 @@ pub(super) struct SettingsState {
     pub(super) extras_queue:
         std::collections::VecDeque<(crate::hosts::HostId, BotId, super::settings_root::Extras)>,
     pub(super) extras_task: Option<gpui::Task<()>>,
+    pub(super) extras_task_is_write: bool,
     /// Inline bot rename input inside Settings root top card (`BotNameInlineEdit`).
     pub(super) inline_name_editing: bool,
     pub(super) inline_name_bot_id: Option<BotId>,
@@ -772,12 +773,23 @@ impl View {
         self.settings.saving = true;
         self.error = None;
         self.notice = None;
+        let up_bot = bot_id_check.clone();
         self.settings_save_task = Some(cx.spawn(async move |this, cx| {
-            let res = cx
+            let (res, upcoming) = cx
                 .background_executor()
-                .spawn(
-                    async move { call_checked(&rpc, &BotRpcRequest::UpdateBot(Box::new(params))) },
-                )
+                .spawn(async move {
+                    let res = call_checked(&rpc, &BotRpcRequest::UpdateBot(Box::new(params)));
+                    let upcoming = if matches!(res, Ok(BotRpcResponse::Bot(_))) {
+                        match call_checked(&rpc, &BotRpcRequest::GetBotUpcoming { bot_id: up_bot })
+                        {
+                            Ok(BotRpcResponse::Upcoming(up)) => Some(up),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (res, upcoming)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if this.host != req_host {
@@ -810,6 +822,14 @@ impl View {
                                 );
                             }
                             this.notice = Some(SharedString::from(text::SAVED.get()));
+                        }
+                        if let Some(up) = upcoming {
+                            this.items
+                                .upcoming_cache
+                                .insert(bot_id_check.clone(), up.clone());
+                            if same_bot {
+                                this.items.upcoming = Some(up);
+                            }
                         }
                         this.upsert_bot_config(*updated);
                     }

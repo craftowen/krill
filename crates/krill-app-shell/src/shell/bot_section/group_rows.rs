@@ -739,6 +739,8 @@ impl Shell {
                 self.bot_ui.group_dialog = None;
                 self.bot_ui.group_dialog_host = None;
                 let Some(rpc) = self.bot_rpc_on(&dialog_host) else {
+                    self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+                    cx.notify();
                     return;
                 };
                 let name = name.clone();
@@ -796,6 +798,8 @@ impl Shell {
                 self.bot_ui.group_dialog = None;
                 self.bot_ui.group_dialog_host = None;
                 let Some(rpc) = self.bot_rpc_on(&dialog_host) else {
+                    self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+                    cx.notify();
                     return;
                 };
                 let group_id = group_id.clone();
@@ -816,7 +820,7 @@ impl Shell {
                                     bot_ids: Some(bot_ids),
                                 },
                             )?;
-                            if reset_aud {
+                            let audience_err = if reset_aud {
                                 call_checked(
                                     &rpc,
                                     &BotRpcRequest::SetGroupReplyAudience {
@@ -824,21 +828,24 @@ impl Shell {
                                         audience: BotGroupReplyAudience::Mentions,
                                     },
                                 )
-                                .ok();
-                            }
-                            Ok::<_, String>(updated)
+                                .err()
+                            } else {
+                                None
+                            };
+                            Ok::<_, String>((updated, audience_err))
                         })
                         .await;
                     this.update(cx, |this, cx| {
                         match res {
-                            Ok(BotRpcResponse::Group(updated)) => {
+                            Ok((BotRpcResponse::Group(updated), audience_err)) => {
+                                let reset_ok = reset_aud && audience_err.is_none();
                                 if let Some(s) = this
                                     .sidebar_groups
                                     .iter_mut()
                                     .find(|s| s.host == dialog_host && s.group.id == updated.id)
                                 {
                                     s.group = updated.clone();
-                                    if reset_aud {
+                                    if reset_ok {
                                         s.reply_audience = BotGroupReplyAudience::Mentions;
                                     }
                                 }
@@ -847,14 +854,20 @@ impl Shell {
                                         entry.groups.iter_mut().find(|s| s.group.id == updated.id)
                                 {
                                     s.group = updated;
-                                    if reset_aud {
+                                    if reset_ok {
                                         s.reply_audience = BotGroupReplyAudience::Mentions;
                                     }
+                                }
+                                if let Some(err) = audience_err {
+                                    this.notice = Some(err);
                                 }
                                 this.invalidate_group_room(&dialog_host, &group_id);
                                 this.refresh_bots_for_host(&dialog_host, true, cx);
                             }
-                            Ok(_) => {}
+                            Ok((_, _)) => {
+                                this.notice =
+                                    Some(text::ERR_UNEXPECTED_DAEMON_RESPONSE.get().to_owned());
+                            }
                             Err(err) => this.notice = Some(err),
                         }
                         cx.notify();
@@ -914,7 +927,11 @@ impl Shell {
                 _ => {}
             },
         );
-        input.update(cx, |s, cx| s.focus(window, cx));
+        input.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        self.bot_ui.renaming = None;
         self.bot_ui.renaming_chat = None;
         self.bot_ui.renaming_group = Some((host.clone(), gid, input, sub));
         cx.notify();
@@ -933,6 +950,8 @@ impl Shell {
             return;
         }
         let Some(rpc) = self.bot_rpc_on(host) else {
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let host_owned = host.clone();
@@ -1018,6 +1037,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(rpc) = self.bot_rpc_on(host) else {
+            self.bot_ui.delete_group = None;
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let host_owned = host.clone();

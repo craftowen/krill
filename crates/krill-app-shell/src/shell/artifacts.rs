@@ -302,6 +302,11 @@ impl Shell {
             },
         )
         .detach();
+        cx.subscribe(view, |this, _, ev: &krill_bots_ui::bots::BotDeleted, cx| {
+            this.cleanup_deleted_bot_on(&ev.host, &ev.bot_id, cx);
+            this.refresh_bots_for_host(&ev.host, true, cx);
+        })
+        .detach();
         cx.subscribe(
             view,
             |this, _, ev: &krill_bots_ui::bots::OpenBotHome, cx| {
@@ -891,14 +896,20 @@ impl Shell {
         let target_changed = state.target != target_opt;
         let epoch_changed = state.transport_epoch != transport_epoch;
         if target_changed {
+            let had_target = state.target.is_some();
             state.target.clone_from(&target_opt);
             state.transport_epoch = transport_epoch;
             state.unsupported = None;
-            state.consecutive_failures = 0;
-            state.next_retry_at = None;
-            state.retry_task = None;
-            state.in_flight = false;
-            state.dirty = false;
+            // Only reset failure backoff when transitioning from disconnected/no-target or after
+            // a clean state; rotating a live remote connector during an active error streak must
+            // preserve exponential backoff so failed RPCs don't spin at the 2s base delay.
+            if !had_target || state.last_error.is_none() {
+                state.consecutive_failures = 0;
+                state.next_retry_at = None;
+                state.retry_task = None;
+                state.in_flight = false;
+                state.dirty = false;
+            }
             krill_bots_ui::bots::invalidate_host_connections(host);
             krill_app_core::agent_history::invalidate_host_connections(host);
         } else if epoch_changed {

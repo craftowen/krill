@@ -236,6 +236,8 @@ impl BotGroupMembersDialog {
                 cx.notify();
             }
         });
+        let obs_name = cx.observe(&name_input, |_, _, cx| cx.notify());
+        let obs_filter = cx.observe(&filter_input, |_, _, cx| cx.notify());
         name_input.update(cx, |s, cx| s.focus(window, cx));
         Self {
             mode,
@@ -250,7 +252,7 @@ impl BotGroupMembersDialog {
             filter_input,
             filter_value: String::new(),
             filter_sync_clear: false,
-            _subs: vec![sub_name, sub_filter],
+            _subs: vec![sub_name, sub_filter, obs_name, obs_filter],
             focus: cx.focus_handle(),
         }
     }
@@ -334,8 +336,17 @@ impl BotGroupMembersDialog {
         suggested_group_name(&names)
     }
 
-    fn effective_name(&self) -> Option<String> {
-        let trimmed = self.name_value.trim();
+    fn live_name(&self, cx: &gpui::App) -> String {
+        self.name_input.read(cx).value().to_string()
+    }
+
+    fn live_filter(&self, cx: &gpui::App) -> String {
+        self.filter_input.read(cx).value().to_string()
+    }
+
+    fn effective_name(&self, cx: &gpui::App) -> Option<String> {
+        let live = self.live_name(cx);
+        let trimmed = live.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
         }
@@ -352,7 +363,7 @@ impl BotGroupMembersDialog {
     }
 
     pub fn apply_suggested_name(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.name_value.trim().is_empty() {
+        if !self.live_name(cx).trim().is_empty() {
             return false;
         }
         let Some(sug) = self.suggested_name() else {
@@ -380,8 +391,8 @@ impl BotGroupMembersDialog {
         self.bots.iter().find(|b| &b.id == bot_id)
     }
 
-    fn can_submit(&self) -> bool {
-        self.picked.len() >= min_members(self.is_create()) && self.effective_name().is_some()
+    fn can_submit(&self, cx: &gpui::App) -> bool {
+        self.picked.len() >= min_members(self.is_create()) && self.effective_name(cx).is_some()
     }
 
     fn input_is_composing(&self, window: &mut Window, cx: &mut gpui::App) -> bool {
@@ -389,11 +400,19 @@ impl BotGroupMembersDialog {
             || crate::jump::entity_input_is_composing(&self.filter_input, window, cx)
     }
 
+    pub fn submit_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.name_input.update(cx, |s, cx| {
+            gpui::EntityInputHandler::unmark_text(s, window, cx);
+        });
+        self.submit(cx);
+    }
+
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        if !self.can_submit() {
+        self.name_value = self.live_name(cx);
+        if !self.can_submit(cx) {
             return;
         }
-        let Some(name) = self.effective_name() else {
+        let Some(name) = self.effective_name(cx) else {
             return;
         };
         let bot_ids = self.picked.clone();
@@ -462,19 +481,20 @@ impl Render for BotGroupMembersDialog {
         });
         let cluster =
             group_faces::render_group_faces(&picked_members, HERO_CLUSTER_SIZE, p.popover, p);
-        let suggestion = self
-            .name_value
+        let live_name = self.live_name(cx);
+        let live_filter = self.live_filter(cx);
+        let suggestion = live_name
             .trim()
             .is_empty()
             .then(|| self.suggested_name())
             .flatten();
         let active_filter = if self.bots.len() > FILTER_MIN_BOTS {
-            self.filter_value.as_str()
+            live_filter.as_str()
         } else {
             ""
         };
         let roster = filtered_roster(&self.bots, initial_members, active_filter);
-        let can_submit = self.can_submit();
+        let can_submit = self.can_submit(cx);
         let picked_count_label =
             text::GRP_PICKED_COUNT.format(&[("n", &self.picked.len().to_string())]);
         let need_more_label = (self.picked.len() < min_req).then(|| {
@@ -485,7 +505,7 @@ impl Render for BotGroupMembersDialog {
             }
         });
         let single_name_hint =
-            (!is_create && self.picked.len() == 1 && self.name_value.trim().is_empty())
+            (!is_create && self.picked.len() == 1 && live_name.trim().is_empty())
                 .then(|| text::GRP_SINGLE_NAME_REQUIRED.get());
         let removal_warn = self
             .removing_default_reply_bot()
@@ -745,7 +765,9 @@ impl Render for BotGroupMembersDialog {
                             .small()
                             .disabled(!can_submit)
                             .label(submit_label)
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.submit_in(window, cx)),
+                            ),
                     ),
             );
         card = card.child(footer);
@@ -1048,5 +1070,85 @@ mod tests {
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("group-member-pick-beta-0").is_some());
         assert!(vcx.debug_bounds("group-member-pick-beta-1").is_some());
+    }
+
+    #[gpui::test]
+    fn bui_4_korean_ime_preedit_updates_can_submit_and_commits_on_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_a = krill_proto::bots::BotConfig::new(
+            BotId::new("alice").unwrap(),
+            "Alice",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let bots = super::super::rpc::sidebar_snapshot(&[bot_a], &[], &[], &[]).bots;
+        let alice = bots[0].clone();
+        let group = BotGroupChat {
+            id: "grp-ime".into(),
+            name: String::new(),
+            bot_ids: vec![alice.id.clone()],
+            description: String::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let (dialog, vcx) = cx.add_window_view(|window, cx| {
+            BotGroupMembersDialog::manage_members(
+                group,
+                BotGroupReplyAudience::Mentions,
+                vec![alice],
+                HashMap::new(),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        // Single-member edit with empty name cannot submit yet.
+        vcx.read_entity(&dialog, |d, cx| {
+            assert!(!d.can_submit(cx));
+        });
+
+        let saved_name: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let saved_c = saved_name.clone();
+        vcx.update(|window, cx| {
+            cx.subscribe(&dialog, move |_, ev: &Event, _| {
+                if let Event::Save { name, .. } = ev {
+                    *saved_c.lock().unwrap() = Some(name.clone());
+                }
+            })
+            .detach();
+            // Simulate Korean IME preedit ("한") without emitting InputEvent::Change.
+            let name_input = dialog.read(cx).name_input.clone();
+            name_input.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "한", None, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.read_entity(&dialog, |d, cx| {
+            assert!(
+                d.can_submit(cx),
+                "Korean IME preedit must enable Save button immediately (BUI-4)"
+            );
+        });
+
+        vcx.update(|window, cx| {
+            dialog.update(cx, |d, cx| d.submit_in(window, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *saved_name.lock().unwrap(),
+            Some("한".to_owned()),
+            "submit_in must commit Korean IME preedit and emit Save with the composed name (BUI-4)"
+        );
     }
 }

@@ -284,6 +284,7 @@ impl View {
     ) -> Option<gpui::Div> {
         let broken = self.connectors.bot_statuses.iter().find(|s| {
             s.bot_id == bot.id
+                && s.enabled
                 && (s.error_category == Some(BotErrorCategory::SignedOut)
                     || s.state == ConnectorHealthState::Error)
         })?;

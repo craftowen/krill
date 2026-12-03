@@ -476,20 +476,26 @@ impl Shell {
             self.ensure_bot_chat_search(window, cx);
         }
         let host = bot.host.clone();
-        self.bot_ui
-            .panel
-            .deleted_chats
-            .retain(|(h, sid)| h != &host || bot.sessions.iter().any(|s| s.session_id == *sid));
+        self.bot_ui.panel.deleted_chats.retain(|(h, sid)| {
+            h != &host
+                || self
+                    .sidebar_bots
+                    .iter()
+                    .any(|b| b.host == host && b.sessions.iter().any(|s| s.session_id == *sid))
+        });
         let switched_bot = self
             .bot_ui
             .panel
             .shown
             .as_ref()
             .is_some_and(|(h, id, _)| h != &host || id != &bot.id);
-        if switched_bot && !self.bot_ui.panel.chat_query.is_empty() {
-            self.bot_ui.panel.chat_query.clear();
-            if let Some((input, _)) = &self.bot_ui.panel.chat_search {
-                input.update(cx, |s, cx| s.set_value("", window, cx));
+        if switched_bot {
+            self.bot_ui.panel.older_chats_limit = 0;
+            if !self.bot_ui.panel.chat_query.is_empty() {
+                self.bot_ui.panel.chat_query.clear();
+                if let Some((input, _)) = &self.bot_ui.panel.chat_search {
+                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                }
             }
         }
         let detail = match (tab, self.bot_ui.panel.settings) {
@@ -1330,10 +1336,14 @@ impl Shell {
             }
         };
         let menu2 = menu.clone();
-        let (live_text, live_strong) = match state {
-            _ if s.working => (Some(text::BP_REPLYING.get()), false),
-            Some(AgentState::Waiting | AgentState::Blocked) => (Some(text::BP_WAITING.get()), true),
-            _ => (None, false),
+        let is_waiting = matches!(state, Some(AgentState::Waiting | AgentState::Blocked));
+        let is_working = !is_waiting && (s.working || state == Some(AgentState::Working));
+        let (live_text, live_strong) = if is_waiting {
+            (Some(text::BP_WAITING.get()), true)
+        } else if is_working {
+            (Some(text::BP_REPLYING.get()), false)
+        } else {
+            (None, false)
         };
         let is_new = !home && now.saturating_sub(s.created_at_ms / 1000) < 600;
         let preview: SharedString = if home {
@@ -1342,19 +1352,17 @@ impl Shell {
             s.link_id.clone().unwrap_or_default().into()
         };
         let age = ui::format_short_time_ago_secs(s.created_at_ms / 1000, now);
-        let status_dot: Option<AnyElement> = if s.working {
-            Some(
-                ui::status::status_glyph(AgentState::Working, false, ui::status::Size::Sm, cx)
-                    .into_any_element(),
-            )
-        } else if matches!(state, Some(AgentState::Waiting | AgentState::Blocked))
-            || waiting_workers > 0
-        {
+        let status_dot: Option<AnyElement> = if is_waiting || waiting_workers > 0 {
             Some(
                 div()
                     .size(px(7.))
                     .rounded_full()
                     .bg(p.agent_question)
+                    .into_any_element(),
+            )
+        } else if is_working {
+            Some(
+                ui::status::status_glyph(AgentState::Working, false, ui::status::Size::Sm, cx)
                     .into_any_element(),
             )
         } else if s.live && !home {
@@ -1680,6 +1688,7 @@ impl Shell {
     #[expect(clippy::too_many_arguments, reason = "worker row render inputs")]
     fn render_bot_chat_worker(
         &self,
+        id_prefix: &str,
         host: &HostId,
         worker: krill_proto::SessionId,
         fallback_name: Option<String>,
@@ -1726,7 +1735,7 @@ impl Shell {
         } else {
             ui::status::status_glyph(state, false, ui::status::Size::Sm, cx).into_any_element()
         };
-        let id = SharedString::from(format!("bot-chat-worker-{}", worker.0));
+        let id = SharedString::from(format!("{id_prefix}-{}", worker.0));
         div()
             .id(id.clone())
             .debug_selector(move || id.to_string())
@@ -1851,6 +1860,8 @@ impl Shell {
             .flex_col();
         let mut shown = 0;
         let mut matched_workers: Vec<(krill_proto::SessionId, u64, Option<String>)> = Vec::new();
+        let mut rendered_workers: std::collections::HashSet<krill_proto::SessionId> =
+            std::collections::HashSet::new();
         let visible_sessions: Vec<&BotSessionSummary> = bot
             .sessions
             .iter()
@@ -2047,8 +2058,17 @@ impl Shell {
                 let total_workers = mine.len();
                 let mut tree = div().mb_1().ml_6().flex().flex_col();
                 for (worker, at, name) in mine.into_iter().take(wcap) {
-                    tree = tree
-                        .child(self.render_bot_chat_worker(&host, worker, name, at, now, p, cx));
+                    rendered_workers.insert(worker);
+                    tree = tree.child(self.render_bot_chat_worker(
+                        "bot-chat-worker",
+                        &host,
+                        worker,
+                        name,
+                        at,
+                        now,
+                        p,
+                        cx,
+                    ));
                 }
                 if total_workers > wcap {
                     let rem = total_workers - wcap;
@@ -2141,6 +2161,9 @@ impl Shell {
                     })),
             );
         }
+        if !q.is_empty() {
+            matched_workers.retain(|(w, ..)| !rendered_workers.contains(w));
+        }
         if !q.is_empty() && !matched_workers.is_empty() {
             shown += matched_workers.len();
             list = list.child(
@@ -2154,7 +2177,16 @@ impl Shell {
                     .child(hm::CHAT_WORKERS_HEADING.get()),
             );
             for (worker, at, name) in matched_workers {
-                list = list.child(self.render_bot_chat_worker(&host, worker, name, at, now, p, cx));
+                list = list.child(self.render_bot_chat_worker(
+                    "bot-chat-search-worker",
+                    &host,
+                    worker,
+                    name,
+                    at,
+                    now,
+                    p,
+                    cx,
+                ));
             }
         }
         if shown == 0 {

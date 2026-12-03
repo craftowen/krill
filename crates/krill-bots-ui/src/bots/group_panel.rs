@@ -142,6 +142,7 @@ pub(super) struct GroupPanelState {
     pub group_id: String,
     pub member_ids: Vec<BotId>,
     pub thread_ids: Vec<String>,
+    pub thread_titles: HashMap<String, String>,
     pub filter: GroupItemsFilter,
     pub all_items: Vec<BotItem>,
     pub closed_loaded_key: Option<(String, Vec<BotId>)>,
@@ -260,7 +261,16 @@ impl View {
         for bid in &self.group_panel.member_ids {
             let count = all
                 .iter()
-                .filter(|i| &i.owner_bot_id == bid && i.status.is_open())
+                .filter(|i| {
+                    &i.owner_bot_id == bid
+                        && i.status.is_open()
+                        && item_matches_group_scope(
+                            i,
+                            &self.group_panel.group_id,
+                            &self.group_panel.thread_ids,
+                            &self.group_panel.filter.chat_scope,
+                        )
+                })
                 .count();
             by_bot.push((bid.clone(), count));
         }
@@ -333,6 +343,10 @@ impl View {
             && self.group_panel.thread_ids == thread_ids
     }
 
+    pub fn set_group_thread_titles(&mut self, titles: HashMap<String, String>) {
+        self.group_panel.thread_titles = titles;
+    }
+
     pub fn show_group_in_panel(
         &mut self,
         group_id: &str,
@@ -340,15 +354,16 @@ impl View {
         thread_ids: &[String],
         cx: &mut Context<Self>,
     ) {
-        let prev_group = self.group_panel.group_id.clone();
+        let same_group = self.group_panel.active && self.group_panel.group_id == group_id;
         self.group_panel.reset_for_group(
             group_id.to_owned(),
             member_ids.to_vec(),
             thread_ids.to_vec(),
         );
-        if prev_group != group_id {
+        if !same_group {
             self.items.open_uid = None;
             self.items.selected.clear();
+            self.error = None;
         }
         let key = (group_id.to_owned(), member_ids.to_vec());
         let scoped_key = (self.host.clone(), group_id.to_owned(), member_ids.to_vec());
@@ -412,6 +427,7 @@ impl View {
                         this.group_panel.closed_loaded_key = Some(key);
                         this.group_panel.closed_loaded_host = Some(origin_host);
                         this.group_panel.closed_failed_key = None;
+                        this.error = None;
                         this.sync_group_items_backing();
                     }
                     Ok(_) => {
@@ -1056,9 +1072,19 @@ impl View {
                 ));
             }
             GroupChatScope::Thread(tid) => {
+                let label = self.group_panel.thread_titles.get(tid).map_or_else(
+                    || tid.clone(),
+                    |raw| {
+                        if raw.trim().is_empty() || raw == "Main thread" {
+                            text::GRP_THREAD_MAIN.get().to_owned()
+                        } else {
+                            raw.clone()
+                        }
+                    },
+                );
                 chips.push(Self::filter_chip_el(
                     format!("grp-chip-thread-{tid}"),
-                    tid.clone(),
+                    label,
                     p,
                     cx.listener(|this, _, _, cx| {
                         this.set_group_chat_scope(GroupChatScope::ThisGroup, cx);

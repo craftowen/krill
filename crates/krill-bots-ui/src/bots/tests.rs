@@ -5377,3 +5377,336 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         "start_bot_chat must pick only live non-group non-linked current-generation Home Chat (BOTS-21)"
     );
 }
+
+#[gpui::test]
+fn bui_1_switching_bots_never_overwrites_other_bot_soul_or_blocks_switch(cx: &mut TestAppContext) {
+    let bot_a = sample_bot("bui1-a", "Alpha");
+    let bot_b = sample_bot("bui1-b", "Beta");
+    let bot_c = sample_bot("bui1-c", "Gamma");
+    let id_a = bot_a.id.clone();
+    let id_b = bot_b.id.clone();
+    let id_c = bot_c.id.clone();
+
+    let state = Arc::new(Mutex::new(MockState {
+        bots: vec![bot_a, bot_b, bot_c],
+        soul: "Soul of Alpha".to_owned(),
+        memory: "# Memory\n- Alpha fact".to_owned(),
+        ..MockState::default()
+    }));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(1040.), px(720.)));
+    vcx.run_until_parked();
+
+    // Open Bot A Settings > Soul so soul_input is created and holds "Soul of Alpha".
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.show_in_panel(&id_a, DetailTab::Settings, cx));
+            v.settings.page = super::settings_root::SettingsPage::Soul;
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.soul_memory.soul_input.as_ref().unwrap().read(cx).value(),
+            "Soul of Alpha"
+        );
+    });
+
+    // Switch to Bot B staying on Home (Items), so Settings > Soul does NOT render.
+    state.lock().unwrap().soul = "Soul of Beta".to_owned();
+    let switched_b =
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.show_in_panel(&id_b, DetailTab::Items, cx)));
+    assert!(switched_b);
+    vcx.run_until_parked();
+
+    // Verify Bot B is clean, flushing or switching tabs NEVER writes Alpha's SOUL onto Beta,
+    // and switching Beta -> Gamma is not blocked by false unsaved edits.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(
+                !v.soul_memory.has_unsaved_edits(cx),
+                "stale Bot A soul_input must not mark Bot B dirty (BUI-1)"
+            );
+            v.flush_unsaved_soul_edits(cx);
+            assert!(v.show_in_panel(&id_b, DetailTab::Connectors, cx));
+        });
+    });
+    vcx.run_until_parked();
+
+    let set_soul_calls: Vec<_> = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| matches!(r, BotRpcRequest::SetSoul { .. }))
+        .cloned()
+        .collect();
+    assert!(
+        set_soul_calls.is_empty(),
+        "switching bots and tabs must never flush Bot A's SOUL.md onto Bot B (BUI-1): {set_soul_calls:?}"
+    );
+
+    let switched_c =
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.show_in_panel(&id_c, DetailTab::Items, cx)));
+    assert!(
+        switched_c,
+        "switching from Bot B to Bot C must not be blocked by stale Bot A input (BUI-1)"
+    );
+}
+
+#[gpui::test]
+fn bui_6_modal_delete_bot_keeps_folder_and_emits_bot_deleted(cx: &mut TestAppContext) {
+    let bot_a = sample_bot("bui6-a", "Alpha");
+    let bot_b = sample_bot("bui6-b", "Beta");
+    let id_a = bot_a.id.clone();
+    let state = Arc::new(Mutex::new(MockState {
+        bots: vec![bot_a, bot_b],
+        ..MockState::default()
+    }));
+    let (view, vcx) = open_view(cx, state.clone());
+    let deleted_events: Arc<Mutex<Vec<super::BotDeleted>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_c = deleted_events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &super::BotDeleted, _| {
+            del_c.lock().unwrap().push(ev.clone());
+        })
+        .detach();
+        view.update(cx, |v, cx| v.delete_bot(id_a.clone(), cx));
+    });
+    vcx.run_until_parked();
+
+    let reqs = state.lock().unwrap().requests.clone();
+    assert!(
+        reqs.iter().any(|r| matches!(
+            r,
+            BotRpcRequest::DeleteBot {
+                bot_id,
+                delete_home: false
+            } if bot_id == &id_a
+        )),
+        "modal DeleteBot must pass delete_home: false to keep folder on disk (BUI-6)"
+    );
+    assert_eq!(
+        *deleted_events.lock().unwrap(),
+        vec![super::BotDeleted {
+            host: crate::hosts::HostId::Local,
+            bot_id: id_a,
+        }],
+        "modal DeleteBot must emit BotDeleted so Shell closes open panes (BUI-6)"
+    );
+}
+
+#[gpui::test]
+fn bui_8_and_18_group_panel_return_clears_item_and_scopes_bot_counts(cx: &mut TestAppContext) {
+    let bot_a = sample_bot("bui8-a", "Alpha");
+    let bot_b = sample_bot("bui8-b", "Beta");
+    let id_a = bot_a.id.clone();
+    let id_b = bot_b.id.clone();
+    let mut item_in_group = sample_item("bui8-a", "item-in", 1, BotItemStatus::Planned);
+    item_in_group.description = Some("Related to grp-bui8".to_owned());
+    let mut item_outside = sample_item("bui8-a", "item-out", 2, BotItemStatus::Planned);
+    item_outside.description = Some("Unrelated task".to_owned());
+
+    let state = Arc::new(Mutex::new(MockState {
+        bots: vec![bot_a, bot_b],
+        items: vec![item_in_group, item_outside],
+        ..MockState::default()
+    }));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state);
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.run_until_parked();
+
+    let members = vec![id_a.clone(), id_b.clone()];
+    let threads = vec!["thr-main".to_owned()];
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_group_in_panel("grp-bui8", &members, &threads, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // BUI-18: by_bot counts must respect ThisGroup chat_scope vs AllTheirWork.
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let (by_bot, _) = v.group_filter_counts();
+        assert_eq!(
+            by_bot,
+            vec![(id_a.clone(), 1), (id_b.clone(), 0)],
+            "by_bot filter counts must apply active ThisGroup chat_scope (BUI-18)"
+        );
+    });
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_group_chat_scope(super::GroupChatScope::AllTheirWork, cx);
+        });
+    });
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let (by_bot, _) = v.group_filter_counts();
+        assert_eq!(by_bot, vec![(id_a.clone(), 2), (id_b.clone(), 0)]);
+    });
+
+    // BUI-8: open an item on a member bot, then return to the same group -> open_uid & error clear.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.show_in_panel(&id_a, DetailTab::Items, cx));
+            v.items.open_uid = Some("item-out".to_owned());
+            v.items.selected.insert("item-out".to_owned());
+            v.error = Some("stale error".into());
+            v.show_group_in_panel("grp-bui8", &members, &threads, cx);
+            assert_eq!(
+                v.items.open_uid, None,
+                "returning from member bot to same group must clear open_uid (BUI-8)"
+            );
+            assert!(v.items.selected.is_empty());
+            assert!(v.error.is_none());
+        });
+    });
+}
+
+#[gpui::test]
+fn bui_10_and_11_connector_save_is_scoped_and_preserves_other_drafts(cx: &mut TestAppContext) {
+    let bot_a = sample_bot("bui10-a", "Alpha");
+    let id_a = bot_a.id.clone();
+    let state = Arc::new(Mutex::new(MockState {
+        bots: vec![bot_a.clone()],
+        ..MockState::default()
+    }));
+    let (view, vcx) = open_view(cx, state);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.confirm_select_bot(id_a.clone(), cx);
+            v.set_detail_tab(DetailTab::Connectors, cx);
+            v.ensure_connector_inputs(&bot_a, window, cx);
+            v.connectors
+                .tg_chats
+                .as_ref()
+                .unwrap()
+                .update(cx, |s, cx| s.set_value("12345".to_owned(), window, cx));
+            v.connectors
+                .slack_channels
+                .as_ref()
+                .unwrap()
+                .update(cx, |s, cx| s.set_value("C999".to_owned(), window, cx));
+            let next = v.connectors.collect_connector_inputs_for(
+                &bot_a.connectors,
+                ExternalSource::Telegram,
+                cx,
+            );
+            assert_eq!(next.telegram.allowed_chat_ids, vec![12345]);
+            assert!(
+                next.slack.allowed_channel_ids.is_empty(),
+                "saving Telegram must not leak unsaved Slack draft fields (BUI-10)"
+            );
+            v.save_connectors_config(id_a.clone(), next, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(
+            v.connectors.loaded_connectors.is_some(),
+            "save_connectors_config must retain loaded_connectors (BUI-11)"
+        );
+        assert_eq!(
+            v.connectors
+                .slack_channels
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .value()
+                .as_ref(),
+            "C999",
+            "saving Telegram must not wipe unsaved Slack draft input on re-render (BUI-11)"
+        );
+    });
+}
+
+#[gpui::test]
+fn bui_14_multi_question_attachment_preserves_newlines(cx: &mut TestAppContext) {
+    let bot_a = sample_bot("bui14-a", "Alpha");
+    let mut item = sample_item("bui14-a", "item-multi", 10, BotItemStatus::NeedsYou);
+    item.events = vec![BotItemEvent {
+        id: 2,
+        item_uid: "item-multi".to_owned(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Bot {
+            bot_id: bot_a.id.clone(),
+            session_id: None,
+        },
+        text: "Need two answers".to_owned(),
+        decisions: vec![
+            BotItemDecision {
+                question: "Target branch?".to_owned(),
+                options: vec!["dev".to_owned(), "main".to_owned()],
+                recommended: None,
+                multi: false,
+            },
+            BotItemDecision {
+                question: "Run smoke tests?".to_owned(),
+                options: vec!["yes".to_owned(), "no".to_owned()],
+                recommended: None,
+                multi: false,
+            },
+        ],
+        created_at_ms: 1_700_000_000_000,
+    }];
+    let state = Arc::new(Mutex::new(MockState {
+        bots: vec![bot_a],
+        items: vec![item],
+        ..MockState::default()
+    }));
+    let (view, vcx) = open_view(cx, state.clone());
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.items.open_uid = Some("item-multi".to_owned());
+            v.items
+                .attachments
+                .insert("item-multi".to_owned(), vec!["/tmp/spec file.md".into()]);
+            v.send_item_comment("item-multi".to_owned(), "dev", None, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let answers: Vec<String> = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter_map(|r| match r {
+            BotRpcRequest::AnswerBotItem {
+                answer_text: Some(text),
+                ..
+            }
+            | BotRpcRequest::AnswerBotItemWithOptions {
+                answer_text: Some(text),
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers.len(), 1);
+    assert!(
+        answers[0].contains("Target branch? → dev\n"),
+        "answer line must not swallow attachment block: {:?}",
+        answers[0]
+    );
+    assert!(
+        answers[0].contains("\n- /tmp/spec file.md"),
+        "attachment path must remain on its own bullet line (BUI-14): {:?}",
+        answers[0]
+    );
+}

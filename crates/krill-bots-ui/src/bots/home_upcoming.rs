@@ -954,7 +954,7 @@ impl View {
                         hm::LOOK_NOW.get(),
                         IconName::RefreshCw,
                         RowAction::LookNow,
-                        looking,
+                        looking || bot.paused,
                     ));
                 }
                 first.push((toggle_label, toggle_icon, toggle.clone(), false));
@@ -972,7 +972,7 @@ impl View {
                         hm::RUN_NOW.get(),
                         IconName::CirclePlay,
                         RowAction::RunNow(row.id.clone()),
-                        row.running,
+                        row.running || bot.paused,
                     ),
                     (toggle_label, toggle_icon, toggle.clone(), false),
                 ]);
@@ -994,7 +994,7 @@ impl View {
                         IconName::RefreshCw
                     },
                     RowAction::LookNow,
-                    looking,
+                    looking || bot.paused,
                 )
             } else {
                 (toggle_label, toggle_icon, toggle, false)

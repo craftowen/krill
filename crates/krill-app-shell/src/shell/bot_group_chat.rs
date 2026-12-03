@@ -130,6 +130,8 @@ pub(super) struct RoomState {
     pub reply_audience: BotGroupReplyAudience,
     pub loading: bool,
     pub poll_gen: u64,
+    pub poll_seq: u64,
+    pub active_poll_seq: Option<u64>,
     pub repoll_needed: bool,
     pub loading_earlier: bool,
     pub sending: bool,
@@ -137,7 +139,7 @@ pub(super) struct RoomState {
     pub stopping_bots: HashSet<BotId>,
     pub error: Option<String>,
     pub action_error: Option<String>,
-    pub composer: Option<(Entity<TextareaState>, Subscription)>,
+    pub composer: Option<(Entity<TextareaState>, [Subscription; 2])>,
     pub draft: String,
     pub mention_selected: usize,
     pub mention_dismissed_at: Option<usize>,
@@ -986,6 +988,7 @@ impl Shell {
         for key in visible {
             if let Some(state) = self.bot_ui.group_chat.rooms.get_mut(&key) {
                 state.loading = false;
+                state.active_poll_seq = None;
                 state.error = None;
                 state.poll_gen = state.poll_gen.wrapping_add(1);
             }
@@ -1001,11 +1004,22 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(rpc) = self.bot_rpc_on(host) else {
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let host_owned = host.clone();
         let window_handle = window.window_handle();
         let gid = group_id.clone();
+        let prior_threads: HashSet<String> = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .iter()
+            .filter(|(k, _)| &k.host == host && k.group_id == group_id)
+            .filter_map(|(_, r)| r.room.as_ref())
+            .flat_map(|rv| rv.threads.iter().map(|t| t.thread_id.clone()))
+            .collect();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1022,12 +1036,38 @@ impl Shell {
             this.update(cx, |this, cx| {
                 match res {
                     Ok(BotRpcResponse::GroupView(view)) => {
-                        let newest = view.threads.first().map(|t| t.thread_id.clone());
+                        let newest = view
+                            .threads
+                            .iter()
+                            .find(|t| !prior_threads.contains(&t.thread_id))
+                            .or_else(|| {
+                                view.threads.iter().max_by_key(|t| {
+                                    (t.created_at_ms, t.updated_at_ms, t.thread_id.as_str())
+                                })
+                            })
+                            .map(|t| t.thread_id.clone());
                         let _ = window_handle;
                         this.open_bot_group_on(&host_owned, &group_id, newest.as_deref(), None, cx);
                         this.refresh_bots_for_host(&host_owned, true, cx);
                     }
-                    Ok(_) => {}
+                    Ok(BotRpcResponse::GroupRoom(view)) => {
+                        let newest = view
+                            .active_thread_id
+                            .clone()
+                            .or_else(|| {
+                                view.threads
+                                    .iter()
+                                    .find(|t| !prior_threads.contains(&t.thread_id))
+                                    .map(|t| t.thread_id.clone())
+                            })
+                            .or_else(|| view.threads.first().map(|t| t.thread_id.clone()));
+                        let _ = window_handle;
+                        this.open_bot_group_on(&host_owned, &group_id, newest.as_deref(), None, cx);
+                        this.refresh_bots_for_host(&host_owned, true, cx);
+                    }
+                    Ok(_) => {
+                        this.notice = Some(text::ERR_UNEXPECTED_DAEMON_RESPONSE.get().to_owned());
+                    }
                     Err(err) => this.notice = Some(err),
                 }
                 cx.notify();
@@ -1178,6 +1218,9 @@ impl Shell {
         let tid = resolved_thread_id(&key, Some(state));
         state.loading = true;
         state.repoll_needed = false;
+        state.poll_seq = state.poll_seq.wrapping_add(1);
+        let poll_seq = state.poll_seq;
+        state.active_poll_seq = Some(poll_seq);
         let poll_gen = state.poll_gen;
         state.last_poll_ms = now_unix_ms();
 
@@ -1225,7 +1268,13 @@ impl Shell {
                 let Some(state) = this.bot_ui.group_chat.rooms.get_mut(&key) else {
                     return;
                 };
+                // If a newer poll was explicitly launched (e.g. after reconnect), do not let this
+                // superseded poll clear `loading` or consume `repoll_needed` for the active poll.
+                if state.active_poll_seq != Some(poll_seq) {
+                    return;
+                }
                 state.loading = false;
+                state.active_poll_seq = None;
                 let repoll = std::mem::take(&mut state.repoll_needed);
                 if state.poll_gen != poll_gen {
                     if repoll {
@@ -1289,7 +1338,9 @@ impl Shell {
                         state.room = Some(merged);
                         applied_snapshot = true;
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        state.error = Some(text::ERR_UNEXPECTED_DAEMON_RESPONSE.get().to_owned());
+                    }
                     Err(err) => state.error = Some(err),
                 }
                 if applied_snapshot {
@@ -1459,7 +1510,10 @@ impl Shell {
                             }
                         }
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        state.action_error =
+                            Some(text::ERR_UNEXPECTED_DAEMON_RESPONSE.get().to_owned());
+                    }
                     Err(err) => {
                         state.action_error = Some(err);
                     }
@@ -1541,19 +1595,22 @@ impl Shell {
                 _ => {}
             },
         );
+        let obs = cx.observe(&input, |_, _, cx| cx.notify());
         let initial_draft = entry.draft.clone();
         let focus_now = std::mem::take(&mut entry.focus_composer) == ComposerFocus::Focus;
         if !initial_draft.is_empty() || focus_now {
+            let cursor_pos = byte_offset_to_position(&initial_draft, initial_draft.len());
             input.update(cx, |s, cx| {
                 if !initial_draft.is_empty() {
                     s.set_value(initial_draft, window, cx);
+                    s.set_cursor_position(cursor_pos, window, cx);
                 }
                 if focus_now {
                     s.focus(window, cx);
                 }
             });
         }
-        entry.composer = Some((input.clone(), sub));
+        entry.composer = Some((input.clone(), [sub, obs]));
         input
     }
 
@@ -1645,6 +1702,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        input.update(cx, |s, cx| {
+            gpui::EntityInputHandler::unmark_text(s, window, cx);
+        });
         let draft = input.read(cx).value().to_string();
         let (next, new_cursor_byte) = splice_mention_token(&draft, span.start, span.end, handle);
         let pos = byte_offset_to_position(&next, new_cursor_byte);
@@ -1688,7 +1748,7 @@ impl Shell {
         true
     }
 
-    fn prepend_reply_mention(
+    pub(super) fn prepend_reply_mention(
         &mut self,
         key: &GroupRoomKey,
         handle: &str,
@@ -1706,8 +1766,10 @@ impl Shell {
         } else {
             format!("{mention}{current}")
         };
+        let cursor_pos = byte_offset_to_position(&next, next.len());
         input.update(cx, |s, cx| {
             s.set_value(next.clone(), window, cx);
+            s.set_cursor_position(cursor_pos, window, cx);
             s.focus(window, cx);
         });
         if let Some(room) = self.bot_ui.group_chat.rooms.get_mut(key) {
@@ -1723,19 +1785,25 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(rpc) = self.bot_rpc_on(&key.host) else {
+            let state = self.bot_ui.group_chat.rooms.entry(key).or_default();
+            state.action_error = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let state = self.bot_ui.group_chat.rooms.entry(key.clone()).or_default();
+        let prev_room_audience = state.reply_audience.clone();
         state.reply_audience = audience.clone();
         state.action_error = None;
         state.poll_gen = state.poll_gen.wrapping_add(1);
-        if let Some(s) = self
+        let prev_sidebar_audience = self
             .sidebar_groups
             .iter_mut()
             .find(|s| s.host == key.host && s.group.id == key.group_id)
-        {
-            s.reply_audience = audience.clone();
-        }
+            .map(|s| {
+                let prev = s.reply_audience.clone();
+                s.reply_audience = audience.clone();
+                prev
+            });
         cx.notify();
         let gid = key.group_id.clone();
         cx.spawn(async move |this, cx| {
@@ -1752,12 +1820,21 @@ impl Shell {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Err(err) = res
-                    && let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&key)
-                {
-                    room.action_error = Some(err);
-                    room.poll_gen = room.poll_gen.wrapping_add(1);
-                    this.poll_group_room(key, cx);
+                if let Err(err) = res {
+                    if let Some(prev) = prev_sidebar_audience
+                        && let Some(s) = this
+                            .sidebar_groups
+                            .iter_mut()
+                            .find(|s| s.host == key.host && s.group.id == key.group_id)
+                    {
+                        s.reply_audience = prev;
+                    }
+                    if let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&key) {
+                        room.reply_audience = prev_room_audience;
+                        room.action_error = Some(err);
+                        room.poll_gen = room.poll_gen.wrapping_add(1);
+                        this.poll_group_room(key, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -1792,6 +1869,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(rpc) = self.bot_rpc_on(&key.host) else {
+            let state = self.bot_ui.group_chat.rooms.entry(key).or_default();
+            state.action_error = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let input = self
@@ -1888,10 +1968,10 @@ impl Shell {
                                 }
                             }
                             Ok(_) => {
-                                if room_state.draft == sent_draft {
-                                    room_state.draft.clear();
-                                    clear_input = true;
-                                }
+                                room_state.action_error = Some(text::GRP_SEND_FAILED.format(&[(
+                                    "err",
+                                    text::ERR_UNEXPECTED_DAEMON_RESPONSE.get(),
+                                )]));
                             }
                             Err(err) => {
                                 room_state.action_error =
@@ -1965,8 +2045,11 @@ impl Shell {
                             next_room.composer.as_ref().map(|(inp, _)| inp.clone())
                         };
                         if let Some(inp) = next_composer {
+                            let cursor_pos =
+                                byte_offset_to_position(&preserved_draft, preserved_draft.len());
                             inp.update(cx, |s, cx| {
                                 s.set_value(preserved_draft, window, cx);
+                                s.set_cursor_position(cursor_pos, window, cx);
                                 if had_focus {
                                     s.focus(window, cx);
                                 }
@@ -2063,10 +2146,10 @@ impl Shell {
                             }
                         }
                         Ok(_) => {
-                            if room_state.draft == sent_draft {
-                                room_state.draft.clear();
-                                clear_input = true;
-                            }
+                            room_state.action_error = Some(
+                                text::GRP_SEND_FAILED
+                                    .format(&[("err", text::ERR_UNEXPECTED_DAEMON_RESPONSE.get())]),
+                            );
                         }
                         Err(err) => {
                             room_state.action_error =
@@ -2742,7 +2825,7 @@ impl Shell {
                             .when(!key.host.is_local(), |d| {
                                 let label = self.host_display_label(&key.host, cx);
                                 d.child(super::bot_section::render_remote_host_badge(
-                                    format!("group-page-host-{}", key.host.as_key()),
+                                    format!("group-page-host-{pid}-{}", key.host.as_key()),
                                     "group-page-host".to_owned(),
                                     label,
                                     p,
@@ -3781,12 +3864,14 @@ impl Shell {
         input_state: &Entity<TextareaState>,
         members: &[SidebarBot],
         audience: &BotGroupReplyAudience,
-        draft: &str,
+        _draft: &str,
         sending: bool,
         active_run: bool,
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let live_draft = input_state.read(cx).value();
+        let draft = live_draft.as_ref();
         let cursor_byte = input_state.read(cx).cursor();
         let active_mention = self.active_group_mention(key, draft, cursor_byte, members);
         let mention_selected = self

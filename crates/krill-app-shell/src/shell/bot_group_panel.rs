@@ -91,11 +91,24 @@ impl Shell {
                     states.insert(t.session_id, sess.status.state);
                 }
             }
+            let thread_titles: std::collections::HashMap<String, String> = summary
+                .threads
+                .iter()
+                .map(|t| {
+                    let title = if t.title.trim().is_empty() || t.title == "Main thread" {
+                        text::GRP_THREAD_MAIN.get().to_owned()
+                    } else {
+                        t.title.clone()
+                    };
+                    (t.thread_id.clone(), title)
+                })
+                .collect();
             view.update(cx, |v, cx| {
                 v.set_session_states(states, cx);
                 if stale {
                     v.invalidate_group_panel_items();
                 }
+                v.set_group_thread_titles(thread_titles);
                 v.show_group_in_panel(&group.id, &group.bot_ids, &thread_ids, cx);
             });
         });
@@ -393,7 +406,12 @@ impl Shell {
                                 );
                             for thr in &threads_for_menu {
                                 let tid = thr.thread_id.clone();
-                                let title = thr.title.clone();
+                                let title =
+                                    if thr.title.trim().is_empty() || thr.title == "Main thread" {
+                                        text::GRP_THREAD_MAIN.get().to_owned()
+                                    } else {
+                                        thr.title.clone()
+                                    };
                                 let v_thr = v.clone();
                                 let checked =
                                     filter.chat_scope == GroupChatScope::Thread(tid.clone());

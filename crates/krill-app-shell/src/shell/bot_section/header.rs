@@ -581,10 +581,16 @@ impl Shell {
                     .collect(),
             })
             .collect();
+        let view_opts = self.bot_view(cx);
         let hidden: Vec<&str> = self
             .sidebar_bots
             .iter()
-            .filter(|b| b.paused && !shown.iter().any(|(s, _)| s.host == b.host && s.id == b.id))
+            .filter(|b| {
+                view_opts.hide_paused
+                    && b.paused
+                    && view_opts.contains_bot(b.host.as_key(), b.id.as_str())
+                    && !shown.iter().any(|(s, _)| s.host == b.host && s.id == b.id)
+            })
             .map(|b| b.name.as_str())
             .collect();
         let (matches, hidden_paused) = view::search_with_chats(&candidates, &hidden, query);
