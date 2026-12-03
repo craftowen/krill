@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,12 @@ impl Drop for TitleGenSlotGuard {
     fn drop(&mut self) {
         ACTIVE_TITLE_GENS.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Returns the number of currently free background title generation slots.
+#[must_use]
+pub fn available_title_gen_slots() -> usize {
+    MAX_CONCURRENT_TITLE_GENS.saturating_sub(ACTIVE_TITLE_GENS.load(Ordering::Acquire))
 }
 
 /// Attempts to acquire a concurrency slot without blocking.
@@ -361,31 +367,6 @@ pub fn strip_launch_preamble_from_prompt(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-struct ChildKillGuard(Option<Child>);
-
-impl ChildKillGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn as_mut(&mut self) -> Option<&mut Child> {
-        self.0.as_mut()
-    }
-
-    fn disarm(&mut self) -> Option<Child> {
-        self.0.take()
-    }
-}
-
-impl Drop for ChildKillGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            child.kill().ok();
-            child.wait().ok();
-        }
-    }
-}
-
 fn isolated_title_gen_dir() -> io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("krill-bot-title-gen-{}", crate::os::euid()));
     ensure_no_symlink_path(&dir)?;
@@ -465,23 +446,55 @@ fn candidate_clis(preferred_agent_id: &str) -> Vec<&'static str> {
     list
 }
 
+fn is_batch_script(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn collapse_newlines_to_single_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_newline = false;
+    for ch in text.chars() {
+        if matches!(ch, '\r' | '\n') {
+            if !prev_newline {
+                out.push(' ');
+                prev_newline = true;
+            }
+        } else {
+            out.push(ch);
+            prev_newline = false;
+        }
+    }
+    out
+}
+
 /// Builds CLI arguments and whether `prompt` should be piped via stdin (`true`) or passed via
-/// argv (`false`). `agy` requires `-p=<prompt>` (Go flag parsing rejects bare `-p` with stdin).
-fn build_cli_invocation(cli: &str, prompt: &str) -> (Vec<String>, bool) {
+/// argv (`false`). `agy` requires `-p=<prompt>` (Go flag parsing rejects bare `-p` with stdin),
+/// and Windows `.cmd`/`.bat` shims reject `\r`/`\n` in argv (CVE-2024-24576).
+fn build_cli_invocation(cli: &str, program: &Path, prompt: &str) -> (Vec<String>, bool) {
     match cli {
-        "agy" => (
-            vec![
-                "--output-format".to_owned(),
-                "text".to_owned(),
-                "--disable-slash-commands".to_owned(),
-                "--print-timeout".to_owned(),
-                "20s".to_owned(),
-                "--effort".to_owned(),
-                "low".to_owned(),
-                format!("-p={prompt}"),
-            ],
-            false,
-        ),
+        "agy" => {
+            let prompt_arg = if is_batch_script(program) {
+                collapse_newlines_to_single_spaces(prompt)
+            } else {
+                prompt.to_owned()
+            };
+            (
+                vec![
+                    "--output-format".to_owned(),
+                    "text".to_owned(),
+                    "--disable-slash-commands".to_owned(),
+                    "--print-timeout".to_owned(),
+                    "20s".to_owned(),
+                    "--effort".to_owned(),
+                    "low".to_owned(),
+                    format!("-p={prompt_arg}"),
+                ],
+                false,
+            )
+        }
         "claude" => (
             vec![
                 "-p".to_owned(),
@@ -528,10 +541,9 @@ fn run_title_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let mut child = cmd.spawn()?;
+    let mut child = crate::child::spawn(crate::child::own_group(&mut cmd))?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    let mut guard = ChildKillGuard::new(child);
 
     // Write stdin on a helper thread so large prompts (>4 KB Windows pipe buffer) cannot stall
     // the timeout deadline loop if a hung child stops draining stdin.
@@ -556,17 +568,13 @@ fn run_title_command(
 
     let deadline = Instant::now() + timeout;
     let status = loop {
-        let Some(child_ref) = guard.as_mut() else {
-            return Err(io::Error::other("title generator child missing"));
-        };
-        if let Some(status) = child_ref.try_wait()? {
-            guard.disarm();
+        if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= deadline {
-            drop(guard);
-            // Do not block joining `reader_handle`: a grandchild holding stdout open would stall
-            // the timeout return even after the direct child is killed.
+            // Drop `Process` immediately to terminate the entire process group / Windows Job Object
+            // so grandchildren holding stdout/stdin open are killed and helper threads exit promptly.
+            drop(child);
             drop(reader_handle);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -575,6 +583,9 @@ fn run_title_command(
         }
         std::thread::sleep(POLL_SLEEP);
     };
+
+    // Terminate any lingering descendants holding stdout open so `reader_handle.join()` cannot stall.
+    drop(child);
 
     let output_bytes = reader_handle
         .and_then(|h| h.join().ok())
@@ -634,7 +645,7 @@ pub(crate) fn generate_title_via_cli_with_override(
         let Some(binary) = resolve_cli_binary(cli) else {
             continue;
         };
-        let (args, pipe_stdin) = build_cli_invocation(cli, &prompt);
+        let (args, pipe_stdin) = build_cli_invocation(cli, &binary, &prompt);
         let stdin_prompt = pipe_stdin.then_some(prompt.as_str());
         match run_title_command(&binary, &args, stdin_prompt, &cwd, TITLE_GEN_TIMEOUT) {
             Ok(title) => return Ok(title),
@@ -799,18 +810,89 @@ mod tests {
 
     #[test]
     fn build_cli_invocation_uses_attached_prompt_flag_for_agy_and_stdin_for_others() {
-        let (agy_args, agy_stdin) = build_cli_invocation("agy", "hello world");
+        let (agy_args, agy_stdin) =
+            build_cli_invocation("agy", Path::new("/usr/local/bin/agy"), "hello\nworld");
         assert!(
             !agy_stdin,
             "agy must receive prompt via -p=<prompt>, not stdin"
         );
-        assert_eq!(agy_args.last().map(String::as_str), Some("-p=hello world"));
+        assert_eq!(agy_args.last().map(String::as_str), Some("-p=hello\nworld"));
         assert!(agy_args.iter().all(|a| a != "-p"));
 
+        // Windows `.cmd`/`.bat` shims reject `\r`/`\n` in argv; verify newlines collapse to single spaces.
+        let multiline_prompt = build_title_generation_prompt("line 1\r\nline 2\n\nline 3");
+        for shim in [
+            Path::new(r"C:\Users\dev\AppData\Roaming\npm\agy.cmd"),
+            Path::new(r"C:\tools\AGY.BAT"),
+        ] {
+            let (shim_args, shim_stdin) = build_cli_invocation("agy", shim, &multiline_prompt);
+            assert!(!shim_stdin);
+            assert!(
+                shim_args.iter().all(|a| !a.contains(['\r', '\n'])),
+                "batch shim args must never contain CR/LF: {shim_args:?}"
+            );
+            let p_arg = shim_args.last().unwrap();
+            assert!(p_arg.starts_with("-p="));
+            assert!(p_arg.contains("line 1 line 2 line 3"), "{p_arg}");
+        }
+
         for cli in ["claude", "codex", "gemini"] {
-            let (args, pipe_stdin) = build_cli_invocation(cli, "hello world");
+            let (args, pipe_stdin) =
+                build_cli_invocation(cli, Path::new("/usr/local/bin/cli"), "hello world");
             assert!(pipe_stdin, "{cli} must pipe prompt via stdin");
             assert!(!args.is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_title_command_timeout_kills_grandchild_holding_stdout() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-title-gen-grandchild-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("spawn-grandchild.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let err =
+            run_title_command(&script, &[], None, &dir, Duration::from_millis(800)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let raw_pid = fs::read_to_string(&pid_file)
+            .expect("grandchild pid should be recorded before timeout");
+        let gpid_raw: i32 = raw_pid.trim().parse().expect("valid grandchild pid");
+        let gpid = rustix::process::Pid::from_raw(gpid_raw).expect("non-zero pid");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut dead = false;
+        while Instant::now() < deadline {
+            match rustix::process::test_kill_process(gpid) {
+                Err(rustix::io::Errno::SRCH) => {
+                    dead = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(
+            dead,
+            "grandchild pid {gpid_raw} must be terminated when run_title_command times out"
+        );
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

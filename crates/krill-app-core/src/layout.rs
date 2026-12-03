@@ -908,6 +908,10 @@ impl Layout {
         }
     }
 
+    pub fn clear_launch(&mut self, pane: PaneId) {
+        self.launches.remove(&pane);
+    }
+
     /// 파일 칸이면 그 파일.
     pub fn file(&self, pane: PaneId) -> Option<&Path> {
         self.files.get(&pane).map(PathBuf::as_path)
@@ -1024,6 +1028,9 @@ impl Layout {
         self.clear_stale_preview();
         self.new_tab();
         let pane = self.active_tab().focused;
+        if self.host(pane) != &host {
+            self.launches.remove(&pane);
+        }
         self.set_host(pane, host);
         self.files.insert(pane, path);
         pane
@@ -1045,6 +1052,9 @@ impl Layout {
         self.group_panes.remove(&pane);
         if self.files.get(&pane) != Some(&path) || self.host(pane) != &host {
             self.file_states.remove(&pane);
+        }
+        if self.host(pane) != &host {
+            self.launches.remove(&pane);
         }
         self.set_host(pane, host);
         self.files.insert(pane, path);
@@ -1609,11 +1619,17 @@ impl Layout {
     /// `index` 탭 바로 오른쪽(`index + 1`)에 새 탭을 만들고 활성화한다(OWE-736).
     pub fn new_tab_after(&mut self, index: usize) {
         let launch = self.inherited_launch();
+        let host = self.focused().map(|p| self.host(p).clone());
         let pane = self.alloc_pane();
         let insert_at = index.saturating_add(1).min(self.tabs.len());
         self.tabs.insert(insert_at, Tab::single(pane));
         if let Some(launch) = launch {
             self.launches.insert(pane, launch);
+        }
+        if let Some(host) = host
+            && !host.is_local()
+        {
+            self.hosts.insert(pane, host);
         }
         // OWE-734 MRU는 탭 인덱스를 담으므로 삽입 위치 뒤 인덱스를 민다.
         for idx in &mut self.mru.order {

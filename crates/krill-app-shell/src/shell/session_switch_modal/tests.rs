@@ -468,3 +468,219 @@ fn session_switch_modal_review_mode_and_empty_plan(cx: &mut TestAppContext) {
     );
     assert!(visual.debug_bounds("session-switch-detail").is_none());
 }
+
+#[gpui::test]
+fn rapid_account_switch_discards_stale_inspection_for_ask_and_restart(cx: &mut TestAppContext) {
+    let run_case = |cx: &mut TestAppContext, tag: &str, policy: RunningSessionSwitchPolicy| {
+        let sock =
+            std::path::PathBuf::from(format!("/tmp/kr-ssw-race-{tag}-{}.s", std::process::id()));
+        std::fs::remove_file(&sock).ok();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let log: Log = Arc::default();
+        let server_log = Arc::clone(&log);
+
+        std::thread::spawn(move || {
+            let hello = ServerHello {
+                proto_min: ipc::PROTO_MIN,
+                proto_max: ipc::PROTO_MAX,
+                features: NEW_FEATURES,
+                build: "test".to_owned(),
+                instance_id: 4242,
+            };
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stream.write_all(&hello.encode().unwrap()).is_err() {
+                    break;
+                }
+                let Ok(Some((kind, body))) = ipc::read_frame(&mut stream) else {
+                    continue;
+                };
+                let Ok(client) = ClientHello::decode(kind, &body) else {
+                    continue;
+                };
+                let negotiated = ipc::negotiate(&hello, &client).unwrap().features;
+                let Ok(Some((kind, body))) = ipc::read_frame(&mut stream) else {
+                    continue;
+                };
+                let Ok(req) = UsageRequest::decode(kind, &body) else {
+                    continue;
+                };
+                server_log.lock().unwrap().push(req.clone());
+                let reply = match req {
+                    UsageRequest::InspectSessionSwitches {
+                        target_account_id, ..
+                    } => {
+                        let mut p = plan();
+                        p.target_account_id = target_account_id;
+                        UsageReply::SessionSwitchPlan(p)
+                    }
+                    _ => UsageReply::Accounts(AccountsSnapshot {
+                        accounts: vec![
+                            account("old", true),
+                            account("acct-b", false),
+                            account("acct-c", false),
+                        ],
+                        ..Default::default()
+                    }),
+                };
+                stream
+                    .write_all(&reply.for_features(negotiated).encode().unwrap())
+                    .ok();
+            }
+        });
+
+        let state = std::env::temp_dir().join(format!("kr-ssw-race-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&state).ok();
+        std::fs::create_dir_all(&state).unwrap();
+        let settings_dir = state.clone();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            super::super::bind_keys(cx);
+            krill_app_core::settings::init_at(Some(settings_dir), cx);
+            krill_app_core::settings::set_running_session_switch_policy(policy, cx);
+        });
+        let window = cx.add_window(|window, cx| {
+            let shell = Shell::new(None, cx);
+            window.focus(shell.focus_handle(), cx);
+            shell
+        });
+        let shell = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        cx.run_until_parked();
+        let host = HostId::Remote(format!("iroh:race-{tag}"));
+        let target = HostTarget::remote(format!("iroh:race-{tag}"), sock.clone());
+        let register_host = |s: &mut Shell, cx: &mut gpui::Context<Shell>| {
+            s.host_targets.insert(host.clone(), target.clone());
+            s.host_statuses.push((
+                krill_app_core::hosts::RemoteHostSpec {
+                    id: format!("iroh:race-{tag}"),
+                    label: tag.to_owned(),
+                    address: format!("iroh:race-{tag}"),
+                    port: None,
+                    identity_file: None,
+                    remote_socket: None,
+                },
+                krill_app_core::hosts::HostStatus::Connected,
+            ));
+            s.remote_accounts.insert(
+                host.clone(),
+                Arc::new(AccountsSnapshot {
+                    accounts: vec![
+                        account("old", true),
+                        account("acct-b", false),
+                        account("acct-c", false),
+                    ],
+                    ..Default::default()
+                }),
+            );
+            s.sidebar.update(cx, |sb, cx| {
+                sb.set_session_account_features(host.clone(), NEW_FEATURES, cx);
+            });
+        };
+        shell.update(cx, register_host);
+        cx.run_until_parked();
+
+        // 1. Rapidly switch A -> acct-b -> acct-c; acct-b's pending inspect task is replaced/cancelled.
+        let stale_gen = shell.update(cx, |s, cx| {
+            s.switch_provider_account(host.clone(), ProviderKind::Codex, "acct-b".into(), cx);
+            let gen_b = s.session_switch_inspect_gen;
+            s.switch_provider_account(host.clone(), ProviderKind::Codex, "acct-c".into(), cx);
+            assert!(
+                s.session_switch_inspect_gen > gen_b,
+                "subsequent switch must advance inspect generation"
+            );
+            gen_b
+        });
+        cx.run_until_parked();
+
+        // 2. Even if acct-b's stale inspection result arrives AFTER acct-c resolved, the generation
+        //    fence must discard it without overwriting the modal or restarting sessions onto acct-b.
+        let mut stale_b_plan = plan();
+        stale_b_plan.target_account_id = "acct-b".into();
+        shell.update(cx, |s, cx| {
+            s.apply_session_switch_inspect_result(
+                (host.clone(), ProviderKind::Codex),
+                stale_gen,
+                policy,
+                Ok(stale_b_plan),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        match policy {
+            RunningSessionSwitchPolicy::Ask => {
+                shell.read_with(cx, |s, _| {
+                    let modal = s
+                        .session_switch
+                        .as_ref()
+                        .expect("acct-c switch modal must remain open");
+                    assert_eq!(
+                        modal.plan.target_account_id, "acct-c",
+                        "late acct-b inspection must not overwrite acct-c modal"
+                    );
+                });
+            }
+            RunningSessionSwitchPolicy::Restart => {
+                let reqs = log.lock().unwrap().clone();
+                let switched_targets: Vec<String> = reqs
+                    .iter()
+                    .filter_map(|r| match r {
+                        UsageRequest::SwitchSelectedSessions { account_id, .. } => {
+                            Some(account_id.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    switched_targets,
+                    vec!["acct-c".to_owned()],
+                    "late acct-b inspection must not restart sessions onto superseded acct-b: {reqs:?}"
+                );
+            }
+            RunningSessionSwitchPolicy::Keep => {}
+        }
+
+        // 3. Switching under Keep policy must cancel any prior in-flight inspection.
+        cx.update(|cx| {
+            krill_app_core::settings::set_running_session_switch_policy(
+                RunningSessionSwitchPolicy::Ask,
+                cx,
+            );
+        });
+        shell.update(cx, |s, cx| {
+            register_host(s, cx);
+            s.session_switch = None;
+            s.switch_provider_account(host.clone(), ProviderKind::Codex, "acct-b".into(), cx);
+            assert!(
+                s.session_switch_inspect_tasks
+                    .contains_key(&(host.clone(), ProviderKind::Codex))
+            );
+        });
+        cx.update(|cx| {
+            krill_app_core::settings::set_running_session_switch_policy(
+                RunningSessionSwitchPolicy::Keep,
+                cx,
+            );
+        });
+        shell.update(cx, |s, cx| {
+            s.switch_provider_account(host.clone(), ProviderKind::Codex, "acct-c".into(), cx);
+            assert!(
+                !s.session_switch_inspect_tasks
+                    .contains_key(&(host.clone(), ProviderKind::Codex)),
+                "Keep policy switch must cancel any prior in-flight inspection"
+            );
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert!(
+                s.session_switch.is_none(),
+                "cancelled inspection must not open modal after Keep policy switch"
+            );
+        });
+
+        std::fs::remove_file(&sock).ok();
+        std::fs::remove_dir_all(&state).ok();
+    };
+
+    run_case(cx, "ask", RunningSessionSwitchPolicy::Ask);
+    run_case(cx, "restart", RunningSessionSwitchPolicy::Restart);
+}

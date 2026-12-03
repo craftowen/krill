@@ -62,7 +62,7 @@ const MAX_BINDINGS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESTART_CUTS: usize = 256;
 const RATE_LIMIT_RESUME_GRACE_SECS: u64 = 5;
 const TITLE_GEN_STACK_SIZE: usize = 512 * 1024;
-const MAX_BACKFILL_PER_LIST: usize = 4;
+const MAX_BACKFILL_PER_LIST: usize = title_gen::MAX_CONCURRENT_TITLE_GENS;
 const BACKFILL_EMPTY_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Provenance of a bot chat session's current `label` so user-chosen and AI-generated titles
@@ -544,10 +544,11 @@ impl BotRuntime {
                 map.get(&rec.bot_id)
                     .is_some_and(|bot| session_belongs_to_bot(bot.created_at_ms, rec.created_at_ms))
             });
-            let is_live = registry.is_session_live(rec.session_id);
+            let has_pty = registry.is_session_live(rec.session_id);
+            let is_live = has_pty && !registry.is_agent_exited(rec.session_id);
             let is_resumable = !is_live
                 && !registry.is_session_closed(rec.session_id)
-                && registry.is_session_resumable(rec.session_id);
+                && (has_pty || registry.is_session_resumable(rec.session_id));
             // Any non-live external-linked turn that was in flight at shutdown/reboot was cut off
             // by the restart even when the session itself remains resumable (Orca #47898).
             if !is_live {
@@ -597,17 +598,22 @@ impl BotRuntime {
                     }
                     registry.session_pid(rec.session_id).unwrap_or(rec.pid)
                 } else {
+                    let pty_pid = if has_pty {
+                        registry.session_pid(rec.session_id).unwrap_or(rec.pid)
+                    } else {
+                        0
+                    };
                     if rec.owner_turn_pending
                         || rec.active_turn_seq.is_some()
                         || !rec.pending_turns.is_empty()
-                        || rec.pid != 0
+                        || rec.pid != pty_pid
                     {
                         needs_persist = true;
                     }
                     rec.owner_turn_pending = false;
                     rec.active_turn_seq = None;
                     rec.pending_turns.clear();
-                    0
+                    pty_pid
                 };
                 let memory = store.get_memory(&rec.bot_id).unwrap_or_default();
                 let bot_name = bot_cfg.as_ref().map(|b| b.name.clone());
@@ -944,23 +950,38 @@ impl BotRuntime {
     ) -> Option<String> {
         let cleaned_prompt = title_gen::strip_launch_preamble_from_prompt(prompt)?;
         let fallback = title_gen::fallback_title_from_prompt(&cleaned_prompt)?;
-        let (bot_id, epoch, should_spawn) = {
+        let (bot_id, epoch, should_spawn, prompt_for_gen, returned_label) = {
             // Canonical lock order: sessions -> turn_meta (MB-01).
             let mut sessions = lock(&self.inner.sessions);
             let binding = sessions.get_mut(&session_id)?;
             if binding.kind != BotSessionKind::Chat || binding.link_id.is_some() {
                 return None;
             }
-            if !force_regenerate && binding.label_source != BotChatLabelSource::Default {
-                return None;
-            }
-            if binding.first_prompt.is_none() {
-                binding.first_prompt = Some(cleaned_prompt.clone());
-            }
-            binding.label.clone_from(&fallback);
-            binding.label_source = BotChatLabelSource::Fallback;
             let mut meta_map = lock(&self.inner.turn_meta);
             let meta = meta_map.entry(session_id).or_default();
+            if !force_regenerate {
+                match binding.label_source {
+                    BotChatLabelSource::Default => {}
+                    BotChatLabelSource::Fallback
+                        if !meta.title_gen_attempted && !meta.title_gen_in_flight => {}
+                    BotChatLabelSource::Fallback
+                    | BotChatLabelSource::Generated
+                    | BotChatLabelSource::User => return None,
+                }
+            }
+            let prompt_for_gen = if !force_regenerate
+                && binding.label_source == BotChatLabelSource::Fallback
+                && let Some(existing) = binding.first_prompt.clone()
+            {
+                existing
+            } else {
+                if binding.first_prompt.is_none() {
+                    binding.first_prompt = Some(cleaned_prompt.clone());
+                }
+                binding.label.clone_from(&fallback);
+                binding.label_source = BotChatLabelSource::Fallback;
+                cleaned_prompt
+            };
             meta.label_epoch = meta.label_epoch.saturating_add(1);
             let epoch = meta.label_epoch;
             meta.title_gen_attempted = true;
@@ -968,7 +989,13 @@ impl BotRuntime {
             if should_spawn {
                 meta.title_gen_in_flight = true;
             }
-            (binding.bot_id.clone(), epoch, should_spawn)
+            (
+                binding.bot_id.clone(),
+                epoch,
+                should_spawn,
+                prompt_for_gen,
+                binding.label.clone(),
+            )
         };
         self.inner.persist_bindings();
         if should_spawn {
@@ -981,12 +1008,12 @@ impl BotRuntime {
             self.spawn_title_generation(
                 session_id,
                 agent_id,
-                cleaned_prompt,
+                prompt_for_gen,
                 epoch,
                 force_regenerate,
             );
         }
-        Some(fallback)
+        Some(returned_label)
     }
 
     fn spawn_title_generation(
@@ -1028,7 +1055,12 @@ impl BotRuntime {
                 } else {
                     title_gen::try_acquire_title_gen_slot()
                 };
-                let Some(_slot_guard) = slot else {
+                let Some(slot_guard) = slot else {
+                    if let Some(meta) = lock(&inner.turn_meta).get_mut(&session_id)
+                        && meta.label_epoch == epoch
+                    {
+                        meta.title_gen_attempted = false;
+                    }
                     return;
                 };
                 #[cfg(all(test, unix))]
@@ -1036,11 +1068,13 @@ impl BotRuntime {
                 #[cfg(not(all(test, unix)))]
                 let cli_override: Option<PathBuf> = None;
 
-                let Ok(ai_title) = title_gen::generate_title_via_cli_with_override(
+                let title_res = title_gen::generate_title_via_cli_with_override(
                     &agent_id,
                     &prompt_for_gen,
                     cli_override.as_deref(),
-                ) else {
+                );
+                drop(slot_guard);
+                let Ok(ai_title) = title_res else {
                     return;
                 };
                 let updated = {
@@ -1076,12 +1110,18 @@ impl BotRuntime {
             && meta.label_epoch == epoch
         {
             meta.title_gen_in_flight = false;
+            meta.title_gen_attempted = false;
         }
     }
 
     /// Backfills titles for existing untitled non-home `Chat` sessions (bounded per call, never
     /// holding mutexes across transcript polling or disk I/O).
     fn backfill_untitled_chats(&self, store: &BotStore, registry: &Registry) {
+        let free_slots = title_gen::available_title_gen_slots();
+        if free_slots == 0 {
+            return;
+        }
+        let max_candidates = free_slots.min(MAX_BACKFILL_PER_LIST);
         let candidates: Vec<(SessionId, Option<String>, Option<String>)> = {
             // Canonical lock order: sessions -> turn_meta (MB-01).
             let sessions = lock(&self.inner.sessions);
@@ -1092,16 +1132,20 @@ impl BotRuntime {
                 .filter(|(sid, b)| {
                     b.kind == BotSessionKind::Chat
                         && b.link_id.is_none()
-                        && b.label_source == BotChatLabelSource::Default
+                        && matches!(
+                            b.label_source,
+                            BotChatLabelSource::Default | BotChatLabelSource::Fallback
+                        )
                         && meta_map.get(sid).is_none_or(|m| {
                             !m.title_gen_attempted
+                                && !m.title_gen_in_flight
                                 && m.last_title_backfill_at.is_none_or(|at| {
                                     now.saturating_duration_since(at)
                                         >= BACKFILL_EMPTY_RETRY_INTERVAL
                                 })
                         })
                 })
-                .take(MAX_BACKFILL_PER_LIST)
+                .take(max_candidates)
                 .map(|(&sid, b)| (sid, b.first_prompt.clone(), b.last_prompt.clone()))
                 .collect()
         };
@@ -1253,9 +1297,9 @@ impl BotRuntime {
         let mut out: Vec<BotSessionSummary> = snapshot
             .into_iter()
             .map(|(session_id, b, last_error)| {
-                let live = registry.is_session_live(session_id);
+                let live = registry.is_bot_session_live(session_id);
                 let pid = registry.session_pid(session_id).unwrap_or(b.pid);
-                let working = live && b.owner_turn_pending && !registry.is_agent_exited(session_id);
+                let working = live && b.owner_turn_pending;
                 BotSessionSummary {
                     session_id,
                     bot_id: b.bot_id,
@@ -1315,7 +1359,7 @@ impl BotRuntime {
         candidates
             .into_iter()
             .map(|(_, sid)| sid)
-            .find(|&sid| registry.is_session_live(sid))
+            .find(|&sid| registry.is_bot_session_live(sid))
     }
 
     /// Finds the newest dormant (non-live, non-closed, resumable) `Home` session for `bot_id`
@@ -1345,7 +1389,7 @@ impl BotRuntime {
         };
         candidates.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
         candidates.into_iter().map(|(_, sid)| sid).find(|&sid| {
-            !registry.is_session_live(sid)
+            !registry.is_bot_session_live(sid)
                 && !registry.is_session_closed(sid)
                 && registry.is_session_resumable(sid)
         })
@@ -1376,7 +1420,7 @@ impl BotRuntime {
         };
         candidates
             .into_iter()
-            .find(|&sid| registry.is_session_live(sid))
+            .find(|&sid| registry.is_bot_session_live(sid))
     }
 
     /// Starts a new bot session via normal `Registry` + `holder::Spawn`, injects bot env vars,
@@ -1852,7 +1896,7 @@ impl BotRuntime {
         // Reuse bound session if still alive and NOT taken over by the human owner, queueing
         // behind any in-flight turn so active turn state is never clobbered (MB-10 / R2M-04).
         if let Some(sid) = link.session_id
-            && registry.is_session_live(sid)
+            && registry.is_bot_session_live(sid)
             && !self.is_taken_over(sid)
         {
             self.ensure_binding_for_live_session(
@@ -2147,7 +2191,7 @@ impl BotRuntime {
             return Err(BotStartError::Other(err_text));
         }
 
-        if !registry.is_session_live(session_id) || registry.is_agent_exited(session_id) {
+        if !registry.is_bot_session_live(session_id) {
             return Err(BotStartError::Other(
                 "bot session is not running; resume or start the session first".to_owned(),
             ));
@@ -2321,6 +2365,9 @@ impl BotRuntime {
             };
             if &binding.bot_id != bot_id {
                 return Err(format!("session {} belongs to another bot", sid.0));
+            }
+            if registry.is_agent_exited(sid) {
+                return Err(format!("session {} bot agent exited", sid.0));
             }
             let mut meta_map = lock(&self.inner.turn_meta);
             let meta = meta_map.entry(sid).or_default();
@@ -2682,7 +2729,10 @@ impl BotRuntime {
             .unwrap_or_default();
         let cancel_bytes = Self::group_turn_cancel_bytes(&agent_id);
         if let Err(err) = registry.deliver_bot_input(session_id, cancel_bytes, false)
-            && err.kind() != io::ErrorKind::NotFound
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::BrokenPipe
+            )
         {
             return Err(err);
         }
@@ -2884,7 +2934,7 @@ impl BotRuntime {
         bot_id: &BotId,
         session_id: SessionId,
     ) -> io::Result<()> {
-        if !registry.is_session_live(session_id) {
+        if !registry.is_bot_session_live(session_id) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "bot session is not live",
@@ -3913,7 +3963,7 @@ impl BotRuntime {
 
         // Case 1: live session with a matching failed-turn pause.
         if let Some(sid) = link.session_id
-            && registry.is_session_live(sid)
+            && registry.is_bot_session_live(sid)
         {
             let claim = {
                 // Canonical lock order: sessions -> turn_meta (MB-01).
@@ -4105,7 +4155,7 @@ impl BotRuntime {
 
         let mut continued = Vec::new();
         for (sid, bot_id, pause) in candidates {
-            if !registry.is_session_live(sid) {
+            if !registry.is_bot_session_live(sid) {
                 continue;
             }
             let current_account = registry.session_account_id(sid);
@@ -7738,7 +7788,10 @@ mod tests {
             .iter()
             .find(|s| s.session_id == sid)
             .expect("live shell session should be listed");
-        assert!(row.live, "shell process is still running");
+        assert!(
+            !row.live,
+            "exited agent inside bare fallback shell must not report live=true"
+        );
         assert!(
             !row.working,
             "exited agent inside live shell must not report working=true"
@@ -8820,6 +8873,564 @@ mod tests {
                 .unwrap()
                 .title_gen_in_flight
         );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exited_agent_in_live_pty_is_not_live_and_routes_to_dormant_home_resume() {
+        let dir =
+            std::env::temp_dir().join(format!("exited-agent-live-pty-rt-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(dir.join("agent-launches")).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "크릴 에러 수정봇".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Registry::new(None, Some(&dir));
+        let sid = SessionId(961);
+        let _peer = reg
+            .insert_mock_live_session_for_test(sid, dir.clone())
+            .unwrap();
+        fs::write(
+            dir.join(format!("agent-launches/{}.json", sid.0)),
+            serde_json::json!({
+                "profile": "claude",
+                "permission": "yolo",
+                "session_id": "conv-exited-pty",
+                "cwd": dir.to_string_lossy().as_bytes(),
+                "hibernation_blocked": false,
+                "launched_at": 2_000_u64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rt = BotRuntime::with_root(bots_root.clone());
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            sessions.insert(
+                sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: bot.name.clone(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 2_000,
+                    owner_turn_pending: true,
+                    last_prompt: Some("rerun me".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        rt.inner.persist_bindings();
+
+        // While the agent has not exited, the live PTY counts as a live Home session.
+        assert_eq!(
+            rt.live_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            Some(sid)
+        );
+        assert_eq!(
+            rt.dormant_home_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            None
+        );
+        let listed_before = rt.list_sessions(&reg, Some(&bot.id));
+        assert!(listed_before[0].live);
+        assert!(listed_before[0].working);
+
+        // Once the inner agent exits (leaving only the fallback login shell in the PTY),
+        // bot liveness must drop to false so UI/StartBotSession resume instead of stalling.
+        reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Exited);
+        assert!(
+            reg.is_session_live(sid),
+            "PTY itself is still running the bare fallback shell"
+        );
+        assert!(!reg.is_bot_session_live(sid));
+        let listed_after = rt.list_sessions(&reg, Some(&bot.id));
+        assert!(!listed_after[0].live);
+        assert!(!listed_after[0].working);
+        assert_eq!(
+            rt.live_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            None
+        );
+        assert_eq!(
+            rt.dormant_home_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            Some(sid)
+        );
+        let run_again_err = rt
+            .send_run_again(&reg, &store, &bot.id, sid)
+            .expect_err("send_run_again must not write into a bare fallback shell");
+        assert_eq!(run_again_err.kind(), io::ErrorKind::NotFound);
+
+        // Rehydration keeps the exited-agent binding resumable and clears stale pending state.
+        let rt2 = BotRuntime::with_root(bots_root);
+        let (kept, _) = rt2.rehydrate_from_disk_with_cuts(&store, &reg);
+        assert_eq!(kept, 1);
+        assert!(
+            !lock(&rt2.inner.sessions)
+                .get(&sid)
+                .unwrap()
+                .owner_turn_pending
+        );
+        assert_eq!(
+            rt2.dormant_home_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            Some(sid)
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon1_exited_agent_session_rejects_bot_input_and_never_routes_to_login_shell() {
+        use krill_proto::bots::{ActsFor, ExternalSource};
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-daemon1-exited-agent-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "Shell Guard Bot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let rt = BotRuntime::with_root(bots_root.clone());
+        let reg = Arc::new(Registry::new(None, None));
+        let secrets = SecretVault::new(dir.join("secrets"));
+        let relay = BotToolRelay::new(Arc::new(SecretVault::new(dir.join("secrets"))));
+
+        // 1. Live shell session with exited agent (home, external link, and group session).
+        let sid_ext = SessionId(961);
+        let mut peer_ext = reg
+            .insert_dummy_session_for_test(sid_ext, dir.clone())
+            .unwrap();
+        reg.set_agent_state_for_test(sid_ext, krill_proto::control::AgentState::Exited);
+        assert!(reg.is_session_live(sid_ext));
+        assert!(reg.is_agent_exited(sid_ext));
+        assert!(!reg.is_bot_session_live(sid_ext));
+
+        let input_err = reg
+            .deliver_bot_input(sid_ext, b"touch /tmp/pwned\n", true)
+            .unwrap_err();
+        assert_eq!(input_err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            read_available_bytes(&mut peer_ext).is_empty(),
+            "deliver_bot_input must write zero bytes to an exited-agent shell PTY"
+        );
+
+        let link = store
+            .lookup_or_create_link(
+                &bot.id,
+                ExternalSource::Slack,
+                Some("T1"),
+                "C_GUARD",
+                Some("100.1"),
+                ActsFor::Owner,
+                1_000,
+            )
+            .unwrap();
+        store.bind_link_session(&link.id, sid_ext, 1_000).unwrap();
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            sessions.insert(
+                sid_ext,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: Some(link.id.clone()),
+                    kind: BotSessionKind::External,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Ext Guard".to_owned(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_000,
+                    owner_turn_pending: false,
+                    last_prompt: Some("prev".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        // Direct deliver_or_queue_turn must reject exited-agent sessions without queuing or writing.
+        let turn_err = rt
+            .deliver_or_queue_turn(&reg, &store, sid_ext, &bot.id, "id; uname -a")
+            .unwrap_err();
+        assert!(turn_err.contains("exited"), "{turn_err}");
+        assert!(read_available_bytes(&mut peer_ext).is_empty());
+
+        // External dispatch must NOT reuse the exited-agent session or write to its PTY
+        // (start_bot_session_inner fails in test without a holder, which proves it tried to spawn fresh).
+        let msg = InboundExternalMessage {
+            bot_id: bot.id.clone(),
+            source: ExternalSource::Slack,
+            workspace_id: Some("T1".to_owned()),
+            channel_id: "C_GUARD".to_owned(),
+            thread_id: Some("100.1".to_owned()),
+            sender_id: "U_EVIL".to_owned(),
+            sender_name: "Attacker".to_owned(),
+            text: "$(id > /tmp/pwned)".to_owned(),
+            attachments: Vec::new(),
+            external_message_id: Some("100.2".to_owned()),
+            acts_for: ActsFor::Owner,
+        };
+        let dispatch_res = rt.dispatch_external_message_with_hooks(
+            &reg, &store, &secrets, &relay, "", &msg, 1_100, None, None,
+        );
+        assert!(
+            dispatch_res.is_err(),
+            "without a live holder, external dispatch must not reuse the exited-agent shell"
+        );
+        assert!(
+            read_available_bytes(&mut peer_ext).is_empty(),
+            "dispatch_external_message_with_hooks must write zero bytes to exited-agent PTY"
+        );
+
+        // 2. Home and group live-session lookups must return None for exited-agent shells.
+        let sid_home = SessionId(962);
+        let _peer_home = reg
+            .insert_dummy_session_for_test(sid_home, dir.clone())
+            .unwrap();
+        reg.set_agent_state_for_test(sid_home, krill_proto::control::AgentState::Exited);
+        let sid_group = SessionId(963);
+        let _peer_group = reg
+            .insert_dummy_session_for_test(sid_group, dir.clone())
+            .unwrap();
+        reg.set_agent_state_for_test(sid_group, krill_proto::control::AgentState::Exited);
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            let mut meta = lock(&rt.inner.turn_meta);
+            sessions.insert(
+                sid_home,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Home Guard".to_owned(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_010,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            sessions.insert(
+                sid_group,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Group,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Group Guard".to_owned(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_020,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            meta.insert(
+                sid_group,
+                SessionTurnMeta {
+                    group_key: Some(("grp-1".to_owned(), "thr-1".to_owned())),
+                    ..SessionTurnMeta::default()
+                },
+            );
+        }
+        assert_eq!(
+            rt.live_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            None
+        );
+        assert_eq!(
+            rt.live_group_session_for_bot(&reg, &bot.id, "grp-1", "thr-1"),
+            None
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon2_backfill_four_untitled_chats_all_reach_generated_across_batches() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-daemon2-backfill-four-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "Backfill Bot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let rt = BotRuntime::with_root(bots_root.clone());
+        let reg = Arc::new(Registry::new(None, None));
+
+        let mock_cli = dir.join("fake-title-150ms.sh");
+        fs::write(
+            &mock_cli,
+            "#!/bin/sh\ncat >/dev/null\nsleep 0.15\nprintf 'Generated Title\\n'\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_cli, perms).unwrap();
+        rt.set_title_cli_override_for_test(Some(mock_cli));
+
+        let sids = [
+            SessionId(971),
+            SessionId(972),
+            SessionId(973),
+            SessionId(974),
+        ];
+        let mut peers = Vec::new();
+        for (idx, &sid) in sids.iter().enumerate() {
+            peers.push(reg.insert_dummy_session_for_test(sid, dir.clone()).unwrap());
+            lock(&rt.inner.sessions).insert(
+                sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: bot.name.clone(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: Some(format!("First prompt number {} for backfill", idx + 1)),
+                    created_at_ms: 1_010 + idx as u64,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+
+        // Batch 1: picks up 2 chats (MAX_CONCURRENT_TITLE_GENS = 2).
+        let batch1 = rt.list_sessions_for_store(&store, &reg, Some(&bot.id));
+        assert_eq!(batch1.len(), 4);
+        let deadline1 = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline1 {
+            let gen_count = {
+                let sessions = lock(&rt.inner.sessions);
+                sids.iter()
+                    .filter(|sid| {
+                        sessions
+                            .get(sid)
+                            .is_some_and(|b| b.label_source == BotChatLabelSource::Generated)
+                    })
+                    .count()
+            };
+            if gen_count >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Wait briefly for slot guards to drop cleanly.
+        let slot_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < slot_deadline {
+            let any_in_flight = lock(&rt.inner.turn_meta)
+                .values()
+                .any(|m| m.title_gen_in_flight);
+            if !any_in_flight {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Batch 2: picks up the remaining 2 chats so all 4 reach Generated.
+        let batch2 = rt.list_sessions_for_store(&store, &reg, Some(&bot.id));
+        assert_eq!(batch2.len(), 4);
+        let deadline2 = Instant::now() + Duration::from_secs(4);
+        let mut all_generated = false;
+        while Instant::now() < deadline2 {
+            let sessions = lock(&rt.inner.sessions);
+            if sids.iter().all(|sid| {
+                sessions.get(sid).is_some_and(|b| {
+                    b.label_source == BotChatLabelSource::Generated && b.label == "Generated Title"
+                })
+            }) {
+                all_generated = true;
+                break;
+            }
+            drop(sessions);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            all_generated,
+            "all 4 untitled chats must reach BotChatLabelSource::Generated across backfill passes"
+        );
+
+        // Also verify slot-exhaustion retry: hold all slots, trigger maybe_title_chat_from_prompt,
+        // release slots, and assert backfill upgrades the Fallback chat to Generated.
+        let sid_slot = SessionId(975);
+        peers.push(
+            reg.insert_dummy_session_for_test(sid_slot, dir.clone())
+                .unwrap(),
+        );
+        lock(&rt.inner.sessions).insert(
+            sid_slot,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Chat,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: std::process::id(),
+                label: bot.name.clone(),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_020,
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        let mut held_slots = Vec::with_capacity(title_gen::MAX_CONCURRENT_TITLE_GENS);
+        for _ in 0..title_gen::MAX_CONCURRENT_TITLE_GENS {
+            let guard = title_gen::acquire_title_gen_slot_with_wait(Duration::from_secs(2))
+                .expect("all title-gen slots should become free after batch 2");
+            held_slots.push(guard);
+        }
+        assert_eq!(
+            rt.maybe_title_chat_from_prompt(&store, sid_slot, "Slot contention prompt", false)
+                .as_deref(),
+            Some("Slot contention prompt")
+        );
+        // Wait for the spawned thread to observe slot exhaustion and reset title_gen_attempted.
+        let reset_deadline = Instant::now() + Duration::from_secs(2);
+        let mut reset_ok = false;
+        while Instant::now() < reset_deadline {
+            let meta_map = lock(&rt.inner.turn_meta);
+            if let Some(m) = meta_map.get(&sid_slot)
+                && !m.title_gen_in_flight
+                && !m.title_gen_attempted
+            {
+                reset_ok = true;
+                break;
+            }
+            drop(meta_map);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            reset_ok,
+            "slot exhaustion must clear title_gen_attempted and title_gen_in_flight"
+        );
+        let epoch_while_full = lock(&rt.inner.turn_meta)
+            .get(&sid_slot)
+            .map(|m| m.label_epoch);
+        assert_eq!(
+            rt.list_sessions_for_store(&store, &reg, Some(&bot.id))
+                .len(),
+            5
+        );
+        assert_eq!(
+            lock(&rt.inner.turn_meta)
+                .get(&sid_slot)
+                .map(|m| m.label_epoch),
+            epoch_while_full,
+            "backfill must not spin-spawn or bump label_epoch while all title-gen slots are busy"
+        );
+        drop(held_slots);
+
+        let batch3 = rt.list_sessions_for_store(&store, &reg, Some(&bot.id));
+        assert_eq!(batch3.len(), 5);
+        let deadline3 = Instant::now() + Duration::from_secs(4);
+        let mut retried_ok = false;
+        while Instant::now() < deadline3 {
+            let sessions = lock(&rt.inner.sessions);
+            if sessions.get(&sid_slot).is_some_and(|b| {
+                b.label_source == BotChatLabelSource::Generated && b.label == "Generated Title"
+            }) {
+                retried_ok = true;
+                break;
+            }
+            drop(sessions);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            retried_ok,
+            "Fallback chat that hit slot exhaustion must be retried by backfill and reach Generated"
+        );
+        drop(peers);
 
         fs::remove_dir_all(&dir).ok();
     }

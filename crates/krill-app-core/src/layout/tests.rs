@@ -1444,3 +1444,45 @@ fn zoom_transfers_focus_and_navigation_while_zoomed_transfers_zoom() {
     assert_eq!(l.zoomed_pane(), None);
     assert_eq!(l.focused(), Some(PaneId(0)));
 }
+
+#[test]
+fn new_tab_inherits_remote_host_and_open_file_on_clears_foreign_host_launch() {
+    let mut l = Layout::default(); // PaneId(0)
+    let remote = HostId::Remote("studio".into());
+    l.set_host(PaneId(0), remote.clone());
+    l.set_launch(
+        PaneId(0),
+        Create {
+            program: Program::Login,
+            cwd: b"/remote/app".to_vec(),
+            cols: 80,
+            rows: 24,
+            account: None,
+        },
+    );
+
+    // (1) new_tab from a focused remote pane inherits both HostId and launch.cwd.
+    l.new_tab();
+    let new_pane = l.focused().unwrap();
+    assert_eq!(l.host(new_pane), &remote);
+    assert_eq!(
+        l.launch(new_pane).map(|c| c.cwd.as_slice()),
+        Some(b"/remote/app".as_slice())
+    );
+
+    // (2) open_file_on a different host (Local) must not retain the remote host's launch.cwd.
+    let file_pane = l.open_file_on(HostId::Local, PathBuf::from("/local/app/main.rs"));
+    assert_eq!(l.host(file_pane), &HostId::Local);
+    assert_eq!(l.launch(file_pane), None);
+    assert_eq!(l.file(file_pane), Some(Path::new("/local/app/main.rs")));
+
+    // (3) open_file_on the same host keeps the inherited launch for workspace grouping.
+    l.activate(0);
+    l.focus(PaneId(0));
+    let remote_file_pane = l.open_file_on(remote.clone(), PathBuf::from("/remote/app/lib.rs"));
+    assert_eq!(l.host(remote_file_pane), &remote);
+    assert_eq!(
+        l.launch(remote_file_pane).map(|c| c.cwd.as_slice()),
+        Some(b"/remote/app".as_slice())
+    );
+}
