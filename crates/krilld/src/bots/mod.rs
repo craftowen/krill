@@ -515,6 +515,21 @@ impl BotsManager {
         self.runtime.bot_for_session(session_id)
     }
 
+    /// Returns `true` if `session_id` is currently bound to a bot runtime session.
+    pub(crate) fn is_bot_session(&self, session_id: SessionId) -> bool {
+        self.runtime.is_bot_session(session_id)
+    }
+
+    /// Returns `true` while `session_id` has an active bot turn (`owner_turn_pending`).
+    pub(crate) fn has_pending_turn(&self, session_id: SessionId) -> bool {
+        self.runtime.turn_running(session_id)
+    }
+
+    /// Returns `true` while `session_id` has queued bot follow-up turns (`pending_turns`).
+    pub(crate) fn has_queued_turns(&self, session_id: SessionId) -> bool {
+        self.runtime.has_queued_turns(session_id)
+    }
+
     /// Routes an owner prompt through [`BotRuntime::deliver_owner_prompt`] after ensuring runtime
     /// bindings are rehydrated (`DAEMON-2`).
     pub(crate) fn deliver_owner_prompt_in(

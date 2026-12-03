@@ -373,6 +373,8 @@ fn main() -> ExitCode {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         r.tick_bots_periodic(&bot_state_dir, std::time::SystemTime::now());
+                        r.sweep_idle_chats();
+                        r.reap_idle_codex_servers();
                     }))
                     .is_err()
                     {
@@ -463,6 +465,7 @@ fn main() -> ExitCode {
         if let Some(bots) = registry.bots_if_initialized() {
             bots.shutdown();
         }
+        registry.shutdown_codex_servers();
         registry.flush_persistence(std::time::Duration::from_secs(2));
         return ExitCode::FAILURE;
     }
@@ -471,6 +474,7 @@ fn main() -> ExitCode {
     if let Some(bots) = registry.bots_if_initialized() {
         bots.shutdown();
     }
+    registry.shutdown_codex_servers();
     registry.flush_persistence(std::time::Duration::from_secs(2));
     drop(done);
     tracing::info!("daemon handover complete");

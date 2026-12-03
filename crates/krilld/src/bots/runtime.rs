@@ -2561,6 +2561,19 @@ impl BotRuntime {
             .is_some_and(|b| b.owner_turn_pending)
     }
 
+    /// True while the bot session `sid` has at least one queued follow-up turn in `pending_turns`.
+    pub fn has_queued_turns(&self, sid: SessionId) -> bool {
+        // Canonical lock order: `sessions` -> `turn_meta`.
+        let sessions = lock(&self.inner.sessions);
+        if !sessions.contains_key(&sid) {
+            return false;
+        }
+        let turn_meta = lock(&self.inner.turn_meta);
+        turn_meta
+            .get(&sid)
+            .is_some_and(|m| !m.pending_turns.is_empty())
+    }
+
     /// Refreshes the in-memory `MEMORY.md` baseline snapshot for all live sessions of `bot_id`
     /// after an owner-authorized memory edit/forget/undo/tidy so the next `Stop` hook does not
     /// misclassify intentional changes as silent bot deletions (`system:heal`).

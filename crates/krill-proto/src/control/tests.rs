@@ -1771,3 +1771,41 @@ fn reply_bot_tag_matches_derived_discriminant() {
     let encoded = postcard::to_stdvec(&Reply::Bot(crate::bots::BotRpcResponse::Ok)).unwrap();
     assert_eq!(encoded[0], 33);
 }
+
+#[test]
+fn search_sessions_wire_roundtrip_and_additive_tags() {
+    let req = Request::SearchSessions {
+        query: "oauth refresh".into(),
+        agent: Some("claude,bot".into()),
+        cwd: Some("/work/krill".into()),
+        limit: Some(25),
+    };
+    let req_raw = postcard::to_stdvec(&req).unwrap();
+    assert_eq!(
+        req_raw[0], 34,
+        "SearchSessions must be appended after Voice (30), FireAutomationEvent (31), ForkChatSession (32), RewindChatSession (33)"
+    );
+    roundtrip(&req);
+
+    let reply = Reply::SessionSearchResults(vec![SessionSearchHit {
+        agent: "claude".into(),
+        session_id: "11111111-2222-4333-8444-555555555555".into(),
+        cwd: "/work/krill".into(),
+        title: "OAuth refresh fix".into(),
+        snippet: "Added mutex guard around OAuth refresh".into(),
+        role: "assistant".into(),
+        match_ranges: vec![
+            SessionSearchMatchRange { start: 25, end: 30 },
+            SessionSearchMatchRange { start: 31, end: 38 },
+        ],
+        updated_at_ms: 1_760_000_200_000,
+        score: 135,
+        resume_command: "claude --resume 11111111-2222-4333-8444-555555555555".into(),
+    }]);
+    let reply_raw = postcard::to_stdvec(&reply).unwrap();
+    assert_eq!(
+        reply_raw[0], 38,
+        "SessionSearchResults must be appended after Voice (34), AutomationEventFired (35), ChatSessionForked (36), ChatSessionRewound (37)"
+    );
+    roundtrip(&reply);
+}

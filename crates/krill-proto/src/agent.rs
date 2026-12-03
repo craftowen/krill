@@ -1223,8 +1223,96 @@ pub fn capture(mut cmd: Command, timeout: Duration) -> Option<String> {
     status.success().then_some(out)
 }
 
+/// Native chat & bot idle auto-stop disabled sentinel (`0` = Never, Orca parity).
+pub const NATIVE_CHAT_IDLE_STOP_NEVER: u32 = 0;
+
+/// Default idle window in minutes before stopping an idle native chat or bot agent (Orca parity).
+pub const DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES: u32 = 30;
+
+/// Allowed preset minute choices for native chat & bot idle auto-stop (Orca parity).
+pub const NATIVE_CHAT_IDLE_STOP_MINUTE_CHOICES: [u32; 8] =
+    [15, 30, 60, 120, 240, 480, 1440, NATIVE_CHAT_IDLE_STOP_NEVER];
+
+/// Returns `true` when `minutes` is one of the standard preset choices in
+/// [`NATIVE_CHAT_IDLE_STOP_MINUTE_CHOICES`].
+#[must_use]
+pub const fn is_native_chat_idle_stop_choice(minutes: u32) -> bool {
+    matches!(
+        minutes,
+        15 | 30 | 60 | 120 | 240 | 480 | 1440 | NATIVE_CHAT_IDLE_STOP_NEVER
+    )
+}
+
+/// Validates a persisted `native_chat_idle_stop_minutes` setting value, falling back to
+/// [`DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES`] when absent, negative, or out of `u32` range.
+#[must_use]
+pub fn native_chat_idle_stop_minutes(raw: Option<i64>) -> u32 {
+    match raw {
+        Some(minutes) if minutes >= 0 => {
+            u32::try_from(minutes).unwrap_or(DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES)
+        }
+        _ => DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES,
+    }
+}
+
+/// Returns the idle window in milliseconds before stopping an idle chat or bot agent,
+/// or `None` when disabled (`0` = Never).
+#[must_use]
+pub fn native_chat_idle_stop_ms(minutes: Option<u32>) -> Option<u64> {
+    let mins = minutes.unwrap_or(DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES);
+    if mins == NATIVE_CHAT_IDLE_STOP_NEVER {
+        None
+    } else {
+        Some(u64::from(mins).saturating_mul(60_000))
+    }
+}
+
+/// Returns the idle window as a [`Duration`], or `None` when disabled (`0` = Never).
+#[must_use]
+pub fn native_chat_idle_stop_duration(minutes: Option<u32>) -> Option<Duration> {
+    native_chat_idle_stop_ms(minutes).map(Duration::from_millis)
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod native_chat_idle_stop_tests {
+    use super::*;
+
+    #[test]
+    fn choices_and_defaults_match_orca_parity() {
+        assert_eq!(NATIVE_CHAT_IDLE_STOP_NEVER, 0);
+        assert_eq!(DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES, 30);
+        assert_eq!(
+            NATIVE_CHAT_IDLE_STOP_MINUTE_CHOICES,
+            [15, 30, 60, 120, 240, 480, 1440, 0]
+        );
+        for choice in NATIVE_CHAT_IDLE_STOP_MINUTE_CHOICES {
+            assert!(is_native_chat_idle_stop_choice(choice));
+        }
+        assert!(!is_native_chat_idle_stop_choice(45));
+    }
+
+    #[test]
+    fn minutes_and_ms_conversion_handles_never_and_invalid_values() {
+        assert_eq!(native_chat_idle_stop_minutes(None), 30);
+        assert_eq!(native_chat_idle_stop_minutes(Some(-5)), 30);
+        assert_eq!(native_chat_idle_stop_minutes(Some(0)), 0);
+        assert_eq!(native_chat_idle_stop_minutes(Some(120)), 120);
+        assert_eq!(native_chat_idle_stop_minutes(Some(i64::MAX)), 30);
+
+        assert_eq!(native_chat_idle_stop_ms(None), Some(30 * 60_000));
+        assert_eq!(native_chat_idle_stop_ms(Some(0)), None);
+        assert_eq!(native_chat_idle_stop_ms(Some(15)), Some(900_000));
+        assert_eq!(native_chat_idle_stop_ms(Some(1440)), Some(86_400_000));
+        assert_eq!(native_chat_idle_stop_duration(Some(0)), None);
+        assert_eq!(
+            native_chat_idle_stop_duration(Some(30)),
+            Some(Duration::from_mins(30))
+        );
+    }
+}
 
 /// A `.cmd` shim's cmd.exe is the child; its grandchild holds stdout. Timing out must end both.
 #[cfg(all(test, windows))]
