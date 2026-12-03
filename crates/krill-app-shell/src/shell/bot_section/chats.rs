@@ -674,6 +674,7 @@ impl Shell {
             return;
         }
         let Some(rpc) = self.bot_rpc_on(&host) else {
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
             cx.notify();
             return;
         };
@@ -730,6 +731,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(rpc) = self.bot_rpc_on(host) else {
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let host_owned = host.clone();

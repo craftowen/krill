@@ -172,10 +172,14 @@ pub(super) fn detect_autocomplete_trigger(
         && !rest.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         && !rest.contains('/')
     {
+        let after_cursor = text.get(cursor..).unwrap_or("");
+        let tail_len = after_cursor
+            .find(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '/')
+            .unwrap_or(after_cursor.len());
         return Some(AutocompleteTrigger {
             kind: AutocompleteKind::Slash,
             query: rest.to_owned(),
-            replace_range: line_start..cursor,
+            replace_range: line_start..(cursor + tail_len),
         });
     }
 
@@ -756,9 +760,11 @@ fn read_markdown_description(path: &Path) -> String {
     }
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.lines();
+    let mut had_frontmatter = false;
     if let Some(first) = lines.next()
         && first.trim() == "---"
     {
+        had_frontmatter = true;
         for line in lines.by_ref() {
             let trimmed = line.trim();
             if trimmed == "---" {
@@ -773,7 +779,12 @@ fn read_markdown_description(path: &Path) -> String {
             }
         }
     }
-    for line in text.lines() {
+    let body_lines: Box<dyn Iterator<Item = &str>> = if had_frontmatter {
+        Box::new(lines)
+    } else {
+        Box::new(text.lines())
+    };
+    for line in body_lines {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed == "---" || trimmed.starts_with('#') {
             continue;
@@ -902,7 +913,7 @@ pub(super) fn scan_slash_catalog(
                         collect_skill_dir(&anc.join(".opencode/skills"), &mut raw);
                         collect_skill_dir(&anc.join(".agents/skills"), &mut raw);
                     }
-                    "pi" => {
+                    "pi" | "omp" => {
                         collect_command_md_dir(&anc.join(".pi/prompts"), &mut raw);
                         collect_skill_dir(&anc.join(".pi/skills"), &mut raw);
                         collect_skill_dir(&anc.join(".agents/skills"), &mut raw);
@@ -937,7 +948,7 @@ pub(super) fn scan_slash_catalog(
                     collect_skill_dir(&home.join(".config/opencode/skills"), &mut raw);
                     collect_skill_dir(&home.join(".agents/skills"), &mut raw);
                 }
-                "pi" => {
+                "pi" | "omp" => {
                     collect_command_md_dir(&home.join(".pi/agent/prompts"), &mut raw);
                     collect_skill_dir(&home.join(".pi/agent/skills"), &mut raw);
                     collect_skill_dir(&home.join(".agents/skills"), &mut raw);
@@ -951,15 +962,16 @@ pub(super) fn scan_slash_catalog(
         }
     }
 
-    let query_lower = strip_control_chars(query).to_lowercase();
+    let query_lower = krill_app_core::jump::normalize_search_str(&strip_control_chars(query));
     let mut seen = BTreeSet::new();
     let mut ranked: Vec<(u8, usize, String, String, AutocompleteSource)> = Vec::new();
     for (idx, (slug, desc, source)) in raw.into_iter().enumerate() {
-        let key_lower = slug.to_lowercase();
+        let key_lower = krill_app_core::jump::normalize_search_str(&slug);
         if !seen.insert(key_lower.clone()) {
             continue;
         }
         let desc_clean = strip_control_chars(&desc);
+        let desc_norm = krill_app_core::jump::normalize_search_str(&desc_clean);
         let rank = if query_lower.is_empty() {
             match source {
                 AutocompleteSource::Builtin => 0,
@@ -973,7 +985,7 @@ pub(super) fn scan_slash_catalog(
             1
         } else if key_lower.contains(&query_lower) {
             2
-        } else if desc_clean.to_lowercase().contains(&query_lower) {
+        } else if desc_norm.contains(&query_lower) {
             3
         } else {
             continue;
@@ -1513,6 +1525,40 @@ mod tests {
         let remote_hwp = parse_remote_mention_items(&remote_json, "한글.hwp").unwrap();
         assert_eq!(remote_hwp.len(), 1);
         assert!(has_ext(&remote_hwp[0].label, "hwp"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn slash_trigger_replaces_full_token_and_frontmatter_body_and_omp_nfd_work() {
+        // CHAT-18a: cursor in the middle of `/model` replaces the whole `/model` token.
+        let trigger = detect_autocomplete_trigger("/model extra", 3).expect("slash trigger");
+        assert_eq!(trigger.kind, AutocompleteKind::Slash);
+        assert_eq!(trigger.query, "mo");
+        assert_eq!(trigger.replace_range, 0..6);
+
+        // CHAT-11c: frontmatter without `description:` reads the first body line, not `---`.
+        let dir = temp_test_dir("slash-omp-nfd");
+        let nfd_skill = "\u{1100}\u{1161}\u{1102}\u{1161}"; // NFD "가나"
+        let skill_dir = dir.join(".pi/agent/skills").join(nfd_skill);
+        fs::create_dir_all(&skill_dir).unwrap();
+        let md_path = skill_dir.join("SKILL.md");
+        fs::write(
+            &md_path,
+            "---\nname: test\n---\n# Heading\nActual body description\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_markdown_description(&md_path),
+            "Actual body description"
+        );
+
+        // CHAT-11b + CHAT-18b: `omp` scans `.pi/agent/skills` and matches NFC query against NFD skill name.
+        let hits = scan_slash_catalog(Some(&dir), None, "omp", true, "가나");
+        assert!(
+            hits.iter().any(|c| c.detail == "Actual body description"),
+            "omp must scan .pi/agent/skills and match NFC '가나' against NFD skill: {hits:?}"
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

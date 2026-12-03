@@ -1563,24 +1563,17 @@ impl BotStore {
         let mut reqs: Vec<BotAccessRequest> = self.read_json_or_default(ACCESS_REQUESTS_FILE)?;
         let mut meta_map: BTreeMap<String, AccessMetaEntry> =
             self.read_json_or_default(ACCESS_META_FILE)?;
-        if let Some(existing) = reqs
-            .iter()
-            .find(|r| &r.bot_id == bot_id && r.source == source && r.sender_id == sender_id)
-        {
+        if let Some(existing) = reqs.iter().find(|r| {
+            &r.bot_id == bot_id
+                && r.source == source
+                && r.sender_id == sender_id
+                && meta_map
+                    .get(&r.token)
+                    .and_then(|m| m.workspace_id.as_deref())
+                    == workspace_id
+        }) {
             return Ok(match existing.status {
-                BotAccessRequestStatus::Approved => {
-                    if let Some(ws) = workspace_id {
-                        let stored_ws = meta_map
-                            .get(&existing.token)
-                            .and_then(|m| m.workspace_id.as_deref());
-                        if stored_ws.is_some_and(|w| w != ws) {
-                            return Ok(AccessDecision::Denied(
-                                "sender is approved for a different workspace".to_owned(),
-                            ));
-                        }
-                    }
-                    AccessDecision::Allowed
-                }
+                BotAccessRequestStatus::Approved => AccessDecision::Allowed,
                 BotAccessRequestStatus::Pending => {
                     if let Some(meta) = meta_map.get_mut(&existing.token)
                         && now_ms.saturating_sub(meta.last_notified_ms) >= ACCESS_NOTIFY_THROTTLE_MS
@@ -1669,10 +1662,11 @@ impl BotStore {
         if approve {
             let mut bots: Vec<BotConfig> = self.read_bots()?;
             if let Some(bot) = bots.iter_mut().find(|b| b.id == decided.bot_id) {
-                let already = bot
-                    .members
-                    .iter()
-                    .any(|m| m.source == decided.source && m.id == decided.sender_id);
+                let already = bot.members.iter().any(|m| {
+                    m.source == decided.source
+                        && m.id == decided.sender_id
+                        && m.workspace_id == workspace_id
+                });
                 if !already {
                     bot.members.push(BotMember {
                         id: decided.sender_id.clone(),
@@ -2112,31 +2106,56 @@ impl BotStore {
             return Ok((candidates, Vec::new()));
         }
 
+        let imported = self.import_external_candidates_batch(&candidates, now_ms, |_| Ok(()))?;
+        Ok((candidates, imported))
+    }
+
+    fn import_external_candidates_batch(
+        &self,
+        candidates: &[ExternalBotCandidate],
+        now_ms: u64,
+        mut on_after_candidate: impl FnMut(&BotConfig) -> io::Result<()>,
+    ) -> io::Result<Vec<BotConfig>> {
         let _guard = lock(&self.io_lock);
         let mut bots: Vec<BotConfig> = self.read_bots()?;
         let mut imported_ledger: BTreeMap<String, String> =
             self.read_json_or_default(IMPORTED_SOURCES_FILE)?;
         let mut imported = Vec::new();
+        let mut created_homes: Vec<PathBuf> = Vec::new();
 
-        for cand in &candidates {
-            if let Some(cfg) = self.import_external_candidate(
-                cand,
-                None,
-                false,
-                &mut bots,
-                &mut imported_ledger,
-                now_ms,
-            )? {
-                imported.push(cfg);
+        let batch_result = (|| -> io::Result<()> {
+            for cand in candidates {
+                if let Some((cfg, created_home)) = self.import_external_candidate(
+                    cand,
+                    None,
+                    false,
+                    &mut bots,
+                    &mut imported_ledger,
+                    now_ms,
+                )? {
+                    if let Some(home) = created_home {
+                        created_homes.push(home);
+                    }
+                    on_after_candidate(&cfg)?;
+                    imported.push(cfg);
+                }
             }
+
+            if !imported.is_empty() {
+                self.write_json(IMPORTED_SOURCES_FILE, &imported_ledger)?;
+                self.write_json(BOTS_INDEX_FILE, &bots)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = batch_result {
+            for home in created_homes {
+                fs::remove_dir_all(&home).ok();
+            }
+            return Err(err);
         }
 
-        if !imported.is_empty() {
-            self.write_json(BOTS_INDEX_FILE, &bots)?;
-            self.write_json(IMPORTED_SOURCES_FILE, &imported_ledger)?;
-        }
-
-        Ok((candidates, imported))
+        Ok(imported)
     }
 
     /// Returns active `(canonical_source_path, bot_id)` pairs from `imported_sources.json`.
@@ -2194,7 +2213,7 @@ impl BotStore {
         let mut bots: Vec<BotConfig> = self.read_json_or_default(BOTS_INDEX_FILE)?;
         let mut imported_ledger: BTreeMap<String, String> =
             self.read_json_or_default(IMPORTED_SOURCES_FILE)?;
-        let cfg = self
+        let (cfg, created_home) = self
             .import_external_candidate(
                 &cand,
                 Some(params),
@@ -2204,8 +2223,17 @@ impl BotStore {
                 now_ms,
             )?
             .ok_or_else(|| io::Error::other("import produced no bot"))?;
-        self.write_json(BOTS_INDEX_FILE, &bots)?;
-        self.write_json(IMPORTED_SOURCES_FILE, &imported_ledger)?;
+        let persist = (|| -> io::Result<()> {
+            self.write_json(IMPORTED_SOURCES_FILE, &imported_ledger)?;
+            self.write_json(BOTS_INDEX_FILE, &bots)?;
+            Ok(())
+        })();
+        if let Err(err) = persist {
+            if let Some(home) = created_home {
+                fs::remove_dir_all(&home).ok();
+            }
+            return Err(err);
+        }
         Ok(cfg)
     }
 
@@ -2217,7 +2245,7 @@ impl BotStore {
         bots: &mut Vec<BotConfig>,
         imported_ledger: &mut BTreeMap<String, String>,
         now_ms: u64,
-    ) -> io::Result<Option<BotConfig>> {
+    ) -> io::Result<Option<(BotConfig, Option<PathBuf>)>> {
         let src_dir = Path::new(&cand.path);
         let canonical_key = canonicalize(src_dir)
             .map_or_else(|_| cand.path.clone(), |p| p.to_string_lossy().into_owned());
@@ -2394,7 +2422,8 @@ impl BotStore {
             imported_ledger.insert(canonical_key, cfg.id.as_str().to_owned());
         }
         bots.push(cfg.clone());
-        Ok(Some(cfg))
+        let created_home = (!home_existed).then_some(home_path);
+        Ok(Some((cfg, created_home)))
     }
 
     /// The bot's Items, Look around and Memory upkeep presets; defaults until changed.
@@ -4202,6 +4231,194 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn access_requests_and_members_are_scoped_independently_per_workspace() {
+        let root =
+            std::env::temp_dir().join(format!("krill-store-daemon20-ws-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let store = BotStore::new(root.clone());
+
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "MultiGuild Bot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // Request and approve user U1 in Guild A.
+        let AccessDecision::Pending(req_a) = store
+            .check_or_request_access_with_workspace(
+                &bot.id,
+                ExternalSource::Discord,
+                Some("GUILD_A"),
+                "U1",
+                "Alice",
+                "CH_A",
+                1_100,
+            )
+            .unwrap()
+        else {
+            panic!("expected pending in Guild A");
+        };
+        store
+            .decide_access_request(&req_a.token, true, 1_200)
+            .unwrap();
+        assert_eq!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Discord,
+                    Some("GUILD_A"),
+                    "U1",
+                    "Alice",
+                    "CH_A",
+                    1_300,
+                )
+                .unwrap(),
+            AccessDecision::Allowed
+        );
+
+        // Same user U1 in Guild B must get an independent Pending request (NOT Denied).
+        let AccessDecision::Pending(req_b) = store
+            .check_or_request_access_with_workspace(
+                &bot.id,
+                ExternalSource::Discord,
+                Some("GUILD_B"),
+                "U1",
+                "Alice",
+                "CH_B",
+                1_400,
+            )
+            .unwrap()
+        else {
+            panic!("expected independent pending request in Guild B");
+        };
+        assert_ne!(req_a.token, req_b.token);
+
+        // Approving Guild B must add a second BotMember scoped to Guild B without deduping against Guild A.
+        store
+            .decide_access_request(&req_b.token, true, 1_500)
+            .unwrap();
+        let updated = store.get_bot(&bot.id).unwrap().unwrap();
+        let ws_list: Vec<Option<&str>> = updated
+            .members
+            .iter()
+            .filter(|m| m.source == ExternalSource::Discord && m.id == "U1")
+            .map(|m| m.workspace_id.as_deref())
+            .collect();
+        assert_eq!(ws_list, vec![Some("GUILD_A"), Some("GUILD_B")]);
+
+        // Both Guild A and Guild B are now Allowed; Guild C still gets its own Pending request.
+        assert_eq!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Discord,
+                    Some("GUILD_B"),
+                    "U1",
+                    "Alice",
+                    "CH_B",
+                    1_600,
+                )
+                .unwrap(),
+            AccessDecision::Allowed
+        );
+        assert!(matches!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Discord,
+                    Some("GUILD_C"),
+                    "U1",
+                    "Alice",
+                    "CH_C",
+                    1_700,
+                )
+                .unwrap(),
+            AccessDecision::Pending(_)
+        ));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn import_external_bots_rolls_back_created_homes_on_mid_batch_error() {
+        let root = std::env::temp_dir().join(format!(
+            "krill-store-daemon24-import-rollback-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&root).ok();
+        let store_root = root.join("store");
+        let src_a = root.join("ext-a");
+        let src_b = root.join("ext-b");
+        fs::create_dir_all(&src_a).unwrap();
+        fs::create_dir_all(&src_b).unwrap();
+        fs::write(src_a.join("SOUL.md"), "# Alpha Bot\n").unwrap();
+        fs::write(src_b.join("SOUL.md"), "# Beta Bot\n").unwrap();
+
+        let store = BotStore::new(store_root.clone());
+        let candidates = vec![
+            ExternalBotCandidate {
+                app: ExternalBotSourceApp::OpenClaw,
+                path: src_a.to_string_lossy().into_owned(),
+                name: "Alpha Bot".to_owned(),
+                agent: "claude".to_owned(),
+                soul_preview: Some("# Alpha Bot".to_owned()),
+            },
+            ExternalBotCandidate {
+                app: ExternalBotSourceApp::OpenClaw,
+                path: src_b.to_string_lossy().into_owned(),
+                name: "Beta Bot".to_owned(),
+                agent: "claude".to_owned(),
+                soul_preview: Some("# Beta Bot".to_owned()),
+            },
+        ];
+
+        let mut seen = 0_usize;
+        let err = store
+            .import_external_candidates_batch(&candidates, 1_000, |_| {
+                seen += 1;
+                if seen == 2 {
+                    Err(io::Error::other("simulated mid-batch failure"))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("mid-batch failure must bubble up");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(store.list_bots().unwrap().is_empty());
+        assert!(
+            !store_root.join("alpha-bot").exists(),
+            "orphan bot home from earlier candidate must be cleaned up on batch failure"
+        );
+        assert!(
+            !store_root.join("beta-bot").exists(),
+            "orphan bot home from failing candidate must be cleaned up on batch failure"
+        );
+
+        // Retrying cleanly must get the original slug `alpha-bot` (not `alpha-bot-2`).
+        let imported = store
+            .import_external_candidates_batch(&candidates, 2_000, |_| Ok(()))
+            .unwrap();
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].slug.as_str(), "alpha-bot");
+        assert_eq!(imported[1].slug.as_str(), "beta-bot");
 
         fs::remove_dir_all(&root).ok();
     }

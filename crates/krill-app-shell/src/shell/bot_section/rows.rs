@@ -1294,6 +1294,7 @@ impl Shell {
             s.select_all(window, cx);
         });
         self.bot_ui.renaming_chat = None;
+        self.bot_ui.renaming_group = None;
         self.bot_ui.renaming = Some((host.clone(), bot_id.clone(), input, sub));
         cx.notify();
     }
@@ -1306,6 +1307,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(rpc) = self.bot_rpc_on(host) else {
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let host_owned = host.clone();

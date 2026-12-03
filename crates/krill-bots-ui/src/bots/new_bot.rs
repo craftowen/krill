@@ -786,7 +786,11 @@ impl NewBot {
         match keys.key.as_str() {
             "escape" if !keys.modifiers.modified() => {
                 cx.stop_propagation();
-                self.close(cx);
+                if self.open_chip.take().is_some() {
+                    cx.notify();
+                } else {
+                    self.close(cx);
+                }
             }
             "enter"
                 if !e.is_held

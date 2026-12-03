@@ -157,18 +157,21 @@ impl View {
             .cloned()
             .unwrap_or_default();
         let has_files = !files.is_empty();
-        let mut body = body.trim().to_owned();
-        if has_files {
+        let trimmed_body = body.trim().to_owned();
+        let attach_block = has_files.then(|| {
             let list = files
                 .iter()
                 .map(|f| format!("- {}", f.display()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("{body}\n\n{}\n{list}", hm::ATTACHED.get())
-                .trim()
-                .clone_into(&mut body);
-        }
-        if body.is_empty() {
+            format!("{}\n{list}", hm::ATTACHED.get())
+        });
+        let combined_body = match &attach_block {
+            Some(block) if trimmed_body.is_empty() => block.clone(),
+            Some(block) => format!("{trimmed_body}\n\n{block}"),
+            None => trimmed_body.clone(),
+        };
+        if combined_body.is_empty() {
             return;
         }
         let item_snapshot = self.items.items.iter().find(|i| i.uid == uid).cloned();
@@ -195,22 +198,32 @@ impl View {
                             &ask.decisions,
                             state.kept,
                             None,
-                            Some(body),
+                            Some(combined_body),
                             input,
                             has_files,
                             cx,
                         );
                     } else {
-                        self.submit_item_comment_with_attachments(uid, &body, input, has_files, cx);
+                        self.submit_item_comment_with_attachments(
+                            uid,
+                            &combined_body,
+                            input,
+                            has_files,
+                            cx,
+                        );
                     }
                 } else {
+                    // Keep attachment blocks out of `answers_text` (which collapses whitespace on
+                    // each answer line) by passing them as `extra_comment` after formatted answers.
+                    let typed = (!trimmed_body.is_empty()).then_some((state.current, trimmed_body));
+                    let extra = attach_block.map(|block| format!("\n{block}"));
                     self.send_held_answers_with_attachments(
                         uid,
                         &key,
                         &ask.decisions,
                         state.kept,
-                        Some((state.current, body)),
-                        None,
+                        typed,
+                        extra,
                         input,
                         has_files,
                         cx,
@@ -219,12 +232,18 @@ impl View {
             }
             (_, Some(ask)) => {
                 if self.items.reply_hidden.get(&uid) == Some(&ask.id) {
-                    self.submit_item_comment_with_attachments(uid, &body, input, has_files, cx);
+                    self.submit_item_comment_with_attachments(
+                        uid,
+                        &combined_body,
+                        input,
+                        has_files,
+                        cx,
+                    );
                 } else {
                     let decision_id = (!ask.decisions.is_empty()).then(|| format!("{}:0", ask.id));
                     self.answer_item_decision_with_cleanup(
                         uid,
-                        Some(body),
+                        Some(combined_body),
                         None,
                         decision_id,
                         input,
@@ -235,7 +254,13 @@ impl View {
                 }
             }
             (_, None) => {
-                self.submit_item_comment_with_attachments(uid, &body, input, has_files, cx);
+                self.submit_item_comment_with_attachments(
+                    uid,
+                    &combined_body,
+                    input,
+                    has_files,
+                    cx,
+                );
             }
         }
     }

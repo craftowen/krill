@@ -227,8 +227,9 @@ impl Shell {
                                 let link_base_dir = link_base_dir.clone();
                                 gpui_component::text::TextView::markdown(
                                     SharedString::from(format!(
-                                        "chat-markdown-{}-{epoch}-{abs_idx}-{seg_idx}",
-                                        pane.get()
+                                        "chat-markdown-{}-{}-{epoch}-{abs_idx}-{seg_idx}",
+                                        pane.get(),
+                                        session.0,
                                     )),
                                     text.clone(),
                                 )
@@ -261,8 +262,9 @@ impl Shell {
                             } else {
                                 gpui_component::SelectableText::new(
                                     SharedString::from(format!(
-                                        "chat-text-{}-{epoch}-{abs_idx}-{seg_idx}",
-                                        pane.get()
+                                        "chat-text-{}-{}-{epoch}-{abs_idx}-{seg_idx}",
+                                        pane.get(),
+                                        session.0,
                                     )),
                                     text.clone(),
                                 )
@@ -357,8 +359,9 @@ impl Shell {
                         .text_color(fg)
                         .child(super::code_view::SelectableHighlightedText::new(
                             SharedString::from(format!(
-                                "chat-code-text-{}-{epoch}-{abs_idx}-{code_idx}",
-                                pane.get()
+                                "chat-code-text-{}-{}-{epoch}-{abs_idx}-{code_idx}",
+                                pane.get(),
+                                session.0,
                             )),
                             lang.as_ref(),
                             code.clone(),
@@ -519,12 +522,13 @@ impl Shell {
         row: &work_run::DisplayRow,
         row_ix: usize,
         row_count: usize,
+        has_unmerged_new_turn: bool,
         joins_activity_below: bool,
         list_state: &gpui::ListState,
         agent_state: krill_proto::control::AgentState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_last_row = row_ix + 1 == row_count;
+        let is_last_row = row_ix + 1 == row_count && !has_unmerged_new_turn;
         let key = (self.layout.host(pane).clone(), session);
         let is_find_match = self.active_chat_find_row(&key) == Some(row_ix);
         let row_el = match row {
@@ -883,8 +887,10 @@ impl Shell {
                         .text_color(muted_fg)
                         .child(gpui_component::SelectableText::new(
                             SharedString::from(format!(
-                                "chat-work-note-text-{}-{step_abs_idx}",
-                                pane.get()
+                                "chat-work-note-text-{}-{}-{}-{step_abs_idx}",
+                                pane.get(),
+                                session.0,
+                                self.chat.logs.get(&key).map_or(0, |log| log.epoch),
                             )),
                             item.text.trim().to_owned(),
                         )),
@@ -1218,8 +1224,15 @@ impl Shell {
 
         let is_reasoning = matches!(item.kind, ChatItemKind::Reasoning);
         let message_row = matches!(item.kind, ChatItemKind::User | ChatItemKind::Assistant);
-        let copy_button = (!item.text.trim().is_empty()).then(|| {
-            let copy_text = krill_term::select::clean_text(&item.text);
+        let action_raw_text = if item.kind == ChatItemKind::User {
+            let unwrapped =
+                krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
+            super::bot_rows::parse_prompt_sender_tag(unwrapped).1
+        } else {
+            item.text.as_str()
+        };
+        let copy_button = (!action_raw_text.trim().is_empty()).then(|| {
+            let copy_text = krill_term::select::clean_text(action_raw_text);
             let copy_key = key.clone();
             let debug_name: &'static str = if is_reasoning {
                 "chat-reasoning-copy"
@@ -1268,10 +1281,10 @@ impl Shell {
             }))
         });
 
-        let quote_button = (!item.text.trim().is_empty()
+        let quote_button = (!action_raw_text.trim().is_empty()
             && matches!(item.kind, ChatItemKind::User | ChatItemKind::Assistant))
         .then(|| {
-            let quote_text = krill_term::select::clean_text(&item.text);
+            let quote_text = krill_term::select::clean_text(action_raw_text);
             let quote_key = key.clone();
             Button::new(SharedString::from(format!(
                 "chat-quote-{}-{abs_idx}",
@@ -1426,8 +1439,8 @@ impl Shell {
                     }));
 
                 let time_badge = Self::chat_message_time(pane, abs_idx, &item.at, muted_fg);
-                let reuse_button = (!item.text.trim().is_empty()).then(|| {
-                    let reuse_text = krill_term::select::clean_text(&item.text);
+                let reuse_button = (!action_raw_text.trim().is_empty()).then(|| {
+                    let reuse_text = krill_term::select::clean_text(action_raw_text);
                     let reuse_key = key.clone();
                     Button::new(SharedString::from(format!(
                         "chat-reuse-{}-{abs_idx}",
@@ -1954,29 +1967,35 @@ impl Shell {
                 let enter_req = request.clone();
                 let esc_req = request.clone();
                 let focus_handle = handle.clone();
-                d.track_focus(&handle).on_key_down(cx.listener(
-                    move |this, e: &gpui::KeyDownEvent, window, cx| {
-                        // `#47222`: ignore held Enter or Space auto-repeat on prompt card buttons.
-                        if e.is_held && matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                            cx.stop_propagation();
-                            return;
-                        }
-                        if e.keystroke.modifiers.modified() {
-                            return;
-                        }
-                        match e.keystroke.key.as_str() {
-                            "enter" if focus_handle.is_focused(window) => {
-                                this.approve_chat_permission(enter_req.clone(), true, cx);
+                let click_focus = handle.clone();
+                d.track_focus(&handle)
+                    .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                        window.focus(&click_focus, cx);
+                        cx.stop_propagation();
+                    })
+                    .on_key_down(
+                        cx.listener(move |this, e: &gpui::KeyDownEvent, window, cx| {
+                            // `#47222`: ignore held Enter or Space auto-repeat on prompt card buttons.
+                            if e.is_held && matches!(e.keystroke.key.as_str(), "enter" | "space") {
                                 cx.stop_propagation();
+                                return;
                             }
-                            "escape" => {
-                                this.approve_chat_permission(esc_req.clone(), false, cx);
-                                cx.stop_propagation();
+                            if e.keystroke.modifiers.modified() {
+                                return;
                             }
-                            _ => {}
-                        }
-                    },
-                ))
+                            match e.keystroke.key.as_str() {
+                                "enter" if focus_handle.is_focused(window) => {
+                                    this.approve_chat_permission(enter_req.clone(), true, cx);
+                                    cx.stop_propagation();
+                                }
+                                "escape" => {
+                                    this.approve_chat_permission(esc_req.clone(), false, cx);
+                                    cx.stop_propagation();
+                                }
+                                _ => {}
+                            }
+                        }),
+                    )
             })
             .child(
                 // Orca `NativeChatQuestionCardHeader` / approval header band (no top step bar `#47959`).
@@ -2542,6 +2561,7 @@ impl Shell {
             && (preview.more
                 || preview.line.is_empty()
                 || preview.line.chars().count() > 48
+                || notice.from.len() > 1
                 || open);
 
         let first_sender = notice
@@ -2712,8 +2732,10 @@ impl Shell {
                             .text_color(palette.foreground)
                             .child(gpui_component::SelectableText::new(
                                 SharedString::from(format!(
-                                    "chat-notice-body-{}-{abs_idx}",
-                                    pane.get()
+                                    "chat-notice-body-{}-{}-{}-{abs_idx}",
+                                    pane.get(),
+                                    session.0,
+                                    self.chat.logs.get(&key).map_or(0, |log| log.epoch),
                                 )),
                                 notice.detail.clone(),
                             )),
@@ -3813,6 +3835,22 @@ impl Shell {
                 return now_secs - since_secs;
             }
         }
+        if let Some(now_secs) = now_epoch_secs
+            && let Some(submitted_ms) = self.chat.pending_prompts.get(key).and_then(|items| {
+                items
+                    .iter()
+                    .rev()
+                    .find(|item| {
+                        item.status == super::PendingStatus::Sending && item.submitted_at_ms > 0
+                    })
+                    .map(|item| item.submitted_at_ms)
+            })
+        {
+            let submitted_secs = submitted_ms / 1_000;
+            if now_secs >= submitted_secs {
+                return now_secs - submitted_secs;
+            }
+        }
         self.chat
             .logs
             .get(key)
@@ -4058,8 +4096,10 @@ impl Shell {
                     .text_color(muted)
                     .child(gpui_component::SelectableText::new(
                         SharedString::from(format!(
-                            "chat-live-reasoning-text-{}-{abs_idx}",
-                            pane.get()
+                            "chat-live-reasoning-text-{}-{}-{}-{abs_idx}",
+                            pane.get(),
+                            key.1.0,
+                            self.chat.logs.get(key).map_or(0, |log| log.epoch),
                         )),
                         text.clone(),
                     ))
@@ -4151,26 +4191,32 @@ impl Shell {
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new(SharedString::from(format!("chat-offer-not-now-{offer_id}")))
-                            .debug_selector(|| "chat-offer-not-now".into())
-                            .label(ctext::OFFER_NOT_NOW.get())
-                            .outline()
-                            .small()
-                            .disabled(creating)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resolve_bot_offer(&dismiss_key, &dismiss_id, None, cx);
-                            })),
+                        Button::new(SharedString::from(format!(
+                            "chat-offer-not-now-{}-{offer_id}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-offer-not-now".into())
+                        .label(ctext::OFFER_NOT_NOW.get())
+                        .outline()
+                        .small()
+                        .disabled(creating)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.resolve_bot_offer(&dismiss_key, &dismiss_id, None, cx);
+                        })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("chat-offer-create-{offer_id}")))
-                            .debug_selector(|| "chat-offer-create".into())
-                            .label(ctext::OFFER_CREATE.get())
-                            .primary()
-                            .small()
-                            .disabled(creating)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.create_offered_bot(&create_key, &create_offer, cx);
-                            })),
+                        Button::new(SharedString::from(format!(
+                            "chat-offer-create-{}-{offer_id}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-offer-create".into())
+                        .label(ctext::OFFER_CREATE.get())
+                        .primary()
+                        .small()
+                        .disabled(creating)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.create_offered_bot(&create_key, &create_offer, cx);
+                        })),
                     ),
             )
         };
@@ -4187,7 +4233,11 @@ impl Shell {
                     .pb_4()
                     .child(
                         div()
-                            .id(SharedString::from(format!("chat-offer-{}", offer.offer_id)))
+                            .id(SharedString::from(format!(
+                                "chat-offer-{}-{}",
+                                pane.get(),
+                                offer.offer_id
+                            )))
                             .debug_selector(|| "chat-create-offer".into())
                             .w_full()
                             .min_w_0()
@@ -4433,15 +4483,38 @@ impl Shell {
                     *copied_key == key && *copied_id == pending_id
                 });
 
-        let pending_images: Vec<Option<std::path::PathBuf>> = pending
+        let host = self.layout.host(pane).clone();
+        let is_remote = host.is_remote();
+        let mut pending_images: Vec<Option<std::path::PathBuf>> = pending
             .attachments
             .iter()
             .filter(|a| a.is_image)
             .map(|a| Some(a.preview_path().to_path_buf()))
             .collect();
+        let display_text = if pending_images.is_empty() {
+            let (extracted, remainder) =
+                super::extract_leading_local_image_paths(&pending.display_text);
+            if extracted.is_empty() {
+                pending.display_text.clone()
+            } else {
+                pending_images = extracted
+                    .into_iter()
+                    .map(|path| {
+                        if is_remote {
+                            self.resolve_or_fetch_remote_chat_image(&host, &path, cx)
+                        } else {
+                            Some(path)
+                        }
+                    })
+                    .collect();
+                remainder
+            }
+        } else {
+            pending.display_text.clone()
+        };
         let pending_numbers: Vec<usize> = (1..=pending_images.len()).collect();
-        let gallery = (!pending_images.is_empty())
-            .then(|| self.collect_chat_gallery_images(&key, self.layout.host(pane).is_remote()));
+        let gallery =
+            (!pending_images.is_empty()).then(|| self.collect_chat_gallery_images(&key, is_remote));
         let image_strip = self
             .chat_message_images(
                 &format!("chat-pending-{pending_id}-{}", pane.get()),
@@ -4484,14 +4557,14 @@ impl Shell {
             )
         });
 
-        let trimmed_text = pending.display_text.trim();
+        let trimmed_text = display_text.trim();
         let text_block = (!trimmed_text.is_empty()).then(|| {
             div()
                 .min_w_0()
                 .text_size(ui::TEXT_MD)
                 .text_color(palette.foreground)
                 .whitespace_normal()
-                .child(pending.display_text.clone())
+                .child(display_text.clone())
         });
 
         let bubble = div()
@@ -4692,14 +4765,40 @@ impl Shell {
                     .iter()
                     .any(|item| item.status == super::PendingStatus::Sending)
             });
+        // CHAT-2: When a new turn has been dispatched (`Sending`, or a freshly `Queued` prompt
+        // positioned after an already-answered turn) and hasn't appeared in the polled transcript
+        // yet, keep the previous settled turn folded instead of reopening its `TurnBar`/`WorkRun`.
+        let (log_end_abs, last_turn_settled) = self.chat.logs.get(&key).map_or((0, false), |log| {
+            let end_abs = log.base_index.saturating_add(log.items.len());
+            let last_user_pos = log.items.iter().rposition(|item| {
+                item.kind == ChatItemKind::User
+                    && work_run::parse_inbound_notice(&item.text).is_none()
+                    && !work_run::is_context_cleared_marker(&item.text)
+            });
+            let settled = last_user_pos.is_some_and(|pos| {
+                log.items[pos + 1..].iter().any(|item| {
+                    item.kind == ChatItemKind::Assistant && !item.text.trim().is_empty()
+                })
+            });
+            (end_abs, settled)
+        });
+        let has_unmerged_new_turn = has_sending_pending
+            || (last_turn_settled
+                && self.chat.pending_prompts.get(&key).is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.status == super::PendingStatus::Queued
+                            && item.origin_item >= log_end_abs
+                    })
+                }));
         let show_live_tail =
             agent_state == krill_proto::control::AgentState::Working || has_sending_pending;
         let stop_cooling_down = self.is_chat_stop_cooldown(&key, cx);
         // Bot chats fold settled turns behind "Worked for {time} >"; all chats show the live
         // "Working for {time}" turn bar while a turn is running (Orca parity).
+        let fold_live = show_live_tail && !has_unmerged_new_turn;
         let fold = if is_bot {
-            Some((show_live_tail, true))
-        } else if show_live_tail {
+            Some((fold_live, true))
+        } else if fold_live {
             Some((true, false))
         } else {
             None
@@ -4712,37 +4811,19 @@ impl Shell {
             self.recompute_chat_find(&key);
         }
 
-        let (bound, revision, epoch, display_feed, active_elapsed_label, live_reasoning_expanded) =
+        let (bound, revision, epoch, display_feed, live_reasoning_expanded) =
             match self.chat.logs.get_mut(&key) {
                 Some(log) => {
                     let feed = log.display_feed();
-                    let elapsed = if agent_state == krill_proto::control::AgentState::Working {
-                        feed.rows().last().and_then(|row| match row {
-                            work_run::DisplayRow::WorkRun(run) => log
-                                .run_elapsed_secs(run.span.start(), std::time::Instant::now())
-                                .map(work_run::format_elapsed_secs),
-                            work_run::DisplayRow::Item { .. }
-                            | work_run::DisplayRow::QuestionBatch { .. }
-                            | work_run::DisplayRow::UnreadDivider { .. }
-                            | work_run::DisplayRow::ContextCleared { .. }
-                            | work_run::DisplayRow::BotCard { .. }
-                            | work_run::DisplayRow::ItemNote { .. }
-                            | work_run::DisplayRow::Notice { .. }
-                            | work_run::DisplayRow::TurnBar { .. } => None,
-                        })
-                    } else {
-                        None
-                    };
                     (
                         log.bound,
                         log.revision,
                         log.epoch,
                         feed,
-                        elapsed,
                         log.live_reasoning_expanded,
                     )
                 }
-                None => (false, 0, 0, work_run::DisplayFeed::empty(), None, false),
+                None => (false, 0, 0, work_run::DisplayFeed::empty(), false),
             };
         let live_activity = show_live_tail
             .then(|| work_run::describe_live_activity(&display_feed, stop_cooling_down));
@@ -4756,8 +4837,7 @@ impl Shell {
             )
         });
         let live_elapsed_secs = show_live_tail.then(|| self.live_turn_elapsed_secs(&key, None, cx));
-        let active_elapsed_label =
-            active_elapsed_label.or_else(|| live_elapsed_secs.map(work_run::format_turn_duration));
+        let active_elapsed_label = live_elapsed_secs.map(work_run::format_turn_duration);
 
         for answer_key in display_feed.question_other_keys() {
             self.ensure_question_other_input(&key, answer_key, window, cx);
@@ -4813,13 +4893,33 @@ impl Shell {
             .pending_prompts
             .get(&key)
             .map_or(&[][..], Vec::as_slice);
-        let pending_cards: Arc<[super::PendingChatPrompt]> = Arc::from(pending_slice);
-        let pending_len = pending_cards.len();
+        // CHAT-3: Keep active turn `TurnBar` + live activity row strictly contiguous.
+        // Only pending prompts that initiate an unmerged new turn (when no live `TurnBar` is in
+        // `display_feed`) appear before `render_live_activity_row`; all queued follow-ups and
+        // `ReviewRequired` cards appear below the active working indicator.
+        let mut pre_activity = Vec::new();
+        let mut post_activity = Vec::new();
+        for item in pending_slice {
+            let belongs_before_activity = !has_live_turn_bar
+                && (item.status == super::PendingStatus::Sending
+                    || (has_unmerged_new_turn
+                        && item.status == super::PendingStatus::Queued
+                        && item.origin_item >= log_end_abs));
+            if belongs_before_activity {
+                pre_activity.push(item.clone());
+            } else {
+                post_activity.push(item.clone());
+            }
+        }
+        let pre_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(pre_activity);
+        let post_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(post_activity);
+        let pending_len = pre_activity_cards.len() + post_activity_cards.len();
         let feed_is_empty = display_feed.is_empty() && pending_len == 0;
         let tail_len = pending_len + usize::from(show_live_tail);
         let tail_rev = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            pre_activity_cards.len().hash(&mut hasher);
             for item in pending_slice {
                 item.id.hash(&mut hasher);
                 item.status.hash(&mut hasher);
@@ -4834,7 +4934,9 @@ impl Shell {
             stop_cooling_down.hash(&mut hasher);
             live_reasoning_expanded.hash(&mut hasher);
             live_elapsed_secs.hash(&mut hasher);
+            active_elapsed_label.hash(&mut hasher);
             has_live_turn_bar.hash(&mut hasher);
+            has_unmerged_new_turn.hash(&mut hasher);
             if let Some(activity) = live_activity.as_ref() {
                 activity.label.hash(&mut hasher);
                 activity.reasoning.hash(&mut hasher);
@@ -5022,7 +5124,8 @@ impl Shell {
             self.trigger_load_earlier_if_near_top(pane, &key, cx);
             let owner = cx.weak_entity();
             let rows = Arc::clone(&display_feed);
-            let pending_rows = Arc::clone(&pending_cards);
+            let pre_rows = Arc::clone(&pre_activity_cards);
+            let post_rows = Arc::clone(&post_activity_cards);
             let row_count = rows.len();
             let list_state_for_rows = list_state.clone();
             let pending_key = key.clone();
@@ -5033,7 +5136,7 @@ impl Shell {
                 gpui::list(list_state.clone(), move |row_ix, _, cx| {
                     if row_ix >= rows.len() {
                         let tail_ix = row_ix - rows.len();
-                        if let Some(pending_item) = pending_rows.get(tail_ix) {
+                        if let Some(pending_item) = pre_rows.get(tail_ix) {
                             let key_for_row = pending_key.clone();
                             return owner
                                 .update(cx, |this, cx| {
@@ -5046,7 +5149,10 @@ impl Shell {
                                 })
                                 .unwrap_or_else(|_| div().into_any_element());
                         }
-                        if tail_ix == pending_rows.len()
+                        let after_pre = tail_ix - pre_rows.len();
+                        let has_activity = live_activity_for_rows.is_some();
+                        if has_activity
+                            && after_pre == 0
                             && let Some(activity) = live_activity_for_rows.as_ref()
                         {
                             let key_for_row = pending_key.clone();
@@ -5059,6 +5165,20 @@ impl Shell {
                                         live_elapsed_for_rows.as_deref(),
                                         has_live_turn_bar,
                                         in_feed_primary,
+                                        cx,
+                                    )
+                                })
+                                .unwrap_or_else(|_| div().into_any_element());
+                        }
+                        let post_ix = after_pre.saturating_sub(usize::from(has_activity));
+                        if let Some(pending_item) = post_rows.get(post_ix) {
+                            let key_for_row = pending_key.clone();
+                            return owner
+                                .update(cx, |this, cx| {
+                                    this.render_pending_chat_card(
+                                        key_for_row,
+                                        pane,
+                                        pending_item,
                                         cx,
                                     )
                                 })
@@ -5080,6 +5200,7 @@ impl Shell {
                                 row,
                                 row_ix,
                                 row_count,
+                                has_unmerged_new_turn,
                                 joins_activity_below,
                                 &list_state_for_rows,
                                 agent_state,
@@ -5093,14 +5214,9 @@ impl Shell {
             // Vertical turn minimap rail when there are >= 4 user turns (precomputed on DisplayFeed).
             let user_turns = display_feed.user_turns();
             if user_turns.len() >= 4 {
-                // Orca `NativeChatMessageRail` (`#47553`): light the turn whose row is at or
-                // immediately above the viewport top, even when scroll stops between two rows.
+                // Orca `NativeChatMessageRail` (`#47553`): light the sampled turn pip whose row is
+                // at or immediately above the viewport top so >16-turn chats always highlight a pip.
                 let scroll_top_row = list_state.logical_scroll_top().item_ix;
-                let active_turn_num = user_turns
-                    .iter()
-                    .rfind(|(_, row_ix, _)| *row_ix <= scroll_top_row)
-                    .or_else(|| user_turns.first())
-                    .map(|(n, _, _)| *n);
                 let sampled: Vec<(usize, usize, SharedString)> = if user_turns.len() <= 16 {
                     user_turns.to_vec()
                 } else {
@@ -5112,6 +5228,11 @@ impl Shell {
                         })
                         .collect()
                 };
+                let active_turn_num = sampled
+                    .iter()
+                    .rfind(|(_, row_ix, _)| *row_ix <= scroll_top_row)
+                    .or_else(|| sampled.first())
+                    .map(|(n, _, _)| *n);
                 let roomy = sampled.len() <= 10;
                 feed = feed.child(
                     div()
@@ -5237,7 +5358,17 @@ impl Shell {
 
         // Orca `#47164`: when an active permission card appears and the composer isn't already
         // focused with user typing, focus the permission card once so Enter picks its default answer.
+        // CHAT-9: Never steal focus from modals, composer popovers, sidebar/bot-panel inputs, or
+        // any non-shell focused element.
+        let focus_is_idle_or_shell = window.focused(cx).is_none() || self.focus.is_focused(window);
         if self.layout.focused() == Some(pane)
+            && focus_is_idle_or_shell
+            && !self.has_blocking_overlay()
+            && !self.chat.composer_popover.contains_key(&key)
+            && !self.chat.quick_menu.contains(&key)
+            && !self.chat.permission_picker.contains(&key)
+            && !self.chat.agy_auth_picker.contains(&key)
+            && !self.chat.resume_search.contains_key(&key)
             && !gpui::Focusable::focus_handle(input_state.read(cx), cx).is_focused(window)
             && input_state.read(cx).value().trim().is_empty()
             && !self.chat.finds.contains_key(&key)
@@ -5454,12 +5585,15 @@ impl Shell {
                         if e.keystroke.key == "escape"
                             && !e.keystroke.modifiers.modified()
                             && !window.default_prevented()
-                            && !krill_app_core::jump::entity_input_is_composing(
+                        {
+                            if krill_app_core::jump::entity_input_is_composing(
                                 &find_input,
                                 window,
                                 cx,
-                            )
-                        {
+                            ) {
+                                cx.stop_propagation();
+                                return;
+                            }
                             window.prevent_default();
                             cx.stop_propagation();
                             this.close_chat_find(&key, window, cx);
@@ -5980,7 +6114,9 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .when(!detail.is_empty(), |d| d.max_w(gpui::relative(0.6)))
+                            .truncate()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(palette.foreground)
                             .child(lead),
@@ -6100,7 +6236,7 @@ impl Shell {
                     .is_some_and(super::Submission::blocks_input)
             })
         });
-        let interactive = current && !batch_busy;
+        let interactive = current && !batch_busy && !self.chat.prompt_tasks.contains_key(&key);
         let saved_answers = self
             .chat
             .question_batch_answers
@@ -6184,6 +6320,9 @@ impl Shell {
                     this.chat
                         .question_batch_step
                         .insert(prev_key.clone(), step_idx.saturating_sub(1));
+                    if let Some(log) = this.chat.logs.get_mut(&prev_key.0) {
+                        log.revision = log.revision.wrapping_add(1);
+                    }
                     cx.notify();
                 })),
             )
@@ -6202,6 +6341,9 @@ impl Shell {
                     this.chat
                         .question_batch_step
                         .insert(next_key.clone(), (step_idx + 1).min(total - 1));
+                    if let Some(log) = this.chat.logs.get_mut(&next_key.0) {
+                        log.revision = log.revision.wrapping_add(1);
+                    }
                     cx.notify();
                 })),
             );
@@ -6267,6 +6409,9 @@ impl Shell {
                                         this.chat
                                             .question_batch_step
                                             .insert(pick_key.clone(), step_idx + 1);
+                                        if let Some(log) = this.chat.logs.get_mut(&pick_key.0) {
+                                            log.revision = log.revision.wrapping_add(1);
+                                        }
                                     }
                                 }
                                 cx.notify();
@@ -6357,6 +6502,9 @@ impl Shell {
                         this.chat
                             .question_batch_step
                             .insert(skip_key.clone(), step_idx + 1);
+                        if let Some(log) = this.chat.logs.get_mut(&skip_key.0) {
+                            log.revision = log.revision.wrapping_add(1);
+                        }
                         cx.notify();
                     } else if let Some(answers) =
                         this.chat.question_batch_answers.get(&skip_key).cloned()
@@ -6391,12 +6539,15 @@ impl Shell {
                 })
                 .primary()
                 .small()
-                .disabled(!interactive || (!current_answered && !any_answered))
+                .disabled(!interactive || !current_answered)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !is_last {
                         this.chat
                             .question_batch_step
                             .insert(submit_key.clone(), step_idx + 1);
+                        if let Some(log) = this.chat.logs.get_mut(&submit_key.0) {
+                            log.revision = log.revision.wrapping_add(1);
+                        }
                         cx.notify();
                     } else if let Some(answers) =
                         this.chat.question_batch_answers.get(&submit_key).cloned()
@@ -6726,6 +6877,9 @@ impl Shell {
                                         dismiss_key.clone(),
                                         super::BotCardResolution::Dismissed,
                                     );
+                                    if let Some(log) = this.chat.logs.get_mut(&dismiss_key.0) {
+                                        log.revision = log.revision.wrapping_add(1);
+                                    }
                                     cx.notify();
                                 },
                             )),
@@ -6809,6 +6963,9 @@ impl Shell {
                                         dismiss_key.clone(),
                                         super::BotCardResolution::Dismissed,
                                     );
+                                    if let Some(log) = this.chat.logs.get_mut(&dismiss_key.0) {
+                                        log.revision = log.revision.wrapping_add(1);
+                                    }
                                     cx.notify();
                                 },
                             )),
@@ -6868,6 +7025,8 @@ impl Shell {
                 let copy_key = card_key.clone();
                 let copy_url = url.clone();
                 let body = div()
+                    .w_full()
+                    .min_w_0()
                     .mt_1()
                     .flex()
                     .flex_col()
@@ -6883,6 +7042,8 @@ impl Shell {
                     .when(!url.is_empty(), |d| {
                         d.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .rounded(ui::RADIUS_SM)
                                 .border_1()
                                 .border_color(palette.border)
@@ -6972,6 +7133,9 @@ impl Shell {
                                         dismiss_key.clone(),
                                         super::BotCardResolution::Dismissed,
                                     );
+                                    if let Some(log) = this.chat.logs.get_mut(&dismiss_key.0) {
+                                        log.revision = log.revision.wrapping_add(1);
+                                    }
                                     cx.notify();
                                 },
                             )),

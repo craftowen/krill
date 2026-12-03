@@ -20,7 +20,7 @@ use crate::i18n::catalog::bots as text;
 use crate::ui;
 
 use super::rpc::{call_checked, mcp_secret_ref};
-use super::{DetailTab, Screen, View, clear_input_on_window, opt_input_composing};
+use super::{DetailTab, View, clear_input_on_window, opt_input_composing};
 
 /// The Tools and sharing tab's cards.
 pub(super) struct ToolsCards {
@@ -344,7 +344,30 @@ impl View {
         }
     }
 
+    pub(super) fn resume_pending_mcp_oauth_polls(&mut self, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected_bot_id.clone() else {
+            return;
+        };
+        let pending: Vec<String> = self
+            .tools
+            .mcp_oauth_states
+            .iter()
+            .filter(|((bid, tid), st)| {
+                bid == &selected
+                    && matches!(st.status.as_str(), "pending" | "authorizing" | "started")
+                    && !self
+                        .oauth_poll_tasks
+                        .contains_key(&(bid.clone(), tid.clone()))
+            })
+            .map(|((_, tid), _)| tid.clone())
+            .collect();
+        for tool_id in pending {
+            self.poll_mcp_oauth(selected.clone(), tool_id, cx);
+        }
+    }
+
     pub fn refresh_tool_relay_status(&mut self, cx: &mut Context<Self>) {
+        self.resume_pending_mcp_oauth_polls(cx);
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
         let origin_host_gen = self.host_gen;
@@ -689,10 +712,8 @@ impl View {
                                     Some(SharedString::from(text::ERR_INVALID_OAUTH_URL.get()));
                             }
                         }
-                        let should_poll = !matches!(
-                            st.status.as_str(),
-                            "connected" | "authorized" | "cancelled" | "canceled" | "failed"
-                        );
+                        let should_poll =
+                            matches!(st.status.as_str(), "pending" | "authorizing" | "started");
                         this.tools
                             .mcp_oauth_states
                             .insert((bot_id.clone(), tool_id.clone()), st);
@@ -857,8 +878,11 @@ impl View {
                             .insert((bot_id.clone(), tool_id.clone()), st);
                         if keep_polling && same_bot {
                             this.poll_mcp_oauth(bot_id, tool_id, cx);
-                        } else {
+                        } else if !keep_polling {
+                            this.oauth_poll_tasks.remove(&(bot_id, tool_id));
                             this.refresh_tool_relay_status(cx);
+                        } else {
+                            this.oauth_poll_tasks.remove(&(bot_id, tool_id));
                         }
                     }
                     Ok(_) => {
@@ -1107,13 +1131,11 @@ impl View {
                                 as_draft: false,
                             });
                         } else {
-                            this.selected_bot_id = Some(id.clone());
-                            this.screen = Screen::Detail;
                             this.detail_tab = DetailTab::Items;
+                            this.confirm_select_bot(id, cx);
                             this.notice = Some(SharedString::from(
                                 text::IMPORT_SUCCESS.format(&[("n", "1")]),
                             ));
-                            this.load_selected_bot_detail(id, cx);
                         }
                     }
                     Ok(_) => {
@@ -1242,11 +1264,6 @@ impl View {
                             }
                             this.emit_badge(cx);
                             let msg = text::IMPORT_SUCCESS.format(&[("n", &count.to_string())]);
-                            this.notice = Some(SharedString::from(msg));
-                            if !partial_errors.is_empty() {
-                                this.error =
-                                    Some(SharedString::from(super::join_errors(&partial_errors)));
-                            }
                             if let Some(id) = first_id {
                                 if this.mode == super::Mode::Panel {
                                     cx.emit(super::OpenBotHome {
@@ -1258,9 +1275,20 @@ impl View {
                                         as_draft: false,
                                     });
                                 } else {
-                                    this.selected_bot_id = Some(id.clone());
-                                    this.screen = Screen::Detail;
-                                    this.load_selected_bot_detail(id, cx);
+                                    this.confirm_select_bot(id, cx);
+                                    this.notice = Some(SharedString::from(msg));
+                                    if !partial_errors.is_empty() {
+                                        this.error = Some(SharedString::from(super::join_errors(
+                                            &partial_errors,
+                                        )));
+                                    }
+                                }
+                            } else {
+                                this.notice = Some(SharedString::from(msg));
+                                if !partial_errors.is_empty() {
+                                    this.error = Some(SharedString::from(super::join_errors(
+                                        &partial_errors,
+                                    )));
                                 }
                             }
                         }
@@ -1547,6 +1575,14 @@ impl View {
                                                             secret_ref: None,
                                                             enabled: true,
                                                         });
+                                                    }
+                                                    if !next
+                                                        && app_auth == BotMcpAuthKind::BrowserOAuth
+                                                    {
+                                                        this.oauth_poll_tasks.remove(&(
+                                                            bid.clone(),
+                                                            app_id.to_owned(),
+                                                        ));
                                                     }
                                                     this.save_mcp_tools(
                                                         bid,
@@ -1848,6 +1884,10 @@ impl View {
                                                         tools.iter_mut().find(|t| t.id == tid)
                                                     {
                                                         slot.enabled = next;
+                                                    }
+                                                    if !next {
+                                                        this.oauth_poll_tasks
+                                                            .remove(&(bid.clone(), tid));
                                                     }
                                                     this.save_mcp_tools(
                                                         bid,

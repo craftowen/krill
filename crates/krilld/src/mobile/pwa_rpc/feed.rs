@@ -37,6 +37,7 @@ struct ChatSub {
     last_notify: Option<Instant>,
     next_tick: Instant,
     watcher: Option<RecommendedWatcher>,
+    stale_notified_offset: Option<u64>,
 }
 
 /// 연결 하나의 피드. 스레드는 첫 구독 때만 만들고 연결이 끝나면 `stop`이 멈추고 회수한다.
@@ -172,6 +173,7 @@ impl Feed {
                     last_notify: Some(now),
                     next_tick: now + CHAT_FALLBACK_TICK,
                     watcher,
+                    stale_notified_offset: None,
                 });
                 self.changed.notify_all();
                 if self.spawn() {
@@ -292,9 +294,14 @@ impl Feed {
                 return;
             }
             let snapshot_due = state.interval.zip(state.due);
-            let chat_due = state.chat_sub.as_ref().map(|sub| {
-                sub.last_notify
-                    .map_or(sub.next_tick, |at| at + CHAT_DEBOUNCE)
+            let chat_due = state.chat_sub.as_ref().and_then(|sub| {
+                if sub.stale_notified_offset == Some(sub.offset) {
+                    return None;
+                }
+                Some(
+                    sub.last_notify
+                        .map_or(sub.next_tick, |at| at + CHAT_DEBOUNCE),
+                )
             });
 
             let next_due = match (snapshot_due.map(|(_, d)| d), chat_due) {
@@ -368,8 +375,13 @@ impl Feed {
                     {
                         match (self.sink)(&frame) {
                             Ok(()) => {
-                                if !stale && let Some(s) = state.chat_sub.as_mut() {
-                                    s.offset = res.next_offset;
+                                if let Some(s) = state.chat_sub.as_mut() {
+                                    if stale {
+                                        s.stale_notified_offset = Some(offset);
+                                    } else {
+                                        s.offset = res.next_offset;
+                                        s.stale_notified_offset = None;
+                                    }
                                 }
                             }
                             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -666,5 +678,39 @@ mod tests {
         until(|| lock(&feed.thread).is_none());
         feed.stop();
         assert!(lock(&feed.thread).is_none());
+    }
+
+    #[test]
+    fn chat_stale_notified_offset_suppresses_repeat_polls_until_resubscribe() {
+        let registry = registry();
+        let feed = Feed::new(Arc::downgrade(&registry), |_: &[u8]| Ok(()));
+        assert!(feed.subscribe_chat(99, 128, None));
+        {
+            let mut state = lock(&feed.state);
+            let sub = state.chat_sub.as_mut().unwrap();
+            assert_eq!(sub.stale_notified_offset, None);
+            sub.stale_notified_offset = Some(128);
+            let due = state.chat_sub.as_ref().and_then(|s| {
+                if s.stale_notified_offset == Some(s.offset) {
+                    return None;
+                }
+                Some(s.last_notify.map_or(s.next_tick, |at| at + CHAT_DEBOUNCE))
+            });
+            assert!(
+                due.is_none(),
+                "MOB-BOT-11: stale_notified_offset matching offset must pause fallback ticks"
+            );
+        }
+        // Re-subscribing resets stale_notified_offset so pushes resume.
+        assert!(feed.subscribe_chat(99, 256, None));
+        assert_eq!(
+            lock(&feed.state)
+                .chat_sub
+                .as_ref()
+                .unwrap()
+                .stale_notified_offset,
+            None
+        );
+        feed.stop();
     }
 }

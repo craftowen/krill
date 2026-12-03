@@ -360,6 +360,58 @@ pub(super) fn read_page_verified(
     read_window(path, Some(id), true, offset, Some(128), end)
 }
 
+/// Lightweight message count for a single `OpenCode` session without loading or hashing messages.
+pub(super) fn message_count(path: &Path, sid: &str) -> rusqlite::Result<Option<u64>> {
+    if sid.is_empty() {
+        return Ok(None);
+    }
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(50))?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1024 * 1024)?;
+    let deadline = scan_now() + Duration::from_millis(200);
+    db.progress_handler(1000, Some(move || scan_now() >= deadline))?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")?;
+    let v2_schema = columns(&db, "session_v2")?;
+    let v1_schema = columns(&db, "session")?;
+    let has_v2 = v2_schema.contains("id") && v2_schema.contains("directory");
+    let has_v1 = v1_schema.contains("id") && v1_schema.contains("directory");
+    if !has_v2 && !has_v1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let kind = if has_v2
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id=?1)",
+            [sid],
+            |row| row.get::<_, bool>(0),
+        )? {
+        SessionSchema::V2
+    } else if has_v1
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+            [sid],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        SessionSchema::V1
+    } else {
+        return Ok(None);
+    };
+    let source = prepare_message_source(&db, kind)?;
+    let count = u64::try_from(db.query_row(
+        &format!(
+            "SELECT count(*) FROM {} WHERE session_id=?1",
+            source.msg_table
+        ),
+        [sid],
+        |row| row.get::<_, i64>(0),
+    )?)
+    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(Some(count))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionSchema {
     V1,
@@ -647,6 +699,7 @@ fn query_sessions_from_table(
 struct MessageSource {
     msg_table: &'static str,
     has_type: bool,
+    has_time_created: bool,
     msg_order: &'static str,
     part_sql: Option<String>,
 }
@@ -657,9 +710,10 @@ fn prepare_message_source(db: &Connection, kind: SessionSchema) -> rusqlite::Res
             let schema = columns(db, "session_message")?;
             needs(&schema, &["id", "session_id", "data"])?;
             let has_type = schema.contains("type");
+            let has_time_created = schema.contains("time_created");
             let msg_order = if schema.contains("seq") {
                 "seq,id"
-            } else if schema.contains("time_created") {
+            } else if has_time_created {
                 "time_created,id"
             } else {
                 "id"
@@ -683,6 +737,7 @@ fn prepare_message_source(db: &Connection, kind: SessionSchema) -> rusqlite::Res
             Ok(MessageSource {
                 msg_table: "session_message",
                 has_type,
+                has_time_created,
                 msg_order,
                 part_sql,
             })
@@ -697,7 +752,8 @@ fn prepare_message_source(db: &Connection, kind: SessionSchema) -> rusqlite::Res
             };
             needs(&schema, &["id", "session_id", "data"])?;
             let has_type = msg_table == "session_message" && schema.contains("type");
-            let msg_order = if schema.contains("time_created") {
+            let has_time_created = schema.contains("time_created");
+            let msg_order = if has_time_created {
                 "time_created,id"
             } else {
                 "id"
@@ -719,6 +775,7 @@ fn prepare_message_source(db: &Connection, kind: SessionSchema) -> rusqlite::Res
             Ok(MessageSource {
                 msg_table,
                 has_type,
+                has_time_created,
                 msg_order,
                 part_sql,
             })
@@ -909,13 +966,14 @@ fn read_window(
                 )?)
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
             }
-            let select_cols = if source.has_type {
-                "id,data,type"
+            let type_col = if source.has_type { "type" } else { "''" };
+            let time_col = if source.has_time_created {
+                "time_created"
             } else {
-                "id,data,''"
+                "NULL"
             };
             let mut stmt = db.prepare(&format!(
-                "SELECT {select_cols} FROM {table} WHERE session_id=?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"
+                "SELECT id,data,{type_col},{time_col} FROM {table} WHERE session_id=?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"
             ))?;
             let total_rows = page_size.map_or(MAX_MESSAGES.saturating_add(1), |size| {
                 usize::try_from(
@@ -962,6 +1020,7 @@ fn read_window(
                 let message_id: String = row.get(0)?;
                 let data: String = row.get(1)?;
                 let msg_type: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+                let time_created: Option<i64> = row.get(3)?;
                 batch.bytes = batch
                     .bytes
                     .saturating_add(data.len())
@@ -970,6 +1029,9 @@ fn read_window(
                 hash_field(&mut digest, message_id.as_bytes());
                 if source.has_type {
                     hash_field(&mut digest, msg_type.as_bytes());
+                }
+                if source.has_time_created {
+                    hash_field(&mut digest, &time_created.unwrap_or(0).to_le_bytes());
                 }
                 hash_field(&mut digest, data.as_bytes());
                 let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
@@ -983,6 +1045,13 @@ fn read_window(
                 object.insert("id".into(), Value::String(message_id.clone()));
                 if source.has_type && !msg_type.is_empty() && !object.contains_key("role") {
                     object.insert("role".into(), Value::String(msg_type));
+                }
+                if let Some(ts) = time_created.filter(|&n| n > 0)
+                    && !object.contains_key("time")
+                {
+                    let mut time_obj = serde_json::Map::new();
+                    time_obj.insert("created".into(), Value::from(ts));
+                    object.insert("time".into(), Value::Object(time_obj));
                 }
                 if let Some(stmt) = part_stmt {
                     let mut rows = stmt.query(rusqlite::params![
@@ -1837,6 +1906,82 @@ mod tests {
         );
         assert!(next.bound && next.reset);
         assert!(next.items.iter().any(|i| i.text == "updated v2 text"));
+
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn daemon18_and_daemon23_time_created_attachment_and_lightweight_message_count() {
+        let (root, path, db) = fixture("daemon18-23");
+        // 1. Existing message rows without JSON "time" get time.created from SQLite column.
+        let batch = read(&path, Some("ses_sqlite_001"), true).unwrap();
+        let msgs = &batch.sessions[0].messages;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0].pointer("/time/created").and_then(Value::as_i64),
+            Some(1000)
+        );
+        assert_eq!(
+            msgs[1].pointer("/time/created").and_then(Value::as_i64),
+            Some(2000)
+        );
+
+        // Explicit JSON "time" inside data must NOT be overwritten by SQLite column.
+        db.execute(
+            "INSERT INTO message VALUES('msg3','ses_sqlite_001','{\"role\":\"user\",\"content\":\"explicit time\",\"time\":{\"created\":9999}}',3000)",
+            [],
+        )
+        .unwrap();
+        let batch2 = read(&path, Some("ses_sqlite_001"), true).unwrap();
+        assert_eq!(
+            batch2.sessions[0].messages[2]
+                .pointer("/time/created")
+                .and_then(Value::as_i64),
+            Some(9999)
+        );
+
+        // 2. Lightweight message_count matches actual count without altering DB/WAL.
+        let before_db = std::fs::read(&path).unwrap();
+        let before_wal = std::fs::read(path.with_extension("db-wal")).unwrap();
+        assert_eq!(message_count(&path, "ses_sqlite_001").unwrap(), Some(3));
+        assert_eq!(message_count(&path, "nonexistent").unwrap(), None);
+        assert_eq!(message_count(&path, "").unwrap(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), before_db);
+        assert_eq!(
+            std::fs::read(path.with_extension("db-wal")).unwrap(),
+            before_wal
+        );
+
+        // 3. Chat poll & latest_page propagate item.at and strip leading image paths on User items.
+        db.execute(
+            "INSERT INTO message VALUES('msg4','ses_sqlite_001','{\"role\":\"user\",\"content\":\"@\\\"/tmp/My Shot.png\\\" check this\"}',4500)",
+            [],
+        )
+        .unwrap();
+        let polled = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
+        assert!(polled.bound);
+        assert_eq!(polled.items[0].at, "1000");
+        assert_eq!(polled.items[1].at, "2000");
+        assert_eq!(polled.items[2].at, "9999");
+        assert_eq!(polled.items[3].at, "4500");
+        assert_eq!(polled.items[3].text, "check this");
+        assert_eq!(polled.items[3].file_path, "/tmp/My Shot.png");
+
+        let (latest, start) = chat::latest_page(polled.clone(), None).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(latest.items, polled.items);
+
+        // 4. Schema without time_created column works without error.
+        db.execute_batch(
+            "DROP TABLE message;
+             CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,data TEXT);
+             INSERT INTO message VALUES('m_no_ts','ses_sqlite_001','{\"role\":\"user\",\"content\":\"no ts\"}');",
+        )
+        .unwrap();
+        assert_eq!(message_count(&path, "ses_sqlite_001").unwrap(), Some(1));
+        let no_ts = read(&path, Some("ses_sqlite_001"), true).unwrap();
+        assert!(no_ts.sessions[0].messages[0].get("time").is_none());
 
         drop(db);
         std::fs::remove_dir_all(root).unwrap();

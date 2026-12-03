@@ -2751,7 +2751,7 @@ impl Registry {
     ///
     /// 같은 세션의 동시 `Resume`는 [`Self::claim_resume`]으로 먼저 잡은 쪽만 진행한다(K-25).
     fn resume(&self, peer: &Peer, old: SessionId, c: Create) -> Result<Reply, Failure> {
-        self.resume_inner(peer, old, c, false)
+        self.resume_inner(peer, old, c, false, None)
     }
 
     fn resume_inner(
@@ -2760,6 +2760,7 @@ impl Registry {
         old: SessionId,
         mut c: Create,
         allow_exited_agent_pty: bool,
+        initial_prompt: Option<&str>,
     ) -> Result<Reply, Failure> {
         if !peer.authorize("resume", old, &self.audit) {
             return Err(Failure::Denied);
@@ -3145,21 +3146,36 @@ impl Registry {
             crate::bots::chat_log::inherit_log(&dir, old, session).ok();
         }
         // Rebind bot ownership BEFORE `self.remove(old)` so old's removal never drops the
-        // resurrected session from `runtime-bindings.json`.
-        if let (Some(bots), Some(bl)) = (bots_mgr.as_ref(), bot_launch.take()) {
-            if let Some(rebound) =
-                bots.rebind_session(self, old, session, pid, bl.grant_token.clone(), true)
-            {
-                bots.revoke_launch_token(rebound.previous_token.as_ref());
-            } else {
-                bots.adopt_resumed_session(
+        // resurrected session from `runtime-bindings.json`. Even when `prepare_resume_launch`
+        // errored and fell back to stored instructions (`bot_launch == None`), still attempt
+        // `rebind_session_with_prompt` so the resumed session is never orphaned (`DAEMON-5`/`DAEMON-9`).
+        if let Some(bots) = bots_mgr.as_ref() {
+            if let Some(bl) = bot_launch.take() {
+                if let Some(rebound) = bots.rebind_session_with_prompt(
                     self,
-                    bl.bot_id,
+                    old,
                     session,
                     pid,
-                    bl.grant_token,
-                    bl.created_at_ms,
-                );
+                    bl.grant_token.clone(),
+                    true,
+                    initial_prompt,
+                ) {
+                    bots.revoke_launch_token(rebound.previous_token.as_ref());
+                } else {
+                    bots.adopt_resumed_session_with_prompt(
+                        self,
+                        &bl.bot_id,
+                        session,
+                        pid,
+                        bl.grant_token,
+                        bl.created_at_ms,
+                        initial_prompt,
+                    );
+                }
+            } else if let Some(rebound) =
+                bots.rebind_session_with_prompt(self, old, session, pid, None, true, initial_prompt)
+            {
+                bots.revoke_launch_token(rebound.previous_token.as_ref());
             }
         }
         let (has_old, exited_old) = {
@@ -5403,9 +5419,17 @@ impl Registry {
             && let Some(bot_id) = bots.bot_id_for_session_in(self, session)
         {
             bots.deliver_owner_prompt_in(self, &bot_id, session, text)
-                .map_err(|err| match err {
-                    crate::bots::runtime::BotStartError::Refused(_) => Failure::Denied,
-                    crate::bots::runtime::BotStartError::Other(_) => Failure::Os(libc::EIO),
+                .map_err(|err| {
+                    tracing::warn!(
+                        session = session.0,
+                        bot_id = %bot_id,
+                        refusal = ?err.refusal().map(|r| r.code),
+                        "bot prompt delivery failed in SendInput"
+                    );
+                    match err {
+                        crate::bots::runtime::BotStartError::Refused(_) => Failure::Denied,
+                        crate::bots::runtime::BotStartError::Other(_) => Failure::Os(libc::EIO),
+                    }
                 })?;
             delivered_via_bot_runtime = true;
         } else {
@@ -5844,6 +5868,16 @@ impl Registry {
     /// preserving conversation history, `launched_at`, `transcript_path`, daemon chat log,
     /// bot MCP config, and rebinding `old -> new` with a readiness gate waiter (`DAEMON-9`).
     pub(crate) fn resume_bot_session(&self, old: SessionId) -> Result<(SessionId, u32), String> {
+        self.resume_bot_session_with_prompt(old, None)
+    }
+
+    /// Resumes a dormant bot session and optionally delivers `initial_prompt` inside the
+    /// readiness-gated `bot-ready` waiter before releasing `delivery_lock` (`DAEMON-5`).
+    pub(crate) fn resume_bot_session_with_prompt(
+        &self,
+        old: SessionId,
+        initial_prompt: Option<&str>,
+    ) -> Result<(SessionId, u32), String> {
         let peer = Peer {
             pid: None,
             scope: Scope::Full,
@@ -5855,7 +5889,7 @@ impl Registry {
             rows: 40,
             account: None,
         };
-        match self.resume_inner(&peer, old, create, true) {
+        match self.resume_inner(&peer, old, create, true, initial_prompt) {
             Ok(Reply::Resumed { session, pid }) => Ok((session, pid)),
             Ok(other) => Err(format!("unexpected resume reply: {other:?}")),
             Err(fail) => Err(format!("failed to resume bot session {}: {fail:?}", old.0)),

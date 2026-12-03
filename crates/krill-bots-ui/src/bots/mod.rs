@@ -137,6 +137,14 @@ pub struct BadgeChanged {
     pub bots: Vec<SidebarBot>,
 }
 
+/// Notify the host `Shell` when a bot has been deleted from the Bots modal so open panes,
+/// sidebar rows, and cached panel state for that bot are cleaned up immediately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotDeleted {
+    pub host: HostId,
+    pub bot_id: BotId,
+}
+
 /// Notify the host `Shell` when cached `SessionId -> BotSessionMeta` mappings update.
 #[derive(Debug, Clone)]
 pub struct SessionsChanged {
@@ -265,6 +273,7 @@ impl EventEmitter<BadgeChanged> for View {}
 impl EventEmitter<SessionsChanged> for View {}
 impl EventEmitter<OpenSettingsPage> for View {}
 impl EventEmitter<RequestDeleteBot> for View {}
+impl EventEmitter<BotDeleted> for View {}
 
 impl std::fmt::Debug for View {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -505,6 +514,7 @@ impl View {
             self.settings.extras_queue.clear();
             self.settings.extras_retry_after.clear();
             self.settings.extras_task = None;
+            self.settings.extras_task_is_write = false;
             self.settings.models_task = None;
             self.settings.models_loading_for = None;
             self.settings.models_retry_after.clear();
@@ -636,6 +646,7 @@ impl View {
         self.tidy_task = None;
         self.look_tasks.clear();
         self.topic_read_task = None;
+        self.soul_memory.topic_loading = false;
         self.soul_memory.busy = false;
         self.soul_memory.tidy_running = false;
         self.soul_memory.look_around_running.clear();
@@ -1033,10 +1044,14 @@ impl View {
         // Clear unsaved secret/credential inputs across bot switches (UB-47).
         self.clear_connector_inputs_on_bot_switch(cx);
         self.clear_tool_inputs_on_bot_switch(cx);
-        // Reset per-bot settings pages, inline rename, quick-add drafts, and in-flight extras
-        // so switching bots never leaks previous-bot state or renames the new bot.
+        // Reset per-bot settings pages, inline rename, and quick-add drafts so switching bots
+        // never leaks previous-bot state or renames the new bot. Cancel read-only extras fetches
+        // on switch, while keeping in-flight or queued `UpdateBotSettingsExtras` writes alive
+        // (like `self.patch_task`) so mutations finish persisting instead of being silently aborted.
         self.settings.reset_pages();
-        self.settings.extras_task = None;
+        if !self.settings.extras_task_is_write && self.settings.extras_queue.is_empty() {
+            self.settings.extras_task = None;
+        }
     }
 
     pub fn confirm_select_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
@@ -1057,6 +1072,9 @@ impl View {
         self.connectors.needs_sync_from_bot = true;
         self.settings.needs_sync_from_bot = true;
         self.load_selected_bot_detail(bot_id, cx);
+        if self.detail_tab == DetailTab::ToolsSharing {
+            self.resume_pending_mcp_oauth_polls(cx);
+        }
         cx.notify();
     }
 
@@ -1119,6 +1137,7 @@ impl View {
         self.tidy_task = None;
         self.look_tasks.clear();
         self.topic_read_task = None;
+        self.soul_memory.topic_loading = false;
         self.soul_memory.busy = false;
         self.soul_memory.tidy_running = false;
         self.soul_memory.look_around_running.clear();
@@ -1766,7 +1785,15 @@ impl View {
                         session_id,
                         pid,
                     }) => {
-                        if !this.bot_sessions.iter().any(|s| s.session_id == session_id) {
+                        if let Some(existing) = this
+                            .bot_sessions
+                            .iter_mut()
+                            .find(|s| s.session_id == session_id)
+                        {
+                            existing.live = true;
+                            existing.pid = pid;
+                            existing.last_error = None;
+                        } else {
                             this.bot_sessions.push(BotSessionSummary {
                                 session_id,
                                 bot_id: bot_id.clone(),
@@ -2081,7 +2108,7 @@ impl View {
                         &rpc,
                         &BotRpcRequest::DeleteBot {
                             bot_id: bot_id_bg,
-                            delete_home: true,
+                            delete_home: false,
                         },
                     )
                 })
@@ -2134,6 +2161,10 @@ impl View {
                         }
                         this.emit_badge(cx);
                         this.emit_sessions_changed(cx);
+                        cx.emit(BotDeleted {
+                            host: req_host.clone(),
+                            bot_id: bot_id.clone(),
+                        });
                     }
                     Ok(_) => {
                         this.error = Some(SharedString::from(rpc::unexpected_response_error()));

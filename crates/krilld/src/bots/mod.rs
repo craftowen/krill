@@ -218,6 +218,14 @@ impl BotsManager {
         self.groups
             .reconcile_live_sessions(|sid| registry.is_bot_session_live(sid));
         self.reconcile_enabled_workers();
+        // DAEMON-11: Drain any persisted queued turns on live idle sessions (e.g. whose
+        // in-flight turn finished during restart and was reconciled to `owner_turn_pending = false`).
+        self.runtime.drain_pending_idle_turns(
+            registry,
+            &self.store,
+            Some(self.groups.as_ref()),
+            self.connectors.get().map(Arc::as_ref),
+        );
         let cut_turns = self.runtime.pending_unnotified_restart_cuts();
         if !cut_turns.is_empty() {
             self.report_pending_restart_cuts(&cut_turns);
@@ -686,7 +694,32 @@ impl BotsManager {
         new_token: Option<zeroize::Zeroizing<String>>,
         wait_for_ready: bool,
     ) -> Option<runtime::ReboundBotSession> {
-        let rebound = self.runtime.rebind_session(
+        self.rebind_session_with_prompt(
+            registry,
+            old,
+            new,
+            new_pid,
+            new_token,
+            wait_for_ready,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "session rebind with prompt context"
+    )]
+    pub(crate) fn rebind_session_with_prompt(
+        &self,
+        registry: &Registry,
+        old: SessionId,
+        new: SessionId,
+        new_pid: u32,
+        new_token: Option<zeroize::Zeroizing<String>>,
+        wait_for_ready: bool,
+        initial_prompt: Option<&str>,
+    ) -> Option<runtime::ReboundBotSession> {
+        let rebound = self.runtime.rebind_session_with_prompt(
             Some(registry),
             Some(&self.store),
             old,
@@ -694,6 +727,7 @@ impl BotsManager {
             new_pid,
             new_token,
             wait_for_ready,
+            initial_prompt,
         )?;
         if let Some(ref link_id) = rebound.link_id {
             self.store.bind_link_session(link_id, new, now_ms()).ok();
@@ -711,16 +745,21 @@ impl BotsManager {
     }
 
     /// Registers a resumed bot session whose prior binding was missing from disk.
-    pub(crate) fn adopt_resumed_session(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adopted resumed session with prompt"
+    )]
+    pub(crate) fn adopt_resumed_session_with_prompt(
         &self,
         registry: &Registry,
-        bot_id: BotId,
+        bot_id: &BotId,
         session_id: SessionId,
         pid: u32,
         launch_token: Option<zeroize::Zeroizing<String>>,
         created_at_ms: u64,
+        initial_prompt: Option<&str>,
     ) {
-        self.runtime.adopt_resumed_session(
+        self.runtime.adopt_resumed_session_with_prompt(
             Some(registry),
             &self.store,
             bot_id,
@@ -728,6 +767,7 @@ impl BotsManager {
             pid,
             launch_token,
             created_at_ms,
+            initial_prompt,
         );
     }
 
@@ -1321,8 +1361,16 @@ impl BotsManager {
                     .map(|a| krill_proto::agent::canonical_id(a.trim()))
                     .or(prev_agent.as_deref());
                 let provider_changed = prev_agent.as_deref() != effective_agent;
-                if provider_changed && params.effort.is_unchanged() {
-                    params.effort = krill_proto::bots::FieldPatch::Clear;
+                if provider_changed {
+                    if params.effort.is_unchanged() {
+                        params.effort = krill_proto::bots::FieldPatch::Clear;
+                    }
+                    // DAEMON-6: Switching provider (`agent_id`) without explicitly setting a new
+                    // model must clear the previous provider's model override so validation does
+                    // not fail or carry an incompatible model onto the new provider.
+                    if params.model.is_unchanged() {
+                        params.model = krill_proto::bots::FieldPatch::Clear;
+                    }
                 }
                 if effective_agent == Some("agy")
                     && let krill_proto::bots::FieldPatch::Set(ref model) = params.model
@@ -1458,6 +1506,9 @@ impl BotsManager {
                         }
                         self.secrets.delete_bot_secrets(&bot_id, &extra_refs).ok();
                         self.tool_relay.unregister_bot(&bot_id);
+                        if let Some(mgr) = self.connectors.get() {
+                            mgr.unregister_bot(&bot_id);
+                        }
                         composio::cleanup_composio_bot(
                             &bot_id,
                             Some(self.store.root()),
@@ -1486,9 +1537,13 @@ impl BotsManager {
                     Err(err) => return BotRpcResponse::Error(err.to_string()),
                 };
                 let bot_created_at_ms = bot_opt.as_ref().map_or(0, |b| b.created_at_ms);
-                // DAEMON-10: When starting a bot's Home chat (no custom cwd) and no live Home
-                // session exists, resume a dormant resumable Home binding instead of spawning a
-                // duplicate fresh session with empty history.
+                // DAEMON-2: Serialize Home lookup/resume/spawn per bot so concurrent
+                // `StartBotSession` / `deliver_or_wake_bot` callers never spawn duplicate Home PTYs.
+                let home_lock = (cwd.is_none()).then(|| self.runtime.home_launch_lock(&bot_id));
+                let _home_guard = home_lock.as_ref().map(|m| lock(m));
+                // DAEMON-10 / DAEMON-5: When starting a bot's Home chat (no custom cwd) and no
+                // live Home session exists, resume a dormant resumable Home binding and deliver
+                // any initial prompt inside `bot-ready` before releasing `delivery_lock`.
                 if cwd.is_none()
                     && bot_opt.as_ref().is_some_and(|b| !b.paused)
                     && self
@@ -1501,47 +1556,8 @@ impl BotsManager {
                         bot_created_at_ms,
                     )
                 {
-                    match registry.resume_bot_session(dormant_sid) {
+                    match registry.resume_bot_session_with_prompt(dormant_sid, prompt.as_deref()) {
                         Ok((session_id, pid)) => {
-                            if let Some(text) = prompt
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                            {
-                                if let (Some(reg_arc), Some(mgr_arc)) = (
-                                    self.registry_weak().upgrade(),
-                                    self.self_weak.get().and_then(Weak::upgrade),
-                                ) {
-                                    let bid_bg = bot_id.clone();
-                                    std::thread::Builder::new()
-                                        .name(format!("bot-resume-prompt-{}", session_id.0))
-                                        .stack_size(128 * 1024)
-                                        .spawn(move || {
-                                            mgr_arc
-                                                .runtime
-                                                .deliver_owner_prompt(
-                                                    &reg_arc,
-                                                    &mgr_arc.store,
-                                                    &bid_bg,
-                                                    session_id,
-                                                    &text,
-                                                )
-                                                .ok();
-                                        })
-                                        .ok();
-                                } else {
-                                    self.runtime
-                                        .deliver_owner_prompt(
-                                            registry,
-                                            &self.store,
-                                            &bot_id,
-                                            session_id,
-                                            &text,
-                                        )
-                                        .ok();
-                                }
-                            }
                             return BotRpcResponse::SessionStarted {
                                 bot_id,
                                 session_id,
@@ -1603,7 +1619,23 @@ impl BotsManager {
                 session_id,
                 &prompt,
             ) {
-                Ok(()) => BotRpcResponse::Ok,
+                Ok(()) => {
+                    // DAEMON-21: Match `SendInput` parity by acknowledging retained handoff
+                    // and recording prompt history in `session-prompts.json`.
+                    registry.acknowledge_retained_handoff(session_id);
+                    if !prompt.trim().is_empty()
+                        && let Some(dir) = registry.state_dir()
+                    {
+                        krill_proto::git::record_session_prompt(
+                            &dir,
+                            session_id,
+                            &prompt,
+                            crate::status::now_ns(),
+                        )
+                        .ok();
+                    }
+                    BotRpcResponse::Ok
+                }
                 Err(err) => err.into_rpc_response(),
             },
             BotRpcRequest::RenameBotChat {
@@ -2141,20 +2173,46 @@ impl BotsManager {
                 name,
                 description,
                 bot_ids,
-            } => match GroupCoordinator::update_group(
-                &self.store,
-                &group_id,
-                name.as_deref(),
-                description,
-                bot_ids,
-                ts,
-            ) {
-                Ok(group) => {
-                    self.groups.prune_audience_for_updated_group(&group);
-                    BotRpcResponse::Group(group)
+            } => {
+                let prev_bot_ids = self
+                    .store
+                    .get_group(&group_id)
+                    .ok()
+                    .flatten()
+                    .map(|g| g.bot_ids)
+                    .unwrap_or_default();
+                match GroupCoordinator::update_group(
+                    &self.store,
+                    &group_id,
+                    name.as_deref(),
+                    description,
+                    bot_ids,
+                    ts,
+                ) {
+                    Ok(group) => {
+                        // DAEMON-19: Cancel active turns/placeholders and stop bound group
+                        // sessions for any member bots removed from this group.
+                        let _ = self.groups.prune_removed_members_for_updated_group(&group);
+                        let removed: Vec<BotId> = prev_bot_ids
+                            .into_iter()
+                            .filter(|bid| !group.bot_ids.contains(bid))
+                            .collect();
+                        if !removed.is_empty() {
+                            let stopped = self.runtime.stop_sessions_for_group_bots(
+                                registry,
+                                &self.tool_relay,
+                                &group_id,
+                                &removed,
+                            );
+                            for sid in stopped {
+                                self.cleanup_removed_session(sid, ts);
+                            }
+                        }
+                        BotRpcResponse::Group(group)
+                    }
+                    Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
-                Err(err) => BotRpcResponse::Error(err.to_string()),
-            },
+            }
             BotRpcRequest::DeleteGroup { group_id } => {
                 match self.groups.delete_group(&self.store, &group_id) {
                     Ok(()) => {
@@ -3189,16 +3247,40 @@ impl BotsManager {
         };
 
         if want(ExternalSource::Google, bot.connectors.google.enabled) {
-            let _ = self.google_checker().sync_bot_now(bot, ts);
-            synced.push(ExternalSource::Google);
+            let st = self.google_checker().sync_bot_now(bot, ts);
+            if st.last_error.is_some() {
+                tracing::warn!(
+                    bot_id = %bot.id,
+                    category = ?st.error_category,
+                    "manual Google sync failed"
+                );
+            } else {
+                synced.push(ExternalSource::Google);
+            }
         }
         if want(ExternalSource::GitHub, bot.connectors.github.enabled) {
-            let _ = self.tracker_poller().sync_github_now(bot, ts);
-            synced.push(ExternalSource::GitHub);
+            let st = self.tracker_poller().sync_github_now(bot, ts);
+            if st.last_error.is_some() {
+                tracing::warn!(
+                    bot_id = %bot.id,
+                    category = ?st.error_category,
+                    "manual GitHub sync failed"
+                );
+            } else {
+                synced.push(ExternalSource::GitHub);
+            }
         }
         if want(ExternalSource::Linear, bot.connectors.linear.enabled) {
-            let _ = self.tracker_poller().sync_linear_now(bot, ts);
-            synced.push(ExternalSource::Linear);
+            let st = self.tracker_poller().sync_linear_now(bot, ts);
+            if st.last_error.is_some() {
+                tracing::warn!(
+                    bot_id = %bot.id,
+                    category = ?st.error_category,
+                    "manual Linear sync failed"
+                );
+            } else {
+                synced.push(ExternalSource::Linear);
+            }
         }
         if want(ExternalSource::Composio, bot.connectors.composio.enabled) {
             let st = composio::sync_composio_bot_with_root(
@@ -3209,8 +3291,18 @@ impl BotsManager {
                 &self.composio_base_url,
                 ts,
             );
+            let ok = st.last_error.is_none();
+            if !ok {
+                tracing::warn!(
+                    bot_id = %bot.id,
+                    category = ?st.error_category,
+                    "manual Composio sync failed"
+                );
+            }
             lock(&self.composio_statuses).insert(bot.id.clone(), st);
-            synced.push(ExternalSource::Composio);
+            if ok {
+                synced.push(ExternalSource::Composio);
+            }
         }
         synced
     }
@@ -8052,6 +8144,297 @@ mod tests {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
             other => panic!("run_schedule wrote unexpected bytes to exited-agent PTY: {other:?}"),
         }
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn daemon6_update_bot_provider_change_clears_previous_model_and_effort() {
+        let state = temp_state("daemon6-provider-switch");
+        let reg = Registry::new(None, Some(&state));
+        let mgr = BotsManager::new(state.clone(), Weak::new());
+
+        let BotRpcResponse::Bot(created) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Switch Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: Some("claude-sonnet-4-5".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected created bot");
+        };
+        assert_eq!(created.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(created.effort.as_deref(), Some("high"));
+
+        // Switching agent_id to `codex` without specifying model/effort must clear both.
+        let BotRpcResponse::Bot(updated) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: created.id,
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: Some("codex".to_owned()),
+                model: FieldPatch::Unchanged,
+                effort: FieldPatch::Unchanged,
+                permission_mode: None,
+                workspace: FieldPatch::Unchanged,
+                paused: None,
+                first_run_completed: None,
+                notifications: None,
+                look_around: None,
+                memory_tidy: None,
+                schedules: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("provider switch must succeed instead of failing with stale claude model");
+        };
+        assert_eq!(updated.agent_id, "codex");
+        assert_eq!(updated.model, None);
+        assert_eq!(updated.effort, None);
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn daemon12_trigger_sync_now_does_not_report_failed_source_as_synced() {
+        let state = temp_state("daemon12-sync-errors");
+        let reg = Registry::new(None, Some(&state));
+        let mgr = BotsManager::new(state.clone(), Weak::new());
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Sync Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected created bot");
+        };
+
+        // Trigger Linear sync with no API key configured: must NOT report Linear in `sources_synced`.
+        let BotRpcResponse::SyncTriggered { sources_synced, .. } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::TriggerSyncNow {
+                bot_id: bot.id,
+                source: Some(ExternalSource::Linear),
+            },
+        ) else {
+            panic!("expected SyncTriggered response");
+        };
+        assert!(
+            sources_synced.is_empty(),
+            "failed sync must not be reported as synced: {sources_synced:?}"
+        );
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon19_and_daemon21_update_group_stops_removed_member_and_send_prompt_records_history() {
+        let state = temp_state("daemon19-21");
+        let reg = Registry::new(None, Some(&state));
+        let mgr = BotsManager::new(state.clone(), Weak::new());
+
+        let mk_bot = |name: &str| {
+            let BotRpcResponse::Bot(b) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                    name: name.to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                })),
+            ) else {
+                panic!("create bot");
+            };
+            *b
+        };
+        let bot_a = mk_bot("Alpha");
+        let bot_b = mk_bot("Beta");
+
+        let BotRpcResponse::Group(group) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateGroup {
+                name: "Team".to_owned(),
+                bot_ids: vec![bot_a.id.clone(), bot_b.id.clone()],
+                description: String::new(),
+            },
+        ) else {
+            panic!("create group");
+        };
+
+        // Bind a live session for bot_b in this group and record an active turn.
+        let sid_b = SessionId(982);
+        let _peer_b = reg
+            .insert_dummy_session_for_test(sid_b, state.clone())
+            .unwrap();
+        {
+            lock(mgr.runtime.sessions_for_test()).insert(
+                sid_b,
+                runtime::BotSessionBinding {
+                    bot_id: bot_b.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Group,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Beta (group)".to_owned(),
+                    label_source: runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_500,
+                    owner_turn_pending: true,
+                    last_prompt: Some("hi".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        // Also test DAEMON-21: SendBotChatPrompt records into session-prompts.json.
+        let sid_a = SessionId(983);
+        let mut peer_a = reg
+            .insert_dummy_session_for_test(sid_a, state.clone())
+            .unwrap();
+        peer_a
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .ok();
+        {
+            lock(mgr.runtime.sessions_for_test()).insert(
+                sid_a,
+                runtime::BotSessionBinding {
+                    bot_id: bot_a.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Alpha".to_owned(),
+                    label_source: runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_500,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = [0u8; 128];
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if matches!(peer_a.read(&mut buf), Ok(0)) {
+                    break;
+                }
+            }
+        });
+        let send_resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot_a.id.clone(),
+                session_id: sid_a,
+                prompt: "Record this bot chat prompt".to_owned(),
+            },
+        );
+        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().ok();
+        assert!(matches!(send_resp, BotRpcResponse::Ok), "{send_resp:?}");
+        let histories = krill_proto::git::load_session_prompt_histories(&state);
+        assert!(
+            histories.get(&sid_a).is_some_and(|h| h
+                .turns
+                .iter()
+                .any(|t| t.text.contains("Record this bot chat prompt"))),
+            "SendBotChatPrompt must persist prompt history in session-prompts.json"
+        );
+
+        // Remove bot_b from group: active turn + placeholder cleared.
+        let plan = mgr
+            .groups
+            .prepare_message_dispatch(
+                &mgr.store,
+                &group.id,
+                None,
+                "owner",
+                "ping @Beta",
+                None,
+                2_000,
+            )
+            .unwrap();
+        mgr.groups
+            .record_turn_started_seq(
+                &group.id,
+                &plan.thread.thread_id,
+                &bot_b,
+                sid_b,
+                Some(1),
+                2_001,
+            )
+            .unwrap();
+        let BotRpcResponse::Group(updated_group) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateGroup {
+                group_id: group.id.clone(),
+                name: None,
+                description: None,
+                bot_ids: Some(vec![bot_a.id.clone()]),
+            },
+        ) else {
+            panic!("update group");
+        };
+        assert_eq!(updated_group.bot_ids, vec![bot_a.id]);
+        let room = mgr
+            .groups
+            .read_group_room(
+                &mgr.store,
+                &group.id,
+                Some(&plan.thread.thread_id),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            room.active_turns.is_empty(),
+            "removed group member must have no lingering active_turns: {:?}",
+            room.active_turns
+        );
 
         mgr.shutdown();
         fs::remove_dir_all(&state).ok();

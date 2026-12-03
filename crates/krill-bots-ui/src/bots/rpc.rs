@@ -518,6 +518,7 @@ fn call_daemon_bot_batch_raw(
             if !from_pool
                 && err.kind() != io::ErrorKind::Unsupported
                 && err.kind() != io::ErrorKind::Interrupted
+                && err.kind() != io::ErrorKind::TimedOut
             {
                 target.record_outcome_for_epoch(epoch, false, Some(&err));
             }

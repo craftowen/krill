@@ -119,20 +119,58 @@ impl GroupCoordinator {
         Ok(())
     }
 
-    pub(crate) fn prune_audience_for_updated_group(&self, group: &BotGroupChat) {
+    pub(crate) fn prune_removed_members_for_updated_group(
+        &self,
+        group: &BotGroupChat,
+    ) -> Vec<(BotId, SessionId)> {
         let _io = lock(&self.io_lock);
         if self.ensure_loaded_locked().is_err() {
-            return;
+            return Vec::new();
         }
         let mut guard = lock(&self.state);
-        if let Some(data) = guard.as_mut()
-            && let Some(BotGroupReplyAudience::Bot { bot_id }) = data.audiences.get(&group.id)
+        let Some(data) = guard.as_mut() else {
+            return Vec::new();
+        };
+        let mut changed = false;
+        if let Some(BotGroupReplyAudience::Bot { bot_id }) = data.audiences.get(&group.id)
             && !group.bot_ids.contains(bot_id)
         {
             data.audiences
                 .insert(group.id.clone(), BotGroupReplyAudience::Mentions);
+            changed = true;
+        }
+        let mut removed = Vec::new();
+        let mut removed_placeholders = Vec::new();
+        data.turns.retain(|t| {
+            let drop_turn = t.group_id == group.id && !group.bot_ids.contains(&t.bot_id);
+            if drop_turn {
+                removed.push((t.bot_id.clone(), t.session_id));
+                removed_placeholders.push(t.placeholder_message_id.clone());
+                changed = true;
+            }
+            !drop_turn
+        });
+        if !removed_placeholders.is_empty() {
+            data.messages.retain(|m| {
+                !(removed_placeholders.contains(&m.message_id)
+                    && m.in_progress
+                    && m.body.trim().is_empty())
+            });
+            for msg in &mut data.messages {
+                if removed_placeholders.contains(&msg.message_id) && msg.in_progress {
+                    msg.in_progress = false;
+                }
+            }
+        }
+        if changed {
             self.persist_locked(data).ok();
         }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prune_audience_for_updated_group(&self, group: &BotGroupChat) {
+        let _ = self.prune_removed_members_for_updated_group(group);
     }
 
     pub fn reorder_groups(store: &BotStore, group_ids: &[String]) -> io::Result<Vec<BotGroupChat>> {
@@ -1201,7 +1239,8 @@ impl GroupCoordinator {
                 "group metadata file exceeds size limit",
             ));
         }
-        Ok(serde_json::from_slice(&bytes).unwrap_or_default())
+        serde_json::from_slice(&bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
     fn write_json<T: Serialize + ?Sized>(&self, filename: &str, value: &T) -> io::Result<()> {
@@ -2130,6 +2169,235 @@ mod tests {
             .unwrap();
         assert!(cleared.messages.is_empty());
         assert_ne!(cleared.active_thread_id.as_deref(), Some(old_tid.as_str()));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn corrupt_group_json_fails_closed_without_wiping_history() {
+        let root = temp_dir("daemon19-corrupt");
+        let store = BotStore::new(root.clone());
+        let alice = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Alice".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let grp = store
+            .create_group("Ops", vec![alice.id.clone()], String::new(), 1_000)
+            .unwrap();
+
+        let g1 = GroupCoordinator::new(root.clone());
+        g1.prepare_message_dispatch(
+            &store,
+            &grp.id,
+            None,
+            "owner",
+            "Important history",
+            None,
+            1_010,
+        )
+        .unwrap();
+
+        // Corrupt group-messages.json on disk; a fresh coordinator must fail closed instead of
+        // loading empty state and wiping history on subsequent writes.
+        let messages_path = root.join(MESSAGES_FILE);
+        let original_threads = fs::read(root.join(THREADS_FILE)).unwrap();
+        fs::write(&messages_path, b"{corrupt json").unwrap();
+
+        let g2 = GroupCoordinator::new(root.clone());
+        let read_err = g2
+            .read_group(&store, &grp.id, None, None)
+            .expect_err("corrupt group-messages.json must fail closed");
+        assert_eq!(read_err.kind(), io::ErrorKind::InvalidData);
+        let write_err = g2
+            .new_thread(&store, &grp.id, Some("Second"), 1_020)
+            .expect_err("write must fail closed when load fails");
+        assert_eq!(write_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            fs::read(&messages_path).unwrap(),
+            b"{corrupt json",
+            "corrupt file must not be overwritten with empty array"
+        );
+        assert_eq!(fs::read(root.join(THREADS_FILE)).unwrap(), original_threads);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prune_removed_members_cancels_turns_clears_placeholders_and_resets_audience() {
+        let root = temp_dir("daemon19-prune-members");
+        let store = BotStore::new(root.clone());
+        let alice = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Alice".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let bob = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Bob".to_owned(),
+                    agent_id: "codex".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_001,
+            )
+            .unwrap();
+
+        let grp = store
+            .create_group(
+                "Triage",
+                vec![alice.id.clone(), bob.id.clone()],
+                String::new(),
+                1_010,
+            )
+            .unwrap();
+        let other_grp = store
+            .create_group("Other", vec![bob.id.clone()], String::new(), 1_011)
+            .unwrap();
+
+        let groups = GroupCoordinator::new(root.clone());
+        groups
+            .set_reply_audience(
+                &store,
+                &grp.id,
+                BotGroupReplyAudience::Bot {
+                    bot_id: bob.id.clone(),
+                },
+            )
+            .unwrap();
+
+        let plan = groups
+            .prepare_message_dispatch(&store, &grp.id, None, "owner", "Check CI", None, 1_020)
+            .unwrap();
+        let other_plan = groups
+            .prepare_message_dispatch(
+                &store,
+                &other_grp.id,
+                None,
+                "owner",
+                "Other work",
+                Some(BotGroupReplyMode::All),
+                1_021,
+            )
+            .unwrap();
+
+        groups
+            .record_turn_started_seq(
+                &grp.id,
+                &plan.thread.thread_id,
+                &alice,
+                SessionId(501),
+                Some(1),
+                1_030,
+            )
+            .unwrap();
+        groups
+            .record_turn_started_seq(
+                &grp.id,
+                &plan.thread.thread_id,
+                &bob,
+                SessionId(502),
+                Some(1),
+                1_031,
+            )
+            .unwrap();
+        groups
+            .record_turn_started_seq(
+                &other_grp.id,
+                &other_plan.thread.thread_id,
+                &bob,
+                SessionId(503),
+                Some(1),
+                1_032,
+            )
+            .unwrap();
+
+        // Remove bob from `grp` only.
+        let updated = GroupCoordinator::update_group(
+            &store,
+            &grp.id,
+            None,
+            None,
+            Some(vec![alice.id.clone()]),
+            1_040,
+        )
+        .unwrap();
+        let cancelled = groups.prune_removed_members_for_updated_group(&updated);
+        assert_eq!(cancelled, vec![(bob.id.clone(), SessionId(502))]);
+
+        // Reload from disk to confirm persistence.
+        let reloaded = GroupCoordinator::new(root.clone());
+        let room = reloaded
+            .read_group_room(
+                &store,
+                &grp.id,
+                Some(&plan.thread.thread_id),
+                None,
+                Some(50),
+            )
+            .unwrap();
+        assert_eq!(room.reply_audience, BotGroupReplyAudience::Mentions);
+        assert_eq!(room.active_turns.len(), 1);
+        assert_eq!(room.active_turns[0].bot_id, alice.id);
+        assert!(
+            room.messages
+                .iter()
+                .all(|m| !(m.sender_id == bob.id.as_str() && m.in_progress)),
+            "removed member's in_progress placeholder must be cleaned up"
+        );
+        assert!(
+            room.messages
+                .iter()
+                .any(|m| m.sender_id == alice.id.as_str() && m.in_progress),
+            "remaining member's in_progress placeholder must stay intact"
+        );
+
+        // Bob's turn in `other_grp` must be untouched.
+        let other_room = reloaded
+            .read_group_room(
+                &store,
+                &other_grp.id,
+                Some(&other_plan.thread.thread_id),
+                None,
+                Some(50),
+            )
+            .unwrap();
+        assert_eq!(other_room.active_turns.len(), 1);
+        assert_eq!(other_room.active_turns[0].session_id, SessionId(503));
 
         fs::remove_dir_all(&root).ok();
     }

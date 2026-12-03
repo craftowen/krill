@@ -685,16 +685,34 @@ impl View {
                 tidy_every: change.tidy_every,
             }
         };
+        let refresh_upcoming = change.look_around_every.is_some() || change.tidy_every.is_some();
+        let up_bot = bot_id.clone();
+        self.settings.extras_task_is_write = !read_only;
         self.settings.extras_task = Some(cx.spawn(async move |this, cx| {
-            let res = cx
+            let (res, upcoming) = cx
                 .background_executor()
-                .spawn(async move { call_checked(&rpc, &req) })
+                .spawn(async move {
+                    let res = call_checked(&rpc, &req);
+                    let upcoming = if refresh_upcoming
+                        && matches!(res, Ok(BotRpcResponse::BotSettingsExtras(_)))
+                    {
+                        match call_checked(&rpc, &BotRpcRequest::GetBotUpcoming { bot_id: up_bot })
+                        {
+                            Ok(BotRpcResponse::Upcoming(up)) => Some(up),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (res, upcoming)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if this.host != req_host {
                     return;
                 }
                 this.settings.extras_task = None;
+                this.settings.extras_task_is_write = false;
                 let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
                 match res {
                     Ok(BotRpcResponse::BotSettingsExtras(extras)) => {
@@ -713,7 +731,13 @@ impl View {
                                 }
                             }
                         }
-                        this.settings.extras.insert(bot_id, merged);
+                        this.settings.extras.insert(bot_id.clone(), merged);
+                        if let Some(up) = upcoming {
+                            this.items.upcoming_cache.insert(bot_id, up.clone());
+                            if same_bot {
+                                this.items.upcoming = Some(up);
+                            }
+                        }
                     }
                     Ok(_) | Err(_) if read_only => {
                         // Back off briefly instead of permanently caching defaults on transient errors.

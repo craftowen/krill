@@ -2320,3 +2320,328 @@ fn queued_pending_prompt_reconciles_after_transcript_rebind_and_escalates_on_exi
         assert!(shell.chat.prompt_review.contains(&key));
     });
 }
+
+#[test]
+fn extract_leading_local_image_paths_handles_raw_quoted_escaped_at_and_heic() {
+    let (paths, rest) = super::extract_leading_local_image_paths(
+        "/Users/macmini/Downloads/IMG_6269.PNG 이거 보면 모바일에서 버그가 있어",
+    );
+    assert_eq!(
+        paths,
+        vec![std::path::PathBuf::from(
+            "/Users/macmini/Downloads/IMG_6269.PNG"
+        )]
+    );
+    assert_eq!(rest, "이거 보면 모바일에서 버그가 있어");
+
+    let (paths, rest) = super::extract_leading_local_image_paths(
+        "@'/tmp/my shot'\\''s.heic' \"/tmp/second image.webp\" /tmp/third\\ pic.jpg 설명해줘",
+    );
+    assert_eq!(
+        paths,
+        vec![
+            std::path::PathBuf::from("/tmp/my shot's.heic"),
+            std::path::PathBuf::from("/tmp/second image.webp"),
+            std::path::PathBuf::from("/tmp/third pic.jpg"),
+        ]
+    );
+    assert_eq!(rest, "설명해줘");
+
+    // Non-image paths or plain prose are left untouched.
+    let (paths, rest) = super::extract_leading_local_image_paths("/tmp/notes.txt hello world");
+    assert!(paths.is_empty());
+    assert_eq!(rest, "/tmp/notes.txt hello world");
+}
+
+#[gpui::test]
+fn screenshot_p0_raw_image_path_preamble_sending_reset_rebind_and_later_turn_eviction(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::agent_history::{ChatItem, ChatItemKind, ChatPollSnapshot};
+    use krill_proto::control::AgentState;
+
+    let (view, cx, _, _sent) = fixture(cx, "chat-screenshot-p0-reconcile", &permission(), "ready");
+    let key = local_key(SESSION);
+
+    // 1. Raw pasted image path in `display_text` with `attachments: []` reconciles against
+    // `krilld`-stripped `file_path` + launch-preamble-wrapped `item.text` (CHAT-1a).
+    view.update(cx, |shell, _| {
+        shell.apply_chat_poll_for_host_with_state(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "agy".into(),
+                session_id: "conv-1".into(),
+                transcript_path: "/fake/brain/conv-1/transcript_full.jsonl".into(),
+                bound: true,
+                ..Default::default()
+            },
+            None,
+            AgentState::Done,
+            std::time::Instant::now(),
+        );
+        let epoch = shell.chat.logs[&key].epoch;
+        shell.chat.pending_prompts.insert(
+            key.clone(),
+            vec![super::PendingChatPrompt {
+                id: 101,
+                origin_item: 0,
+                submitted_payload: "/Users/macmini/Downloads/IMG_6269.PNG 이거 보면 모바일 버그"
+                    .into(),
+                display_text: "/Users/macmini/Downloads/IMG_6269.PNG 이거 보면 모바일 버그".into(),
+                attachments: Vec::new(),
+                status: super::PendingStatus::Queued,
+                submitted_at_ms: 1_796_109_000_000,
+            }],
+        );
+        shell.chat.pending_epochs.insert((key.clone(), 101), epoch);
+        shell.apply_chat_poll_for_host_with_state(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "agy".into(),
+                session_id: "conv-1".into(),
+                transcript_path: "/fake/brain/conv-1/transcript_full.jsonl".into(),
+                bound: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "You are a Krill bot. Read SOUL.md.\n---\n이거 보면 모바일 버그".into(),
+                    file_path: "/Users/macmini/Downloads/IMG_6269.PNG".into(),
+                    at: "2026-12-03T10:00:00Z".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            None,
+            AgentState::Working,
+            std::time::Instant::now(),
+        );
+    });
+    view.read_with(cx, |shell, _| {
+        assert!(
+            shell
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_none_or(Vec::is_empty),
+            "raw pasted image path prompt must reconcile against krilld-stripped + preamble User item"
+        );
+    });
+
+    // 2. `PendingStatus::Sending` across a transcript `reset` migrates `pending_epochs` so it
+    // is NOT orphaned once it transitions to `Queued` (CHAT-1c).
+    view.update(cx, |shell, _| {
+        let epoch = shell.chat.logs[&key].epoch;
+        shell.chat.pending_prompts.insert(
+            key.clone(),
+            vec![super::PendingChatPrompt {
+                id: 102,
+                origin_item: 5,
+                submitted_payload: "in-flight across reset".into(),
+                display_text: "in-flight across reset".into(),
+                attachments: Vec::new(),
+                status: super::PendingStatus::Sending,
+                submitted_at_ms: 1_796_109_100_000,
+            }],
+        );
+        shell.chat.pending_epochs.insert((key.clone(), 102), epoch);
+        shell.apply_chat_poll_for_host_with_state(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "agy".into(),
+                session_id: "conv-2".into(),
+                transcript_path: "/fake/brain/conv-2/transcript_full.jsonl".into(),
+                bound: true,
+                reset: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "in-flight across reset".into(),
+                    at: "2026-12-03T10:01:41Z".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            None,
+            AgentState::Working,
+            std::time::Instant::now(),
+        );
+    });
+    view.read_with(cx, |shell, _| {
+        assert!(
+            shell
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_none_or(Vec::is_empty),
+            "PendingStatus::Sending must migrate epoch on reset and reconcile immediately"
+        );
+    });
+
+    // 3. Stale unmatched `PendingStatus::Queued` entry is evicted once a strictly newer User turn
+    // appears in the transcript (CHAT-1b).
+    view.update(cx, |shell, _| {
+        let epoch = shell.chat.logs[&key].epoch;
+        shell.chat.pending_prompts.insert(
+            key.clone(),
+            vec![super::PendingChatPrompt {
+                id: 103,
+                origin_item: 0,
+                submitted_payload: "rewritten old prompt".into(),
+                display_text: "rewritten old prompt".into(),
+                attachments: Vec::new(),
+                status: super::PendingStatus::Queued,
+                submitted_at_ms: 1_796_109_000_000, // 2026-12-01T07:10:00Z
+            }],
+        );
+        shell.chat.pending_epochs.insert((key.clone(), 103), epoch);
+        shell.apply_chat_poll_for_host_with_state(
+            SESSION,
+            krill_app_core::hosts::HostId::Local,
+            ChatPollSnapshot {
+                agent: "agy".into(),
+                session_id: "conv-2".into(),
+                transcript_path: "/fake/brain/conv-2/transcript_full.jsonl".into(),
+                bound: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "뭐야 언제 시작해".into(),
+                    at: "2026-12-03T18:59:00Z".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            None,
+            AgentState::Working,
+            std::time::Instant::now(),
+        );
+    });
+    view.read_with(cx, |shell, _| {
+        assert!(
+            shell
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_none_or(Vec::is_empty),
+            "stale Queued entry must be evicted once a strictly newer User turn appears"
+        );
+    });
+
+    // 4. `rebind_chat_session` migrates `pending_epochs` and converts `Sending -> Queued` (CHAT-10).
+    let next_session = SessionId(SESSION.0 + 1);
+    let next_key = local_key(next_session);
+    view.update(cx, |shell, _| {
+        let epoch = shell.chat.logs[&key].epoch;
+        let pane = shell.layout.focused().unwrap();
+        shell.chat.pending_prompts.insert(
+            key.clone(),
+            vec![super::PendingChatPrompt {
+                id: 104,
+                origin_item: 3,
+                submitted_payload: "across handoff".into(),
+                display_text: "across handoff".into(),
+                attachments: Vec::new(),
+                status: super::PendingStatus::Sending,
+                submitted_at_ms: 1_796_109_200_000,
+            }],
+        );
+        shell.chat.pending_epochs.insert((key.clone(), 104), epoch);
+        shell.rebind_chat_session(
+            &krill_app_core::hosts::HostId::Local,
+            SESSION,
+            next_session,
+            &[pane],
+        );
+    });
+    view.read_with(cx, |shell, _| {
+        let moved = &shell.chat.pending_prompts[&next_key];
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].status, super::PendingStatus::Queued);
+        assert_eq!(moved[0].origin_item, 0);
+        assert_eq!(
+            shell.chat.pending_epochs.get(&(next_key.clone(), 104)),
+            Some(&shell.chat.logs[&next_key].epoch)
+        );
+    });
+}
+
+#[gpui::test]
+fn retry_assistant_turn_skips_notice_strips_preamble_and_bare_model_opens_picker(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::agent_history::{ChatItem, ChatItemKind, ChatPollSnapshot};
+
+    let (view, cx, _, sent) = fixture(cx, "chat-retry-and-model-slash", &permission(), "ready");
+    let key = local_key(SESSION);
+
+    cx.update(|window, cx| {
+        view.update(cx, |shell, cx| {
+            let pane = shell.layout.focused().unwrap();
+            shell.on_frame(
+                pane,
+                krill_proto::term_modes::TERM_MODES,
+                &postcard::to_stdvec(&Modes {
+                    flags: Modes::BRACKETED_PASTE,
+                    kitty: 0,
+                })
+                .unwrap(),
+                cx,
+            );
+            // CHAT-11a: bare `/model` opens native picker when `meta.supported == true`.
+            shell.apply_chat_poll(
+                SESSION,
+                ChatPollSnapshot {
+                    agent: "claude".into(),
+                    session_id: "c-1".into(),
+                    transcript_path: "/fake/c-1.jsonl".into(),
+                    bound: true,
+                    items: vec![
+                        ChatItem {
+                            kind: ChatItemKind::User,
+                            text: "[Typed by Alice]\nactual question".into(),
+                            ..Default::default()
+                        },
+                        ChatItem {
+                            kind: ChatItemKind::User,
+                            text: "[Krill bot mail from peer] Subject: ping\nintervening notice"
+                                .into(),
+                            ..Default::default()
+                        },
+                        ChatItem {
+                            kind: ChatItemKind::Assistant,
+                            text: "bot answer".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+            shell.chat.logs.get_mut(&key).unwrap().meta.supported = true;
+            let input = shell.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| state.set_value("/model", window, cx));
+            shell.submit_chat_prompt(&key, window, cx);
+            assert!(
+                shell.is_model_picker_open(&key),
+                "bare `/model` must open native model picker when composer meta is supported"
+            );
+            assert!(
+                input.read(cx).value().is_empty(),
+                "composer must be cleared after `/model` opens native picker"
+            );
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "bare `/model` must NOT write `/model` to the hidden PTY"
+            );
+            shell.close_all_composer_popovers(&key);
+
+            // CHAT-8: `retry_assistant_turn` skips Notice and strips `[from Alice]` sender tag.
+            shell.retry_assistant_turn(&key, 2, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec!["\x1b[200~actual question\x1b[201~".as_bytes().to_vec()],
+        "retry_assistant_turn must skip Notice rows and strip sender tag"
+    );
+}

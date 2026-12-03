@@ -216,10 +216,7 @@ impl View {
                 0,
                 HostChoice {
                     id: self.host.clone(),
-                    label: crate::i18n::catalog::bots::HOST_LOCAL
-                        .mac_or(crate::i18n::catalog::other_os::HOST_LOCAL)
-                        .get()
-                        .into(),
+                    label: self.host_label().into(),
                     rpc: self.rpc.clone(),
                 },
             );

@@ -5032,5 +5032,163 @@ async function botsSheetUxAuditRegressions(){
  f.abort.abort();
  console.log('PASS BC-01..10 & #11 #7/#15/#16 bots.js UX audit regressions');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function mobBotAuditSweepRegressions(){
+ // MOB-BOT-6: Suggestion "Start" persists returned session_id, closes Bot Panel sheet, and switches active chat.
+ {
+  let closeSheetCount=0;
+  const host={id:'h-sug',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true},bots:{count:1,needs_you:0,pending_access:0,live_sessions:1},sessions:[{id:10,state:'Done',exited:false}]}};
+  let sessionsList=[{bot_id:'b1',session_id:10,live:true,working:false,kind:'home'}];
+  const f=fixture('bots',{
+   route:{botId:'b1'},
+   state:{connection:{phase:'ready'},snapshot:host.snapshot,sessions:new Map([[10,{id:10,state:'Done',exited:false}]])},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {
+     bot:{id:'b1',name:'크릴',agent_id:'agy',paused:false},
+     bots:[{id:'b1',name:'크릴',agent_id:'agy',paused:false}],
+     items:[],statuses:[],requests:[],
+     suggestions:[{id:'sug-1',bot_id:'b1',title:'Fix bug',why:'Found issue',ask:'Start?'}],
+     sessions:sessionsList,etag:`e-${sessionsList.length}`,
+    };
+    if(req.action==='bots.suggestions.start'){
+     sessionsList=[
+      {bot_id:'b1',session_id:10,live:true,working:false,kind:'home'},
+      {bot_id:'b1',session_id:77,live:true,working:true,kind:'chat',label:'Fix bug'},
+     ];
+     return {session_id:77};
+    }
+    return {};
+   },
+  });
+  f.ctx.connections=[host];
+  f.ctx.closeSheet=()=>{closeSheetCount++;};
+  await f.flush();
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  const startBtn=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Start');
+  assert(startBtn,'MOB-BOT-6: suggestion Start button present');
+  await startBtn.action();
+  await f.flush();
+  assert(closeSheetCount>=1,'MOB-BOT-6: suggestion Start closes Bot Panel sheet');
+  assert.equal(f.find('.bot-tab-title').textContent,'Fix bug','MOB-BOT-6: active chat switches to returned session_id 77');
+  f.abort.abort();
+ }
+
+ // MOB-BOT-7: Duplicate home sessions are disambiguated & session-sheet selection persists activeSessions across remount.
+ {
+  const store=new Map();
+  const fakeStorage={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const host={id:'h-dup',name:'Mac',active:true,cacheScope:'scope-dup',connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},bots:{count:1,needs_you:0,pending_access:0,live_sessions:2},sessions:[]}};
+  const wsReply={
+   bot:{id:'b-dup',name:'에러봇',agent_id:'agy',paused:false},
+   bots:[{id:'b-dup',name:'에러봇',agent_id:'agy',paused:false}],
+   items:[],statuses:[],requests:[],suggestions:[],
+   sessions:[
+    {bot_id:'b-dup',session_id:101,live:true,working:false,kind:'home',label:'Home'},
+    {bot_id:'b-dup',session_id:102,live:true,working:false,kind:'home',label:'Second home'},
+   ],
+   etag:'e-dup',
+  };
+  const f1=fixture('bots',{
+   route:{botId:'b-dup'},
+   globals:{localStorage:fakeStorage},
+   state:{connection:{phase:'ready'},snapshot:host.snapshot},
+   rpc:async req=>req.action==='bots.workspace'?wsReply:{},
+  });
+  f1.ctx.connections=[host];
+  await f1.flush();
+  assert.equal(f1.find('.bot-tab-title').textContent,'Home Chat #101','MOB-BOT-7: duplicate Home tab disambiguates with #session_id');
+  await f1.find('.bot-tab-count-cell').action();
+  const sBody=f1.ctx.el('div');
+  f1.sheets.at(-1)[3](sBody,new AbortController().signal);
+  const pick102=sBody.descendants().find(n=>n.dataset?.sessionTabId==='102');
+  assert(pick102,'MOB-BOT-7: second home session row rendered');
+  assert(pick102.getAttribute('aria-label').includes('Second home'),'MOB-BOT-7: labeled duplicate home session disambiguated');
+  await pick102.action();
+  assert.equal(f1.find('.bot-tab-title').textContent,'Home Chat · Second home');
+  f1.abort.abort();
+  // Remounting picks persisted session 102 from botsCacheBucket / localStorage seed.
+  const ac2=new AbortController();
+  const root2=f1.ctx.el('main');
+  f1.M.screens.bots(root2,{...f1.ctx,signal:ac2.signal,connections:[host]});
+  await f1.flush();
+  assert.equal(root2.querySelector('.bot-tab-title').textContent,'Home Chat · Second home','MOB-BOT-7: persisted activeSession survives remount');
+  ac2.abort();
+ }
+
+ // MOB-BOT-9: Unrelated non-bot session state changes do NOT trigger bots.workspace refresh storm.
+ {
+  let wsCalls=0;
+  const host={id:'h-sig',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},bots:{count:1,needs_you:0,pending_access:0,live_sessions:1},sessions:[{id:201,state:'Done',exited:false},{id:999,state:'Done',exited:false}]}};
+  const f=fixture('bots',{
+   route:{botId:'b-sig'},
+   state:{connection:{phase:'ready'},snapshot:host.snapshot},
+   rpc:async req=>{
+    if(req.action==='bots.workspace'){
+     wsCalls++;
+     return {
+      bot:{id:'b-sig',name:'크릴',agent_id:'agy',paused:false},
+      bots:[{id:'b-sig',name:'크릴',agent_id:'agy',paused:false}],
+      items:[],statuses:[],requests:[],suggestions:[],
+      sessions:[{bot_id:'b-sig',session_id:201,live:true,working:false,kind:'home'}],
+      etag:'e-sig',
+     };
+    }
+    return {};
+   },
+  });
+  f.ctx.connections=[host];
+  await f.flush();
+  const before=wsCalls;
+  host.snapshot={...host.snapshot,sessions:[{id:201,state:'Done',exited:false},{id:999,state:'Working',exited:false}]};
+  f.state.snapshot=host.snapshot;
+  f.view.update();
+  for(const timer of [...f.timers.values()])timer.fn();
+  await f.flush();
+  assert.equal(wsCalls,before,'MOB-BOT-9: unrelated terminal session 999 state change must not trigger bots.workspace reload');
+  f.abort.abort();
+ }
+
+ // MOB-BOT-10: External reply draft keys are host-scoped (no cross-host collision for same botId).
+ {
+  const sharedDrafts=new Map();
+  const makeHost=(id)=>({id,name:id,active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true}}});
+  const fa=fixture('bots',{
+   route:{botId:'b-same'},
+   state:{connection:{phase:'ready'},snapshot:makeHost('host-A').snapshot,drafts:sharedDrafts},
+   rpc:async req=>req.action==='bots.workspace'?{bot:{id:'b-same',name:'Bot A',agent_id:'agy',paused:false},bots:[],items:[],statuses:[],requests:[],suggestions:[],sessions:[],etag:'ea'}:{},
+  });
+  fa.ctx.connections=[makeHost('host-A')];
+  await fa.flush();
+  // Re-open with host-A active before panel mounts so replyDraftKey captures host-A; also verify key includes host scope.
+  await fa.find('.bot-panel-btn').action();
+  const ba=fa.ctx.el('div');
+  fa.sheets.at(-1)[3](ba,new AbortController().signal);
+  const taA=ba.descendants().find(n=>n.tagName==='TEXTAREA');
+  taA.value='draft for host A';
+  taA.dispatchEvent(new Event('input'));
+  fa.abort.abort();
+  assert(
+   [...sharedDrafts.keys()].some(k=>k.startsWith('bot-reply:')&&k.endsWith(':b-same')&&k!=='bot-reply:b-same'),
+   'MOB-BOT-10: bot-reply draft key includes host scope',
+  );
+  // Seed host-A key explicitly and mount host-B (via route/state) -> host-B must not read host-A key.
+  sharedDrafts.set('bot-reply:host-A:b-same','host-A-only');
+  const fb=fixture('bots',{
+   route:{botId:'b-same'},
+   state:{connection:{phase:'ready'},snapshot:makeHost('host-B').snapshot,drafts:sharedDrafts},
+   rpc:async req=>req.action==='bots.workspace'?{bot:{id:'b-same',name:'Bot B',agent_id:'agy',paused:false},bots:[],items:[],statuses:[],requests:[],suggestions:[],sessions:[],etag:'eb'}:{},
+  });
+  fb.ctx.connections=[makeHost('host-B')];
+  await fb.flush();
+  await fb.find('.bot-panel-btn').action();
+  const bb=fb.ctx.el('div');
+  fb.sheets.at(-1)[3](bb,new AbortController().signal);
+  const taB=bb.descendants().find(n=>n.tagName==='TEXTAREA');
+  assert.equal(taB.value,'','MOB-BOT-10: host-B must not inherit host-A bot-reply draft for same botId');
+  fb.abort.abort();
+ }
+ console.log('PASS MOB-BOT-6, MOB-BOT-7, MOB-BOT-9, MOB-BOT-10 bots.js regressions');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

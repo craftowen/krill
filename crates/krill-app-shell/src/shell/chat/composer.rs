@@ -579,6 +579,7 @@ impl Shell {
                     pane.get()
                 )))
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     this.chat.quick_menu.remove(&close_key);
                     cx.notify();
@@ -626,14 +627,13 @@ impl Shell {
                                         this.toggle_chat_model_picker(&key, Some(window), cx);
                                         return;
                                     }
-                                    if let Some(ac) = this.chat.autocomplete.get_mut(&key) {
-                                        ac.dismissed = Some((
-                                            super::catalog::AutocompleteKind::Slash,
-                                            0,
-                                            cmd_str.trim_start_matches('/').to_owned(),
-                                        ));
-                                        ac.close();
-                                    }
+                                    let ac = this.chat.autocomplete.entry(key.clone()).or_default();
+                                    ac.dismissed = Some((
+                                        super::catalog::AutocompleteKind::Slash,
+                                        0,
+                                        cmd_str.trim_start_matches('/').to_owned(),
+                                    ));
+                                    ac.close();
                                     if cmd_str == "/clear" {
                                         // CHAT-11: Execute `/clear` directly instead of routing
                                         // through `submit_chat_prompt`, which would bypass clear
@@ -653,13 +653,19 @@ impl Shell {
                                         return;
                                     }
                                     input_state.update(cx, |state, cx| {
-                                        let val = state.value();
-                                        let new_val = if val.trim().is_empty() {
-                                            cmd_str.clone()
+                                        if state.value().trim().is_empty()
+                                            && state.tokens().is_empty()
+                                        {
+                                            state.set_value(cmd_str.clone(), window, cx);
                                         } else {
-                                            format!("{cmd_str} {val}")
-                                        };
-                                        state.set_value(new_val, window, cx);
+                                            gpui::EntityInputHandler::replace_text_in_range(
+                                                state,
+                                                Some(0..0),
+                                                &format!("{cmd_str} "),
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                         state.focus(window, cx);
                                     });
                                     cx.notify();
@@ -759,6 +765,7 @@ impl Shell {
                     },
                 ))
                 // Orca `#47587`: clicking or dragging the picker's scrollbar must not close it.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     this.chat.composer_popover.remove(&close_key);
@@ -909,6 +916,7 @@ impl Shell {
                     pane.get()
                 )))
                 .debug_selector(|| "chat-effort-picker".into())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     this.chat.composer_popover.remove(&close_key);
@@ -1089,6 +1097,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_1()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     if let Some(ac) = this.chat.autocomplete.get_mut(&close_key) {
                         ac.dismiss_current();
@@ -1364,7 +1373,8 @@ impl Shell {
                     let q_id = queued.id;
                     let editable = !queued.display_text.trim().is_empty();
                     let row_focused = focused_queued == Some(q_id);
-                    let row_group = SharedString::from(format!("chat-queued-row-{q_id}"));
+                    let row_group =
+                        SharedString::from(format!("chat-queued-row-{}-{q_id}", pane.get()));
                     let preview: String = queued.display_text.trim().chars().take(96).collect();
                     let label = if preview.is_empty() {
                         let n = queued.attachments.len();
@@ -1378,7 +1388,10 @@ impl Shell {
                         preview
                     };
                     div()
-                        .id(SharedString::from(format!("chat-queued-{q_id}")))
+                        .id(SharedString::from(format!(
+                            "chat-queued-{}-{q_id}",
+                            pane.get()
+                        )))
                         .debug_selector(|| "chat-queued-item".into())
                         .group(row_group.clone())
                         .tab_index(0)
@@ -1441,7 +1454,8 @@ impl Shell {
                                             })
                                             .child(
                                                 Button::new(SharedString::from(format!(
-                                                    "chat-queued-edit-{q_id}"
+                                                    "chat-queued-edit-{}-{q_id}",
+                                                    pane.get()
                                                 )))
                                                 .debug_selector(|| "chat-queued-edit".into())
                                                 .icon(gpui_kit_assets::IconName::Pencil)
@@ -1475,7 +1489,8 @@ impl Shell {
                                         })
                                         .child(
                                             Button::new(SharedString::from(format!(
-                                                "chat-queued-cancel-{q_id}"
+                                                "chat-queued-cancel-{}-{q_id}",
+                                                pane.get()
                                             )))
                                             .debug_selector(|| "chat-queued-cancel".into())
                                             .icon(gpui_kit_assets::IconName::Trash)
@@ -1499,7 +1514,8 @@ impl Shell {
                                 // Steer stays visible on every queued row (`#47346`).
                                 .child(
                                     Button::new(SharedString::from(format!(
-                                        "chat-queued-steer-{q_id}"
+                                        "chat-queued-steer-{}-{q_id}",
+                                        pane.get()
                                     )))
                                     .debug_selector(|| "chat-queued-steer".into())
                                     .icon(if is_working_now {
@@ -1514,6 +1530,7 @@ impl Shell {
                                     })
                                     .xsmall()
                                     .ghost()
+                                    .disabled(submission != super::ComposerSubmissionState::Ready)
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -1572,6 +1589,7 @@ impl Shell {
                             pane.get()
                         )))
                         .debug_selector(|| "chat-permission-popover".into())
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                             this.chat.permission_picker.remove(&close_key);
@@ -1825,6 +1843,7 @@ impl Shell {
                 )))
                 .debug_selector(|| "chat-agy-auth-popover".into())
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     this.chat.agy_auth_picker.remove(&close_key);
                     cx.notify();
@@ -1937,6 +1956,7 @@ impl Shell {
                 .debug_selector(|| "chat-resume-search-popover".into())
                 .w_full()
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     this.chat.resume_search.remove(&close_key);
                     cx.notify();
@@ -1952,30 +1972,41 @@ impl Shell {
                             .child(ctext::AUTOCOMPLETE_EMPTY.get()),
                     )
                 })
-                .children(matches.into_iter().map(|(h, sid, title, cwd)| {
-                    let pick_key = key.clone();
-                    popup_row(
-                        palette,
-                        SharedString::from(format!("chat-resume-hit-{}-{}", sid.0, pane.get())),
-                        true,
-                    )
-                    .debug_selector(move || format!("chat-resume-hit-{}", sid.0))
-                    .gap_2()
-                    .child(div().min_w_0().truncate().child(title))
-                    .child(
-                        div()
-                            .flex_none()
-                            .max_w(px(140.))
-                            .truncate()
-                            .text_size(ui::TEXT_XS)
-                            .text_color(muted_fg)
-                            .child(cwd),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.chat.resume_search.remove(&pick_key);
-                        this.open_worker_session_from_dock(h.clone(), sid, cx);
-                    }))
-                }))
+                .children(
+                    matches
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, (h, sid, title, cwd))| {
+                            let pick_key = key.clone();
+                            popup_row(
+                                palette,
+                                SharedString::from(format!(
+                                    "chat-resume-hit-{idx}-{}-{}",
+                                    sid.0,
+                                    pane.get()
+                                )),
+                                true,
+                            )
+                            .debug_selector(move || format!("chat-resume-hit-{}", sid.0))
+                            .gap_2()
+                            .child(div().min_w_0().truncate().child(title))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(140.))
+                                    .truncate()
+                                    .text_size(ui::TEXT_XS)
+                                    .text_color(muted_fg)
+                                    .child(cwd),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.chat.resume_search.remove(&pick_key);
+                                    this.open_worker_session_from_dock(h.clone(), sid, cx);
+                                },
+                            ))
+                        }),
+                )
         });
 
         let workspace_footer = (bot.is_some() || agy_chip.is_some()).then(|| {
@@ -2615,12 +2646,14 @@ impl Shell {
                             .children(context_ring.map(|ring| div().flex_none().child(ring)))
                             .children(cache_timer_pill.map(|pill| div().flex_none().child(pill)))
                             .children(
-                                (matches!(
+                                matches!(
                                     primary_action,
-                                    super::ComposerPrimaryAction::Stop { .. }
-                                        | super::ComposerPrimaryAction::SendAndStop { .. }
-                                ) && !draft_empty)
-                                    .then(|| {
+                                    super::ComposerPrimaryAction::SendAndStop {
+                                        send_enabled: true,
+                                        ..
+                                    }
+                                )
+                                .then(|| {
                                         let queue_key = key.clone();
                                         let steer_key = key.clone();
                                         div()
@@ -3246,9 +3279,6 @@ impl Shell {
                                     shell
                                         .update(cx, |this, cx| {
                                             this.cancel_auto_continue(&key, cx);
-                                            if let Some(log) = this.chat.logs.get_mut(&key) {
-                                                log.rate_limit_account_switched = true;
-                                            }
                                             this.sidebar.update(cx, |s, cx| {
                                                 s.switch_session_account(target.clone(), cx);
                                             });

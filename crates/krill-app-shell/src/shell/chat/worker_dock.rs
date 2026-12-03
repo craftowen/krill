@@ -136,8 +136,16 @@ impl WorkerDockSnapshot {
             parts.push(ctext::WORKER_DOCK_FAILED.format(&[("n", &self.failed_count.to_string())]));
         }
         if parts.is_empty() && !self.rows.is_empty() {
-            // Only idle live workers remain; show 0 active workers honestly.
-            parts.push(ctext::WORKER_DOCK_EMPTY.get().to_owned());
+            if self
+                .rows
+                .iter()
+                .any(|row| row.state == WorkerDockState::Starting)
+            {
+                parts.push(ctext::WORKER_STARTING.get().to_owned());
+            } else {
+                // Only idle live workers remain; show 0 active workers honestly.
+                parts.push(ctext::WORKER_DOCK_EMPTY.get().to_owned());
+            }
         }
         parts.join(" · ")
     }
@@ -263,7 +271,8 @@ pub(super) fn build_worker_dock_snapshot(
                     let cut_off = session_id.is_some()
                         && obs.is_none_or(|o| o.exited || o.state == AgentState::Exited);
                     if cut_off {
-                        if has_newer_retry(dispatch, dispatches)
+                        if is_owner_stopped(dispatch, owner_stopped)
+                            || has_newer_retry(dispatch, dispatches)
                             || is_acknowledged(dispatch, store)
                             || now_ms.saturating_sub(at_ms) > FAILURE_RETENTION_MS
                         {
@@ -604,7 +613,7 @@ impl Shell {
     }
 
     /// Marks a temporary worker as kept open (optimistically hides the banner and persists
-    /// `retain_worker` to `OrchestrationStore` on the background executor for local hosts).
+    /// `retain_worker` locally or via remote daemon `OrchAction::ManageWorker::Retain`).
     pub(super) fn retain_temporary_worker(
         &mut self,
         host: &HostId,
@@ -612,22 +621,94 @@ impl Shell {
         dispatch_id: String,
         cx: &mut Context<Self>,
     ) {
+        if !host.is_local() {
+            let Some(target) = self.target_for_host(host) else {
+                self.notice = Some(
+                    krill_app_core::i18n::catalog::bots::DAEMON_UNAVAILABLE
+                        .get()
+                        .to_owned(),
+                );
+                cx.notify();
+                return;
+            };
+            self.chat.worker_keep_open.insert((host.clone(), session));
+            self.chat
+                .worker_banner_kept
+                .insert((host.clone(), dispatch_id.clone()));
+            cx.notify();
+            let host_owned = host.clone();
+            let rollback_id = dispatch_id.clone();
+            let call = krill_app_core::agent_history::daemon_call_for(Some(target));
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        call(&krill_proto::control::Request::Orchestration(
+                            krill_proto::orchestration::OrchAction::ManageWorker {
+                                worker_or_dispatch: dispatch_id,
+                                operation: krill_proto::orchestration::WorkerOperation::Retain,
+                                archived_output: None,
+                            },
+                        ))
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    match result {
+                        Ok(krill_proto::control::Reply::Orchestration(
+                            krill_proto::orchestration::OrchResponse::DispatchV2(_),
+                        )) => {
+                            this.refresh_detached(cx);
+                        }
+                        Ok(krill_proto::control::Reply::Failed(err)) => {
+                            this.chat
+                                .worker_keep_open
+                                .remove(&(host_owned.clone(), session));
+                            this.chat
+                                .worker_banner_kept
+                                .remove(&(host_owned, rollback_id));
+                            this.notice = Some(format!("{err:?}"));
+                        }
+                        Err(err) => {
+                            this.chat
+                                .worker_keep_open
+                                .remove(&(host_owned.clone(), session));
+                            this.chat
+                                .worker_banner_kept
+                                .remove(&(host_owned, rollback_id));
+                            this.notice = Some(err.to_string());
+                        }
+                        Ok(_) => {
+                            this.chat
+                                .worker_keep_open
+                                .remove(&(host_owned.clone(), session));
+                            this.chat
+                                .worker_banner_kept
+                                .remove(&(host_owned, rollback_id));
+                            this.notice = Some(
+                                krill_app_core::i18n::catalog::bots::DAEMON_UNAVAILABLE
+                                    .get()
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
         self.chat.worker_keep_open.insert((host.clone(), session));
         self.chat
             .worker_banner_kept
             .insert((host.clone(), dispatch_id.clone()));
-        if host.is_local() {
-            // Update in-memory snapshot immediately so sibling surfaces stay consistent.
-            let mut next = (*self.orch_snapshot).clone();
-            if next.retain_worker(&dispatch_id).is_ok() {
-                self.orch_snapshot = std::sync::Arc::new(next);
-            }
+        // Update in-memory snapshot immediately so sibling surfaces stay consistent.
+        let mut next = (*self.orch_snapshot).clone();
+        if next.retain_worker(&dispatch_id).is_ok() {
+            self.orch_snapshot = std::sync::Arc::new(next);
         }
         cx.notify();
 
-        if !host.is_local() {
-            return;
-        }
         let Some(dir) = self.state_dir(cx) else {
             return;
         };
@@ -693,6 +774,7 @@ impl Shell {
                             true
                         } else {
                             this.chat.worker_banner_timer = None;
+                            cx.notify();
                             false
                         }
                     })
@@ -1179,5 +1261,86 @@ impl Shell {
                 .children(rows)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_dock_starting_only_summary_and_active_owner_stopped_hidden() {
+        let starting_snap = WorkerDockSnapshot {
+            rows: vec![WorkerDockRow {
+                dispatch_id: "d-start".into(),
+                worker_name: "helper".into(),
+                title: "helper".into(),
+                detail: String::new(),
+                agent: "claude".into(),
+                session_id: None,
+                state: WorkerDockState::Starting,
+                clearable: false,
+                at_ms: 1_000,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(starting_snap.summary_text(), ctext::WORKER_STARTING.get());
+
+        let store = OrchestrationStore {
+            runs: vec![krill_proto::orchestration::Run {
+                id: "run-1".into(),
+                title: "audit".into(),
+                coordinator_session_id: Some(42),
+                status: krill_proto::orchestration::RunStatus::Active,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            }],
+            dispatches: vec![Dispatch {
+                id: "d-active".into(),
+                run_id: "run-1".into(),
+                task_id: None,
+                worker_name: "worker-1".into(),
+                agent: "claude".into(),
+                session_id: Some(43),
+                depth: 1,
+                cwd: "/tmp".into(),
+                prompt: "run audit".into(),
+                status: DispatchStatus::Active,
+                summary: None,
+                archived_output: None,
+                started_at_ms: 1_000,
+                ended_at_ms: None,
+                release_state: DispatchReleaseState::default(),
+                session_origin: DispatchSessionOrigin::default(),
+                model: None,
+                effort: None,
+                retry_of: None,
+                request_id: None,
+            }],
+            ..Default::default()
+        };
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            SessionId(43),
+            SessionObservation {
+                state: AgentState::Exited,
+                exited: true,
+                since_ms: 2_000,
+            },
+        );
+        let mut owner_stopped = BTreeSet::new();
+        owner_stopped.insert("d-active".into());
+        let dock = build_worker_dock_snapshot(
+            &store,
+            SessionId(42),
+            &sessions,
+            &BTreeSet::new(),
+            &owner_stopped,
+            3_000,
+        );
+        assert!(
+            dock.rows.is_empty(),
+            "Active cut-off dispatch stopped by owner must not surface as a Stopped failure row"
+        );
     }
 }

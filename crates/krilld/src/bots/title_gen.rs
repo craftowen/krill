@@ -344,27 +344,51 @@ pub fn sanitize_generated_title(raw: &str) -> Option<String> {
     normalize_conversation_name(&truncated)
 }
 
-/// Strips Krill's bot launch preamble from a transcript user prompt when the agent did not
-/// accept system instructions separately (`instructions_given == false`).
+fn unwrap_user_request_tag(text: &str) -> &str {
+    const OPENER: &str = "<USER_REQUEST>";
+    const CLOSER: &str = "</USER_REQUEST>";
+    let Some(start) = text.find(OPENER) else {
+        return text;
+    };
+    let after = start.saturating_add(OPENER.len());
+    let Some(tail) = text.get(after..) else {
+        return text;
+    };
+    let inner = match tail.find(CLOSER) {
+        Some(end) => tail.get(..end).unwrap_or(tail),
+        None => tail,
+    };
+    inner.trim()
+}
+
+/// Strips Krill's bot launch preamble, `<USER_REQUEST>` wrapper, and leading attached image paths
+/// from a user prompt so conversation titles reflect the owner's actual request.
 #[must_use]
 pub fn strip_launch_preamble_from_prompt(raw: &str) -> Option<String> {
     let trimmed = krill_proto::bots::strip_recent_chats_block(raw.trim()).trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("You are ") {
-        if let Some((_, after)) = trimmed.split_once("\n\n---\n\n") {
-            let user_part = krill_proto::bots::strip_recent_chats_block(after.trim()).trim();
-            return (!user_part.is_empty()).then(|| user_part.to_owned());
+    let after_preamble = match krill_proto::bots::strip_launch_preamble(trimmed) {
+        Some("") => return None,
+        Some(rest) => unwrap_user_request_tag(rest),
+        None => {
+            let unwrapped = unwrap_user_request_tag(trimmed);
+            match krill_proto::bots::strip_launch_preamble(unwrapped) {
+                Some("") => return None,
+                Some(rest) => rest,
+                None => unwrapped,
+            }
         }
-        if trimmed.contains("SOUL.md")
-            || trimmed.contains("MEMORY.md")
-            || trimmed.contains("krill bot")
-        {
-            return None;
-        }
+    };
+    let after_recent = krill_proto::bots::strip_recent_chats_block(after_preamble.trim());
+    let cleaned = after_recent.trim();
+    if cleaned.is_empty() {
+        return None;
     }
-    Some(trimmed.to_owned())
+    let (_, without_images) = crate::agent_history::chat::strip_leading_image_paths(cleaned);
+    let final_prompt = without_images.trim();
+    (!final_prompt.is_empty()).then(|| final_prompt.to_owned())
 }
 
 fn isolated_title_gen_dir() -> io::Result<PathBuf> {
@@ -738,14 +762,68 @@ mod tests {
 
     #[test]
     fn strip_launch_preamble_from_prompt_extracts_user_request() {
-        let with_sep = "You are Krill, a bot that runs in Krill.\nRead SOUL.md and MEMORY.md.\n\n---\n\nCheck deploy logs";
+        let cfg = krill_proto::bots::BotConfig::new(
+            krill_proto::bots::BotId::new("bot-title-test").unwrap(),
+            "Krill",
+            "claude",
+            1_000,
+        )
+        .unwrap();
+        let preamble_with_hr = krill_proto::bots::build_launch_preamble(
+            &cfg,
+            Some("# Soul\n\n---\n\nKeep answers brief."),
+            Some("- 2026-01-01 note\n\n---\n\nsecond section"),
+        );
+        let with_sep = format!("{preamble_with_hr}\n\n---\n\nCheck deploy logs");
         assert_eq!(
-            strip_launch_preamble_from_prompt(with_sep),
+            strip_launch_preamble_from_prompt(&with_sep),
+            Some("Check deploy logs".to_owned()),
+            "horizontal rules inside SOUL.md/MEMORY.md must not corrupt preamble stripping"
+        );
+        assert_eq!(strip_launch_preamble_from_prompt(&preamble_with_hr), None);
+
+        // Genuine user prompts starting with "You are " that mention SOUL.md/MEMORY.md must be kept.
+        let genuine_prompt = "You are reviewing SOUL.md and MEMORY.md for typos.";
+        assert_eq!(
+            strip_launch_preamble_from_prompt(genuine_prompt),
+            Some(genuine_prompt.to_owned())
+        );
+
+        // Antigravity `<USER_REQUEST>` wrappers (standalone, with metadata, or wrapping a preamble).
+        assert_eq!(
+            strip_launch_preamble_from_prompt(
+                "<USER_REQUEST>\nFix CI flaky test\n</USER_REQUEST>\n<ADDITIONAL_METADATA>{}</ADDITIONAL_METADATA>"
+            ),
+            Some("Fix CI flaky test".to_owned())
+        );
+        let wrapped_preamble = format!("<USER_REQUEST>\n{with_sep}\n</USER_REQUEST>");
+        assert_eq!(
+            strip_launch_preamble_from_prompt(&wrapped_preamble),
             Some("Check deploy logs".to_owned())
         );
-        let pure_preamble =
-            "You are Krill, a bot that runs in Krill.\nUse krill bot items and SOUL.md.";
-        assert_eq!(strip_launch_preamble_from_prompt(pure_preamble), None);
+        assert_eq!(
+            strip_launch_preamble_from_prompt("<USER_REQUEST>   </USER_REQUEST>"),
+            None
+        );
+
+        // Leading attached image paths are stripped before titling; attachment-only returns None.
+        assert_eq!(
+            strip_launch_preamble_from_prompt(
+                "/Users/macmini/Downloads/IMG_6269.PNG Check this layout bug"
+            ),
+            Some("Check this layout bug".to_owned())
+        );
+        assert_eq!(
+            strip_launch_preamble_from_prompt(
+                "<USER_REQUEST>'/Users/macmini/Downloads/my shot.png' Compare spacing</USER_REQUEST>"
+            ),
+            Some("Compare spacing".to_owned())
+        );
+        assert_eq!(
+            strip_launch_preamble_from_prompt("/Users/macmini/Downloads/IMG_6269.PNG"),
+            None
+        );
+
         assert_eq!(
             strip_launch_preamble_from_prompt("  Investigate flaky test  "),
             Some("Investigate flaky test".to_owned())

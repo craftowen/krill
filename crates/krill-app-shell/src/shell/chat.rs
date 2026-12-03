@@ -946,6 +946,8 @@ pub(crate) struct ChatState {
     composer_models_in_flight: BTreeSet<ChatKey>,
     pub(super) finds: BTreeMap<ChatKey, ChatFindState>,
     composer_poll_tasks: BTreeMap<ChatKey, Task<()>>,
+    composer_poll_generations: BTreeMap<ChatKey, u64>,
+    next_composer_poll_gen: u64,
     pub(super) composer_applies: BTreeMap<ChatKey, ComposerApplyState>,
     earlier_tasks: BTreeMap<ChatKey, Task<()>>,
     earlier_retry_after: BTreeMap<ChatKey, Task<()>>,
@@ -2451,22 +2453,26 @@ impl Shell {
         // freshly attaching unlinked pane so Enter never clears & drops the draft (`CHAT-3`).
         let has_bot_rpc =
             self.bound_bot_id_for_chat(key, cx).is_some() && self.bot_rpc_on(&key.0).is_some();
-        if !has_bot_rpc
-            && let Some(pane) = self.chat_pane(key)
-            && let Some(live) = self.live.get(&pane)
-            && !live.pane.is_linked()
-            && !live.pane.is_closed()
-            && !live.pane.is_cold()
-            && !live.suspended
-            && live.error.is_none()
-        {
-            #[cfg(test)]
-            if self.chat.send_input.is_some() {
-                return None;
-            }
+        if !has_bot_rpc && self.is_pty_chat_pane_unlinked(key) {
             return Some(ChatSubmitBlock::Starting);
         }
         None
+    }
+
+    fn is_pty_chat_pane_unlinked(&self, key: &ChatKey) -> bool {
+        #[cfg(test)]
+        if self.chat.send_input.is_some() {
+            return false;
+        }
+        self.chat_pane(key)
+            .and_then(|pane| self.live.get(&pane))
+            .is_some_and(|live| {
+                !live.pane.is_linked()
+                    && !live.pane.is_closed()
+                    && !live.pane.is_cold()
+                    && !live.suspended
+                    && live.error.is_none()
+            })
     }
 
     pub(super) fn chat_host_label(
@@ -2791,7 +2797,7 @@ impl Shell {
         if self.chat.prompt_tasks.contains_key(key) || self.chat.prompt_review.contains(key) {
             return;
         }
-        if self.session_agent_state(&key.0, key.1, cx) == krill_proto::control::AgentState::Exited {
+        if self.chat_submit_blocked_reason(key, cx).is_some() {
             return;
         }
         let Some(pane) = self.chat_pane(key) else {
@@ -2817,6 +2823,9 @@ impl Shell {
         };
         let agent = self.chat_agent_id(key, cx);
         if no_attachments && catalog::is_clear_slash_command_for_agent(&agent, &raw_payload) {
+            if self.is_pty_chat_pane_unlinked(key) {
+                return;
+            }
             if let Some(log) = self.chat.logs.get_mut(key) {
                 log.queued_prompts.remove(pos);
             }
@@ -2836,12 +2845,22 @@ impl Shell {
             .live
             .get(&pane)
             .map_or_else(Default::default, |live| live.pane.modes());
-        let krill_app_core::security::PastePlan::Immediate(bytes) =
-            self.plan_terminal_paste(pane, normalized_payload.as_bytes(), modes, cx)
-        else {
-            self.chat.multiline_blocked.insert(key.clone());
-            cx.notify();
-            return;
+        let (origin_epoch, origin_item, opens_terminal, local_slash) =
+            self.pending_prompt_meta(key, &normalized_payload, no_attachments, cx);
+        let bytes = if self.will_use_bot_chat_prompt_rpc(key, opens_terminal, local_slash, cx) {
+            normalized_payload.as_bytes().to_vec()
+        } else {
+            if self.is_pty_chat_pane_unlinked(key) {
+                return;
+            }
+            let krill_app_core::security::PastePlan::Immediate(bytes) =
+                self.plan_terminal_paste(pane, normalized_payload.as_bytes(), modes, cx)
+            else {
+                self.chat.multiline_blocked.insert(key.clone());
+                cx.notify();
+                return;
+            };
+            bytes
         };
         let Some(queued) = self
             .chat
@@ -2856,8 +2875,6 @@ impl Shell {
         }
         self.chat.multiline_blocked.remove(key);
         self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
-        let (origin_epoch, origin_item, opens_terminal, local_slash) =
-            self.pending_prompt_meta(key, &normalized_payload, queued.attachments.is_empty(), cx);
         self.cancel_auto_continue(key, cx);
         let submitted_at_ms = self.chat_now_epoch_ms();
         self.chat
@@ -2908,17 +2925,62 @@ impl Shell {
         if self.chat_submit_blocked_reason(key, cx).is_some() {
             return;
         }
-        let prompt_text = self.chat.logs.get(key).and_then(|log| {
+        if let Some((input, _)) = self.chat.inputs.get(key) {
+            let input = input.clone();
+            if Self::chat_input_is_composing(&input, window, cx) {
+                return;
+            }
+        }
+        let retried = self.chat.logs.get(key).and_then(|log| {
             let rel = abs_idx.checked_sub(log.base_index)?;
             log.items[..rel.min(log.items.len())]
                 .iter()
                 .rev()
-                .find(|item| item.kind == ChatItemKind::User && !item.text.trim().is_empty())
-                .map(|item| krill_term::select::clean_text(&item.text))
+                .find_map(|item| {
+                    if item.kind != ChatItemKind::User
+                        || work_run::parse_inbound_notice(&item.text).is_some()
+                        || work_run::is_context_cleared_marker(&item.text)
+                    {
+                        return None;
+                    }
+                    let unwrapped =
+                        krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
+                    let (_, stripped) = bot_rows::parse_prompt_sender_tag(unwrapped);
+                    let cleaned = krill_term::select::clean_text(stripped);
+                    let file_paths: Vec<std::path::PathBuf> = item
+                        .file_path
+                        .lines()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .collect();
+                    if cleaned.trim().is_empty() && file_paths.is_empty() {
+                        return None;
+                    }
+                    Some((cleaned, file_paths))
+                })
         });
-        let Some(prompt_text) = prompt_text else {
+        let Some((prompt_text, file_paths)) = retried else {
             return;
         };
+        let mut restored_atts = Vec::new();
+        for path in file_paths {
+            let resolved = if key.0.is_local() {
+                path
+            } else {
+                self.chat
+                    .images
+                    .resolve_remote_preview(&path)
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or(path)
+            };
+            if let Ok(att) = DraftAttachment::from_path_checked(resolved) {
+                restored_atts.push(att);
+            }
+        }
+        if prompt_text.trim().is_empty() && restored_atts.is_empty() {
+            return;
+        }
         // CHAT-11: Clear transient composer modes and staged attachments before re-sending so
         // unrelated files, `/btw` prefix, or queued-edit state cannot leak into the retried turn.
         self.chat.side_chat_mode.remove(key);
@@ -2927,11 +2989,19 @@ impl Shell {
         self.chat.editing_queued_saved_draft.remove(key);
         self.chat.draft_attachments.remove(key);
         self.chat.image_tokens.remove(key);
+        if !restored_atts.is_empty() {
+            self.chat
+                .draft_attachments
+                .insert(key.clone(), restored_atts);
+        }
         let input = self.ensure_chat_input(key.clone(), window, cx);
         input.update(cx, |state, cx| {
             state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
             state.set_value(prompt_text, window, cx);
         });
+        if self.chat.draft_attachments.contains_key(key) {
+            self.sync_chat_image_tokens(key, &input, window, cx);
+        }
         self.submit_chat_prompt(key, window, cx);
     }
 
@@ -2968,6 +3038,24 @@ impl Shell {
                         n += 1;
                         paths.push(att.preview_path().to_path_buf());
                         numbers.push(n);
+                    }
+                }
+                if n == 0 {
+                    let (extracted, _) = extract_leading_local_image_paths(&entry.display_text);
+                    for path in extracted {
+                        let resolved = if is_remote {
+                            self.chat
+                                .images
+                                .resolve_remote_preview(&path)
+                                .map(std::path::Path::to_path_buf)
+                        } else {
+                            Some(path)
+                        };
+                        if let Some(path) = resolved {
+                            n += 1;
+                            paths.push(path);
+                            numbers.push(n);
+                        }
                     }
                 }
             }
@@ -3042,12 +3130,15 @@ impl Shell {
         chat.poll_failed.remove(&old_key);
         chat.poll_failure_reasons.remove(&old_key);
         chat.composer_poll_tasks.remove(&old_key);
+        chat.composer_poll_generations.remove(&old_key);
         chat.composer_applies.remove(&old_key);
         chat.composer_models_in_flight.remove(&old_key);
         chat.last_composer_poll.remove(&old_key);
         chat.earlier_tasks.remove(&old_key);
         chat.earlier_retry_after.remove(&old_key);
         chat.request_tasks.remove(&old_key);
+        chat.prompt_tasks.remove(&old_key);
+        chat.turn_tasks.retain(|(k, _), _| k != &old_key);
         chat.fork_rewind_tasks.remove(&old_key);
         chat.prompt_cache_timers.remove(&old_key);
         chat.turn_diff_cache.remove(&old_key);
@@ -3057,6 +3148,7 @@ impl Shell {
         chat.stop_cooldown_timers.remove(&old_key);
         chat.auto_continue.remove(&old_key);
 
+        let carried_epoch = chat.logs.get(&old_key).map_or(0, |l| l.epoch);
         if let Some(mut log) = chat.logs.remove(&old_key) {
             log.offset = 0;
             log.seeded = false;
@@ -3110,10 +3202,28 @@ impl Shell {
                 .entry(new_key.clone())
                 .or_insert(declined);
         }
-        if let Some(pending) = chat.pending_prompts.remove(&old_key) {
+        if let Some(mut pending) = chat.pending_prompts.remove(&old_key) {
+            let target_epoch = chat.logs.get(&new_key).map_or(carried_epoch, |l| l.epoch);
+            for entry in &mut pending {
+                // The old session's `prompt_tasks` was cancelled on rebind; avoid stranding
+                // entries in `Sending` and keep their epoch + rebased markers aligned with
+                // `new_key` so transcript polling on the replacement session reconciles them.
+                if entry.status == PendingStatus::Sending {
+                    entry.status = PendingStatus::Queued;
+                }
+                entry.origin_item = 0;
+                chat.pending_epochs.remove(&(old_key.clone(), entry.id));
+                chat.rebased_pending_prompts
+                    .remove(&(old_key.clone(), entry.id));
+                chat.pending_epochs
+                    .insert((new_key.clone(), entry.id), target_epoch);
+                chat.rebased_pending_prompts
+                    .insert((new_key.clone(), entry.id));
+            }
             chat.pending_prompts
                 .entry(new_key.clone())
-                .or_insert(pending);
+                .or_default()
+                .extend(pending);
         }
         if chat.prompt_review.remove(&old_key) {
             chat.prompt_review.insert(new_key.clone());
@@ -3381,6 +3491,7 @@ impl Shell {
         chat.composer_models_in_flight.retain(keep);
         chat.finds.retain(|key, _| keep(key));
         chat.composer_poll_tasks.retain(|key, _| keep(key));
+        chat.composer_poll_generations.retain(|key, _| keep(key));
         chat.composer_applies.retain(|key, _| keep(key));
         chat.earlier_tasks.retain(|key, _| keep(key));
         chat.earlier_retry_after.retain(|key, _| keep(key));
@@ -4411,12 +4522,13 @@ impl Shell {
             if snap.bound
                 && let Some(entries) = self.chat.pending_prompts.get_mut(&key)
             {
+                let snap_len = snap.items.len();
                 for entry in entries.iter_mut() {
-                    if entry.status == PendingStatus::Queued {
+                    if matches!(entry.status, PendingStatus::Queued | PendingStatus::Sending) {
                         self.chat
                             .pending_epochs
                             .insert((key.clone(), entry.id), new_epoch);
-                        if !same_binding {
+                        if !same_binding || entry.origin_item > snap_len {
                             entry.origin_item = 0;
                             self.chat
                                 .rebased_pending_prompts
@@ -4624,6 +4736,7 @@ impl Shell {
         };
         let task_key = key.clone();
         let session = key.1.0;
+        let poll_gen = self.bump_composer_poll_gen(key);
         if include_models {
             self.chat.composer_models_in_flight.insert(key.clone());
         }
@@ -4650,9 +4763,20 @@ impl Shell {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.chat.composer_poll_generations.get(&task_key).copied() != Some(poll_gen) {
+                    return;
+                }
                 this.chat.composer_poll_tasks.remove(&task_key);
                 if include_models {
                     this.chat.composer_models_in_flight.remove(&task_key);
+                }
+                if this
+                    .chat
+                    .composer_applies
+                    .get(&task_key)
+                    .is_some_and(|a| a.in_flight.is_some())
+                {
+                    return;
                 }
                 let log = this.chat.logs.entry(task_key.clone()).or_default();
                 let prev_meta = log.meta.clone();
@@ -4675,6 +4799,15 @@ impl Shell {
             .ok();
         });
         self.chat.composer_poll_tasks.insert(key.clone(), task);
+    }
+
+    fn bump_composer_poll_gen(&mut self, key: &ChatKey) -> u64 {
+        self.chat.next_composer_poll_gen = self.chat.next_composer_poll_gen.wrapping_add(1);
+        let next_gen = self.chat.next_composer_poll_gen;
+        self.chat
+            .composer_poll_generations
+            .insert(key.clone(), next_gen);
+        next_gen
     }
 
     pub(super) fn is_model_picker_open(&self, key: &ChatKey) -> bool {
@@ -5047,6 +5180,8 @@ impl Shell {
                 effort: log.meta.effort.clone(),
             }
         };
+        self.chat.composer_poll_tasks.remove(key);
+        self.bump_composer_poll_gen(key);
         self.chat.composer_models_in_flight.remove(key);
         let apply = self.chat.composer_applies.entry(key.clone()).or_default();
         apply.generation = apply.generation.wrapping_add(1);
@@ -5100,6 +5235,8 @@ impl Shell {
                 effort: log.meta.effort.clone(),
             }
         };
+        self.chat.composer_poll_tasks.remove(key);
+        self.bump_composer_poll_gen(key);
         self.chat.composer_models_in_flight.remove(key);
         let apply = self.chat.composer_applies.entry(key.clone()).or_default();
         apply.generation = apply.generation.wrapping_add(1);
@@ -5154,6 +5291,7 @@ impl Shell {
         if current_gen != generation {
             return;
         }
+        self.bump_composer_poll_gen(key);
         let finished_op = self
             .chat
             .composer_applies
@@ -5362,12 +5500,19 @@ impl Shell {
                         this.chat.history_cursor.remove(&focus_key);
                         this.chat.history_saved_draft.remove(&focus_key);
                         // CHAT-27: if the user clears an abandoned queued edit, release `editing_queued`
-                        // so `/btw` side-chat pill works again.
+                        // and any saved draft so `/btw` side-chat pill works again and a stale draft
+                        // cannot overwrite the composer on a later submit.
                         if this.chat.editing_queued.contains(&focus_key)
                             && state.read(cx).value().trim().is_empty()
+                            && this
+                                .chat
+                                .draft_attachments
+                                .get(&focus_key)
+                                .is_none_or(Vec::is_empty)
                         {
                             this.chat.editing_queued.remove(&focus_key);
                             this.chat.editing_queued_pos.remove(&focus_key);
+                            this.chat.editing_queued_saved_draft.remove(&focus_key);
                         }
                         this.sync_side_chat_pill(&focus_key, window, cx);
                         this.sync_chat_autocomplete(&focus_key, window, cx);
@@ -5906,6 +6051,26 @@ impl Shell {
             self.execute_chat_clear(key, pane, Some(window), cx);
             return;
         }
+        if attachments.is_empty()
+            && side_prefix.is_none()
+            && submitted_payload.trim().eq_ignore_ascii_case("/model")
+            && self.chat.logs.get(key).is_some_and(|l| l.meta.supported)
+        {
+            self.chat.multiline_blocked.remove(key);
+            self.chat.editing_queued.remove(key);
+            self.chat.editing_queued_pos.remove(key);
+            self.chat.editing_queued_saved_draft.remove(key);
+            input.update(cx, |state, cx| {
+                state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
+                state.set_value(String::new(), window, cx);
+            });
+            if let Some(ac) = self.chat.autocomplete.get_mut(key) {
+                ac.close();
+                ac.dismissed = None;
+            }
+            self.toggle_chat_model_picker(key, Some(window), cx);
+            return;
+        }
         let submitted_payload = if attachments.is_empty() && side_prefix.is_none() {
             catalog::normalize_local_slash_payload(&agent_for_norm, &submitted_payload)
         } else {
@@ -5921,10 +6086,13 @@ impl Shell {
         // DAEMON-2 / CHAT-3: When routing via `BotRpcRequest::SendBotChatPrompt`, `krilld`
         // handles bracketed paste and submit confirmation server-side, so do not block multiline
         // bot prompts before desktop PTY links or receives `TERM_MODES`. Local PTY fallback still
-        // enforces `plan_terminal_paste`.
+        // enforces `is_pty_chat_pane_unlinked` and `plan_terminal_paste`.
         let bytes = if self.will_use_bot_chat_prompt_rpc(key, opens_terminal, local_slash, cx) {
             submitted_payload.as_bytes().to_vec()
         } else {
+            if self.is_pty_chat_pane_unlinked(key) {
+                return;
+            }
             // Use the terminal consumer's paste plan, then submit separately.
             // Unknown unbracketed consumers retain the multiline draft for review.
             let krill_app_core::security::PastePlan::Immediate(bytes) =
@@ -6194,6 +6362,9 @@ impl Shell {
         if self.chat.prompt_tasks.contains_key(key) || self.chat.prompt_review.contains(key) {
             return;
         }
+        if self.chat_submit_blocked_reason(key, cx).is_some() {
+            return;
+        }
         let agent_state = self.session_agent_state(&key.0, key.1, cx);
         if matches!(
             agent_state,
@@ -6222,6 +6393,12 @@ impl Shell {
         if queued.attachments.is_empty()
             && catalog::is_clear_slash_command_for_agent(&agent_for_norm, &queued.submitted_payload)
         {
+            if self.is_pty_chat_pane_unlinked(key) {
+                if let Some(log) = self.chat.logs.get_mut(key) {
+                    log.queued_prompts.push_front(queued);
+                }
+                return;
+            }
             self.execute_chat_clear(key, pane, None, cx);
             return;
         }
@@ -6235,19 +6412,30 @@ impl Shell {
             .live
             .get(&pane)
             .map_or_else(Default::default, |live| live.pane.modes());
-        let krill_app_core::security::PastePlan::Immediate(bytes) =
-            self.plan_terminal_paste(pane, normalized_payload.as_bytes(), modes, cx)
-        else {
-            if let Some(log) = self.chat.logs.get_mut(key) {
-                log.queued_prompts.push_front(queued);
-            }
-            self.chat.multiline_blocked.insert(key.clone());
-            cx.notify();
-            return;
-        };
-        self.chat.multiline_blocked.remove(key);
         let (origin_epoch, origin_item, opens_terminal, local_slash) =
             self.pending_prompt_meta(key, &normalized_payload, queued.attachments.is_empty(), cx);
+        let bytes = if self.will_use_bot_chat_prompt_rpc(key, opens_terminal, local_slash, cx) {
+            normalized_payload.as_bytes().to_vec()
+        } else {
+            if self.is_pty_chat_pane_unlinked(key) {
+                if let Some(log) = self.chat.logs.get_mut(key) {
+                    log.queued_prompts.push_front(queued);
+                }
+                return;
+            }
+            let krill_app_core::security::PastePlan::Immediate(bytes) =
+                self.plan_terminal_paste(pane, normalized_payload.as_bytes(), modes, cx)
+            else {
+                if let Some(log) = self.chat.logs.get_mut(key) {
+                    log.queued_prompts.push_front(queued);
+                }
+                self.chat.multiline_blocked.insert(key.clone());
+                cx.notify();
+                return;
+            };
+            bytes
+        };
+        self.chat.multiline_blocked.remove(key);
         let pending_id = queued.id;
         let submitted_payload = normalized_payload;
         let submitted_at_ms = self.chat_now_epoch_ms();
@@ -6635,6 +6823,114 @@ pub(super) fn strip_image_token_spans(
         .map(gpui_component::input::InlineTokenSpan::range)
         .collect();
     strip_ranges_cleanly(text, &ranges)
+}
+
+fn looks_like_local_image_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_abs_or_home = path.starts_with('/')
+        || path.starts_with("~/")
+        || path.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'));
+    is_abs_or_home && krill_term::paste::is_image_path(path.as_bytes())
+}
+
+fn parse_leading_path_token(s: &str) -> Option<(String, &str)> {
+    let s = s.strip_prefix('@').unwrap_or(s);
+    if let Some(after_quote) = s.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut rest = after_quote;
+        loop {
+            let close = rest.find('\'')?;
+            out.push_str(rest.get(..close)?);
+            let tail = rest.get(close + 1..)?;
+            // POSIX single-quote escape sequence `'\''` inside a single-quoted path.
+            if let Some(after_esc) = tail.strip_prefix("\\''") {
+                out.push('\'');
+                rest = after_esc;
+                continue;
+            }
+            if !tail.is_empty() && !tail.chars().next().is_some_and(char::is_whitespace) {
+                return None;
+            }
+            return Some((out, tail));
+        }
+    }
+    if let Some(after_quote) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let chars = after_quote.char_indices();
+        let mut escaped = false;
+        for (idx, ch) in chars {
+            if escaped {
+                match ch {
+                    '"' | '\\' => out.push(ch),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                let tail = after_quote.get(idx + 1..)?;
+                if !tail.is_empty() && !tail.chars().next().is_some_and(char::is_whitespace) {
+                    return None;
+                }
+                return Some((out, tail));
+            } else {
+                out.push(ch);
+            }
+        }
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = s.char_indices().peekable();
+    let mut end_idx = s.len();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\'
+            && let Some(&(_, next_ch)) = chars.peek()
+            && matches!(next_ch, ' ' | '\\' | '\'' | '"')
+        {
+            chars.next();
+            out.push(next_ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            end_idx = idx;
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some((out, s.get(end_idx..).unwrap_or_default()))
+}
+
+/// Extracts leading local image file paths (unquoted, shell-quoted, backslash-escaped, or
+/// `@`-prefixed) from a user prompt and returns `(paths, remaining_text)`.
+pub(super) fn extract_leading_local_image_paths(text: &str) -> (Vec<std::path::PathBuf>, String) {
+    let mut paths = Vec::new();
+    let mut rest = text;
+    loop {
+        let trimmed = rest.trim_start();
+        let Some((candidate, after)) = parse_leading_path_token(trimmed) else {
+            break;
+        };
+        if !looks_like_local_image_path(&candidate) {
+            break;
+        }
+        paths.push(std::path::PathBuf::from(candidate));
+        rest = after;
+    }
+    if paths.is_empty() {
+        (paths, text.to_owned())
+    } else {
+        (paths, rest.trim_start().to_owned())
+    }
 }
 
 fn find_chat_image_marker_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
@@ -7698,7 +7994,8 @@ impl Shell {
             return;
         }
         let mut matched_ids = Vec::new();
-        for entry in entries.iter() {
+        let mut matched_positions: Vec<(usize, usize)> = Vec::new();
+        for (entry_idx, entry) in entries.iter().enumerate() {
             if self.chat.pending_epochs.get(&(key.clone(), entry.id)) != Some(&log.epoch) {
                 continue;
             }
@@ -7716,39 +8013,53 @@ impl Shell {
                     }
                     normalized(entry.submitted_payload.get(..end).unwrap_or_default())
                 });
-            let clean_display = (!entry.attachments.is_empty())
-                .then(|| normalized(&strip_chat_image_markers(&entry.display_text)));
+            let (display_imgs, display_body) =
+                extract_leading_local_image_paths(&entry.display_text);
+            let clean_display = normalized(&strip_chat_image_markers(
+                &krill_proto::git::clean_user_prompt(&display_body),
+            ));
+            let (payload_imgs, payload_body) =
+                extract_leading_local_image_paths(&entry.submitted_payload);
+            let clean_payload = normalized(&strip_chat_image_markers(
+                &krill_proto::git::clean_user_prompt(&payload_body),
+            ));
+            let entry_has_images = entry.attachments.iter().any(|a| a.is_image)
+                || !display_imgs.is_empty()
+                || !payload_imgs.is_empty()
+                || !find_chat_image_marker_ranges(&entry.display_text).is_empty()
+                || entry.display_text.contains("[Image #");
             let found_abs = log.items.iter().enumerate().find_map(|(i, item)| {
                 let abs_idx = log.base_index.saturating_add(i);
                 let time_ok = !rebased
                     || entry.submitted_at_ms == 0
                     || work_run::item_epoch_ms(item)
                         .is_none_or(|ts| ts.saturating_add(5_000) >= entry.submitted_at_ms);
-                let item_norm = (abs_idx >= entry.origin_item
-                    && time_ok
-                    && !log.consumed_user_indices.contains(&abs_idx)
-                    && item.kind == ChatItemKind::User)
-                    .then(|| normalized(&item.text));
-                item_norm
-                    .is_some_and(|norm| {
-                        norm == target_norm
-                            || target_bounded.as_ref().is_some_and(|b| norm == *b)
-                            // Agents rewrite attached image paths (`[Image #1] …`, or krilld lifts
-                            // them into `file_path`); match on the typed text then.
-                            || clean_display.as_deref().is_some_and(|clean_display| {
-                                let clean_item = normalized(&strip_chat_image_markers(
-                                    &krill_proto::git::clean_user_prompt(&item.text),
-                                ));
-                                (!clean_display.is_empty() && clean_item == clean_display)
-                                    || (clean_display.is_empty()
-                                        && clean_item.is_empty()
-                                        && (!item.file_path.is_empty()
-                                            || !find_chat_image_marker_ranges(&item.text)
-                                                .is_empty()
-                                            || item.text.contains("[Image #")))
-                            })
-                    })
-                    .then_some(abs_idx)
+                if abs_idx < entry.origin_item
+                    || !time_ok
+                    || log.consumed_user_indices.contains(&abs_idx)
+                    || item.kind != ChatItemKind::User
+                {
+                    return None;
+                }
+                let unwrapped =
+                    krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
+                let norm = normalized(unwrapped);
+                let (_, item_body) = extract_leading_local_image_paths(unwrapped);
+                let clean_item = normalized(&strip_chat_image_markers(
+                    &krill_proto::git::clean_user_prompt(&item_body),
+                ));
+                let item_has_images = !item.file_path.is_empty()
+                    || !find_chat_image_marker_ranges(unwrapped).is_empty()
+                    || unwrapped.contains("[Image #");
+                let matched = norm == target_norm
+                    || target_bounded.as_ref().is_some_and(|b| norm == *b)
+                    || (!clean_display.is_empty() && clean_item == clean_display)
+                    || (!clean_payload.is_empty() && clean_item == clean_payload)
+                    || (clean_display.is_empty()
+                        && clean_item.is_empty()
+                        && entry_has_images
+                        && item_has_images);
+                matched.then_some(abs_idx)
             });
             if let Some(abs_idx) = found_abs {
                 log.consumed_user_indices.insert(abs_idx);
@@ -7763,6 +8074,32 @@ impl Shell {
                         .insert(abs_idx, entry.submitted_at_ms);
                     log.cached_feed = None;
                 }
+                matched_ids.push(entry.id);
+                matched_positions.push((entry_idx, abs_idx));
+            }
+        }
+        // Evict stale `Queued` entries superseded by a strictly newer user turn already present
+        // in the transcript (either matched by a later pending entry or timestamped after this
+        // entry), so an already-sent turn whose text was rewritten by the provider/handoff can
+        // never linger as a zombie queued card hours later.
+        for (entry_idx, entry) in entries.iter().enumerate() {
+            if entry.status != PendingStatus::Queued || matched_ids.contains(&entry.id) {
+                continue;
+            }
+            let superseded_by_later_match = matched_positions
+                .iter()
+                .any(|&(later_idx, _)| later_idx > entry_idx);
+            let superseded_by_later_user = entry.submitted_at_ms > 0
+                && log.items.iter().enumerate().any(|(i, item)| {
+                    let abs_idx = log.base_index.saturating_add(i);
+                    abs_idx >= entry.origin_item
+                        && item.kind == ChatItemKind::User
+                        && work_run::parse_inbound_notice(&item.text).is_none()
+                        && !work_run::is_context_cleared_marker(&item.text)
+                        && work_run::item_epoch_ms(item)
+                            .is_some_and(|ts| ts >= entry.submitted_at_ms.saturating_add(5_000))
+                });
+            if superseded_by_later_match || superseded_by_later_user {
                 matched_ids.push(entry.id);
             }
         }
@@ -8690,9 +9027,11 @@ impl Shell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        // Never send `/clear` into a bare fallback shell after the agent exited, or while the
-        // bot is paused / still starting (slash-menu `/clear` bypasses `submit_chat_prompt`).
-        if self.chat_submit_blocked_reason(key, cx).is_some() {
+        // Never send `/clear` into a bare fallback shell after the agent exited, while the
+        // bot is paused / still starting, or while the desktop PTY pane is not linked yet
+        // (slash-menu `/clear` bypasses `submit_chat_prompt` and `/clear` always writes to PTY).
+        if self.chat_submit_blocked_reason(key, cx).is_some() || self.is_pty_chat_pane_unlinked(key)
+        {
             return;
         }
         let session = key.1;
@@ -8833,6 +9172,20 @@ impl Shell {
                 prompt::update_with_optional_window(&this, win, cx, |this, window, cx| {
                     if this.chat.poll_generations.get(&task_key).copied() != Some(clear_generation)
                     {
+                        if let Some(entries) = this.chat.pending_prompts.get_mut(&task_key) {
+                            entries.retain(|e| e.id != pending_id);
+                            if entries.is_empty() {
+                                this.chat.pending_prompts.remove(&task_key);
+                            }
+                        }
+                        this.chat
+                            .pending_epochs
+                            .remove(&(task_key.clone(), pending_id));
+                        this.chat
+                            .rebased_pending_prompts
+                            .remove(&(task_key.clone(), pending_id));
+                        this.chat.pending_revision = this.chat.pending_revision.wrapping_add(1);
+                        cx.notify();
                         return;
                     }
                     this.chat.poll_tasks.remove(&task_key);
@@ -8910,7 +9263,8 @@ impl Shell {
         let model_supported = self.chat.logs.get(key).is_some_and(|l| l.meta.supported);
         let is_direct_cmd = catalog::is_clear_slash_command_for_agent(&agent, trimmed)
             || catalog::slash_command_is_local_non_echoed(&agent, trimmed)
-            || catalog::slash_command_opens_in_terminal(&agent, trimmed, model_supported);
+            || catalog::slash_command_opens_in_terminal(&agent, trimmed, model_supported)
+            || (model_supported && trimmed.eq_ignore_ascii_case("/model"));
         if !is_direct_cmd {
             return false;
         }
@@ -9068,10 +9422,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.chat.finds.remove(key).is_some() {
-            let composer_focused = self.chat.inputs.get(key).is_some_and(|(input, _)| {
-                gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(window)
-            });
-            if !composer_focused {
+            if let Some((input, _)) = self.chat.inputs.get(key) {
+                let input = input.clone();
+                if !gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(window) {
+                    input.update(cx, |state, cx| state.focus(window, cx));
+                }
+            } else {
                 window.focus(&self.focus, cx);
             }
             cx.notify();

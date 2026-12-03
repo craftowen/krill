@@ -587,6 +587,8 @@ impl Shell {
             if let Some(pane) = target_pane {
                 self.clear_split_launcher_launching(pane);
             }
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let bot = self
@@ -939,6 +941,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(rpc) = self.bot_rpc_on(host) else {
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let host_owned = host.clone();
@@ -1090,30 +1094,27 @@ impl Shell {
         });
     }
 
-    /// Orca's "Delete bot": removes the bot and keeps its folder (soul and memory stay).
-    pub(super) fn delete_bot_keep_folder_on(
+    /// Cleans up sidebar, cached panes, panel state, and open tabs for a bot that was just deleted
+    /// (from either the sidebar confirmation modal or the Bots modal).
+    pub(super) fn cleanup_deleted_bot_on(
         &mut self,
         host: &HostId,
-        bot_id: BotId,
+        bot_id: &BotId,
         cx: &mut Context<Self>,
     ) {
-        let Some(rpc) = self.bot_rpc_on(host) else {
-            return;
-        };
-        let host_owned = host.clone();
         let mut sessions: HashSet<krill_proto::SessionId> = self
             .sidebar_bots
             .iter()
-            .filter(|b| b.host == host_owned && b.id == bot_id)
+            .filter(|b| &b.host == host && &b.id == bot_id)
             .flat_map(|b| b.sessions.iter().map(|s| s.session_id))
             .collect();
         for ((h, sid), cached) in &self.chat.cached_bots {
-            if h == &host_owned && cached.id == bot_id {
+            if h == host && &cached.id == bot_id {
                 sessions.insert(*sid);
             }
         }
         let focused_deleted = self.layout.focused().is_some_and(|pane| {
-            self.layout.host(pane) == &host_owned
+            self.layout.host(pane) == host
                 && self
                     .layout
                     .session(pane)
@@ -1122,14 +1123,14 @@ impl Shell {
 
         self.bot_ui.delete = None;
         self.sidebar_bots
-            .retain(|b| !(b.host == host_owned && b.id == bot_id));
-        if let Some(entry) = self.bot_ui.hosts.get_mut(&host_owned) {
-            entry.snapshot.bots.retain(|b| b.id != bot_id);
+            .retain(|b| !(&b.host == host && &b.id == bot_id));
+        if let Some(entry) = self.bot_ui.hosts.get_mut(host) {
+            entry.snapshot.bots.retain(|b| &b.id != bot_id);
         }
-        self.chat.cached_bots.retain(|(h, sid), b| {
-            !(h == &host_owned && (b.id == bot_id || sessions.contains(sid)))
-        });
-        let key = (host_owned.clone(), bot_id.clone());
+        self.chat
+            .cached_bots
+            .retain(|(h, sid), b| !(h == host && (&b.id == bot_id || sessions.contains(sid))));
+        let key = (host.clone(), bot_id.clone());
         self.bot_ui.avatars.remove(&key);
         self.bot_ui.folded.remove(&key);
         self.bot_ui.up_next_unseen.remove(&key);
@@ -1137,7 +1138,7 @@ impl Shell {
             .bot_ui
             .renaming
             .as_ref()
-            .is_some_and(|(h, id, _, _)| h == &host_owned && id == &bot_id)
+            .is_some_and(|(h, id, _, _)| h == host && id == bot_id)
         {
             self.bot_ui.renaming = None;
         }
@@ -1145,7 +1146,7 @@ impl Shell {
             .bot_ui
             .renaming_chat
             .as_ref()
-            .is_some_and(|(h, id, _, _, _, _)| h == &host_owned && id == &bot_id)
+            .is_some_and(|(h, id, _, _, _, _)| h == host && id == bot_id)
         {
             self.bot_ui.renaming_chat = None;
         }
@@ -1155,20 +1156,37 @@ impl Shell {
                 .panel
                 .shown
                 .as_ref()
-                .is_some_and(|(h, id, _)| h == &host_owned && id == &bot_id)
+                .is_some_and(|(h, id, _)| h == host && id == bot_id)
         {
             self.bot_ui.panel.shown = None;
             self.bot_ui.panel.settings = None;
         }
-        if self.bot_ui.panel.home_chrome.host.as_ref() == Some(&host_owned)
-            && self.bot_ui.panel.home_chrome.bot_id.as_ref() == Some(&bot_id)
+        if self.bot_ui.panel.home_chrome.host.as_ref() == Some(host)
+            && self.bot_ui.panel.home_chrome.bot_id.as_ref() == Some(bot_id)
         {
             self.bot_ui.panel.home_chrome = super::bot_panel::HomeChrome::default();
         }
-        self.clear_pending_draft_for(&host_owned, &bot_id);
+        self.clear_pending_draft_for(host, bot_id);
         self.bot_ui.panel.stale = true;
-        self.close_panes_for_bot(&host_owned, &sessions, cx);
+        self.close_panes_for_bot(host, &sessions, cx);
         cx.notify();
+    }
+
+    /// Orca's "Delete bot": removes the bot and keeps its folder (soul and memory stay).
+    pub(super) fn delete_bot_keep_folder_on(
+        &mut self,
+        host: &HostId,
+        bot_id: BotId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rpc) = self.bot_rpc_on(host) else {
+            self.bot_ui.delete = None;
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
+            return;
+        };
+        let host_owned = host.clone();
+        self.cleanup_deleted_bot_on(&host_owned, &bot_id, cx);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()

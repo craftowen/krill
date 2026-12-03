@@ -373,14 +373,51 @@ fn sanitize_highlight_runs(
             && code.is_char_boundary(r.start)
             && code.is_char_boundary(r.end)
     });
-    runs.sort_by_key(|(r, _)| (r.start, r.end));
-    let mut out = Vec::with_capacity(runs.len());
-    let mut cursor = 0usize;
-    for (r, style) in runs {
-        let start = r.start.max(cursor);
-        if start < r.end {
-            out.push((start..r.end, style));
-            cursor = r.end;
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    // Flatten potentially nested/overlapping spans: narrower (inner) spans take precedence
+    // over wider outer spans while preserving non-overlapped outer prefixes and suffixes.
+    runs.sort_by(|(a, _), (b, _)| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut boundaries = Vec::with_capacity(runs.len() * 2);
+    for (r, _) in &runs {
+        boundaries.push(r.start);
+        boundaries.push(r.end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(runs.len());
+    let mut active_start = 0usize;
+    for pair in boundaries.windows(2) {
+        let seg_start = pair[0];
+        let seg_end = pair[1];
+        if seg_start >= seg_end {
+            continue;
+        }
+        while active_start < runs.len() && runs[active_start].0.end <= seg_start {
+            active_start += 1;
+        }
+        let mut best: Option<(usize, HighlightStyle)> = None;
+        for (r, style) in runs.iter().skip(active_start) {
+            if r.start >= seg_end {
+                break;
+            }
+            if r.start <= seg_start && r.end >= seg_end {
+                let span_len = r.end - r.start;
+                if best.is_none_or(|(best_len, _)| span_len <= best_len) {
+                    best = Some((span_len, *style));
+                }
+            }
+        }
+        if let Some((_, style)) = best {
+            if let Some((last_range, last_style)) = out.last_mut()
+                && last_range.end == seg_start
+                && *last_style == style
+            {
+                last_range.end = seg_end;
+            } else {
+                out.push((seg_start..seg_end, style));
+            }
         }
     }
     out
@@ -405,5 +442,24 @@ mod tests {
         for (r, _) in &py_runs {
             assert!(r.start < r.end && r.end <= "def f():\n    return '한글'\n".len());
         }
+    }
+
+    #[test]
+    fn sanitize_highlight_runs_flattens_overlapping_nested_spans() {
+        let text = "hello ${name} world";
+        let outer = HighlightStyle {
+            font_style: Some(gpui::FontStyle::Italic),
+            ..Default::default()
+        };
+        let inner = HighlightStyle {
+            font_weight: Some(gpui::FontWeight::BOLD),
+            ..Default::default()
+        };
+        let runs = sanitize_highlight_runs(text, vec![(0..text.len(), outer), (6..13, inner)]);
+        assert_eq!(
+            runs,
+            vec![(0..6, outer), (6..13, inner), (13..text.len(), outer)],
+            "narrower inner span must take precedence while keeping outer prefix and suffix"
+        );
     }
 }

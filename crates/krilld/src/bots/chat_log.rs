@@ -8,7 +8,7 @@
 //! user/assistant turns across tab re-entry, session resume, and daemon restart.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead as _, BufReader, Seek as _, SeekFrom, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -25,6 +25,7 @@ pub const BOT_CHAT_LOG_SESSION_PREFIX: &str = "krill-bot-log-";
 
 const CHAT_LOGS_DIR: &str = "chat-logs";
 const MAX_BOT_CHAT_LOG_BYTES: u64 = 8 * 1024 * 1024;
+const BOT_CHAT_LOG_KEEP_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_POLL_BYTES: u64 = 512 * 1024;
 const MAX_CHAT_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_RECORD_TEXT_BYTES: usize = 64 * 1024;
@@ -133,6 +134,70 @@ fn bounded_utf8(text: &str, max_bytes: usize) -> String {
     text.get(..end).unwrap_or("").to_owned()
 }
 
+fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |i| i + 1);
+    bytes.get(start..end).unwrap_or(&[])
+}
+
+fn parse_bot_chat_log_line(line: &[u8]) -> Option<ChatItem> {
+    let trimmed = trim_ascii_whitespace(line);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rec = serde_json::from_slice::<BotChatLogRecord>(trimmed).ok()?;
+    let kind = match rec.role.as_str() {
+        "user" => ChatItemKind::User,
+        "assistant" => ChatItemKind::Assistant,
+        _ => return None,
+    };
+    let text = bounded_utf8(rec.text.trim(), MAX_CHAT_TEXT);
+    if text.is_empty() {
+        return None;
+    }
+    let at = if rec.ts > 0 {
+        rec.ts.to_string()
+    } else {
+        String::new()
+    };
+    let mut item = ChatItem {
+        kind,
+        text,
+        at,
+        ..ChatItem::default()
+    };
+    if kind == ChatItemKind::User {
+        crate::agent_history::chat::take_leading_image_paths(&mut item);
+    }
+    if item.text.is_empty() && item.file_path.is_empty() {
+        return None;
+    }
+    Some(item)
+}
+
+fn read_tail_on_newline(path: &Path, keep_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(keep_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.take(keep_bytes).read_to_end(&mut tail)?;
+    if start > 0 {
+        if let Some(nl) = tail.iter().position(|&b| b == b'\n') {
+            tail.drain(..nl.saturating_add(1));
+        } else {
+            tail.clear();
+        }
+    }
+    Ok(tail)
+}
+
 /// Appends a single `"user"` or `"assistant"` turn into `<bots_root>/chat-logs/<sid>.jsonl`.
 pub fn append_turn_in_bots_root(
     bots_root: &Path,
@@ -140,6 +205,26 @@ pub fn append_turn_in_bots_root(
     role: &str,
     raw_text: &str,
     timestamp_ms: u64,
+) -> io::Result<()> {
+    append_turn_in_bots_root_with_limits(
+        bots_root,
+        session_id,
+        role,
+        raw_text,
+        timestamp_ms,
+        MAX_BOT_CHAT_LOG_BYTES,
+        BOT_CHAT_LOG_KEEP_BYTES,
+    )
+}
+
+fn append_turn_in_bots_root_with_limits(
+    bots_root: &Path,
+    session_id: SessionId,
+    role: &str,
+    raw_text: &str,
+    timestamp_ms: u64,
+    max_bytes: u64,
+    keep_bytes: u64,
 ) -> io::Result<()> {
     let cleaned = if role == "assistant" {
         if krill_proto::bots::is_quiet_reply(raw_text) {
@@ -161,11 +246,6 @@ pub fn append_turn_in_bots_root(
     create_dir_0700(&dir)?;
     let path = dir.join(format!("{}.jsonl", session_id.0));
     ensure_not_symlink(&path)?;
-    if let Ok(meta) = fs::metadata(&path)
-        && meta.len() >= MAX_BOT_CHAT_LOG_BYTES
-    {
-        return Ok(());
-    }
     let record = BotChatLogRecord {
         role: role.to_owned(),
         text: bounded_utf8(cleaned, MAX_RECORD_TEXT_BYTES),
@@ -173,6 +253,18 @@ pub fn append_turn_in_bots_root(
     };
     let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
     line.push(b'\n');
+    let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
+
+    if let Ok(meta) = fs::metadata(&path)
+        && (meta.len() >= max_bytes || meta.len().saturating_add(line_len) > max_bytes)
+    {
+        let mut rotated = read_tail_on_newline(&path, keep_bytes)?;
+        if !rotated.is_empty() && rotated.last() != Some(&b'\n') {
+            rotated.push(b'\n');
+        }
+        rotated.extend_from_slice(&line);
+        return krill_proto::os::write_atomic_0600(&path, &rotated);
+    }
 
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
@@ -218,6 +310,22 @@ pub fn inherit_log(
     old_session: SessionId,
     new_session: SessionId,
 ) -> io::Result<()> {
+    inherit_log_with_limits(
+        state_dir,
+        old_session,
+        new_session,
+        MAX_BOT_CHAT_LOG_BYTES,
+        BOT_CHAT_LOG_KEEP_BYTES,
+    )
+}
+
+fn inherit_log_with_limits(
+    state_dir: &Path,
+    old_session: SessionId,
+    new_session: SessionId,
+    max_bytes: u64,
+    keep_bytes: u64,
+) -> io::Result<()> {
     if old_session == new_session {
         return Ok(());
     }
@@ -235,8 +343,12 @@ pub fn inherit_log(
     if dst.exists() {
         return Ok(());
     }
-    let bytes = fs::read(&src)?;
-    if bytes.len() as u64 > MAX_BOT_CHAT_LOG_BYTES {
+    let bytes = if meta.len() > max_bytes {
+        read_tail_on_newline(&src, keep_bytes)?
+    } else {
+        fs::read(&src)?
+    };
+    if bytes.is_empty() {
         return Ok(());
     }
     krill_proto::os::write_atomic_0600(&dst, &bytes)
@@ -308,51 +420,61 @@ pub fn poll_bot_chat_log(
     }
     let mut file = File::open(path).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut reader = BufReader::new(file);
+    let readable = effective_limit.saturating_sub(offset);
+    let mut reader = BufReader::with_capacity(8192, file.take(readable));
     let mut pos = offset;
     let mut items: Vec<ChatItem> = Vec::new();
     let mut bytes_read = 0_u64;
     let mut wire_bytes = 0_usize;
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::new();
+    let max_line = usize::try_from(MAX_POLL_BYTES).unwrap_or(512 * 1024);
 
     while pos < effective_limit && bytes_read < MAX_POLL_BYTES && items.len() < MAX_CHAT_ITEMS {
         line.clear();
-        let Ok(n) = reader.read_line(&mut line) else {
-            break;
+        let n = match (&mut reader)
+            .take(MAX_POLL_BYTES)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
         };
-        if n == 0 {
-            break;
-        }
-        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        let n_u64 = u64::try_from(n).unwrap_or(0);
         // Only consume complete newline-terminated lines (avoid splitting a concurrent append).
-        if !line.ends_with('\n') && end_offset.is_none() {
-            break;
-        }
-        if pos.saturating_add(n_u64) > effective_limit {
-            break;
-        }
-        if let Ok(rec) = serde_json::from_str::<BotChatLogRecord>(line.trim()) {
-            let kind = match rec.role.as_str() {
-                "user" => Some(ChatItemKind::User),
-                "assistant" => Some(ChatItemKind::Assistant),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                let text = bounded_utf8(rec.text.trim(), MAX_CHAT_TEXT);
-                if !text.is_empty() {
-                    let est = text.len().saturating_add(64);
-                    if !items.is_empty() && wire_bytes.saturating_add(est) > MAX_CHAT_RESPONSE_BYTES
-                    {
-                        break;
-                    }
-                    wire_bytes = wire_bytes.saturating_add(est);
-                    items.push(ChatItem {
-                        kind,
-                        text,
-                        ..ChatItem::default()
-                    });
+        if line.last() != Some(&b'\n') {
+            if n < max_line {
+                break;
+            }
+            // Oversized single line: scan to the next newline (bounded) so polling never wedges.
+            let mut skipped = n_u64;
+            let mut found_newline = false;
+            while skipped < MAX_BOT_CHAT_LOG_BYTES {
+                let buf = match reader.fill_buf() {
+                    Ok([]) | Err(_) => break,
+                    Ok(b) => b,
+                };
+                let newline = buf.iter().position(|&b| b == b'\n');
+                let step = newline.map_or(buf.len(), |i| i + 1);
+                reader.consume(step);
+                skipped = skipped.saturating_add(u64::try_from(step).unwrap_or(0));
+                if newline.is_some() {
+                    found_newline = true;
+                    break;
                 }
             }
+            if !found_newline {
+                break;
+            }
+            pos = pos.saturating_add(skipped);
+            bytes_read = bytes_read.saturating_add(skipped);
+            continue;
+        }
+        if let Some(item) = parse_bot_chat_log_line(&line) {
+            let est = crate::agent_history::chat::estimated_chat_item_wire_bytes(&item);
+            if !items.is_empty() && wire_bytes.saturating_add(est) > MAX_CHAT_RESPONSE_BYTES {
+                break;
+            }
+            wire_bytes = wire_bytes.saturating_add(est);
+            items.push(item);
         }
         pos = pos.saturating_add(n_u64);
         bytes_read = bytes_read.saturating_add(n_u64);
@@ -368,6 +490,120 @@ pub fn poll_bot_chat_log(
         items,
         context_usage: None,
     })
+}
+
+/// Reads a bounded tail page backwards from a daemon-managed bot chat log JSONL file
+/// (matching JSONL `latest_page` semantics: returns `(page, start_offset)`).
+pub fn latest_bot_chat_log_page(
+    agent_label: &str,
+    session_id: &str,
+    path: &Path,
+    before: Option<u64>,
+) -> io::Result<(ChatPollSnapshot, u64)> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bot chat log must be a regular file",
+        ));
+    }
+    let mut file = File::open(path)?;
+    let end = before.unwrap_or(u64::MAX).min(file.metadata()?.len());
+    let scan_start = end.saturating_sub(MAX_POLL_BYTES);
+    file.seek(SeekFrom::Start(scan_start))?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(end.saturating_sub(scan_start))
+        .read_to_end(&mut bytes)?;
+
+    let leading = if scan_start > 0 {
+        bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| i + 1)
+    } else {
+        0
+    };
+    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let mut start = scan_start.saturating_add(u64::try_from(complete.max(leading)).unwrap_or(0));
+
+    if leading >= complete && scan_start > 0 {
+        let floor = end.saturating_sub(MAX_BOT_CHAT_LOG_BYTES);
+        let mut cursor = scan_start;
+        let mut found = false;
+        while cursor > floor {
+            let chunk_start = cursor.saturating_sub(MAX_POLL_BYTES).max(floor);
+            file.seek(SeekFrom::Start(chunk_start))?;
+            let mut chunk = Vec::new();
+            (&mut file)
+                .take(cursor.saturating_sub(chunk_start))
+                .read_to_end(&mut chunk)?;
+            if let Some(index) = chunk.iter().rposition(|b| *b == b'\n') {
+                start = chunk_start.saturating_add(u64::try_from(index + 1).unwrap_or(0));
+                found = true;
+                break;
+            }
+            cursor = chunk_start;
+        }
+        if !found {
+            start = floor;
+        }
+    }
+    if leading >= complete {
+        let page = poll_bot_chat_log(agent_label, session_id, path, start, Some(end))
+            .ok_or_else(|| io::Error::other("bot chat log unavailable"))?;
+        return Ok((page, start));
+    }
+
+    let window_end = scan_start.saturating_add(u64::try_from(complete).unwrap_or(0));
+    let mut count = 0_usize;
+    let mut page_bytes = 0_usize;
+    let mut accepted: Vec<ChatItem> = Vec::new();
+    for line in bytes
+        .get(leading..complete)
+        .unwrap_or_default()
+        .split_inclusive(|b| *b == b'\n')
+        .rev()
+    {
+        let item = parse_bot_chat_log_line(line);
+        let line_count = usize::from(item.is_some());
+        let line_bytes = item.as_ref().map_or(
+            0,
+            crate::agent_history::chat::estimated_chat_item_wire_bytes,
+        );
+        if count > 0
+            && line_count > 0
+            && (count.saturating_add(line_count) > MAX_CHAT_ITEMS
+                || page_bytes.saturating_add(line_bytes) > MAX_CHAT_RESPONSE_BYTES)
+        {
+            break;
+        }
+        let line_len = u64::try_from(line.len()).unwrap_or(0);
+        count = count.saturating_add(line_count);
+        page_bytes = page_bytes.saturating_add(line_bytes);
+        start = start.saturating_sub(line_len);
+        if let Some(chat_item) = item {
+            accepted.push(chat_item);
+        }
+        if count >= MAX_CHAT_ITEMS || page_bytes >= MAX_CHAT_RESPONSE_BYTES {
+            break;
+        }
+    }
+    accepted.reverse();
+
+    Ok((
+        ChatPollSnapshot {
+            agent: bounded_utf8(agent_label, MAX_TEXT),
+            session_id: bounded_utf8(session_id, MAX_TEXT),
+            transcript_path: bounded_utf8(&path.to_string_lossy(), MAX_TEXT),
+            next_offset: window_end,
+            reset: false,
+            bound: true,
+            items: accepted,
+            context_usage: None,
+        },
+        start,
+    ))
 }
 
 #[cfg(test)]
@@ -503,6 +739,168 @@ mod tests {
         remove_log(&dir, sid);
         assert!(!log_path(&dir, sid).exists());
         assert!(log_path(&dir, resumed_sid).exists());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn daemon3_latest_page_paginates_backwards_and_matches_replay() {
+        let dir =
+            std::env::temp_dir().join(format!("daemon3-chatlog-latest-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        let bots_root = dir.join("bots");
+        fs::create_dir_all(&bots_root).unwrap();
+
+        let sid = SessionId(305);
+        for i in 0..200_u64 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            append_turn_in_bots_root(&bots_root, sid, role, &format!("turn-{i:03}"), 1_000 + i)
+                .unwrap();
+        }
+        let path = log_path(&dir, sid);
+        let full_len = fs::metadata(&path).unwrap().len();
+        // Append an unflushed trailing partial line; latest_page must leave it for poll.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(br#"{"role":"user","text":"partial"#).unwrap();
+        }
+
+        let seed = resolve_bot_chat_log("cursor", sid, &path).unwrap();
+        let (tail, start) = crate::agent_history::chat::latest_page(seed.clone(), None).unwrap();
+        assert!(tail.bound && !tail.reset);
+        assert_eq!(tail.next_offset, full_len);
+        assert_eq!(tail.items.len(), MAX_CHAT_ITEMS);
+        assert_eq!(tail.items.first().unwrap().text, "turn-072");
+        assert_eq!(tail.items.last().unwrap().text, "turn-199");
+        assert_eq!(tail.items.last().unwrap().at, "1199");
+        assert!(start > 0);
+
+        let replayed =
+            crate::agent_history::chat::replay_page(seed.clone(), start, tail.next_offset).unwrap();
+        assert_eq!(replayed.items, tail.items);
+
+        let (earlier, earlier_start) =
+            crate::agent_history::chat::latest_page(seed.clone(), Some(start)).unwrap();
+        assert_eq!(earlier_start, 0);
+        assert_eq!(earlier.next_offset, start);
+        assert_eq!(earlier.items.len(), 72);
+        assert_eq!(earlier.items.first().unwrap().text, "turn-000");
+        assert_eq!(earlier.items.last().unwrap().text, "turn-071");
+
+        let replayed_earlier =
+            crate::agent_history::chat::replay_page(seed, earlier_start, earlier.next_offset)
+                .unwrap();
+        assert_eq!(replayed_earlier.items, earlier.items);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn daemon17_invalid_utf8_timestamps_leading_images_and_rotation() {
+        let dir = std::env::temp_dir().join(format!("daemon17-chatlog-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        let bots_root = dir.join("bots");
+        fs::create_dir_all(bots_root.join(CHAT_LOGS_DIR)).unwrap();
+
+        // 1. Corrupt invalid UTF-8 line must not wedge poll_bot_chat_log or latest_bot_chat_log_page.
+        let sid = SessionId(401);
+        let path = log_path(&dir, sid);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            br#"{"role":"user","text":"@'/tmp/My Shot.png' inspect this","ts":1700000001000}"#,
+        );
+        raw.push(b'\n');
+        raw.extend_from_slice(&[0xff, 0xfe, b'{', b'b', b'a', b'd', b'\n']);
+        raw.extend_from_slice(br#"{"role":"assistant","text":"looks good","ts":0}"#);
+        raw.push(b'\n');
+        fs::write(&path, &raw).unwrap();
+
+        let synth = synthetic_session_id(sid);
+        let polled = poll_bot_chat_log("cursor", &synth, &path, 0, None).unwrap();
+        assert!(polled.bound && !polled.reset);
+        assert_eq!(polled.next_offset, raw.len() as u64);
+        assert_eq!(polled.items.len(), 2);
+        assert_eq!(polled.items[0].kind, ChatItemKind::User);
+        assert_eq!(polled.items[0].text, "inspect this");
+        assert_eq!(polled.items[0].file_path, "/tmp/My Shot.png");
+        assert_eq!(polled.items[0].at, "1700000001000");
+        assert_eq!(polled.items[1].kind, ChatItemKind::Assistant);
+        assert_eq!(polled.items[1].text, "looks good");
+        assert!(polled.items[1].at.is_empty());
+
+        let (latest, start) = latest_bot_chat_log_page("cursor", &synth, &path, None).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(latest.items, polled.items);
+
+        // 2. Atomic rotation trims to newest ~half on a newline boundary and preserves new turns.
+        let rot_sid = SessionId(402);
+        let max_bytes = 1024_u64;
+        let keep_bytes = 512_u64;
+        for i in 0..40_u64 {
+            append_turn_in_bots_root_with_limits(
+                &bots_root,
+                rot_sid,
+                "user",
+                &format!("rot-msg-{i:03}-{}", "x".repeat(40)),
+                2_000 + i,
+                max_bytes,
+                keep_bytes,
+            )
+            .unwrap();
+        }
+        let rot_path = log_path(&dir, rot_sid);
+        let rot_len = fs::metadata(&rot_path).unwrap().len();
+        assert!(
+            rot_len <= max_bytes,
+            "rotated log must stay within cap: {rot_len}"
+        );
+        let rot_snap =
+            poll_bot_chat_log("cursor", &synthetic_session_id(rot_sid), &rot_path, 0, None)
+                .unwrap();
+        assert!(!rot_snap.items.is_empty());
+        assert!(
+            rot_snap
+                .items
+                .last()
+                .unwrap()
+                .text
+                .starts_with("rot-msg-039-"),
+            "newest turn must never be dropped: {:?}",
+            rot_snap.items.last()
+        );
+        assert!(
+            !rot_snap
+                .items
+                .first()
+                .unwrap()
+                .text
+                .starts_with("rot-msg-000-"),
+            "oldest turns should have been trimmed"
+        );
+
+        // 3. inherit_log trims oversized source logs to newest ~keep_bytes on a newline boundary.
+        let inherited_sid = SessionId(403);
+        inherit_log_with_limits(&dir, rot_sid, inherited_sid, rot_len - 1, 256).unwrap();
+        let inh_path = log_path(&dir, inherited_sid);
+        assert!(inh_path.exists());
+        assert!(fs::metadata(&inh_path).unwrap().len() <= 256);
+        let inh_snap = poll_bot_chat_log(
+            "cursor",
+            &synthetic_session_id(inherited_sid),
+            &inh_path,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            inh_snap
+                .items
+                .last()
+                .unwrap()
+                .text
+                .starts_with("rot-msg-039-"),
+            "inherited trimmed log must retain newest turn"
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

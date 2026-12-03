@@ -915,20 +915,32 @@ impl View {
             },
         );
         let running = self.soul_memory.is_looking_around(&bot.id);
-        let latest = self
+        let active_suggestions = self
             .soul_memory
             .suggestions
             .iter()
-            .map(|s| s.created_at_ms)
-            .max();
+            .filter(|s| s.bot_id == bot.id && !s.dismissed)
+            .count();
+        let latest = self
+            .items
+            .upcoming
+            .as_ref()
+            .and_then(|u| u.look_around_last_ms)
+            .or_else(|| {
+                self.soul_memory
+                    .suggestions
+                    .iter()
+                    .filter(|s| s.bot_id == bot.id)
+                    .map(|s| s.created_at_ms)
+                    .max()
+            });
         let last_line = latest.map_or_else(
             || text::SV_LOOK_NOT_YET.get().to_owned(),
             |at| {
                 format!(
                     "{} · {}",
                     when_label(at),
-                    text::SV_LOOK_SUGGESTIONS
-                        .format(&[("n", &self.soul_memory.suggestions.len().to_string())])
+                    text::SV_LOOK_SUGGESTIONS.format(&[("n", &active_suggestions.to_string())])
                 )
             },
         );
@@ -945,7 +957,7 @@ impl View {
         .small()
         .disabled(running || bot.paused)
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.run_look_around(look_bot.clone(), cx);
+            this.look_now(look_bot.clone(), cx);
         }));
         let every_desc: SharedString = text::SV_LOOK_EVERY_DESC
             .format(&[("agent", &runtime_display_label(&bot.agent_id))])
@@ -1139,7 +1151,10 @@ impl View {
                             })),
                     )
                     .into_any_element(),
-                None => text::SV_TIDY_NEVER.get().into_any_element(),
+                None => match status.last_run_ms {
+                    Some(at) => when_label(at).into_any_element(),
+                    None => text::SV_TIDY_NEVER.get().into_any_element(),
+                },
             };
             let tidy_bot = bot.id.clone();
             let tidy_now = ui::secondary(

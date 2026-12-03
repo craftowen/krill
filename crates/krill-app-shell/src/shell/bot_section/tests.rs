@@ -5326,3 +5326,123 @@ fn line_words_deduplicates_matching_chat_title_and_activity_text() {
         )
     );
 }
+
+#[gpui::test]
+fn bui_3_5_and_17_group_ime_reply_caret_and_offline_notices(cx: &mut TestAppContext) {
+    use crate::shell::bot_group_chat::GroupRoomKey;
+    use gpui::EntityInputHandler as _;
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotGroupChat, BotGroupReplyAudience, BotGroupSummary};
+
+    let (view, cx) = open(cx, state_path("bui-3-5-17"));
+    let grp = BotGroupChat {
+        id: "grp-ime-test".into(),
+        name: "Team".into(),
+        bot_ids: vec![BotId::new("alice").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: None,
+    };
+
+    // BUI-3 & BUI-5: Group composer Korean IME preedit + Reply caret at end of inserted mention.
+    view.update(cx, |s, cx| {
+        s.apply_sidebar_state(
+            0,
+            vec![bot("alice", "Alice", "", Vec::new())],
+            vec![BotGroupSummary {
+                group: grp.clone(),
+                reply_audience: BotGroupReplyAudience::Mentions,
+                threads: Vec::new(),
+                latest_message: None,
+                active_turns: Vec::new(),
+            }],
+            cx,
+        );
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.ensure_group_composer(&key, window, cx);
+            input.update(cx, |st, cx| {
+                st.replace_and_mark_text_in_range(None, "안", None, window, cx);
+            });
+            assert_eq!(input.read(cx).value().as_ref(), "안");
+
+            // Reply mention should put cursor at the end of "@alice 안" rather than 0.
+            s.prepend_reply_mention(&key, "alice", window, cx);
+            let after = input.read(cx).value().to_string();
+            assert_eq!(after, "@alice 안");
+            assert_eq!(
+                input.read(cx).cursor(),
+                after.len(),
+                "Reply mention must move caret to end of inserted text instead of index 0 (BUI-5)"
+            );
+        });
+    });
+
+    // BUI-17: Offline host actions surface DAEMON_UNAVAILABLE and clear delete modals.
+    let offline = HostId::Remote("offline-box".to_owned());
+    let remote_bot = bot("remote-bot", "Remote Bot", "", Vec::new());
+    view.update(cx, |s, cx| {
+        s.bot_ui.delete = Some(remote_bot.clone());
+        s.delete_bot_keep_folder_on(&offline, remote_bot.id.clone(), cx);
+        assert!(
+            s.bot_ui.delete.is_none(),
+            "offline delete_bot must clear confirmation modal (BUI-17)"
+        );
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(krill_ui::i18n::catalog::bots::DAEMON_UNAVAILABLE.get()),
+            "offline delete_bot must surface DAEMON_UNAVAILABLE notice (BUI-17)"
+        );
+
+        s.notice = None;
+        s.bot_ui.delete_group = Some((offline.clone(), grp.clone()));
+        s.confirm_delete_group_on(&offline, grp.id.clone(), cx);
+        assert!(s.bot_ui.delete_group.is_none());
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(krill_ui::i18n::catalog::bots::DAEMON_UNAVAILABLE.get()),
+            "offline confirm_delete_group must surface DAEMON_UNAVAILABLE notice (BUI-17)"
+        );
+    });
+}
+
+#[gpui::test]
+fn bui_7_deleted_chats_retained_while_other_bot_renders(cx: &mut TestAppContext) {
+    use krill_app_core::hosts::HostId;
+
+    let (view, cx) = open(cx, state_path("bui-7-deleted-chats"));
+    let sid_a = SessionId(901);
+    let sid_b = SessionId(902);
+    let bot_a = bot("alpha", "Alpha", "", vec![chat("alpha", 901, "Old chat")]);
+    let bot_b = bot("beta", "Beta", "", vec![chat("beta", 902, "Beta home")]);
+
+    view.update(cx, |s, cx| {
+        s.apply_sidebar_state(0, vec![bot_a, bot_b.clone()], Vec::new(), cx);
+        s.bot_ui.panel.deleted_chats.insert((HostId::Local, sid_a));
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, sid_b);
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let b = s
+                .sidebar_bots
+                .iter()
+                .find(|b| b.id.as_str() == "beta")
+                .cloned()
+                .unwrap();
+            let _ = s.render_bot_panel(&b, 320.0, window, cx);
+        });
+    });
+    view.read_with(cx, |s, _| {
+        assert!(
+            s.bot_ui.panel.deleted_chats.contains(&(HostId::Local, sid_a)),
+            "rendering Bot B must not prune Bot A's optimistic deleted chat while Bot A still lists it (BUI-7)"
+        );
+    });
+}

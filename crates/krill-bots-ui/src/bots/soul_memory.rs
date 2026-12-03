@@ -82,6 +82,10 @@ impl SoulMemoryState {
         self.sync_mask |= flag;
     }
 
+    pub(super) fn sync_pending(&self, flag: u8) -> bool {
+        (self.sync_mask & flag) != 0
+    }
+
     fn take_sync(&mut self, flag: u8) -> bool {
         let active = (self.sync_mask & flag) != 0;
         self.sync_mask &= !flag;
@@ -102,6 +106,9 @@ impl SoulMemoryState {
         self.config_bot_id = None;
         self.soul_loaded.clear();
         self.memory_loaded.clear();
+        self.soul_input = None;
+        self.soul_input_sub = None;
+        self.memory_input = None;
         self.saving_soul_content = None;
         self.pending_soul_save = None;
         self.memory_history.clear();
@@ -111,6 +118,9 @@ impl SoulMemoryState {
         self.topic_loading = false;
         self.topic_load_error = None;
         self.topic_loaded.clear();
+        self.topic_name_input = None;
+        self.topic_content_input = None;
+        self.look_around_focus_input = None;
         self.tidy_status = None;
         self.last_tidy_summary = None;
         self.editing_fact = None;
@@ -118,7 +128,7 @@ impl SoulMemoryState {
         self.fact_edit_sub = None;
         self.deletion_violation = None;
         self.armed_forget = None;
-        self.request_sync(SYNC_SOUL | SYNC_MEMORY | SYNC_TOPIC);
+        self.sync_mask = 0;
     }
 
     pub(super) fn apply_loaded_sections(
@@ -132,17 +142,9 @@ impl SoulMemoryState {
             return;
         }
         let same_bot = self.loaded_bot_id.as_ref() == Some(bot_id);
-        let soul_dirty = same_bot
-            && (self.saving_soul_content.is_some()
-                || self
-                    .soul_input
-                    .as_ref()
-                    .is_some_and(|i| i.read(app).value().as_str() != self.soul_loaded.as_str()));
-        let memory_dirty = same_bot
-            && self
-                .memory_input
-                .as_ref()
-                .is_some_and(|i| i.read(app).value().as_str() != self.memory_loaded.as_str());
+        let soul_dirty =
+            same_bot && (self.saving_soul_content.is_some() || self.has_unsaved_soul_edits(app));
+        let memory_dirty = same_bot && self.has_unsaved_memory_edits(app);
         let editing_fact_active = same_bot && self.editing_fact.is_some();
         self.loaded_bot_id = Some(bot_id.clone());
         if !memory_dirty && !editing_fact_active {
@@ -205,19 +207,24 @@ impl SoulMemoryState {
     }
 
     pub(super) fn has_unsaved_soul_edits(&self, app: &App) -> bool {
-        self.soul_input
-            .as_ref()
-            .is_some_and(|i| i.read(app).value().as_str() != self.soul_loaded.as_str())
+        !self.sync_pending(SYNC_SOUL)
+            && self
+                .soul_input
+                .as_ref()
+                .is_some_and(|i| i.read(app).value().as_str() != self.soul_loaded.as_str())
     }
 
     pub(super) fn has_unsaved_memory_edits(&self, app: &App) -> bool {
-        self.memory_input
-            .as_ref()
-            .is_some_and(|i| i.read(app).value().as_str() != self.memory_loaded.as_str())
+        !self.sync_pending(SYNC_MEMORY)
+            && self
+                .memory_input
+                .as_ref()
+                .is_some_and(|i| i.read(app).value().as_str() != self.memory_loaded.as_str())
     }
 
     pub(super) fn has_unsaved_topic_edits(&self, app: &App) -> bool {
-        !self.topic_loading
+        !self.sync_pending(SYNC_TOPIC)
+            && !self.topic_loading
             && self.topic_loaded_name.is_some()
             && self
                 .topic_content_input
@@ -482,13 +489,16 @@ impl View {
         let Some(bot_id) = self.selected_bot_id.clone() else {
             return;
         };
+        if self.soul_memory.loaded_bot_id.as_ref() != Some(&bot_id)
+            || !self.soul_memory.has_unsaved_soul_edits(cx)
+        {
+            return;
+        }
         let Some(input) = &self.soul_memory.soul_input else {
             return;
         };
         let draft = input.read(cx).value().to_string();
-        if draft != self.soul_memory.soul_loaded {
-            let _ = self.try_save_soul(bot_id, draft, cx);
-        }
+        let _ = self.try_save_soul(bot_id, draft, cx);
     }
 
     pub fn save_memory(&mut self, bot_id: BotId, content: String, cx: &mut Context<Self>) {
@@ -598,6 +608,7 @@ impl View {
                     }
                     Ok((_, hist)) => {
                         this.soul_memory.memory_loaded = sent;
+                        this.soul_memory.request_sync(SYNC_MEMORY);
                         if clear_quick_add {
                             clear_input_on_window(
                                 &mut this.settings.memory_add_input,
