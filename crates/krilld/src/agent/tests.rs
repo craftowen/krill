@@ -795,6 +795,30 @@ fn opencode_account_uses_xdg_data_and_state_profile_directories() {
 }
 
 #[test]
+fn agy_keychain_account_recorded_with_host_dir_keeps_keychain_storage() {
+    let host = accounts::host_default_dir(&accounts::default_home(), ProviderKind::Antigravity);
+    let recorded = LaunchAccount {
+        id: "vault-account".into(),
+        env_key: "ANTIGRAVITY_CLI_HOME".into(),
+        dir: host.display().to_string(),
+    };
+    let mut login = Launch {
+        argv: Vec::new(),
+        env: Vec::new(),
+    };
+    let applied = apply_account_env(&mut login, &profile(&["agy"]), None, Some(&recorded));
+    assert_eq!(
+        applied.map(|a| (a.id, a.dir)),
+        Some(("vault-account".into(), String::new()))
+    );
+    assert!(
+        login.env.contains(&kv("KRILL_ACCOUNT_DIR", "")),
+        "{:?}",
+        login.env
+    );
+}
+
+#[test]
 fn agy_workspace_trust_is_written_inside_selected_profile() {
     let root = std::env::temp_dir().join(format!("owe706-agy-trust-{}", std::process::id()));
     std::fs::remove_dir_all(&root).ok();
