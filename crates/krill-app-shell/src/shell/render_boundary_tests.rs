@@ -1859,3 +1859,97 @@ fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut Tes
         });
     });
 }
+
+#[gpui::test]
+fn bot_panel_chat_rename_blur_clears_input_and_updates_right_panel_view(cx: &mut TestAppContext) {
+    use krill_proto::SessionId;
+    use krill_proto::bots::{BotConfig, BotId, BotRpcResponse, BotSessionKind, BotSessionSummary};
+
+    let (view, cx) = open(cx, state_path("render-boundary-bot-panel-rename-blur"));
+    cx.update(|window, _| window.activate_window());
+    let bot_id = BotId::new("krill-blur").unwrap();
+    let home_sid = SessionId(910);
+    let side_sid = SessionId(911);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(|_| Ok(BotRpcResponse::Ok));
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            let cfg = BotConfig::new(bot_id.clone(), "Krill", "claude", 1_700_000_000_000).unwrap();
+            let sessions = vec![
+                BotSessionSummary {
+                    session_id: home_sid,
+                    bot_id: bot_id.clone(),
+                    link_id: None,
+                    pid: 1,
+                    live: true,
+                    working: false,
+                    label: String::new(),
+                    created_at_ms: 1_700_000_000_000,
+                    kind: BotSessionKind::Home,
+                    last_error: None,
+                },
+                BotSessionSummary {
+                    session_id: side_sid,
+                    bot_id: bot_id.clone(),
+                    link_id: None,
+                    pid: 2,
+                    live: true,
+                    working: false,
+                    label: "Original Title".to_owned(),
+                    created_at_ms: 1_700_000_000_100,
+                    kind: BotSessionKind::Chat,
+                    last_error: None,
+                },
+            ];
+            let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &sessions)
+                .bots
+                .remove(0);
+            row.sessions = sessions;
+            s.apply_sidebar_state(0, vec![row], Vec::new(), cx);
+            let p0 = s.layout.focused().unwrap();
+            s.layout.set_session(p0, side_sid);
+            s.bot_ui.panel.tab = crate::shell::bot_panel::BotPanelTab::Chats;
+            s.panel_collapsed = false;
+            s.begin_rename_bot_chat(
+                &krill_app_core::hosts::HostId::Local,
+                bot_id.clone(),
+                side_sid,
+                "Original Title",
+                true,
+                window,
+                cx,
+            );
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("bot-panel-chat-rename-911").is_some(),
+        "right panel inline chat rename input must render before blur"
+    );
+    let right_before = cx.update(|_, cx| view.read(cx).right_panel_view.read(cx).renders);
+
+    // Move focus elsewhere without pressing Enter/Escape (triggers InputEvent::Blur in DrawPhase::Focus).
+    let other_focus = cx.update(|_, cx| cx.focus_handle());
+    cx.update(|window, cx| window.focus(&other_focus, cx));
+    cx.run_until_parked();
+
+    let (renaming_after, right_after) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.bot_ui.renaming_chat.is_some(),
+            s.right_panel_view.read(cx).renders,
+        )
+    });
+    assert!(!renaming_after, "renaming_chat must clear on blur");
+    assert!(
+        right_after > right_before,
+        "RightPanelView must re-render after DrawPhase::Focus blur cancels bot chat rename"
+    );
+    assert!(
+        cx.debug_bounds("bot-panel-chat-rename-911").is_none(),
+        "stale bot-panel-chat-rename input must not remain in RightPanelView after blur"
+    );
+}

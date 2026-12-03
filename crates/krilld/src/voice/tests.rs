@@ -935,7 +935,7 @@ fn bridge_streaming_start_feed_finish_and_cancel_roundtrip() {
     assert_eq!(res.text, "스트리밍 테스트.");
     assert_eq!(res.asr_ms, 62);
 
-    svc.stream_cancel("s-mock-1");
+    svc.stream_cancel("s-mock-1").unwrap();
     for _ in 0..40 {
         if mock
             .requests
@@ -955,5 +955,86 @@ fn bridge_streaming_start_feed_finish_and_cancel_roundtrip() {
             .iter()
             .any(|r| r.path == "/local/stream/cancel")
     );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stream_id_and_bridge_token_reject_crlf_header_injection() {
+    let dir = temp_dir("stream-crlf-injection");
+    let bridge_path = dir.join("bridge.json");
+    let mock = MockPipito::start("valid-tok", |_| (200, r#"{"ok":true}"#.to_owned()));
+    mock.write_bridge_file(&bridge_path);
+
+    let svc = VoiceService::with_bridge_override(Some(&dir), Some(bridge_path.clone()));
+    let too_long = "a".repeat(129);
+    let bad_ids = [
+        "",
+        "s1\r\nOrigin: evil",
+        "s1\nInjected: 1",
+        "s1\rInjected: 1",
+        "s1 with space",
+        "s1/slash",
+        too_long.as_str(),
+    ];
+    for bad in bad_ids {
+        assert_eq!(
+            svc.stream_feed(bad, &[1, 2]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "stream_feed must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.stream_finish(bad, &[3, 4]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "stream_finish must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.stream_cancel(bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "stream_cancel must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.bridge.stream_feed(bad, &[1, 2]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "bridge.stream_feed must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.bridge.stream_finish(bad, &[3, 4]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "bridge.stream_finish must reject invalid stream_id: {bad:?}"
+        );
+        assert_eq!(
+            svc.bridge.stream_cancel(bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "bridge.stream_cancel must reject invalid stream_id: {bad:?}"
+        );
+    }
+
+    // Give any hypothetical background thread a brief moment and confirm ZERO requests reached Pipito.
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        mock.requests.lock().unwrap().is_empty(),
+        "invalid stream_ids must never send HTTP requests to Pipito"
+    );
+
+    // Bridge token containing CR/LF or control chars in bridge.json must be rejected cleanly.
+    fs::write(
+        &bridge_path,
+        serde_json::json!({
+            "version": 1,
+            "pid": 1,
+            "port": mock.port,
+            "token": "tok\r\nOrigin: https://evil.example",
+            "started_at_ms": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = svc.stream_feed("safe_id-1.0", &[1, 2]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        mock.requests.lock().unwrap().is_empty(),
+        "malformed bridge.token must never send HTTP requests to Pipito"
+    );
+
     fs::remove_dir_all(&dir).ok();
 }

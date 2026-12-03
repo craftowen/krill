@@ -1191,6 +1191,7 @@ fn hidden_restore_remote_id_collision_does_not_self_retry(cx: &mut TestAppContex
         s.layout.set_session(remote, old);
         s.layout.new_tab();
         let local = s.layout.active_tab().focused;
+        s.layout.set_host(local, HostId::Local);
         s.layout.set_session(local, old);
         s.layout.activate(0);
         s.paths = Some(Paths {
@@ -1221,6 +1222,7 @@ fn hidden_restore_ignores_visible_remote_id_collision(cx: &mut TestAppContext) {
         s.layout.set_session(remote, old);
         s.layout.new_tab();
         let local = s.layout.active_tab().focused;
+        s.layout.set_host(local, HostId::Local);
         s.layout.set_session(local, old);
         s.layout.activate(0);
         s.paths = Some(Paths {
@@ -1315,6 +1317,7 @@ fn visible_remote_pane_attaches_while_same_id_local_restores(cx: &mut TestAppCon
         s.host_targets.insert(host, target);
         s.layout.new_tab();
         let local = s.layout.active_tab().focused;
+        s.layout.set_host(local, HostId::Local);
         s.layout.set_session(local, old);
         s.layout.activate(0);
         s.paths = Some(Paths {

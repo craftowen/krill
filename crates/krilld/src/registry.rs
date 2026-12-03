@@ -5441,6 +5441,12 @@ impl Registry {
         let tap = self
             .session_tap(id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "bot session not live"))?;
+        if self.is_agent_exited(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "bot agent exited",
+            ));
+        }
         if !submit {
             return Self::deliver_input_to_tap(&tap, bytes, false);
         }
