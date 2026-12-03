@@ -261,6 +261,8 @@ pub enum Request {
     Bot(crate::bots::BotRpcRequest),
     /// 로컬 Pipito 음성 받아쓰기·설정·자동학습 RPC.
     Voice(crate::voice::VoiceRequest),
+    /// Fire an incoming automation event (GitHub, Google, Connector, Webhook) against active schedules.
+    FireAutomationEvent(crate::schedule::FireEventRequest),
 }
 
 /// A dialog owns one token; cancellation also applies if it arrives before preparation.
@@ -1318,6 +1320,8 @@ pub enum Reply {
     Bot(crate::bots::BotRpcResponse),
     /// [`Request::Voice`]의 응답.
     Voice(crate::voice::VoiceReply),
+    /// [`Request::FireAutomationEvent`]의 응답.
+    AutomationEventFired(crate::schedule::FireEventResponse),
 }
 
 fn worktree_refs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {

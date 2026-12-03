@@ -669,6 +669,7 @@ impl SettingsView {
             precheck,
             workspace_mode,
             enabled,
+            ..Schedule::default()
         };
         if let Err(error) = entry.validate() {
             fail(modal, &mut self.schedule_error, error.to_string(), cx);

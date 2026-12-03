@@ -278,6 +278,24 @@ fn main() -> ExitCode {
     }
     krilld::monitor::start(Arc::clone(&registry), done.clone()).ok();
     krilld::login_guard::start(&registry);
+    let _webhook_server = std::env::var("KRILL_WEBHOOK_PORT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .and_then(|port| {
+            match krilld::registry::schedule::LoopbackWebhookServer::start(
+                Arc::clone(&registry),
+                port,
+            ) {
+                Ok(server) => {
+                    tracing::info!(addr = %server.addr(), "loopback webhook server started");
+                    Some(server)
+                }
+                Err(error) => {
+                    tracing::warn!(kind = ?error.kind(), "loopback webhook server failed to start");
+                    None
+                }
+            }
+        });
     if linked {
         let r = Arc::clone(&registry);
         thread::Builder::new()

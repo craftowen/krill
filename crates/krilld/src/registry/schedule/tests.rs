@@ -1088,3 +1088,316 @@ fn poll_schedules_releases_registry_state_lock_before_capturing_closed_session()
             .is_some_and(|out| out.contains("finished output"))
     );
 }
+
+#[test]
+fn once_wait_fires_at_deadline_and_auto_cleans_after_completion() {
+    use krill_proto::schedule::{EVENT_ONLY_SCHEDULE, Schedule, ScheduleOnce};
+
+    let dir = Temp::new("once-deadline");
+    let created_ms = 60_000 * 100; // minute 100
+    let due_ms = 60_000 * 105; // minute 105
+    Schedules {
+        schedule: vec![Schedule {
+            id: "wait-deadline".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: "/tmp".into(),
+            command: vec!["/bin/echo".into()],
+            prompt: "check deadline".into(),
+            created_at_ms: Some(created_ms),
+            once: Some(ScheduleOnce {
+                by_ms: Some(due_ms),
+            }),
+            ..Default::default()
+        }],
+    }
+    .save(&dir.0)
+    .unwrap();
+
+    let registry = Registry::new(None, Some(&dir.0));
+    // Before deadline: does not fire and stays in schedules.toml.
+    registry
+        .poll_schedules(UNIX_EPOCH + Duration::from_mins(104))
+        .unwrap();
+    assert!(
+        krill_proto::schedule::load_coalesced_runs(&dir.0)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(Schedules::load(&dir.0).unwrap().schedule.len(), 1);
+
+    // At deadline: fires once (no holder -> failed, which is a final non-skipped phase -> auto-removed).
+    registry
+        .poll_schedules(UNIX_EPOCH + Duration::from_mins(105))
+        .unwrap();
+    let runs = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].trigger.as_deref(), Some("scheduled"));
+    assert_eq!(runs[0].phase, "failed");
+    assert!(
+        Schedules::load(&dir.0).unwrap().schedule.is_empty(),
+        "completed once automation must be auto-removed from schedules.toml"
+    );
+}
+
+#[test]
+fn once_wait_skip_does_not_claim_and_event_fires_once_then_cleans() {
+    use krill_proto::schedule::{
+        AutomationEventTrigger, AutomationIncomingEvent, EVENT_ONLY_SCHEDULE, Schedule,
+        ScheduleOnce,
+    };
+
+    let dir = Temp::new("once-skip-then-event");
+    let created_ms = 60_000 * 200;
+    Schedules {
+        schedule: vec![Schedule {
+            id: "wait-merge".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: "/tmp".into(),
+            command: vec!["/bin/echo".into()],
+            prompt: "deploy merged PR".into(),
+            precheck: Some("exit 1".into()),
+            created_at_ms: Some(created_ms),
+            once: Some(ScheduleOnce { by_ms: None }),
+            triggers: vec![AutomationEventTrigger::Github {
+                event: "pr_merged".into(),
+                repo: Some("craftowen/krill".into()),
+                branch: Some("dev".into()),
+                from: None,
+            }],
+            ..Default::default()
+        }],
+    }
+    .save(&dir.0)
+    .unwrap();
+
+    let registry = Registry::new(None, Some(&dir.0));
+    // Event-only / once schedule must not error during poll_schedules before expiry.
+    registry
+        .poll_schedules(UNIX_EPOCH + Duration::from_mins(201))
+        .unwrap();
+    assert_eq!(Schedules::load(&dir.0).unwrap().schedule.len(), 1);
+
+    // 1. First matching event is skipped by precheck -> must NOT claim or remove the once wait.
+    let ev1 = AutomationIncomingEvent {
+        key: Some("gh-deliv-1".into()),
+        source: "github".into(),
+        event: "pr_merged".into(),
+        occurred_at_ms: 60_000 * 202,
+        repo: Some("craftowen/krill".into()),
+        branch: Some("dev".into()),
+        actor: Some("owen".into()),
+        payload_json: Some(r#"{"pr":42}"#.into()),
+        ..Default::default()
+    };
+    let resp1 = registry.fire_event(&ev1).unwrap();
+    assert_eq!(resp1.matched_ids, vec!["wait-merge"]);
+    assert!(resp1.triggered_ids.is_empty());
+    assert_eq!(resp1.skipped_ids, vec!["wait-merge"]);
+    assert_eq!(
+        Schedules::load(&dir.0).unwrap().schedule.len(),
+        1,
+        "skipped precheck must not burn or remove a once wait"
+    );
+
+    // 2. Duplicate delivery key is ignored.
+    let dup = registry.fire_event(&ev1).unwrap();
+    assert_eq!(dup.skipped_ids, vec!["wait-merge"]);
+    assert!(dup.triggered_ids.is_empty());
+
+    // 3. Clear failing precheck and deliver a fresh event -> claims, runs, and auto-removes.
+    let mut updated = Schedules::load(&dir.0).unwrap();
+    updated.schedule[0].precheck = None;
+    updated.save(&dir.0).unwrap();
+
+    let ev2 = AutomationIncomingEvent {
+        key: Some("gh-deliv-2".into()),
+        occurred_at_ms: 60_000 * 203,
+        ..ev1
+    };
+    let resp2 = registry.fire_event(&ev2).unwrap();
+    assert_eq!(resp2.matched_ids, vec!["wait-merge"]);
+    assert_eq!(resp2.triggered_ids, vec!["wait-merge"]);
+    assert!(Schedules::load(&dir.0).unwrap().schedule.is_empty());
+
+    let runs = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].trigger.as_deref(), Some("event"));
+    assert_eq!(runs[0].event_key.as_deref(), Some("gh-deliv-2"));
+    assert!(
+        runs[0]
+            .event_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("github:pr_merged"))
+    );
+}
+
+#[test]
+fn event_prompt_folding_escapes_fences_strips_nuls_and_bounds_length() {
+    use krill_proto::schedule::{AutomationIncomingEvent, MAX_AUTOMATION_EVENT_TEXT_LENGTH};
+
+    let huge_payload = format!("prefix ```breakout\0 {}", "A".repeat(10_000));
+    let ev = AutomationIncomingEvent {
+        source: "webhook".into(),
+        event: "call".into(),
+        hook_id: Some("wh_test".into()),
+        payload_json: Some(huge_payload),
+        ..Default::default()
+    };
+    let folded = format_event_prompt("Investigate alert", &ev);
+    assert!(folded.starts_with("Investigate alert\n\n[Incoming Automation Event]\n"));
+    assert!(!folded.contains('\0'));
+    assert!(!folded.contains("```breakout"));
+    assert!(folded.contains("` ` `breakout"));
+    let event_part = folded.strip_prefix("Investigate alert\n\n").unwrap();
+    assert!(event_part.len() <= MAX_AUTOMATION_EVENT_TEXT_LENGTH);
+}
+
+#[test]
+fn webhook_auth_constant_time_hmac_bearer_and_loopback_http_server() {
+    use krill_proto::schedule::{
+        AutomationEventTrigger, EVENT_ONLY_SCHEDULE, Schedule, hash_webhook_secret,
+    };
+    use std::sync::Arc;
+
+    let dir = Temp::new("webhook-http");
+    let secret = "whsec_super_secret_key_999";
+    let secret_hash = hash_webhook_secret(secret);
+
+    // 1. Unit checks for constant-time HMAC + Bearer verification.
+    let body = br#"{"action":"deploy","env":"prod"}"#;
+    let valid_sig = compute_hmac_sha256_header(secret, body);
+    assert!(verify_webhook_auth(None, None, body, None, None));
+    assert!(!verify_webhook_auth(
+        Some(&secret_hash),
+        Some(secret),
+        body,
+        None,
+        None
+    ));
+    assert!(verify_webhook_auth(
+        Some(&secret_hash),
+        Some(secret),
+        body,
+        Some(&valid_sig),
+        None
+    ));
+    assert!(!verify_webhook_auth(
+        Some(&secret_hash),
+        Some(secret),
+        br#"{"action":"tampered"}"#,
+        Some(&valid_sig),
+        None
+    ));
+    assert!(verify_webhook_auth(
+        Some(&secret_hash),
+        None,
+        body,
+        None,
+        Some(secret)
+    ));
+    assert!(!verify_webhook_auth(
+        Some(&secret_hash),
+        None,
+        body,
+        None,
+        Some("wrong-token")
+    ));
+
+    // 2. Store secret with 0o600 permissions and verify Debug redaction.
+    let mut secrets = WebhookSecrets::default();
+    secrets.insert("deploy_hook".into(), secret.into());
+    assert!(!format!("{secrets:?}").contains(secret));
+    secrets.save(&dir.0).unwrap();
+    assert_eq!(
+        fs::metadata(dir.0.join(WEBHOOK_SECRETS_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    Schedules {
+        schedule: vec![Schedule {
+            id: "wh-job".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: "/tmp".into(),
+            command: vec!["/bin/echo".into()],
+            prompt: "handle webhook".into(),
+            triggers: vec![AutomationEventTrigger::Webhook {
+                hook_id: "deploy_hook".into(),
+                secret_hash: Some(secret_hash),
+                filter: None,
+            }],
+            ..Default::default()
+        }],
+    }
+    .save(&dir.0)
+    .unwrap();
+
+    // 3. Real loopback HTTP server end-to-end checks.
+    let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+    let server = LoopbackWebhookServer::start(Arc::clone(&registry), 0).unwrap();
+    let addr = server.addr();
+    assert!(addr.ip().is_loopback());
+
+    let send_http = |raw: &str| -> String {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // Missing auth -> 401.
+    let unauth = send_http(&format!(
+        "POST /webhooks/deploy_hook HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    ));
+    assert!(unauth.starts_with("HTTP/1.1 401"), "{unauth}");
+
+    // Wrong signature -> 401.
+    let bad_sig = send_http(&format!(
+        "POST /webhooks/deploy_hook HTTP/1.1\r\nHost: localhost\r\nX-Hub-Signature-256: sha256={}\r\nContent-Length: {}\r\n\r\n{}",
+        "0".repeat(64),
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    ));
+    assert!(bad_sig.starts_with("HTTP/1.1 401"), "{bad_sig}");
+
+    // Valid HMAC-SHA256 -> 200 OK & triggered.
+    let ok_hmac = send_http(&format!(
+        "POST /webhooks/deploy_hook HTTP/1.1\r\nHost: localhost\r\nX-Hub-Signature-256: {valid_sig}\r\nX-Krill-Delivery: wh-call-1\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    ));
+    assert!(ok_hmac.starts_with("HTTP/1.1 200"), "{ok_hmac}");
+    assert!(
+        ok_hmac.contains("\"triggered_ids\":[\"wh-job\"]"),
+        "{ok_hmac}"
+    );
+
+    // Valid Bearer token -> 200 OK & triggered.
+    let ok_bearer = send_http(&format!(
+        "POST /webhooks/deploy_hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nX-Krill-Delivery: wh-call-2\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    ));
+    assert!(ok_bearer.starts_with("HTTP/1.1 200"), "{ok_bearer}");
+    assert!(
+        ok_bearer.contains("\"triggered_ids\":[\"wh-job\"]"),
+        "{ok_bearer}"
+    );
+
+    // Unknown hook -> 404; GET -> 405.
+    let not_found = send_http(
+        "POST /webhooks/unknown_hook HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(not_found.starts_with("HTTP/1.1 404"), "{not_found}");
+    let method_err = send_http("GET /webhooks/deploy_hook HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(method_err.starts_with("HTTP/1.1 405"), "{method_err}");
+}

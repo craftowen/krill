@@ -11,6 +11,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+mod triggers;
+pub use triggers::*;
+
 pub const FILE: &str = "schedules.toml";
 pub const RUNS: &str = "schedule-runs.jsonl";
 pub const PREVIOUS_RUNS: &str = "schedule-runs.jsonl.1";
@@ -78,6 +81,7 @@ pub struct Schedule {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default)]
     pub cron: String,
     pub cwd: String,
     /// Executable and fixed arguments. The prompt is appended as one literal argument when non-empty.
@@ -102,9 +106,18 @@ pub struct Schedule {
     /// Workspace execution mode (`reuse` existing `cwd` vs `isolate` in a newly created worktree).
     #[serde(default, skip_serializing_if = "WorkspaceMode::is_reuse")]
     pub workspace_mode: WorkspaceMode,
-    /// Whether automatic cron triggers are active for this schedule (default `true`).
+    /// Whether automatic cron/event triggers are active for this schedule (default `true`).
     #[serde(default = "default_enabled", skip_serializing_if = "is_enabled")]
     pub enabled: bool,
+    /// Creation timestamp in Unix milliseconds (used for `once` default expiry / deadline bounds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<u64>,
+    /// One-shot wait configuration: runs at most once on first matching event or at deadline, then auto-cleans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once: Option<ScheduleOnce>,
+    /// Event triggers (GitHub, Google, Connector, Webhook) that can start this automation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<AutomationEventTrigger>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +145,12 @@ pub struct ScheduleRun {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timed_out: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_summary: Option<String>,
 }
 
 #[expect(
@@ -160,6 +179,9 @@ impl Default for Schedule {
             reuse_session: false,
             missed_run_grace_minutes: None,
             enabled: true,
+            created_at_ms: None,
+            once: None,
+            triggers: Vec::new(),
         }
     }
 }
@@ -215,7 +237,18 @@ impl Schedule {
         {
             return Err(invalid("invalid schedule ID"));
         }
-        Cron::parse(&self.cron)?;
+        if self.once.is_some() {
+            validate_once(self)?;
+        } else if has_automation_schedule(self) {
+            Cron::parse(&self.cron)?;
+        } else if self.triggers.is_empty() {
+            return Err(invalid(
+                "schedule requires a cron expression, event triggers, or once configuration",
+            ));
+        }
+        if !self.triggers.is_empty() {
+            validate_event_triggers(&self.triggers, self.once.as_ref())?;
+        }
         if !Path::new(&self.cwd).is_absolute()
             || self.cwd.contains('\0')
             || self.command.is_empty()
@@ -494,6 +527,15 @@ pub fn coalesce_runs(raw: &[ScheduleRun]) -> Vec<ScheduleRun> {
             }
             if r.timed_out.is_some() {
                 existing.timed_out = r.timed_out;
+            }
+            if r.event_key.is_some() {
+                existing.event_key = r.event_key;
+            }
+            if !r.event_keys.is_empty() {
+                existing.event_keys = r.event_keys;
+            }
+            if r.event_summary.is_some() {
+                existing.event_summary = r.event_summary;
             }
         } else {
             entries.push(r);

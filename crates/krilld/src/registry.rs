@@ -55,7 +55,7 @@ mod hook_identity;
 mod orch_cache;
 pub(crate) mod persistence;
 pub(crate) mod prompt_delivery;
-mod schedule;
+pub mod schedule;
 mod session_ids;
 mod sidebar;
 #[cfg(all(test, unix))]
@@ -1671,6 +1671,16 @@ impl Registry {
                     Ok(Reply::Voice(reply))
                 } else {
                     peer.deny("voice", &self.audit);
+                    Err(Failure::Denied)
+                }
+            }
+            Request::FireAutomationEvent(req) => {
+                if peer.scope.full() {
+                    self.fire_event_request(&req)
+                        .map(Reply::AutomationEventFired)
+                        .map_err(|e| os(&e))
+                } else {
+                    peer.deny("automation-event", &self.audit);
                     Err(Failure::Denied)
                 }
             }
