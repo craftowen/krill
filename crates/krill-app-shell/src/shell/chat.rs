@@ -8542,6 +8542,11 @@ impl Shell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // Never send `/clear` into a bare fallback shell after the agent exited, or while the
+        // bot is paused / still starting (slash-menu `/clear` bypasses `submit_chat_prompt`).
+        if self.chat_submit_blocked_reason(key, cx).is_some() {
+            return;
+        }
         let session = key.1;
         let agent = self.chat_agent_id(key, cx);
         let clear_cmd = catalog::provider_clear_command(&agent).to_owned();
