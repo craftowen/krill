@@ -717,9 +717,11 @@ fn delayed_dial_tunnel_failure_after_ipc_drop_cannot_kill_replacement_tunnel() {
     let epoch1 = target_b.transport_epoch();
     let pid1 = manager.tunnel_pid("studio").unwrap();
 
-    // Another caller observes an IPC timeout on Tunnel #1 and drops it without calling reconnect_now.
+    // Another caller observes repeated IPC timeouts on Tunnel #1 and drops it without calling reconnect_now.
     let timed_out = io::Error::new(io::ErrorKind::TimedOut, "tunnel 1 wedged");
-    target_b.record_outcome_for_epoch(epoch1, false, Some(&timed_out));
+    for _ in 0..TIMEOUTS_BEFORE_TUNNEL_DROP {
+        target_b.record_outcome_for_epoch(epoch1, false, Some(&timed_out));
+    }
     assert_eq!(manager.tunnel_pid("studio"), None);
     assert_eq!(manager.status("studio"), HostStatus::Disconnected);
     assert!(target_b.transport_epoch() > epoch1);

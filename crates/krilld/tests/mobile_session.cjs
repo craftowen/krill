@@ -55,6 +55,9 @@ class Element extends EventTarget {
   setAttribute(k, v) {
     this.attrs[k] = v;
   }
+  removeAttribute(k) {
+    delete this.attrs[k];
+  }
   getAttribute(k) {
     return this.attrs[k];
   }
@@ -1748,6 +1751,79 @@ async function testSplitChatTabSwitchVisibility() {
     "PASS split primary tab switch calls syncViewMode and mounts visible .chat-view + .chat-composer",
   );
 }
+function testSessionUiUxFixes() {
+  // ST-1: park() and syncViewMode() call setVisible(false) BEFORE hiding/detaching mount so scroll anchor can measure rects.
+  const order = [];
+  const f = fixture(
+    [
+      { id: 7, state: "Working", title: "A".repeat(90) },
+      { id: 8, state: "Working", title: "Second" },
+    ],
+    undefined,
+    false,
+    undefined,
+    { chat: true },
+  );
+  f.ctx.setRoute = () => {};
+  const m0 = f.mounts[0];
+  m0.setVisible = (v) => {
+    order.push({ v, hidden: m0.root.hidden, parent: !!m0.root.parentElement });
+    return Promise.resolve();
+  };
+  m0.options.onStatus({ phase: "ready", message: "80 × 24" });
+  const modeBtn = f.buttons.find((b) => b.className.includes("mode-toggle"));
+  modeBtn.action();
+  assert.deepEqual(order.at(-1), { v: false, hidden: false, parent: true }, "ST-1: syncViewMode(chat) calls setVisible(false) while mount is still visible");
+  modeBtn.action();
+  assert.deepEqual(order.at(-1), { v: true, hidden: false, parent: true }, "ST-1: syncViewMode(term) unhides mount before setVisible(true)");
+  const tabsNow = () => f.buttons.filter((b) => b.className === "session-tab");
+  tabsNow()[1].action();
+  assert.deepEqual(order.at(-1), { v: false, hidden: false, parent: true }, "ST-1: park() calls setVisible(false) before hiding/detaching mount");
+
+  // ST-6: summary exposes button semantics when disconnected and clears them when connected.
+  const summary = f.root.descendants().find((n) => n.className === "session-summary");
+  assert.equal(summary.dataset.reconnectable, "true");
+  assert.equal(summary.attrs.role, "button");
+  assert.equal(summary.attrs.tabindex, "0");
+  f.mounts.at(-1).options.onStatus({ phase: "ready", message: "80 × 24" });
+  assert.equal(summary.dataset.reconnectable, undefined);
+  assert.equal(summary.attrs.role, undefined);
+
+  // #11 #13 + ST-3: actions() clamps overly long headings; screenText() sets autofocus=false, uses handle fallback, scrolls to bottom.
+  const moreBtn = f.buttons.find((b) => b.textContent === "Terminal actions");
+  tabsNow()[0].action();
+  moreBtn.action();
+  const actSheet = f.sheets.at(-1);
+  assert(actSheet.title.length <= 64 && actSheet.title.endsWith("…"), "long actions heading is clamped");
+  f.sandbox.KrillMobile.activeTerminal = null;
+  m0.text = () => "line1\nline2";
+  actSheet.find((e) => e.label === "Select text").action();
+  const textBody = new Element("div");
+  f.sheets.at(-1).render(textBody);
+  const area = textBody.descendants().find((n) => n.className === "screen-text");
+  assert.equal(area.dataset.autofocus, "false", "ST-3: screen-text disables sheet autofocus");
+  assert.equal(area.value, "line1\nline2", "ST-3: screen-text falls back to handle.text()");
+
+  // ST-7: showTabsSheet sets non-empty aria-label on tab-sheet-main.
+  f.buttons.find((b) => b.className.includes("tab-count-btn")).action();
+  const tabsBody = new Element("div");
+  f.sheets.at(-1).render(tabsBody);
+  const mainBtns = tabsBody.descendants().filter((n) => n.className === "tab-sheet-main");
+  assert(mainBtns.length === 2 && mainBtns.every((b) => b.attrs["aria-label"]?.includes("·")), "ST-7: tab-sheet-main rows have descriptive aria-label");
+
+  // ST-8: Create Tab button appears dynamically when capabilities.session_create arrives after mount.
+  assert(!f.buttons.some((b) => b.className === "tab-add"));
+  f.state.snapshot = { capabilities: { session_create: true } };
+  f.view.update();
+  assert(f.buttons.some((b) => b.className === "tab-add" && !b.hidden), "ST-8: tab-add appears when session_create becomes available");
+
+  // ST-5: draw() early exit on session end cleans up wide listener (no leak).
+  f.state.sessions.get(7).exited = true;
+  f.view.update();
+  assert.equal(getEventListeners(f.wide, "change").length, 0, "ST-5: draw() teardown removes wide media listener");
+  f.view.cleanup();
+  console.log("PASS ST-1..ST-8 session UI/UX regressions: visibility-before-hide, heading clamp, screen-text autofocus/fallback, summary ARIA, dynamic tab-add, teardown cleanup");
+}
 function testTabSwitchKeepsScreen() {
   const f = fixture([
     { id: 7, state: "Working", branch: null },
@@ -1906,6 +1982,7 @@ async function main() {
   testImeDefersSnapshotUpdates();
   testSessionBackSkipsSessionHistory();
   testTabSwitchKeepsScreen();
+  testSessionUiUxFixes();
   {
     const f = fixture([
       { id: 7, state: "Working" },

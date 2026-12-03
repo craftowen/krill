@@ -265,14 +265,35 @@ fn return_pooled_conn(target: &HostTarget, stream: UnixStream, epoch: u64) {
     });
 }
 
+fn unwrap_capabilities(mut req: &BotRpcRequest) -> &BotRpcRequest {
+    while let BotRpcRequest::WithCapabilities { request, .. } = req {
+        req = request;
+    }
+    req
+}
+
+/// Returns `true` for side-effect-free read RPCs that can safely retry once on a fresh control
+/// connection after a transient pooled-stream error and use the fast read timeout.
+///
+/// Kept separate from [`BotRpcRequest::is_read_only`], which is the `Role::Observer` RBAC
+/// allowlist and intentionally excludes `ListAccessRequests` because replies carry pairing tokens.
+fn is_idempotent_read(req: &BotRpcRequest) -> bool {
+    req.is_read_only()
+        || matches!(
+            unwrap_capabilities(req),
+            BotRpcRequest::ListAccessRequests { .. }
+        )
+}
+
 fn read_timeout_for(req: &BotRpcRequest) -> Duration {
-    if matches!(req, BotRpcRequest::SendBotChatPrompt { .. }) {
+    let inner = unwrap_capabilities(req);
+    if matches!(inner, BotRpcRequest::SendBotChatPrompt { .. }) {
         return BOT_RPC_PROMPT_TIMEOUT;
     }
-    if !req.is_read_only() {
+    if !is_idempotent_read(inner) {
         return BOT_RPC_READ_TIMEOUT;
     }
-    match req {
+    match inner {
         BotRpcRequest::ListAgentModels { .. }
         | BotRpcRequest::ImportExternalBots { .. }
         | BotRpcRequest::McpOAuthStatus { .. }
@@ -459,7 +480,7 @@ fn call_daemon_bot_batch_raw(
         .map(read_timeout_for)
         .max()
         .unwrap_or(BOT_RPC_FAST_READ_TIMEOUT);
-    let all_read_only = reqs.iter().all(BotRpcRequest::is_read_only);
+    let all_idempotent_read = reqs.iter().all(is_idempotent_read);
 
     let (mut stream, mut epoch, mut from_pool) = if let Some(pooled) = checkout_pooled_conn(target)
     {
@@ -472,7 +493,7 @@ fn call_daemon_bot_batch_raw(
     let mut result = exchange_batch_on_stream(&mut stream, reqs, read_timeout);
     if let Err(ref err) = result
         && from_pool
-        && all_read_only
+        && all_idempotent_read
         && is_transient_stream_error(err)
         && target.is_current()
     {
@@ -1606,6 +1627,89 @@ mod tests {
 
         let eof = map_socket_io_error(io::Error::from(io::ErrorKind::UnexpectedEof));
         assert_eq!(eof.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn list_access_requests_is_idempotent_read_without_widening_observer_rbac() {
+        let list_access = BotRpcRequest::ListAccessRequests { bot_id: None };
+        assert!(
+            !list_access.is_read_only(),
+            "Observer RBAC allowlist must continue excluding ListAccessRequests"
+        );
+        assert!(is_idempotent_read(&list_access));
+        assert_eq!(read_timeout_for(&list_access), BOT_RPC_FAST_READ_TIMEOUT);
+
+        let wrapped_access = BotRpcRequest::WithCapabilities {
+            capabilities: vec!["items.waiting".into()],
+            request: Box::new(list_access),
+        };
+        assert!(is_idempotent_read(&wrapped_access));
+        assert_eq!(read_timeout_for(&wrapped_access), BOT_RPC_FAST_READ_TIMEOUT);
+
+        let wrapped_prompt = BotRpcRequest::WithCapabilities {
+            capabilities: vec!["items.waiting".into()],
+            request: Box::new(BotRpcRequest::SendBotChatPrompt {
+                bot_id: BotId::new("bot-1").unwrap(),
+                session_id: SessionId(1),
+                prompt: "hi".into(),
+            }),
+        };
+        assert!(!is_idempotent_read(&wrapped_prompt));
+        assert_eq!(read_timeout_for(&wrapped_prompt), BOT_RPC_PROMPT_TIMEOUT);
+    }
+
+    #[test]
+    fn sidebar_fetch_retries_once_when_pooled_connection_closes_with_eof() {
+        let bot = BotConfig::new(BotId::new("bot-stale").unwrap(), "Stale", "claude", 1_000)
+            .expect("valid bot");
+        let bots_for_reply = vec![bot.clone()];
+        let list_bots_calls = Arc::new(AtomicUsize::new(0));
+        let list_bots_calls_bg = Arc::clone(&list_bots_calls);
+        let daemon = MockBotDaemon::start(
+            FEAT_CONTROL | FEAT_BOTS,
+            "0.4.11+test",
+            Arc::new(move |_, req| match req {
+                BotRpcRequest::ListBots => {
+                    let call = list_bots_calls_bg.fetch_add(1, Ordering::AcqRel);
+                    // Second poll hits the pooled stream; drop the server end to simulate a
+                    // stale remote tunnel/socket EOF before returning a reply.
+                    if call == 1 {
+                        return None;
+                    }
+                    Some(Reply::Bot(BotRpcResponse::Bots(bots_for_reply.clone())))
+                }
+                BotRpcRequest::ListItems { .. } => {
+                    Some(Reply::Bot(BotRpcResponse::Items(Vec::new())))
+                }
+                BotRpcRequest::ListAccessRequests { .. } => {
+                    Some(Reply::Bot(BotRpcResponse::AccessRequests(Vec::new())))
+                }
+                BotRpcRequest::ListBotSessions { .. } => {
+                    Some(Reply::Bot(BotRpcResponse::BotSessions(Vec::new())))
+                }
+                BotRpcRequest::ListGroupSummaries => {
+                    Some(Reply::Bot(BotRpcResponse::GroupSummaries(Vec::new())))
+                }
+                _ => Some(Reply::Bot(BotRpcResponse::Ok)),
+            }),
+        );
+        let host = HostId::Remote("stale-pool-host".into());
+        let target = daemon.target("stale-pool-host");
+
+        let first = fetch_sidebar_state_for_target(&host, &target, &HashMap::new())
+            .expect("initial sidebar fetch populates pool");
+        assert_eq!(first.snapshot.bots.len(), 1);
+        assert_eq!(daemon.accepted.load(Ordering::Acquire), 1);
+
+        let second = fetch_sidebar_state_for_target(&host, &target, &HashMap::new())
+            .expect("stale pooled EOF on sidebar batch must transparently reconnect and succeed");
+        assert_eq!(second.snapshot.bots.len(), 1);
+        assert_eq!(
+            daemon.accepted.load(Ordering::Acquire),
+            2,
+            "transparent retry must open exactly one replacement connection"
+        );
+        invalidate_host_connections(&host);
     }
 
     #[test]

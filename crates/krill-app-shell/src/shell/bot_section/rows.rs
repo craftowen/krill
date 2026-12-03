@@ -1870,12 +1870,15 @@ pub(super) fn avatar_badge(
 }
 
 /// Orca `botRowLineText`: the line's place and words.
-fn line_words(line: &RowLine) -> (Option<String>, String) {
+pub(super) fn line_words(line: &RowLine) -> (Option<String>, String) {
     match line {
         RowLine::Paused => (None, text::PAUSED_BADGE.get().to_owned()),
         RowLine::Replying(Some(place)) => (None, text::SB_REPLYING_IN.format(&[("place", place)])),
         RowLine::Replying(None) => (None, text::SB_REPLYING.get().to_owned()),
-        RowLine::Activity { place, text, .. } => (place.clone(), text.clone()),
+        RowLine::Activity { place, text, .. } => {
+            let place = place.clone().filter(|p| p.trim() != text.trim());
+            (place, text.clone())
+        }
         RowLine::NeedYouElsewhere(n) => (
             None,
             if *n == 1 {

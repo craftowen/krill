@@ -296,7 +296,7 @@
         },
         { signal: ctx.signal },
       );
-      search.focus?.();
+      search.focus?.({ preventScroll: true });
       const identity = () => {
         const target = ctx.state.sessions.get(selected);
         if (
@@ -587,14 +587,28 @@
             "ghost danger",
           ),
         );
+      const clearValidity = () => {
+        name.setCustomValidity?.("");
+        text.setCustomValidity?.("");
+      };
+      name.addEventListener("input", clearValidity, { signal: ctx.signal });
+      text.addEventListener("input", clearValidity, { signal: ctx.signal });
       async function submit() {
-        if (!current() || busy || !name.value.trim() || !quickText(text.value))
+        if (!current() || busy) return;
+        const n = name.value.trim(),
+          v = quickText(text.value);
+        name.setCustomValidity?.(n || !name.value ? "" : t("Name"));
+        text.setCustomValidity?.(v || !text.value ? "" : t("Skill, command, or prompt"));
+        if (!n || !v) {
+          form.reportValidity?.();
+          (n ? text : name).focus?.({ preventScroll: true });
           return;
+        }
         busy = true;
         save.disabled = true;
         try {
           const next = commands.slice(),
-            value = { name: name.value.trim(), text: quickText(text.value) };
+            value = { name: n, text: v };
           if (cmd) next[index] = value;
           else next.push(value);
           await saveCommands(ctx, next);
@@ -604,10 +618,14 @@
           save.disabled = false;
         }
       }
-      form.addEventListener("submit", (event) => {
-        event.preventDefault();
-        submit();
-      });
+      form.addEventListener(
+        "submit",
+        (event) => {
+          event.preventDefault();
+          submit();
+        },
+        { signal: ctx.signal },
+      );
       form.append(
         nameLabel,
         textLabel,
@@ -621,7 +639,7 @@
         controls,
       );
       root.append(form);
-      name.focus?.();
+      name.focus?.({ preventScroll: true });
     }
     draw();
     return {
@@ -862,6 +880,18 @@
     return svg;
   };
 
+  const revealTabInScroll = (scroll, tab) => {
+      if (!tab?.getBoundingClientRect || !scroll?.getBoundingClientRect) return;
+      const a = tab.getBoundingClientRect(),
+        b = scroll.getBoundingClientRect();
+      if (a.left < b.left) scroll.scrollLeft += a.left - b.left;
+      else if (a.right > b.right) scroll.scrollLeft += a.right - b.right;
+    },
+    clampHeading = (text, max = 64) => {
+      const s = String(text || "").replace(/\s+/g, " ").trim();
+      return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+    };
+
   function pendingSession(root, ctx) {
     const { el, button, go, state, route } = ctx,
       t = ctx.t || ((s) => s),
@@ -894,13 +924,22 @@
         : job.viewMode === "term"
           ? "term"
           : sessionView(state.preferences, "new", Boolean(M.chat?.mount));
+    const pendingGitBtn = button(
+      t("Source Control"),
+      () => {},
+      "icon-button session-git-btn",
+      "git",
+    );
+    pendingGitBtn.hidden = !group.sessions?.some(
+      (s) => s.branch !== null && s.branch !== undefined,
+    );
     for (const node of [
       button(
         t(pendingMode === "chat" ? "Term" : "Chat"),
         () => {},
         "ghost small mode-toggle",
       ),
-      button(t("Source Control"), () => {}, "icon-button session-git-btn", "git"),
+      pendingGitBtn,
       button(t("Terminal actions"), () => {}, "icon-button", "more"),
     ]) {
       node.disabled = true;
@@ -919,8 +958,21 @@
     );
     tabs.setAttribute("aria-label", t("Terminals"));
     scroll.setAttribute("role", "tablist");
-    add.disabled = true;
-    tabs.append(scroll, add);
+    const pendingCount = group.sessions.filter(live).length + 1,
+      pendingCountBtn = button("", () => {}, "tab-count-btn");
+    pendingCountBtn.disabled = true;
+    pendingCountBtn.setAttribute(
+      "aria-label",
+      t("Tabs ({0})", pendingCount),
+    );
+    pendingCountBtn.append(
+      el("span", pendingCount > 99 ? "99+" : String(pendingCount), "tab-count-box"),
+    );
+    tabs.append(scroll, pendingCountBtn);
+    if (state.snapshot?.capabilities?.session_create) {
+      add.disabled = true;
+      tabs.append(add);
+    }
     const tab = (status, label, agent, selected, action) => {
       const node = button("", action, "session-tab");
       node.tabIndex = selected ? 0 : -1;
@@ -1016,7 +1068,7 @@
     panels.append(pane);
     screen.append(header, tabs, panels);
     root.append(screen);
-    fresh.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    revealTabInScroll(scroll, fresh);
     const timer = setTimeout(() => {
       summaryText.textContent = t("Connecting…");
     }, 1000);
@@ -1098,6 +1150,12 @@
       }
     };
     summary.addEventListener("click", onSummaryTap);
+    summary.addEventListener("keydown", (e) => {
+      if ((e.key === "Enter" || e.key === " ") && !isConnected()) {
+        e.preventDefault();
+        onSummaryTap();
+      }
+    });
     summary.action = onSummaryTap;
     function syncSummary() {
       const activeMessage =
@@ -1107,8 +1165,17 @@
           ? ""
           : t(viewMode === "chat" ? "Connecting…" : activeMessage);
       liveDot.dataset.live = String(connected);
-      if (connected) delete summary.dataset.reconnectable;
-      else summary.dataset.reconnectable = "true";
+      if (connected) {
+        delete summary.dataset.reconnectable;
+        summary.removeAttribute?.("role");
+        summary.removeAttribute?.("tabindex");
+        summary.removeAttribute?.("aria-label");
+      } else {
+        summary.dataset.reconnectable = "true";
+        summary.setAttribute?.("role", "button");
+        summary.setAttribute?.("tabindex", "0");
+        summary.setAttribute?.("aria-label", `${text} · ${t("Reconnect")}`);
+      }
       if (summaryText.textContent !== text) summaryText.textContent = text;
     }
     const modeBtn = button(
@@ -1161,7 +1228,7 @@
       for (let i = 0; i < items.length; i++)
         items[i].tabIndex = i === next ? 0 : -1;
       items[next].focus();
-      items[next].scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      revealTabInScroll(scroll, items[next]);
     });
     tabs.append(scroll);
     const tabCountBtn = button("", () => showTabsSheet(), "tab-count-btn"),
@@ -1234,10 +1301,10 @@
         entry.el.remove();
         return;
       }
-      entry.el.hidden = true;
-      entry.el.remove();
       entry.handle.setInputActive?.(false);
       Promise.resolve(entry.handle.setVisible?.(false)).catch(ignoreDisconnect);
+      entry.el.hidden = true;
+      entry.el.remove();
       parked.set(entry.id, entry);
       entry.parkTimer = setTimeout(() => unpark(entry.id), PARK_MS);
       for (const id of parked.keys()) {
@@ -1246,12 +1313,20 @@
       }
     }
     function syncViewMode() {
+      if (disposed) return;
       const inChat = viewMode === "chat" && Boolean(M.chat?.mount);
-      mount.hidden = inChat;
-      panels.hidden = inChat;
-      chatMount.hidden = !inChat;
       handle?.setQuestionActive?.(inChat);
-      Promise.resolve(handle?.setVisible?.(!inChat)).catch(ignoreDisconnect);
+      if (inChat) {
+        Promise.resolve(handle?.setVisible?.(false)).catch(ignoreDisconnect);
+        mount.hidden = true;
+        panels.hidden = true;
+        chatMount.hidden = false;
+      } else {
+        mount.hidden = false;
+        panels.hidden = false;
+        chatMount.hidden = true;
+        Promise.resolve(handle?.setVisible?.(true)).catch(ignoreDisconnect);
+      }
 
       if (!chatHandle && M.chat?.mount)
         chatHandle = M.chat.mount(chatMount, {
@@ -1279,7 +1354,7 @@
       }
     }
     function setViewMode(next) {
-      if (next === "chat" && !M.chat?.mount) return;
+      if (disposed || (next === "chat" && !M.chat?.mount)) return;
       if (next === "chat" && splitSession && activePane === 1) {
         const target = activeSession();
         ctx.savePreferences?.({
@@ -1333,10 +1408,12 @@
           ? target.lines.join("\n")
           : "";
       ctx.sheet(
-        cleanTitle(target.title) ||
-          titles.get(target.id) ||
-          agentName(sessionAgent(target)) ||
-          t("Terminal #{0}", target.id),
+        clampHeading(
+          cleanTitle(target.title) ||
+            titles.get(target.id) ||
+            agentName(sessionAgent(target)) ||
+            t("Terminal #{0}", target.id),
+        ),
         entries,
         [t(target.state || "Unknown"), summaryText.textContent]
           .filter(Boolean)
@@ -1456,6 +1533,7 @@
               ),
               copy = el("span", undefined, "tab-sheet-copy"),
               dot = ctx.dot(status);
+            main.setAttribute("aria-label", `${label} · ${t(status)}`);
             main.setAttribute("aria-current", String(s.id === active.id));
             copy.append(
               el("strong", label),
@@ -1570,7 +1648,7 @@
       return M.agentIcon(agent, ctx);
     }
     function screenText() {
-      const text = M.activeTerminal?.text?.() || "";
+      const text = (M.activeTerminal || handle)?.text?.() || "";
       ctx.sheet(
         t("Terminal text"),
         [],
@@ -1578,9 +1656,15 @@
         (body) => {
           const area = el("textarea", undefined, "screen-text");
           area.readOnly = true;
+          area.dataset.autofocus = "false";
           area.value = text;
           area.setAttribute("aria-label", t("Terminal text"));
           body.append(area);
+          const toBottom = () => {
+            area.scrollTop = area.scrollHeight || 0;
+          };
+          toBottom();
+          globalThis.requestAnimationFrame?.(toBottom);
         },
       );
     }
@@ -1621,6 +1705,7 @@
       retryDelay = Math.min(retryDelay * 2, 65000);
     }
     function attach() {
+      if (disposed) return;
       cancelRetry();
       ++generation;
       const target = session,
@@ -1904,7 +1989,7 @@
       button.setAttribute("aria-pressed", String(activePane === index));
     }
     function selectTab(target) {
-      if (target.id === activeSession().id) return;
+      if (disposed || target.id === activeSession().id) return;
       const route = ctx.groupRoute(
         state.groups.get(target.groupKey) || group,
         target.id,
@@ -2214,7 +2299,23 @@
         })
       : null;
     panelObserver?.observe(panels);
+    function teardown() {
+      if (disposed) return;
+      disposed = true;
+      generation++;
+      splitAbort.abort();
+      wide.removeEventListener?.("change", syncSplit);
+      panelObserver?.disconnect();
+      stopSecondary();
+      clearTabs();
+      cancelRetry();
+      handle?.unmount();
+      for (const id of [...parked.keys()]) unpark(id);
+      chatHandle?.unmount();
+      if (M.activeTerminal === handle) M.activeTerminal = null;
+    }
     function draw() {
+      if (disposed) return;
       quickHandle?.update?.();
       session = state.sessions.get(selectedId);
       drawStartupStall();
@@ -2225,13 +2326,7 @@
         const next = group?.sessions.find((s) =>
           live(state.sessions.get(s.id)),
         );
-        disposed = true;
-        cancelRetry();
-        stopSecondary();
-        clearTabs();
-        handle?.unmount();
-        for (const id of [...parked.keys()]) unpark(id);
-        chatHandle?.unmount();
+        teardown();
         go(next ? ctx.groupRoute(group, next.id) : "/host/local", true);
         return;
       }
@@ -2357,13 +2452,7 @@
       }
       if (revealTab) {
         revealTab = false;
-        const tab = scroll.querySelector("[aria-selected=true]");
-        if (tab?.getBoundingClientRect) {
-          const a = tab.getBoundingClientRect(),
-            b = scroll.getBoundingClientRect();
-          if (a.left < b.left) scroll.scrollLeft += a.left - b.left;
-          else if (a.right > b.right) scroll.scrollLeft += a.right - b.right;
-        }
+        revealTabInScroll(scroll, scroll.querySelector("[aria-selected=true]"));
       } else {
         scroll.scrollLeft = left;
         if (anchor?.parentElement === scroll)
@@ -2373,14 +2462,22 @@
         bgNeedsYou = liveSessions.some(
           (s) => s.id !== active.id && ["Waiting", "Blocked"].includes(s.state),
         );
-      tabCountBox.textContent = String(liveSessions.length);
+      tabCountBox.textContent =
+        liveSessions.length > 99 ? "99+" : String(liveSessions.length);
       tabCountAlert.hidden = !bgNeedsYou;
       tabCountBtn.setAttribute(
         "aria-label",
         t("Tabs ({0})", liveSessions.length),
       );
       tabCountBtn.title = t("Tabs ({0})", liveSessions.length);
-      if (add) add.disabled = state.connection.phase !== "ready";
+      if (state.snapshot?.capabilities?.session_create) {
+        if (!add) {
+          add = button(t("Create Tab"), newSession, "tab-add", "plus");
+          tabs.append(add);
+        }
+        add.hidden = false;
+        add.disabled = state.connection.phase !== "ready";
+      } else if (add) add.hidden = true;
       chatHandle?.update?.();
       if (
         connectionPhase !== "ready" &&
@@ -2408,29 +2505,18 @@
       if (splitSession) syncSplit();
     }
     draw();
-    if (!handle && (!splitSession || wide.matches || activePane === 0))
-      attach();
-    syncViewMode();
-    syncSplit();
+    if (!disposed) {
+      if (!handle && (!splitSession || wide.matches || activePane === 0))
+        attach();
+      syncViewMode();
+      syncSplit();
+    }
     return {
       update() {
         draw();
         if (!disposed && group && live(session)) syncSummary();
       },
-      cleanup() {
-        disposed = true;
-        generation++;
-        splitAbort.abort();
-        wide.removeEventListener?.("change", syncSplit);
-        panelObserver?.disconnect();
-        stopSecondary();
-        clearTabs();
-        cancelRetry();
-        handle?.unmount();
-        for (const id of [...parked.keys()]) unpark(id);
-        chatHandle?.unmount();
-        if (M.activeTerminal === handle) M.activeTerminal = null;
-      },
+      cleanup: teardown,
     };
   };
 })();
