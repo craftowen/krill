@@ -13,8 +13,11 @@ use serde::{Deserialize, Serialize};
 const VOICE_CONFIG_FILE: &str = "voice.json";
 /// 디스크에 영구 저장하는 자동 학습 단어 상한.
 pub const MAX_STORED_AUTO_VOCAB: usize = 500;
-/// Pipito `/local/transcribe`로 한 번에 보내는 병합 단어장 상한.
-pub const MAX_SENT_VOCAB: usize = 200;
+/// Pipito `/local/transcribe`·`/local/stream/start`로 한 번에 보내는 병합 단어장 상한.
+/// LLM 입력 토큰과 시스템 프롬프트 KV 캐시 효율을 위해 고신호 단어만 전송한다.
+pub const MAX_SENT_VOCAB: usize = 40;
+/// 병합 단어장 꼬리에 붙이는 세션 문맥(Git/최근 턴) 단어 최대 개수.
+const MAX_SESSION_VOCAB_SENT: usize = 12;
 /// 자동 학습 단어장 승격 최소 등장 횟수(세션/고정 단어 외).
 const CORRECTION_BOOST: u32 = 3;
 
@@ -251,7 +254,10 @@ impl VocabStore {
         corrected
     }
 
-    /// `[session_vocab + pinned_vocab + top auto_vocab]`을 병합하고 `ignored_vocab`을 제외해 최대 200단어를 반환한다.
+    /// `[pinned_vocab + top auto_vocab + session_vocab]` 순으로 병합하고 `ignored_vocab`을 제외해 최대 [`MAX_SENT_VOCAB`]단어를 반환한다.
+    ///
+    /// 정적 단어(`pinned_vocab` + 상위 `auto_vocab`)를 앞쪽 prefix에 두고 턴마다 바뀌는 `session_vocab`을 뒤쪽에 배치해
+    /// LLM 시스템 프롬프트 KV 캐시 적중률을 높인다.
     #[must_use]
     pub fn merged_vocab(&self, session_vocab: &[String], now_ms: u64) -> Vec<String> {
         let ignored: HashSet<String> = self
@@ -261,10 +267,19 @@ impl VocabStore {
             .map(|w| w.to_lowercase())
             .collect();
         let mut seen = HashSet::new();
-        let mut out = Vec::with_capacity(MAX_SENT_VOCAB.min(64));
+        let mut out = Vec::with_capacity(MAX_SENT_VOCAB);
 
-        let mut push_word = |word: &str| {
-            if out.len() >= MAX_SENT_VOCAB {
+        let session_candidates: Vec<&str> = session_vocab
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|w| !w.is_empty() && !ignored.contains(&w.to_lowercase()))
+            .take(MAX_SESSION_VOCAB_SENT)
+            .collect();
+        let static_budget = MAX_SENT_VOCAB.saturating_sub(session_candidates.len());
+
+        let mut push_word = |word: &str, cap: usize| {
+            if out.len() >= cap {
                 return;
             }
             let trimmed = word.trim();
@@ -278,17 +293,18 @@ impl VocabStore {
             out.push(trimmed.to_owned());
         };
 
-        for w in session_vocab {
-            push_word(w);
-        }
         for w in &self.config.pinned_vocab {
-            push_word(w);
+            push_word(w, MAX_SENT_VOCAB);
         }
 
         let mut ranked: Vec<(&VocabEntry, f64)> = self
             .config
             .auto_vocab
             .iter()
+            .filter(|entry| {
+                let lower = entry.word.to_ascii_lowercase();
+                !is_english_stopword(&lower) && !is_korean_stopword(&entry.word)
+            })
             .map(|entry| (entry, score_entry(entry, now_ms)))
             .collect();
         ranked.sort_by(|a, b| {
@@ -299,7 +315,10 @@ impl VocabStore {
         });
 
         for (entry, _) in ranked {
-            push_word(&entry.word);
+            push_word(&entry.word, static_budget);
+        }
+        for w in session_candidates {
+            push_word(w, MAX_SENT_VOCAB);
         }
         out
     }
@@ -876,6 +895,27 @@ fn is_english_stopword(lower: &str) -> bool {
             | "false"
             | "null"
             | "none"
+            | "read"
+            | "write"
+            | "edit"
+            | "edits"
+            | "task"
+            | "ask"
+            | "quote"
+            | "finish"
+            | "again"
+            | "batch"
+            | "else"
+            | "ends"
+            | "failed"
+            | "tmp"
+            | "users"
+            | "origin"
+            | "process"
+            | "reports"
+            | "blocked"
+            | "timeout"
+            | "completion"
     )
 }
 
@@ -951,5 +991,10 @@ fn is_korean_stopword(word: &str) -> bool {
             | "우리"
             | "내가"
             | "제가"
+            | "작업"
+            | "검증"
+            | "수정"
+            | "기준"
+            | "보내라"
     )
 }

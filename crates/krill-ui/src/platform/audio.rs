@@ -107,6 +107,46 @@ pub fn pcm_i16_level(samples: &[i16]) -> f32 {
     rms_to_pipito_level(rms)
 }
 
+/// 녹음 완료 후 원시 16kHz 모노 s16le PCM을 보유한다.
+/// 스트리밍 마무리 시 마지막 꼬리만 잘라 보내고, 배치 폴백 시에만 WAV 헤더를 생성한다.
+#[derive(Debug)]
+pub struct StoppedAudio {
+    pcm_s16le: Vec<u8>,
+}
+
+impl StoppedAudio {
+    /// 이미 스트리밍으로 전송한 `byte_offset`(짝수 바이트) 이후의 남은 s16le 꼬리를 반환한다.
+    #[must_use]
+    pub fn tail_s16le(&self, byte_offset: usize) -> Vec<u8> {
+        let start = (byte_offset & !1).min(self.pcm_s16le.len());
+        let end = self.pcm_s16le.len() & !1;
+        if start >= end {
+            return Vec::new();
+        }
+        self.pcm_s16le.get(start..end).unwrap_or(&[]).to_vec()
+    }
+
+    /// 전체 녹음을 16kHz 모노 WAV 바이트로 감싼다(배치 폴백 전용).
+    #[must_use]
+    pub fn into_wav(self) -> Vec<u8> {
+        wrap_s16le_wav_16k_mono(&self.pcm_s16le)
+    }
+}
+
+/// 녹음 중 누적되는 16kHz 모노 s16le PCM을 백그라운드 스트리밍 스레드에서 읽기 위한 핸들.
+#[derive(Clone, Debug)]
+pub struct AudioPcmTap {
+    inner: imp::PcmTapInner,
+}
+
+impl AudioPcmTap {
+    /// `byte_offset`(누적 읽은 s16le 바이트 수) 이후 새로 녹음된 s16le 청크를 복사하고 오프셋을 전진시킨다.
+    #[must_use]
+    pub fn read_s16le_since(&self, byte_offset: &mut usize) -> Vec<u8> {
+        self.inner.read_s16le_since(byte_offset)
+    }
+}
+
 /// 16kHz 모노 16-bit PCM 샘플 슬라이스를 표준 44바이트 RIFF/WAVE 바이트로 감싼다.
 #[must_use]
 pub fn encode_wav_16k_mono(samples: &[i16]) -> Vec<u8> {
@@ -164,8 +204,55 @@ mod imp {
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::thread;
 
-    use super::{AudioLevelHandle, encode_wav_16k_mono, pcm_s16le_level};
+    use super::{
+        AudioLevelHandle, AudioPcmTap, StoppedAudio, encode_wav_16k_mono, pcm_s16le_level,
+    };
+
+    /// 직전 녹음의 백그라운드 `AudioQueueDispose`가 끝나기 전에 새 녹음이 열릴 때 충돌을 막는다.
+    static PENDING_DISPOSE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+
+    struct SendQueue(AudioQueueRef);
+
+    // SAFETY: `AudioQueueStop(queue, 1)`이 완료된 뒤 단일 정리 스레드에서 `AudioQueueDispose`만 호출한다.
+    unsafe impl Send for SendQueue {}
+
+    #[derive(Clone, Debug)]
+    pub(super) struct PcmTapInner {
+        samples: Arc<CaptureState>,
+    }
+
+    impl PcmTapInner {
+        pub(super) fn read_s16le_since(&self, byte_offset: &mut usize) -> Vec<u8> {
+            let sample_offset = *byte_offset / 2;
+            let guard = self
+                .samples
+                .samples
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if sample_offset >= guard.len() {
+                return Vec::new();
+            }
+            let slice = guard.get(sample_offset..).unwrap_or(&[]);
+            let mut out = Vec::with_capacity(slice.len().saturating_mul(2));
+            for &s in slice {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            *byte_offset = guard.len().saturating_mul(2);
+            out
+        }
+    }
+
+    fn join_pending_dispose() {
+        let handle = PENDING_DISPOSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(h) = handle {
+            h.join().ok();
+        }
+    }
 
     const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
     const K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
@@ -242,6 +329,7 @@ mod imp {
         fn AudioQueueDispose(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
     }
 
+    #[derive(Debug)]
     struct CaptureState {
         samples: Mutex<Vec<i16>>,
         running: AtomicBool,
@@ -310,6 +398,7 @@ mod imp {
         }
 
         pub fn start_with_level(level: AudioLevelHandle) -> Result<Self, String> {
+            join_pending_dispose();
             let fmt = AudioStreamBasicDescription {
                 sample_rate: 16_000.0,
                 format_id: K_AUDIO_FORMAT_LINEAR_PCM,
@@ -395,6 +484,15 @@ mod imp {
             self.owner.level.clone()
         }
 
+        #[must_use]
+        pub fn pcm_tap(&self) -> AudioPcmTap {
+            AudioPcmTap {
+                inner: PcmTapInner {
+                    samples: Arc::clone(&self.owner),
+                },
+            }
+        }
+
         fn teardown(&mut self) {
             if !self.queue.is_null() {
                 self.owner.running.store(false, Ordering::Release);
@@ -408,17 +506,67 @@ mod imp {
             let _ = self.state;
         }
 
-        pub fn stop(mut self) -> Result<Vec<u8>, String> {
-            self.teardown();
-            let samples = self
-                .owner
-                .samples
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        /// 녹음을 즉시 중지하고 누적 PCM을 회수한다. `AudioQueueDispose`는 백그라운드로 넘겨
+        /// 정지→전사 크리티컬 패스에서 CoreAudio/블루투스 해제 지연을 제거한다.
+        pub fn stop_raw(mut self) -> Result<StoppedAudio, String> {
+            let queue = self.queue;
+            self.queue = ptr::null_mut();
+            if !queue.is_null() {
+                self.owner.running.store(false, Ordering::Release);
+                // SAFETY: 즉시 정지하여 진행 중 입력 콜백을 모두 드레인한다.
+                let _ = unsafe { AudioQueueStop(queue, 1) };
+            }
+            self.owner.level.set(0.0);
+            let samples = {
+                let mut guard = self
+                    .owner
+                    .samples
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            if !queue.is_null() {
+                let send_q = SendQueue(queue);
+                let owner_keepalive = Arc::clone(&self.owner);
+                let spawned = thread::Builder::new()
+                    .name("krill-audio-dispose".to_owned())
+                    .stack_size(128 * 1024)
+                    .spawn(move || {
+                        let q = send_q;
+                        // SAFETY: `AudioQueueStop` 완료 후 `owner_keepalive`가 살아 있는 동안 큐를 해제한다.
+                        let _ = unsafe { AudioQueueDispose(q.0, 1) };
+                        drop(owner_keepalive);
+                    });
+                match spawned {
+                    Ok(handle) => {
+                        let prev = PENDING_DISPOSE
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .replace(handle);
+                        if let Some(old) = prev {
+                            old.join().ok();
+                        }
+                    }
+                    Err(_) => {
+                        // SAFETY: 스레드 생성 실패 시 동기로 해제해 리소스 누수를 막는다.
+                        let _ = unsafe { AudioQueueDispose(queue, 1) };
+                    }
+                }
+            }
             if samples.is_empty() {
                 return Err("No audio captured from microphone".to_owned());
             }
-            Ok(encode_wav_16k_mono(&samples))
+            let mut pcm_s16le = Vec::with_capacity(samples.len().saturating_mul(2));
+            for s in samples {
+                pcm_s16le.extend_from_slice(&s.to_le_bytes());
+            }
+            Ok(StoppedAudio { pcm_s16le })
+        }
+
+        pub fn stop(self) -> Result<Vec<u8>, String> {
+            let stopped = self.stop_raw()?;
+            let _ = encode_wav_16k_mono;
+            Ok(stopped.into_wav())
         }
 
         pub fn cancel(mut self) {
@@ -441,7 +589,31 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use super::{AudioLevelHandle, pcm_s16le_level, wrap_s16le_wav_16k_mono};
+    use super::{
+        AudioLevelHandle, AudioPcmTap, StoppedAudio, pcm_s16le_level, wrap_s16le_wav_16k_mono,
+    };
+
+    #[derive(Clone, Debug)]
+    pub(super) struct PcmTapInner {
+        pcm: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl PcmTapInner {
+        pub(super) fn read_s16le_since(&self, byte_offset: &mut usize) -> Vec<u8> {
+            let start = *byte_offset & !1;
+            let guard = self
+                .pcm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let end = guard.len() & !1;
+            if start >= end {
+                return Vec::new();
+            }
+            let out = guard.get(start..end).unwrap_or(&[]).to_vec();
+            *byte_offset = end;
+            out
+        }
+    }
 
     const WAVE_MAPPER: u32 = u32::MAX;
     const WAVE_FORMAT_PCM: u16 = 1;
@@ -559,20 +731,35 @@ mod imp {
             self.level.clone()
         }
 
-        pub fn stop(mut self) -> Result<Vec<u8>, String> {
+        #[must_use]
+        pub fn pcm_tap(&self) -> AudioPcmTap {
+            AudioPcmTap {
+                inner: PcmTapInner {
+                    pcm: Arc::clone(&self.pcm),
+                },
+            }
+        }
+
+        pub fn stop_raw(mut self) -> Result<StoppedAudio, String> {
             self.stop_flag.store(true, Ordering::Release);
             if let Some(handle) = self.worker.take() {
                 handle.join().ok();
             }
             self.level.set(0.0);
-            let guard = self
+            let mut guard = self
                 .pcm
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.is_empty() {
                 return Err("No audio captured from microphone".to_owned());
             }
-            Ok(wrap_s16le_wav_16k_mono(&guard))
+            let pcm_s16le = std::mem::take(&mut *guard);
+            Ok(StoppedAudio { pcm_s16le })
+        }
+
+        pub fn stop(self) -> Result<Vec<u8>, String> {
+            let _ = wrap_s16le_wav_16k_mono;
+            self.stop_raw().map(StoppedAudio::into_wav)
         }
 
         pub fn cancel(mut self) {
@@ -752,7 +939,31 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use super::{AudioLevelHandle, pcm_s16le_level, wrap_s16le_wav_16k_mono};
+    use super::{
+        AudioLevelHandle, AudioPcmTap, StoppedAudio, pcm_s16le_level, wrap_s16le_wav_16k_mono,
+    };
+
+    #[derive(Clone, Debug)]
+    pub(super) struct PcmTapInner {
+        pcm: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl PcmTapInner {
+        pub(super) fn read_s16le_since(&self, byte_offset: &mut usize) -> Vec<u8> {
+            let start = *byte_offset & !1;
+            let guard = self
+                .pcm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let end = guard.len() & !1;
+            if start >= end {
+                return Vec::new();
+            }
+            let out = guard.get(start..end).unwrap_or(&[]).to_vec();
+            *byte_offset = end;
+            out
+        }
+    }
 
     const MAX_PCM_BYTES: usize = 16_000 * 2 * 120;
 
@@ -828,16 +1039,31 @@ mod imp {
             self.level.clone()
         }
 
-        pub fn stop(mut self) -> Result<Vec<u8>, String> {
+        #[must_use]
+        pub fn pcm_tap(&self) -> AudioPcmTap {
+            AudioPcmTap {
+                inner: PcmTapInner {
+                    pcm: Arc::clone(&self.pcm),
+                },
+            }
+        }
+
+        pub fn stop_raw(mut self) -> Result<StoppedAudio, String> {
             self.terminate();
-            let guard = self
+            let mut guard = self
                 .pcm
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.is_empty() {
                 return Err("No audio captured from microphone".to_owned());
             }
-            Ok(wrap_s16le_wav_16k_mono(&guard))
+            let pcm_s16le = std::mem::take(&mut *guard);
+            Ok(StoppedAudio { pcm_s16le })
+        }
+
+        pub fn stop(self) -> Result<Vec<u8>, String> {
+            let _ = wrap_s16le_wav_16k_mono;
+            self.stop_raw().map(StoppedAudio::into_wav)
         }
 
         pub fn cancel(mut self) {
