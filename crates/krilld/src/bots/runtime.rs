@@ -544,10 +544,11 @@ impl BotRuntime {
                 map.get(&rec.bot_id)
                     .is_some_and(|bot| session_belongs_to_bot(bot.created_at_ms, rec.created_at_ms))
             });
-            let is_live = registry.is_session_live(rec.session_id);
+            let has_pty = registry.is_session_live(rec.session_id);
+            let is_live = has_pty && !registry.is_agent_exited(rec.session_id);
             let is_resumable = !is_live
                 && !registry.is_session_closed(rec.session_id)
-                && registry.is_session_resumable(rec.session_id);
+                && (has_pty || registry.is_session_resumable(rec.session_id));
             // Any non-live external-linked turn that was in flight at shutdown/reboot was cut off
             // by the restart even when the session itself remains resumable (Orca #47898).
             if !is_live {
@@ -597,17 +598,22 @@ impl BotRuntime {
                     }
                     registry.session_pid(rec.session_id).unwrap_or(rec.pid)
                 } else {
+                    let pty_pid = if has_pty {
+                        registry.session_pid(rec.session_id).unwrap_or(rec.pid)
+                    } else {
+                        0
+                    };
                     if rec.owner_turn_pending
                         || rec.active_turn_seq.is_some()
                         || !rec.pending_turns.is_empty()
-                        || rec.pid != 0
+                        || rec.pid != pty_pid
                     {
                         needs_persist = true;
                     }
                     rec.owner_turn_pending = false;
                     rec.active_turn_seq = None;
                     rec.pending_turns.clear();
-                    0
+                    pty_pid
                 };
                 let memory = store.get_memory(&rec.bot_id).unwrap_or_default();
                 let bot_name = bot_cfg.as_ref().map(|b| b.name.clone());
@@ -1253,9 +1259,9 @@ impl BotRuntime {
         let mut out: Vec<BotSessionSummary> = snapshot
             .into_iter()
             .map(|(session_id, b, last_error)| {
-                let live = registry.is_session_live(session_id);
+                let live = registry.is_bot_session_live(session_id);
                 let pid = registry.session_pid(session_id).unwrap_or(b.pid);
-                let working = live && b.owner_turn_pending && !registry.is_agent_exited(session_id);
+                let working = live && b.owner_turn_pending;
                 BotSessionSummary {
                     session_id,
                     bot_id: b.bot_id,
@@ -1315,7 +1321,7 @@ impl BotRuntime {
         candidates
             .into_iter()
             .map(|(_, sid)| sid)
-            .find(|&sid| registry.is_session_live(sid))
+            .find(|&sid| registry.is_bot_session_live(sid))
     }
 
     /// Finds the newest dormant (non-live, non-closed, resumable) `Home` session for `bot_id`
@@ -1345,7 +1351,7 @@ impl BotRuntime {
         };
         candidates.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
         candidates.into_iter().map(|(_, sid)| sid).find(|&sid| {
-            !registry.is_session_live(sid)
+            !registry.is_bot_session_live(sid)
                 && !registry.is_session_closed(sid)
                 && registry.is_session_resumable(sid)
         })
@@ -1376,7 +1382,7 @@ impl BotRuntime {
         };
         candidates
             .into_iter()
-            .find(|&sid| registry.is_session_live(sid))
+            .find(|&sid| registry.is_bot_session_live(sid))
     }
 
     /// Starts a new bot session via normal `Registry` + `holder::Spawn`, injects bot env vars,
@@ -1852,7 +1858,7 @@ impl BotRuntime {
         // Reuse bound session if still alive and NOT taken over by the human owner, queueing
         // behind any in-flight turn so active turn state is never clobbered (MB-10 / R2M-04).
         if let Some(sid) = link.session_id
-            && registry.is_session_live(sid)
+            && registry.is_bot_session_live(sid)
             && !self.is_taken_over(sid)
         {
             self.ensure_binding_for_live_session(
@@ -2147,7 +2153,7 @@ impl BotRuntime {
             return Err(BotStartError::Other(err_text));
         }
 
-        if !registry.is_session_live(session_id) || registry.is_agent_exited(session_id) {
+        if !registry.is_bot_session_live(session_id) {
             return Err(BotStartError::Other(
                 "bot session is not running; resume or start the session first".to_owned(),
             ));
@@ -2884,7 +2890,7 @@ impl BotRuntime {
         bot_id: &BotId,
         session_id: SessionId,
     ) -> io::Result<()> {
-        if !registry.is_session_live(session_id) {
+        if !registry.is_bot_session_live(session_id) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "bot session is not live",
@@ -3913,7 +3919,7 @@ impl BotRuntime {
 
         // Case 1: live session with a matching failed-turn pause.
         if let Some(sid) = link.session_id
-            && registry.is_session_live(sid)
+            && registry.is_bot_session_live(sid)
         {
             let claim = {
                 // Canonical lock order: sessions -> turn_meta (MB-01).
@@ -4105,7 +4111,7 @@ impl BotRuntime {
 
         let mut continued = Vec::new();
         for (sid, bot_id, pause) in candidates {
-            if !registry.is_session_live(sid) {
+            if !registry.is_bot_session_live(sid) {
                 continue;
             }
             let current_account = registry.session_account_id(sid);
@@ -7738,7 +7744,10 @@ mod tests {
             .iter()
             .find(|s| s.session_id == sid)
             .expect("live shell session should be listed");
-        assert!(row.live, "shell process is still running");
+        assert!(
+            !row.live,
+            "exited agent inside bare fallback shell must not report live=true"
+        );
         assert!(
             !row.working,
             "exited agent inside live shell must not report working=true"
@@ -8819,6 +8828,134 @@ mod tests {
                 .get(&sid_rebound)
                 .unwrap()
                 .title_gen_in_flight
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exited_agent_in_live_pty_is_not_live_and_routes_to_dormant_home_resume() {
+        let dir =
+            std::env::temp_dir().join(format!("exited-agent-live-pty-rt-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(dir.join("agent-launches")).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "크릴 에러 수정봇".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Registry::new(None, Some(&dir));
+        let sid = SessionId(961);
+        let _peer = reg
+            .insert_mock_live_session_for_test(sid, dir.clone())
+            .unwrap();
+        fs::write(
+            dir.join(format!("agent-launches/{}.json", sid.0)),
+            serde_json::json!({
+                "profile": "claude",
+                "permission": "yolo",
+                "session_id": "conv-exited-pty",
+                "cwd": dir.to_string_lossy().as_bytes(),
+                "hibernation_blocked": false,
+                "launched_at": 2_000_u64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rt = BotRuntime::with_root(bots_root.clone());
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            sessions.insert(
+                sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: bot.name.clone(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 2_000,
+                    owner_turn_pending: true,
+                    last_prompt: Some("rerun me".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        rt.inner.persist_bindings();
+
+        // While the agent has not exited, the live PTY counts as a live Home session.
+        assert_eq!(
+            rt.live_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            Some(sid)
+        );
+        assert_eq!(
+            rt.dormant_home_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            None
+        );
+        let listed_before = rt.list_sessions(&reg, Some(&bot.id));
+        assert!(listed_before[0].live);
+        assert!(listed_before[0].working);
+
+        // Once the inner agent exits (leaving only the fallback login shell in the PTY),
+        // bot liveness must drop to false so UI/StartBotSession resume instead of stalling.
+        reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Exited);
+        assert!(
+            reg.is_session_live(sid),
+            "PTY itself is still running the bare fallback shell"
+        );
+        assert!(!reg.is_bot_session_live(sid));
+        let listed_after = rt.list_sessions(&reg, Some(&bot.id));
+        assert!(!listed_after[0].live);
+        assert!(!listed_after[0].working);
+        assert_eq!(
+            rt.live_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            None
+        );
+        assert_eq!(
+            rt.dormant_home_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            Some(sid)
+        );
+        let run_again_err = rt
+            .send_run_again(&reg, &store, &bot.id, sid)
+            .expect_err("send_run_again must not write into a bare fallback shell");
+        assert_eq!(run_again_err.kind(), io::ErrorKind::NotFound);
+
+        // Rehydration keeps the exited-agent binding resumable and clears stale pending state.
+        let rt2 = BotRuntime::with_root(bots_root);
+        let (kept, _) = rt2.rehydrate_from_disk_with_cuts(&store, &reg);
+        assert_eq!(kept, 1);
+        assert!(
+            !lock(&rt2.inner.sessions)
+                .get(&sid)
+                .unwrap()
+                .owner_turn_pending
+        );
+        assert_eq!(
+            rt2.dormant_home_session_for_bot_since(&reg, &bot.id, bot.created_at_ms),
+            Some(sid)
         );
 
         fs::remove_dir_all(&dir).ok();

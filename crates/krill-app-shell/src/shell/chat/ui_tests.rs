@@ -9628,3 +9628,73 @@ fn escape_during_voice_dictation_in_chat_composer_cancels_voice_instead_of_abort
         "Escape cancelling voice dictation must NOT send an agent interrupt"
     );
 }
+
+#[gpui::test]
+fn execute_chat_clear_is_blocked_on_exited_session(cx: &mut TestAppContext) {
+    struct StaticSource(krill_app_core::sidebar::Snapshot);
+    impl krill_app_core::sidebar::Source for StaticSource {
+        fn fetch(&self) -> std::io::Result<krill_app_core::sidebar::Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let (shell, cx) = fixture(
+        cx,
+        "chat-clear-blocked-exited",
+        vec![ChatItem {
+            kind: ChatItemKind::User,
+            text: "previous message".into(),
+            ..Default::default()
+        }],
+    );
+    let key = local_key(SESSION);
+    let sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent_ref = Arc::clone(&sent);
+
+    let snap = krill_app_core::sidebar::Snapshot {
+        sessions: vec![krill_app_core::sidebar::Session {
+            id: SESSION,
+            status: krill_proto::control::AgentStatus {
+                state: krill_proto::control::AgentState::Exited,
+                agent: "agy".into(),
+                ..krill_proto::control::AgentStatus::UNKNOWN
+            },
+            worktree: None,
+            cwd: None,
+            account: None,
+        }],
+        trees: std::collections::BTreeMap::new(),
+    };
+
+    cx.update(|_window, cx| {
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            attach_live_test_pane(s, pane, SESSION, cx);
+            s.chat.send_input = Some(Box::new(move |bytes| {
+                sent_ref.lock().unwrap().push(bytes);
+                true
+            }));
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(StaticSource(snap)), cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            s.execute_chat_clear(&key, pane, Some(window), cx);
+
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "execute_chat_clear must not send `/clear` into a bare shell when AgentState::Exited"
+            );
+            assert_eq!(
+                s.chat.logs[&key].items.len(),
+                1,
+                "blocked execute_chat_clear must preserve visible chat history"
+            );
+        });
+    });
+}
