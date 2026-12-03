@@ -46,6 +46,7 @@ pub mod time;
 pub mod usage;
 pub mod user_dirs;
 pub mod voice;
+pub mod workspace_cleanup;
 pub mod worktree_location;
 pub mod worktree_space;
 

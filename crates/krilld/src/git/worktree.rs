@@ -36,6 +36,7 @@ use sha2::{Digest, Sha256};
 
 use super::{GitQueue, queue};
 
+pub mod cleanup;
 mod compat;
 pub mod prepare;
 mod remove;
