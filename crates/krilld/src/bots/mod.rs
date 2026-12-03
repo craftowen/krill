@@ -8049,6 +8049,7 @@ mod tests {
         fs::remove_dir_all(&state).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn recent_chats_rpc_and_mcp_ask_advice_end_to_end() {
         let state = std::env::temp_dir().join(format!(

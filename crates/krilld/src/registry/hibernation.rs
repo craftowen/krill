@@ -243,7 +243,7 @@ impl Registry {
     }
 
     /// Overrides the idle auto-stop minutes on this registry instance (e.g. for deterministic tests).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_native_chat_idle_stop_minutes_for_test(&self, minutes: Option<u32>) {
         let mut clock = lock(&self.hibernation);
         clock.minutes_override = minutes;
@@ -306,7 +306,7 @@ impl Registry {
     }
 
     /// Runs an immediate idle auto-stop sweep at an explicit `(now, threshold)` for deterministic testing.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn sweep_idle_chats_for_test(
         &self,
         now: Instant,

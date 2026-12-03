@@ -256,7 +256,7 @@ pub(crate) fn write_file_atomic_0600(target: &Path, bytes: &[u8]) -> io::Result<
                 return Err(err);
             }
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     {

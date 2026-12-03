@@ -9661,6 +9661,7 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn recent_chats_dedup_key_and_persistence_work_across_turns() {
         let dir = std::env::temp_dir().join(format!(

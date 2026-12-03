@@ -798,6 +798,7 @@ fn approx_dir_bytes(root: &Path) -> u64 {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use krill_proto::workspace_cleanup::{

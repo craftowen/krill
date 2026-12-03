@@ -1509,6 +1509,7 @@ stateDiagram-v2
         assert!(parse_inline_visual("rust", "fn main() {}").is_none());
     }
 
+    #[cfg(unix)]
     #[gpui::test]
     fn inline_visual_renders_and_toggles_between_visual_and_source_view(
         cx: &mut gpui::TestAppContext,

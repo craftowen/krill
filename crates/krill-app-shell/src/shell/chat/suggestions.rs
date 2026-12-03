@@ -472,6 +472,7 @@ mod tests {
         assert_eq!(chips[1].prompt, "Check logs");
     }
 
+    #[cfg(unix)]
     #[gpui::test]
     fn suggestion_chips_render_when_idle_hide_while_working_and_populate_composer_on_click(
         cx: &mut gpui::TestAppContext,

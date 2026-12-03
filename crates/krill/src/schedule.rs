@@ -3,7 +3,6 @@
 //! MK-101: atomically edit daemon schedule configuration and inspect launch history.
 
 use std::ffi::OsString;
-use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::process::ExitCode;

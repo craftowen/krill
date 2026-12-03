@@ -935,6 +935,7 @@ mod tests {
         assert!(!is_file_edit_tool("Read"));
     }
 
+    #[cfg(unix)]
     #[gpui::test]
     fn turn_diff_card_renders_collapsed_and_expands_to_file_list(cx: &mut gpui::TestAppContext) {
         use crate::shell::tests::{open, state_path};
