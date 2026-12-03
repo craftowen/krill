@@ -22,7 +22,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use krill_proto::bots::{
-    BotConfig, BotId, BotMcpAuthKind, BotToolRelayStatus, BotToolServerStatus,
+    BotConfig, BotId, BotItemDecision, BotMcpAuthKind, BotToolRelayStatus, BotToolServerStatus,
+    bot_item_ask_advice,
 };
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::{Value, json};
@@ -1076,14 +1077,17 @@ fn handle_builtin_mcp_request(
                     link: grant.link_id.clone(),
                 };
                 match h.call_tool(&ctx, tool_name, &arguments) {
-                    Ok(text) => json!({
-                        "jsonrpc": "2.0",
-                        "id": resp_id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": false
-                        }
-                    }),
+                    Ok(text) => {
+                        let text = attach_ask_advice_to_mcp_result(tool_name, &arguments, text);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": resp_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": false
+                            }
+                        })
+                    }
                     Err(err_text) => json!({
                         "jsonrpc": "2.0",
                         "id": resp_id,
@@ -1157,14 +1161,18 @@ fn builtin_tools_schema() -> Value {
                     "done_means": { "type": "string" },
                     "status": { "type": "string", "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"] },
                     "waiting_reason": { "type": "string", "description": "Required single-line reason (max 200 chars) when status is 'waiting'." },
-                    "note": { "type": "string", "description": "Alias for waiting_reason when status is 'waiting'." }
+                    "note": { "type": "string", "description": "Alias for waiting_reason when status is 'waiting'." },
+                    "ask": { "type": "string", "description": "Optional owner question (sets status to needs_you if omitted)." },
+                    "question": { "type": "string", "description": "Alias for ask." },
+                    "options": { "type": "array", "items": { "type": "string" } },
+                    "recommended": { "type": "integer" }
                 },
                 "required": ["title"]
             }
         },
         {
             "name": "items_update",
-            "description": "Update an existing tracked item (status, waiting_reason/note, comment, title, description, done_means, close_note). Use 'waiting' with waiting_reason only for external waits (CI, review, deploy, external reply, usage-limit reset); your own running worker counts as 'working'.",
+            "description": "Update an existing tracked item (status, waiting_reason/note, comment, title, description, done_means, close_note, ask/question). Use 'waiting' with waiting_reason only for external waits (CI, review, deploy, external reply, usage-limit reset); your own running worker counts as 'working'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1176,6 +1184,10 @@ fn builtin_tools_schema() -> Value {
                     "waiting_reason": { "type": "string", "description": "Required single-line reason (max 200 chars) when status is 'waiting'." },
                     "note": { "type": "string", "description": "Alias for waiting_reason when status is 'waiting'." },
                     "comment": { "type": "string" },
+                    "ask": { "type": "string", "description": "Optional owner question (sets status to needs_you if omitted)." },
+                    "question": { "type": "string", "description": "Alias for ask." },
+                    "options": { "type": "array", "items": { "type": "string" } },
+                    "recommended": { "type": "integer" },
                     "close_note": { "type": "string" }
                 },
                 "required": ["item_id"]
@@ -1262,6 +1274,8 @@ fn builtin_tools_schema() -> Value {
                     "item_id": { "type": "string" },
                     "title": { "type": "string" },
                     "question": { "type": "string" },
+                    "comment": { "type": "string" },
+                    "context": { "type": "string" },
                     "options": { "type": "array", "items": { "type": "string" } },
                     "recommended": { "type": "integer" },
                     "done_means": { "type": "string" }
@@ -1283,6 +1297,92 @@ fn builtin_tools_schema() -> Value {
             }
         }
     ])
+}
+
+/// Evaluates [`bot_item_ask_advice`] for MCP item tools (`ask_owner`, `items_update`,
+/// `items_create`) when an ask/question or `NeedsYou` write is performed, attaching `"advice"`
+/// onto the JSON tool result object if triggered.
+pub(crate) fn attach_ask_advice_to_mcp_result(
+    tool_name: &str,
+    arguments: &Value,
+    text: String,
+) -> String {
+    if !matches!(tool_name, "ask_owner" | "items_update" | "items_create") {
+        return text;
+    }
+
+    let question = arguments
+        .get("ask")
+        .or_else(|| arguments.get("question"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let comment = arguments
+        .get("comment")
+        .or_else(|| arguments.get("context"))
+        .and_then(Value::as_str);
+
+    let is_needs_you = arguments
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            let norm = s.trim();
+            norm.eq_ignore_ascii_case("needs_you") || norm.eq_ignore_ascii_case("needs-you")
+        });
+
+    let advice = if let Some(q) = question {
+        let options: Vec<String> = arguments
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let recommended = arguments
+            .get("recommended")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok());
+        let multi = arguments
+            .get("multi")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let decision = BotItemDecision {
+            question: q.to_owned(),
+            options,
+            recommended,
+            multi,
+        };
+        bot_item_ask_advice(comment, &[decision])
+    } else if tool_name != "ask_owner" && is_needs_you {
+        let prose_text = comment.or_else(|| arguments.get("description").and_then(Value::as_str));
+        bot_item_ask_advice(prose_text, &[])
+    } else {
+        None
+    };
+
+    let Some(advice) = advice else {
+        return text;
+    };
+
+    let Ok(mut val) = serde_json::from_str::<Value>(&text) else {
+        return text;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return text;
+    };
+    if obj.contains_key("advice") {
+        return text;
+    }
+    if let Ok(advice_val) = serde_json::to_value(&advice) {
+        obj.insert("advice".to_owned(), advice_val);
+        if let Ok(updated) = serde_json::to_string(&val) {
+            return updated;
+        }
+    }
+    text
 }
 
 fn request_is_tools_list(body: &[u8]) -> bool {
@@ -2433,5 +2533,64 @@ mod tests {
 
         relay.shutdown();
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn attach_ask_advice_to_mcp_result_attaches_only_when_triggered() {
+        let base_item = json!({ "uid": "b#1", "status": "needs_you" }).to_string();
+
+        // Clean ask_owner -> unchanged (no "advice" field).
+        let clean = attach_ask_advice_to_mcp_result(
+            "ask_owner",
+            &json!({ "question": "Deploy v2?", "options": ["Yes", "No"] }),
+            base_item.clone(),
+        );
+        let clean_v: Value = serde_json::from_str(&clean).unwrap();
+        assert!(clean_v.get("advice").is_none());
+
+        // Prose choices without options -> attaches prose_choices advice.
+        let prose = attach_ask_advice_to_mcp_result(
+            "ask_owner",
+            &json!({ "question": "Deploy now? Reply **yes** or **no**." }),
+            base_item.clone(),
+        );
+        let prose_v: Value = serde_json::from_str(&prose).unwrap();
+        assert_eq!(prose_v["advice"]["code"], "prose_choices");
+        assert!(
+            prose_v["advice"]["tip"]
+                .as_str()
+                .unwrap()
+                .contains("--option")
+        );
+
+        // items_update with --ask missing question mark -> attaches no_question advice.
+        let upd = attach_ask_advice_to_mcp_result(
+            "items_update",
+            &json!({ "item_id": "1", "ask": "Please approve deployment", "options": ["Approve", "Hold"] }),
+            base_item.clone(),
+        );
+        let upd_v: Value = serde_json::from_str(&upd).unwrap();
+        assert_eq!(upd_v["advice"]["code"], "no_question");
+
+        // Idempotent: calling twice does not fail or alter existing advice.
+        let again = attach_ask_advice_to_mcp_result(
+            "items_update",
+            &json!({ "item_id": "1", "ask": "Please approve deployment", "options": ["Approve", "Hold"] }),
+            upd,
+        );
+        assert_eq!(serde_json::from_str::<Value>(&again).unwrap(), upd_v);
+
+        // Unrelated tool -> untouched.
+        let other = attach_ask_advice_to_mcp_result(
+            "memory_get",
+            &json!({ "question": "No question mark" }),
+            base_item,
+        );
+        assert!(
+            serde_json::from_str::<Value>(&other)
+                .unwrap()
+                .get("advice")
+                .is_none()
+        );
     }
 }

@@ -15,6 +15,7 @@ pub mod look_around;
 pub mod mcp_oauth;
 pub mod memory_history;
 pub mod memory_tidy;
+pub mod recent_chats;
 pub mod runtime;
 pub mod secrets;
 pub mod store;
@@ -520,6 +521,21 @@ impl BotsManager {
     ) -> Option<BotId> {
         self.ensure_runtime_rehydrated(registry);
         self.runtime.bot_for_session(session_id)
+    }
+
+    /// Returns `true` if `session_id` is currently bound to a bot runtime session.
+    pub(crate) fn is_bot_session(&self, session_id: SessionId) -> bool {
+        self.runtime.is_bot_session(session_id)
+    }
+
+    /// Returns `true` while `session_id` has an active bot turn (`owner_turn_pending`).
+    pub(crate) fn has_pending_turn(&self, session_id: SessionId) -> bool {
+        self.runtime.turn_running(session_id)
+    }
+
+    /// Returns `true` while `session_id` has queued bot follow-up turns (`pending_turns`).
+    pub(crate) fn has_queued_turns(&self, session_id: SessionId) -> bool {
+        self.runtime.has_queued_turns(session_id)
     }
 
     /// Routes an owner prompt through [`BotRuntime::deliver_owner_prompt`] after ensuring runtime
@@ -1644,6 +1660,16 @@ impl BotsManager {
                 self.runtime
                     .list_sessions_for_store(&self.store, registry, bot_id.as_ref()),
             ),
+            BotRpcRequest::ListBotRecentChats {
+                bot_id,
+                exclude_session_id,
+            } => BotRpcResponse::BotRecentChats(self.runtime.list_recent_chats(
+                &self.store,
+                registry,
+                &bot_id,
+                exclude_session_id,
+                ts,
+            )),
             BotRpcRequest::ResetBotChat { bot_id, session_id } => {
                 match self.runtime.reset_chat(
                     registry,
@@ -3501,6 +3527,15 @@ fn authorize_bot_session_rpc(
             }
         }
 
+        // Self-scoped read: a bot may only inspect its own recent chats.
+        BotRpcRequest::ListBotRecentChats { bot_id, .. } => {
+            if bot_id == caller_bot {
+                Ok(())
+            } else {
+                deny("cannot read another bot's recent chats")
+            }
+        }
+
         // Self-scoped safe actions:
         BotRpcRequest::SetSoul { bot_id, .. }
         | BotRpcRequest::ForgetMemoryFact { bot_id, .. }
@@ -4028,13 +4063,17 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "missing required 'title'".to_owned())?
                     .to_owned();
-                let status = parse_optional_mcp_status(arguments)?;
+                let ask_decision = parse_optional_mcp_decision(arguments);
+                let mut status = parse_optional_mcp_status(arguments)?;
+                if status.is_none() && ask_decision.is_some() {
+                    status = Some(BotItemStatus::NeedsYou);
+                }
                 let waiting_reason = arguments
                     .get("waiting_reason")
                     .or_else(|| arguments.get("note"))
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
-                let item = mgr
+                let created = mgr
                     .items
                     .create_item(
                         &CreateBotItemParams {
@@ -4056,8 +4095,41 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         ts,
                     )
                     .map_err(|e| e.to_string())?;
+                let item = if let Some(decision) = ask_decision {
+                    let comment = arguments
+                        .get("comment")
+                        .or_else(|| arguments.get("context"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| Some(decision.question.clone()));
+                    mgr.items
+                        .update_item(
+                            &UpdateBotItemParams {
+                                item_id: created.uid,
+                                title: None,
+                                description: None,
+                                done_means: None,
+                                status: None,
+                                comment,
+                                decisions: vec![decision],
+                                close_note: None,
+                                snoozed_until_ms: FieldPatch::Unchanged,
+                                waiting_reason: None,
+                            },
+                            &actor,
+                            ts,
+                        )
+                        .map_err(|e| e.to_string())?
+                } else {
+                    created
+                };
                 reg.notify_orch();
-                serde_json::to_string(&item).map_err(|e| e.to_string())
+                let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
+                Ok(tool_relay::attach_ask_advice_to_mcp_result(
+                    "items_create",
+                    arguments,
+                    raw,
+                ))
             }
             "items_update" => {
                 let raw_item_id = arguments
@@ -4068,12 +4140,17 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .ok_or_else(|| "missing required 'item_id'".to_owned())?;
                 let item_id = qualify_bot_item_id(&ctx.bot_id, raw_item_id);
                 ensure_bot_owns_item(&mgr.items, &ctx.bot_id, &item_id)?;
-                let status = parse_optional_mcp_status(arguments)?;
+                let ask_decision = parse_optional_mcp_decision(arguments);
+                let mut status = parse_optional_mcp_status(arguments)?;
+                if status.is_none() && ask_decision.is_some() {
+                    status = Some(BotItemStatus::NeedsYou);
+                }
                 let waiting_reason = arguments
                     .get("waiting_reason")
                     .or_else(|| arguments.get("note"))
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                let decisions = ask_decision.into_iter().collect();
                 let item = mgr
                     .items
                     .update_item(
@@ -4094,9 +4171,10 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                             status,
                             comment: arguments
                                 .get("comment")
+                                .or_else(|| arguments.get("context"))
                                 .and_then(Value::as_str)
                                 .map(ToOwned::to_owned),
-                            decisions: Vec::new(),
+                            decisions,
                             close_note: arguments
                                 .get("close_note")
                                 .and_then(Value::as_str)
@@ -4109,7 +4187,12 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     )
                     .map_err(|e| e.to_string())?;
                 reg.notify_orch();
-                serde_json::to_string(&item).map_err(|e| e.to_string())
+                let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
+                Ok(tool_relay::attach_ask_advice_to_mcp_result(
+                    "items_update",
+                    arguments,
+                    raw,
+                ))
             }
             "memory_get" => {
                 let content = mgr
@@ -4442,6 +4525,12 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         .map_err(|e| e.to_string())?;
                     created.uid
                 };
+                let ask_comment = arguments
+                    .get("comment")
+                    .or_else(|| arguments.get("context"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(question);
                 let asked = mgr
                     .items
                     .update_item(
@@ -4451,7 +4540,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                             description: None,
                             done_means: None,
                             status: None,
-                            comment: Some(question),
+                            comment: Some(ask_comment),
                             decisions: vec![decision],
                             close_note: None,
                             snoozed_until_ms: FieldPatch::Unchanged,
@@ -4462,7 +4551,12 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     )
                     .map_err(|e| e.to_string())?;
                 reg.notify_orch();
-                serde_json::to_string(&asked).map_err(|e| e.to_string())
+                let raw = serde_json::to_string(&asked).map_err(|e| e.to_string())?;
+                Ok(tool_relay::attach_ask_advice_to_mcp_result(
+                    "ask_owner",
+                    arguments,
+                    raw,
+                ))
             }
             "reply" => {
                 let text = arguments
@@ -4634,6 +4728,39 @@ fn parse_optional_mcp_status(arguments: &Value) -> Result<Option<BotItemStatus>,
         format!(
             "invalid 'status' value '{trimmed}': expected one of planned, working, waiting, needs_you, needs-you, done, canceled"
         )
+    })
+}
+
+fn parse_optional_mcp_decision(arguments: &Value) -> Option<BotItemDecision> {
+    let question = arguments
+        .get("ask")
+        .or_else(|| arguments.get("question"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let options: Vec<String> = arguments
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let recommended = arguments
+        .get("recommended")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let multi = arguments
+        .get("multi")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(BotItemDecision {
+        question,
+        options,
+        recommended,
+        multi,
     })
 }
 
@@ -8309,6 +8436,319 @@ mod tests {
             room.active_turns
         );
 
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recent_chats_rpc_and_mcp_ask_advice_end_to_end() {
+        let state = std::env::temp_dir().join(format!(
+            "krill-bots-ctx-advice-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "ContextAdvisor".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        let home_sid = SessionId(810);
+        let peer_sid = SessionId(811);
+        let _p1 = reg
+            .insert_mock_live_session_for_test(home_sid, state.clone())
+            .unwrap();
+        let _p2 = reg
+            .insert_mock_live_session_for_test(peer_sid, state.clone())
+            .unwrap();
+        let now = now_ms();
+        {
+            let mut sessions = crate::session::lock(mgr.runtime.sessions_for_test());
+            for (sid, label, kind) in [
+                (home_sid, "Home".to_owned(), BotSessionKind::Home),
+                (
+                    peer_sid,
+                    "Release checklist".to_owned(),
+                    BotSessionKind::Chat,
+                ),
+            ] {
+                sessions.insert(
+                    sid,
+                    runtime::BotSessionBinding {
+                        bot_id: bot.id.clone(),
+                        link_id: None,
+                        kind,
+                        memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                        chat_offset: 0,
+                        explicit_reply_posted: false,
+                        launch_token: None,
+                        pid: std::process::id(),
+                        label,
+                        label_source: crate::bots::runtime::BotChatLabelSource::User,
+                        first_prompt: None,
+                        created_at_ms: now,
+                        owner_turn_pending: false,
+                        last_prompt: None,
+                        status_message_id: None,
+                        rate_limit_pause: None,
+                    },
+                );
+            }
+        }
+
+        // Bot session peer is authorized to call ListBotRecentChats (read-only) and excludes self.
+        let resp = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(home_sid),
+            false,
+            BotRpcRequest::ListBotRecentChats {
+                bot_id: bot.id.clone(),
+                exclude_session_id: Some(home_sid),
+            },
+        );
+        let BotRpcResponse::BotRecentChats(chats) = resp else {
+            panic!("expected BotRecentChats, got {resp:?}");
+        };
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].session_id, peer_sid);
+        assert_eq!(chats[0].title, "Release checklist");
+
+        // MCP ask_owner attaches advice when ask fails lint, and omits it when clean.
+        let handler = DaemonBuiltinMcpHandler {
+            registry: Arc::downgrade(&reg),
+            manager: Arc::downgrade(&mgr),
+        };
+        let ctx = tool_relay::BuiltinMcpCallContext {
+            bot_id: bot.id.clone(),
+            session_id: Some(home_sid),
+            link: None,
+        };
+        let bad_ask = handler
+            .call_tool(
+                &ctx,
+                "ask_owner",
+                &json!({
+                    "title": "Decision",
+                    "question": "Choose one: A) Staging B) Prod?"
+                }),
+            )
+            .unwrap();
+        let bad_val: Value = serde_json::from_str(&bad_ask).unwrap();
+        assert_eq!(bad_val["advice"]["code"], "prose_choices");
+
+        let good_ask = handler
+            .call_tool(
+                &ctx,
+                "ask_owner",
+                &json!({
+                    "title": "Clean decision",
+                    "question": "Deploy staging now?",
+                    "options": ["Yes", "No"]
+                }),
+            )
+            .unwrap();
+        let good_val: Value = serde_json::from_str(&good_ask).unwrap();
+        assert!(good_val.get("advice").is_none());
+
+        // MCP items_update with ask triggers advice too.
+        let uid = good_val["uid"].as_str().unwrap().to_owned();
+        let bad_upd = handler
+            .call_tool(
+                &ctx,
+                "items_update",
+                &json!({
+                    "item_id": uid,
+                    "ask": "Review commit a1b2c3d4e5f6?",
+                    "options": ["Approve", "Revert"]
+                }),
+            )
+            .unwrap();
+        let bad_upd_val: Value = serde_json::from_str(&bad_upd).unwrap();
+        assert_eq!(bad_upd_val["advice"]["code"], "jargon");
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_bot_recent_chats_rpc_denies_cross_bot_reads_and_hides_external_group() {
+        let state = std::env::temp_dir().join(format!(
+            "krill-bots-recent-h4-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let mk_bot = |name: &str| {
+            let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                    name: name.to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                })),
+            ) else {
+                panic!("expected Bot");
+            };
+            bot
+        };
+        let bot_a = mk_bot("AlphaBot");
+        let bot_b = mk_bot("BetaBot");
+
+        let home_a = SessionId(830);
+        let chat_a = SessionId(831);
+        let ext_a = SessionId(832);
+        let group_a = SessionId(833);
+        let home_b = SessionId(834);
+        let chat_b = SessionId(835);
+        let mut peers = Vec::new();
+        for sid in [home_a, chat_a, ext_a, group_a, home_b, chat_b] {
+            peers.push(
+                reg.insert_mock_live_session_for_test(sid, state.clone())
+                    .unwrap(),
+            );
+        }
+
+        let now = now_ms();
+        {
+            let mut sessions = crate::session::lock(mgr.runtime.sessions_for_test());
+            let mut mk = |sid: SessionId,
+                          bot_id: &BotId,
+                          label: &str,
+                          kind: BotSessionKind,
+                          link_id: Option<&str>| {
+                sessions.insert(
+                    sid,
+                    runtime::BotSessionBinding {
+                        bot_id: bot_id.clone(),
+                        link_id: link_id.map(ToOwned::to_owned),
+                        kind,
+                        memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                        chat_offset: 0,
+                        explicit_reply_posted: false,
+                        launch_token: None,
+                        pid: std::process::id(),
+                        label: label.to_owned(),
+                        label_source: crate::bots::runtime::BotChatLabelSource::User,
+                        first_prompt: None,
+                        created_at_ms: now,
+                        owner_turn_pending: false,
+                        last_prompt: None,
+                        status_message_id: None,
+                        rate_limit_pause: None,
+                    },
+                );
+            };
+            mk(home_a, &bot_a.id, "Alpha Home", BotSessionKind::Home, None);
+            mk(
+                chat_a,
+                &bot_a.id,
+                "Alpha Private",
+                BotSessionKind::Chat,
+                None,
+            );
+            mk(
+                ext_a,
+                &bot_a.id,
+                "Alpha Slack",
+                BotSessionKind::External,
+                Some("slack:T1:C1:1.0"),
+            );
+            mk(
+                group_a,
+                &bot_a.id,
+                "Alpha Group",
+                BotSessionKind::Group,
+                None,
+            );
+            mk(home_b, &bot_b.id, "Beta Home", BotSessionKind::Home, None);
+            mk(chat_b, &bot_b.id, "Beta Secret", BotSessionKind::Chat, None);
+        }
+
+        // Bot A reading its own recent chats succeeds and excludes External/Group sessions.
+        let own_resp = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(home_a),
+            false,
+            BotRpcRequest::ListBotRecentChats {
+                bot_id: bot_a.id.clone(),
+                exclude_session_id: Some(home_a),
+            },
+        );
+        let BotRpcResponse::BotRecentChats(own_chats) = own_resp else {
+            panic!("expected BotRecentChats for own bot, got {own_resp:?}");
+        };
+        assert_eq!(own_chats.len(), 1);
+        assert_eq!(own_chats[0].session_id, chat_a);
+
+        // Bot A attempting to read Bot B's recent chats MUST be denied.
+        let cross_resp = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(home_a),
+            false,
+            BotRpcRequest::ListBotRecentChats {
+                bot_id: bot_b.id.clone(),
+                exclude_session_id: None,
+            },
+        );
+        match cross_resp {
+            BotRpcResponse::Error(msg) => {
+                assert!(
+                    msg.contains("permission denied"),
+                    "expected permission denied error, got: {msg}"
+                );
+            }
+            other => panic!("expected permission denied for cross-bot read, got {other:?}"),
+        }
+
+        // Owner RPC (peer_session = None) can still inspect Bot B's recent chats.
+        let owner_resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::ListBotRecentChats {
+                bot_id: bot_b.id.clone(),
+                exclude_session_id: Some(home_b),
+            },
+        );
+        let BotRpcResponse::BotRecentChats(b_chats) = owner_resp else {
+            panic!("expected owner BotRecentChats for Bot B, got {owner_resp:?}");
+        };
+        assert_eq!(b_chats.len(), 1);
+        assert_eq!(b_chats[0].session_id, chat_b);
+
+        drop(peers);
         mgr.shutdown();
         fs::remove_dir_all(&state).ok();
     }

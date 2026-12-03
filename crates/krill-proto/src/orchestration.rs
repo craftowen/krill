@@ -93,9 +93,152 @@ impl TaskStatus {
     }
 }
 
-pub const MAX_WORKER_DEPTH: u32 = 3;
-pub const DEFAULT_MAX_WORKER_DEPTH: u32 = MAX_WORKER_DEPTH;
+/// Worker nesting limit; a backstop against runaway loops of workers starting workers (Orca parity).
+pub const NESTED_WORKER_MAX_DEPTH_DEFAULT: u32 = 4;
+/// Root coordinators are depth 0; the first generation of workers is depth 1.
+pub const ROOT_DISPATCH_DEPTH: u32 = 0;
+/// Depth of a worker started by a root coordinator (no parent dispatch). With `max_depth = N`,
+/// workers may occupy depths `1..=N`, i.e. exactly `N` generations.
+pub const FIRST_WORKER_DEPTH: u32 = ROOT_DISPATCH_DEPTH + 1;
+pub const MAX_WORKER_DEPTH: u32 = NESTED_WORKER_MAX_DEPTH_DEFAULT;
+pub const DEFAULT_MAX_WORKER_DEPTH: u32 = NESTED_WORKER_MAX_DEPTH_DEFAULT;
+pub const NESTED_WORKER_DEPTH_EXCEEDED_CODE: &str = "nested_worker_depth_exceeded";
+pub const NESTED_WORKER_DEPTH_EXCEEDED_NEXT_STEPS: [&str; 2] = [
+    "Finish the task in this terminal instead of starting another worker.",
+    "To allow deeper nesting, ask the user to raise \"Nested worker depth\" in Settings → Orchestration of the Krill desktop app.",
+];
+/// Krill's canonical sender for a worker's background-task wake: not the coordinator, and no new work.
+pub const BACKGROUND_WAKE_SENDER: &str = "krill:background-tasks";
+/// Default value for `orchestration_worker_auto_release_enabled` (Orca `orchestrationWorkerAutoReleaseEnabled`).
+pub const ORCHESTRATION_WORKER_AUTO_RELEASE_ENABLED_DEFAULT: bool = true;
 pub const MAX_STORE_BYTES: u64 = MAX_ORCH_BYTES;
+
+/// Structured error returned when starting a nested worker exceeds `max_depth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NestedWorkerDepthExceededError {
+    pub code: String,
+    pub message: String,
+    pub child_depth: u32,
+    pub max_depth: u32,
+    pub next_steps: Vec<String>,
+}
+
+impl NestedWorkerDepthExceededError {
+    #[must_use]
+    pub fn new(child_depth: u32, max_depth: u32) -> Self {
+        Self {
+            code: NESTED_WORKER_DEPTH_EXCEEDED_CODE.to_owned(),
+            message: nested_worker_depth_exceeded_message(child_depth, max_depth),
+            child_depth,
+            max_depth,
+            next_steps: NESTED_WORKER_DEPTH_EXCEEDED_NEXT_STEPS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn format_error(&self) -> String {
+        format!(
+            "{}: {} Next steps: {}",
+            self.code,
+            self.message,
+            self.next_steps.join(" ")
+        )
+    }
+}
+
+/// Exact Orca wording for nested worker depth refusal.
+#[must_use]
+pub fn nested_worker_depth_exceeded_message(child_depth: u32, max_depth: u32) -> String {
+    let unit = if max_depth == 1 { "level" } else { "levels" };
+    format!(
+        "Workers can nest at most {max_depth} {unit} deep, so this worker can't start another (depth {child_depth}). Finish this task here."
+    )
+}
+
+/// Rejects invalid zero values back to the default so malformed settings cannot disable the depth fence.
+#[must_use]
+pub const fn resolve_nested_worker_max_depth(raw: Option<u32>) -> u32 {
+    match raw {
+        Some(v) if v >= 1 => v,
+        _ => NESTED_WORKER_MAX_DEPTH_DEFAULT,
+    }
+}
+
+/// Checks whether `child_depth` is permitted under `max_depth`.
+pub fn check_nested_worker_depth(
+    child_depth: u32,
+    max_depth: u32,
+) -> Result<(), NestedWorkerDepthExceededError> {
+    if child_depth > max_depth {
+        return Err(NestedWorkerDepthExceededError::new(child_depth, max_depth));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `from` names a background-task wake sender (Krill or Orca aliases).
+#[must_use]
+pub fn is_background_wake_sender(from: &str) -> bool {
+    matches!(
+        from.trim(),
+        "krill:background-tasks" | "krill-bg-wake" | "orca:background-tasks" | "orca-bg-wake"
+    )
+}
+
+/// Canonicalizes a sender name so all background-task wake aliases store under [`BACKGROUND_WAKE_SENDER`].
+#[must_use]
+pub fn canonical_sender_name(from: &str) -> &str {
+    if is_background_wake_sender(from) {
+        BACKGROUND_WAKE_SENDER
+    } else {
+        from.trim()
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OrchestrationSettingsSubset {
+    #[serde(default, alias = "nestedWorkerMaxDepth")]
+    nested_worker_max_depth: Option<u32>,
+    #[serde(default, alias = "orchestrationWorkerAutoReleaseEnabled")]
+    orchestration_worker_auto_release_enabled: Option<bool>,
+}
+
+/// Reads `nested_worker_max_depth` from `<state_dir>/settings.toml`, defaulting to [`NESTED_WORKER_MAX_DEPTH_DEFAULT`].
+#[must_use]
+pub fn load_nested_worker_max_depth(state_dir: &Path) -> u32 {
+    let raw = fs::read_to_string(state_dir.join("settings.toml"))
+        .ok()
+        .and_then(|s| toml::from_str::<OrchestrationSettingsSubset>(&s).ok())
+        .and_then(|s| s.nested_worker_max_depth);
+    resolve_nested_worker_max_depth(raw).min(MAX_WORKER_DEPTH)
+}
+
+/// Reads `orchestration_worker_auto_release_enabled` from `<state_dir>/settings.toml` (default `true`).
+#[must_use]
+pub fn load_auto_release_enabled(state_dir: &Path) -> bool {
+    fs::read_to_string(state_dir.join("settings.toml"))
+        .ok()
+        .and_then(|s| toml::from_str::<OrchestrationSettingsSubset>(&s).ok())
+        .and_then(|s| s.orchestration_worker_auto_release_enabled)
+        .unwrap_or(ORCHESTRATION_WORKER_AUTO_RELEASE_ENABLED_DEFAULT)
+}
+
+/// Reason a worker dispatch is not eligible for automatic terminal/session release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoReleaseSkipReason {
+    Disabled,
+    NotSettled,
+    AlreadyReleased,
+    Retained,
+    BorrowedSession,
+    NoWorkerDoneRecorded,
+    PendingQuestion,
+    UnreadMail,
+    ActiveChildWorkers,
+}
 
 /// Retain action/status extension; older peers receive the preserved-session stopped state.
 pub const FEAT_ORCH_RETAIN: u64 = 1 << 19;
@@ -359,6 +502,24 @@ pub struct OrchMessage {
     #[serde(default)]
     pub acked: bool,
     pub created_at_ms: u64,
+}
+
+impl OrchMessage {
+    /// Returns `true` when this message originated from a background-task wake sender.
+    #[must_use]
+    pub fn is_background_wake(&self) -> bool {
+        is_background_wake_sender(&self.from)
+    }
+
+    /// Background-task wakes never count as new coordinator work.
+    #[must_use]
+    pub fn is_coordinator_work(&self) -> bool {
+        !self.is_background_wake()
+            && matches!(
+                self.msg_type,
+                MessageType::Dispatch | MessageType::Question | MessageType::DecisionGate
+            )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1465,11 +1626,14 @@ impl OrchestrationStore {
             run_id,
             task_id,
             worker_name,
-            0,
+            FIRST_WORKER_DEPTH,
             DEFAULT_MAX_WORKER_DEPTH,
         )
     }
 
+    /// `max_depth` is the effective limit: callers resolve a missing wire value
+    /// (`WorkerStartSpec::max_depth == None`) to [`DEFAULT_MAX_WORKER_DEPTH`] so older or newer
+    /// clients that omit it get this daemon's default, while explicit overrides are honored.
     pub fn validate_worker_start_with_depth(
         &self,
         run_id: &str,
@@ -1478,15 +1642,16 @@ impl OrchestrationStore {
         depth: u32,
         max_depth: u32,
     ) -> io::Result<()> {
+        if max_depth == 0 {
+            return Err(invalid("max_depth must be at least 1"));
+        }
         if max_depth > MAX_WORKER_DEPTH {
             return Err(invalid(format!(
                 "max_depth {max_depth} exceeds daemon maximum {MAX_WORKER_DEPTH}"
             )));
         }
-        if depth > max_depth {
-            return Err(invalid(format!(
-                "nested worker depth {depth} exceeds max_depth {max_depth}"
-            )));
+        if let Err(err) = check_nested_worker_depth(depth, max_depth) {
+            return Err(invalid(err.format_error()));
         }
         if !self.runs.iter().any(|r| r.id == run_id) {
             return Err(not_found(format!("run not found: {run_id}")));
@@ -1564,7 +1729,7 @@ impl OrchestrationStore {
             session_id,
             cwd,
             prompt,
-            0,
+            FIRST_WORKER_DEPTH,
             DEFAULT_MAX_WORKER_DEPTH,
         )
     }
@@ -1711,7 +1876,7 @@ impl OrchestrationStore {
             spec.session_id,
             spec.cwd.as_deref().unwrap_or_default(),
             spec.prompt.as_deref().unwrap_or_default(),
-            spec.depth.unwrap_or(0),
+            spec.depth.unwrap_or(FIRST_WORKER_DEPTH),
             spec.max_depth.unwrap_or(DEFAULT_MAX_WORKER_DEPTH),
         )?;
         dispatch.session_origin = if spec.session_id.is_some() {
@@ -2166,11 +2331,13 @@ impl OrchestrationStore {
     }
 
     pub fn send_message(&mut self, params: &SendParams) -> io::Result<Vec<OrchMessage>> {
-        let from = params.from.trim();
+        let raw_from = params.from.trim();
         let to = params.to.trim();
-        if from.is_empty() || to.is_empty() {
+        if raw_from.is_empty() || to.is_empty() {
             return Err(invalid("from and to must not be empty"));
         }
+        let from = canonical_sender_name(raw_from);
+        let is_bg_wake = is_background_wake_sender(from);
         let summary = params.summary.trim();
         if summary.is_empty() {
             return Err(invalid("message summary must not be empty"));
@@ -2181,11 +2348,29 @@ impl OrchestrationStore {
                 "message exceeds {MAX_MESSAGE_BYTES} byte limit (summary + body); put the detail in a file and send its path"
             )));
         }
+        if is_bg_wake
+            && matches!(
+                params.msg_type,
+                MessageType::WorkerDone | MessageType::Dispatch
+            )
+        {
+            return Err(invalid(
+                "background wake sender cannot settle worker_done or dispatch new coordinator work",
+            ));
+        }
 
         let now = now_ms();
-        let mut resolved_task_id = params.task_id.clone();
+        let mut resolved_task_id = if is_bg_wake {
+            None
+        } else {
+            params.task_id.clone()
+        };
         let mut resolved_run_id = params.run_id.clone();
-        let mut resolved_dispatch_id = params.dispatch_id.clone();
+        let mut resolved_dispatch_id = if is_bg_wake {
+            None
+        } else {
+            params.dispatch_id.clone()
+        };
         let mut worker_done_failed: Option<bool> = None;
 
         if params.msg_type == MessageType::WorkerDone {
@@ -2314,22 +2499,25 @@ impl OrchestrationStore {
         }
 
         if resolved_run_id.is_none() {
-            resolved_run_id = self
-                .dispatches
-                .iter()
-                .rev()
-                .find(|d| {
-                    d.worker_name == from
-                        && d.release_state != DispatchReleaseState::Released
-                        && !matches!(
-                            d.status,
-                            DispatchStatus::Abandoned
-                                | DispatchStatus::Failed
-                                | DispatchStatus::Released
-                        )
-                })
-                .map(|d| d.run_id.clone())
-                .or_else(|| self.current_run_id.clone());
+            resolved_run_id = if is_bg_wake {
+                self.current_run_id.clone()
+            } else {
+                self.dispatches
+                    .iter()
+                    .rev()
+                    .find(|d| {
+                        d.worker_name == from
+                            && d.release_state != DispatchReleaseState::Released
+                            && !matches!(
+                                d.status,
+                                DispatchStatus::Abandoned
+                                    | DispatchStatus::Failed
+                                    | DispatchStatus::Released
+                            )
+                    })
+                    .map(|d| d.run_id.clone())
+                    .or_else(|| self.current_run_id.clone())
+            };
         }
         let status_override = worker_done_failed.and_then(|failed| {
             resolved_dispatch_id.as_deref().map(|disp_id| {
@@ -2842,6 +3030,145 @@ impl OrchestrationStore {
             .get(idx)
             .cloned()
             .ok_or_else(|| not_found("dispatch missing"))
+    }
+
+    /// Returns `true` when at least one `worker_done` message is recorded for `dispatch_id`.
+    #[must_use]
+    pub fn has_worker_done_message(&self, dispatch_id: &str) -> bool {
+        self.messages.iter().any(|m| {
+            m.msg_type == MessageType::WorkerDone && m.dispatch_id.as_deref() == Some(dispatch_id)
+        })
+    }
+
+    /// Returns `true` when an acknowledged `worker_done` message is recorded for `dispatch_id`.
+    #[must_use]
+    pub fn has_acked_worker_done_message(&self, dispatch_id: &str) -> bool {
+        self.messages.iter().any(|m| {
+            m.msg_type == MessageType::WorkerDone
+                && m.acked
+                && m.dispatch_id.as_deref() == Some(dispatch_id)
+        })
+    }
+
+    /// Returns `true` when `dispatch` has an unanswered question or pending decision gate.
+    #[must_use]
+    pub fn has_pending_questions_for(&self, dispatch: &Dispatch) -> bool {
+        let pending_gate = self.gates.iter().any(|g| {
+            g.status == GateStatus::Pending
+                && g.from == dispatch.worker_name
+                && g.run_id.as_deref().is_none_or(|rid| rid == dispatch.run_id)
+        });
+        if pending_gate {
+            return true;
+        }
+        self.messages.iter().any(|m| {
+            if m.msg_type != MessageType::Question {
+                return false;
+            }
+            if m.run_id
+                .as_deref()
+                .is_some_and(|rid| rid != dispatch.run_id)
+            {
+                return false;
+            }
+            let involves_worker = m.from == dispatch.worker_name
+                || m.to == dispatch.worker_name
+                || m.dispatch_id.as_deref() == Some(dispatch.id.as_str());
+            if !involves_worker {
+                return false;
+            }
+            !self.messages.iter().any(|ans| {
+                ans.msg_type == MessageType::Answer
+                    && ans.reply_to.as_deref() == Some(m.id.as_str())
+            })
+        })
+    }
+
+    /// Returns `true` when `dispatch.worker_name` has unread non-initial mail in this run.
+    #[must_use]
+    pub fn has_unread_mail_for(&self, dispatch: &Dispatch) -> bool {
+        self.messages.iter().any(|m| {
+            if m.acked || m.to != dispatch.worker_name {
+                return false;
+            }
+            if m.run_id
+                .as_deref()
+                .is_some_and(|rid| rid != dispatch.run_id)
+            {
+                return false;
+            }
+            // The worker's own initial Dispatch notification does not block releasing after worker_done.
+            if m.msg_type == MessageType::Dispatch
+                && m.dispatch_id.as_deref() == Some(dispatch.id.as_str())
+            {
+                return false;
+            }
+            if m.msg_type == MessageType::Heartbeat {
+                return false;
+            }
+            true
+        })
+    }
+
+    /// Returns `true` when this run still has any active deeper-nested child worker.
+    #[must_use]
+    pub fn has_active_child_workers(&self, dispatch: &Dispatch) -> bool {
+        self.dispatches.iter().any(|other| {
+            other.id != dispatch.id
+                && other.run_id == dispatch.run_id
+                && other.status == DispatchStatus::Active
+                && other.depth > dispatch.depth
+        })
+    }
+
+    /// Evaluates whether a worker dispatch is eligible for automatic session release.
+    pub fn evaluate_auto_release(
+        &self,
+        dispatch: &Dispatch,
+        auto_release_enabled: bool,
+    ) -> Result<(), AutoReleaseSkipReason> {
+        if !auto_release_enabled {
+            return Err(AutoReleaseSkipReason::Disabled);
+        }
+        if dispatch.is_released() {
+            return Err(AutoReleaseSkipReason::AlreadyReleased);
+        }
+        if dispatch.release_state == DispatchReleaseState::Retained
+            || dispatch.status == DispatchStatus::Retained
+        {
+            return Err(AutoReleaseSkipReason::Retained);
+        }
+        if dispatch.status == DispatchStatus::Active {
+            return Err(AutoReleaseSkipReason::NotSettled);
+        }
+        if dispatch.session_origin != DispatchSessionOrigin::Created {
+            return Err(AutoReleaseSkipReason::BorrowedSession);
+        }
+        if !self.has_worker_done_message(&dispatch.id) {
+            return Err(AutoReleaseSkipReason::NoWorkerDoneRecorded);
+        }
+        if self.has_pending_questions_for(dispatch) {
+            return Err(AutoReleaseSkipReason::PendingQuestion);
+        }
+        if self.has_unread_mail_for(dispatch) {
+            return Err(AutoReleaseSkipReason::UnreadMail);
+        }
+        if self.has_active_child_workers(dispatch) {
+            return Err(AutoReleaseSkipReason::ActiveChildWorkers);
+        }
+        Ok(())
+    }
+
+    /// Returns all settled worker dispatches currently eligible for auto-release.
+    #[must_use]
+    pub fn auto_release_eligible_dispatches(&self, auto_release_enabled: bool) -> Vec<&Dispatch> {
+        if !auto_release_enabled {
+            return Vec::new();
+        }
+        self.dispatches
+            .iter()
+            .filter(|d| self.evaluate_auto_release(d, true).is_ok())
+            .collect()
     }
 
     pub fn reset(&mut self, run_id: Option<&str>) {
@@ -5931,7 +6258,13 @@ mod mailbox_and_worker_safety_tests {
         let task = store.create_task(&run.id, "task", "", vec![])?;
         assert!(
             store
-                .validate_worker_start_with_depth(&run.id, Some(&task.id), "w", 0, 4)
+                .validate_worker_start_with_depth(
+                    &run.id,
+                    Some(&task.id),
+                    "w",
+                    0,
+                    MAX_WORKER_DEPTH.saturating_add(1),
+                )
                 .is_err()
         );
         for attempt in 0..3 {
@@ -7232,5 +7565,294 @@ mod frame_bound_tests {
             .insert("/tmp/wt-ms".to_owned(), 1_700_000_123);
         let cp = store.checkpoint("/tmp/wt-ms");
         assert_eq!(cp.updated_at_ms, Some(1_700_000_123_000));
+    }
+
+    #[test]
+    fn first_worker_is_depth_1_and_max_depth_counts_generations_exactly() -> io::Result<()> {
+        assert_eq!(FIRST_WORKER_DEPTH, 1);
+        let mut store = OrchestrationStore::default();
+        let run = store.create_run("generations", None)?;
+        let spec = |worker: &str, depth: Option<u32>, max_depth: Option<u32>| WorkerStartSpec {
+            run_id: Some(run.id.clone()),
+            worker: Some(worker.to_owned()),
+            agent: Some("claude".to_owned()),
+            cwd: Some("/tmp".to_owned()),
+            prompt: Some("p".to_owned()),
+            depth,
+            max_depth,
+            ..WorkerStartSpec::default()
+        };
+
+        // A root coordinator's first worker is generation 1 even when no depth is sent.
+        let first = store.start_worker_configured(&spec("gen1", None, None))?;
+        assert_eq!(first.depth, 1);
+        let plain = store.start_worker(&run.id, None, "plain", "claude", None, "/tmp", "p")?;
+        assert_eq!(plain.depth, FIRST_WORKER_DEPTH);
+
+        // `max_depth = None` falls back to the daemon default: depths 1..=4 are allowed.
+        for depth in 2..=DEFAULT_MAX_WORKER_DEPTH {
+            store.start_worker_configured(&spec(&format!("gen{depth}"), Some(depth), None))?;
+        }
+        let too_deep = store
+            .start_worker_configured(&spec("gen5", Some(DEFAULT_MAX_WORKER_DEPTH + 1), None))
+            .unwrap_err();
+        assert!(
+            too_deep
+                .to_string()
+                .contains(NESTED_WORKER_DEPTH_EXCEEDED_CODE)
+        );
+
+        // An explicit `max_depth = 2` allows exactly two generations (depths 1 and 2).
+        store.start_worker_configured(&spec("lim1", None, Some(2)))?;
+        store.start_worker_configured(&spec("lim2", Some(2), Some(2)))?;
+        assert!(
+            store
+                .start_worker_configured(&spec("lim3", Some(3), Some(2)))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_worker_depth_allows_4_and_refuses_5_with_orca_message() -> io::Result<()> {
+        assert_eq!(NESTED_WORKER_MAX_DEPTH_DEFAULT, 4);
+        assert_eq!(ROOT_DISPATCH_DEPTH, 0);
+        assert_eq!(resolve_nested_worker_max_depth(None), 4);
+        assert_eq!(resolve_nested_worker_max_depth(Some(0)), 4);
+        assert_eq!(resolve_nested_worker_max_depth(Some(2)), 2);
+        assert_eq!(
+            nested_worker_depth_exceeded_message(2, 1),
+            "Workers can nest at most 1 level deep, so this worker can't start another (depth 2). Finish this task here."
+        );
+        assert_eq!(
+            nested_worker_depth_exceeded_message(5, 4),
+            "Workers can nest at most 4 levels deep, so this worker can't start another (depth 5). Finish this task here."
+        );
+
+        let mut store = OrchestrationStore::default();
+        let run = store.create_run("depth-guard", None)?;
+        let d4 = store.start_worker_with_depth(
+            &run.id,
+            None,
+            "w4",
+            "claude",
+            Some(40),
+            "/tmp",
+            "depth 4 work",
+            4,
+            NESTED_WORKER_MAX_DEPTH_DEFAULT,
+        )?;
+        assert_eq!(d4.depth, 4);
+        assert_eq!(store.inferred_child_depth(Some(40)), Some(5));
+
+        let err = store
+            .start_worker_with_depth(
+                &run.id,
+                None,
+                "w5",
+                "claude",
+                None,
+                "/tmp",
+                "depth 5 work",
+                5,
+                NESTED_WORKER_MAX_DEPTH_DEFAULT,
+            )
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains(NESTED_WORKER_DEPTH_EXCEEDED_CODE), "{text}");
+        assert!(
+            text.contains(&nested_worker_depth_exceeded_message(5, 4)),
+            "{text}"
+        );
+        assert!(
+            text.contains(NESTED_WORKER_DEPTH_EXCEEDED_NEXT_STEPS[0]),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn background_wake_sender_canonicalizes_and_never_reparents_or_counts_as_coordinator_work()
+    -> io::Result<()> {
+        for alias in [
+            "krill:background-tasks",
+            "krill-bg-wake",
+            "orca:background-tasks",
+            "orca-bg-wake",
+        ] {
+            assert!(is_background_wake_sender(alias));
+            assert_eq!(canonical_sender_name(alias), BACKGROUND_WAKE_SENDER);
+        }
+        assert!(!is_background_wake_sender("coordinator"));
+        assert_eq!(canonical_sender_name(" worker-1 "), "worker-1");
+
+        let mut store = OrchestrationStore::default();
+        let run = store.create_run("bg-wake", Some(1))?;
+        let disp = store.start_worker_with_depth(
+            &run.id,
+            None,
+            "w1",
+            "claude",
+            Some(10),
+            "/tmp",
+            "do work",
+            1,
+            NESTED_WORKER_MAX_DEPTH_DEFAULT,
+        )?;
+
+        let sent = store.send_message(&SendParams {
+            from: "orca-bg-wake".to_owned(),
+            to: "w1".to_owned(),
+            msg_type: MessageType::Status,
+            summary: "background job exited".to_owned(),
+            body: "exit=0".to_owned(),
+            run_id: Some(run.id.clone()),
+            task_id: Some("task-should-not-attach".to_owned()),
+            dispatch_id: Some(disp.id.clone()),
+            outcome: None,
+            reply_to: None,
+        })?;
+        let msg = sent.first().unwrap();
+        assert_eq!(msg.from, BACKGROUND_WAKE_SENDER);
+        assert!(msg.is_background_wake());
+        assert!(!msg.is_coordinator_work());
+        assert_eq!(msg.dispatch_id, None);
+        assert_eq!(msg.task_id, None);
+
+        // Background wake cannot settle worker_done or dispatch new work.
+        for bad_type in [MessageType::WorkerDone, MessageType::Dispatch] {
+            assert!(
+                store
+                    .send_message(&SendParams {
+                        from: "krill-bg-wake".to_owned(),
+                        to: "w1".to_owned(),
+                        msg_type: bad_type,
+                        summary: "attempt".to_owned(),
+                        body: String::new(),
+                        run_id: Some(run.id.clone()),
+                        task_id: None,
+                        dispatch_id: Some(disp.id.clone()),
+                        outcome: None,
+                        reply_to: None,
+                    })
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_release_eligibility_guards_active_questions_mail_children_and_disabled()
+    -> io::Result<()> {
+        let mut store = OrchestrationStore::default();
+        let run = store.create_run("auto-rel", Some(1))?;
+        let parent = store.start_worker_with_depth(
+            &run.id,
+            None,
+            "parent",
+            "claude",
+            Some(10),
+            "/tmp",
+            "parent task",
+            1,
+            NESTED_WORKER_MAX_DEPTH_DEFAULT,
+        )?;
+        assert_eq!(
+            store.evaluate_auto_release(&parent, true),
+            Err(AutoReleaseSkipReason::NotSettled)
+        );
+
+        // Settle parent with worker_done
+        store.send_message(&SendParams {
+            from: "parent".to_owned(),
+            to: "coordinator".to_owned(),
+            msg_type: MessageType::WorkerDone,
+            summary: "parent done".to_owned(),
+            body: String::new(),
+            run_id: Some(run.id.clone()),
+            task_id: None,
+            dispatch_id: Some(parent.id.clone()),
+            outcome: Some("succeeded".to_owned()),
+            reply_to: None,
+        })?;
+        let parent_settled = store
+            .dispatches
+            .iter()
+            .find(|d| d.id == parent.id)
+            .unwrap()
+            .clone();
+
+        // Disabled blocks release
+        assert_eq!(
+            store.evaluate_auto_release(&parent_settled, false),
+            Err(AutoReleaseSkipReason::Disabled)
+        );
+        // Enabled with no blockers -> eligible!
+        assert_eq!(store.evaluate_auto_release(&parent_settled, true), Ok(()));
+
+        // Active child worker blocks parent release
+        let child = store.start_worker_with_depth(
+            &run.id,
+            None,
+            "child",
+            "claude",
+            Some(11),
+            "/tmp",
+            "child task",
+            2,
+            NESTED_WORKER_MAX_DEPTH_DEFAULT,
+        )?;
+        assert_eq!(
+            store.evaluate_auto_release(&parent_settled, true),
+            Err(AutoReleaseSkipReason::ActiveChildWorkers)
+        );
+        // Finish child -> parent unblocked again
+        store.send_message(&SendParams {
+            from: "child".to_owned(),
+            to: "parent".to_owned(),
+            msg_type: MessageType::WorkerDone,
+            summary: "child done".to_owned(),
+            body: String::new(),
+            run_id: Some(run.id.clone()),
+            task_id: None,
+            dispatch_id: Some(child.id.clone()),
+            outcome: Some("succeeded".to_owned()),
+            reply_to: None,
+        })?;
+        // Unread mail addressed to parent (child's worker_done!) blocks parent release!
+        assert_eq!(
+            store.evaluate_auto_release(&parent_settled, true),
+            Err(AutoReleaseSkipReason::UnreadMail)
+        );
+        // Ack parent's mail
+        let _ = store.check_messages(Some("parent"), &[], true, true);
+        assert_eq!(store.evaluate_auto_release(&parent_settled, true), Ok(()));
+
+        // Unanswered question blocks release until answered
+        let q = store.send_message(&SendParams {
+            from: "parent".to_owned(),
+            to: "coordinator".to_owned(),
+            msg_type: MessageType::Question,
+            summary: "need input".to_owned(),
+            body: String::new(),
+            run_id: Some(run.id.clone()),
+            task_id: None,
+            dispatch_id: Some(parent.id.clone()),
+            outcome: None,
+            reply_to: None,
+        })?;
+        assert_eq!(
+            store.evaluate_auto_release(&parent_settled, true),
+            Err(AutoReleaseSkipReason::PendingQuestion)
+        );
+        store.reply_message(&q.first().unwrap().id, "coordinator", "go ahead")?;
+        // Answer is unread in parent's inbox until acked
+        assert_eq!(
+            store.evaluate_auto_release(&parent_settled, true),
+            Err(AutoReleaseSkipReason::UnreadMail)
+        );
+        let _ = store.check_messages(Some("parent"), &[], true, true);
+        assert_eq!(store.evaluate_auto_release(&parent_settled, true), Ok(()));
+        Ok(())
     }
 }

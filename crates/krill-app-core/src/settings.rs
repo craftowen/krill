@@ -316,6 +316,15 @@ pub struct Settings {
     /// 채팅 한도 배너: 리셋 시각이 보이면 그 뒤에 이어서 진행하라는 프롬프트를 자동 전송(기본 켬, Orca #47221).
     #[serde(default = "default_true")]
     pub chat_auto_continue_after_rate_limit: bool,
+    /// 채팅 턴 하단에 수정 파일·증감 줄 수 요약 카드를 표시할지(기본 켬).
+    #[serde(default = "default_true")]
+    pub native_chat_turn_diff_summary: bool,
+    /// 완료된 최신 어시스턴트 응답 아래에 후속 프롬프트 제안 칩을 표시할지(기본 켬).
+    #[serde(default = "default_true")]
+    pub native_chat_prompt_suggestions: bool,
+    /// 채팅 마크다운의 차트·다이어그램·시각 코드 블록을 인라인 시각 카드로 렌더링할지(기본 켬).
+    #[serde(default = "default_true")]
+    pub native_chat_inline_visuals: bool,
     /// 재부팅이나 데몬 크래시로 터미널 워커가 끊어졌을 때 저장된 대화를 자동 재개할지(기본 끔, Orca #46643).
     #[serde(default)]
     pub resume_work_on_restart: bool,
@@ -336,10 +345,38 @@ pub struct Settings {
     /// 아바타 생성에 마지막으로 고른 로컬 에이전트(`codex`, `grok`, `agy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_generation_agent: Option<String>,
+    /// 중첩 워커 최대 깊이(Orca `nestedWorkerMaxDepth`, 기본 4).
+    #[serde(
+        default = "default_nested_worker_max_depth",
+        alias = "nestedWorkerMaxDepth"
+    )]
+    pub nested_worker_max_depth: u32,
+    /// 완료된 오케스트레이션 워커 세션 자동 해제(Orca `orchestrationWorkerAutoReleaseEnabled`, 기본 true).
+    #[serde(
+        default = "default_true",
+        alias = "orchestrationWorkerAutoReleaseEnabled"
+    )]
+    pub orchestration_worker_auto_release_enabled: bool,
+    /// 채팅 입력창에 프롬프트 캐시 만료 카운트다운 표시(기본 false, Orca parity).
+    #[serde(default)]
+    pub prompt_cache_timer_enabled: bool,
+    /// 프롬프트 캐시 TTL(밀리초, 기본 `300_000` = 5분, Orca parity).
+    #[serde(default = "default_prompt_cache_ttl_ms")]
+    pub prompt_cache_ttl_ms: u64,
+    /// 워크스페이스 자동 정리 정책(Orca `workspaceCleanupPolicy`, 기본 모든 규칙 꺼짐).
+    /// TOML 테이블은 스칼라 키 뒤에 와야 하므로 구조체 끝부분에 둔다.
+    #[serde(default, alias = "workspaceCleanupPolicy")]
+    pub workspace_cleanup_policy: krill_proto::workspace_cleanup::WorkspaceCleanupPolicy,
     /// 가져온 사용자 터미널 테마(Ghostty·Warp, OWE-956).
     /// TOML 테이블 배열(`[[terminal_custom_themes]]`)은 스칼라 키 뒤에 와야 하므로 구조체 맨 끝에 둔다.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_custom_themes: Vec<crate::ui::CustomTerminalTheme>,
+}
+
+pub const DEFAULT_PROMPT_CACHE_TTL_MS: u64 = 300_000;
+
+const fn default_prompt_cache_ttl_ms() -> u64 {
+    DEFAULT_PROMPT_CACHE_TTL_MS
 }
 
 pub const DEFAULT_TERMINAL_FONT_SIZE: u8 = 14;
@@ -427,6 +464,10 @@ fn step_f32(current: f32, dir: i8, step: f32, min: f32, max: f32) -> f32 {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_nested_worker_max_depth() -> u32 {
+    krill_proto::orchestration::NESTED_WORKER_MAX_DEPTH_DEFAULT
 }
 
 fn default_terminal_font_family() -> String {
@@ -530,6 +571,9 @@ impl Default for Settings {
             show_mobile_button: true,
             running_session_switch_policy: RunningSessionSwitchPolicy::Ask,
             chat_auto_continue_after_rate_limit: true,
+            native_chat_turn_diff_summary: true,
+            native_chat_prompt_suggestions: true,
+            native_chat_inline_visuals: true,
             resume_work_on_restart: false,
             bot_sidebar_sort: krill_ui::bot_types::BotSidebarSort::Manual,
             bot_sidebar_hide_paused: false,
@@ -538,6 +582,12 @@ impl Default for Settings {
             hide_bot_workspaces: true,
             bot_import_nudge_dismissed: false,
             avatar_generation_agent: None,
+            nested_worker_max_depth: default_nested_worker_max_depth(),
+            orchestration_worker_auto_release_enabled: true,
+            prompt_cache_timer_enabled: false,
+            prompt_cache_ttl_ms: DEFAULT_PROMPT_CACHE_TTL_MS,
+            workspace_cleanup_policy:
+                krill_proto::workspace_cleanup::WorkspaceCleanupPolicy::default(),
             terminal_custom_themes: Vec::new(),
         }
     }
@@ -1986,10 +2036,42 @@ pub fn chat_auto_continue_after_rate_limit(cx: &App) -> bool {
         .is_none_or(|c| c.settings.chat_auto_continue_after_rate_limit)
 }
 
+/// 채팅 턴 하단에 수정 파일·증감 줄 수 요약 카드를 표시할지. `init` 전이면 기본값 true.
+pub fn native_chat_turn_diff_summary(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_none_or(|c| c.settings.native_chat_turn_diff_summary)
+}
+
+/// 완료된 최신 어시스턴트 응답 아래에 후속 프롬프트 제안 칩을 표시할지. `init` 전이면 기본값 true.
+pub fn native_chat_prompt_suggestions(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_none_or(|c| c.settings.native_chat_prompt_suggestions)
+}
+
+/// 채팅 마크다운의 시각 코드 블록을 인라인 시각 카드로 렌더링할지. `init` 전이면 기본값 true.
+pub fn native_chat_inline_visuals(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_none_or(|c| c.settings.native_chat_inline_visuals)
+}
+
 /// 재부팅·데몬 크래시 뒤 중단된 터미널 워커 대화를 자동 재개할지. `init` 전이면 기본값 false.
 pub fn resume_work_on_restart(cx: &App) -> bool {
     cx.try_global::<Config>()
         .is_some_and(|c| c.settings.resume_work_on_restart)
+}
+
+/// 채팅 입력창에 프롬프트 캐시 카운트다운 배지를 표시할지. `init` 전이면 기본값 false.
+pub fn prompt_cache_timer_enabled(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_some_and(|c| c.settings.prompt_cache_timer_enabled)
+}
+
+/// 프롬프트 캐시 TTL(밀리초). `init` 전이면 기본값 `300_000`(5분).
+pub fn prompt_cache_ttl_ms(cx: &App) -> u64 {
+    cx.try_global::<Config>()
+        .map_or(DEFAULT_PROMPT_CACHE_TTL_MS, |c| {
+            c.settings.prompt_cache_ttl_ms
+        })
 }
 
 /// 사이드바 봇 섹션의 "봇 옵션". `init` 전이면 기본값.
@@ -9753,6 +9835,27 @@ impl SettingsView {
                 ),
             );
 
+        let prompt_cache_timer_row = crate::ui::group_row()
+            .child(self.search_focus.label(
+                p,
+                text::PROMPT_CACHE_TIMER_TITLE.get(),
+                Some(text::PROMPT_CACHE_TIMER_DESC.get()),
+            ))
+            .child(
+                layout::controls().child(
+                    layout::switch(
+                        p,
+                        "admin-prompt-cache-timer",
+                        s.prompt_cache_timer_enabled,
+                        false,
+                        |next, _, cx| {
+                            edit(cx, move |s| s.prompt_cache_timer_enabled = next);
+                        },
+                    )
+                    .aria_label(text::PROMPT_CACHE_TIMER_TITLE.get()),
+                ),
+            );
+
         // YOLO 토글은 `settings.toml` 저장과 함께 셸이 데몬에 적용할 권한 요청을 남긴다(Orca AgentPermissionsSetting 세그먼트).
         let yolo_seg = layout::segment(
             p,
@@ -9961,6 +10064,7 @@ impl SettingsView {
                     default_view_mode_row,
                     chat_auto_continue_row,
                     resume_work_on_restart_row,
+                    prompt_cache_timer_row,
                     hooks_row,
                     auto_setup_row,
                     quick_commands_row,
@@ -14027,6 +14131,9 @@ mod host_fence_tests {
                     precheck: mk_input(window, cx),
                     workspace_mode: krill_proto::schedule::WorkspaceMode::Reuse,
                     enabled: true,
+                    triggers: Vec::new(),
+                    once: None,
+                    created_at_ms: None,
                     error: None,
                 });
                 prompt.update(cx, |ta, cx| {

@@ -1518,6 +1518,7 @@ fn clear_command_resets_chat_calls_daemon_chat_clear_and_sends_provider_clear_co
                             ..Default::default()
                         },
                     ],
+                    context_usage: None,
                 },
             );
             shell.chat.workflow_call = Some(Arc::new(move |req: &str| {
@@ -1579,6 +1580,7 @@ fn clear_command_resets_chat_calls_daemon_chat_clear_and_sends_provider_clear_co
                     reset: false,
                     bound: false,
                     items: Vec::new(),
+                    context_usage: None,
                 },
             );
             assert!(shell.chat.logs[&local_key(SESSION)].items.is_empty());
@@ -1597,6 +1599,7 @@ fn clear_command_resets_chat_calls_daemon_chat_clear_and_sends_provider_clear_co
                         text: "fresh prompt".into(),
                         ..Default::default()
                     }],
+                    context_usage: None,
                 },
             );
             let log = &shell.chat.logs[&local_key(SESSION)];
@@ -1639,6 +1642,7 @@ fn clear_command_translates_to_new_for_codex_and_runs_from_autocomplete_and_quic
                     reset: false,
                     bound: true,
                     items: Vec::new(),
+                    context_usage: None,
                 },
             );
             shell.chat.prompt_delivery = Some(Delivery::Applied);
@@ -1794,6 +1798,7 @@ fn chat2_hiding_chat_tab_preserves_pending_prompt_while_terminal_switch_detaches
                     text: "keep me across tab switch".into(),
                     ..Default::default()
                 }],
+                context_usage: None,
             },
             None,
         );
@@ -2142,6 +2147,7 @@ fn chat6_initial_bind_with_reset_true_preserves_pending_epoch_and_reconciles(
                     text: "first message before bind".into(),
                     ..Default::default()
                 }],
+                context_usage: None,
             },
             None,
         );

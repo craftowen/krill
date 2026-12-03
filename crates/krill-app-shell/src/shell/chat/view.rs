@@ -188,7 +188,7 @@ impl Shell {
     }
 
     fn append_chat_segments<T: gpui::ParentElement>(
-        &self,
+        &mut self,
         mut container: T,
         text: &str,
         style: &SegmentStyle<'_>,
@@ -275,6 +275,33 @@ impl Shell {
                 ChatBodySegment::Code { lang, code } => {
                     let code_idx = next_code_idx;
                     next_code_idx += 1;
+                    if krill_app_core::settings::native_chat_inline_visuals(cx)
+                        && let Some(visual) = self.cached_inline_visual(
+                            style.key,
+                            abs_idx,
+                            code_idx,
+                            lang.as_ref(),
+                            code.as_ref(),
+                        )
+                    {
+                        let visual_el = self.render_inline_visual_block(
+                            &visual,
+                            &super::inline_visual::VisualBlockCtx {
+                                pane,
+                                session,
+                                key: style.key,
+                                abs_idx,
+                                code_idx,
+                                epoch,
+                                lang: lang.as_ref(),
+                                code,
+                                palette: style.palette,
+                            },
+                            cx,
+                        );
+                        container = container.child(visual_el);
+                        continue;
+                    }
                     let display_lang = normalize_code_language(lang.as_ref());
                     let is_copied = self.chat.copied_code.as_ref().is_some_and(|(k, target)| {
                         k == style.key && target.abs_idx == abs_idx && target.block_idx == code_idx
@@ -1430,11 +1457,35 @@ impl Shell {
                         this.reuse_chat_prompt(&reuse_key, &reuse_text, window, cx);
                     }))
                 });
+                let rewind_button = (self.layout.session(pane).is_some()
+                    && self.layout.file(pane).is_none()
+                    && self
+                        .chat
+                        .logs
+                        .get(&key)
+                        .is_some_and(|log| log.turn_index_for_abs_idx(abs_idx).is_some()))
+                .then(|| {
+                    Button::new(SharedString::from(format!(
+                        "chat-user-rewind-{}-{abs_idx}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-rewind-item".into())
+                    .icon(IconName::Undo2)
+                    .tooltip(ctext::REWIND_TO_HERE_TIP.get())
+                    .accessibility_label(ctext::REWIND_TO_HERE.get())
+                    .ghost()
+                    .small()
+                    .text_color(muted_fg)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rewind_chat_to_turn(pane, abs_idx, cx);
+                    }))
+                });
                 let has_meta = time_badge.is_some()
                     || open_file_button.is_some()
                     || copy_button.is_some()
                     || quote_button.is_some()
-                    || reuse_button.is_some();
+                    || reuse_button.is_some()
+                    || rewind_button.is_some();
                 let meta_group =
                     SharedString::from(format!("chat-user-row-{}-{abs_idx}", pane.get()));
                 // Orca's `UserMessageMeta`: Copy, the time, then its own action, shown on hover.
@@ -1466,6 +1517,7 @@ impl Shell {
                             .children(time_badge)
                             .children(open_file_button)
                             .children(reuse_button)
+                            .children(rewind_button)
                     }));
 
                 return div()
@@ -1548,9 +1600,15 @@ impl Shell {
                     });
                     cx.notify();
                 }));
-                // Orca forks "from this response" through its turn's end. Krill forks the whole
-                // session, which is that only on the latest response.
-                let fork_button = (latest_response && self.can_fork_pane(pane, cx)).then(|| {
+                // Orca forks "from this response" through its turn's end on any assistant reply.
+                let can_fork_or_rewind = self.layout.session(pane).is_some()
+                    && self.layout.file(pane).is_none()
+                    && self
+                        .chat
+                        .logs
+                        .get(&key)
+                        .is_some_and(|log| log.turn_index_for_abs_idx(abs_idx).is_some());
+                let fork_button = can_fork_or_rewind.then(|| {
                     Button::new(SharedString::from(format!(
                         "chat-fork-{}-{abs_idx}",
                         pane.get()
@@ -1563,7 +1621,23 @@ impl Shell {
                     .small()
                     .text_color(muted_fg)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.fork_pane_session(pane, cx);
+                        this.fork_chat_from_turn(pane, abs_idx, cx);
+                    }))
+                });
+                let rewind_button = can_fork_or_rewind.then(|| {
+                    Button::new(SharedString::from(format!(
+                        "chat-assistant-rewind-{}-{abs_idx}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-rewind-item".into())
+                    .icon(IconName::Undo2)
+                    .tooltip(ctext::REWIND_TO_HERE_TIP.get())
+                    .accessibility_label(ctext::REWIND_TO_HERE.get())
+                    .ghost()
+                    .small()
+                    .text_color(muted_fg)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rewind_chat_to_turn(pane, abs_idx, cx);
                     }))
                 });
                 let retry_key = key.clone();
@@ -1584,7 +1658,25 @@ impl Shell {
                 let meta_group =
                     SharedString::from(format!("chat-assistant-row-{}-{abs_idx}", pane.get()));
 
-                // Orca's `NativeChatAgentControls`: Copy, Quote, Retry, Fork, scroll to top, time.
+                let turn_settled =
+                    !is_last_row || agent_state != krill_proto::control::AgentState::Working;
+                let turn_diff_card = (turn_settled
+                    && krill_app_core::settings::native_chat_turn_diff_summary(cx))
+                .then(|| self.render_turn_diff_card(pane, &key, abs_idx, palette, cx))
+                .flatten();
+                let has_pending_prompts = self
+                    .chat
+                    .pending_prompts
+                    .get(&key)
+                    .is_some_and(|pending| !pending.is_empty());
+                let suggestion_chips = (latest_response
+                    && turn_settled
+                    && !has_pending_prompts
+                    && krill_app_core::settings::native_chat_prompt_suggestions(cx))
+                .then(|| self.render_suggestion_chips(pane, &key, abs_idx, palette, cx))
+                .flatten();
+
+                // Orca's `NativeChatAgentControls`: Copy, Quote, Retry, Fork, Rewind, scroll to top, time.
                 // Shown on the latest response, on hover elsewhere.
                 let assistant_el = div()
                     .id(SharedString::from(item_selector))
@@ -1595,6 +1687,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(body)
+                    .children(turn_diff_card)
                     .children(show_footer.then(|| {
                         div()
                             .mt_1()
@@ -1609,10 +1702,12 @@ impl Shell {
                             .children(quote_button)
                             .child(retry_button)
                             .children(fork_button)
+                            .children(rewind_button)
                             .children(open_file_button)
                             .child(scroll_top_btn)
                             .children(time_badge)
-                    }));
+                    }))
+                    .children(suggestion_chips);
 
                 return div()
                     .w_full()
@@ -1804,10 +1899,11 @@ impl Shell {
             .chat
             .logs
             .get(&key)
-            .and_then(|log| log.submissions.get(&answer_key));
+            .and_then(|log| log.submissions.get(&answer_key))
+            .cloned();
         let current = self.chat_request_is_current(&request, cx);
         let disabled = !current
-            || submission.is_some_and(Submission::blocks_input)
+            || submission.as_ref().is_some_and(Submission::blocks_input)
             || self.chat.prompt_tasks.contains_key(&key);
         // Orca `#47564`: a pending question reads as waiting (orange `agent_question`), never red blocked.
         let card_border = if is_question && current {
@@ -2063,7 +2159,9 @@ impl Shell {
                 ) {
                 ctext::REQUEST_UNVERIFIED.get()
             } else {
-                submission.map_or(ctext::REQUEST_READY.get(), Submission::label)
+                submission
+                    .as_ref()
+                    .map_or(ctext::REQUEST_READY.get(), Submission::label)
             };
             scroll_body = scroll_body.child(
                 div()

@@ -382,6 +382,7 @@ pub fn resolve_bot_chat_log(
         reset: false,
         bound: true,
         items: Vec::new(),
+        context_usage: None,
     })
 }
 
@@ -414,6 +415,7 @@ pub fn poll_bot_chat_log(
             reset: true,
             bound: true,
             items: Vec::new(),
+            context_usage: None,
         });
     }
     let mut file = File::open(path).ok()?;
@@ -486,6 +488,7 @@ pub fn poll_bot_chat_log(
         reset: false,
         bound: true,
         items,
+        context_usage: None,
     })
 }
 
@@ -597,6 +600,7 @@ pub fn latest_bot_chat_log_page(
             reset: false,
             bound: true,
             items: accepted,
+            context_usage: None,
         },
         start,
     ))

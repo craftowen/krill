@@ -176,10 +176,94 @@ fn vault_search_and_resume_roundtrip_and_agent_parsing() {
             }],
             at: String::new(),
         }],
+        context_usage: Some(ContextUsageSnapshot {
+            input_tokens: 1_200,
+            cache_creation_input_tokens: 4_800,
+            cache_read_input_tokens: 78_000,
+            output_tokens: 450,
+            context_window_tokens: 200_000,
+            model: "claude-sonnet-4-5".into(),
+            captured_at_ms: 1_760_000_000_000,
+        }),
     }));
     let bytes = poll_resp.encode().unwrap();
     let (kind, body) = crate::ipc::read_frame(&mut &bytes[..]).unwrap().unwrap();
     assert_eq!(Reply::decode(kind, &body).unwrap(), poll_resp);
+
+    // Legacy postcard payload without trailing `context_usage` still decodes cleanly.
+    let legacy_resp = Reply::AgentHistory(Response::ChatPolled(ChatPollSnapshot {
+        agent: "claude".into(),
+        session_id: "sid-legacy".into(),
+        transcript_path: "/tmp/sid-legacy.jsonl".into(),
+        next_offset: 128,
+        reset: false,
+        bound: true,
+        items: vec![],
+        context_usage: None,
+    }));
+    let legacy_bytes = legacy_resp.encode().unwrap();
+    let (legacy_kind, legacy_body) = crate::ipc::read_frame(&mut &legacy_bytes[..])
+        .unwrap()
+        .unwrap();
+    let truncated_legacy = &legacy_body[..legacy_body.len() - 1];
+    assert_eq!(
+        Reply::decode(legacy_kind, truncated_legacy).unwrap(),
+        legacy_resp
+    );
+
+    // Fork / Rewind control requests and replies roundtrip cleanly.
+    for req in [
+        Request::ForkChatSession {
+            session: crate::SessionId(9),
+            turn_index: 2,
+            message_id: Some("msg-uuid-2".into()),
+        },
+        Request::RewindChatSession {
+            session: crate::SessionId(9),
+            turn_index: 1,
+            message_id: None,
+        },
+    ] {
+        let encoded = req.encode().unwrap();
+        let (k, b) = crate::ipc::read_frame(&mut &encoded[..]).unwrap().unwrap();
+        assert_eq!(Request::decode(k, &b).unwrap(), req);
+    }
+    for rep in [
+        Reply::ChatSessionForked {
+            session: crate::SessionId(10),
+            forked_conversation_id: "11111111-2222-4333-8444-555555555555".into(),
+        },
+        Reply::ChatSessionRewound {
+            session: crate::SessionId(9),
+            retained_turns: 2,
+        },
+    ] {
+        let encoded = rep.encode().unwrap();
+        let (k, b) = crate::ipc::read_frame(&mut &encoded[..]).unwrap().unwrap();
+        assert_eq!(Reply::decode(k, &b).unwrap(), rep);
+    }
+
+    // ContextUsageSnapshot Orca formula verification.
+    let usage = ContextUsageSnapshot {
+        input_tokens: 1_200,
+        cache_creation_input_tokens: 4_800,
+        cache_read_input_tokens: 78_000,
+        output_tokens: 9_999,
+        context_window_tokens: 200_000,
+        model: "claude-sonnet-4-5".into(),
+        captured_at_ms: 1_760_000_000_000,
+    };
+    assert_eq!(usage.used_tokens(), 84_000);
+    assert_eq!(usage.percent(), Some(42));
+    assert!(usage.has_usage());
+    assert_eq!(
+        ContextUsageSnapshot {
+            context_window_tokens: 0,
+            ..usage
+        }
+        .percent(),
+        None
+    );
 
     // 모바일 전용 시각은 postcard 와이어에 실리지 않는다(버전이 다른 앱·데몬 호환).
     let item = ChatItem {

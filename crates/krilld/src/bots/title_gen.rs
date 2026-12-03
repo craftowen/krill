@@ -365,7 +365,7 @@ fn unwrap_user_request_tag(text: &str) -> &str {
 /// from a user prompt so conversation titles reflect the owner's actual request.
 #[must_use]
 pub fn strip_launch_preamble_from_prompt(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    let trimmed = krill_proto::bots::strip_recent_chats_block(raw.trim()).trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -381,7 +381,8 @@ pub fn strip_launch_preamble_from_prompt(raw: &str) -> Option<String> {
             }
         }
     };
-    let cleaned = after_preamble.trim();
+    let after_recent = krill_proto::bots::strip_recent_chats_block(after_preamble.trim());
+    let cleaned = after_recent.trim();
     if cleaned.is_empty() {
         return None;
     }

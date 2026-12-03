@@ -58,6 +58,7 @@ usage: krill [--host <user@host>] <command> [options]
 
 Sessions:
   krill ls/new/fork/send/read/wait/attach | krill kill|close <id>
+  krill sessions search <query> [--agent <id>] [--cwd <path>] [--limit <n>] [--json]
   krill search <query> [--agent <id>] [--path <worktree>] [--limit <n>] [--json]
   krill handoff --from <id>
   krill file open|diff <path>
@@ -257,6 +258,31 @@ fn run(raw: Vec<std::ffi::OsString>) -> ExitCode {
     }
     if raw.first().is_some_and(|s| s == "search") {
         return search::run(&raw[1..]);
+    }
+    if raw
+        .first()
+        .is_some_and(|s| s == "sessions" || s == "session")
+    {
+        return match raw.get(1).and_then(|s| s.to_str()) {
+            Some("search") => search::run_sessions_search(&raw[2..]),
+            Some("ls" | "list") => {
+                let mut forwarded = vec![std::ffi::OsString::from("ls")];
+                forwarded.extend_from_slice(&raw[2..]);
+                session::run(&forwarded)
+            }
+            Some("-h" | "--help" | "help") | None => {
+                println!(
+                    "usage: krill sessions search [--] <query> [--agent <claude|codex|agy|opencode|pi|bot>] [--cwd <path>] [--limit <n>] [--json]\n       krill sessions ls"
+                );
+                ExitCode::SUCCESS
+            }
+            Some(other) => {
+                eprintln!(
+                    "unknown sessions subcommand '{other}'\nusage: krill sessions search <query> [--agent <id>] [--cwd <path>] [--limit <n>] [--json]"
+                );
+                ExitCode::from(2)
+            }
+        };
     }
     if raw.first().is_some_and(|s| s == "history") {
         return history::run(&raw[1..]);

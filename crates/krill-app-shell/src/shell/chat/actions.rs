@@ -13,6 +13,7 @@ pub(super) struct RequestIdentity {
     pub(super) item: ChatItem,
 }
 
+#[derive(Clone)]
 pub(super) enum Submission {
     Sending,
     Awaiting,
@@ -788,6 +789,152 @@ impl Shell {
         self.chat.request_tasks.insert(key, task);
         cx.notify();
     }
+
+    /// Forks the conversation from a specific response/turn into a new chat tab via daemon IPC.
+    pub(super) fn fork_chat_from_turn(
+        &mut self,
+        pane: super::super::PaneId,
+        abs_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.layout.session(pane) else {
+            return;
+        };
+        let host = self.layout.host(pane).clone();
+        let key = (host.clone(), session);
+        let Some(turn_index) = self
+            .chat
+            .logs
+            .get(&key)
+            .and_then(|log| log.turn_index_for_abs_idx(abs_idx))
+        else {
+            self.notice = Some(ctext::FORK_FAILED.get().to_owned());
+            cx.notify();
+            return;
+        };
+        let tab_idx = self
+            .layout
+            .tabs()
+            .iter()
+            .position(|t| t.root.contains(pane))
+            .unwrap_or_else(|| self.layout.active());
+        let target = self.target_for_host(&host);
+        let call = krill_app_core::agent_history::daemon_call_for(target);
+        #[cfg(test)]
+        let call = self.chat.poll_call.clone().unwrap_or(call);
+        let req = Request::ForkChatSession {
+            session,
+            turn_index,
+            message_id: None,
+        };
+        let done_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { call(&req) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.chat.fork_rewind_tasks.remove(&done_key);
+                match reply {
+                    Ok(Reply::ChatSessionForked {
+                        session: forked_session,
+                        ..
+                    }) => {
+                        this.change(true, cx, |l| {
+                            l.new_tab_after(tab_idx);
+                            if let Some(new_pane) = l.focused() {
+                                l.set_host(new_pane, host.clone());
+                                l.set_session(new_pane, forked_session);
+                                l.set_chat_view(new_pane, true);
+                            }
+                        });
+                    }
+                    _ => {
+                        this.notice = Some(ctext::FORK_FAILED.get().to_owned());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.chat.fork_rewind_tasks.insert(key, task);
+        cx.notify();
+    }
+
+    /// Rewinds the conversation back to `abs_idx`'s turn via daemon IPC and refreshes the chat.
+    pub(super) fn rewind_chat_to_turn(
+        &mut self,
+        pane: super::super::PaneId,
+        abs_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.layout.session(pane) else {
+            return;
+        };
+        let host = self.layout.host(pane).clone();
+        let key = (host.clone(), session);
+        let Some(turn_index) = self
+            .chat
+            .logs
+            .get(&key)
+            .and_then(|log| log.turn_index_for_abs_idx(abs_idx))
+        else {
+            self.notice = Some(ctext::REWIND_FAILED.get().to_owned());
+            cx.notify();
+            return;
+        };
+        let target = self.target_for_host(&host);
+        let call = krill_app_core::agent_history::daemon_call_for(target);
+        #[cfg(test)]
+        let call = self.chat.poll_call.clone().unwrap_or(call);
+        let req = Request::RewindChatSession {
+            session,
+            turn_index,
+            message_id: None,
+        };
+        let done_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { call(&req) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.chat.fork_rewind_tasks.remove(&done_key);
+                match reply {
+                    Ok(Reply::ChatSessionRewound {
+                        session: target_session,
+                        retained_turns,
+                    }) => {
+                        if target_session != session {
+                            this.change(true, cx, |l| {
+                                l.rebind_session(&host, session, target_session);
+                            });
+                        }
+                        let target_key = (host.clone(), target_session);
+                        let log = this.chat.logs.entry(target_key).or_default();
+                        log.offset = 0;
+                        log.reset_transcript();
+                        log.replace_on_next_poll = true;
+                        this.notice = Some(
+                            ctext::REWIND_DONE
+                                .get()
+                                .replace("{n}", &retained_turns.to_string()),
+                        );
+                        if this.layout.pane_exists(pane) {
+                            this.poll_session_chat(pane, target_session, cx);
+                        }
+                    }
+                    _ => {
+                        this.notice = Some(ctext::REWIND_FAILED.get().to_owned());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.chat.fork_rewind_tasks.insert(key, task);
+        cx.notify();
+    }
 }
 
 pub(super) fn checked_options(rows: &[Vec<Cell>], labels: &[String]) -> Option<BTreeSet<usize>> {
@@ -799,4 +946,106 @@ pub(super) fn checked_options(rows: &[Vec<Cell>], labels: &[String]) -> Option<B
         }
     }
     Some(checked)
+}
+
+#[cfg(all(test, unix))]
+mod fork_rewind_guard_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::shell::tests::{open, state_path};
+    use krill_proto::SessionId;
+    use krill_proto::agent_history::{ChatItem, ChatItemKind, ChatPollSnapshot};
+    use krill_proto::control::{Reply, Request};
+
+    #[gpui::test]
+    fn fork_and_rewind_bail_on_paginated_log_and_do_not_clobber_request_tasks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const SESSION: SessionId = SessionId(891);
+        let (shell, cx) = open(cx, state_path("fork-rewind-paginated-guard"));
+        let calls: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+
+        let pane = shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_session(pane, SESSION);
+            s.layout.set_chat_view(pane, true);
+            s.chat.poll_call = Some(Arc::new(move |req: &Request| {
+                calls_ref.lock().unwrap().push(req.clone());
+                Ok(Reply::ChatSessionForked {
+                    session: SessionId(892),
+                    forked_conversation_id: "22222222-2222-4333-8444-555555555555".into(),
+                })
+            }));
+            s.apply_chat_poll(
+                SESSION,
+                ChatPollSnapshot {
+                    agent: "claude".into(),
+                    bound: true,
+                    items: vec![
+                        ChatItem {
+                            kind: ChatItemKind::User,
+                            text: "paginated user".into(),
+                            ..Default::default()
+                        },
+                        ChatItem {
+                            kind: ChatItemKind::Assistant,
+                            text: "paginated assistant".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    session_id: "fork-guard".into(),
+                    transcript_path: "/fake/fork-guard.jsonl".into(),
+                    ..Default::default()
+                },
+            );
+            // Simulate paginated window with earlier turns still on disk.
+            let key = super::super::local_key(SESSION);
+            s.chat.logs.get_mut(&key).unwrap().earlier = Some(1024);
+            cx.notify();
+            pane
+        });
+        cx.run_until_parked();
+
+        // Both fork and rewind must refuse to dispatch when earlier.is_some().
+        shell.update(cx, |s, cx| {
+            s.fork_chat_from_turn(pane, 1, cx);
+            assert_eq!(s.notice.as_deref(), Some(ctext::FORK_FAILED.get()));
+            s.notice = None;
+            s.rewind_chat_to_turn(pane, 0, cx);
+            assert_eq!(s.notice.as_deref(), Some(ctext::REWIND_FAILED.get()));
+        });
+        cx.run_until_parked();
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "paginated fork/rewind must never send a fallback turn_index=0 RPC"
+        );
+
+        // With full history loaded, fork uses fork_rewind_tasks without overwriting request_tasks.
+        let key = super::super::local_key(SESSION);
+        shell.update(cx, |s, cx| {
+            s.chat.logs.get_mut(&key).unwrap().earlier = None;
+            let sentinel = cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+            });
+            s.chat.request_tasks.insert(key.clone(), sentinel);
+            s.fork_chat_from_turn(pane, 1, cx);
+            assert!(
+                s.chat.request_tasks.contains_key(&key),
+                "fork must not overwrite interactive request_tasks slot"
+            );
+            assert!(
+                s.chat.fork_rewind_tasks.contains_key(&key),
+                "fork must track its in-flight task in fork_rewind_tasks"
+            );
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert!(s.chat.request_tasks.contains_key(&key));
+            assert!(!s.chat.fork_rewind_tasks.contains_key(&key));
+        });
+    }
 }

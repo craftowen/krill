@@ -520,6 +520,20 @@ pub enum Read {
     Idle(Pulse),
 }
 
+/// Holds `clients` and `live` locks in canonical order (`clients -> live`) while validating and
+/// committing an idle-session hibernation transition.
+pub(crate) struct HibernationGuard<'a> {
+    clients: MutexGuard<'a, crate::attach::roles::Clients>,
+    _live: MutexGuard<'a, Live>,
+}
+
+impl HibernationGuard<'_> {
+    /// Marks the session as sleeping so subsequent attach/input requests know it is hibernating.
+    pub(crate) fn mark_sleeping(&mut self) {
+        self.clients.sleeping = true;
+    }
+}
+
 impl Tap {
     /// 목록 표시용 터미널 제목([`krill_proto::control::display_title`]).
     pub(crate) fn title(&self) -> Option<String> {
@@ -575,6 +589,44 @@ impl Tap {
             .clients
             .lock()
             .is_ok_and(|clients| clients.has_clients())
+    }
+
+    /// Returns `true` if any screen viewer (foreground desktop/mobile tab) or attached client
+    /// is currently observing this session.
+    pub(crate) fn is_attached_or_viewed(&self) -> bool {
+        let clients = lock(&self.0.clients);
+        if clients.has_clients() {
+            return true;
+        }
+        let live = self.0.live();
+        live.viewers > 0
+    }
+
+    /// Attempts to lock a session for safe idle hibernation.
+    ///
+    /// Returns `None` if the session is already sleeping, has any attached clients or active
+    /// foreground viewers, received input since `done_ns`, or had PTY output more recently than
+    /// `min_quiet`.
+    pub(crate) fn try_hibernation_guard(
+        &self,
+        done_ns: u64,
+        min_quiet: Duration,
+    ) -> Option<HibernationGuard<'_>> {
+        let clients = lock(&self.0.clients);
+        let live = self.0.live();
+        if clients.sleeping
+            || clients.has_clients()
+            || live.viewers > 0
+            || live.input_since_done
+            || (done_ns > 0 && live.last_input_ns >= done_ns)
+            || live.last_output.elapsed() < min_quiet
+        {
+            return None;
+        }
+        Some(HibernationGuard {
+            clients,
+            _live: live,
+        })
     }
 
     pub(crate) fn last_input_ns(&self) -> u64 {

@@ -112,6 +112,93 @@ pub(super) fn effort_text(effort: &str) -> String {
     }
 }
 
+/// Formats a token count compactly for the composer context badge (e.g. `84k`, `200k`, `1M`).
+#[must_use]
+pub(crate) fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let tenths = tokens.saturating_add(50_000) / 100_000;
+        if tenths.is_multiple_of(10) {
+            format!("{}M", tenths / 10)
+        } else {
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
+    } else if tokens >= 10_000 {
+        format!("{}k", tokens.saturating_add(500) / 1_000)
+    } else if tokens >= 1_000 {
+        let tenths = tokens.saturating_add(50) / 100;
+        if tenths.is_multiple_of(10) {
+            format!("{}k", tenths / 10)
+        } else {
+            format!("{}.{}k", tenths / 10, tenths % 10)
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Builds `(percent, badge_label, tooltip)` for the composer context usage badge.
+#[must_use]
+pub(crate) fn format_context_badge_label(
+    usage: Option<&ContextUsageSnapshot>,
+    fallback_pct: Option<u8>,
+) -> Option<(u8, String, String)> {
+    if let Some(u) = usage
+        && let Some(pct) = u.percent()
+    {
+        let used_s = format_compact_tokens(u.used_tokens());
+        let win_s = format_compact_tokens(u.context_window_tokens);
+        let badge = format!("{pct}% · {used_s}/{win_s}");
+        let tip = ctext::CONTEXT_BREAKDOWN_TIP
+            .get()
+            .replace("{percent}", &pct.to_string())
+            .replace("{used}", &used_s)
+            .replace("{window}", &win_s)
+            .replace("{input}", &format_compact_tokens(u.input_tokens))
+            .replace(
+                "{cache_read}",
+                &format_compact_tokens(u.cache_read_input_tokens),
+            )
+            .replace(
+                "{cache_write}",
+                &format_compact_tokens(u.cache_creation_input_tokens),
+            )
+            .replace("{output}", &format_compact_tokens(u.output_tokens));
+        return Some((pct, badge, tip));
+    }
+    let pct = fallback_pct?;
+    let badge = format!("{pct}%");
+    let tip = ctext::CONTEXT_USED
+        .get()
+        .replace("{percent}", &pct.to_string());
+    Some((pct, badge, tip))
+}
+
+/// Computes remaining milliseconds in the prompt cache TTL window, or `None` when expired/inactive.
+#[must_use]
+pub(crate) fn prompt_cache_remaining_ms(
+    completed_at_ms: u64,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> Option<u64> {
+    if completed_at_ms == 0 || ttl_ms == 0 || now_ms < completed_at_ms {
+        return None;
+    }
+    let elapsed = now_ms.saturating_sub(completed_at_ms);
+    if elapsed >= ttl_ms {
+        return None;
+    }
+    Some(ttl_ms.saturating_sub(elapsed))
+}
+
+/// Formats remaining prompt cache milliseconds as `m:ss` (rounding up seconds, matching Orca's `CacheTimer`).
+#[must_use]
+pub(crate) fn format_prompt_cache_countdown(remaining_ms: u64) -> String {
+    let secs = remaining_ms.div_ceil(1_000);
+    let mins = secs / 60;
+    let rem = secs % 60;
+    format!("{mins}:{rem:02}")
+}
+
 pub(super) fn model_is_selected(active: Option<&str>, id: &str) -> bool {
     active.is_some_and(|active| active == id || active.starts_with(&format!("claude-{id}-")))
 }
@@ -371,39 +458,113 @@ impl Shell {
             .filter(|e| !e.trim().is_empty())
             .map_or_else(|| ctext::PICKER_EFFORT.get().to_owned(), effort_text);
 
-        let context_ring = meta.and_then(|m| m.context_percent).map(|pct| {
-            let color = if pct >= 85 {
-                palette.destructive
-            } else if pct >= 65 {
+        let context_usage = log.and_then(|l| l.context_usage.as_ref());
+        let fallback_pct = meta.and_then(|m| m.context_percent);
+        let context_ring = format_context_badge_label(context_usage, fallback_pct).map(
+            |(pct, badge_text, tooltip_text)| {
+                let color = if pct >= 90 {
+                    palette.destructive
+                } else if pct >= 75 {
+                    palette.warning
+                } else {
+                    muted_fg
+                };
+                let description: SharedString = tooltip_text.into();
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-composer-context-{}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-composer-context".into())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(ui::RADIUS_SM)
+                    .bg(palette.muted.opacity(0.45))
+                    .tooltip({
+                        let description = description.clone();
+                        move |window, cx| Tooltip::new(description.clone()).build(window, cx)
+                    })
+                    .child(
+                        ProgressCircle::new(SharedString::from(format!(
+                            "chat-composer-context-ring-{}",
+                            pane.get()
+                        )))
+                        .value(f32::from(pct))
+                        .color(color)
+                        .size_4()
+                        .accessibility_label(description),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(color)
+                            .child(badge_text),
+                    )
+            },
+        );
+
+        let agent_is_working = self.session_agent_state(&key.0, key.1, cx)
+            == krill_proto::control::AgentState::Working;
+        let cache_timer_pill = (!agent_is_working
+            && krill_app_core::settings::prompt_cache_timer_enabled(cx))
+        .then(|| {
+            let ttl_ms = krill_app_core::settings::prompt_cache_ttl_ms(cx);
+            let completed_at_ms = log
+                .and_then(|l| {
+                    l.last_turn_completed_at_ms.or_else(|| {
+                        l.context_usage
+                            .as_ref()
+                            .map(|u| u.captured_at_ms)
+                            .filter(|&ts| ts > 0)
+                    })
+                })
+                .unwrap_or(0);
+            let now_ms = self.chat_now_epoch_ms();
+            let remaining_ms = prompt_cache_remaining_ms(completed_at_ms, now_ms, ttl_ms)?;
+            let countdown = format_prompt_cache_countdown(remaining_ms);
+            let tip: SharedString = ctext::PROMPT_CACHE_REMAINING
+                .get()
+                .replace("{time}", &countdown)
+                .into();
+            let color = if remaining_ms < 60_000 {
                 palette.warning
             } else {
                 muted_fg
             };
-            let description: SharedString = ctext::CONTEXT_USED
-                .get()
-                .replace("{percent}", &pct.to_string())
-                .into();
-            div()
-                .id(SharedString::from(format!(
-                    "chat-composer-context-{}",
-                    pane.get()
-                )))
-                .debug_selector(|| "chat-composer-context".into())
-                .tooltip({
-                    let description = description.clone();
-                    move |window, cx| Tooltip::new(description.clone()).build(window, cx)
-                })
-                .child(
-                    ProgressCircle::new(SharedString::from(format!(
-                        "chat-composer-context-ring-{}",
+            Some(
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-composer-cache-timer-{}",
                         pane.get()
                     )))
-                    .value(f32::from(pct))
-                    .color(color)
-                    .size_4()
-                    .accessibility_label(description),
-                )
-        });
+                    .debug_selector(|| "chat-composer-cache-timer".into())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(ui::RADIUS_SM)
+                    .bg(palette.muted.opacity(0.45))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(
+                        Icon::new(gpui_kit_assets::IconName::Timer)
+                            .size(px(ui::ICON_XS))
+                            .text_color(color),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(color)
+                            .child(countdown),
+                    ),
+            )
+        })
+        .flatten();
+        let cache_timer_key = key.clone();
+        let cache_timer_active = cache_timer_pill.is_some();
 
         let quick_menu_open = self.chat.quick_menu.contains(&key);
         let model_picker_open = self.is_model_picker_open(&key);
@@ -2483,6 +2644,7 @@ impl Shell {
                                     )
                             }))
                             .children(context_ring.map(|ring| div().flex_none().child(ring)))
+                            .children(cache_timer_pill.map(|pill| div().flex_none().child(pill)))
                             .children(
                                 matches!(
                                     primary_action,
@@ -2836,6 +2998,8 @@ impl Shell {
             }
             _ => None,
         };
+
+        self.sync_prompt_cache_timer(&cache_timer_key, cache_timer_active, cx);
 
         div()
             .w_full()
@@ -3352,5 +3516,102 @@ mod name_tests {
         };
         let (_, resolved_efforts) = resolved_composer_choices("codex", Some(&meta));
         assert_eq!(resolved_efforts, vec!["low", "medium", "high", "xhigh"]);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prompt_cache_timer_tests {
+    use std::time::Duration;
+
+    use crate::shell::tests::{open, state_path};
+    use gpui::{px, size};
+    use krill_proto::SessionId;
+    use krill_proto::agent_history::{
+        ChatItem, ChatItemKind, ChatPollSnapshot, ContextUsageSnapshot,
+    };
+
+    #[gpui::test]
+    fn prompt_cache_countdown_ticks_every_second_and_stops_at_expiry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const SESSION: SessionId = SessionId(894);
+        let t0_secs = 1_760_000_000_u64;
+        let t0_ms = t0_secs * 1_000;
+        let (shell, cx) = open(cx, state_path("prompt-cache-live-tick"));
+        let key = super::super::local_key(SESSION);
+
+        cx.update(|_, cx| {
+            krill_app_core::settings::edit(cx, |s| {
+                s.prompt_cache_timer_enabled = true;
+                s.prompt_cache_ttl_ms = 2_000;
+            });
+        });
+        shell.update(cx, |s, cx| {
+            s.sidebar_collapsed = true;
+            s.panel_collapsed = true;
+            s.chat.now_override = Some(t0_secs);
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_session(pane, SESSION);
+            s.layout.set_chat_view(pane, true);
+            s.apply_chat_poll(
+                SESSION,
+                ChatPollSnapshot {
+                    agent: "claude".into(),
+                    bound: true,
+                    items: vec![
+                        ChatItem {
+                            kind: ChatItemKind::User,
+                            text: "hello".into(),
+                            ..Default::default()
+                        },
+                        ChatItem {
+                            kind: ChatItemKind::Assistant,
+                            text: "world".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    context_usage: Some(ContextUsageSnapshot {
+                        input_tokens: 1_000,
+                        context_window_tokens: 100_000,
+                        captured_at_ms: t0_ms,
+                        ..Default::default()
+                    }),
+                    session_id: "cache-tick".into(),
+                    transcript_path: "/fake/cache-tick.jsonl".into(),
+                    ..Default::default()
+                },
+            );
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(800.), px(700.)));
+        cx.run_until_parked();
+
+        // Pill is visible and 1s countdown timer is running.
+        assert!(cx.debug_bounds("chat-composer-cache-timer").is_some());
+        assert!(shell.read_with(cx, |s, _| s.chat.prompt_cache_timers.contains_key(&key)));
+
+        // Advance 1s -> still within 2s TTL, timer stays active and pill stays visible.
+        shell.update(cx, |s, _| {
+            s.chat.now_override = Some(t0_secs + 1);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("chat-composer-cache-timer").is_some());
+        assert!(shell.read_with(cx, |s, _| s.chat.prompt_cache_timers.contains_key(&key)));
+
+        // Advance past 2s TTL -> next 1s tick re-renders, hides the pill, and stops the timer.
+        shell.update(cx, |s, _| {
+            s.chat.now_override = Some(t0_secs + 2);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("chat-composer-cache-timer").is_none(),
+            "expired prompt cache pill must disappear cleanly on its own 1s tick"
+        );
+        assert!(
+            !shell.read_with(cx, |s, _| s.chat.prompt_cache_timers.contains_key(&key)),
+            "prompt cache timer task must stop automatically once expired"
+        );
     }
 }
