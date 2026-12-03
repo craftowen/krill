@@ -908,14 +908,14 @@ impl Shell {
                     this.bot_ui.renaming_group = None;
                     this.rename_group_rpc_on(&host_sub, &gid_sub, &next, cx);
                 }
-                InputEvent::Blur => {
-                    this.bot_ui.renaming_group = None;
-                    cx.notify();
+                InputEvent::Blur if this.bot_ui.renaming_group.take().is_some() => {
+                    Self::defer_notify(cx);
                 }
                 _ => {}
             },
         );
         input.update(cx, |s, cx| s.focus(window, cx));
+        self.bot_ui.renaming_chat = None;
         self.bot_ui.renaming_group = Some((host.clone(), gid, input, sub));
         cx.notify();
     }

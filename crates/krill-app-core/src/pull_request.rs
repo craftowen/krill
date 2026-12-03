@@ -1271,77 +1271,128 @@ pub fn synthesize_pr_draft(branch: &str, commits: &str, diff_stat: &str) -> Draf
     }
 }
 
-pub fn generate_pr_draft(folder: &Path, branch: &str) -> io::Result<Draft> {
-    let commits = git_output(
-        folder,
-        &[
-            "log",
-            "--no-color",
-            "-n",
-            "15",
-            "--pretty=format:%s",
-            "@{u}..HEAD",
-        ],
-    )
-    .or_else(|_| {
-        git_output(
-            folder,
-            &[
-                "log",
-                "--no-color",
-                "-n",
-                "15",
-                "--pretty=format:%s",
-                "origin/HEAD..HEAD",
-            ],
-        )
-    })
-    .or_else(|_| {
-        git_output(
-            folder,
-            &["log", "--no-color", "-n", "5", "--pretty=format:%s", "HEAD"],
-        )
-    })
-    .unwrap_or_default();
-    let diff_stat = git_output(
-        folder,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--stat",
-            "@{u}...HEAD",
-        ],
-    )
-    .or_else(|_| {
-        git_output(
-            folder,
-            &[
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--stat",
-                "HEAD~1..HEAD",
-            ],
-        )
-    })
-    .or_else(|_| git_output(folder, &["status", "--short"]))
-    .unwrap_or_default();
-    let diff_patch = git_output(
-        folder,
-        &["diff", "--no-color", "--no-ext-diff", "@{u}...HEAD"],
-    )
-    .or_else(|_| {
-        git_output(
-            folder,
-            &["diff", "--no-color", "--no-ext-diff", "HEAD~1..HEAD"],
-        )
-    })
-    .or_else(|_| git_output(folder, &["diff", "--no-color", "--no-ext-diff", "HEAD"]))
-    .unwrap_or_default();
+fn non_empty_git_output(folder: &Path, args: &[&str]) -> Option<String> {
+    git_output(folder, args)
+        .ok()
+        .filter(|out| !out.trim().is_empty())
+}
+
+fn resolve_pr_base_ref(folder: &Path) -> Option<String> {
+    let head_oid = non_empty_git_output(folder, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .map(|out| out.trim().to_owned());
+    for candidate in [
+        "origin/HEAD",
+        "origin/main",
+        "origin/master",
+        "origin/dev",
+        "main",
+        "master",
+        "dev",
+    ] {
+        if let Some(oid) =
+            non_empty_git_output(folder, &["rev-parse", "--verify", "--quiet", candidate])
+            && head_oid.as_deref() != Some(oid.trim())
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn collect_pr_draft_context(folder: &Path) -> io::Result<(String, String, String)> {
+    let base_ref = resolve_pr_base_ref(folder);
+    let base_log_range = base_ref.as_deref().map(|base| format!("{base}..HEAD"));
+    let base_diff_range = base_ref.as_deref().map(|base| format!("{base}...HEAD"));
+
+    let commits = base_log_range
+        .as_deref()
+        .and_then(|range| {
+            non_empty_git_output(
+                folder,
+                &["log", "--no-color", "-n", "15", "--pretty=format:%s", range],
+            )
+        })
+        .or_else(|| {
+            non_empty_git_output(
+                folder,
+                &[
+                    "log",
+                    "--no-color",
+                    "-n",
+                    "15",
+                    "--pretty=format:%s",
+                    "@{u}..HEAD",
+                ],
+            )
+        })
+        .or_else(|| {
+            non_empty_git_output(
+                folder,
+                &["log", "--no-color", "-n", "5", "--pretty=format:%s", "HEAD"],
+            )
+        })
+        .unwrap_or_default();
+    let diff_stat = base_diff_range
+        .as_deref()
+        .and_then(|range| {
+            non_empty_git_output(
+                folder,
+                &["diff", "--no-color", "--no-ext-diff", "--stat", range],
+            )
+        })
+        .or_else(|| {
+            non_empty_git_output(
+                folder,
+                &[
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--stat",
+                    "@{u}...HEAD",
+                ],
+            )
+        })
+        .or_else(|| {
+            non_empty_git_output(
+                folder,
+                &[
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--stat",
+                    "HEAD~1..HEAD",
+                ],
+            )
+        })
+        .or_else(|| non_empty_git_output(folder, &["status", "--short"]))
+        .unwrap_or_default();
+    let diff_patch = base_diff_range
+        .as_deref()
+        .and_then(|range| {
+            non_empty_git_output(folder, &["diff", "--no-color", "--no-ext-diff", range])
+        })
+        .or_else(|| {
+            non_empty_git_output(
+                folder,
+                &["diff", "--no-color", "--no-ext-diff", "@{u}...HEAD"],
+            )
+        })
+        .or_else(|| {
+            non_empty_git_output(
+                folder,
+                &["diff", "--no-color", "--no-ext-diff", "HEAD~1..HEAD"],
+            )
+        })
+        .or_else(|| non_empty_git_output(folder, &["diff", "--no-color", "--no-ext-diff", "HEAD"]))
+        .unwrap_or_default();
     if commits.trim().is_empty() && diff_stat.trim().is_empty() && diff_patch.trim().is_empty() {
         return Err(io::Error::other(text::AI_EMPTY_DIFF.get()));
     }
+    Ok((commits, diff_stat, diff_patch))
+}
+
+pub fn generate_pr_draft(folder: &Path, branch: &str) -> io::Result<Draft> {
+    let (commits, diff_stat, diff_patch) = collect_pr_draft_context(folder)?;
     let combined_diff = if diff_patch.trim().is_empty() {
         diff_stat.clone()
     } else {

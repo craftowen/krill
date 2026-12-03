@@ -470,27 +470,6 @@ impl View {
             .font_family(ui::FONT_UI)
             .shadow_lg()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                if ev.keystroke.modifiers.modified() {
-                    return;
-                }
-                let delta = match ev.keystroke.key.as_str() {
-                    "left" => -1,
-                    "right" => 1,
-                    "up" => -7,
-                    "down" => 7,
-                    _ => return,
-                };
-                if let Some(pick) = this.items.snooze_pick.as_mut()
-                    && pick.picking
-                {
-                    let (first, last) = day_range_local(now_unix_ms());
-                    pick.day = (pick.day + delta).clamp(first, last);
-                    pick.month_first = month_first(pick.day);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
             .child(header)
             .child(body);
         let backdrop = ui::modal_focus_scope(
@@ -501,8 +480,28 @@ impl View {
                 .items_center()
                 .justify_center()
                 .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                    if ev.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    if ev.keystroke.key == "escape" {
                         this.items.snooze_pick = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    let delta = match ev.keystroke.key.as_str() {
+                        "left" => -1,
+                        "right" => 1,
+                        "up" => -7,
+                        "down" => 7,
+                        _ => return,
+                    };
+                    if let Some(pick) = this.items.snooze_pick.as_mut()
+                        && pick.picking
+                    {
+                        let (first, last) = day_range_local(now_unix_ms());
+                        pick.day = (pick.day + delta).clamp(first, last);
+                        pick.month_first = month_first(pick.day);
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -1041,5 +1040,71 @@ mod tests {
             close.right() <= px(500.) && close.bottom() <= px(460.),
             "close button must remain inside viewport: {close:?}"
         );
+    }
+
+    #[gpui::test]
+    fn snooze_custom_calendar_arrow_keys_navigate_days_from_modal_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::bots::{BotConfig, BotRpcRequest, BotRpcResponse};
+        use std::sync::Arc;
+
+        let bot_id = BotId::new("bot-snooze-arrows").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "Snooze Bot", "agy", 1_700_000_000_000).unwrap();
+        let bot_rpc = bot.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot_rpc.clone()])),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.simulate_resize(gpui::size(px(420.), px(720.)));
+        vcx.run_until_parked();
+
+        let initial_day = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&bot_id, super::super::DetailTab::Items, cx);
+                v.open_snooze_pick_in(bot_id.clone(), vec!["u1".to_owned()], window, cx);
+                let pick = v.items.snooze_pick.as_mut().expect("snooze pick open");
+                pick.picking = true;
+                let (first, _) = day_range_local(now_unix_ms());
+                pick.day = first;
+                pick.month_first = month_first(first);
+                cx.notify();
+                first
+            })
+        });
+        vcx.run_until_parked();
+
+        let current_day = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| view.read(cx).items.snooze_pick.as_ref().unwrap().day)
+        };
+
+        vcx.simulate_keystrokes("right");
+        vcx.run_until_parked();
+        assert_eq!(
+            current_day(vcx),
+            initial_day + 1,
+            "right must advance +1 day"
+        );
+
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(
+            current_day(vcx),
+            initial_day + 8,
+            "down must advance +7 days"
+        );
+
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        assert_eq!(current_day(vcx), initial_day + 7, "left must move -1 day");
+
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        assert_eq!(current_day(vcx), initial_day, "up must move -7 days");
     }
 }

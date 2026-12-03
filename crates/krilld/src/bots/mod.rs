@@ -18,6 +18,7 @@ pub mod memory_tidy;
 pub mod runtime;
 pub mod secrets;
 pub mod store;
+pub mod title_gen;
 pub mod tool_relay;
 pub mod trackers;
 
@@ -214,7 +215,7 @@ impl BotsManager {
         }
         self.ensure_runtime_rehydrated(registry);
         self.groups
-            .reconcile_live_sessions(|sid| registry.is_session_live(sid));
+            .reconcile_live_sessions(|sid| registry.is_bot_session_live(sid));
         self.reconcile_enabled_workers();
         let cut_turns = self.runtime.pending_unnotified_restart_cuts();
         if !cut_turns.is_empty() {
@@ -1046,10 +1047,17 @@ impl BotsManager {
             return Ok(());
         }
         let key = (bot_id.clone(), sched.id.clone());
-        let target = lock(&self.active_cron_sessions)
-            .get(&key)
-            .copied()
-            .filter(|&sid| registry.is_session_live(sid));
+        let target = {
+            let mut active = lock(&self.active_cron_sessions);
+            match active.get(&key).copied() {
+                Some(sid) if registry.is_bot_session_live(sid) => Some(sid),
+                Some(_) => {
+                    active.remove(&key);
+                    None
+                }
+                None => None,
+            }
+        };
         if let Some(sid) = target {
             match self
                 .runtime
@@ -1062,17 +1070,23 @@ impl BotsManager {
                     return Ok(());
                 }
                 Err(err) => {
-                    let start_err = runtime::BotStartError::Other(err);
-                    self.scheduler_state
-                        .record_schedule_error(
-                            bot_id,
-                            &sched.id,
-                            start_err.message(),
-                            None,
-                            now_ms(),
-                        )
-                        .ok();
-                    return Err(start_err);
+                    if registry.is_bot_session_live(sid) {
+                        let start_err = runtime::BotStartError::Other(err);
+                        self.scheduler_state
+                            .record_schedule_error(
+                                bot_id,
+                                &sched.id,
+                                start_err.message(),
+                                None,
+                                now_ms(),
+                            )
+                            .ok();
+                        return Err(start_err);
+                    }
+                    let mut active = lock(&self.active_cron_sessions);
+                    if active.get(&key).copied() == Some(sid) {
+                        active.remove(&key);
+                    }
                 }
             }
         }
@@ -1115,7 +1129,7 @@ impl BotsManager {
         lock(&self.active_cron_sessions)
             .get(&(bot_id.clone(), sched_id.to_owned()))
             .copied()
-            .is_some_and(|sid| registry.is_session_live(sid) && self.runtime.turn_running(sid))
+            .is_some_and(|sid| registry.is_bot_session_live(sid) && self.runtime.turn_running(sid))
     }
 
     /// Cleanly shuts down all lazy background components.
@@ -1575,6 +1589,24 @@ impl BotsManager {
             ) {
                 Ok(()) => BotRpcResponse::Ok,
                 Err(err) => err.into_rpc_response(),
+            },
+            BotRpcRequest::RenameBotChat {
+                bot_id,
+                session_id,
+                title,
+            } => match self
+                .runtime
+                .rename_chat(&self.store, &bot_id, session_id, &title)
+            {
+                Ok(new_title) => BotRpcResponse::Text(new_title),
+                Err(err) => BotRpcResponse::Error(err),
+            },
+            BotRpcRequest::RegenerateBotChatTitle { bot_id, session_id } => match self
+                .runtime
+                .regenerate_chat_title(registry, &self.store, &bot_id, session_id)
+            {
+                Ok(new_title) => BotRpcResponse::Text(new_title),
+                Err(err) => BotRpcResponse::Error(err),
             },
             BotRpcRequest::ListBotSessions { bot_id } => BotRpcResponse::BotSessions(
                 self.runtime
@@ -3243,7 +3275,7 @@ impl BotsManager {
                     // Deliver to the originating live group/linked session when still alive
                     // before falling back to private Home (`BOT-17`), and log failures.
                     let delivered_origin = if let Some(origin_sid) = outcome.origin_session_id
-                        && registry.is_session_live(origin_sid)
+                        && registry.is_bot_session_live(origin_sid)
                         && self.runtime.session_belongs_to_bot(origin_sid, &bot.id)
                     {
                         if self
@@ -3447,6 +3479,8 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::DeleteBot { .. }
         | BotRpcRequest::StartBotSession { .. }
         | BotRpcRequest::SendBotChatPrompt { .. }
+        | BotRpcRequest::RenameBotChat { .. }
+        | BotRpcRequest::RegenerateBotChatTitle { .. }
         | BotRpcRequest::StartSuggestion { .. }
         | BotRpcRequest::ResetBotChat { .. }
         | BotRpcRequest::StopBotSession { .. }
@@ -5051,6 +5085,8 @@ mod tests {
                 launch_token: None,
                 pid: 1234,
                 label: "Empty".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -5081,6 +5117,8 @@ mod tests {
                 launch_token: None,
                 pid: 1234,
                 label: "Kickoff".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_500,
                 owner_turn_pending: true,
                 last_prompt: Some("Say hello".to_owned()),
@@ -5245,6 +5283,8 @@ mod tests {
                 launch_token: None,
                 pid: 10,
                 label: "Alpha".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: true,
                 last_prompt: None,
@@ -5411,6 +5451,8 @@ mod tests {
                 launch_token: None,
                 pid: 10,
                 label: "Alpha".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -5553,6 +5595,8 @@ mod tests {
                 launch_token: None,
                 pid: 11,
                 label: "Alpha".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -5962,6 +6006,8 @@ mod tests {
                 launch_token: None,
                 pid: 0,
                 label: "Switch Bot".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -6179,6 +6225,8 @@ mod tests {
                 launch_token: None,
                 pid: 0,
                 label: "Refusal Bot".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: true,
                 last_prompt: Some("Check inbox".to_owned()),
@@ -6361,6 +6409,8 @@ mod tests {
                 launch_token: None,
                 pid: 0,
                 label: "Core Bot".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -6575,6 +6625,8 @@ mod tests {
                 launch_token: None,
                 pid: 1,
                 label: "alpha".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -6915,6 +6967,8 @@ mod tests {
                 launch_token: None,
                 pid: 0,
                 label: "Beta".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_020,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -7386,6 +7440,8 @@ mod tests {
                     launch_token: None,
                     pid: std::process::id(),
                     label: "Ops Bot".to_owned(),
+                    label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
                     created_at_ms: bot.created_at_ms + 10,
                     owner_turn_pending: false,
                     last_prompt: None,
@@ -7426,6 +7482,8 @@ mod tests {
                     launch_token: None,
                     pid: 0,
                     label: "Ops Bot Dormant".to_owned(),
+                    label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
                     created_at_ms: bot.created_at_ms + 20,
                     owner_turn_pending: false,
                     last_prompt: None,
@@ -7533,6 +7591,8 @@ mod tests {
                         launch_token: None,
                         pid: 0,
                         label: "Ops Bot Reset".to_owned(),
+                        label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                        first_prompt: None,
                         created_at_ms: bot.created_at_ms + 30 + idx.0,
                         owner_turn_pending: false,
                         last_prompt: None,
@@ -7598,6 +7658,272 @@ mod tests {
                     .iter()
                     .all(|m| !m.in_progress)
             );
+        }
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn rename_and_regenerate_bot_chat_title_rpc_and_owner_only_guard() {
+        let state =
+            std::env::temp_dir().join(format!("krill-bot-title-rpc-guard-{}", std::process::id()));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(krill_proto::bots::CreateBotParams {
+                name: "GuardBot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("CreateBot should succeed");
+        };
+
+        let home_sid = SessionId(960);
+        let chat_sid = SessionId(961);
+        {
+            let mut sessions = lock(mgr.runtime.sessions_for_test());
+            sessions.insert(
+                home_sid,
+                crate::bots::runtime::BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 1,
+                    label: bot.name.clone(),
+                    label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: bot.created_at_ms.saturating_add(1),
+                    owner_turn_pending: false,
+                    last_prompt: Some("home msg".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            sessions.insert(
+                chat_sid,
+                crate::bots::runtime::BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 2,
+                    label: bot.name.clone(),
+                    label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                    first_prompt: Some("원래 첫 질문입니다".to_owned()),
+                    created_at_ms: bot.created_at_ms.saturating_add(2),
+                    owner_turn_pending: false,
+                    last_prompt: Some("원래 첫 질문입니다".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+
+        // Bot-session peer is denied both RenameBotChat and RegenerateBotChatTitle (owner-only).
+        let denied_rename = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(home_sid),
+            false,
+            BotRpcRequest::RenameBotChat {
+                bot_id: bot.id.clone(),
+                session_id: chat_sid,
+                title: "Hijack".to_owned(),
+            },
+        );
+        assert!(
+            matches!(denied_rename, BotRpcResponse::Error(_)),
+            "bot session peer must be denied RenameBotChat: {denied_rename:?}"
+        );
+        let denied_regen = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(home_sid),
+            false,
+            BotRpcRequest::RegenerateBotChatTitle {
+                bot_id: bot.id.clone(),
+                session_id: chat_sid,
+            },
+        );
+        assert!(
+            matches!(denied_regen, BotRpcResponse::Error(_)),
+            "bot session peer must be denied RegenerateBotChatTitle: {denied_regen:?}"
+        );
+
+        // Observer peer is denied both write RPCs.
+        let obs_rename = mgr.handle_rpc_for_peer(
+            &reg,
+            None,
+            true,
+            BotRpcRequest::RenameBotChat {
+                bot_id: bot.id.clone(),
+                session_id: chat_sid,
+                title: "Observer".to_owned(),
+            },
+        );
+        assert!(matches!(obs_rename, BotRpcResponse::Error(_)));
+
+        // Owner can rename non-home chat and regenerate title.
+        assert_eq!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::RenameBotChat {
+                    bot_id: bot.id.clone(),
+                    session_id: chat_sid,
+                    title: "  수동 채팅 이름  ".to_owned(),
+                },
+            ),
+            BotRpcResponse::Text("수동 채팅 이름".to_owned())
+        );
+        assert_eq!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::RegenerateBotChatTitle {
+                    bot_id: bot.id.clone(),
+                    session_id: chat_sid,
+                },
+            ),
+            BotRpcResponse::Text("원래 첫 질문입니다".to_owned())
+        );
+
+        // Home Chat rejects both RPCs cleanly.
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::RenameBotChat {
+                    bot_id: bot.id.clone(),
+                    session_id: home_sid,
+                    title: "Nope".to_owned(),
+                },
+            ),
+            BotRpcResponse::Error(ref msg) if msg.contains("Home Chat")
+        ));
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::RegenerateBotChatTitle {
+                    bot_id: bot.id.clone(),
+                    session_id: home_sid,
+                },
+            ),
+            BotRpcResponse::Error(ref msg) if msg.contains("Home Chat")
+        ));
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon1_schedule_running_is_false_and_run_schedule_evicts_exited_agent_session() {
+        use std::io::Read as _;
+
+        let state =
+            std::env::temp_dir().join(format!("krill-daemon1-cron-exited-{}", std::process::id()));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot = mgr
+            .store()
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "Cron Guard".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let sched = krill_proto::bots::BotScheduleConfig {
+            id: "sched-hourly".to_owned(),
+            name: "Hourly".to_owned(),
+            cron: "0 * * * *".to_owned(),
+            prompt: "echo cron-check".to_owned(),
+            enabled: true,
+            timezone: None,
+        };
+
+        let sid = SessionId(981);
+        let mut peer = reg
+            .insert_dummy_session_for_test(sid, state.clone())
+            .unwrap();
+        peer.set_nonblocking(true).unwrap();
+        reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Exited);
+        {
+            lock(mgr.runtime.sessions_for_test()).insert(
+                sid,
+                runtime::BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Schedule,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Cron Guard".to_owned(),
+                    label_source: runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_010,
+                    owner_turn_pending: true,
+                    last_prompt: Some("old cron".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        let key = (bot.id.clone(), sched.id.clone());
+        lock(&mgr.active_cron_sessions).insert(key.clone(), sid);
+
+        // Even with owner_turn_pending == true, an exited agent in a live shell must NOT report running.
+        assert!(
+            !mgr.schedule_running(&reg, &bot.id, &sched.id),
+            "schedule_running must return false when the bound session's agent has exited"
+        );
+
+        // run_schedule must evict the stale active_cron_sessions entry and write zero bytes to its PTY.
+        let run_res = mgr.run_schedule(&reg, &bot.id, &sched, None);
+        assert!(
+            run_res.is_err(),
+            "without a live holder, run_schedule should attempt a fresh spawn rather than reusing exited-agent shell"
+        );
+        assert!(
+            !lock(&mgr.active_cron_sessions).contains_key(&key),
+            "stale exited-agent session must be evicted from active_cron_sessions"
+        );
+        let mut buf = [0u8; 64];
+        match peer.read(&mut buf) {
+            Ok(0) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            other => panic!("run_schedule wrote unexpected bytes to exited-agent PTY: {other:?}"),
         }
 
         mgr.shutdown();

@@ -1295,6 +1295,7 @@
           "handoff",
           "create_workspace",
           "voice.transcribe",
+          "voice.stream_finish",
           "composer_models",
           "set_model",
           "set_effort",

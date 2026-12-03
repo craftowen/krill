@@ -494,6 +494,9 @@ impl View {
             self.import_task = None;
             self.import_state.scanning = false;
             self.import_create_task = None;
+            self.import_dialog.creating = false;
+            self.import_dialog.scan_task = None;
+            self.import_dialog.scanning = false;
             self.mutation_task = None;
             self.export_task = None;
             self.settings_save_task = None;
@@ -511,6 +514,7 @@ impl View {
             self.mark_items_seen_task = None;
             self.memory_task = None;
             self.topic_read_task = None;
+            self.soul_memory.topic_loading = false;
             self.connector_task = None;
             self.oauth_file_task = None;
             self.tools_task = None;

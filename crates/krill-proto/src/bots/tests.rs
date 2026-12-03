@@ -3669,3 +3669,52 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
         "bot-wire-v045--sentry"
     );
 }
+
+#[test]
+fn rename_and_regenerate_bot_chat_title_wire_roundtrip() {
+    let bot_id = BotId::new("bot-title-wire").unwrap();
+    let cases = [
+        BotRpcRequest::RenameBotChat {
+            bot_id: bot_id.clone(),
+            session_id: crate::SessionId(42),
+            title: "배포 파이프라인 점검".to_owned(),
+        },
+        BotRpcRequest::RegenerateBotChatTitle {
+            bot_id,
+            session_id: crate::SessionId(42),
+        },
+    ];
+
+    for req in cases {
+        assert!(!req.is_read_only());
+        assert!(!format!("{req:?}").is_empty());
+
+        // 1. Bare BotRpcRequest frame roundtrip.
+        let frame = req.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, BOT_REQ);
+        assert_eq!(BotRpcRequest::decode(kind, &body).unwrap(), req);
+
+        // 2. WithCapabilities wrapper roundtrip.
+        let wrapped = BotRpcRequest::WithCapabilities {
+            capabilities: vec!["item_waiting_v1".to_owned()],
+            request: Box::new(req.clone()),
+        };
+        assert!(!wrapped.is_read_only());
+        let w_frame = wrapped.encode().unwrap();
+        let (wk, wb) = crate::ipc::read_frame(&mut w_frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(BotRpcRequest::decode(wk, &wb).unwrap(), wrapped);
+
+        // 3. control::Request::Bot multiplexed frame roundtrip.
+        let ctrl_req = crate::control::Request::Bot(req.clone());
+        let c_frame = ctrl_req.encode().unwrap();
+        let (ck, cb) = crate::ipc::read_frame(&mut c_frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(crate::control::Request::decode(ck, &cb).unwrap(), ctrl_req);
+    }
+}

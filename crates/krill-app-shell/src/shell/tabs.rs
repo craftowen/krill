@@ -154,6 +154,16 @@ impl Shell {
         if let Some(path) = self.layout.file(pane) {
             return krill_app_core::editor::file_name(path);
         }
+        if let Some(session_id) = self.layout.session(pane)
+            && let Some(bot) = self.bot_for_pane(pane)
+            && !super::bot_section::is_bot_home_session_record(bot, session_id)
+            && let Some(summary) = bot.sessions.iter().find(|s| s.session_id == session_id)
+        {
+            let label = summary.label.trim();
+            if !label.is_empty() && label != bot.name.trim() {
+                return label.to_owned();
+            }
+        }
         let title = self.titles.get(&pane).map(String::as_str);
         let host = self.layout.host(pane);
         if let Some(session) = self
@@ -2798,5 +2808,77 @@ mod tests {
                 assert_ne!(ba, bb, "{a}와 {b} 브랜드 아이콘 중복");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn local_tab_launchers_override_inherited_remote_host_and_cwd(cx: &mut gpui::TestAppContext) {
+        use crate::shell::tests::{open, state_path};
+        use krill_app_core::hosts::HostId;
+        use krill_proto::control::{Create, Program};
+        use std::path::Path;
+
+        let (view, cx) = open(cx, state_path("local-tab-overrides-remote-host"));
+        let remote = HostId::Remote("studio".into());
+        let remote_pane = cx.update(|_, cx| {
+            view.update(cx, |shell, _| {
+                let pane = shell.layout.focused().unwrap();
+                shell.layout.set_host(pane, remote.clone());
+                shell.layout.set_launch(
+                    pane,
+                    Create {
+                        account: None,
+                        program: Program::Login,
+                        cwd: b"/remote/repo".to_vec(),
+                        cols: 80,
+                        rows: 24,
+                    },
+                );
+                pane
+            })
+        });
+
+        // 1. Opening a Local folder tab while focused on a Remote pane must target HostId::Local.
+        cx.update(|_, cx| {
+            view.update(cx, |shell, cx| {
+                shell.new_folder_tab_on(HostId::Local, Path::new("/tmp"), Program::Login, cx);
+                let pane = shell.layout.focused().unwrap();
+                assert_eq!(shell.layout.host(pane), &HostId::Local);
+                assert_eq!(
+                    shell.layout.launch(pane).map(|c| c.cwd.as_slice()),
+                    Some(b"/tmp".as_slice())
+                );
+            });
+        });
+
+        // 2. new_tab_on_launch_host with launch_host = Local from a focused Remote pane
+        //    must create a Local pane and must not retain the remote pane's launch.cwd.
+        cx.update(|_, cx| {
+            view.update(cx, |shell, cx| {
+                shell.layout.activate(0);
+                shell.layout.focus(remote_pane);
+                shell.launch_host = HostId::Local;
+                shell.new_tab_on_launch_host(cx);
+                let pane = shell.layout.focused().unwrap();
+                assert_eq!(shell.layout.host(pane), &HostId::Local);
+                assert_ne!(
+                    shell.layout.launch(pane).map(|c| c.cwd.as_slice()),
+                    Some(b"/remote/repo".as_slice())
+                );
+            });
+        });
+
+        // 3. new_agent_with_optional_account with launch_host = Local from a focused Remote pane
+        //    must create a Local pane.
+        cx.update(|_, cx| {
+            view.update(cx, |shell, cx| {
+                shell.layout.activate(0);
+                shell.layout.focus(remote_pane);
+                shell.launch_host = HostId::Local;
+                shell.new_agent_with_optional_account("claude".into(), None, cx);
+                let pane = shell.layout.focused().unwrap();
+                assert_eq!(shell.layout.host(pane), &HostId::Local);
+            });
+        });
     }
 }

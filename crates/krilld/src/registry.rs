@@ -2118,22 +2118,43 @@ impl Registry {
     /// `Request::Resume` 분기를 걷어 낸다.
     ///
     /// 같은 세션의 동시 `Resume`는 [`Self::claim_resume`]으로 먼저 잡은 쪽만 진행한다(K-25).
-    fn resume(&self, peer: &Peer, old: SessionId, mut c: Create) -> Result<Reply, Failure> {
+    fn resume(&self, peer: &Peer, old: SessionId, c: Create) -> Result<Reply, Failure> {
+        self.resume_inner(peer, old, c, false)
+    }
+
+    fn resume_inner(
+        &self,
+        peer: &Peer,
+        old: SessionId,
+        mut c: Create,
+        allow_exited_agent_pty: bool,
+    ) -> Result<Reply, Failure> {
         if !peer.authorize("resume", old, &self.audit) {
             return Err(Failure::Denied);
         }
-        {
+        let agent_exited = allow_exited_agent_pty && self.is_agent_exited(old);
+        let replacing_exited_agent_pty = {
             let st = lock(&self.state);
             if st.resumed.contains(&old) {
                 return Err(Failure::NoSession);
             }
             // K-26: 이 PTY는 holder에 살아 있다. 목록에 없다고 되살리면 같은 대화의 에이전트가 둘이 된다.
-            if st.unregistered_kept.contains(&old)
-                || st.sessions.contains_key(&old) && !st.exited.contains_key(&old)
-            {
+            // 단, 봇 세션에서 내부 에이전트만 종료되고 빈 로그인 셸 PTY만 남은 경우(`AgentState::Exited`)에는
+            // 새 에이전트를 띄워 바인딩을 옮긴 뒤 기존 빈 셸 PTY를 정리할 수 있도록 허용한다.
+            if st.unregistered_kept.contains(&old) {
                 return Err(Failure::BadRequest);
             }
-        }
+            let pty_alive = st.sessions.contains_key(&old) && !st.exited.contains_key(&old);
+            if pty_alive {
+                if agent_exited {
+                    true
+                } else {
+                    return Err(Failure::BadRequest);
+                }
+            } else {
+                false
+            }
+        };
         if self.is_closed(old) {
             return Err(Failure::NoSession);
         }
@@ -2146,6 +2167,9 @@ impl Registry {
         // A competing resume may have completed between the first check and claim.
         if self.is_closed(old) || lock(&self.state).resumed.contains(&old) {
             return Err(Failure::NoSession);
+        }
+        if replacing_exited_agent_pty && !self.is_agent_exited(old) {
+            return Err(Failure::BadRequest);
         }
         let holder = self.holder.as_ref().ok_or(Failure::NoHolder)?;
         let stored = self.agents.stored(old).map_err(|e| os(&e))?;
@@ -2516,6 +2540,41 @@ impl Registry {
                 .request(|req| ToHolder::Release { req, id: old })
                 .ok();
             self.remove(old);
+        } else if has_old && replacing_exited_agent_pty {
+            // The old bot session's agent had already exited to a bare login shell, and the
+            // resumed replacement session is now live and rebound. Terminate the leftover shell
+            // PTY so it does not linger as a dead session.
+            {
+                let mut st = lock(&self.state);
+                st.closing.insert(old);
+            }
+            self.cancel_queued_account_switch(old);
+            let end = |req| {
+                if holder.version() >= TERMINATE_SINCE {
+                    ToHolder::Terminate { req, id: old }
+                } else {
+                    ToHolder::Kill {
+                        req,
+                        id: old,
+                        signal: SIGHUP,
+                    }
+                }
+            };
+            match holder.request(end) {
+                Ok((FromHolder::Done { .. }, _)) => {}
+                Ok((FromHolder::Failed { errno, .. }, _)) if errno == libc::ESRCH => {
+                    holder
+                        .request(|req| ToHolder::Release { req, id: old })
+                        .ok();
+                    self.remove(old);
+                }
+                _ => {
+                    let mut st = lock(&self.state);
+                    if st.sessions.contains_key(&old) && !st.exited.contains_key(&old) {
+                        st.closing.remove(&old);
+                    }
+                }
+            }
         } else if !has_old {
             self.discard_settings(old);
             self.agents.forget(old);
@@ -5084,7 +5143,7 @@ impl Registry {
             rows: 40,
             account: None,
         };
-        match self.resume(&peer, old, create) {
+        match self.resume_inner(&peer, old, create, true) {
             Ok(Reply::Resumed { session, pid }) => Ok((session, pid)),
             Ok(other) => Err(format!("unexpected resume reply: {other:?}")),
             Err(fail) => Err(format!("failed to resume bot session {}: {fail:?}", old.0)),
@@ -5194,6 +5253,12 @@ impl Registry {
                 .sessions
                 .get(&id)
                 .is_some_and(|entry| !entry.session.is_closed())
+    }
+
+    /// Returns `true` if `id` is a live PTY session whose bot agent has not exited to a bare
+    /// fallback shell (`AgentState::Exited`).
+    pub(crate) fn is_bot_session_live(&self, id: SessionId) -> bool {
+        self.is_session_live(id) && !self.is_agent_exited(id)
     }
 
     #[cfg(all(test, unix))]
@@ -5376,6 +5441,12 @@ impl Registry {
         let tap = self
             .session_tap(id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "bot session not live"))?;
+        if self.is_agent_exited(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "bot agent exited",
+            ));
+        }
         if !submit {
             return Self::deliver_input_to_tap(&tap, bytes, false);
         }

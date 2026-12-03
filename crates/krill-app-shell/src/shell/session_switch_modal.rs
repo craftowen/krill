@@ -164,6 +164,11 @@ impl Shell {
         account_id: String,
         cx: &mut Context<Self>,
     ) {
+        let inspect_key = (host.clone(), provider);
+        self.session_switch_inspect_gen = self.session_switch_inspect_gen.wrapping_add(1);
+        let generation = self.session_switch_inspect_gen;
+        self.session_switch_inspect_tasks.remove(&inspect_key);
+
         let control = FEAT_ACCOUNT_SWITCH_CONTROL | FEAT_PROVIDER_DETAILS;
         let features = self.sidebar.read(cx).session_account_features(&host);
         let daemon = self.account_daemon_target(&host);
@@ -198,7 +203,8 @@ impl Shell {
         }
         // 진단은 기본 계정과 무관하므로 전환과 나란히 묻는다. 뒤이은 인계 요청은
         // 진행 중인 전환 뒤로 미뤄진다(`refresh_accounts_for_host`).
-        cx.spawn(async move |this, cx| {
+        let task_key = inspect_key.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -210,19 +216,42 @@ impl Shell {
                     )
                 })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok(plan) if policy == RunningSessionSwitchPolicy::Restart => {
-                    this.restart_sessions(host, &plan, plan_movable(&plan), cx);
-                }
-                Ok(plan) => this.open_session_switch_modal(host, plan, false, cx),
-                Err(error) => {
-                    this.notice = Some(error);
-                    cx.notify();
-                }
+            this.update(cx, |this, cx| {
+                this.apply_session_switch_inspect_result(task_key, generation, policy, result, cx);
             })
             .ok();
-        })
-        .detach();
+        });
+        self.session_switch_inspect_tasks
+            .insert(inspect_key, (generation, task));
+    }
+
+    pub(super) fn apply_session_switch_inspect_result(
+        &mut self,
+        key: (HostId, ProviderKind),
+        generation: u64,
+        policy: RunningSessionSwitchPolicy,
+        result: Result<SessionSwitchPlan, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .session_switch_inspect_tasks
+            .get(&key)
+            .is_none_or(|(current_gen, _)| *current_gen != generation)
+        {
+            return;
+        }
+        self.session_switch_inspect_tasks.remove(&key);
+        let (host, _) = key;
+        match result {
+            Ok(plan) if policy == RunningSessionSwitchPolicy::Restart => {
+                self.restart_sessions(host, &plan, plan_movable(&plan), cx);
+            }
+            Ok(plan) => self.open_session_switch_modal(host, plan, false, cx),
+            Err(error) => {
+                self.notice = Some(error);
+                cx.notify();
+            }
+        }
     }
 
     fn restart_sessions(

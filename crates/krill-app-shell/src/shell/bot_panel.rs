@@ -1192,6 +1192,8 @@ impl Shell {
         let session = s.session_id;
         let live = s.live;
         let home = super::bot_section::is_bot_home_session_record(bot, s.session_id);
+        let can_regenerate =
+            !home && s.kind == krill_proto::bots::BotSessionKind::Chat && s.link_id.is_none();
         let id = SharedString::from(format!("bot-panel-chat-{}", s.session_id.0));
         let group: SharedString = format!("bot-chat-{}", s.session_id.0).into();
         let open_host = bot.host.clone();
@@ -1201,6 +1203,7 @@ impl Shell {
             let this = cx.weak_entity();
             let menu_host = bot.host.clone();
             let menu_bot = bot.id.clone();
+            let menu_title = title.clone();
             move |menu: gpui_component::menu::PopupMenu| {
                 let action = |req: fn(BotId, krill_proto::SessionId) -> BotRpcRequest| {
                     let this = this.clone();
@@ -1254,13 +1257,59 @@ impl Shell {
                                 BotRpcRequest::TakeOverWorkspace { bot_id, session_id }
                             })),
                     );
-                // Orca `#47339`: Delete chat for non-Home chats.
+                // Orca `#47339`: Rename, Regenerate title, and Delete chat for non-Home chats.
                 if home {
                     menu
                 } else {
+                    let rename_this = this.clone();
+                    let rename_host = menu_host.clone();
+                    let rename_bot = menu_bot.clone();
+                    let rename_title = menu_title.clone();
+                    let regen_this = this.clone();
+                    let regen_host = menu_host.clone();
+                    let regen_bot = menu_bot.clone();
                     let del_this = this.clone();
                     let del_host = menu_host.clone();
                     let del_bot = menu_bot.clone();
+                    let menu = menu.separator().item(
+                        PopupMenuItem::new(text::SB_RENAME_CHAT.get())
+                            .icon(Icon::default().data(ui::icons::PENCIL_SVG))
+                            .on_click(move |_, window, cx| {
+                                rename_this
+                                    .update(cx, |s, cx| {
+                                        s.begin_rename_bot_chat(
+                                            &rename_host,
+                                            rename_bot.clone(),
+                                            session,
+                                            &rename_title,
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .ok();
+                            }),
+                    );
+                    let menu = if can_regenerate {
+                        menu.item(
+                            PopupMenuItem::new(text::SB_REGENERATE_CHAT_TITLE.get())
+                                .icon(Icon::default().data(ui::icons::ROTATE_CCW_SVG))
+                                .on_click(move |_, _, cx| {
+                                    regen_this
+                                        .update(cx, |s, cx| {
+                                            s.regenerate_bot_chat_title(
+                                                &regen_host,
+                                                regen_bot.clone(),
+                                                session,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                }),
+                        )
+                    } else {
+                        menu
+                    };
                     menu.separator().item(
                         PopupMenuItem::new(hm::CHAT_DELETE.get())
                             .icon(Icon::new(gpui_kit_assets::IconName::Trash))
@@ -1318,6 +1367,58 @@ impl Shell {
             )
         } else {
             None
+        };
+        let renaming = self
+            .bot_ui
+            .renaming_chat
+            .as_ref()
+            .filter(|(h, b, sid, _, _, in_panel)| {
+                *in_panel && *h == bot.host && *b == bot.id && *sid == session
+            })
+            .map(|(_, _, _, input, _, _)| input.clone());
+        let is_renaming = renaming.is_some();
+        let title_slot: AnyElement = match renaming {
+            Some(input) => {
+                let esc_input = input.clone();
+                let rename_sel = format!("bot-panel-chat-rename-{}", session.0);
+                div()
+                    .id(SharedString::from(rename_sel.clone()))
+                    .debug_selector(move || rename_sel.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .capture_key_down(cx.listener(
+                        move |this, e: &gpui::KeyDownEvent, window, cx| {
+                            if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
+                                let composing = esc_input.update(cx, |s, cx| {
+                                    gpui::EntityInputHandler::marked_text_range(s, window, cx)
+                                        .is_some()
+                                });
+                                if !composing {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    this.cancel_rename_bot_chat(cx);
+                                    this.focus.focus(window, cx);
+                                }
+                            }
+                        },
+                    ))
+                    .child(Input::new(&input).xsmall().appearance(false))
+                    .into_any_element()
+            }
+            None => div()
+                .min_w_0()
+                .truncate()
+                .text_size(ui::TEXT_MD)
+                .font_weight(if live_strong || waiting_workers > 0 {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(p.sidebar_foreground)
+                .child(title.clone())
+                .into_any_element(),
         };
         div()
             .id(id.clone())
@@ -1446,20 +1547,8 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(ui::TEXT_MD)
-                                    .font_weight(if live_strong || waiting_workers > 0 {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(p.sidebar_foreground)
-                                    .child(title.clone()),
-                            )
-                            .when(is_new, |d| {
+                            .child(title_slot)
+                            .when(is_new && !is_renaming, |d| {
                                 d.child(
                                     div()
                                         .flex_none()
@@ -1472,55 +1561,59 @@ impl Shell {
                                         .child(hm::CHAT_NEW_TAG.get()),
                                 )
                             })
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .relative()
-                                    .h(px(20.))
-                                    .min_w(px(24.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .child(
-                                        div()
-                                            .text_size(ui::TEXT_2XS)
-                                            .text_color(p.muted_foreground)
-                                            .group_hover(group.clone(), gpui::Styled::invisible)
-                                            .child(age),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "bot-panel-chat-more-wrap-{}-{}",
-                                                bot.host.as_key(),
-                                                session.0
-                                            )))
-                                            .absolute()
-                                            .right_0()
-                                            .invisible()
-                                            .group_hover(group.clone(), gpui::Styled::visible)
-                                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(|_, _, cx| cx.stop_propagation())
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "bot-panel-chat-more-{}-{}",
+                            .when(!is_renaming, |d| {
+                                d.child(div().flex_1()).child(
+                                    div()
+                                        .relative()
+                                        .h(px(20.))
+                                        .min_w(px(24.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .child(
+                                            div()
+                                                .text_size(ui::TEXT_2XS)
+                                                .text_color(p.muted_foreground)
+                                                .group_hover(group.clone(), gpui::Styled::invisible)
+                                                .child(age),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "bot-panel-chat-more-wrap-{}-{}",
                                                     bot.host.as_key(),
                                                     session.0
                                                 )))
-                                                .debug_selector(move || {
-                                                    format!("bot-panel-chat-more-{}", session.0)
-                                                })
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Ellipsis)
-                                                .accessibility_label(text::BP_MORE.get())
-                                                .dropdown_menu(move |m, _, _| menu2(m)),
-                                            ),
-                                    ),
-                            ),
+                                                .absolute()
+                                                .right_0()
+                                                .invisible()
+                                                .group_hover(group.clone(), gpui::Styled::visible)
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    },
+                                                )
+                                                .on_click(|_, _, cx| cx.stop_propagation())
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "bot-panel-chat-more-{}-{}",
+                                                        bot.host.as_key(),
+                                                        session.0
+                                                    )))
+                                                    .debug_selector(move || {
+                                                        format!("bot-panel-chat-more-{}", session.0)
+                                                    })
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Ellipsis)
+                                                    .accessibility_label(text::BP_MORE.get())
+                                                    .dropdown_menu(move |m, _, _| menu2(m)),
+                                                ),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -2102,6 +2195,14 @@ impl Shell {
     ) {
         if self.bot_rpc_on(host).is_none() {
             return;
+        }
+        if self
+            .bot_ui
+            .renaming_chat
+            .as_ref()
+            .is_some_and(|(h, _, sid, _, _, _)| h == host && *sid == session_id)
+        {
+            self.bot_ui.renaming_chat = None;
         }
         self.bot_ui
             .panel

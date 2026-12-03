@@ -14,10 +14,34 @@ use serde::{Deserialize, Serialize};
 
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const WARM_TIMEOUT: Duration = Duration::from_millis(800);
+const STREAM_START_TIMEOUT: Duration = Duration::from_secs(3);
+const STREAM_FEED_TIMEOUT: Duration = Duration::from_secs(3);
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(20);
 const LEARN_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STREAM_ID_BYTES: usize = 128;
 const BRIDGE_PATH_ENV: &str = "KRILL_PIPITO_BRIDGE_PATH";
+
+/// Validates a voice streaming session identifier (`1..=128` safe ASCII token bytes)
+/// to prevent HTTP header / CRLF injection into `X-Stream-Id`.
+pub(crate) fn validate_stream_id(stream_id: &str) -> io::Result<&str> {
+    if stream_id.is_empty()
+        || stream_id.len() > MAX_STREAM_ID_BYTES
+        || !stream_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid stream_id",
+        ));
+    }
+    Ok(stream_id)
+}
+
+fn is_valid_bridge_token(token: &str) -> bool {
+    !token.trim().is_empty() && !token.bytes().any(|b| b.is_ascii_control())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BridgeDiscovery {
@@ -56,6 +80,30 @@ pub struct TranscribePayload<'a> {
     pub surrounding: &'a str,
     pub app: &'a str,
     pub app_category: &'a str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamStartPayload<'a> {
+    pub sample_rate: u32,
+    pub refine: bool,
+    pub mode: &'a str,
+    pub target_lang: Option<&'a str>,
+    pub vocab: &'a [String],
+    pub surrounding: &'a str,
+    pub app: &'a str,
+    pub app_category: &'a str,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamStartResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub stream_id: String,
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,7 +185,7 @@ impl BridgeClient {
         let raw = fs::read_to_string(&path)?;
         let info: BridgeDiscovery = serde_json::from_str(&raw)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid bridge.json"))?;
-        if info.version != 1 || info.port == 0 || info.token.trim().is_empty() {
+        if info.version != 1 || info.port == 0 || !is_valid_bridge_token(&info.token) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unsupported bridge.json schema",
@@ -257,26 +305,123 @@ impl BridgeClient {
             HEALTH_TIMEOUT,
             TRANSCRIBE_TIMEOUT,
         )?;
+        decode_transcribe_response(status, &body)
+    }
+
+    pub fn stream_start(
+        &self,
+        payload: &StreamStartPayload<'_>,
+    ) -> io::Result<StreamStartResponse> {
+        let bridge = self.read_discovery().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                if self.detect_installed() {
+                    "Pipito is not running"
+                } else {
+                    "Pipito is not installed"
+                },
+            )
+        })?;
+        let req_bytes = serde_json::to_vec(payload)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "serialize error"))?;
+        let (status, body) = http_json_request(
+            &bridge,
+            "POST",
+            "/local/stream/start",
+            Some(&req_bytes),
+            HEALTH_TIMEOUT,
+            STREAM_START_TIMEOUT,
+        )?;
+        if status == 404 || status == 405 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Pipito streaming endpoint unavailable",
+            ));
+        }
         if status == 401 || status == 403 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Pipito bridge token rejected",
             ));
         }
-        let resp: TranscribeResponse = serde_json::from_slice(&body).map_err(|_| {
+        let resp: StreamStartResponse = serde_json::from_slice(&body).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Invalid Pipito transcribe response (HTTP {status})"),
+                format!("Invalid Pipito stream start response (HTTP {status})"),
             )
         })?;
-        if status != 200 || !resp.ok {
+        if status != 200 || !resp.ok || resp.stream_id.trim().is_empty() {
             let msg = resp
                 .error
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("Pipito transcribe failed (HTTP {status})"));
+                .unwrap_or_else(|| format!("Pipito stream start failed (HTTP {status})"));
             return Err(io::Error::other(msg));
         }
         Ok(resp)
+    }
+
+    pub fn stream_feed(&self, stream_id: &str, pcm_s16le: &[u8]) -> io::Result<()> {
+        let stream_id = validate_stream_id(stream_id)?;
+        if pcm_s16le.is_empty() {
+            return Ok(());
+        }
+        let bridge = self.read_discovery()?;
+        let (status, _) = http_binary_stream_request(
+            &bridge,
+            "/local/stream/feed",
+            stream_id,
+            pcm_s16le,
+            HEALTH_TIMEOUT,
+            STREAM_FEED_TIMEOUT,
+        )?;
+        if status == 200 {
+            return Ok(());
+        }
+        if status == 404 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Pipito stream expired",
+            ));
+        }
+        Err(io::Error::other(format!(
+            "Pipito stream feed failed (HTTP {status})"
+        )))
+    }
+
+    pub fn stream_finish(
+        &self,
+        stream_id: &str,
+        tail_pcm_s16le: &[u8],
+    ) -> io::Result<TranscribeResponse> {
+        let bridge = self.read_discovery()?;
+        let (status, body) = http_binary_stream_request(
+            &bridge,
+            "/local/stream/finish",
+            stream_id,
+            tail_pcm_s16le,
+            HEALTH_TIMEOUT,
+            TRANSCRIBE_TIMEOUT,
+        )?;
+        if status == 404 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Pipito stream expired",
+            ));
+        }
+        decode_transcribe_response(status, &body)
+    }
+
+    pub fn stream_cancel(&self, stream_id: &str) -> io::Result<()> {
+        let bridge = self.read_discovery()?;
+        let _ = http_binary_stream_request(
+            &bridge,
+            "/local/stream/cancel",
+            stream_id,
+            &[],
+            HEALTH_TIMEOUT,
+            WARM_TIMEOUT,
+        )?;
+        Ok(())
     }
 
     pub fn learn(&self, before: &str, after: &str) -> io::Result<Vec<(String, String)>> {
@@ -373,6 +518,29 @@ fn pipito_app_installed() -> bool {
     }
 }
 
+fn decode_transcribe_response(status: u16, body: &[u8]) -> io::Result<TranscribeResponse> {
+    if status == 401 || status == 403 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Pipito bridge token rejected",
+        ));
+    }
+    let resp: TranscribeResponse = serde_json::from_slice(body).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid Pipito transcribe response (HTTP {status})"),
+        )
+    })?;
+    if status != 200 || !resp.ok {
+        let msg = resp
+            .error
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Pipito transcribe failed (HTTP {status})"));
+        return Err(io::Error::other(msg));
+    }
+    Ok(resp)
+}
+
 fn http_json_request(
     bridge: &BridgeDiscovery,
     method: &str,
@@ -381,6 +549,56 @@ fn http_json_request(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> io::Result<(u16, Vec<u8>)> {
+    http_raw_request(
+        bridge,
+        method,
+        path,
+        body.map(|b| ("application/json", b)),
+        None,
+        connect_timeout,
+        read_timeout,
+    )
+}
+
+fn http_binary_stream_request(
+    bridge: &BridgeDiscovery,
+    path: &str,
+    stream_id: &str,
+    body: &[u8],
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> io::Result<(u16, Vec<u8>)> {
+    http_raw_request(
+        bridge,
+        "POST",
+        path,
+        Some(("application/octet-stream", body)),
+        Some(stream_id),
+        connect_timeout,
+        read_timeout,
+    )
+}
+
+fn http_raw_request(
+    bridge: &BridgeDiscovery,
+    method: &str,
+    path: &str,
+    body: Option<(&str, &[u8])>,
+    stream_id: Option<&str>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> io::Result<(u16, Vec<u8>)> {
+    if !is_valid_bridge_token(&bridge.token) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bridge token",
+        ));
+    }
+    let validated_stream_id = match stream_id {
+        Some(sid) => Some(validate_stream_id(sid)?),
+        None => None,
+    };
+
     let addr = SocketAddr::from(([127, 0, 0, 1], bridge.port));
     let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
     stream.set_read_timeout(Some(read_timeout))?;
@@ -391,15 +609,21 @@ fn http_json_request(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n",
         bridge.port, bridge.token
     );
-    if let Some(payload) = body {
+    if let Some(sid) = validated_stream_id {
         use std::fmt::Write as _;
-        header.push_str("Content-Type: application/json\r\n");
+        writeln!(header, "X-Stream-Id: {sid}\r").ok();
+    }
+    if let Some((content_type, payload)) = body {
+        use std::fmt::Write as _;
+        writeln!(header, "Content-Type: {content_type}\r").ok();
         writeln!(header, "Content-Length: {}\r", payload.len()).ok();
     }
     header.push_str("\r\n");
 
     stream.write_all(header.as_bytes())?;
-    if let Some(payload) = body {
+    if let Some((_, payload)) = body
+        && !payload.is_empty()
+    {
         stream.write_all(payload)?;
     }
     stream.flush()?;

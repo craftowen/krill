@@ -934,6 +934,19 @@ pub enum BotRpcRequest {
         session_id: SessionId,
         prompt: String,
     },
+    /// Renames a non-home bot chat session (`label_source = User`).
+    /// Appended at end for N-1 postcard safety.
+    RenameBotChat {
+        bot_id: BotId,
+        session_id: SessionId,
+        title: String,
+    },
+    /// Regenerates a non-home bot chat's title from its first user prompt.
+    /// Appended at end for N-1 postcard safety.
+    RegenerateBotChatTitle {
+        bot_id: BotId,
+        session_id: SessionId,
+    },
 }
 
 impl BotRpcRequest {
@@ -1560,6 +1573,21 @@ impl fmt::Debug for BotRpcRequest {
                 .field("bot_id", bot_id)
                 .field("session_id", session_id)
                 .field("prompt_bytes", &prompt.len())
+                .finish(),
+            Self::RenameBotChat {
+                bot_id,
+                session_id,
+                title,
+            } => f
+                .debug_struct("RenameBotChat")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .field("title_bytes", &title.len())
+                .finish(),
+            Self::RegenerateBotChatTitle { bot_id, session_id } => f
+                .debug_struct("RegenerateBotChatTitle")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
                 .finish(),
         }
     }
