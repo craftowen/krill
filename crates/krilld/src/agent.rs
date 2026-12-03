@@ -2876,7 +2876,16 @@ fn apply_account_env(
         .env
         .retain(|(key, _)| !key.eq_ignore_ascii_case(b"KRILL_OPENCODE_INSTRUCTIONS_DIR"));
     let prog = profile.program()?;
-    let account = pinned.cloned().or_else(|| active_account(state, prog));
+    let mut account = pinned.cloned().or_else(|| active_account(state, prog));
+    // agy keychain accounts live in the host dir. Records written before the switch fix
+    // carry it as `dir`, which forces file token storage and shows a sign-in screen.
+    if let Some(a) = account.as_mut()
+        && (is(profile, "agy") || is(profile, "antigravity"))
+        && Path::new(&a.dir)
+            == accounts::host_default_dir(&accounts::default_home(), ProviderKind::Antigravity)
+    {
+        a.dir.clear();
+    }
     if let Some(account) = &account {
         if !account.dir.is_empty()
             && let Some(host_home) = trust_home_for_runtime()
