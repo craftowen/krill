@@ -21,7 +21,9 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use krill_app_core::i18n::catalog::chat as ctext;
 use krill_app_core::ui;
 use krill_proto::SessionId;
-use krill_proto::agent_history::{Action, ChatItem, ChatItemKind, ChatPollSnapshot, Response};
+use krill_proto::agent_history::{
+    Action, ChatItem, ChatItemKind, ChatPollSnapshot, ContextUsageSnapshot, Response,
+};
 use krill_proto::control::{Reply, Request};
 use krill_proto::screen::Cell;
 
@@ -351,6 +353,10 @@ pub(crate) struct SessionChatLog {
     pub(super) rate_limit_account_switched: bool,
     /// Whether the live activity row's inline reasoning disclosure is open (Orca's `MN`).
     pub(super) live_reasoning_expanded: bool,
+    /// Real-time context window usage captured from the latest transcript turn.
+    pub context_usage: Option<ContextUsageSnapshot>,
+    /// Epoch milliseconds when the latest turn finished, used for the prompt cache countdown pill.
+    pub last_turn_completed_at_ms: Option<u64>,
 }
 
 impl SessionChatLog {
@@ -558,6 +564,29 @@ impl SessionChatLog {
         self.observed_user_at_ms.clear();
         self.queued_prompts.clear();
         self.unread_from = None;
+        self.context_usage = None;
+        self.last_turn_completed_at_ms = None;
+    }
+
+    /// Returns the 0-based conversation turn index containing `abs_idx` (counting `User` items).
+    pub(super) fn turn_index_for_abs_idx(&self, abs_idx: usize) -> Option<u32> {
+        let rel = abs_idx.checked_sub(self.base_index)?;
+        if rel >= self.items.len() {
+            return None;
+        }
+        let mut turn: Option<u32> = None;
+        for (idx, item) in self.items.iter().enumerate() {
+            if item.kind == ChatItemKind::User {
+                turn = Some(match turn {
+                    None => 0,
+                    Some(t) => t.saturating_add(1),
+                });
+            }
+            if idx == rel {
+                return Some(turn.unwrap_or(0));
+            }
+        }
+        None
     }
 
     /// Shifts every absolute-index-keyed collection by `+delta` when `base_index` moves up to
@@ -1259,6 +1288,8 @@ struct WireChatSnapshotData {
     has_earlier: Option<bool>,
     #[serde(default)]
     cleared_at_ms: Option<u64>,
+    #[serde(default)]
+    context_usage: Option<ContextUsageSnapshot>,
 }
 
 struct ParsedChatSnapshot {
@@ -1298,6 +1329,7 @@ impl WireChatSnapshotData {
                 reset: self.reset,
                 bound: self.bound,
                 items,
+                context_usage: self.context_usage,
             },
             page_start: self.page_start,
             has_earlier: self.has_earlier,
@@ -4270,6 +4302,7 @@ impl Shell {
             log.meta.effort.clone(),
             log.meta.context_percent,
         );
+        let prev_usage = log.context_usage.clone();
         let prev_timing_active = log.timing.is_active();
         if log.replace_on_next_poll && !snap.bound && snap.items.is_empty() && !snap.reset {
             if !snap.agent.is_empty() {
@@ -4382,6 +4415,22 @@ impl Shell {
         });
         let observed_now_ms = self.chat_now_epoch_ms();
         let log = self.chat.logs.entry(key.clone()).or_default();
+        if let Some(usage) = snap.context_usage {
+            if let Some(pct) = usage.percent() {
+                log.meta.context_percent = Some(pct);
+            }
+            if usage.captured_at_ms > 0 {
+                log.last_turn_completed_at_ms = Some(usage.captured_at_ms);
+            } else if observed_now_ms > 0 {
+                log.last_turn_completed_at_ms = Some(observed_now_ms);
+            }
+            log.context_usage = Some(usage);
+        } else if prev_timing_active
+            && agent_state == krill_proto::control::AgentState::Done
+            && observed_now_ms > 0
+        {
+            log.last_turn_completed_at_ms = Some(observed_now_ms);
+        }
         if !snap.items.is_empty() {
             let old_end_abs = log.base_index.saturating_add(log.items.len());
             if !initial_bind && !reset && !replace_carried && observed_now_ms > 0 {
@@ -4444,6 +4493,7 @@ impl Shell {
             || log.timing.is_active()
             || prev_timing_active
             || resolved_changed
+            || log.context_usage != prev_usage
             || (
                 log.meta.model.as_ref(),
                 log.meta.effort.as_ref(),

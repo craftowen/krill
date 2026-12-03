@@ -263,6 +263,20 @@ pub enum Request {
     Voice(crate::voice::VoiceRequest),
     /// Fire an incoming automation event (GitHub, Google, Connector, Webhook) against active schedules.
     FireAutomationEvent(crate::schedule::FireEventRequest),
+    /// Fork a chat session from a specific turn/message into a new conversation session.
+    ForkChatSession {
+        session: SessionId,
+        turn_index: u32,
+        #[serde(default, deserialize_with = "optional_agent_text")]
+        message_id: Option<String>,
+    },
+    /// Rewind a chat session back to a specific turn/message boundary.
+    RewindChatSession {
+        session: SessionId,
+        turn_index: u32,
+        #[serde(default, deserialize_with = "optional_agent_text")]
+        message_id: Option<String>,
+    },
 }
 
 /// A dialog owns one token; cancellation also applies if it arrives before preparation.
@@ -290,11 +304,13 @@ pub enum WorktreePreparation {
 fn optional_preparation_base<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<String>, D::Error> {
+    optional_agent_text(d)
+}
+
+fn optional_agent_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let value = Option::<String>::deserialize(d)?;
     if value.as_ref().is_some_and(|s| s.len() > MAX_AGENT_TEXT) {
-        return Err(serde::de::Error::custom(
-            "preparation base exceeds byte limit",
-        ));
+        return Err(serde::de::Error::custom("agent text exceeds byte limit"));
     }
     Ok(value)
 }
@@ -1322,6 +1338,17 @@ pub enum Reply {
     Voice(crate::voice::VoiceReply),
     /// [`Request::FireAutomationEvent`]의 응답.
     AutomationEventFired(crate::schedule::FireEventResponse),
+    /// [`Request::ForkChatSession`]의 응답.
+    ChatSessionForked {
+        session: SessionId,
+        #[serde(default, deserialize_with = "agent_text")]
+        forked_conversation_id: String,
+    },
+    /// [`Request::RewindChatSession`]의 응답.
+    ChatSessionRewound {
+        session: SessionId,
+        retained_turns: u32,
+    },
 }
 
 fn worktree_refs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -1764,6 +1791,20 @@ impl Msg for Reply {
                 }
             }
             return Ok(reply);
+        }
+        // Backward-compatible decode for legacy `Reply::AgentHistory(Response::ChatPolled(_))`
+        // frames that predate `ChatPollSnapshot::context_usage` (variant 24, inner variant 3).
+        if kind == Self::KIND && body.first() == Some(&24) && body.get(1) == Some(&3) {
+            return match crate::ipc::decode(Self::KIND, kind, body) {
+                Ok(reply) => Ok(reply),
+                Err(crate::ipc::Error::Codec(postcard::Error::DeserializeUnexpectedEnd)) => {
+                    let mut extended = Vec::with_capacity(body.len().saturating_add(1));
+                    extended.extend_from_slice(body);
+                    extended.push(0);
+                    crate::ipc::decode(Self::KIND, kind, &extended)
+                }
+                Err(err) => Err(err),
+            };
         }
         crate::ipc::decode(Self::KIND, kind, body)
     }

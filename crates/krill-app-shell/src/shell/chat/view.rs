@@ -1439,11 +1439,30 @@ impl Shell {
                         this.reuse_chat_prompt(&reuse_key, &reuse_text, window, cx);
                     }))
                 });
+                let rewind_button = (self.layout.session(pane).is_some()
+                    && self.layout.file(pane).is_none())
+                .then(|| {
+                    Button::new(SharedString::from(format!(
+                        "chat-user-rewind-{}-{abs_idx}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-rewind-item".into())
+                    .icon(IconName::Undo2)
+                    .tooltip(ctext::REWIND_TO_HERE_TIP.get())
+                    .accessibility_label(ctext::REWIND_TO_HERE.get())
+                    .ghost()
+                    .small()
+                    .text_color(muted_fg)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rewind_chat_to_turn(pane, abs_idx, cx);
+                    }))
+                });
                 let has_meta = time_badge.is_some()
                     || open_file_button.is_some()
                     || copy_button.is_some()
                     || quote_button.is_some()
-                    || reuse_button.is_some();
+                    || reuse_button.is_some()
+                    || rewind_button.is_some();
                 let meta_group =
                     SharedString::from(format!("chat-user-row-{}-{abs_idx}", pane.get()));
                 // Orca's `UserMessageMeta`: Copy, the time, then its own action, shown on hover.
@@ -1475,6 +1494,7 @@ impl Shell {
                             .children(time_badge)
                             .children(open_file_button)
                             .children(reuse_button)
+                            .children(rewind_button)
                     }));
 
                 return div()
@@ -1557,9 +1577,10 @@ impl Shell {
                     });
                     cx.notify();
                 }));
-                // Orca forks "from this response" through its turn's end. Krill forks the whole
-                // session, which is that only on the latest response.
-                let fork_button = (latest_response && self.can_fork_pane(pane, cx)).then(|| {
+                // Orca forks "from this response" through its turn's end on any assistant reply.
+                let can_fork_or_rewind =
+                    self.layout.session(pane).is_some() && self.layout.file(pane).is_none();
+                let fork_button = can_fork_or_rewind.then(|| {
                     Button::new(SharedString::from(format!(
                         "chat-fork-{}-{abs_idx}",
                         pane.get()
@@ -1572,7 +1593,23 @@ impl Shell {
                     .small()
                     .text_color(muted_fg)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.fork_pane_session(pane, cx);
+                        this.fork_chat_from_turn(pane, abs_idx, cx);
+                    }))
+                });
+                let rewind_button = can_fork_or_rewind.then(|| {
+                    Button::new(SharedString::from(format!(
+                        "chat-assistant-rewind-{}-{abs_idx}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-rewind-item".into())
+                    .icon(IconName::Undo2)
+                    .tooltip(ctext::REWIND_TO_HERE_TIP.get())
+                    .accessibility_label(ctext::REWIND_TO_HERE.get())
+                    .ghost()
+                    .small()
+                    .text_color(muted_fg)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rewind_chat_to_turn(pane, abs_idx, cx);
                     }))
                 });
                 let retry_key = key.clone();
@@ -1611,7 +1648,7 @@ impl Shell {
                 .then(|| self.render_suggestion_chips(pane, &key, abs_idx, palette, cx))
                 .flatten();
 
-                // Orca's `NativeChatAgentControls`: Copy, Quote, Retry, Fork, scroll to top, time.
+                // Orca's `NativeChatAgentControls`: Copy, Quote, Retry, Fork, Rewind, scroll to top, time.
                 // Shown on the latest response, on hover elsewhere.
                 let assistant_el = div()
                     .id(SharedString::from(item_selector))
@@ -1637,6 +1674,7 @@ impl Shell {
                             .children(quote_button)
                             .child(retry_button)
                             .children(fork_button)
+                            .children(rewind_button)
                             .children(open_file_button)
                             .child(scroll_top_btn)
                             .children(time_badge)

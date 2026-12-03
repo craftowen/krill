@@ -39,6 +39,7 @@ fn desktop_hybrid_chat_toggle_and_incremental_poll_render(cx: &mut TestAppContex
                         ..ChatItem::default()
                     },
                 ],
+                context_usage: None,
             },
         );
         cx.notify();
@@ -2825,6 +2826,7 @@ fn noop_chat_poll_reports_no_change(cx: &mut TestAppContext) {
                     text: "Ready".into(),
                     ..ChatItem::default()
                 }],
+                context_usage: None,
             },
             None,
             krill_proto::control::AgentState::Unknown,
@@ -2843,6 +2845,7 @@ fn noop_chat_poll_reports_no_change(cx: &mut TestAppContext) {
                 reset: false,
                 bound: true,
                 items: Vec::new(),
+                context_usage: None,
             },
             None,
             krill_proto::control::AgentState::Unknown,
@@ -3535,4 +3538,89 @@ fn classify_chat_clipboard_rejects_finder_folder_without_attaching_icon_tiff() {
     }
 
     std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn context_usage_badge_and_prompt_cache_ttl_countdown_math() {
+    use krill_proto::agent_history::ContextUsageSnapshot;
+
+    // Compact token formatting.
+    assert_eq!(composer::format_compact_tokens(450), "450");
+    assert_eq!(composer::format_compact_tokens(1_500), "1.5k");
+    assert_eq!(composer::format_compact_tokens(84_000), "84k");
+    assert_eq!(composer::format_compact_tokens(200_000), "200k");
+    assert_eq!(composer::format_compact_tokens(1_000_000), "1M");
+    assert_eq!(composer::format_compact_tokens(1_250_000), "1.3M");
+
+    // Detailed badge label & tooltip breakdown from ContextUsageSnapshot.
+    let usage = ContextUsageSnapshot {
+        input_tokens: 1_200,
+        cache_creation_input_tokens: 4_800,
+        cache_read_input_tokens: 78_000,
+        output_tokens: 450,
+        context_window_tokens: 200_000,
+        model: "claude-sonnet-4-5".into(),
+        captured_at_ms: 1_760_000_000_000,
+    };
+    let (pct, badge, tip) = composer::format_context_badge_label(Some(&usage), None).unwrap();
+    assert_eq!(pct, 42);
+    assert_eq!(badge, "42% · 84k/200k");
+    assert!(tip.contains("84k"));
+    assert!(tip.contains("200k"));
+    assert!(tip.contains("78k"));
+    assert!(tip.contains("4.8k"));
+    assert!(tip.contains("450"));
+
+    // Fallback percentage when detailed usage is absent.
+    let (fb_pct, fb_badge, _) = composer::format_context_badge_label(None, Some(67)).unwrap();
+    assert_eq!(fb_pct, 67);
+    assert_eq!(fb_badge, "67%");
+    assert!(composer::format_context_badge_label(None, None).is_none());
+
+    // Prompt cache TTL countdown math (5 min = 300_000 ms).
+    let t0 = 1_760_000_000_000_u64;
+    let ttl = 300_000_u64;
+    assert_eq!(composer::prompt_cache_remaining_ms(0, t0, ttl), None);
+    assert_eq!(composer::prompt_cache_remaining_ms(t0, t0, 0), None);
+    assert_eq!(composer::prompt_cache_remaining_ms(t0 + 1, t0, ttl), None);
+    assert_eq!(
+        composer::prompt_cache_remaining_ms(t0, t0 + 1_000, ttl),
+        Some(299_000)
+    );
+    assert_eq!(composer::format_prompt_cache_countdown(299_000), "4:59");
+    assert_eq!(composer::format_prompt_cache_countdown(59_001), "1:00");
+    assert_eq!(composer::format_prompt_cache_countdown(500), "0:01");
+    assert_eq!(composer::prompt_cache_remaining_ms(t0, t0 + ttl, ttl), None);
+
+    // Turn index mapping across multi-turn SessionChatLog.
+    let log = SessionChatLog {
+        items: vec![
+            Arc::new(ChatItem {
+                kind: ChatItemKind::User,
+                text: "q0".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "a0".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::User,
+                text: "q1".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "a1".into(),
+                ..Default::default()
+            }),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(log.turn_index_for_abs_idx(0), Some(0));
+    assert_eq!(log.turn_index_for_abs_idx(1), Some(0));
+    assert_eq!(log.turn_index_for_abs_idx(2), Some(1));
+    assert_eq!(log.turn_index_for_abs_idx(3), Some(1));
+    assert_eq!(log.turn_index_for_abs_idx(4), None);
 }
