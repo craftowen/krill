@@ -65,7 +65,6 @@ pub(crate) struct RewindResult {
     pub retained_turns: u32,
     pub backup_path: Option<PathBuf>,
     pub metadata_path: Option<PathBuf>,
-    pub handoff_text: Option<String>,
     pub through_uuid: Option<String>,
 }
 
@@ -357,13 +356,31 @@ fn truncate_claude_jsonl_bytes(
     }
 
     let msg_id = message_id.map(str::trim).filter(|s| !s.is_empty());
-    let cut_len = if let Some(id) = msg_id
-        && let Some(last_match) = parsed
+    let cut_len = if let Some(id) = msg_id {
+        let Some(last_match) = parsed
             .iter()
             .rposition(|(v, _)| claude_record_matches_id(v, id))
-    {
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("message_id not found in Claude transcript: {id}"),
+            ));
+        };
         last_match.saturating_add(1)
     } else {
+        if let Some(max_turn) = current_turn {
+            if turn_index > max_turn {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("turn_index {turn_index} out of range (max {max_turn})"),
+                ));
+            }
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Claude transcript contains no user turns to rewind or fork",
+            ));
+        }
         // Keep preamble (turn == None) plus all records belonging to turns 0..=turn_index.
         let mut count = 0usize;
         for (_, turn) in &parsed {
@@ -470,6 +487,24 @@ pub(crate) fn fork_claude_jsonl(
     })
 }
 
+/// Validates that a Claude JSONL transcript exists, is a bounded regular non-symlink file, and
+/// contains the target `message_id` or `turn_index` without modifying disk.
+pub(crate) fn validate_claude_rewind(
+    source_path: &Path,
+    turn_index: u32,
+    message_id: Option<&str>,
+) -> io::Result<()> {
+    let raw = read_regular_bounded(source_path)?;
+    if source_path.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Claude transcript has no parent directory",
+        ));
+    }
+    let _ = truncate_claude_jsonl_bytes(&raw, turn_index, message_id, None)?;
+    Ok(())
+}
+
 /// Safely backs up and rewinds a Claude JSONL transcript in place up to `turn_index` (or `message_id`),
 /// recording rewind metadata under `<state_dir>/rewinds/` when `state_dir` is available.
 pub(crate) fn rewind_claude_jsonl(
@@ -512,29 +547,29 @@ pub(crate) fn rewind_claude_jsonl(
         retained_turns: truncated.retained_turns,
         backup_path: Some(backup_path),
         metadata_path,
-        handoff_text: None,
         through_uuid: truncated.through_uuid,
     })
 }
 
-/// Safely backs up and rewinds a daemon-managed bot chat JSONL log in place up to `turn_index`.
-pub(crate) fn rewind_bot_chat_log(
-    source_path: &Path,
-    state_dir: Option<&Path>,
-    session_id: &str,
+fn bot_log_record_matches_id(v: &Value, message_id: &str) -> bool {
+    if message_id.is_empty() {
+        return false;
+    }
+    v.get("uuid").and_then(Value::as_str) == Some(message_id)
+        || v.get("id").and_then(Value::as_str) == Some(message_id)
+        || v.get("message")
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)
+            == Some(message_id)
+}
+
+fn truncate_bot_chat_log_bytes(
+    raw: &[u8],
     turn_index: u32,
     message_id: Option<&str>,
-) -> io::Result<RewindResult> {
-    let raw = read_regular_bounded(source_path)?;
-    let parent = source_path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "bot chat log has no parent directory",
-        )
-    })?;
-    let mut kept_lines: Vec<Vec<u8>> = Vec::new();
+) -> io::Result<(Vec<Vec<u8>>, u32)> {
+    let mut parsed: Vec<(Vec<u8>, Value, bool, Option<u32>)> = Vec::new();
     let mut current_turn: Option<u32> = None;
-    let mut retained_turns: u32 = 0;
 
     for raw_line in raw.split(|&b| b == b'\n') {
         let trimmed = raw_line
@@ -559,20 +594,120 @@ pub(crate) fn rewind_bot_chat_log(
             .and_then(Value::as_str)
             .is_some_and(|k| k.eq_ignore_ascii_case("user"));
         if is_user {
-            let next = match current_turn {
+            current_turn = Some(match current_turn {
                 None => 0,
                 Some(t) => t.saturating_add(1),
-            };
-            if next > turn_index {
-                break;
-            }
-            current_turn = Some(next);
-            retained_turns = retained_turns.saturating_add(1);
-        } else if current_turn.is_some_and(|t| t > turn_index) {
-            break;
+            });
         }
-        kept_lines.push(trimmed.to_vec());
+        parsed.push((trimmed.to_vec(), val, is_user, current_turn));
     }
+
+    if parsed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bot chat log contains no valid JSONL records",
+        ));
+    }
+
+    let msg_id = message_id.map(str::trim).filter(|s| !s.is_empty());
+    let cut_len = if let Some(id) = msg_id {
+        if let Some(raw_idx) = id.strip_prefix("idx:") {
+            let idx = raw_idx.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("invalid idx message_id for bot chat log: {id}"),
+                )
+            })?;
+            if idx >= parsed.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("message_id index out of range in bot chat log: {id}"),
+                ));
+            }
+            idx.saturating_add(1)
+        } else {
+            let Some(last_match) = parsed
+                .iter()
+                .rposition(|(_, val, _, _)| bot_log_record_matches_id(val, id))
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("message_id not found in bot chat log: {id}"),
+                ));
+            };
+            last_match.saturating_add(1)
+        }
+    } else {
+        let Some(max_turn) = current_turn else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "bot chat log contains no user turns to rewind",
+            ));
+        };
+        if turn_index > max_turn {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("turn_index {turn_index} out of range (max {max_turn})"),
+            ));
+        }
+        let mut count = 0usize;
+        for (_, _, _, turn) in &parsed {
+            match turn {
+                None => count = count.saturating_add(1),
+                Some(t) if *t <= turn_index => count = count.saturating_add(1),
+                Some(_) => break,
+            }
+        }
+        count
+    };
+
+    let kept_slice = parsed.get(..cut_len).unwrap_or(&[]);
+    let mut kept_lines = Vec::with_capacity(kept_slice.len());
+    let mut retained_turns = 0u32;
+    for (line, _, is_user, _) in kept_slice {
+        if *is_user {
+            retained_turns = retained_turns.saturating_add(1);
+        }
+        kept_lines.push(line.clone());
+    }
+    Ok((kept_lines, retained_turns))
+}
+
+/// Validates that a daemon-managed bot chat log can be rewound to `turn_index` / `message_id`
+/// without modifying disk.
+pub(crate) fn validate_bot_chat_log_rewind(
+    source_path: &Path,
+    turn_index: u32,
+    message_id: Option<&str>,
+) -> io::Result<()> {
+    let raw = read_regular_bounded(source_path)?;
+    if source_path.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bot chat log has no parent directory",
+        ));
+    }
+    let _ = truncate_bot_chat_log_bytes(&raw, turn_index, message_id)?;
+    Ok(())
+}
+
+/// Safely backs up and rewinds a daemon-managed bot chat JSONL log in place up to `turn_index`
+/// (or `message_id`).
+pub(crate) fn rewind_bot_chat_log(
+    source_path: &Path,
+    state_dir: Option<&Path>,
+    session_id: &str,
+    turn_index: u32,
+    message_id: Option<&str>,
+) -> io::Result<RewindResult> {
+    let raw = read_regular_bounded(source_path)?;
+    let parent = source_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bot chat log has no parent directory",
+        )
+    })?;
+    let (kept_lines, retained_turns) = truncate_bot_chat_log_bytes(&raw, turn_index, message_id)?;
 
     let now_ms = now_epoch_ms();
     let stem = source_path.file_name().map_or_else(
@@ -605,7 +740,6 @@ pub(crate) fn rewind_bot_chat_log(
         retained_turns,
         backup_path: Some(backup_path),
         metadata_path,
-        handoff_text: None,
         through_uuid: None,
     })
 }
@@ -620,7 +754,7 @@ pub(crate) fn build_generic_fork_handoff(
     state_dir: Option<&Path>,
 ) -> io::Result<GenericForkResult> {
     let (handoff_text, retained_turns) =
-        format_truncated_handoff(agent, items, turn_index, message_id);
+        format_truncated_handoff(agent, items, turn_index, message_id)?;
     let forked_conversation_id = format!("fork-{}", generate_uuid_v4()?);
     let handoff_path = if let Some(dir) = state_dir {
         let handoffs_dir = dir.join("fork-handoffs");
@@ -639,41 +773,6 @@ pub(crate) fn build_generic_fork_handoff(
         handoff_text,
         handoff_path,
         retained_turns,
-    })
-}
-
-/// Records rewind metadata and builds a clean truncated handoff summary for non-Claude providers
-/// whose native stores (e.g. `OpenCode` SQLite, Codex rollouts, Agy, Pi) should not be mutated in place.
-pub(crate) fn rewind_generic_transcript(
-    agent: &str,
-    source_path: &str,
-    items: &[ChatItem],
-    state_dir: Option<&Path>,
-    session_id: &str,
-    turn_index: u32,
-    message_id: Option<&str>,
-) -> io::Result<RewindResult> {
-    let (handoff_text, retained_turns) =
-        format_truncated_handoff(agent, items, turn_index, message_id);
-    let now_ms = now_epoch_ms();
-    let metadata = RewindMetadata {
-        session_id: session_id.to_owned(),
-        agent: agent.to_owned(),
-        source_path: source_path.to_owned(),
-        backup_path: None,
-        turn_index,
-        message_id: message_id.map(str::to_owned),
-        retained_turns,
-        rewound_at_ms: now_ms,
-        through_uuid: None,
-    };
-    let metadata_path = write_rewind_metadata(state_dir, session_id, &metadata)?;
-    Ok(RewindResult {
-        retained_turns,
-        backup_path: None,
-        metadata_path,
-        handoff_text: Some(handoff_text),
-        through_uuid: None,
     })
 }
 
@@ -713,19 +812,60 @@ fn format_truncated_handoff(
     items: &[ChatItem],
     turn_index: u32,
     message_id: Option<&str>,
-) -> (String, u32) {
+) -> io::Result<(String, u32)> {
     let msg_id = message_id.map(str::trim).filter(|s| !s.is_empty());
-    let explicit_cut = msg_id.and_then(|id| {
-        if let Some(raw_idx) = id.strip_prefix("idx:")
-            && let Ok(idx) = raw_idx.parse::<usize>()
-        {
-            return Some(idx.saturating_add(1).min(items.len()));
+    let explicit_cut = if let Some(id) = msg_id {
+        if let Some(raw_idx) = id.strip_prefix("idx:") {
+            let idx = raw_idx.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("invalid idx message_id in conversation history: {id}"),
+                )
+            })?;
+            if idx >= items.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("message_id index out of range in conversation history: {id}"),
+                ));
+            }
+            Some(idx.saturating_add(1))
+        } else {
+            let Some(pos) = items
+                .iter()
+                .rposition(|item| !item.tool_id.is_empty() && item.tool_id == id)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("message_id not found in conversation history: {id}"),
+                ));
+            };
+            Some(pos.saturating_add(1))
         }
-        items
-            .iter()
-            .rposition(|item| !item.tool_id.is_empty() && item.tool_id == id)
-            .map(|idx| idx.saturating_add(1))
-    });
+    } else {
+        None
+    };
+
+    let total_turns: u32 = items
+        .iter()
+        .filter(|item| item.kind == ChatItemKind::User)
+        .fold(0u32, |acc, _| acc.saturating_add(1));
+    if explicit_cut.is_none() {
+        if total_turns == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "conversation history contains no user turns to fork",
+            ));
+        }
+        if turn_index >= total_turns {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "turn_index {turn_index} out of range (max {})",
+                    total_turns.saturating_sub(1)
+                ),
+            ));
+        }
+    }
 
     let mut kept: Vec<&ChatItem> = Vec::new();
     let mut current_turn: Option<u32> = None;
@@ -769,7 +909,7 @@ fn format_truncated_handoff(
         }
         body.push_str(&chunk);
     }
-    (body, retained_turns)
+    Ok((body, retained_turns))
 }
 
 #[cfg(test)]
@@ -1067,5 +1207,61 @@ mod tests {
         assert!(fork.handoff_text.contains("Turn 1 reply"));
         assert!(!fork.handoff_text.contains("Turn 2 prompt"));
         assert!(fork.handoff_path.as_ref().unwrap().is_file());
+    }
+
+    #[test]
+    fn missing_message_id_returns_not_found_without_falling_back_to_turn_index() {
+        let dir = TestDir::new("fork-missing-id");
+        let src = dir.path().join("orig-sid.jsonl");
+        let original = sample_claude_jsonl();
+        fs::write(&src, &original).unwrap();
+
+        let fork_err = fork_claude_jsonl(&src, 0, Some("does-not-exist"), None).unwrap_err();
+        assert_eq!(fork_err.kind(), io::ErrorKind::NotFound);
+
+        let validate_err = validate_claude_rewind(&src, 0, Some("does-not-exist")).unwrap_err();
+        assert_eq!(validate_err.kind(), io::ErrorKind::NotFound);
+
+        let rewind_err =
+            rewind_claude_jsonl(&src, None, "orig-sid", 0, Some("does-not-exist")).unwrap_err();
+        assert_eq!(rewind_err.kind(), io::ErrorKind::NotFound);
+        // Transcript must remain untouched on error.
+        assert_eq!(fs::read_to_string(&src).unwrap(), original);
+
+        // Out-of-range turn_index also returns NotFound.
+        let range_err = validate_claude_rewind(&src, 99, None).unwrap_err();
+        assert_eq!(range_err.kind(), io::ErrorKind::NotFound);
+
+        // Generic handoff rejects unknown message_id without silent fallback.
+        let items = vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "Hello".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "World".into(),
+                ..Default::default()
+            },
+        ];
+        let generic_err =
+            build_generic_fork_handoff("codex", &items, 0, Some("missing-id"), None).unwrap_err();
+        assert_eq!(generic_err.kind(), io::ErrorKind::NotFound);
+
+        let generic_idx_err =
+            build_generic_fork_handoff("codex", &items, 0, Some("idx:99"), None).unwrap_err();
+        assert_eq!(generic_idx_err.kind(), io::ErrorKind::NotFound);
+
+        // Bot chat log rejects unknown message_id without silent fallback.
+        let bot_log = dir.path().join("bot.jsonl");
+        fs::write(
+            &bot_log,
+            "{\"role\":\"user\",\"text\":\"hi\",\"ts\":1}\n{\"role\":\"assistant\",\"text\":\"ok\",\"ts\":2}\n",
+        )
+        .unwrap();
+        let bot_err = rewind_bot_chat_log(&bot_log, None, "krill-bot-log-1", 0, Some("missing-id"))
+            .unwrap_err();
+        assert_eq!(bot_err.kind(), io::ErrorKind::NotFound);
     }
 }

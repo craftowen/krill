@@ -2,106 +2,33 @@
 // Event trigger dispatch, one-shot wait cleanup, constant-time webhook auth, and loopback HTTP trigger endpoint.
 //! Automation event ingestion, prompt folding, and loopback webhook verification for `krilld`.
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use krill_proto::os::fs::OpenOptionsExt as _;
 use krill_proto::schedule::{
     AutomationEventTrigger, AutomationIncomingEvent, FireEventRequest, FireEventResponse,
     MAX_AUTOMATION_EVENT_TEXT_LENGTH, MAX_WEBHOOK_BODY_BYTES, ScheduleRun as Run, Schedules,
-    decode_secret_hash, load_runs, matches_event, once_claimed, once_run_finished, run_has_event,
+    decode_secret_hash, is_valid_hook_id, load_runs, matches_event, once_claimed,
+    once_run_finished, run_has_event,
 };
+pub use krill_proto::schedule::{WEBHOOK_SECRETS_FILE, WebhookSecrets};
 
 use super::super::{Registry, lock};
-use super::{Journal, RunExecutionContext, RunOutcomeRecord, exclusive};
+use super::{Journal, RunExecutionContext, RunOutcomeRecord, exclusive_wait};
 
-/// Filename in the daemon state directory holding per-hook signing secrets (`0o600`).
-pub const WEBHOOK_SECRETS_FILE: &str = "webhook-secrets.json";
-const MAX_SECRETS_FILE: u64 = 128 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
+const MAX_HTTP_LINE_BYTES: usize = 4 * 1024;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Redacted store of webhook HMAC signing secrets (`hook_id -> secret`).
-/// Plaintext secrets are kept strictly out of `schedules.toml` and never logged.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct WebhookSecrets {
-    secrets: BTreeMap<String, String>,
-}
-
-impl fmt::Debug for WebhookSecrets {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let keys: Vec<&str> = self.secrets.keys().map(String::as_str).collect();
-        f.debug_struct("WebhookSecrets")
-            .field("hook_ids", &keys)
-            .finish()
-    }
-}
-
-impl WebhookSecrets {
-    pub fn load(dir: &Path) -> io::Result<Self> {
-        let path = dir.join(WEBHOOK_SECRETS_FILE);
-        match File::open(&path) {
-            Ok(file) => {
-                let mut text = String::new();
-                file.take(MAX_SECRETS_FILE.saturating_add(1))
-                    .read_to_string(&mut text)?;
-                if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_SECRETS_FILE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "webhook secrets file too large",
-                    ));
-                }
-                let secrets: BTreeMap<String, String> = serde_json::from_str(&text)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                Ok(Self { secrets })
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub fn save(&self, dir: &Path) -> io::Result<()> {
-        let bytes = serde_json::to_vec(&self.secrets).map_err(io::Error::other)?;
-        let tmp = dir.join("webhook-secrets.json.tmp");
-        drop(fs::remove_file(&tmp));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_data()?;
-            fs::rename(&tmp, dir.join(WEBHOOK_SECRETS_FILE))
-        })();
-        if result.is_err() {
-            drop(fs::remove_file(&tmp));
-        }
-        result
-    }
-
-    #[must_use]
-    pub fn get(&self, hook_id: &str) -> Option<&str> {
-        self.secrets.get(hook_id).map(String::as_str)
-    }
-
-    pub fn insert(&mut self, hook_id: String, secret: String) {
-        self.secrets.insert(hook_id, secret);
-    }
-
-    pub fn remove(&mut self, hook_id: &str) -> bool {
-        self.secrets.remove(hook_id).is_some()
-    }
-}
+const HTTP_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_WEBHOOK_CONNS: usize = 8;
+const EVENT_LOCK_WAIT: Duration = Duration::from_secs(5);
+const EVENT_LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Computes `"sha256=<64-hex>"` HMAC-SHA256 signature over `body` using `secret`.
 #[must_use]
@@ -182,7 +109,7 @@ pub fn verify_webhook_auth(
             return false;
         };
         decoded
-    } else if let Some(secret) = stored_secret {
+    } else if let Some(secret) = stored_secret.filter(|s| !s.is_empty()) {
         let digest = ring::digest::digest(&ring::digest::SHA256, secret.as_bytes());
         let mut arr = [0_u8; 32];
         if digest.as_ref().len() != arr.len() {
@@ -191,8 +118,8 @@ pub fn verify_webhook_auth(
         arr.copy_from_slice(digest.as_ref());
         arr
     } else {
-        // No secret configured on this hook.
-        return true;
+        // Fail closed: never accept unauthenticated webhook triggers.
+        return false;
     };
 
     // 1. Constant-time Bearer token check against SHA-256 digest.
@@ -222,11 +149,16 @@ pub fn verify_webhook_auth(
     false
 }
 
+fn is_blocked_terminal_control(c: char) -> bool {
+    let code = u32::from(c);
+    (code < 0x20 && c != '\n' && c != '\t') || code == 0x7f || (0x80..=0x9f).contains(&code)
+}
+
 fn sanitize_inline(raw: &str, max_bytes: usize) -> String {
     let cleaned: String = raw
         .chars()
-        .filter(|c| *c != '\0' && *c != '\r')
-        .map(|c| if c == '\n' { ' ' } else { c })
+        .filter(|c| !is_blocked_terminal_control(*c))
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
         .collect();
     truncate_utf8(cleaned.trim(), max_bytes)
 }
@@ -279,7 +211,7 @@ pub fn format_event_prompt(base_prompt: &str, event: &AutomationIncomingEvent) -
     if let Some(body) = raw_body {
         let escaped: String = body
             .chars()
-            .filter(|c| *c != '\0')
+            .filter(|c| !is_blocked_terminal_control(*c))
             .collect::<String>()
             .replace("```", "` ` `");
         let fence_open = "payload:\n```text\n";
@@ -379,20 +311,16 @@ impl Registry {
         {
             return Ok(FireEventResponse::default());
         }
-        let now_ms = if req.event.occurred_at_ms > 0 {
-            req.event.occurred_at_ms
-        } else {
-            u64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(io::Error::other)?
-                    .as_millis(),
-            )
-            .unwrap_or(u64::MAX)
-        };
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
         let minute = now_ms / 60_000;
 
-        let _guard = exclusive(dir)?;
+        let _guard = exclusive_wait(dir, EVENT_LOCK_WAIT, EVENT_LOCK_POLL)?;
         let schedules = Schedules::load(dir)?;
         let secrets = WebhookSecrets::load(dir)?;
         let mut journal = Journal::open(dir)?;
@@ -512,6 +440,15 @@ pub fn handle_webhook_http(
     headers: &[(String, String)],
     body: &[u8],
 ) -> (u16, String) {
+    if headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
+    {
+        return (
+            403,
+            r#"{"error":"forbidden: browser Origin header rejected"}"#.to_owned(),
+        );
+    }
     if !method.eq_ignore_ascii_case("POST") {
         return (405, r#"{"error":"method not allowed"}"#.to_owned());
     }
@@ -519,13 +456,7 @@ pub fn handle_webhook_http(
     let Some(hook_id) = clean_path.strip_prefix("/webhooks/") else {
         return (404, r#"{"error":"not found"}"#.to_owned());
     };
-    if hook_id.is_empty()
-        || hook_id.contains('/')
-        || hook_id.len() > 64
-        || !hook_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
+    if !is_valid_hook_id(hook_id) {
         return (400, r#"{"error":"invalid hook_id"}"#.to_owned());
     }
     if body.len() > MAX_WEBHOOK_BODY_BYTES {
@@ -593,6 +524,16 @@ pub fn handle_webhook_http(
     }
 }
 
+struct ActiveConnGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Loopback-only (`127.0.0.1`) HTTP webhook server dispatching `POST /webhooks/<hook_id>`
 /// into [`Registry::fire_event_request`].
 #[derive(Debug)]
@@ -605,6 +546,20 @@ pub struct LoopbackWebhookServer {
 impl LoopbackWebhookServer {
     /// Binds on `127.0.0.1:<port>` (pass `0` for an ephemeral port) and starts serving requests.
     pub fn start(registry: Arc<Registry>, port: u16) -> io::Result<Self> {
+        Self::start_with_limits(
+            registry,
+            port,
+            HTTP_REQUEST_DEADLINE,
+            MAX_CONCURRENT_WEBHOOK_CONNS,
+        )
+    }
+
+    pub(super) fn start_with_limits(
+        registry: Arc<Registry>,
+        port: u16,
+        request_deadline: Duration,
+        max_concurrent: usize,
+    ) -> io::Result<Self> {
         let listener =
             TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))?;
         let addr = listener.local_addr()?;
@@ -614,10 +569,41 @@ impl LoopbackWebhookServer {
         let handle = thread::Builder::new()
             .name("krilld-webhook".into())
             .spawn(move || {
+                let active_conns = Arc::new(AtomicUsize::new(0));
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((stream, peer)) if peer.ip().is_loopback() => {
-                            drop(serve_webhook_connection(&registry, stream));
+                        Ok((mut stream, peer)) if peer.ip().is_loopback() => {
+                            let acquired = active_conns
+                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                    (cur < max_concurrent).then_some(cur.saturating_add(1))
+                                })
+                                .is_ok();
+                            if !acquired {
+                                drop(stream.set_nonblocking(false));
+                                drop(stream.set_write_timeout(Some(Duration::from_secs(1))));
+                                drop(write_http_response(
+                                    &mut stream,
+                                    503,
+                                    r#"{"error":"too many concurrent webhook requests"}"#,
+                                ));
+                                continue;
+                            }
+                            let guard = ActiveConnGuard {
+                                counter: Arc::clone(&active_conns),
+                            };
+                            let reg = Arc::clone(&registry);
+                            if let Err(err) = thread::Builder::new()
+                                .name("krilld-webhook-conn".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    drop(serve_webhook_connection(&reg, stream, request_deadline));
+                                })
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to spawn webhook connection worker"
+                                );
+                            }
                         }
                         Ok(_) => {}
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -653,18 +639,86 @@ impl Drop for LoopbackWebhookServer {
     }
 }
 
-fn serve_webhook_connection(registry: &Registry, stream: TcpStream) -> io::Result<()> {
+fn read_http_line_bounded(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    deadline: Instant,
+) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request deadline exceeded",
+            ));
+        }
+        reader
+            .get_ref()
+            .set_read_timeout(Some(remaining.min(HTTP_IO_TIMEOUT)))?;
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let mut consumed = 0_usize;
+        let mut done = false;
+        for &b in available {
+            consumed = consumed.saturating_add(1);
+            buf.push(b);
+            if b == b'\n' || buf.len() >= max_bytes {
+                done = true;
+                break;
+            }
+        }
+        reader.consume(consumed);
+        if done {
+            break;
+        }
+    }
+    let line = String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP header"))?;
+    Ok(Some(line))
+}
+
+fn serve_webhook_connection(
+    registry: &Registry,
+    stream: TcpStream,
+    request_deadline: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + request_deadline;
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(request_deadline.min(HTTP_IO_TIMEOUT)))?;
     stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
 
-    let mut request_line = String::new();
-    let line_len = reader.by_ref().take(4096).read_line(&mut request_line)?;
-    if line_len == 0 {
-        return Ok(());
+    let request_line = match read_http_line_bounded(&mut reader, MAX_HTTP_LINE_BYTES, deadline) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            return write_http_response(&mut writer, 408, r#"{"error":"request timeout"}"#);
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return write_http_response(&mut writer, 400, r#"{"error":"bad request"}"#);
+        }
+        Err(e) => return Err(e),
+    };
+    if !request_line.ends_with('\n') && request_line.len() >= MAX_HTTP_LINE_BYTES {
+        return write_http_response(&mut writer, 431, r#"{"error":"headers too large"}"#);
     }
+    let line_len = request_line.len();
     let mut parts = request_line.split_whitespace();
     let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
         return write_http_response(&mut writer, 400, r#"{"error":"bad request"}"#);
@@ -674,12 +728,29 @@ fn serve_webhook_connection(registry: &Registry, stream: TcpStream) -> io::Resul
     let mut header_bytes = line_len;
     let mut content_length: usize = 0;
     loop {
-        let mut line = String::new();
-        let n = reader.by_ref().take(4096).read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_http_line_bounded(&mut reader, MAX_HTTP_LINE_BYTES, deadline) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return write_http_response(&mut writer, 408, r#"{"error":"request timeout"}"#);
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                return write_http_response(&mut writer, 400, r#"{"error":"bad request"}"#);
+            }
+            Err(e) => return Err(e),
+        };
+        if !line.ends_with('\n') && line.len() >= MAX_HTTP_LINE_BYTES {
+            return write_http_response(&mut writer, 431, r#"{"error":"headers too large"}"#);
+        }
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        header_bytes = header_bytes.saturating_add(n);
+        header_bytes = header_bytes.saturating_add(line.len());
         if header_bytes > MAX_HTTP_HEADER_BYTES || headers.len() >= MAX_HTTP_HEADERS {
             return write_http_response(&mut writer, 431, r#"{"error":"headers too large"}"#);
         }
@@ -710,8 +781,40 @@ fn serve_webhook_connection(registry: &Registry, stream: TcpStream) -> io::Resul
     }
 
     let mut body = vec![0_u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
+    let mut read_total = 0_usize;
+    while read_total < content_length {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return write_http_response(&mut writer, 408, r#"{"error":"request timeout"}"#);
+        }
+        reader
+            .get_ref()
+            .set_read_timeout(Some(remaining.min(HTTP_IO_TIMEOUT)))?;
+        let Some(dst) = body.get_mut(read_total..) else {
+            break;
+        };
+        match reader.read(dst) {
+            Ok(0) => {
+                return write_http_response(
+                    &mut writer,
+                    400,
+                    r#"{"error":"incomplete request body"}"#,
+                );
+            }
+            Ok(n) => {
+                read_total = read_total.saturating_add(n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return write_http_response(&mut writer, 408, r#"{"error":"request timeout"}"#);
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     let (status, json) = handle_webhook_http(registry, method, path, &headers, &body);
@@ -723,10 +826,13 @@ fn write_http_response(writer: &mut TcpStream, status: u16, json: &str) -> io::R
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     write!(

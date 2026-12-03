@@ -2,12 +2,19 @@
 // Shared one-shot wait (`once`), event triggers, and webhook contracts; independently implemented for Krill.
 //! One-shot wait (`once`), event trigger matching/validation, and webhook contracts for schedules.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use super::{Schedule, ScheduleRun, coalesce_runs, invalid};
+
+/// Filename in the daemon state directory holding per-hook signing secrets (`0o600`).
+pub const WEBHOOK_SECRETS_FILE: &str = "webhook-secrets.json";
+const MAX_WEBHOOK_SECRETS_FILE: u64 = 128 * 1024;
 
 /// Default expiry window for a one-shot (`once`) wait automation without an explicit `--by` deadline (30 days).
 pub const WAIT_EXPIRY_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
@@ -333,6 +340,74 @@ pub struct FireEventResponse {
     pub rejected_auth_ids: Vec<String>,
 }
 
+/// Returns true when `hook_id` is a valid webhook identifier (`1..=64` ASCII `[A-Za-z0-9_-]`).
+#[must_use]
+pub fn is_valid_hook_id(hook_id: &str) -> bool {
+    !hook_id.is_empty()
+        && hook_id.len() <= 64
+        && hook_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+/// Redacted store of webhook HMAC signing secrets (`hook_id -> secret`).
+/// Plaintext secrets are kept strictly out of `schedules.toml` and never logged.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct WebhookSecrets {
+    secrets: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for WebhookSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.secrets.keys().map(String::as_str).collect();
+        f.debug_struct("WebhookSecrets")
+            .field("hook_ids", &keys)
+            .finish()
+    }
+}
+
+impl WebhookSecrets {
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(WEBHOOK_SECRETS_FILE);
+        match File::open(&path) {
+            Ok(file) => {
+                let mut text = String::new();
+                file.take(MAX_WEBHOOK_SECRETS_FILE.saturating_add(1))
+                    .read_to_string(&mut text)?;
+                if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_WEBHOOK_SECRETS_FILE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "webhook secrets file too large",
+                    ));
+                }
+                let secrets: BTreeMap<String, String> = serde_json::from_str(&text)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Ok(Self { secrets })
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&self.secrets).map_err(io::Error::other)?;
+        crate::os::write_atomic_0600(&dir.join(WEBHOOK_SECRETS_FILE), &bytes)
+    }
+
+    #[must_use]
+    pub fn get(&self, hook_id: &str) -> Option<&str> {
+        self.secrets.get(hook_id).map(String::as_str)
+    }
+
+    pub fn insert(&mut self, hook_id: String, secret: String) {
+        self.secrets.insert(hook_id, secret);
+    }
+
+    pub fn remove(&mut self, hook_id: &str) -> bool {
+        self.secrets.remove(hook_id).is_some()
+    }
+}
+
 /// Computes canonical `"sha256:<64-hex>"` hash for storing a webhook secret hash in `schedules.toml`.
 #[must_use]
 pub fn hash_webhook_secret(secret: &str) -> String {
@@ -506,20 +581,21 @@ pub fn validate_event_triggers(
                 secret_hash,
                 filter,
             } => {
-                if hook_id.is_empty()
-                    || hook_id.len() > 64
-                    || !hook_id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                {
+                if !is_valid_hook_id(hook_id) {
                     return Err(invalid("invalid webhook hook_id"));
                 }
-                if let Some(hash) = secret_hash
-                    && decode_secret_hash(hash).is_none()
-                {
-                    return Err(invalid(
-                        "invalid webhook secret_hash (expected sha256:<64 hex chars>)",
-                    ));
+                match secret_hash.as_deref() {
+                    Some(hash) if decode_secret_hash(hash).is_some() => {}
+                    Some(_) => {
+                        return Err(invalid(
+                            "invalid webhook secret_hash (expected sha256:<64 hex chars>)",
+                        ));
+                    }
+                    None => {
+                        return Err(invalid(
+                            "webhook trigger requires a secret_hash (use --webhook-secret-env, --webhook-secret-stdin, or secret_hash=sha256:...)",
+                        ));
+                    }
                 }
                 if let Some(f) = filter {
                     validate_webhook_filter(f)?;

@@ -1226,8 +1226,12 @@ pub fn capture(mut cmd: Command, timeout: Duration) -> Option<String> {
 /// Native chat & bot idle auto-stop disabled sentinel (`0` = Never, Orca parity).
 pub const NATIVE_CHAT_IDLE_STOP_NEVER: u32 = 0;
 
-/// Default idle window in minutes before stopping an idle native chat or bot agent (Orca parity).
-pub const DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES: u32 = 30;
+/// Default idle window in minutes before stopping an idle native chat or bot agent.
+///
+/// Idle auto-stop is strictly opt-in: Krill never ends user sessions by default, so the default
+/// is [`NATIVE_CHAT_IDLE_STOP_NEVER`]. Users choose a preset from
+/// [`NATIVE_CHAT_IDLE_STOP_MINUTE_CHOICES`] to enable it.
+pub const DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES: u32 = NATIVE_CHAT_IDLE_STOP_NEVER;
 
 /// Allowed preset minute choices for native chat & bot idle auto-stop (Orca parity).
 pub const NATIVE_CHAT_IDLE_STOP_MINUTE_CHOICES: [u32; 8] =
@@ -1281,9 +1285,13 @@ mod native_chat_idle_stop_tests {
     use super::*;
 
     #[test]
-    fn choices_and_defaults_match_orca_parity() {
+    fn choices_and_defaults_keep_idle_stop_opt_in() {
         assert_eq!(NATIVE_CHAT_IDLE_STOP_NEVER, 0);
-        assert_eq!(DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES, 30);
+        // Krill never ends user sessions by default: idle auto-stop is opt-in.
+        assert_eq!(
+            DEFAULT_NATIVE_CHAT_IDLE_STOP_MINUTES,
+            NATIVE_CHAT_IDLE_STOP_NEVER
+        );
         assert_eq!(
             NATIVE_CHAT_IDLE_STOP_MINUTE_CHOICES,
             [15, 30, 60, 120, 240, 480, 1440, 0]
@@ -1296,13 +1304,16 @@ mod native_chat_idle_stop_tests {
 
     #[test]
     fn minutes_and_ms_conversion_handles_never_and_invalid_values() {
-        assert_eq!(native_chat_idle_stop_minutes(None), 30);
-        assert_eq!(native_chat_idle_stop_minutes(Some(-5)), 30);
+        assert_eq!(native_chat_idle_stop_minutes(None), 0);
+        assert_eq!(native_chat_idle_stop_minutes(Some(-5)), 0);
         assert_eq!(native_chat_idle_stop_minutes(Some(0)), 0);
         assert_eq!(native_chat_idle_stop_minutes(Some(120)), 120);
-        assert_eq!(native_chat_idle_stop_minutes(Some(i64::MAX)), 30);
+        assert_eq!(native_chat_idle_stop_minutes(Some(i64::MAX)), 0);
 
-        assert_eq!(native_chat_idle_stop_ms(None), Some(30 * 60_000));
+        // Absent setting means Never (opt-in), not a 30-minute timer.
+        assert_eq!(native_chat_idle_stop_ms(None), None);
+        assert_eq!(native_chat_idle_stop_duration(None), None);
+        assert_eq!(native_chat_idle_stop_ms(Some(30)), Some(30 * 60_000));
         assert_eq!(native_chat_idle_stop_ms(Some(0)), None);
         assert_eq!(native_chat_idle_stop_ms(Some(15)), Some(900_000));
         assert_eq!(native_chat_idle_stop_ms(Some(1440)), Some(86_400_000));

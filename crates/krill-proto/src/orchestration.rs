@@ -97,6 +97,9 @@ impl TaskStatus {
 pub const NESTED_WORKER_MAX_DEPTH_DEFAULT: u32 = 4;
 /// Root coordinators are depth 0; the first generation of workers is depth 1.
 pub const ROOT_DISPATCH_DEPTH: u32 = 0;
+/// Depth of a worker started by a root coordinator (no parent dispatch). With `max_depth = N`,
+/// workers may occupy depths `1..=N`, i.e. exactly `N` generations.
+pub const FIRST_WORKER_DEPTH: u32 = ROOT_DISPATCH_DEPTH + 1;
 pub const MAX_WORKER_DEPTH: u32 = NESTED_WORKER_MAX_DEPTH_DEFAULT;
 pub const DEFAULT_MAX_WORKER_DEPTH: u32 = NESTED_WORKER_MAX_DEPTH_DEFAULT;
 pub const NESTED_WORKER_DEPTH_EXCEEDED_CODE: &str = "nested_worker_depth_exceeded";
@@ -1623,11 +1626,14 @@ impl OrchestrationStore {
             run_id,
             task_id,
             worker_name,
-            0,
+            FIRST_WORKER_DEPTH,
             DEFAULT_MAX_WORKER_DEPTH,
         )
     }
 
+    /// `max_depth` is the effective limit: callers resolve a missing wire value
+    /// (`WorkerStartSpec::max_depth == None`) to [`DEFAULT_MAX_WORKER_DEPTH`] so older or newer
+    /// clients that omit it get this daemon's default, while explicit overrides are honored.
     pub fn validate_worker_start_with_depth(
         &self,
         run_id: &str,
@@ -1723,7 +1729,7 @@ impl OrchestrationStore {
             session_id,
             cwd,
             prompt,
-            0,
+            FIRST_WORKER_DEPTH,
             DEFAULT_MAX_WORKER_DEPTH,
         )
     }
@@ -1870,7 +1876,7 @@ impl OrchestrationStore {
             spec.session_id,
             spec.cwd.as_deref().unwrap_or_default(),
             spec.prompt.as_deref().unwrap_or_default(),
-            spec.depth.unwrap_or(0),
+            spec.depth.unwrap_or(FIRST_WORKER_DEPTH),
             spec.max_depth.unwrap_or(DEFAULT_MAX_WORKER_DEPTH),
         )?;
         dispatch.session_origin = if spec.session_id.is_some() {
@@ -7559,6 +7565,52 @@ mod frame_bound_tests {
             .insert("/tmp/wt-ms".to_owned(), 1_700_000_123);
         let cp = store.checkpoint("/tmp/wt-ms");
         assert_eq!(cp.updated_at_ms, Some(1_700_000_123_000));
+    }
+
+    #[test]
+    fn first_worker_is_depth_1_and_max_depth_counts_generations_exactly() -> io::Result<()> {
+        assert_eq!(FIRST_WORKER_DEPTH, 1);
+        let mut store = OrchestrationStore::default();
+        let run = store.create_run("generations", None)?;
+        let spec = |worker: &str, depth: Option<u32>, max_depth: Option<u32>| WorkerStartSpec {
+            run_id: Some(run.id.clone()),
+            worker: Some(worker.to_owned()),
+            agent: Some("claude".to_owned()),
+            cwd: Some("/tmp".to_owned()),
+            prompt: Some("p".to_owned()),
+            depth,
+            max_depth,
+            ..WorkerStartSpec::default()
+        };
+
+        // A root coordinator's first worker is generation 1 even when no depth is sent.
+        let first = store.start_worker_configured(&spec("gen1", None, None))?;
+        assert_eq!(first.depth, 1);
+        let plain = store.start_worker(&run.id, None, "plain", "claude", None, "/tmp", "p")?;
+        assert_eq!(plain.depth, FIRST_WORKER_DEPTH);
+
+        // `max_depth = None` falls back to the daemon default: depths 1..=4 are allowed.
+        for depth in 2..=DEFAULT_MAX_WORKER_DEPTH {
+            store.start_worker_configured(&spec(&format!("gen{depth}"), Some(depth), None))?;
+        }
+        let too_deep = store
+            .start_worker_configured(&spec("gen5", Some(DEFAULT_MAX_WORKER_DEPTH + 1), None))
+            .unwrap_err();
+        assert!(
+            too_deep
+                .to_string()
+                .contains(NESTED_WORKER_DEPTH_EXCEEDED_CODE)
+        );
+
+        // An explicit `max_depth = 2` allows exactly two generations (depths 1 and 2).
+        store.start_worker_configured(&spec("lim1", None, Some(2)))?;
+        store.start_worker_configured(&spec("lim2", Some(2), Some(2)))?;
+        assert!(
+            store
+                .start_worker_configured(&spec("lim3", Some(3), Some(2)))
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

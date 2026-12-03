@@ -3384,7 +3384,6 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::ConnectorStatus { .. }
         | BotRpcRequest::ToolRelayStatus
         | BotRpcRequest::ListBotSessions { .. }
-        | BotRpcRequest::ListBotRecentChats { .. }
         | BotRpcRequest::GetBotAvatar { .. }
         | BotRpcRequest::GetDefaultTrackerBots
         | BotRpcRequest::ListAgentModels { .. }
@@ -3433,6 +3432,15 @@ fn authorize_bot_session_rpc(
                 Ok(())
             } else {
                 deny("bot cannot impersonate another group sender")
+            }
+        }
+
+        // Self-scoped read: a bot may only inspect its own recent chats.
+        BotRpcRequest::ListBotRecentChats { bot_id, .. } => {
+            if bot_id == caller_bot {
+                Ok(())
+            } else {
+                deny("cannot read another bot's recent chats")
             }
         }
 
@@ -8195,6 +8203,169 @@ mod tests {
         let bad_upd_val: Value = serde_json::from_str(&bad_upd).unwrap();
         assert_eq!(bad_upd_val["advice"]["code"], "jargon");
 
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_bot_recent_chats_rpc_denies_cross_bot_reads_and_hides_external_group() {
+        let state = std::env::temp_dir().join(format!(
+            "krill-bots-recent-h4-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let mk_bot = |name: &str| {
+            let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                    name: name.to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                })),
+            ) else {
+                panic!("expected Bot");
+            };
+            bot
+        };
+        let bot_a = mk_bot("AlphaBot");
+        let bot_b = mk_bot("BetaBot");
+
+        let home_a = SessionId(830);
+        let chat_a = SessionId(831);
+        let ext_a = SessionId(832);
+        let group_a = SessionId(833);
+        let home_b = SessionId(834);
+        let chat_b = SessionId(835);
+        let mut peers = Vec::new();
+        for sid in [home_a, chat_a, ext_a, group_a, home_b, chat_b] {
+            peers.push(
+                reg.insert_mock_live_session_for_test(sid, state.clone())
+                    .unwrap(),
+            );
+        }
+
+        let now = now_ms();
+        {
+            let mut sessions = crate::session::lock(mgr.runtime.sessions_for_test());
+            let mut mk = |sid: SessionId,
+                          bot_id: &BotId,
+                          label: &str,
+                          kind: BotSessionKind,
+                          link_id: Option<&str>| {
+                sessions.insert(
+                    sid,
+                    runtime::BotSessionBinding {
+                        bot_id: bot_id.clone(),
+                        link_id: link_id.map(ToOwned::to_owned),
+                        kind,
+                        memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                        chat_offset: 0,
+                        explicit_reply_posted: false,
+                        launch_token: None,
+                        pid: std::process::id(),
+                        label: label.to_owned(),
+                        label_source: crate::bots::runtime::BotChatLabelSource::User,
+                        first_prompt: None,
+                        created_at_ms: now,
+                        owner_turn_pending: false,
+                        last_prompt: None,
+                        status_message_id: None,
+                        rate_limit_pause: None,
+                    },
+                );
+            };
+            mk(home_a, &bot_a.id, "Alpha Home", BotSessionKind::Home, None);
+            mk(
+                chat_a,
+                &bot_a.id,
+                "Alpha Private",
+                BotSessionKind::Chat,
+                None,
+            );
+            mk(
+                ext_a,
+                &bot_a.id,
+                "Alpha Slack",
+                BotSessionKind::External,
+                Some("slack:T1:C1:1.0"),
+            );
+            mk(
+                group_a,
+                &bot_a.id,
+                "Alpha Group",
+                BotSessionKind::Group,
+                None,
+            );
+            mk(home_b, &bot_b.id, "Beta Home", BotSessionKind::Home, None);
+            mk(chat_b, &bot_b.id, "Beta Secret", BotSessionKind::Chat, None);
+        }
+
+        // Bot A reading its own recent chats succeeds and excludes External/Group sessions.
+        let own_resp = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(home_a),
+            false,
+            BotRpcRequest::ListBotRecentChats {
+                bot_id: bot_a.id.clone(),
+                exclude_session_id: Some(home_a),
+            },
+        );
+        let BotRpcResponse::BotRecentChats(own_chats) = own_resp else {
+            panic!("expected BotRecentChats for own bot, got {own_resp:?}");
+        };
+        assert_eq!(own_chats.len(), 1);
+        assert_eq!(own_chats[0].session_id, chat_a);
+
+        // Bot A attempting to read Bot B's recent chats MUST be denied.
+        let cross_resp = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(home_a),
+            false,
+            BotRpcRequest::ListBotRecentChats {
+                bot_id: bot_b.id.clone(),
+                exclude_session_id: None,
+            },
+        );
+        match cross_resp {
+            BotRpcResponse::Error(msg) => {
+                assert!(
+                    msg.contains("permission denied"),
+                    "expected permission denied error, got: {msg}"
+                );
+            }
+            other => panic!("expected permission denied for cross-bot read, got {other:?}"),
+        }
+
+        // Owner RPC (peer_session = None) can still inspect Bot B's recent chats.
+        let owner_resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::ListBotRecentChats {
+                bot_id: bot_b.id.clone(),
+                exclude_session_id: Some(home_b),
+            },
+        );
+        let BotRpcResponse::BotRecentChats(b_chats) = owner_resp else {
+            panic!("expected owner BotRecentChats for Bot B, got {owner_resp:?}");
+        };
+        assert_eq!(b_chats.len(), 1);
+        assert_eq!(b_chats[0].session_id, chat_b);
+
+        drop(peers);
         mgr.shutdown();
         fs::remove_dir_all(&state).ok();
     }

@@ -4,9 +4,12 @@
 //! `workspace-cleanup-verdict-labels.js` so `krilld`, `krill` CLI, and `krill-app-core`
 //! share one exact policy schema, verdict model, and safety evaluator.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::orchestration::{Dispatch, WorktreeStore, worktree_key};
 
 /// Minimum allowed threshold in days for day-based cleanup rules (`unchanged`, `inactive`).
 pub const WORKSPACE_CLEANUP_POLICY_MIN_DAYS: u32 = 1;
@@ -529,6 +532,8 @@ pub struct WorktreePolicyFacts {
     pub is_merged: bool,
     pub is_unchanged_from_base: bool,
     pub is_finished_automation_run: bool,
+    /// Only a Krill-created child worktree (recorded lineage, never the main worktree) whose
+    /// dispatches are all released. Compute it with [`OrchestrationWorktreeUse`].
     pub is_released_orchestration_worker: bool,
     pub is_already_archived: bool,
     pub idle_days: u32,
@@ -825,6 +830,78 @@ pub fn load_workspace_cleanup_policy(state_dir: &Path) -> WorkspaceCleanupPolicy
         .unwrap_or_default()
 }
 
+/// Which worktrees orchestration dispatches point at, keyed by [`worktree_key`].
+///
+/// The `orchestration_workers` cleanup rule must never match the user's main or ordinary
+/// worktree just because a released dispatch used it as its default `cwd`. A worktree is a
+/// released orchestration worker only when it is a Krill child worktree (lineage recorded in
+/// [`WorktreeStore::parents`]), it is not the main worktree, at least one released dispatch
+/// points at it, and no non-released dispatch (active, settled, retained, ...) still uses it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrchestrationWorktreeUse {
+    /// Worktree keys referenced by at least one released dispatch.
+    pub released: BTreeSet<String>,
+    /// Worktree keys referenced by at least one dispatch that is not released.
+    pub in_use: BTreeSet<String>,
+}
+
+impl OrchestrationWorktreeUse {
+    fn key(path: &Path) -> String {
+        let first = worktree_key(path);
+        // Re-canonicalize the discovered worktree root in case `path` pointed to a deleted
+        // subdirectory beneath a symlinked parent (e.g. `/var` vs `/private/var` on macOS).
+        worktree_key(Path::new(&first))
+    }
+
+    /// Groups dispatch `cwd`s (normalized to their enclosing worktree root) by release state.
+    #[must_use]
+    pub fn from_dispatches(dispatches: &[Dispatch]) -> Self {
+        let mut out = Self::default();
+        for dispatch in dispatches {
+            let cwd = dispatch.cwd.trim();
+            if cwd.is_empty() {
+                continue;
+            }
+            let key = Self::key(Path::new(cwd));
+            if dispatch.is_released() {
+                out.released.insert(key);
+            } else {
+                out.in_use.insert(key);
+            }
+        }
+        out
+    }
+
+    /// Adds an externally known released worker path.
+    pub fn add_released(&mut self, path: &Path) {
+        self.released.insert(Self::key(path));
+    }
+
+    /// Adds an externally known path still used by a non-released dispatch.
+    pub fn add_in_use(&mut self, path: &Path) {
+        self.in_use.insert(Self::key(path));
+    }
+
+    /// Whether `path` may match the `orchestration_workers` rule (see the type docs).
+    #[must_use]
+    pub fn is_released_child_worker(
+        &self,
+        path: &Path,
+        is_main: bool,
+        worktrees: &WorktreeStore,
+    ) -> bool {
+        if is_main {
+            return false;
+        }
+        let key = Self::key(path);
+        self.released.contains(&key)
+            && !self.in_use.contains(&key)
+            && worktrees
+                .parent_of(&key)
+                .is_some_and(|parent| parent != key)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,5 +1072,85 @@ mod tests {
         assert_eq!(archive.action, CleanupAction::Archive);
         assert_eq!(archive.reason, Some(CleanupRuleReason::Inactive));
         assert_eq!(archive.why, "inactive");
+    }
+
+    fn dispatch(id: &str, cwd: &Path, released: bool) -> Dispatch {
+        use crate::orchestration::{DispatchReleaseState, DispatchSessionOrigin, DispatchStatus};
+        Dispatch {
+            id: id.to_owned(),
+            run_id: "run".to_owned(),
+            task_id: None,
+            worker_name: id.to_owned(),
+            agent: "claude".to_owned(),
+            session_id: None,
+            depth: 1,
+            cwd: cwd.to_string_lossy().into_owned(),
+            prompt: String::new(),
+            status: if released {
+                DispatchStatus::Released
+            } else {
+                DispatchStatus::Active
+            },
+            summary: None,
+            archived_output: None,
+            started_at_ms: 0,
+            ended_at_ms: None,
+            release_state: if released {
+                DispatchReleaseState::Released
+            } else {
+                DispatchReleaseState::Active
+            },
+            session_origin: DispatchSessionOrigin::Created,
+            model: None,
+            effort: None,
+            retry_of: None,
+            request_id: None,
+        }
+    }
+
+    #[test]
+    fn orchestration_worker_rule_never_matches_main_ordinary_or_in_use_worktrees() {
+        let root = std::env::temp_dir().join(format!("mk-wcp-orch-use-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let main = root.join("main");
+        let child = root.join("child");
+        let busy_child = root.join("busy-child");
+        let ordinary = root.join("ordinary");
+        for dir in [&main, &child, &busy_child, &ordinary] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+        }
+        let mut worktrees = WorktreeStore::default();
+        for wt in [&child, &busy_child] {
+            worktrees
+                .set_parent(&wt.to_string_lossy(), Some(&main.to_string_lossy()))
+                .unwrap();
+        }
+
+        let usage = OrchestrationWorktreeUse::from_dispatches(&[
+            dispatch("main-released", &main, true),
+            dispatch("ordinary-released", &ordinary, true),
+            dispatch("child-released", &child.join("sub"), true),
+            dispatch("busy-released", &busy_child, true),
+            dispatch("busy-active", &busy_child.join("sub"), false),
+        ]);
+
+        // A released Krill child worktree with no other user is eligible.
+        assert!(usage.is_released_child_worker(&child, false, &worktrees));
+        // The main worktree is never eligible, even with a released dispatch and a parent record.
+        worktrees
+            .set_parent(&main.to_string_lossy(), Some(&ordinary.to_string_lossy()))
+            .unwrap();
+        assert!(!usage.is_released_child_worker(&main, true, &worktrees));
+        // An ordinary worktree used as a default cwd has no Krill child lineage.
+        assert!(!usage.is_released_child_worker(&ordinary, false, &worktrees));
+        // A child still used by a non-released dispatch is kept.
+        assert!(!usage.is_released_child_worker(&busy_child, false, &worktrees));
+
+        let mut extra = usage.clone();
+        extra.add_in_use(&child);
+        assert!(!extra.is_released_child_worker(&child, false, &worktrees));
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

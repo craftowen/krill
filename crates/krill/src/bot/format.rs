@@ -1357,7 +1357,7 @@ pub(crate) fn format_recent_chats(
     }
     blocks.push(format!(
         "Titles only help match your owner's words; if more than one chat fits, ask them which.\n\
-         Ask one: krill orchestration send --to {address} --chat <id> --type question|handoff --subject \"<text>\""
+         Inspect: krill bot chats --all | Message: krill orchestration send --to {address} --from <self> --summary \"<msg>\""
     ));
     Ok(blocks.join("\n\n"))
 }
@@ -1654,5 +1654,38 @@ pub(crate) fn format_avatar_updated(
         Ok(format!(
             "updated avatar for {bot_id} ({mime}, {bytes} bytes)"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krill_proto::SessionId;
+
+    #[test]
+    fn format_recent_chats_advertises_existing_commands_without_bogus_chat_flag() {
+        let now = 10_000_000_u64;
+        let chats = vec![BotRecentChat {
+            session_id: SessionId(42),
+            title: "PR #42 review".to_owned(),
+            last_activity_at_ms: now - 5 * 60_000,
+            last_said: Some("Ready to merge.".to_owned()),
+            running_workers: vec!["Run clippy".to_owned()],
+            kind: BotSessionKind::Chat,
+            live: true,
+        }];
+        let out = format_recent_chats("Release Bot", &chats, now, false).unwrap();
+        assert!(out.contains("chat:42"), "{out}");
+        assert!(out.contains("krill bot chats --all"), "{out}");
+        assert!(
+            out.contains(
+                "krill orchestration send --to \"bot:Release Bot\" --from <self> --summary \"<msg>\""
+            ),
+            "{out}"
+        );
+        assert!(
+            !out.contains("--chat"),
+            "must not advertise nonexistent --chat flag: {out}"
+        );
     }
 }

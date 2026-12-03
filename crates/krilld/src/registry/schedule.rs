@@ -1088,6 +1088,38 @@ pub(super) fn exclusive(dir: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+pub(super) fn exclusive_wait(
+    dir: &Path,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("scheduler.lock"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "scheduler lock timed out",
+                    ));
+                }
+                let sleep_for = poll_interval.min(deadline.saturating_duration_since(now));
+                std::thread::sleep(sleep_for);
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
 pub(super) struct Journal<'a> {
     dir: &'a Path,
     file: File,
@@ -1160,10 +1192,12 @@ impl<'a> Journal<'a> {
                         continue;
                     }
                 };
-                latest
-                    .entry(run.id.clone())
-                    .and_modify(|m| *m = (*m).max(run.minute))
-                    .or_insert(run.minute);
+                if run.trigger.as_deref() != Some("event") {
+                    latest
+                        .entry(run.id.clone())
+                        .and_modify(|m| *m = (*m).max(run.minute))
+                        .or_insert(run.minute);
+                }
                 track_session_run(&mut sessions, &run);
             }
             // Discard a SIGKILL-truncated final record before the next append.
@@ -1221,10 +1255,12 @@ impl<'a> Journal<'a> {
         }
         self.file.write_all(&bytes)?;
         self.file.sync_data()?;
-        self.latest
-            .entry(run.id.clone())
-            .and_modify(|minute| *minute = (*minute).max(run.minute))
-            .or_insert(run.minute);
+        if run.trigger.as_deref() != Some("event") {
+            self.latest
+                .entry(run.id.clone())
+                .and_modify(|minute| *minute = (*minute).max(run.minute))
+                .or_insert(run.minute);
+        }
         Ok(())
     }
 }

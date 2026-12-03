@@ -798,6 +798,18 @@ enum ItemSelection {
     },
 }
 
+#[cfg(test)]
+type SessionSearchCall = std::sync::Arc<
+    dyn Fn(
+            &str,
+            Option<String>,
+            Option<String>,
+            Option<u16>,
+        ) -> Result<Vec<SessionSearchHit>, String>
+        + Send
+        + Sync,
+>;
+
 pub struct Palette {
     language: crate::i18n::Language,
     mode: Mode,
@@ -823,6 +835,8 @@ pub struct Palette {
     session_search_task: Option<gpui::Task<()>>,
     session_search_generation: u64,
     session_search_enabled: bool,
+    #[cfg(test)]
+    session_search_call: Option<SessionSearchCall>,
     projects: Vec<String>,
     scope: VaultScope,
     agent_filter: Option<VaultAgent>,
@@ -907,6 +921,8 @@ impl Palette {
             session_search_task: None,
             session_search_generation: 0,
             session_search_enabled: false,
+            #[cfg(test)]
+            session_search_call: None,
             projects: Vec::new(),
             scope: VaultScope::All,
             agent_filter: None,
@@ -936,7 +952,9 @@ impl Palette {
         cx: &mut Context<Self>,
     ) {
         let initial_hits = history.read(cx).loaded_hits();
-        self.history_context = Some(history.read(cx).context());
+        let initial_context = history.read(cx).context();
+        self.history_context = Some(initial_context.clone());
+        self.set_session_search_enabled(initial_context.0.is_local());
         if !initial_hits.is_empty() {
             self.vault_hits = initial_hits;
             self.rebuild_projects();
@@ -944,17 +962,11 @@ impl Palette {
         }
         let sub = cx.observe(history, |this, history, cx| {
             let hits = history.read(cx).loaded_hits();
-            this.history_context = Some(history.read(cx).context());
-            if this.vault_hits != hits {
-                this.set_vault_hits(hits, cx);
-            }
+            let next_context = history.read(cx).context();
+            this.sync_history_context(next_context, hits, cx);
         });
         self.history = Some(history.clone());
         self.history_sub = Some(sub);
-        self.session_search_enabled = self
-            .history_context
-            .as_ref()
-            .is_none_or(|(host, _)| host.is_local());
         let query = self.query.clone();
         let scope = self.scope;
         let agent_filter = self.agent_filter;
@@ -966,6 +978,39 @@ impl Palette {
                 h.scan(cx);
             }
         });
+    }
+
+    fn sync_history_context(
+        &mut self,
+        next_context: (HostId, u64),
+        hits: Vec<VaultHit>,
+        cx: &mut Context<Self>,
+    ) {
+        let context_changed = self.history_context.as_ref() != Some(&next_context);
+        let host_is_local = next_context.0.is_local();
+        self.history_context = Some(next_context);
+        if context_changed {
+            self.session_search_enabled = host_is_local;
+            self.session_search_generation = self.session_search_generation.wrapping_add(1);
+            self.session_search_task = None;
+            let had_session_hits = !self.session_search_hits.is_empty();
+            self.session_search_hits.clear();
+            if had_session_hits || self.vault_hits != hits {
+                self.set_vault_hits(hits, cx);
+            }
+            if host_is_local && self.mode == Mode::Jump {
+                self.schedule_session_search(cx);
+            }
+            return;
+        }
+        if !host_is_local && (self.session_search_enabled || !self.session_search_hits.is_empty()) {
+            self.set_session_search_enabled(false);
+            self.set_vault_hits(hits, cx);
+            return;
+        }
+        if self.vault_hits != hits {
+            self.set_vault_hits(hits, cx);
+        }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1019,7 +1064,12 @@ impl Palette {
     }
 
     pub fn set_vault_hits(&mut self, hits: Vec<VaultHit>, cx: &mut Context<Self>) {
-        self.vault_hits = if self.session_search_hits.is_empty() {
+        let allow_local_session_hits = self.session_search_enabled
+            && self
+                .history_context
+                .as_ref()
+                .is_none_or(|(host, _)| host.is_local());
+        self.vault_hits = if !allow_local_session_hits || self.session_search_hits.is_empty() {
             hits
         } else {
             merge_session_search_into_vault(&hits, &self.session_search_hits)
@@ -1048,6 +1098,15 @@ impl Palette {
 
     /// Merges full-text past-session search hits into the Jump palette's past-session matches.
     pub fn set_session_search_hits(&mut self, hits: Vec<SessionSearchHit>, cx: &mut Context<Self>) {
+        if !self.session_search_enabled
+            || self
+                .history_context
+                .as_ref()
+                .is_some_and(|(host, _)| host.is_remote())
+        {
+            self.session_search_hits.clear();
+            return;
+        }
         self.session_search_hits = hits;
         self.vault_hits =
             merge_session_search_into_vault(&self.vault_hits, &self.session_search_hits);
@@ -1059,7 +1118,13 @@ impl Palette {
     fn schedule_session_search(&mut self, cx: &mut Context<Self>) {
         self.session_search_generation = self.session_search_generation.wrapping_add(1);
         self.session_search_task = None;
-        if !self.session_search_enabled || self.mode != Mode::Jump {
+        if !self.session_search_enabled
+            || self.mode != Mode::Jump
+            || self
+                .history_context
+                .as_ref()
+                .is_some_and(|(host, _)| host.is_remote())
+        {
             return;
         }
         let query = self.query.trim().to_owned();
@@ -1078,10 +1143,18 @@ impl Palette {
                 .cloned()
                 .or_else(|| self.workspace_path.clone()),
         };
+        #[cfg(test)]
+        let search_call = self.session_search_call.clone();
         self.session_search_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { query_daemon_session_search(&query, agent, cwd, Some(20)) })
+                .spawn(async move {
+                    #[cfg(test)]
+                    if let Some(call) = search_call {
+                        return call(&query, agent, cwd, Some(20));
+                    }
+                    query_daemon_session_search(&query, agent, cwd, Some(20))
+                })
                 .await;
             if let Ok(hits) = result {
                 this.update(cx, |this, cx| {
@@ -3122,49 +3195,64 @@ pub fn merge_session_search_into_vault(
 }
 
 /// Executes a bounded, non-blocking-friendly `Request::SearchSessions` query against local `krilld`.
+#[cfg_attr(
+    test,
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "test stub skips daemon connect while matching production Result signature"
+    )
+)]
 fn query_daemon_session_search(
     query: &str,
     agent: Option<String>,
     cwd: Option<String>,
     limit: Option<u16>,
 ) -> Result<Vec<SessionSearchHit>, String> {
-    use std::io::Write as _;
-    use std::time::Duration;
-
-    use krill_proto::control::{FEAT_CONTROL, Reply, Request};
-    use krill_proto::daemon::{self, Paths};
-    use krill_proto::ipc::{self, ClientRole};
-    use krill_proto::screen::Msg as _;
-
-    let paths = Paths::dev().map_err(|e| e.to_string())?;
-    let mut hello = daemon::client_hello(ClientRole::App, "krill jump search");
-    hello.features |= FEAT_CONTROL;
-    let mut conn = daemon::connect(&paths, &hello).map_err(|e| e.to_string())?;
-    if conn.negotiated.features & FEAT_CONTROL != FEAT_CONTROL {
-        return Ok(Vec::new());
+    #[cfg(test)]
+    {
+        let _ = (query, agent, cwd, limit);
+        Ok(Vec::new())
     }
-    let timeout = Some(Duration::from_secs(2));
-    conn.stream
-        .set_read_timeout(timeout)
+    #[cfg(not(test))]
+    {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        use krill_proto::control::{FEAT_CONTROL, Reply, Request};
+        use krill_proto::daemon::{self, Paths};
+        use krill_proto::ipc::{self, ClientRole};
+        use krill_proto::screen::Msg as _;
+
+        let paths = Paths::dev().map_err(|e| e.to_string())?;
+        let mut hello = daemon::client_hello(ClientRole::App, "krill jump search");
+        hello.features |= FEAT_CONTROL;
+        let mut conn = daemon::connect(&paths, &hello).map_err(|e| e.to_string())?;
+        if conn.negotiated.features & FEAT_CONTROL != FEAT_CONTROL {
+            return Ok(Vec::new());
+        }
+        let timeout = Some(Duration::from_secs(2));
+        conn.stream
+            .set_read_timeout(timeout)
+            .map_err(|e| e.to_string())?;
+        conn.stream
+            .set_write_timeout(timeout)
+            .map_err(|e| e.to_string())?;
+        let frame = Request::SearchSessions {
+            query: query.to_owned(),
+            agent,
+            cwd,
+            limit,
+        }
+        .encode()
         .map_err(|e| e.to_string())?;
-    conn.stream
-        .set_write_timeout(timeout)
-        .map_err(|e| e.to_string())?;
-    let frame = Request::SearchSessions {
-        query: query.to_owned(),
-        agent,
-        cwd,
-        limit,
-    }
-    .encode()
-    .map_err(|e| e.to_string())?;
-    conn.stream.write_all(&frame).map_err(|e| e.to_string())?;
-    let (kind, body) = ipc::read_frame(&mut conn.stream)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "krilld disconnected".to_owned())?;
-    match Reply::decode(kind, &body).map_err(|e| e.to_string())? {
-        Reply::SessionSearchResults(hits) => Ok(hits),
-        _ => Ok(Vec::new()),
+        conn.stream.write_all(&frame).map_err(|e| e.to_string())?;
+        let (kind, body) = ipc::read_frame(&mut conn.stream)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "krilld disconnected".to_owned())?;
+        match Reply::decode(kind, &body).map_err(|e| e.to_string())? {
+            Reply::SessionSearchResults(hits) => Ok(hits),
+            _ => Ok(Vec::new()),
+        }
     }
 }
 

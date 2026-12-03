@@ -18,6 +18,9 @@ use krill_proto::agent_history::{ChatItem, ChatItemKind};
 use super::super::{PaneId, Shell};
 use super::{ChatKey, work_run};
 
+pub(super) const MAX_TOOL_PARSE_BYTES: usize = 64 * 1024;
+const MAX_TURN_DIFF_CACHE_ENTRIES: usize = 256;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TurnDiffFile {
     pub path: String,
@@ -163,7 +166,7 @@ fn parse_unified_diff_into(
     default_new: bool,
     acc: &mut DiffAccumulator,
 ) -> bool {
-    if !work_run::is_unified_diff(text) {
+    if text.len() > MAX_TOOL_PARSE_BYTES || !work_run::is_unified_diff(text) {
         return false;
     }
     let mut current_path: Option<String> = clean_diff_path(fallback_path);
@@ -285,6 +288,9 @@ fn parse_json_edit_into(
     is_write: bool,
     acc: &mut DiffAccumulator,
 ) -> bool {
+    if text.len() > MAX_TOOL_PARSE_BYTES {
+        return false;
+    }
     let trimmed = text.trim();
     if !trimmed.starts_with('{') {
         return false;
@@ -426,9 +432,13 @@ pub(super) fn extract_turn_diff_from_slice(slice: &[Arc<ChatItem>]) -> Option<Tu
             continue;
         }
         if clean_diff_path(&item.file_path).is_some() {
-            let trimmed_text = item.text.trim();
-            let added = if is_write && !trimmed_text.is_empty() && trimmed_text != item.file_path {
-                line_count(trimmed_text)
+            let added = if is_write && item.text.len() <= MAX_TOOL_PARSE_BYTES {
+                let trimmed_text = item.text.trim();
+                if !trimmed_text.is_empty() && trimmed_text != item.file_path {
+                    line_count(trimmed_text)
+                } else {
+                    0
+                }
             } else {
                 0
             };
@@ -481,6 +491,42 @@ fn relative_path_for_diff(path: &str, cwd: Option<&Path>) -> Option<(PathBuf, St
 }
 
 impl Shell {
+    /// Memoizes turn diff extraction per `(key, abs_idx)` while `log.content_stamp()` stays
+    /// unchanged so scroll/timer re-renders do not re-parse tool payloads every frame.
+    pub(super) fn cached_turn_diff(
+        &mut self,
+        key: &ChatKey,
+        abs_idx: usize,
+    ) -> Option<Arc<TurnDiffSummary>> {
+        let stamp = self.chat.logs.get(key)?.content_stamp();
+        if let Some((cached_stamp, map)) = self.chat.turn_diff_cache.get(key)
+            && *cached_stamp == stamp
+            && let Some(hit) = map.get(&abs_idx)
+        {
+            return hit.clone();
+        }
+        let parsed = self
+            .chat
+            .logs
+            .get(key)
+            .and_then(|log| extract_turn_diff(log.base_index, &log.items, abs_idx))
+            .map(Arc::new);
+        let entry = self
+            .chat
+            .turn_diff_cache
+            .entry(key.clone())
+            .or_insert_with(|| (stamp, HashMap::new()));
+        if entry.0 != stamp {
+            entry.0 = stamp;
+            entry.1.clear();
+        }
+        if entry.1.len() >= MAX_TURN_DIFF_CACHE_ENTRIES {
+            entry.1.clear();
+        }
+        entry.1.insert(abs_idx, parsed.clone());
+        parsed
+    }
+
     pub(super) fn open_turn_diff_file(
         &mut self,
         worktree: PathBuf,
@@ -506,20 +552,23 @@ impl Shell {
     }
 
     pub(super) fn render_turn_diff_card(
-        &self,
+        &mut self,
         pane: PaneId,
         key: &ChatKey,
         abs_idx: usize,
         palette: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let log = self.chat.logs.get(key)?;
-        let summary = extract_turn_diff(log.base_index, &log.items, abs_idx)?;
+        let summary = self.cached_turn_diff(key, abs_idx)?;
         if summary.is_empty() {
             return None;
         }
 
-        let expanded = log.is_turn_diff_expanded(abs_idx);
+        let expanded = self
+            .chat
+            .logs
+            .get(key)
+            .is_some_and(|log| log.is_turn_diff_expanded(abs_idx));
         let file_count = summary.files.len();
         let header_title = if file_count == 1 {
             ctext::TURN_DIFF_FILES_CHANGED_ONE.get().to_owned()
@@ -933,6 +982,20 @@ mod tests {
         assert!(is_file_edit_tool("functions.apply_patch"));
         assert!(!is_file_edit_tool("Bash"));
         assert!(!is_file_edit_tool("Read"));
+    }
+
+    #[test]
+    fn skips_oversized_tool_payloads_above_64kib_cap() {
+        let big_body = "x\n".repeat(MAX_TOOL_PARSE_BYTES / 2 + 16);
+        let big_diff = format!("--- a/big.rs\n+++ b/big.rs\n@@ -1 +1 @@\n+{big_body}");
+        let big_json = format!(r#"{{"file_path":"big_json.rs","new_string":"{big_body}"}}"#);
+        let items = vec![
+            user_item("giant edit"),
+            tool_call("apply_patch", "", &big_diff),
+            tool_call("Edit", "", &big_json),
+            assistant_item("done"),
+        ];
+        assert!(extract_turn_diff(0, &items, 3).is_none());
     }
 
     #[cfg(unix)]

@@ -1,24 +1,29 @@
 //! Chat inline visuals: charts (`chart`/`krill-chart`/`xychart-beta`),
 //! Mermaid diagrams (`mermaid`), and HTML/SVG previews (`svg`/`html-visual`/`krill-visual`)
-//! with a Visual/Source toggle and one-click Artifacts integration.
+//! with a Visual/Source toggle and local-only browser open.
 
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, relative,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, px, relative,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_kit_assets::IconName;
-use krill_app_core::i18n::catalog::chat as ctext;
+use krill_app_core::i18n::catalog::{chat as ctext, editor as etext};
 use krill_app_core::ui;
 use krill_proto::SessionId;
 
 use super::super::{PaneId, Shell};
 use super::{ChatKey, code_view};
 
+pub(super) const MAX_INLINE_VISUAL_BYTES: usize = 64 * 1024;
+const MAX_LOCAL_VISUAL_EXPORT_BYTES: usize = 256 * 1024;
+const MAX_INLINE_VISUAL_CACHE_ENTRIES: usize = 256;
+const MAX_MERMAID_LABEL_CHARS: usize = 80;
 const MAX_CHART_ITEMS: usize = 24;
 const MAX_MERMAID_NODES: usize = 32;
 const MAX_MERMAID_EDGES: usize = 40;
@@ -103,9 +108,32 @@ fn normalized_fence_tag(lang: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn truncate_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(ch) => out.push(ch),
+            None => return out,
+        }
+    }
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
 /// Parses a fenced code block into an inline visual card if the fence tag matches a supported
 /// visual type (`chart`, `krill-chart`, `xychart-beta`, `mermaid`, `svg`, `html-visual`, `krill-visual`).
 pub(super) fn parse_inline_visual(lang: &str, code: &str) -> Option<InlineVisual> {
+    if code.len() > MAX_INLINE_VISUAL_BYTES {
+        return None;
+    }
     let tag = normalized_fence_tag(lang);
     let trimmed = code.trim();
     if trimmed.is_empty() {
@@ -471,12 +499,14 @@ fn register_mermaid_node(
     nodes: &mut Vec<MermaidNode>,
     index: &mut HashMap<String, usize>,
     id: String,
-    label: String,
+    label: &str,
 ) -> String {
+    let label = truncate_label(label, MAX_MERMAID_LABEL_CHARS);
+    let fallback_id_label = truncate_label(&id, MAX_MERMAID_LABEL_CHARS);
     if let Some(&pos) = index.get(&id) {
         if let Some(existing) = nodes.get_mut(pos)
-            && existing.label == existing.id
-            && label != id
+            && existing.label == fallback_id_label
+            && label != fallback_id_label
         {
             existing.label = label;
         }
@@ -559,7 +589,7 @@ fn parse_mermaid(code: &str) -> Option<MermaidVisual> {
         if let Some(rest) = line.strip_prefix("title:") {
             let t = rest.trim();
             if !t.is_empty() {
-                title = Some(t.to_owned());
+                title = Some(truncate_label(t, MAX_MERMAID_LABEL_CHARS));
             }
             continue;
         }
@@ -585,15 +615,10 @@ fn parse_mermaid(code: &str) -> Option<MermaidVisual> {
                     &mut nodes,
                     &mut node_index,
                     id_part.trim().to_owned(),
-                    label_part.trim().to_owned(),
+                    label_part.trim(),
                 );
             } else if !rest.is_empty() {
-                register_mermaid_node(
-                    &mut nodes,
-                    &mut node_index,
-                    rest.to_owned(),
-                    rest.to_owned(),
-                );
+                register_mermaid_node(&mut nodes, &mut node_index, rest.to_owned(), rest);
             }
             continue;
         }
@@ -609,7 +634,7 @@ fn parse_mermaid(code: &str) -> Option<MermaidVisual> {
                 .trim();
             let id = rhs.trim();
             if !id.is_empty() && !label.is_empty() {
-                register_mermaid_node(&mut nodes, &mut node_index, id.to_owned(), label.to_owned());
+                register_mermaid_node(&mut nodes, &mut node_index, id.to_owned(), label);
                 continue;
             }
         }
@@ -629,13 +654,15 @@ fn parse_mermaid(code: &str) -> Option<MermaidVisual> {
             if let (Some((from_id, from_label)), Some((to_id, to_label))) =
                 (parse_node_token(left_raw), parse_node_token(right_node_raw))
             {
-                let from = register_mermaid_node(&mut nodes, &mut node_index, from_id, from_label);
-                let to = register_mermaid_node(&mut nodes, &mut node_index, to_id, to_label);
+                let from = register_mermaid_node(&mut nodes, &mut node_index, from_id, &from_label);
+                let to = register_mermaid_node(&mut nodes, &mut node_index, to_id, &to_label);
                 if edges.len() < MAX_MERMAID_EDGES {
                     edges.push(MermaidEdge {
                         from,
                         to,
-                        label: inline_label.or(trailing_label),
+                        label: inline_label
+                            .or(trailing_label)
+                            .map(|l| truncate_label(&l, MAX_MERMAID_LABEL_CHARS)),
                     });
                 }
             }
@@ -646,7 +673,7 @@ fn parse_mermaid(code: &str) -> Option<MermaidVisual> {
         if (line.contains('[') || line.contains('(') || line.contains('{'))
             && let Some((id, label)) = parse_node_token(line)
         {
-            register_mermaid_node(&mut nodes, &mut node_index, id, label);
+            register_mermaid_node(&mut nodes, &mut node_index, id, &label);
         }
     }
 
@@ -778,11 +805,26 @@ fn chart_bar_palette(palette: &ui::Palette, idx: usize) -> Hsla {
     tones[idx % tones.len()]
 }
 
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn wrap_visual_html(kind: HtmlVisualKind, raw: &str, title: Option<&str>) -> String {
     if kind == HtmlVisualKind::Html && raw.to_ascii_lowercase().contains("<html") {
         return raw.to_owned();
     }
-    let page_title = title.unwrap_or("Krill Visual");
+    let page_title = escape_html_text(title.unwrap_or("Krill Visual"));
     format!(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{page_title}</title>\n<style>body{{margin:24px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0b0d13;color:#fafafa;display:flex;justify-content:center;}}</style>\n</head>\n<body>\n{raw}\n</body>\n</html>\n"
     )
@@ -801,48 +843,105 @@ pub(super) struct VisualBlockCtx<'a> {
 }
 
 impl Shell {
-    fn open_inline_visual_in_artifacts(
+    /// Memoizes inline visual parsing per `(key, abs_idx, code_idx)` while `log.content_stamp()`
+    /// stays unchanged so scrolling and timer ticks never re-parse JSON/mermaid/HTML blocks.
+    pub(super) fn cached_inline_visual(
+        &mut self,
+        key: &ChatKey,
+        abs_idx: usize,
+        code_idx: usize,
+        lang: &str,
+        code: &str,
+    ) -> Option<Arc<InlineVisual>> {
+        let Some(stamp) = self
+            .chat
+            .logs
+            .get(key)
+            .map(super::SessionChatLog::content_stamp)
+        else {
+            return parse_inline_visual(lang, code).map(Arc::new);
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        code.hash(&mut hasher);
+        let code_hash = hasher.finish();
+        let cache_entry = self
+            .chat
+            .inline_visual_cache
+            .entry(key.clone())
+            .or_insert_with(|| (stamp, HashMap::new()));
+        if cache_entry.0 != stamp {
+            cache_entry.0 = stamp;
+            cache_entry.1.clear();
+        }
+        if let Some((cached_lang, cached_len, cached_hash, cached_visual)) =
+            cache_entry.1.get(&(abs_idx, code_idx))
+            && cached_lang == lang
+            && *cached_len == code.len()
+            && *cached_hash == code_hash
+        {
+            return cached_visual.clone();
+        }
+        let parsed = parse_inline_visual(lang, code).map(Arc::new);
+        if cache_entry.1.len() >= MAX_INLINE_VISUAL_CACHE_ENTRIES {
+            cache_entry.1.clear();
+        }
+        cache_entry.1.insert(
+            (abs_idx, code_idx),
+            (lang.to_owned(), code.len(), code_hash, parsed.clone()),
+        );
+        parsed
+    }
+
+    /// Writes the HTML/SVG visual to a local file on the background executor (capped at 256 KiB)
+    /// and opens it locally with the system viewer/browser. Never publicly uploads to Artifacts.
+    fn open_inline_visual_locally(
         &mut self,
         kind: HtmlVisualKind,
         title: Option<&str>,
         code: &str,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if code.len() > MAX_LOCAL_VISUAL_EXPORT_BYTES {
+            return;
+        }
         let html = wrap_visual_html(kind, code, title);
+        if html.len() > MAX_LOCAL_VISUAL_EXPORT_BYTES {
+            return;
+        }
+        let Some(state_dir) = self.state_dir(cx) else {
+            return;
+        };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         html.hash(&mut hasher);
         let hash = hasher.finish();
-        if let Some(state_dir) = self.state_dir(cx) {
-            let visuals_dir = state_dir.join("chat-visuals");
-            let file_path = visuals_dir.join(format!("visual-{hash:016x}.html"));
-            let wrote = std::fs::create_dir_all(&visuals_dir)
-                .and_then(|()| std::fs::write(&file_path, html.as_bytes()))
-                .is_ok();
-
-            if wrote && let Some(run) = krill_app_core::artifacts::runner(cx) {
-                let share_path = file_path.clone();
-                let cache = self.artifacts_cache.clone();
-                cx.spawn(async move |_shell, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(
-                            async move { krill_app_core::artifacts::share_path(&run, &share_path) },
-                        )
-                        .await;
-                    if result.is_ok()
-                        && let Some(cached) = cache
+        let visuals_dir = state_dir.join("chat-visuals");
+        let file_path = visuals_dir.join(format!("visual-{hash:016x}.html"));
+        cx.spawn(async move |this, cx| {
+            let wrote = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::create_dir_all(&visuals_dir)?;
+                    std::fs::write(&file_path, html.as_bytes())?;
+                    Ok::<std::path::PathBuf, std::io::Error>(file_path)
+                })
+                .await;
+            if let Ok(path) = wrote {
+                this.update(cx, |this, cx| {
+                    #[cfg(test)]
                     {
-                        cx.update(|cx| {
-                            cached
-                                .update(cx, krill_app_core::artifacts::View::sync_from_disk_cache);
-                        });
+                        this.chat.opened_system_paths.push(path);
+                        let _ = cx;
+                    }
+                    #[cfg(not(test))]
+                    {
+                        let _ = this;
+                        cx.open_with_system(&path);
                     }
                 })
-                .detach();
+                .ok();
             }
-        }
-        self.open_artifacts(Some(window), cx);
+        })
+        .detach();
     }
 
     pub(super) fn render_inline_visual_block(
@@ -948,27 +1047,27 @@ impl Shell {
             this.copy_chat_code_block(copy_key.clone(), abs_idx, code_idx, &code_for_copy, cx);
         }));
 
-        let open_artifacts_btn = if let InlineVisual::Html(html) = visual {
+        let open_local_btn = if let InlineVisual::Html(html) = visual {
             let html_kind = html.kind;
             let html_title = html.title.clone();
             let html_code = code.clone();
             Some(
                 Button::new(SharedString::from(format!(
-                    "chat-visual-artifacts-{}-{abs_idx}-{code_idx}",
+                    "chat-visual-open-local-{}-{abs_idx}-{code_idx}",
                     pane.get()
                 )))
-                .debug_selector(|| "chat-visual-open-artifacts".into())
+                .debug_selector(|| "chat-visual-open-local".into())
                 .icon(IconName::ExternalLink)
-                .label(ctext::VISUAL_OPEN_ARTIFACTS.get())
+                .label(etext::OPEN_BROWSER.get())
+                .tooltip(etext::OPEN_BROWSER_TOOLTIP.get())
                 .outline()
                 .xsmall()
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.open_inline_visual_in_artifacts(
+                    this.open_inline_visual_locally(
                         html_kind,
                         html_title.as_deref(),
                         html_code.as_ref(),
-                        window,
                         cx,
                     );
                 })),
@@ -1027,7 +1126,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .children(open_artifacts_btn)
+                    .children(open_local_btn)
                     .child(toggle_btn)
                     .child(copy_btn),
             );
@@ -1222,11 +1321,10 @@ fn render_chart_body(chart: &ChartVisual, palette: &ui::Palette) -> AnyElement {
 
 fn render_mermaid_body(mermaid: &MermaidVisual, palette: &ui::Palette) -> AnyElement {
     let label_for = |id: &str| -> String {
-        mermaid
-            .nodes
-            .iter()
-            .find(|n| n.id == id)
-            .map_or_else(|| id.to_owned(), |n| n.label.clone())
+        mermaid.nodes.iter().find(|n| n.id == id).map_or_else(
+            || truncate_label(id, MAX_MERMAID_LABEL_CHARS),
+            |n| n.label.clone(),
+        )
     };
 
     let mut container = div()
@@ -1509,6 +1607,31 @@ stateDiagram-v2
         assert!(parse_inline_visual("rust", "fn main() {}").is_none());
     }
 
+    #[test]
+    fn enforces_64kib_cap_and_truncates_mermaid_labels_char_safely() {
+        let oversized = "x".repeat(MAX_INLINE_VISUAL_BYTES + 1);
+        assert!(parse_inline_visual("chart", &oversized).is_none());
+        assert!(parse_inline_visual("mermaid", &oversized).is_none());
+        assert!(parse_inline_visual("svg", &oversized).is_none());
+
+        let long_kr = "가".repeat(120);
+        let long_edge = "연결".repeat(60);
+        let long_title = "제목".repeat(60);
+        let mermaid =
+            format!("flowchart LR\n  title: {long_title}\n  A[{long_kr}] -->|{long_edge}| B[Done]");
+        let InlineVisual::Mermaid(m) = parse_inline_visual("mermaid", &mermaid).unwrap() else {
+            panic!("expected mermaid");
+        };
+        let title = m.title.as_deref().unwrap();
+        assert_eq!(title.chars().count(), MAX_MERMAID_LABEL_CHARS);
+        assert!(title.ends_with('…'));
+        assert_eq!(m.nodes[0].label.chars().count(), MAX_MERMAID_LABEL_CHARS);
+        assert!(m.nodes[0].label.ends_with('…'));
+        let edge_lbl = m.edges[0].label.as_deref().unwrap();
+        assert_eq!(edge_lbl.chars().count(), MAX_MERMAID_LABEL_CHARS);
+        assert!(edge_lbl.ends_with('…'));
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn inline_visual_renders_and_toggles_between_visual_and_source_view(
@@ -1569,7 +1692,7 @@ flowchart LR
         assert!(cx.debug_bounds("chat-visual-chart").is_some());
         assert!(cx.debug_bounds("chat-visual-mermaid").is_some());
         assert!(cx.debug_bounds("chat-visual-html").is_some());
-        assert!(cx.debug_bounds("chat-visual-open-artifacts").is_some());
+        assert!(cx.debug_bounds("chat-visual-open-local").is_some());
         assert!(cx.debug_bounds("chat-visual-source").is_none());
 
         // Toggle first visual (chart) to Source mode.
@@ -1587,15 +1710,27 @@ flowchart LR
         assert!(cx.debug_bounds("chat-visual-source").is_none());
         assert!(cx.debug_bounds("chat-visual-chart").is_some());
 
-        // Clicking "Open in Artifacts" opens the Artifacts modal cleanly.
-        let artifacts_btn = cx.debug_bounds("chat-visual-open-artifacts").unwrap();
-        cx.simulate_click(artifacts_btn.center(), Modifiers::default());
+        // Clicking "Open in Browser" opens the written local HTML file WITHOUT opening/uploading Artifacts.
+        let open_local_btn = cx.debug_bounds("chat-visual-open-local").unwrap();
+        cx.simulate_click(open_local_btn.center(), Modifiers::default());
         cx.run_until_parked();
-        assert!(shell.read_with(cx, |shell, _| shell.page_open()));
+        assert!(!shell.read_with(cx, |shell, _| shell.page_open()));
+        let opened = shell.read_with(cx, |shell, _| shell.chat.opened_system_paths.clone());
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].extension().and_then(|e| e.to_str()), Some("html"));
+        let written = std::fs::read_to_string(&opened[0]).unwrap();
+        assert!(written.contains("<svg><rect"));
+
+        // Oversized (> 256 KiB) HTML export is rejected cleanly without writing or opening.
         shell.update(cx, |shell, cx| {
-            shell.close_settings(None, cx);
+            let huge = "a".repeat(MAX_LOCAL_VISUAL_EXPORT_BYTES + 1);
+            shell.open_inline_visual_locally(HtmlVisualKind::Html, Some("Too Big"), &huge, cx);
         });
         cx.run_until_parked();
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.chat.opened_system_paths.len()),
+            1
+        );
 
         // Respect setting native_chat_inline_visuals = false.
         cx.update(|_, cx| {

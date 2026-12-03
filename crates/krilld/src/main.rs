@@ -370,11 +370,27 @@ fn main() -> ExitCode {
             .stack_size(256 * 1024)
             .spawn(move || {
                 krilld::alloc::mobile_thread().ok();
+                let mut last_auto_release = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(30))
+                    .unwrap_or_else(std::time::Instant::now);
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         r.tick_bots_periodic(&bot_state_dir, std::time::SystemTime::now());
                         r.sweep_idle_chats();
                         r.reap_idle_codex_servers();
+                        if !r.is_upgrading()
+                            && last_auto_release.elapsed() >= std::time::Duration::from_secs(30)
+                        {
+                            last_auto_release = std::time::Instant::now();
+                            if krill_proto::orchestration::load_auto_release_enabled(&bot_state_dir)
+                                && let Err(err) = r.auto_release_completed_workers(&bot_state_dir)
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    "periodic orchestration worker auto-release failed"
+                                );
+                            }
+                        }
                     }))
                     .is_err()
                     {
@@ -474,7 +490,11 @@ fn main() -> ExitCode {
     if let Some(bots) = registry.bots_if_initialized() {
         bots.shutdown();
     }
-    registry.shutdown_codex_servers();
+    if registry.is_upgrading() {
+        registry.detach_codex_servers_for_handover();
+    } else {
+        registry.shutdown_codex_servers();
+    }
     registry.flush_persistence(std::time::Duration::from_secs(2));
     drop(done);
     tracing::info!("daemon handover complete");

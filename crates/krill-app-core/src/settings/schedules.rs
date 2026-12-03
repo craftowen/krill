@@ -557,6 +557,17 @@ impl SettingsView {
         let workspace_mode = modal.workspace_mode;
         let enabled = modal.enabled;
         let editing_id = modal.editing_id.clone();
+        let existing_schedule = editing_id
+            .as_deref()
+            .and_then(|old_id| self.services.schedules.iter().find(|s| s.id == old_id))
+            .cloned();
+        let (existing_triggers, existing_once, existing_created_at_ms) = existing_schedule
+            .map_or_else(
+                || (Vec::new(), None, None),
+                |s| (s.triggers, s.once, s.created_at_ms),
+            );
+        let allow_event_only = krill_proto::schedule::is_event_only_schedule(&cron)
+            && (!existing_triggers.is_empty() || existing_once.is_some());
 
         let fail = |modal: &mut ScheduleModal,
                     schedule_error: &mut Option<SharedString>,
@@ -615,7 +626,7 @@ impl SettingsView {
             );
             return;
         }
-        if krill_proto::schedule::Cron::parse(&cron).is_err() {
+        if !allow_event_only && krill_proto::schedule::Cron::parse(&cron).is_err() {
             fail(
                 modal,
                 &mut self.schedule_error,
@@ -669,7 +680,9 @@ impl SettingsView {
             precheck,
             workspace_mode,
             enabled,
-            ..Schedule::default()
+            created_at_ms: existing_created_at_ms,
+            once: existing_once,
+            triggers: existing_triggers,
         };
         if let Err(error) = entry.validate() {
             fail(modal, &mut self.schedule_error, error.to_string(), cx);
@@ -700,8 +713,20 @@ impl SettingsView {
                         "schedule ID already exists",
                     ));
                 }
-                if let Some(old_id) = editing_id.as_deref() {
-                    schedules.schedule.retain(|s| s.id != old_id);
+                let mut entry = entry;
+                if let Some(old_id) = editing_id.as_deref()
+                    && let Some(pos) = schedules.schedule.iter().position(|s| s.id == old_id)
+                {
+                    let disk_existing = schedules.schedule.remove(pos);
+                    if entry.triggers.is_empty() {
+                        entry.triggers = disk_existing.triggers;
+                    }
+                    if entry.once.is_none() {
+                        entry.once = disk_existing.once;
+                    }
+                    if entry.created_at_ms.is_none() {
+                        entry.created_at_ms = disk_existing.created_at_ms;
+                    }
                 }
                 schedules.schedule.push(entry);
                 schedules.save(&dir)
@@ -1557,6 +1582,131 @@ mod command_path_tests {
                 v.schedule_error.is_none(),
                 "cancelling schedule modal must clear stale schedule_error banner"
             );
+        });
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn schedule_modal_edit_preserves_triggers_once_created_at_and_event_only_cron(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::schedule::{
+            AutomationEventTrigger, EVENT_ONLY_SCHEDULE, ScheduleOnce, hash_webhook_secret,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-schedule-edit-preserve-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let triggers = vec![
+            AutomationEventTrigger::Github {
+                event: "pr_merged".into(),
+                repo: Some("craftowen/krill".into()),
+                branch: Some("dev".into()),
+                from: None,
+            },
+            AutomationEventTrigger::Webhook {
+                hook_id: "deploy_prod".into(),
+                secret_hash: Some(hash_webhook_secret("settings-edit-secret")),
+                filter: None,
+            },
+        ];
+        let once = Some(ScheduleOnce {
+            by_ms: Some(1_760_003_600_000),
+        });
+        let created_at_ms = Some(1_760_000_000_000);
+        let original = Schedule {
+            id: "wait-deploy".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: cwd.clone(),
+            command: vec!["claude".into(), "-p".into()],
+            prompt: "initial prompt".into(),
+            enabled: true,
+            created_at_ms,
+            once: once.clone(),
+            triggers: triggers.clone(),
+            ..Schedule::default()
+        };
+        Schedules {
+            schedule: vec![original.clone()],
+        }
+        .save(&dir)
+        .unwrap();
+
+        let dir_init = dir.clone();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::settings::init_at(Some(dir_init), cx);
+        });
+        cx.run_until_parked();
+
+        let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+        vcx.run_until_parked();
+
+        // Editing an event-only + once schedule must accept `event-only` cron and preserve metadata.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_schedule_modal(Some(&original), window, cx);
+                v.set_schedule_modal_values(
+                    "wait-deploy",
+                    EVENT_ONLY_SCHEDULE,
+                    &cwd,
+                    "claude -p",
+                    "updated prompt",
+                    "",
+                    WorkspaceMode::Reuse,
+                    window,
+                    cx,
+                );
+                v.submit_schedule_modal(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(
+                v.schedule_modal.is_none(),
+                "editing event-only schedule must succeed, err={:?}",
+                v.schedule_modal_error()
+            );
+        });
+        let saved = Schedules::load(&dir).unwrap();
+        assert_eq!(saved.schedule.len(), 1);
+        let edited = &saved.schedule[0];
+        assert_eq!(edited.prompt, "updated prompt");
+        assert_eq!(edited.cron, EVENT_ONLY_SCHEDULE);
+        assert_eq!(edited.triggers, triggers);
+        assert_eq!(edited.once, once);
+        assert_eq!(edited.created_at_ms, created_at_ms);
+
+        // Creating a brand-new schedule with `event-only` cron (no triggers/once) is still rejected.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_schedule_modal(None, window, cx);
+                v.set_schedule_modal_values(
+                    "orphan-event-only",
+                    EVENT_ONLY_SCHEDULE,
+                    &cwd,
+                    "claude -p",
+                    "bad",
+                    "",
+                    WorkspaceMode::Reuse,
+                    window,
+                    cx,
+                );
+                v.submit_schedule_modal(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.schedule_modal.is_some());
+            assert!(v.schedule_modal_error().is_some());
         });
 
         std::fs::remove_dir_all(dir).ok();

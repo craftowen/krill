@@ -16,11 +16,12 @@ use krill_proto::control::{FEAT_CLI, FEAT_CONTROL, Failure, Reply, Request};
 use krill_proto::daemon;
 use krill_proto::ipc::{self, ClientRole};
 use krill_proto::orchestration::{
-    Dispatch, DispatchSessionOrigin, DispatchStatus, FEAT_ORCH_SNAPSHOT_PAGE, FRAME_LIMIT_ERROR,
-    GateStatus, MessageType, NESTED_WORKER_DEPTH_EXCEEDED_CODE, OrchAction, OrchMessage,
-    OrchResponse, OrchestrationStore, ROOT_DISPATCH_DEPTH, Run, RunStatus, SendParams, TaskStatus,
-    WorkerOperation, WorkerStartSpec, canonical_sender_name, is_background_wake_sender,
-    load_auto_release_enabled, load_nested_worker_max_depth, worker_preamble,
+    DEFAULT_MAX_WORKER_DEPTH, Dispatch, DispatchSessionOrigin, DispatchStatus,
+    FEAT_ORCH_SNAPSHOT_PAGE, FIRST_WORKER_DEPTH, FRAME_LIMIT_ERROR, GateStatus, MessageType,
+    NESTED_WORKER_DEPTH_EXCEEDED_CODE, OrchAction, OrchMessage, OrchResponse, OrchestrationStore,
+    Run, RunStatus, SendParams, TaskStatus, WorkerOperation, WorkerStartSpec,
+    canonical_sender_name, is_background_wake_sender, load_auto_release_enabled,
+    load_nested_worker_max_depth, worker_preamble,
 };
 use krill_proto::screen::Msg;
 
@@ -1190,15 +1191,18 @@ fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         std::env::var("KRILL_ORCH_DEPTH").ok().as_deref(),
         std::env::var("MK_WORKER_DEPTH").ok().as_deref(),
     );
-    let max_depth = explicit_max_depth
-        .or(spec.max_depth)
-        .or_else(|| {
+    let (max_depth, wire_max_depth) = resolve_worker_max_depth(
+        explicit_max_depth.or(spec.max_depth),
+        if ctx.is_remote() {
+            None
+        } else {
             std::env::var("KRILL_ORCH_MAX_DEPTH")
                 .or_else(|_| std::env::var("MK_MAX_WORKER_DEPTH"))
                 .ok()
-                .and_then(|v| v.parse().ok())
-        })
-        .unwrap_or_else(|| load_nested_worker_max_depth(ctx.state_dir));
+                .and_then(|v| v.trim().parse().ok())
+        },
+        (!ctx.is_remote()).then(|| load_nested_worker_max_depth(ctx.state_dir)),
+    );
 
     let mut work_cwd = resolve_worker_cwd(spec.cwd.as_deref(), ctx.is_remote())?;
     // setup 옵션 검증도 작업·워크트리 생성 전에 기존 worktree 파서를 통과시킨다.
@@ -1225,15 +1229,7 @@ fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         .or_else(|| ctx.resolve_caller_pane(std::env::var("KRILL_SESSION_ID").ok().as_deref()))
         .or_else(|| ctx.resolve_caller_pane(std::env::var("MK_PANE_ID").ok().as_deref()));
     let inferred_depth = store.inferred_child_depth(current_pane);
-    let depth = explicit_depth
-        .or(spec.depth)
-        .or_else(|| match (env_depth, inferred_depth) {
-            (Some(e), Some(i)) => Some(e.max(i)),
-            (Some(e), None) => Some(e),
-            (None, Some(i)) => Some(i),
-            (None, None) => None,
-        })
-        .unwrap_or(ROOT_DISPATCH_DEPTH);
+    let depth = resolve_worker_depth(explicit_depth.or(spec.depth), env_depth, inferred_depth);
     let run_id = resolve_or_create_worker_run(ctx, &mut store, spec.run_id, &prompt, &worker_name)?;
     store.validate_worker_start_with_depth(
         &run_id,
@@ -1293,7 +1289,9 @@ fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
             cwd: Some(cwd_str),
             prompt: Some(prompt.clone()),
             depth: Some(depth),
-            max_depth: Some(max_depth),
+            // Omitted unless the user overrode the limit, so N-1/remote daemons with a lower
+            // `MAX_WORKER_DEPTH` accept the start and apply their own default.
+            max_depth: wire_max_depth,
             model: spec.model.clone(),
             effort: spec.effort.clone(),
             retry_of: spec.retry_of.clone(),
@@ -5184,6 +5182,38 @@ mod delivery_and_launch_cli_tests {
     }
 }
 
+/// Depth of the worker about to start. `env` (`KRILL_ORCH_DEPTH`, set by krilld to the parent
+/// dispatch depth + 1) and `inferred` (parent dispatch depth + 1) both already name the child's
+/// depth. With neither, the caller is a root coordinator and the worker is the first generation
+/// ([`FIRST_WORKER_DEPTH`] = 1), so `max_depth = N` allows exactly `N` generations.
+fn resolve_worker_depth(explicit: Option<u32>, env: Option<u32>, inferred: Option<u32>) -> u32 {
+    explicit
+        .or_else(|| match (env, inferred) {
+            (Some(e), Some(i)) => Some(e.max(i)),
+            (Some(e), None) => Some(e),
+            (None, i) => i,
+        })
+        .unwrap_or(FIRST_WORKER_DEPTH)
+}
+
+/// Returns `(effective, wire)`: `effective` is the limit validated locally, `wire` is what goes
+/// into [`WorkerStartSpec::max_depth`]. An explicit `--max-depth`/spec value is always sent.
+/// Inherited env or settings values are sent only when they differ from the daemon default, so
+/// the common case sends `None` and N-1 or remote daemons (whose maximum may be lower) accept the
+/// start and apply their own default.
+fn resolve_worker_max_depth(
+    explicit: Option<u32>,
+    env: Option<u32>,
+    settings: Option<u32>,
+) -> (u32, Option<u32>) {
+    if let Some(v) = explicit {
+        return (v, Some(v));
+    }
+    let effective = env.or(settings).unwrap_or(DEFAULT_MAX_WORKER_DEPTH);
+    let wire = (effective != DEFAULT_MAX_WORKER_DEPTH).then_some(effective);
+    (effective, wire)
+}
+
 fn resolve_env_depth_for(
     remote: bool,
     krill_depth: Option<&str>,
@@ -5494,6 +5524,50 @@ mod snapshot_fallback_tests {
 
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
+    }
+
+    #[test]
+    fn root_coordinator_worker_is_generation_1_and_max_depth_is_omitted_by_default() {
+        // Root coordinator (no explicit depth, no KRILL_ORCH_DEPTH, no parent dispatch).
+        assert_eq!(resolve_worker_depth(None, None, None), 1);
+        assert_eq!(resolve_worker_depth(None, None, Some(3)), 3);
+        assert_eq!(resolve_worker_depth(None, Some(2), Some(4)), 4);
+        assert_eq!(resolve_worker_depth(Some(2), Some(4), Some(4)), 2);
+        // With max_depth = N, generations 1..=N fit and generation N + 1 is refused.
+        let max = DEFAULT_MAX_WORKER_DEPTH;
+        let mut depth = resolve_worker_depth(None, None, None);
+        let mut generations = 0;
+        while krill_proto::orchestration::check_nested_worker_depth(depth, max).is_ok() {
+            generations += 1;
+            depth = resolve_worker_depth(None, None, Some(depth + 1));
+        }
+        assert_eq!(generations, max);
+
+        // N-1 daemon compatibility: no override sends `None` (daemon default applies).
+        assert_eq!(
+            resolve_worker_max_depth(None, None, None),
+            (DEFAULT_MAX_WORKER_DEPTH, None)
+        );
+        assert_eq!(
+            resolve_worker_max_depth(None, None, Some(DEFAULT_MAX_WORKER_DEPTH)),
+            (DEFAULT_MAX_WORKER_DEPTH, None)
+        );
+        assert_eq!(
+            resolve_worker_max_depth(None, Some(DEFAULT_MAX_WORKER_DEPTH), None),
+            (DEFAULT_MAX_WORKER_DEPTH, None)
+        );
+        // Explicit `--max-depth`/spec values are always sent, even when equal to the default.
+        assert_eq!(resolve_worker_max_depth(Some(4), None, None), (4, Some(4)));
+        assert_eq!(
+            resolve_worker_max_depth(Some(2), Some(3), Some(1)),
+            (2, Some(2))
+        );
+        // A non-default env (`KRILL_ORCH_MAX_DEPTH`) or settings value is honored and sent.
+        assert_eq!(
+            resolve_worker_max_depth(None, Some(2), Some(3)),
+            (2, Some(2))
+        );
+        assert_eq!(resolve_worker_max_depth(None, None, Some(3)), (3, Some(3)));
     }
 
     #[test]

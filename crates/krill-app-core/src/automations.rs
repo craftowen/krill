@@ -955,6 +955,17 @@ impl View {
         let workspace_mode = modal.workspace_mode;
         let enabled = modal.enabled;
         let editing_id = modal.editing_id.clone();
+        let existing_schedule = editing_id
+            .as_deref()
+            .and_then(|old_id| self.schedules.iter().find(|s| s.id == old_id))
+            .cloned();
+        let (existing_triggers, existing_once, existing_created_at_ms) = existing_schedule
+            .map_or_else(
+                || (Vec::new(), None, None),
+                |s| (s.triggers, s.once, s.created_at_ms),
+            );
+        let allow_event_only = krill_proto::schedule::is_event_only_schedule(&cron)
+            && (!existing_triggers.is_empty() || existing_once.is_some());
 
         let fail = |modal: &mut EditorModal, msg: String, cx: &mut Context<Self>| {
             modal.error = Some(msg.into());
@@ -974,7 +985,7 @@ impl View {
             fail(modal, stext::SCHEDULE_ERR_CWD.get().to_owned(), cx);
             return;
         }
-        if Cron::parse(&cron).is_err() {
+        if !allow_event_only && Cron::parse(&cron).is_err() {
             fail(modal, stext::SCHEDULE_ERR_CRON.get().to_owned(), cx);
             return;
         }
@@ -1006,6 +1017,9 @@ impl View {
             precheck,
             workspace_mode,
             enabled,
+            created_at_ms: existing_created_at_ms,
+            once: existing_once,
+            triggers: existing_triggers,
             ..Schedule::default()
         };
         let Some(dir) = self.state_dir.clone() else {
@@ -4922,7 +4936,7 @@ mod tests {
                 },
                 AutomationEventTrigger::Webhook {
                     hook_id: "deploy_prod".into(),
-                    secret_hash: None,
+                    secret_hash: Some(krill_proto::schedule::hash_webhook_secret("ui-test-secret")),
                     filter: None,
                 },
             ],
@@ -5003,5 +5017,115 @@ mod tests {
                 .is_some(),
             "detail view must render second event trigger badge"
         );
+    }
+
+    #[gpui::test]
+    fn automations_editor_modal_edit_preserves_triggers_once_created_at_and_event_only_cron(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::schedule::{
+            AutomationEventTrigger, EVENT_ONLY_SCHEDULE, ScheduleOnce, hash_webhook_secret,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-automations-edit-preserve-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let triggers = vec![
+            AutomationEventTrigger::Github {
+                event: "pr_merged".into(),
+                repo: Some("craftowen/krill".into()),
+                branch: Some("dev".into()),
+                from: None,
+            },
+            AutomationEventTrigger::Webhook {
+                hook_id: "deploy_prod".into(),
+                secret_hash: Some(hash_webhook_secret("automations-edit-secret")),
+                filter: None,
+            },
+        ];
+        let once = Some(ScheduleOnce {
+            by_ms: Some(1_760_003_600_000),
+        });
+        let created_at_ms = Some(1_760_000_000_000);
+        let original = Schedule {
+            id: "wait-pr".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: cwd.clone(),
+            command: vec!["claude".into(), "-p".into()],
+            prompt: "initial".into(),
+            enabled: true,
+            created_at_ms,
+            once: once.clone(),
+            triggers: triggers.clone(),
+            ..Schedule::default()
+        };
+        Schedules {
+            schedule: vec![original.clone()],
+        }
+        .save(&dir)
+        .unwrap();
+
+        cx.update(gpui_component::init);
+        let (view, visual) =
+            cx.add_window_view(|_, cx| View::new(Some(dir.clone()), Some(dir.clone()), cx));
+        visual.run_until_parked();
+
+        // Editing an event-only + once schedule must succeed and preserve triggers/once/created_at_ms.
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_editor_modal(Some(&original), window, cx);
+                let modal = v.modal.as_ref().unwrap();
+                modal
+                    .prompt
+                    .update(cx, |s, cx| s.set_value("edited prompt", window, cx));
+                v.submit_modal(window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        visual.read_entity(&view, |v, _| {
+            assert!(
+                v.modal.is_none(),
+                "saving edited event-only schedule must succeed, err={:?}",
+                v.modal.as_ref().and_then(|m| m.error.clone())
+            );
+        });
+        let saved = Schedules::load(&dir).unwrap();
+        assert_eq!(saved.schedule.len(), 1);
+        let edited = &saved.schedule[0];
+        assert_eq!(edited.prompt, "edited prompt");
+        assert_eq!(edited.cron, EVENT_ONLY_SCHEDULE);
+        assert_eq!(edited.triggers, triggers);
+        assert_eq!(edited.once, once);
+        assert_eq!(edited.created_at_ms, created_at_ms);
+
+        // Creating a new schedule with `event-only` cron (without triggers/once) is still rejected.
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_editor_modal(None, window, cx);
+                let modal = v.modal.as_ref().unwrap();
+                modal
+                    .id
+                    .update(cx, |s, cx| s.set_value("bad-event-only", window, cx));
+                modal.cron.update(cx, |s, cx| {
+                    s.set_value(EVENT_ONLY_SCHEDULE, window, cx);
+                });
+                modal
+                    .cwd
+                    .update(cx, |s, cx| s.set_value(cwd.clone(), window, cx));
+                v.submit_modal(window, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.read_entity(&view, |v, _| {
+            assert!(v.modal.is_some());
+            assert!(v.modal.as_ref().unwrap().error.is_some());
+        });
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

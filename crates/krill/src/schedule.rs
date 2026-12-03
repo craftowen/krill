@@ -3,7 +3,7 @@
 //! MK-101: atomically edit daemon schedule configuration and inspect launch history.
 
 use std::ffi::OsString;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,12 +14,14 @@ use krill_proto::ipc::{self, ClientRole};
 use krill_proto::schedule::{
     AutomationEventTrigger, AutomationIncomingEvent, EVENT_ONLY_SCHEDULE, FireEventRequest,
     FireEventResponse, Schedule, ScheduleOnce, SchedulePreset, Schedules, WAIT_MAX_DEADLINE_MS,
-    WebhookFilter, WebhookFilterOp, WebhookWhere, WorkspaceMode, build_preset_cron, matches_event,
-    request_run_now, slugify_schedule_id,
+    WebhookFilter, WebhookFilterOp, WebhookSecrets, WebhookWhere, WorkspaceMode, build_preset_cron,
+    hash_webhook_secret, is_valid_hook_id, matches_event, request_run_now, slugify_schedule_id,
 };
 use krill_proto::screen::Msg as _;
 
-const USAGE: &str = "usage: krill schedule|automations create|add [<id>|--id <id>] [--name <name>] [--cron|--schedule <expr> | --trigger <hourly|daily|weekdays|weekly|cron|rrule> [--time HH:MM] [--day 0..6]] [--once] [--by <unix-ms|iso8601|+duration>] [--on-event <kind:spec>] [--clear-events] [--clear-once] [--cwd|--workdir|--repo|--workspace <path>] [--agent|--provider <profile> | -- <executable> [args...]] [--prompt <text>] [--extra-agent-args <args>|--clear-extra-agent-args] [--precheck <cmd>|--clear-precheck] [--precheck-timeout <seconds>] [--workspace-mode <reuse|isolate>] [--base-branch <branch>|--clear-base-branch] [--reuse-session|--fresh-session] [--missed-run-grace-minutes <minutes>] [--enabled|--disabled] [--json]; edit <id>|--id <id> accepts the same flags; fire-event <kind> [--repo <owner/repo>] [--branch <branch>] [--hook-id <id>] [--from <actor>] [--channel <ch>] [--subject <text>] [--text <text>] [--key <id>] [--payload <json>] [--signature <sig>] [--token <bearer>] [--json]; show|enable|disable|run|remove|rm <id> [--json]; list|ls [--json]; runs [--id <id>] [--json]. Schedules use UTC.";
+const MAX_SECRET_INPUT_BYTES: u64 = 4096;
+
+const USAGE: &str = "usage: krill schedule|automations create|add [<id>|--id <id>] [--name <name>] [--cron|--schedule <expr> | --trigger <hourly|daily|weekdays|weekly|cron|rrule> [--time HH:MM] [--day 0..6]] [--once] [--by <unix-ms|iso8601|+duration>] [--on-event <kind:spec>] [--webhook-secret-env <var>|--webhook-secret-stdin] [--clear-events] [--clear-once] [--cwd|--workdir|--repo|--workspace <path>] [--agent|--provider <profile> | -- <executable> [args...]] [--prompt <text>] [--extra-agent-args <args>|--clear-extra-agent-args] [--precheck <cmd>|--clear-precheck] [--precheck-timeout <seconds>] [--workspace-mode <reuse|isolate>] [--base-branch <branch>|--clear-base-branch] [--reuse-session|--fresh-session] [--missed-run-grace-minutes <minutes>] [--enabled|--disabled] [--json]; edit <id>|--id <id> accepts the same flags; set-webhook-secret <hook-id> --env <var>|--stdin [--json]; fire-event <kind> [--repo <owner/repo>] [--branch <branch>] [--hook-id <id>] [--from <actor>] [--channel <ch>] [--subject <text>] [--text <text>] [--key <id>] [--payload <json>] [--signature-env <var>] [--token-env <var>|--token-stdin] [--json]; show|enable|disable|run|remove|rm <id> [--json]; list|ls [--json]; runs [--id <id>] [--json]. Schedules use UTC.";
 
 pub fn run(raw: &[OsString]) -> ExitCode {
     match execute(raw) {
@@ -62,10 +64,28 @@ fn is_schedule_subcommand(arg: &str) -> bool {
             | "disable"
             | "run"
             | "fire-event"
+            | "set-webhook-secret"
     )
 }
 
 fn execute_in(dir: &std::path::Path, args: &[&str], connect_daemon: bool) -> io::Result<()> {
+    let mut stdin = io::stdin().lock();
+    execute_in_with_io(
+        dir,
+        args,
+        connect_daemon,
+        &|name| std::env::var(name).ok(),
+        &mut stdin,
+    )
+}
+
+fn execute_in_with_io(
+    dir: &std::path::Path,
+    args: &[&str],
+    connect_daemon: bool,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    stdin: &mut dyn io::Read,
+) -> io::Result<()> {
     // `--` 뒤 `<executable> [args...]`의 `--help`는 검색어가 아니라 해당 명령의 도움말 요청이 아니라
     // 스케줄 실행 대상의 인자이므로 도움말로 삼키지 않는다. `"help"`는 첫 인자일 때만, `-h`/`--help`는
     // 첫 인자이거나 유효한 서브커맨드의 두 번째 인자일 때만 도움말로 본다(예: `show help`는 ID `help`).
@@ -145,7 +165,7 @@ fn execute_in(dir: &std::path::Path, args: &[&str], connect_daemon: bool) -> io:
             let _guard = Schedules::exclusive_edit(dir)?;
             let mut schedules = Schedules::load(dir)?;
             let (id, flags) = extract_id(rest)?;
-            let (mut entry, json) = add(id.unwrap_or("automation"), &flags)?;
+            let (mut entry, parsed) = add(id.unwrap_or("automation"), &flags, env_lookup, stdin)?;
             if id.is_none() {
                 let name = entry
                     .name
@@ -167,6 +187,11 @@ fn execute_in(dir: &std::path::Path, args: &[&str], connect_daemon: bool) -> io:
                     "schedule ID already exists; remove it before replacing",
                 ));
             }
+            if let Some((hook_id, secret)) = parsed.webhook_secret {
+                let mut secrets = WebhookSecrets::load(dir)?;
+                secrets.insert(hook_id, secret);
+                secrets.save(dir)?;
+            }
             schedules.schedule.push(entry.clone());
             schedules.save(dir)?;
             if connect_daemon {
@@ -178,7 +203,7 @@ fn execute_in(dir: &std::path::Path, args: &[&str], connect_daemon: bool) -> io:
                 )
                 .map_err(|e| error(format!("schedule saved, daemon startup failed: {e}")))?;
             }
-            if json {
+            if parsed.json {
                 println!("{}", serde_json::to_string_pretty(&entry).map_err(error)?);
             } else {
                 println!("saved {id} (UTC)");
@@ -192,14 +217,22 @@ fn execute_in(dir: &std::path::Path, args: &[&str], connect_daemon: bool) -> io:
             let Some(target) = schedules.schedule.iter_mut().find(|s| s.id == id) else {
                 return Err(error("unknown schedule ID"));
             };
-            let json = apply_edit(target, &flags)?;
+            let parsed = apply_edit(target, &flags, env_lookup, stdin)?;
             let updated = target.clone();
+            if let Some((hook_id, secret)) = parsed.webhook_secret {
+                let mut secrets = WebhookSecrets::load(dir)?;
+                secrets.insert(hook_id, secret);
+                secrets.save(dir)?;
+            }
             schedules.save(dir)?;
-            if json {
+            if parsed.json {
                 println!("{}", serde_json::to_string_pretty(&updated).map_err(error)?);
             } else {
                 println!("updated {id} (UTC)");
             }
+        }
+        ["set-webhook-secret", rest @ ..] => {
+            set_webhook_secret(dir, rest, env_lookup, stdin)?;
         }
         ["run", id] | ["run", id, "--json"] | ["run", "--json", id] if *id != "--json" => {
             let json = args.contains(&"--json");
@@ -230,7 +263,7 @@ fn execute_in(dir: &std::path::Path, args: &[&str], connect_daemon: bool) -> io:
             }
         }
         ["fire-event", rest @ ..] => {
-            let (req, json) = parse_fire_event_args(rest)?;
+            let (req, json) = parse_fire_event_args(rest, env_lookup, stdin)?;
             let resp = if connect_daemon {
                 send_fire_event_ipc(&req)?
             } else {
@@ -344,6 +377,7 @@ fn extract_id<'a>(args: &[&'a str]) -> io::Result<(Option<&'a str>, Vec<&'a str>
                     | "--missed-run-grace-minutes"
                     | "--by"
                     | "--on-event"
+                    | "--webhook-secret-env"
             ) {
                 flags.push(args.next().ok_or_else(|| usage_error(USAGE))?);
             }
@@ -352,7 +386,155 @@ fn extract_id<'a>(args: &[&'a str]) -> io::Result<(Option<&'a str>, Vec<&'a str>
     Ok((id, flags))
 }
 
-fn add(id: &str, args: &[&str]) -> io::Result<(Schedule, bool)> {
+struct ParsedEntryFlags {
+    json: bool,
+    webhook_secret: Option<(String, String)>,
+}
+
+fn read_secret_from_env(
+    var_name: &str,
+    flag: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> io::Result<String> {
+    if var_name.trim().is_empty() {
+        return Err(usage_error(format!(
+            "{flag} requires an environment variable name"
+        )));
+    }
+    let raw = env_lookup(var_name)
+        .ok_or_else(|| usage_error(format!("environment variable '{var_name}' is not set")))?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return Err(usage_error(format!(
+            "environment variable '{var_name}' is empty"
+        )));
+    }
+    if u64::try_from(trimmed.len()).unwrap_or(u64::MAX) > MAX_SECRET_INPUT_BYTES {
+        return Err(usage_error(format!(
+            "secret from '{var_name}' exceeds maximum length"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn read_secret_from_stdin(stdin: &mut dyn io::Read, flag: &str) -> io::Result<String> {
+    let mut raw = String::new();
+    stdin
+        .take(MAX_SECRET_INPUT_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_SECRET_INPUT_BYTES {
+        return Err(usage_error(format!("{flag} input exceeds maximum length")));
+    }
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return Err(usage_error(format!(
+            "{flag} received empty secret on stdin"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn set_webhook_secret(
+    dir: &std::path::Path,
+    args: &[&str],
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    stdin: &mut dyn io::Read,
+) -> io::Result<()> {
+    let mut it = args.iter().copied();
+    let hook_id = it.next().filter(|s| !s.starts_with('-')).ok_or_else(|| {
+        usage_error("set-webhook-secret requires <hook-id> --env <VAR> | --stdin")
+    })?;
+    if !is_valid_hook_id(hook_id) {
+        return Err(usage_error("invalid webhook hook_id"));
+    }
+    let mut env_var: Option<&str> = None;
+    let mut from_stdin = false;
+    let mut json = false;
+    while let Some(arg) = it.next() {
+        match arg {
+            "--json" => json = true,
+            "--stdin" | "--webhook-secret-stdin" => from_stdin = true,
+            "--env" | "--webhook-secret-env" => {
+                let var = it
+                    .next()
+                    .ok_or_else(|| usage_error(format!("{arg} requires a variable name")))?;
+                if env_var.is_some() {
+                    return Err(usage_error("webhook secret source supplied more than once"));
+                }
+                env_var = Some(var);
+            }
+            _ => {
+                return Err(usage_error(format!(
+                    "unknown set-webhook-secret option '{arg}'"
+                )));
+            }
+        }
+    }
+    let secret = match (env_var, from_stdin) {
+        (Some(var), false) => read_secret_from_env(var, "--env", env_lookup)?,
+        (None, true) => read_secret_from_stdin(stdin, "--stdin")?,
+        (Some(_), true) => {
+            return Err(usage_error("--env and --stdin are mutually exclusive"));
+        }
+        (None, false) => {
+            return Err(usage_error(
+                "set-webhook-secret requires --env <VAR> or --stdin",
+            ));
+        }
+    };
+    let secret_hash = hash_webhook_secret(&secret);
+    let _guard = Schedules::exclusive_edit(dir)?;
+    let mut schedules = Schedules::load(dir)?;
+    let mut updated_ids = Vec::new();
+    for entry in &mut schedules.schedule {
+        let mut changed = false;
+        for trigger in &mut entry.triggers {
+            if let AutomationEventTrigger::Webhook {
+                hook_id: trigger_hook_id,
+                secret_hash: slot,
+                ..
+            } = trigger
+                && trigger_hook_id == hook_id
+            {
+                *slot = Some(secret_hash.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            updated_ids.push(entry.id.clone());
+        }
+    }
+    let mut secrets = WebhookSecrets::load(dir)?;
+    secrets.insert(hook_id.to_owned(), secret);
+    secrets.save(dir)?;
+    if !updated_ids.is_empty() {
+        schedules.save(dir)?;
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "hook_id": hook_id,
+                "secret_hash": secret_hash,
+                "updated_schedules": updated_ids,
+            }))
+            .map_err(error)?
+        );
+    } else {
+        println!(
+            "saved webhook secret for {hook_id} (updated {} schedule(s))",
+            updated_ids.len()
+        );
+    }
+    Ok(())
+}
+
+fn add(
+    id: &str,
+    args: &[&str],
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    stdin: &mut dyn io::Read,
+) -> io::Result<(Schedule, ParsedEntryFlags)> {
     let mut entry = Schedule {
         id: id.into(),
         cwd: std::env::current_dir()?
@@ -361,21 +543,31 @@ fn add(id: &str, args: &[&str]) -> io::Result<(Schedule, bool)> {
             .map_err(|_| error("cwd must be UTF-8"))?,
         ..Default::default()
     };
-    let json = parse_entry_flags(&mut entry, args)?;
+    let parsed = parse_entry_flags(&mut entry, args, env_lookup, stdin)?;
     entry.validate().map_err(usage_error)?;
-    Ok((entry, json))
+    Ok((entry, parsed))
 }
 
-fn apply_edit(entry: &mut Schedule, args: &[&str]) -> io::Result<bool> {
+fn apply_edit(
+    entry: &mut Schedule,
+    args: &[&str],
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    stdin: &mut dyn io::Read,
+) -> io::Result<ParsedEntryFlags> {
     if args.is_empty() || args.iter().all(|a| *a == "--json") {
         return Err(usage_error(USAGE));
     }
-    let json = parse_entry_flags(entry, args)?;
+    let parsed = parse_entry_flags(entry, args, env_lookup, stdin)?;
     entry.validate().map_err(usage_error)?;
-    Ok(json)
+    Ok(parsed)
 }
 
-fn parse_entry_flags(entry: &mut Schedule, args: &[&str]) -> io::Result<bool> {
+fn parse_entry_flags(
+    entry: &mut Schedule,
+    args: &[&str],
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    stdin: &mut dyn io::Read,
+) -> io::Result<ParsedEntryFlags> {
     let mut json = false;
     let mut trigger = None;
     let mut time = None;
@@ -384,6 +576,7 @@ fn parse_entry_flags(entry: &mut Schedule, args: &[&str]) -> io::Result<bool> {
     let mut saw_once = false;
     let mut by_raw: Option<&str> = None;
     let mut saw_on_event = false;
+    let mut webhook_secret_raw: Option<String> = None;
     let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
         match arg {
@@ -409,6 +602,14 @@ fn parse_entry_flags(entry: &mut Schedule, args: &[&str]) -> io::Result<bool> {
                 by_raw = None;
             }
             "--once" => saw_once = true,
+            "--webhook-secret-stdin" => {
+                if webhook_secret_raw.is_some() {
+                    return Err(usage_error(
+                        "--webhook-secret-env and --webhook-secret-stdin are mutually exclusive",
+                    ));
+                }
+                webhook_secret_raw = Some(read_secret_from_stdin(stdin, "--webhook-secret-stdin")?);
+            }
             flag @ ("--name"
             | "--cron"
             | "--schedule"
@@ -429,7 +630,8 @@ fn parse_entry_flags(entry: &mut Schedule, args: &[&str]) -> io::Result<bool> {
             | "--base-branch"
             | "--missed-run-grace-minutes"
             | "--by"
-            | "--on-event") => {
+            | "--on-event"
+            | "--webhook-secret-env") => {
                 let value = args.next().ok_or_else(|| usage_error(USAGE))?;
                 let optional = || (!value.trim().is_empty()).then(|| value.to_owned());
                 match flag {
@@ -481,12 +683,47 @@ fn parse_entry_flags(entry: &mut Schedule, args: &[&str]) -> io::Result<bool> {
                         entry.triggers.push(parsed);
                         saw_on_event = true;
                     }
+                    "--webhook-secret-env" => {
+                        if webhook_secret_raw.is_some() {
+                            return Err(usage_error(
+                                "--webhook-secret-env and --webhook-secret-stdin are mutually exclusive",
+                            ));
+                        }
+                        webhook_secret_raw = Some(read_secret_from_env(
+                            value,
+                            "--webhook-secret-env",
+                            env_lookup,
+                        )?);
+                    }
                     _ => return Err(usage_error(USAGE)),
                 }
             }
             _ => return Err(usage_error(USAGE)),
         }
     }
+    let webhook_secret = if let Some(secret) = webhook_secret_raw {
+        let hash = hash_webhook_secret(&secret);
+        let mut bound_hook_id = None;
+        for trig in &mut entry.triggers {
+            if let AutomationEventTrigger::Webhook {
+                hook_id,
+                secret_hash,
+                ..
+            } = trig
+            {
+                *secret_hash = Some(hash.clone());
+                bound_hook_id = Some(hook_id.clone());
+            }
+        }
+        let hook_id = bound_hook_id.ok_or_else(|| {
+            usage_error(
+                "--webhook-secret-env/--webhook-secret-stdin requires a webhook trigger (--on-event webhook:<id>)",
+            )
+        })?;
+        Some((hook_id, secret))
+    } else {
+        None
+    };
     let explicit_schedule = trigger.is_some() || expression.is_some();
     if let Some(trigger) = trigger {
         let preset = match trigger {
@@ -560,7 +797,10 @@ fn parse_entry_flags(entry: &mut Schedule, args: &[&str]) -> io::Result<bool> {
     } else if saw_on_event && !explicit_schedule && entry.cron.is_empty() {
         entry.cron = EVENT_ONLY_SCHEDULE.into();
     }
-    Ok(json)
+    Ok(ParsedEntryFlags {
+        json,
+        webhook_secret,
+    })
 }
 
 fn current_time_ms() -> io::Result<u64> {
@@ -925,7 +1165,11 @@ pub(crate) fn parse_event_trigger_spec(raw: &str) -> io::Result<AutomationEventT
     }
 }
 
-fn parse_fire_event_args(args: &[&str]) -> io::Result<(FireEventRequest, bool)> {
+fn parse_fire_event_args(
+    args: &[&str],
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    stdin: &mut dyn io::Read,
+) -> io::Result<(FireEventRequest, bool)> {
     let mut it = args.iter().copied();
     let kind_arg = it.next().filter(|s| !s.starts_with('-')).ok_or_else(|| {
         usage_error("fire-event requires <kind>, e.g. github:pr_merged or webhook:<id>")
@@ -947,9 +1191,18 @@ fn parse_fire_event_args(args: &[&str]) -> io::Result<(FireEventRequest, bool)> 
     while let Some(arg) = it.next() {
         match arg {
             "--json" => json = true,
+            "--token-stdin" => {
+                if bearer_token.is_some() {
+                    return Err(usage_error(
+                        "bearer token supplied more than once (use one of --token-env, --token-stdin, or --token)",
+                    ));
+                }
+                bearer_token = Some(read_secret_from_stdin(stdin, "--token-stdin")?);
+            }
             flag @ ("--repo" | "--branch" | "--hook-id" | "--from" | "--actor" | "--channel"
             | "--subject" | "--text" | "--key" | "--event" | "--payload"
-            | "--signature" | "--token" | "--bearer") => {
+            | "--signature" | "--signature-env" | "--token" | "--bearer"
+            | "--token-env") => {
                 let val = it
                     .next()
                     .ok_or_else(|| usage_error(format!("{flag} requires a value")))?;
@@ -968,8 +1221,38 @@ fn parse_fire_event_args(args: &[&str]) -> io::Result<(FireEventRequest, bool)> 
                             .map_err(|e| usage_error(format!("invalid JSON for --payload: {e}")))?;
                         payload_json = Some(val.to_owned());
                     }
-                    "--signature" => signature = Some(val.to_owned()),
-                    "--token" | "--bearer" => bearer_token = Some(val.to_owned()),
+                    "--signature" => {
+                        if signature.is_some() {
+                            return Err(usage_error(
+                                "signature supplied more than once (use --signature-env or --signature)",
+                            ));
+                        }
+                        signature = Some(val.to_owned());
+                    }
+                    "--signature-env" => {
+                        if signature.is_some() {
+                            return Err(usage_error(
+                                "signature supplied more than once (use --signature-env or --signature)",
+                            ));
+                        }
+                        signature = Some(read_secret_from_env(val, "--signature-env", env_lookup)?);
+                    }
+                    "--token" | "--bearer" => {
+                        if bearer_token.is_some() {
+                            return Err(usage_error(
+                                "bearer token supplied more than once (use one of --token-env, --token-stdin, or --token)",
+                            ));
+                        }
+                        bearer_token = Some(val.to_owned());
+                    }
+                    "--token-env" => {
+                        if bearer_token.is_some() {
+                            return Err(usage_error(
+                                "bearer token supplied more than once (use one of --token-env, --token-stdin, or --token)",
+                            ));
+                        }
+                        bearer_token = Some(read_secret_from_env(val, "--token-env", env_lookup)?);
+                    }
                     _ => return Err(usage_error(USAGE)),
                 }
             }
@@ -1453,14 +1736,33 @@ mod tests {
             }]
         );
 
-        // 3. Create event-only automation with webhook + slack triggers.
-        execute_in(
+        // 3. Secretless webhook schedule is rejected; supplying --webhook-secret-env saves hash + secret.
+        assert!(
+            execute_in(
+                &dir,
+                &[
+                    "add",
+                    "ops-hook-unauth",
+                    "--on-event",
+                    "webhook:deploy-prod,contains=release",
+                    "--agent",
+                    "codex",
+                ],
+                false,
+            )
+            .is_err(),
+            "webhook trigger without secret must be rejected"
+        );
+        let mut empty_stdin = io::Cursor::new(Vec::<u8>::new());
+        execute_in_with_io(
             &dir,
             &[
                 "add",
                 "ops-hook",
                 "--on-event",
                 "webhook:deploy-prod,contains=release",
+                "--webhook-secret-env",
+                "OPS_HOOK_SECRET",
                 "--on-event",
                 "slack:#ops,from=owen",
                 "--agent",
@@ -1469,8 +1771,12 @@ mod tests {
                 "check deploy",
             ],
             false,
+            &|var| (var == "OPS_HOOK_SECRET").then(|| "ops-secret-123".to_owned()),
+            &mut empty_stdin,
         )
         .unwrap();
+        let saved_secrets = WebhookSecrets::load(&dir).unwrap();
+        assert_eq!(saved_secrets.get("deploy-prod"), Some("ops-secret-123"));
 
         // 4. fire-event subcommand matches both github and webhook triggers cleanly.
         execute_in(
@@ -1552,6 +1858,179 @@ mod tests {
                     "claude",
                 ],
                 false,
+            )
+            .is_err()
+        );
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn webhook_secret_cli_write_paths_and_fire_event_env_stdin_flags() {
+        let dir =
+            std::env::temp_dir().join(format!("krill-sched-wh-secrets-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. create --webhook-secret-stdin persists secret_hash in schedules.toml and plaintext secret in 0600 store.
+        let mut create_stdin = io::Cursor::new(b"stdin-hook-secret-1\n".to_vec());
+        execute_in_with_io(
+            &dir,
+            &[
+                "create",
+                "wh-stdin",
+                "--on-event",
+                "webhook:deploy_hook",
+                "--webhook-secret-stdin",
+                "--agent",
+                "claude",
+                "--prompt",
+                "handle webhook",
+            ],
+            false,
+            &|_| None,
+            &mut create_stdin,
+        )
+        .unwrap();
+        let loaded = Schedules::load(&dir).unwrap();
+        assert_eq!(
+            loaded.schedule[0].triggers,
+            vec![AutomationEventTrigger::Webhook {
+                hook_id: "deploy_hook".into(),
+                secret_hash: Some(hash_webhook_secret("stdin-hook-secret-1")),
+                filter: None,
+            }]
+        );
+        assert_eq!(
+            WebhookSecrets::load(&dir).unwrap().get("deploy_hook"),
+            Some("stdin-hook-secret-1")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(dir.join(krill_proto::schedule::WEBHOOK_SECRETS_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 2. edit --webhook-secret-env rotates both secret_hash and stored secret.
+        let mut empty = io::Cursor::new(Vec::<u8>::new());
+        execute_in_with_io(
+            &dir,
+            &["edit", "wh-stdin", "--webhook-secret-env", "ROTATED_SECRET"],
+            false,
+            &|var| (var == "ROTATED_SECRET").then(|| "env-rotated-secret-2".to_owned()),
+            &mut empty,
+        )
+        .unwrap();
+        let rotated = Schedules::load(&dir).unwrap();
+        assert_eq!(
+            rotated.schedule[0].triggers,
+            vec![AutomationEventTrigger::Webhook {
+                hook_id: "deploy_hook".into(),
+                secret_hash: Some(hash_webhook_secret("env-rotated-secret-2")),
+                filter: None,
+            }]
+        );
+        assert_eq!(
+            WebhookSecrets::load(&dir).unwrap().get("deploy_hook"),
+            Some("env-rotated-secret-2")
+        );
+
+        // 3. set-webhook-secret subcommand updates matching triggers via --env and --stdin.
+        execute_in_with_io(
+            &dir,
+            &[
+                "set-webhook-secret",
+                "deploy_hook",
+                "--env",
+                "SUBCMD_SECRET",
+                "--json",
+            ],
+            false,
+            &|var| (var == "SUBCMD_SECRET").then(|| "subcmd-secret-3".to_owned()),
+            &mut empty,
+        )
+        .unwrap();
+        assert_eq!(
+            WebhookSecrets::load(&dir).unwrap().get("deploy_hook"),
+            Some("subcmd-secret-3")
+        );
+        assert_eq!(
+            Schedules::load(&dir).unwrap().schedule[0].triggers,
+            vec![AutomationEventTrigger::Webhook {
+                hook_id: "deploy_hook".into(),
+                secret_hash: Some(hash_webhook_secret("subcmd-secret-3")),
+                filter: None,
+            }]
+        );
+
+        let mut rotate_stdin = io::Cursor::new(b"subcmd-stdin-4\r\n".to_vec());
+        execute_in_with_io(
+            &dir,
+            &["set-webhook-secret", "deploy_hook", "--stdin"],
+            false,
+            &|_| None,
+            &mut rotate_stdin,
+        )
+        .unwrap();
+        assert_eq!(
+            WebhookSecrets::load(&dir).unwrap().get("deploy_hook"),
+            Some("subcmd-stdin-4")
+        );
+
+        // 4. fire-event reads credentials from --token-env, --token-stdin, and --signature-env.
+        let (req_env, json) = parse_fire_event_args(
+            &[
+                "webhook:deploy_hook",
+                "--token-env",
+                "HOOK_TOKEN",
+                "--signature-env",
+                "HOOK_SIG",
+                "--json",
+            ],
+            &|var| match var {
+                "HOOK_TOKEN" => Some("secret-bearer-from-env".to_owned()),
+                "HOOK_SIG" => Some("sha256=deadbeef".to_owned()),
+                _ => None,
+            },
+            &mut empty,
+        )
+        .unwrap();
+        assert!(json);
+        assert_eq!(
+            req_env.bearer_token.as_deref(),
+            Some("secret-bearer-from-env")
+        );
+        assert_eq!(req_env.signature.as_deref(), Some("sha256=deadbeef"));
+
+        let mut tok_stdin = io::Cursor::new(b"secret-bearer-from-stdin\n".to_vec());
+        let (req_stdin, _) = parse_fire_event_args(
+            &["webhook:deploy_hook", "--token-stdin"],
+            &|_| None,
+            &mut tok_stdin,
+        )
+        .unwrap();
+        assert_eq!(
+            req_stdin.bearer_token.as_deref(),
+            Some("secret-bearer-from-stdin")
+        );
+
+        // Conflicting token sources are rejected.
+        let mut dup_stdin = io::Cursor::new(b"dup\n".to_vec());
+        assert!(
+            parse_fire_event_args(
+                &[
+                    "webhook:deploy_hook",
+                    "--token-env",
+                    "HOOK_TOKEN",
+                    "--token-stdin",
+                ],
+                &|var| (var == "HOOK_TOKEN").then(|| "tok".to_owned()),
+                &mut dup_stdin,
             )
             .is_err()
         );

@@ -13,13 +13,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use krill_proto::control::RemoveWorktree;
-use krill_proto::orchestration::WorktreeStore;
+use krill_proto::orchestration::{OrchestrationStore, WorktreeStore};
 use krill_proto::os::ffi::{OsStrExt, OsStringExt};
 use krill_proto::workspace_cleanup::{
-    CleanupAction, CleanupKeepWhen, CleanupOutcome, WORKSPACE_CLEANUP_REPORT_ROW_LIMIT,
-    WORKSPACE_CLEANUP_ROW_IGNORED_FILE_LIMIT, WorkspaceCleanupCounts, WorkspaceCleanupPolicy,
-    WorkspaceCleanupReport, WorkspaceCleanupRow, WorkspaceCleanupVerdict, WorktreePolicyFacts,
-    evaluate_worktree_policy,
+    CleanupAction, CleanupKeepWhen, CleanupOutcome, CleanupRuleReason, OrchestrationWorktreeUse,
+    WORKSPACE_CLEANUP_REPORT_ROW_LIMIT, WORKSPACE_CLEANUP_ROW_IGNORED_FILE_LIMIT,
+    WorkspaceCleanupCounts, WorkspaceCleanupPolicy, WorkspaceCleanupReport, WorkspaceCleanupRow,
+    WorkspaceCleanupVerdict, WorktreePolicyFacts, evaluate_worktree_policy,
 };
 use krill_proto::worktree_space::{CleanupPrState, SECS_PER_DAY};
 
@@ -44,7 +44,12 @@ pub struct CleanupContext {
     pub session_state_unknown: bool,
     pub pinned_worktrees: BTreeSet<PathBuf>,
     pub finished_automation_worktrees: BTreeSet<PathBuf>,
+    /// Extra worktrees known to hold released dispatches. Dispatches persisted under
+    /// `state_dir` are always consulted too. Either way only Krill child worktrees (recorded
+    /// lineage, never the main worktree) can match the `orchestration_workers` rule.
     pub released_orchestration_worktrees: BTreeSet<PathBuf>,
+    /// Extra worktrees still used by non-released dispatches; never matched as released workers.
+    pub active_orchestration_worktrees: BTreeSet<PathBuf>,
     pub now_unix_secs: u64,
     pub project_off: bool,
     pub state_dir: Option<PathBuf>,
@@ -59,6 +64,7 @@ impl Default for CleanupContext {
             pinned_worktrees: BTreeSet::new(),
             finished_automation_worktrees: BTreeSet::new(),
             released_orchestration_worktrees: BTreeSet::new(),
+            active_orchestration_worktrees: BTreeSet::new(),
             now_unix_secs: now_unix_secs(),
             project_off: false,
             state_dir: None,
@@ -107,7 +113,7 @@ pub fn evaluate_repo(
     let canonical_live_cwds = canonicalize_paths(&ctx.live_session_cwds);
     let canonical_pinned = canonicalize_set(&ctx.pinned_worktrees);
     let canonical_automations = canonicalize_set(&ctx.finished_automation_worktrees);
-    let canonical_workers = canonicalize_set(&ctx.released_orchestration_worktrees);
+    let worker_use = orchestration_worktree_use(ctx);
 
     let policy = ctx.policy.normalize();
     let mut verdicts = Vec::with_capacity(entries.len());
@@ -130,7 +136,7 @@ pub fn evaluate_repo(
             &canonical_live_cwds,
             &canonical_pinned,
             &canonical_automations,
-            &canonical_workers,
+            &worker_use,
             ctx,
         );
         verdicts.push(evaluate_worktree_policy(&facts, &policy, ctx.project_off));
@@ -139,15 +145,38 @@ pub fn evaluate_repo(
     Ok(verdicts)
 }
 
+/// Collects which worktrees orchestration dispatches use: persisted dispatches under
+/// `ctx.state_dir` plus the caller-supplied released/active sets.
+fn orchestration_worktree_use(ctx: &CleanupContext) -> OrchestrationWorktreeUse {
+    let mut usage =
+        ctx.state_dir
+            .as_deref()
+            .map_or_else(OrchestrationWorktreeUse::default, |dir| {
+                OrchestrationWorktreeUse::from_dispatches(
+                    &OrchestrationStore::load(dir).unwrap_or_default().dispatches,
+                )
+            });
+    for path in &ctx.released_orchestration_worktrees {
+        usage.add_released(path);
+    }
+    for path in &ctx.active_orchestration_worktrees {
+        usage.add_in_use(path);
+    }
+    usage
+}
+
 /// Evaluates and optionally executes policy-driven cleanup for `repo`.
 ///
 /// When `dry_run` is `true`, no worktree is removed or archived. When `dry_run` is `false`,
-/// each destructive candidate is re-checked live immediately before removal/archiving.
+/// each destructive candidate is re-checked live immediately before removal/archiving:
+/// `live_session_cwds` is queried again right before each action (`None` means the session
+/// state cannot be determined, so the worktree is kept).
 pub fn run_repo_cleanup(
     q: &GitQueue,
     repo: &Path,
     ctx: &CleanupContext,
     dry_run: bool,
+    live_session_cwds: &mut dyn FnMut() -> Option<Vec<PathBuf>>,
 ) -> Result<WorkspaceCleanupReport, String> {
     let policy = ctx.policy.normalize();
     let verdicts = evaluate_repo(q, repo, ctx)?;
@@ -182,7 +211,6 @@ pub fn run_repo_cleanup(
     }
 
     let config = super::compat::read_config_with_state(repo, ctx.state_dir.as_deref())?;
-    let canonical_live_cwds = canonicalize_paths(&ctx.live_session_cwds);
 
     for verdict in verdicts
         .into_iter()
@@ -207,7 +235,7 @@ pub fn run_repo_cleanup(
                     q,
                     &verdict,
                     &config.worktree.symlinks,
-                    &canonical_live_cwds,
+                    live_session_cwds,
                     ctx,
                     &policy,
                 );
@@ -278,7 +306,7 @@ pub fn run_repo_cleanup(
                     q,
                     &verdict,
                     &config.worktree.symlinks,
-                    &canonical_live_cwds,
+                    live_session_cwds,
                     ctx,
                     &policy,
                 );
@@ -355,7 +383,7 @@ fn collect_facts(
     canonical_live_cwds: &[PathBuf],
     canonical_pinned: &BTreeSet<PathBuf>,
     canonical_automations: &BTreeSet<PathBuf>,
-    canonical_workers: &BTreeSet<PathBuf>,
+    worker_use: &OrchestrationWorktreeUse,
     ctx: &CleanupContext,
 ) -> WorktreePolicyFacts {
     let name = entry.path.file_name().map_or_else(
@@ -374,7 +402,11 @@ fn collect_facts(
         has_live_session: has_live_session_in(&entry.path, canonical_live_cwds),
         session_state_unknown: ctx.session_state_unknown,
         is_finished_automation_run: set_contains_path(canonical_automations, &entry.path),
-        is_released_orchestration_worker: set_contains_path(canonical_workers, &entry.path),
+        is_released_orchestration_worker: worker_use.is_released_child_worker(
+            &entry.path,
+            is_main,
+            wt_store,
+        ),
         ..WorktreePolicyFacts::default()
     };
 
@@ -442,29 +474,56 @@ fn recheck_before_action(
     q: &GitQueue,
     original: &WorkspaceCleanupVerdict,
     symlinks: &[String],
-    canonical_live_cwds: &[PathBuf],
+    live_session_cwds: &mut dyn FnMut() -> Option<Vec<PathBuf>>,
     ctx: &CleanupContext,
     policy: &WorkspaceCleanupPolicy,
 ) -> (WorkspaceCleanupVerdict, bool) {
+    // Fresh session snapshot for this worktree only; an unknown state keeps the worktree.
+    let (has_live_session, session_state_unknown) = match live_session_cwds() {
+        Some(cwds) => (
+            has_live_session_in(&original.path, &canonicalize_paths(&cwds)),
+            ctx.session_state_unknown,
+        ),
+        None => (false, true),
+    };
+    let is_main = original.path == original.repo;
+    // A worker's worktree may have been re-used by a new dispatch since evaluation.
+    let still_released_worker = original.reason == Some(CleanupRuleReason::OrchestrationWorker)
+        && {
+            let wt_store = ctx
+                .state_dir
+                .as_deref()
+                .and_then(|dir| WorktreeStore::load(dir).ok())
+                .unwrap_or_default();
+            orchestration_worktree_use(ctx).is_released_child_worker(
+                &original.path,
+                is_main,
+                &wt_store,
+            )
+        };
     let mut facts = WorktreePolicyFacts {
         repo: original.repo.clone(),
         repo_name: original.repo_name.clone(),
         path: original.path.clone(),
         name: original.name.clone(),
         branch: original.branch.clone(),
-        has_live_session: has_live_session_in(&original.path, canonical_live_cwds),
-        session_state_unknown: ctx.session_state_unknown,
+        is_main,
+        has_live_session,
+        session_state_unknown,
         has_active_git_operation: has_active_git_operation(q, &original.repo, &original.path),
         // Preserve the matched rule trigger so evaluation only re-checks safety guards.
-        is_merged: original.reason
-            == Some(krill_proto::workspace_cleanup::CleanupRuleReason::Merged),
-        is_unchanged_from_base: original.reason
-            == Some(krill_proto::workspace_cleanup::CleanupRuleReason::Unchanged),
-        is_finished_automation_run: original.reason
-            == Some(krill_proto::workspace_cleanup::CleanupRuleReason::AutomationRun),
-        is_released_orchestration_worker: original.reason
-            == Some(krill_proto::workspace_cleanup::CleanupRuleReason::OrchestrationWorker),
-        idle_days: krill_proto::workspace_cleanup::WORKSPACE_CLEANUP_POLICY_MAX_DAYS,
+        is_merged: original.reason == Some(CleanupRuleReason::Merged),
+        is_unchanged_from_base: original.reason == Some(CleanupRuleReason::Unchanged),
+        is_finished_automation_run: original.reason == Some(CleanupRuleReason::AutomationRun),
+        is_released_orchestration_worker: still_released_worker,
+        idle_days: if matches!(
+            original.reason,
+            Some(CleanupRuleReason::Unchanged | CleanupRuleReason::Inactive)
+        ) {
+            krill_proto::workspace_cleanup::WORKSPACE_CLEANUP_POLICY_MAX_DAYS
+        } else {
+            0
+        },
         disk_bytes: original.disk_bytes,
         ..WorktreePolicyFacts::default()
     };
@@ -633,15 +692,23 @@ fn inspect_commit_relation(
         main_path,
         ["merge-base", "--is-ancestor", "--", &wt_head, &main_head],
     )?;
-    let merged_into_main = match ancestor_out.status.code() {
+    let is_ancestor = match ancestor_out.status.code() {
         Some(0) => true,
         Some(1) => false,
         _ => return Err(text(ancestor_out, "merge-base check failed").unwrap_or_else(|e| e)),
     };
 
-    let unchanged_from_main = wt_head == main_head || merged_into_main;
+    // A fresh worktree (`wt_head == main_head`) or one that only fell behind main without ever
+    // committing (its HEAD is still on main's first-parent line) has nothing merged: it is
+    // "unchanged", never "merged". Only a HEAD integrated through a merge commit counts here;
+    // fast-forward and squash merges are detected through the recorded PR state instead.
+    let merged_into_main = wt_head != main_head
+        && is_ancestor
+        && !on_first_parent_line(q, main_path, &wt_head, &main_head)?;
 
-    let has_unpushed_commits = if merged_into_main {
+    let unchanged_from_main = wt_head == main_head || is_ancestor;
+
+    let has_unpushed_commits = if is_ancestor {
         false
     } else {
         // Not in main HEAD: check whether an upstream tracking branch has all commits.
@@ -688,6 +755,38 @@ fn inspect_commit_relation(
         unchanged_from_main,
         has_unpushed_commits,
     })
+}
+
+/// Whether `wt_head` (an ancestor of `main_head`) lies on `main_head`'s first-parent line,
+/// i.e. the worktree never diverged from main. The oldest commit on the first-parent walk from
+/// `main_head` that is not reachable from `wt_head` has `wt_head` as its first parent exactly
+/// when `wt_head` is on that line; for a merged side branch it is the fork point (or a root
+/// commit with no parent, for `--allow-unrelated-histories`) instead.
+fn on_first_parent_line(
+    q: &GitQueue,
+    main_path: &Path,
+    wt_head: &str,
+    main_head: &str,
+) -> Result<bool, String> {
+    let exclude = format!("^{wt_head}");
+    let walk = text(
+        git(
+            q,
+            main_path,
+            ["rev-list", "--first-parent", main_head, exclude.as_str()],
+        )?,
+        "cannot walk main first-parent history",
+    )?;
+    let Some(oldest) = walk.lines().map(str::trim).rfind(|l| !l.is_empty()) else {
+        // Nothing on main beyond `wt_head`: it never diverged.
+        return Ok(true);
+    };
+    let parents_line = text(
+        git(q, main_path, ["rev-list", "--parents", "-n", "1", oldest])?,
+        "cannot resolve commit parents",
+    )?;
+    let first_parent = parents_line.split_whitespace().nth(1);
+    Ok(first_parent == Some(wt_head))
 }
 
 fn list_entries(q: &GitQueue, repo: &Path) -> Result<Vec<RegisteredEntry>, String> {
@@ -801,9 +900,7 @@ fn approx_dir_bytes(root: &Path) -> u64 {
 #[cfg(unix)]
 mod tests {
     use super::*;
-    use krill_proto::workspace_cleanup::{
-        CleanupInactiveAction, CleanupKeepCause, CleanupRule, CleanupRuleReason,
-    };
+    use krill_proto::workspace_cleanup::{CleanupInactiveAction, CleanupKeepCause, CleanupRule};
 
     fn fixture(tag: &str) -> super::super::tests::Fixture {
         super::super::tests::Fixture::new(tag, "")
@@ -826,7 +923,7 @@ mod tests {
         let f = fixture("cleanup-guards");
         fs::create_dir_all(&f.root).unwrap();
 
-        // 1. Clean merged worktree (safe to delete)
+        // 1. Clean merged worktree (commit on branch + non-FF merge into main -> safe to delete)
         let wt_clean = f.root.join("wt-clean");
         f.git(&[
             "worktree",
@@ -836,6 +933,22 @@ mod tests {
             wt_clean.to_str().unwrap(),
         ]);
         let wt_clean = krill_proto::os::canonicalize(&wt_clean).unwrap();
+        let run_in = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        fs::write(wt_clean.join("merged.txt"), "done\n").unwrap();
+        run_in(&wt_clean, &["add", "."]);
+        run_in(&wt_clean, &["commit", "-m", "feat-clean work"]);
+        f.git(&["merge", "--no-ff", "-m", "merge feat-clean", "feat-clean"]);
 
         // 2. Live session worktree (must be kept)
         let wt_live = f.root.join("wt-live");
@@ -873,18 +986,6 @@ mod tests {
         ]);
         let wt_unpushed = krill_proto::os::canonicalize(&wt_unpushed).unwrap();
         fs::write(wt_unpushed.join("local.txt"), "commit me").unwrap();
-        let run_in = |cwd: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(cwd)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?} failed");
-        };
         run_in(&wt_unpushed, &["add", "."]);
         run_in(&wt_unpushed, &["commit", "-m", "unpushed local commit"]);
 
@@ -958,12 +1059,17 @@ mod tests {
         };
 
         // Dry-run preview must not delete anything!
-        let preview = run_repo_cleanup(&f.queue, &f.repo, &ctx, true).unwrap();
+        let mut live_cb = || Some(ctx.live_session_cwds.clone());
+        let preview = run_repo_cleanup(&f.queue, &f.repo, &ctx, true, &mut live_cb).unwrap();
         assert!(preview.dry_run);
         assert!(wt_clean.exists());
         assert_eq!(
             find_verdict(&preview, &wt_clean).action,
             CleanupAction::Delete
+        );
+        assert_eq!(
+            find_verdict(&preview, &wt_clean).reason,
+            Some(CleanupRuleReason::Merged)
         );
         assert_eq!(
             find_verdict(&preview, &wt_live).keep_cause,
@@ -991,7 +1097,7 @@ mod tests {
         );
 
         // Execute mode under AnyLocalFiles: deletes ONLY wt_clean.
-        let applied = run_repo_cleanup(&f.queue, &f.repo, &ctx, false).unwrap();
+        let applied = run_repo_cleanup(&f.queue, &f.repo, &ctx, false, &mut live_cb).unwrap();
         assert_eq!(applied.counts.removed, 1);
         assert!(!wt_clean.exists());
         assert!(wt_live.exists());
@@ -1003,7 +1109,9 @@ mod tests {
         // Under CleanupKeepWhen::Uncommitted, ignored .env worktree is removed safely.
         let mut ctx_uncommitted = ctx;
         ctx_uncommitted.policy.keep_when = CleanupKeepWhen::Uncommitted;
-        let applied2 = run_repo_cleanup(&f.queue, &f.repo, &ctx_uncommitted, false).unwrap();
+        let mut live_cb2 = || Some(ctx_uncommitted.live_session_cwds.clone());
+        let applied2 =
+            run_repo_cleanup(&f.queue, &f.repo, &ctx_uncommitted, false, &mut live_cb2).unwrap();
         assert_eq!(applied2.counts.removed, 1);
         assert!(!wt_ignored.exists());
         assert!(wt_dirty.exists());
@@ -1043,7 +1151,8 @@ mod tests {
             ..CleanupContext::default()
         };
 
-        let report = run_repo_cleanup(&f.queue, &f.repo, &ctx, false).unwrap();
+        let mut no_live = || Some(Vec::new());
+        let report = run_repo_cleanup(&f.queue, &f.repo, &ctx, false, &mut no_live).unwrap();
         assert_eq!(report.counts.archived, 1);
         assert_eq!(report.counts.removed, 0);
         assert!(
@@ -1057,6 +1166,272 @@ mod tests {
         assert_eq!(
             store.statuses.get(&key).map(String::as_str),
             Some("archived")
+        );
+    }
+
+    #[test]
+    fn fresh_and_behind_main_worktrees_are_not_counted_as_merged() {
+        let f = fixture("cleanup-fresh-not-merged");
+        fs::create_dir_all(&f.root).unwrap();
+        let run_in = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+
+        // Untouched worktree created before main advances and another branch merges.
+        let wt_behind = f.root.join("wt-behind");
+        f.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feat-behind",
+            wt_behind.to_str().unwrap(),
+        ]);
+        let wt_behind = krill_proto::os::canonicalize(&wt_behind).unwrap();
+
+        // Advance main linearly, then merge a separate feature branch with --no-ff.
+        fs::write(f.repo.join("main-advance.txt"), "m\n").unwrap();
+        f.git(&["add", "."]);
+        f.git(&["commit", "-m", "advance main"]);
+
+        let wt_merged = f.root.join("wt-merged");
+        f.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feat-merged",
+            wt_merged.to_str().unwrap(),
+        ]);
+        let wt_merged = krill_proto::os::canonicalize(&wt_merged).unwrap();
+        fs::write(wt_merged.join("feature.txt"), "f\n").unwrap();
+        run_in(&wt_merged, &["add", "."]);
+        run_in(&wt_merged, &["commit", "-m", "feature commit"]);
+        f.git(&["merge", "--no-ff", "-m", "merge feat-merged", "feat-merged"]);
+
+        // Fresh worktree at current main HEAD (wt_head == main_head).
+        let wt_fresh = f.root.join("wt-fresh");
+        f.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feat-fresh",
+            wt_fresh.to_str().unwrap(),
+        ]);
+        let wt_fresh = krill_proto::os::canonicalize(&wt_fresh).unwrap();
+
+        let policy = WorkspaceCleanupPolicy {
+            merged: CleanupRule::toggle(true),
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let ctx = CleanupContext {
+            policy,
+            ..CleanupContext::default()
+        };
+        let mut no_live = || Some(Vec::new());
+        let report = run_repo_cleanup(&f.queue, &f.repo, &ctx, true, &mut no_live).unwrap();
+        assert_eq!(
+            find_verdict(&report, &wt_fresh).action,
+            CleanupAction::Keep,
+            "fresh worktree (wt_head == main_head) must not be treated as merged"
+        );
+        assert_eq!(
+            find_verdict(&report, &wt_behind).action,
+            CleanupAction::Keep,
+            "untouched behind-main worktree must not be treated as merged"
+        );
+        assert_eq!(
+            find_verdict(&report, &wt_merged).action,
+            CleanupAction::Delete
+        );
+        assert_eq!(
+            find_verdict(&report, &wt_merged).reason,
+            Some(CleanupRuleReason::Merged)
+        );
+    }
+
+    #[test]
+    fn orchestration_worker_rule_protects_main_ordinary_and_in_use_worktrees() {
+        let f = fixture("cleanup-orch-worker-safety");
+        fs::create_dir_all(&f.root).unwrap();
+        let main_canon = krill_proto::os::canonicalize(&f.repo).unwrap();
+
+        let wt_ordinary = f.root.join("wt-ordinary");
+        let wt_child_busy = f.root.join("wt-child-busy");
+        let wt_child_done = f.root.join("wt-child-done");
+        for (wt, branch) in [
+            (&wt_ordinary, "feat-ordinary"),
+            (&wt_child_busy, "feat-child-busy"),
+            (&wt_child_done, "feat-child-done"),
+        ] {
+            f.git(&["worktree", "add", "-b", branch, wt.to_str().unwrap()]);
+        }
+        let wt_ordinary = krill_proto::os::canonicalize(&wt_ordinary).unwrap();
+        let wt_child_busy = krill_proto::os::canonicalize(&wt_child_busy).unwrap();
+        let wt_child_done = krill_proto::os::canonicalize(&wt_child_done).unwrap();
+
+        let state = f.dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+        // Record Krill child lineage ONLY for the two child worktrees, not wt_ordinary.
+        WorktreeStore::mutate(&state, |store| {
+            store.set_parent(
+                &wt_child_busy.to_string_lossy(),
+                Some(&main_canon.to_string_lossy()),
+            )?;
+            store.set_parent(
+                &wt_child_done.to_string_lossy(),
+                Some(&main_canon.to_string_lossy()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Persist dispatches: released on main, ordinary, child_busy, child_done; active on child_busy.
+        OrchestrationStore::mutate(&state, |store| {
+            let run = store.create_run("cleanup-safety", None)?;
+            let mut release_in = |name: &str, dir: &Path| -> io::Result<()> {
+                let d = store.start_worker(
+                    &run.id,
+                    None,
+                    name,
+                    "claude",
+                    None,
+                    &dir.to_string_lossy(),
+                    "work",
+                )?;
+                store.stop_or_release_worker(&d.id, false)?;
+                store.stop_or_release_worker(&d.id, true)?;
+                Ok(())
+            };
+            release_in("w-main", &main_canon)?;
+            release_in("w-ordinary", &wt_ordinary)?;
+            release_in("w-child-busy-old", &wt_child_busy)?;
+            release_in("w-child-done", &wt_child_done)?;
+            // Second dispatch still active in wt_child_busy.
+            store.start_worker(
+                &run.id,
+                None,
+                "w-child-busy-active",
+                "claude",
+                None,
+                &wt_child_busy.to_string_lossy(),
+                "still running",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let policy = WorkspaceCleanupPolicy {
+            orchestration_workers: CleanupRule::toggle(true),
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let ctx = CleanupContext {
+            policy,
+            state_dir: Some(state),
+            ..CleanupContext::default()
+        };
+        let mut no_live = || Some(Vec::new());
+        let report = run_repo_cleanup(&f.queue, &f.repo, &ctx, false, &mut no_live).unwrap();
+        assert_eq!(report.counts.removed, 1);
+        assert!(main_canon.exists(), "main worktree must never be deleted");
+        assert!(
+            wt_ordinary.exists(),
+            "ordinary worktree without child lineage must never be deleted"
+        );
+        assert!(
+            wt_child_busy.exists(),
+            "child worktree referenced by an active dispatch must never be deleted"
+        );
+        assert!(
+            !wt_child_done.exists(),
+            "released child worktree with no active dispatch should be removed"
+        );
+    }
+
+    #[test]
+    fn recheck_before_action_requeries_live_sessions_and_fails_closed() {
+        let f = fixture("cleanup-recheck-live");
+        fs::create_dir_all(&f.root).unwrap();
+        let wt_busy_later = f.root.join("wt-busy-later");
+        let wt_unknown = f.root.join("wt-unknown");
+        f.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feat-busy-later",
+            wt_busy_later.to_str().unwrap(),
+        ]);
+        f.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feat-unknown",
+            wt_unknown.to_str().unwrap(),
+        ]);
+        let wt_busy_later = krill_proto::os::canonicalize(&wt_busy_later).unwrap();
+        let wt_unknown = krill_proto::os::canonicalize(&wt_unknown).unwrap();
+
+        let now = now_unix_secs();
+        let state = f.dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+        WorktreeStore::mutate(&state, |store| {
+            let old = now.saturating_sub(10 * SECS_PER_DAY);
+            store.updated_at.insert(
+                krill_proto::orchestration::worktree_key(&wt_busy_later),
+                old,
+            );
+            store
+                .updated_at
+                .insert(krill_proto::orchestration::worktree_key(&wt_unknown), old);
+            Ok(())
+        })
+        .unwrap();
+
+        let policy = WorkspaceCleanupPolicy {
+            inactive: CleanupRule::inactive(true, 1, CleanupInactiveAction::Delete),
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let ctx = CleanupContext {
+            policy,
+            live_session_cwds: Vec::new(),
+            now_unix_secs: now,
+            state_dir: Some(state),
+            ..CleanupContext::default()
+        };
+
+        // First recheck sees a newly opened session in both paths; second recheck sees unknown
+        // daemon state (`None`). Neither worktree may be deleted.
+        let mut calls = 0usize;
+        let busy_snapshot = vec![wt_busy_later.clone(), wt_unknown.clone()];
+        let mut live_cb = || {
+            calls += 1;
+            if calls == 1 {
+                Some(busy_snapshot.clone())
+            } else {
+                None
+            }
+        };
+        let report = run_repo_cleanup(&f.queue, &f.repo, &ctx, false, &mut live_cb).unwrap();
+        assert_eq!(
+            calls, 2,
+            "live sessions must be re-queried before each removal"
+        );
+        assert_eq!(report.counts.removed, 0);
+        assert!(wt_busy_later.exists());
+        assert!(wt_unknown.exists());
+        assert!(
+            report
+                .rows
+                .iter()
+                .filter(|r| r.verdict.path == wt_busy_later || r.verdict.path == wt_unknown)
+                .all(|r| r.kept_on_recheck)
         );
     }
 }

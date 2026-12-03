@@ -563,6 +563,8 @@ impl Shell {
             )
         })
         .flatten();
+        let cache_timer_key = key.clone();
+        let cache_timer_active = cache_timer_pill.is_some();
 
         let quick_menu_open = self.chat.quick_menu.contains(&key);
         let model_picker_open = self.is_model_picker_open(&key);
@@ -2964,6 +2966,8 @@ impl Shell {
             _ => None,
         };
 
+        self.sync_prompt_cache_timer(&cache_timer_key, cache_timer_active, cx);
+
         div()
             .w_full()
             .min_w_0()
@@ -3482,5 +3486,101 @@ mod name_tests {
         };
         let (_, resolved_efforts) = resolved_composer_choices("codex", Some(&meta));
         assert_eq!(resolved_efforts, vec!["low", "medium", "high", "xhigh"]);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prompt_cache_timer_tests {
+    use std::time::Duration;
+
+    use crate::shell::tests::{open, state_path};
+    use gpui::{px, size};
+    use krill_proto::SessionId;
+    use krill_proto::agent_history::{
+        ChatItem, ChatItemKind, ChatPollSnapshot, ContextUsageSnapshot,
+    };
+
+    #[gpui::test]
+    fn prompt_cache_countdown_ticks_every_second_and_stops_at_expiry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const SESSION: SessionId = SessionId(894);
+        let t0 = 1_760_000_000_000_u64;
+        let (shell, cx) = open(cx, state_path("prompt-cache-live-tick"));
+        let key = super::super::local_key(SESSION);
+
+        cx.update(|_, cx| {
+            krill_app_core::settings::edit(cx, |s| {
+                s.prompt_cache_timer_enabled = true;
+                s.prompt_cache_ttl_ms = 2_000;
+            });
+        });
+        shell.update(cx, |s, cx| {
+            s.sidebar_collapsed = true;
+            s.panel_collapsed = true;
+            s.chat.now_override = Some(t0);
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_session(pane, SESSION);
+            s.layout.set_chat_view(pane, true);
+            s.apply_chat_poll(
+                SESSION,
+                ChatPollSnapshot {
+                    agent: "claude".into(),
+                    bound: true,
+                    items: vec![
+                        ChatItem {
+                            kind: ChatItemKind::User,
+                            text: "hello".into(),
+                            ..Default::default()
+                        },
+                        ChatItem {
+                            kind: ChatItemKind::Assistant,
+                            text: "world".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    context_usage: Some(ContextUsageSnapshot {
+                        input_tokens: 1_000,
+                        context_window_tokens: 100_000,
+                        captured_at_ms: t0,
+                        ..Default::default()
+                    }),
+                    session_id: "cache-tick".into(),
+                    transcript_path: "/fake/cache-tick.jsonl".into(),
+                    ..Default::default()
+                },
+            );
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(800.), px(700.)));
+        cx.run_until_parked();
+
+        // Pill is visible and 1s countdown timer is running.
+        assert!(cx.debug_bounds("chat-composer-cache-timer").is_some());
+        assert!(shell.read_with(cx, |s, _| s.chat.prompt_cache_timers.contains_key(&key)));
+
+        // Advance 1s -> still within 2s TTL, timer stays active and pill stays visible.
+        shell.update(cx, |s, _| {
+            s.chat.now_override = Some(t0 + 1_000);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("chat-composer-cache-timer").is_some());
+        assert!(shell.read_with(cx, |s, _| s.chat.prompt_cache_timers.contains_key(&key)));
+
+        // Advance past 2s TTL -> next 1s tick re-renders, hides the pill, and stops the timer.
+        shell.update(cx, |s, _| {
+            s.chat.now_override = Some(t0 + 2_000);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("chat-composer-cache-timer").is_none(),
+            "expired prompt cache pill must disappear cleanly on its own 1s tick"
+        );
+        assert!(
+            !shell.read_with(cx, |s, _| s.chat.prompt_cache_timers.contains_key(&key)),
+            "prompt cache timer task must stop automatically once expired"
+        );
     }
 }

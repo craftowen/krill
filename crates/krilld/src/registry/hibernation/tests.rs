@@ -167,8 +167,7 @@ fn wake_after_account_switch_keeps_launch_profile() {
 #[test]
 fn idle_stop_policy_enforces_all_safety_exclusions() {
     let base = IdleStopProbe {
-        is_bot_session: false,
-        is_native_chat_session: true,
+        is_bot_session: true,
         is_resumable: true,
         state: AgentState::Done,
         bot_turn_pending: false,
@@ -288,22 +287,23 @@ fn idle_stop_policy_enforces_all_safety_exclusions() {
             threshold,
             IdleStopProbe {
                 is_bot_session: false,
-                is_native_chat_session: false,
                 ..base
             }
         ),
-        IdleStopDecision::NotChatOrBot
+        IdleStopDecision::NotBotSession,
+        "ordinary terminal-pane agent sessions must never be auto-stopped"
     );
 }
 
 #[test]
-fn settings_toml_controls_idle_stop_minutes_with_orca_defaults() {
+fn settings_toml_controls_idle_stop_minutes_and_defaults_to_never() {
     let dir = std::env::temp_dir().join(format!("krill-idle-stop-cfg-{}", std::process::id()));
     fs::remove_dir_all(&dir).ok();
     fs::create_dir_all(&dir).unwrap();
 
     let reg = Registry::new(None, Some(&dir));
-    assert_eq!(reg.native_chat_idle_stop_minutes(), 30);
+    // Opt-in: no setting means Never, so Krill never ends sessions by default.
+    assert_eq!(reg.native_chat_idle_stop_minutes(), 0);
 
     fs::write(
         dir.join("settings.toml"),
@@ -324,7 +324,7 @@ fn settings_toml_controls_idle_stop_minutes_with_orca_defaults() {
         "native_chat_idle_stop_minutes = -10\n",
     )
     .unwrap();
-    assert_eq!(reg.native_chat_idle_stop_minutes(), 30);
+    assert_eq!(reg.native_chat_idle_stop_minutes(), 0);
 
     reg.set_native_chat_idle_stop_minutes_for_test(Some(15));
     assert_eq!(reg.native_chat_idle_stop_minutes(), 15);
@@ -333,9 +333,11 @@ fn settings_toml_controls_idle_stop_minutes_with_orca_defaults() {
 }
 
 #[test]
-fn idle_sweep_hibernates_idle_detached_chat_and_protects_attached_or_orchestrating_sessions() {
+fn idle_sweep_hibernates_only_idle_bot_chats_and_never_ordinary_agent_terminals() {
+    use crate::bots::runtime::{BotChatLabelSource, BotSessionBinding};
     use crate::holder::link::Link;
     use crate::session::Session;
+    use krill_proto::bots::{BotId, BotSessionKind, MemorySnapshot};
     use krill_proto::holder::WinSize;
     use krill_proto::orchestration::OrchestrationStore;
     use std::sync::Arc;
@@ -358,8 +360,10 @@ fn idle_sweep_hibernates_idle_detached_chat_and_protects_attached_or_orchestrati
     }
     let (holder, _link, _, _) = Holder::connect(OwnedFd::from(daemon_end)).unwrap();
     let reg = Registry::new(Some((holder, Vec::new())), Some(&dir));
+    let bots = reg.bots().expect("init bots manager");
+    let bot_id = BotId::new("idle-stop-bot").unwrap();
 
-    let register_chat_session = |id: SessionId, conv_id: &str, state: AgentState| -> UnixStream {
+    let register_session = |id: SessionId, conv_id: &str, state: AgentState| -> UnixStream {
         reg.agents
             .remember_session(
                 id,
@@ -399,27 +403,66 @@ fn idle_sweep_hibernates_idle_detached_chat_and_protects_attached_or_orchestrati
         }
         peer_end
     };
+    let bind_bot = |id: SessionId, owner_turn_pending: bool| {
+        lock(bots.runtime_for_test().sessions_for_test()).insert(
+            id,
+            BotSessionBinding {
+                bot_id: bot_id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: std::process::id(),
+                label: format!("bot-{}", id.0),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+    };
 
-    let _p1 = register_chat_session(
+    let _p11 = register_session(
         SessionId(11),
         "11111111-2222-4333-8444-555555555511",
         AgentState::Done,
     );
-    let _p2 = register_chat_session(
+    let _p12 = register_session(
         SessionId(12),
         "11111111-2222-4333-8444-555555555512",
         AgentState::Working,
     );
-    let _p3 = register_chat_session(
+    let _p13 = register_session(
         SessionId(13),
         "11111111-2222-4333-8444-555555555513",
         AgentState::Done,
     );
-    let _p4 = register_chat_session(
+    let _p14 = register_session(
         SessionId(14),
         "11111111-2222-4333-8444-555555555514",
         AgentState::Done,
     );
+    // Ordinary terminal-pane agent (resumable claude conversation, idle, detached) that is NOT a bot.
+    let _p15 = register_session(
+        SessionId(15),
+        "11111111-2222-4333-8444-555555555515",
+        AgentState::Done,
+    );
+    let _p16 = register_session(
+        SessionId(16),
+        "11111111-2222-4333-8444-555555555516",
+        AgentState::Done,
+    );
+    for id in [11, 12, 13, 14] {
+        bind_bot(SessionId(id), false);
+    }
+    // Session 16 is a bot whose owner turn is in flight -> MUST NEVER be stopped.
+    bind_bot(SessionId(16), true);
 
     // Session 13 is actively viewed in foreground -> MUST NEVER be stopped.
     let viewer = reg.session_tap(SessionId(13)).unwrap().watch();
@@ -443,27 +486,37 @@ fn idle_sweep_hibernates_idle_detached_chat_and_protects_attached_or_orchestrati
 
     // Wait briefly so quiet_ms >= 5ms threshold.
     std::thread::sleep(Duration::from_millis(15));
+
+    // Default settings (no `native_chat_idle_stop_minutes`) mean Never: nothing is stopped.
+    assert!(reg.sweep_idle_chats().is_empty());
+    assert!(!reg.sleeping(SessionId(11)));
+
     let threshold = Some(Duration::from_millis(5));
     let t0 = Instant::now();
 
     // First sweep observes idle epoch without immediately terminating before threshold.
     assert!(reg.sweep_idle_chats_for_test(t0, threshold).is_empty());
 
-    // After threshold elapses, ONLY Session 11 is hibernated; 12 (Working), 13 (Attached),
-    // and 14 (Active child worker) remain untouched.
+    // After threshold elapses, ONLY bot Session 11 is hibernated; 12 (Working), 13 (Attached),
+    // 14 (Active child worker), 15 (ordinary agent terminal) and 16 (bot turn pending) remain.
     let hibernated = reg.sweep_idle_chats_for_test(t0 + Duration::from_secs(1), threshold);
     assert_eq!(hibernated, vec![SessionId(11)]);
     assert!(
         reg.sleeping(SessionId(11)),
         "hibernated marker must be written for seamless resume"
     );
-    assert!(!reg.sleeping(SessionId(12)));
-    assert!(!reg.sleeping(SessionId(13)));
-    assert!(!reg.sleeping(SessionId(14)));
+    for id in [12, 13, 14, 15, 16] {
+        assert!(
+            !reg.sleeping(SessionId(id)),
+            "session {id} must not be stopped"
+        );
+    }
     assert!(
         reg.agents.stored(SessionId(11)).unwrap().is_some(),
         "resumable launch metadata must be preserved after hibernation"
     );
+    // The hibernated session refuses new attaches while the holder terminates it.
+    assert!(lock(reg.session_tap(SessionId(11)).unwrap().clients()).sleeping);
 
     // Verify holder received Terminate for Session 11 only.
     let pkt = holder_link.recv().unwrap().unwrap();
@@ -476,7 +529,28 @@ fn idle_sweep_hibernates_idle_detached_chat_and_protects_attached_or_orchestrati
         }
     ));
 
+    // An idle non-bot agent terminal stays untouched on later sweeps too.
+    let later = reg.sweep_idle_chats_for_test(t0 + Duration::from_secs(5), threshold);
+    assert!(!later.contains(&SessionId(15)));
+    assert!(!reg.sleeping(SessionId(15)));
+
     drop(viewer);
     drop(reg);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn post_guard_recheck_vetoes_unbound_session_and_vetoed_marker_is_removed() {
+    let dir = std::env::temp_dir().join(format!("krill-idle-veto-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let reg = Registry::new(None, Some(&dir));
+    // No bots manager bound: the post-guard re-check must treat the session as not quiescent.
+    assert!(!reg.bot_session_quiescent(SessionId(21)));
+    // The marker written before the guard is removed again when vetoed.
+    reg.write_sleep_marker(SessionId(21)).unwrap();
+    assert!(reg.sleeping(SessionId(21)));
+    reg.clear_sleeping(SessionId(21));
+    assert!(!reg.sleeping(SessionId(21)));
     fs::remove_dir_all(&dir).ok();
 }

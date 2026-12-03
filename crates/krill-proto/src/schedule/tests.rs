@@ -886,21 +886,44 @@ fn event_triggers_toml_roundtrip_validation_and_matching() {
         Some(r#"{"action":"published","env":"dev","release":{"tag":"v0.4.13"}}"#.into());
     assert!(!matches_event(&triggers[3], &wh_bad_env));
 
-    // Validation rejects duplicate webhook triggers, unknown events, and workflow_finished without --once --by.
+    // Validation rejects duplicate webhook triggers, secretless webhooks, unknown events, and workflow_finished without --once --by.
     assert!(
         validate_event_triggers(
             &[
                 AutomationEventTrigger::Webhook {
                     hook_id: "h1".into(),
-                    secret_hash: None,
+                    secret_hash: Some(secret_hash.clone()),
                     filter: None,
                 },
                 AutomationEventTrigger::Webhook {
                     hook_id: "h2".into(),
-                    secret_hash: None,
+                    secret_hash: Some(secret_hash.clone()),
                     filter: None,
                 },
             ],
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_event_triggers(
+            &[AutomationEventTrigger::Webhook {
+                hook_id: "unauthenticated_hook".into(),
+                secret_hash: None,
+                filter: None,
+            }],
+            None,
+        )
+        .is_err(),
+        "webhook trigger without secret_hash must be rejected"
+    );
+    assert!(
+        validate_event_triggers(
+            &[AutomationEventTrigger::Webhook {
+                hook_id: "bad_hash_hook".into(),
+                secret_hash: Some("sha256:not-valid-hex".into()),
+                filter: None,
+            }],
             None,
         )
         .is_err()
@@ -978,4 +1001,39 @@ fn fire_event_request_redacts_secrets_and_roundtrips_control_ipc() {
         Reply::decode(rkind, &rbody).unwrap(),
         Reply::AutomationEventFired(resp)
     );
+}
+
+#[test]
+fn webhook_secrets_roundtrip_redacts_debug_and_sets_private_permissions() {
+    let dir = std::env::temp_dir().join(format!("krill-wh-secrets-proto-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut secrets = WebhookSecrets::load(&dir).unwrap();
+    assert_eq!(secrets.get("deploy"), None);
+    secrets.insert("deploy".into(), "top-secret-value-123".into());
+    let dbg = format!("{secrets:?}");
+    assert!(dbg.contains("deploy"));
+    assert!(!dbg.contains("top-secret-value-123"));
+    secrets.save(&dir).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(dir.join(WEBHOOK_SECRETS_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let mut reloaded = WebhookSecrets::load(&dir).unwrap();
+    assert_eq!(reloaded.get("deploy"), Some("top-secret-value-123"));
+    assert!(reloaded.remove("deploy"));
+    assert!(!reloaded.remove("deploy"));
+    reloaded.save(&dir).unwrap();
+    assert_eq!(WebhookSecrets::load(&dir).unwrap().get("deploy"), None);
+
+    fs::remove_dir_all(&dir).ok();
 }

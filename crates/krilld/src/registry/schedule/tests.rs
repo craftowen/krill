@@ -1263,10 +1263,11 @@ fn webhook_auth_constant_time_hmac_bearer_and_loopback_http_server() {
     let secret = "whsec_super_secret_key_999";
     let secret_hash = hash_webhook_secret(secret);
 
-    // 1. Unit checks for constant-time HMAC + Bearer verification.
+    // 1. Unit checks for constant-time HMAC + Bearer verification (must fail closed without secret).
     let body = br#"{"action":"deploy","env":"prod"}"#;
     let valid_sig = compute_hmac_sha256_header(secret, body);
-    assert!(verify_webhook_auth(None, None, body, None, None));
+    assert!(!verify_webhook_auth(None, None, body, None, None));
+    assert!(!verify_webhook_auth(None, Some(""), body, None, Some("")));
     assert!(!verify_webhook_auth(
         Some(&secret_hash),
         Some(secret),
@@ -1393,6 +1394,15 @@ fn webhook_auth_constant_time_hmac_bearer_and_loopback_http_server() {
         "{ok_bearer}"
     );
 
+    // Browser CSRF protection: any request with an Origin header is rejected with 403 Forbidden
+    // even when valid Bearer and HMAC credentials are supplied.
+    let csrf_origin = send_http(&format!(
+        "POST /webhooks/deploy_hook HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {secret}\r\nX-Hub-Signature-256: {valid_sig}\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    ));
+    assert!(csrf_origin.starts_with("HTTP/1.1 403"), "{csrf_origin}");
+
     // Unknown hook -> 404; GET -> 405.
     let not_found = send_http(
         "POST /webhooks/unknown_hook HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
@@ -1400,4 +1410,222 @@ fn webhook_auth_constant_time_hmac_bearer_and_loopback_http_server() {
     assert!(not_found.starts_with("HTTP/1.1 404"), "{not_found}");
     let method_err = send_http("GET /webhooks/deploy_hook HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(method_err.starts_with("HTTP/1.1 405"), "{method_err}");
+}
+
+#[test]
+fn event_prompt_strips_c0_esc_del_controls_from_headers_and_payload() {
+    use krill_proto::schedule::AutomationIncomingEvent;
+
+    let ev = AutomationIncomingEvent {
+        source: "web\x1b[31mhook\x03".into(),
+        event: "call\x04\x7f".into(),
+        repo: Some("org/repo\x1b]0;pwn\x07".into()),
+        actor: Some("mallory\x03\x04\x7f".into()),
+        subject: Some("alert\x1b[2J\r\nnext".into()),
+        payload_json: Some("line1\tcol2\n\x1b[31mred\x03\x04\x7f\u{009b}31m\0end".into()),
+        ..Default::default()
+    };
+    let folded = format_event_prompt("Inspect event", &ev);
+    for forbidden in [
+        '\x1b', '\x03', '\x04', '\x7f', '\0', '\r', '\x07', '\u{009b}',
+    ] {
+        assert!(
+            !folded.contains(forbidden),
+            "folded prompt must strip control char U+{:04X}: {folded:?}",
+            u32::from(forbidden)
+        );
+    }
+    assert!(
+        folded.contains("line1\tcol2\n"),
+        "payload must preserve tab and newline: {folded:?}"
+    );
+    assert!(folded.contains("source: web[31mhook\n"), "{folded:?}");
+    assert!(folded.contains("actor: mallory\n"), "{folded:?}");
+}
+
+#[test]
+fn event_run_uses_daemon_clock_does_not_suppress_cron_and_waits_for_lock() {
+    use krill_proto::schedule::{AutomationEventTrigger, AutomationIncomingEvent, Schedule};
+    use std::sync::Arc;
+
+    let dir = Temp::new("event-vs-cron");
+    Schedules {
+        schedule: vec![Schedule {
+            id: "dual-job".into(),
+            cron: "* * * * *".into(),
+            cwd: "/tmp".into(),
+            command: vec!["/bin/echo".into()],
+            prompt: "dual".into(),
+            missed_run_grace_minutes: Some(5),
+            triggers: vec![AutomationEventTrigger::Github {
+                event: "pr_merged".into(),
+                repo: Some("craftowen/krill".into()),
+                branch: None,
+                from: None,
+            }],
+            ..Default::default()
+        }],
+    }
+    .save(&dir.0)
+    .unwrap();
+
+    let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+    let now = SystemTime::now();
+    let now_minute = now.duration_since(UNIX_EPOCH).unwrap().as_secs() / 60;
+
+    // 1. Forged far-future occurred_at_ms must NOT control journal minute or suppress cron.
+    let ev1 = AutomationIncomingEvent {
+        key: Some("m3-ev-1".into()),
+        source: "github".into(),
+        event: "pr_merged".into(),
+        occurred_at_ms: (now_minute + 10_000) * 60_000,
+        repo: Some("craftowen/krill".into()),
+        ..Default::default()
+    };
+    let resp1 = registry.fire_event(&ev1).unwrap();
+    assert_eq!(resp1.triggered_ids, vec!["dual-job"]);
+
+    let runs_after_ev = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+    assert_eq!(runs_after_ev.len(), 1);
+    assert_eq!(runs_after_ev[0].trigger.as_deref(), Some("event"));
+    assert!(
+        runs_after_ev[0].minute <= now_minute + 1,
+        "event run must use daemon clock, got minute={} vs now_minute={now_minute}",
+        runs_after_ev[0].minute
+    );
+
+    // Journal::claimed must ignore trigger == "event" runs.
+    let journal = Journal::open(&dir.0).unwrap();
+    assert!(
+        !journal.claimed("dual-job", runs_after_ev[0].minute),
+        "event run must not claim scheduled cron minute"
+    );
+    drop(journal);
+
+    // poll_schedules in the SAME minute must still execute the scheduled cron run.
+    let poll_time = UNIX_EPOCH + Duration::from_secs(runs_after_ev[0].minute * 60);
+    registry.poll_schedules(poll_time).unwrap();
+    let runs_after_cron = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+    assert!(
+        runs_after_cron
+            .iter()
+            .any(|r| r.trigger.as_deref() == Some("scheduled")
+                && r.minute == runs_after_ev[0].minute),
+        "scheduled cron run must not be suppressed by an event run in the same minute: {runs_after_cron:?}"
+    );
+
+    // 2. Bounded lock wait: holding scheduler.lock briefly must NOT drop the incoming event.
+    let lock_guard = exclusive(&dir.0).unwrap();
+    let reg_bg = Arc::clone(&registry);
+    let ev2 = AutomationIncomingEvent {
+        key: Some("m3-ev-2".into()),
+        ..ev1
+    };
+    let handle = std::thread::spawn(move || reg_bg.fire_event(&ev2));
+    std::thread::sleep(Duration::from_millis(120));
+    drop(lock_guard);
+    let resp2 = handle.join().unwrap().unwrap();
+    assert_eq!(resp2.triggered_ids, vec!["dual-job"]);
+}
+
+#[test]
+fn loopback_webhook_slowloris_deadline_and_concurrency_cap() {
+    use krill_proto::schedule::{
+        AutomationEventTrigger, EVENT_ONLY_SCHEDULE, Schedule, hash_webhook_secret,
+    };
+    use std::sync::Arc;
+
+    let dir = Temp::new("webhook-slowloris");
+    let secret = "whsec_slowloris_test";
+    let secret_hash = hash_webhook_secret(secret);
+    let mut secrets = WebhookSecrets::default();
+    secrets.insert("slow_hook".into(), secret.into());
+    secrets.save(&dir.0).unwrap();
+
+    Schedules {
+        schedule: vec![Schedule {
+            id: "slow-job".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: "/tmp".into(),
+            command: vec!["/bin/echo".into()],
+            prompt: "ok".into(),
+            triggers: vec![AutomationEventTrigger::Webhook {
+                hook_id: "slow_hook".into(),
+                secret_hash: Some(secret_hash),
+                filter: None,
+            }],
+            ..Default::default()
+        }],
+    }
+    .save(&dir.0)
+    .unwrap();
+
+    let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+    let server = LoopbackWebhookServer::start_with_limits(
+        Arc::clone(&registry),
+        0,
+        Duration::from_millis(800),
+        2,
+    )
+    .unwrap();
+    let addr = server.addr();
+
+    // 1. Open one stalled slowloris client (slot 1/2); a concurrent fast request (slot 2/2)
+    //    must still succeed promptly without waiting for the stalled connection.
+    let mut slow1 = std::net::TcpStream::connect(addr).unwrap();
+    slow1
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    slow1
+        .write_all(b"POST /webhooks/slow_hook HTTP/1.1\r\n")
+        .unwrap();
+
+    let mut fast = std::net::TcpStream::connect(addr).unwrap();
+    fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    fast.write_all(
+        format!(
+            "POST /webhooks/slow_hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nX-Krill-Delivery: fast-1\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut fast_resp = String::new();
+    fast.read_to_string(&mut fast_resp).unwrap();
+    assert!(fast_resp.starts_with("HTTP/1.1 200"), "{fast_resp}");
+
+    // 2. Open a second stalled client (slot 2/2) so all worker slots are saturated -> 3rd gets 503.
+    let mut slow2 = std::net::TcpStream::connect(addr).unwrap();
+    slow2
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    slow2
+        .write_all(b"POST /webhooks/slow_hook HTTP/1.1\r\n")
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(60));
+    let mut saturated = std::net::TcpStream::connect(addr).unwrap();
+    saturated
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    saturated
+        .write_all(
+            b"POST /webhooks/slow_hook HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+    let mut sat_resp = String::new();
+    saturated.read_to_string(&mut sat_resp).unwrap();
+    assert!(
+        sat_resp.starts_with("HTTP/1.1 503"),
+        "expected 503 when saturated, got: {sat_resp}"
+    );
+
+    // 3. Even if slow1 keeps trickling partial header bytes, the overall 800ms deadline triggers 408.
+    drop(slow1.write_all(b"X-Slow: 1\r\n"));
+    let mut slow1_resp = String::new();
+    slow1.read_to_string(&mut slow1_resp).unwrap();
+    assert!(
+        slow1_resp.starts_with("HTTP/1.1 408"),
+        "expected 408 Request Timeout for slowloris client, got: {slow1_resp}"
+    );
+    drop(slow2);
 }

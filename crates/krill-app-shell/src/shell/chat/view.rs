@@ -188,7 +188,7 @@ impl Shell {
     }
 
     fn append_chat_segments<T: gpui::ParentElement>(
-        &self,
+        &mut self,
         mut container: T,
         text: &str,
         style: &SegmentStyle<'_>,
@@ -274,8 +274,13 @@ impl Shell {
                     let code_idx = next_code_idx;
                     next_code_idx += 1;
                     if krill_app_core::settings::native_chat_inline_visuals(cx)
-                        && let Some(visual) =
-                            super::inline_visual::parse_inline_visual(lang.as_ref(), code.as_ref())
+                        && let Some(visual) = self.cached_inline_visual(
+                            style.key,
+                            abs_idx,
+                            code_idx,
+                            lang.as_ref(),
+                            code.as_ref(),
+                        )
                     {
                         let visual_el = self.render_inline_visual_block(
                             &visual,
@@ -1440,7 +1445,12 @@ impl Shell {
                     }))
                 });
                 let rewind_button = (self.layout.session(pane).is_some()
-                    && self.layout.file(pane).is_none())
+                    && self.layout.file(pane).is_none()
+                    && self
+                        .chat
+                        .logs
+                        .get(&key)
+                        .is_some_and(|log| log.turn_index_for_abs_idx(abs_idx).is_some()))
                 .then(|| {
                     Button::new(SharedString::from(format!(
                         "chat-user-rewind-{}-{abs_idx}",
@@ -1578,8 +1588,13 @@ impl Shell {
                     cx.notify();
                 }));
                 // Orca forks "from this response" through its turn's end on any assistant reply.
-                let can_fork_or_rewind =
-                    self.layout.session(pane).is_some() && self.layout.file(pane).is_none();
+                let can_fork_or_rewind = self.layout.session(pane).is_some()
+                    && self.layout.file(pane).is_none()
+                    && self
+                        .chat
+                        .logs
+                        .get(&key)
+                        .is_some_and(|log| log.turn_index_for_abs_idx(abs_idx).is_some());
                 let fork_button = can_fork_or_rewind.then(|| {
                     Button::new(SharedString::from(format!(
                         "chat-fork-{}-{abs_idx}",
@@ -1871,10 +1886,11 @@ impl Shell {
             .chat
             .logs
             .get(&key)
-            .and_then(|log| log.submissions.get(&answer_key));
+            .and_then(|log| log.submissions.get(&answer_key))
+            .cloned();
         let current = self.chat_request_is_current(&request, cx);
         let disabled = !current
-            || submission.is_some_and(Submission::blocks_input)
+            || submission.as_ref().is_some_and(Submission::blocks_input)
             || self.chat.prompt_tasks.contains_key(&key);
         // Orca `#47564`: a pending question reads as waiting (orange `agent_question`), never red blocked.
         let card_border = if is_question && current {
@@ -2124,7 +2140,9 @@ impl Shell {
                 ) {
                 ctext::REQUEST_UNVERIFIED.get()
             } else {
-                submission.map_or(ctext::REQUEST_READY.get(), Submission::label)
+                submission
+                    .as_ref()
+                    .map_or(ctext::REQUEST_READY.get(), Submission::label)
             };
             scroll_body = scroll_body.child(
                 div()

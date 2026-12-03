@@ -332,6 +332,8 @@ pub(crate) struct SessionChatLog {
     seeded: bool,
     /// Byte boundary of the oldest loaded row, while older rows remain on disk.
     earlier: Option<u64>,
+    /// Set when `append_and_trim` drops head items, so `items[0]` no longer starts at turn 0.
+    head_trimmed: bool,
     submissions: BTreeMap<String, Submission>,
     pub multi_selected: BTreeMap<String, BTreeSet<usize>>,
     consumed_user_indices: BTreeSet<usize>,
@@ -547,6 +549,7 @@ impl SessionChatLog {
         self.base_index = 0;
         self.seeded = false;
         self.earlier = None;
+        self.head_trimmed = false;
         self.meta = ComposerMeta::default();
         self.answered.clear();
         self.expanded_runs.clear();
@@ -568,8 +571,31 @@ impl SessionChatLog {
         self.last_turn_completed_at_ms = None;
     }
 
+    /// Snapshot stamp invalidated whenever transcript items, indexing, or visual toggles change.
+    pub(super) fn content_stamp(&self) -> ChatContentStamp {
+        (self.epoch, self.revision, self.base_index, self.items.len())
+    }
+
+    /// Returns `true` when `self.items` starts at turn 0 of the conversation (neither paginated
+    /// nor head-trimmed), so counting `User` items yields exact 0-based turn indices.
+    pub(super) fn has_turn_zero(&self) -> bool {
+        if self.earlier.is_some() || self.head_trimmed {
+            return false;
+        }
+        if self.seeded {
+            self.base_index <= CHAT_BASE_ORIGIN
+        } else {
+            self.base_index == 0
+        }
+    }
+
     /// Returns the 0-based conversation turn index containing `abs_idx` (counting `User` items).
+    /// Returns `None` when the log does not start at turn 0 (paginated or head-trimmed) or when
+    /// no preceding `User` item exists at or before `abs_idx`.
     pub(super) fn turn_index_for_abs_idx(&self, abs_idx: usize) -> Option<u32> {
+        if !self.has_turn_zero() {
+            return None;
+        }
         let rel = abs_idx.checked_sub(self.base_index)?;
         if rel >= self.items.len() {
             return None;
@@ -583,7 +609,7 @@ impl SessionChatLog {
                 });
             }
             if idx == rel {
-                return Some(turn.unwrap_or(0));
+                return turn;
             }
         }
         None
@@ -684,6 +710,7 @@ impl SessionChatLog {
             self.items.drain(0..excess);
             self.base_index = base;
             self.earlier = None;
+            self.head_trimmed = true;
             let retained: BTreeSet<_> = self
                 .items
                 .iter()
@@ -861,6 +888,22 @@ pub(super) struct ChatFindState {
     pub active: usize,
 }
 
+pub(super) type ChatContentStamp = (u64, u64, usize, usize);
+type TurnDiffCacheEntry = (
+    ChatContentStamp,
+    HashMap<usize, Option<Arc<turn_diff::TurnDiffSummary>>>,
+);
+type SuggestionsCacheEntry = (
+    ChatContentStamp,
+    krill_app_core::i18n::Language,
+    HashMap<usize, Arc<[suggestions::PromptSuggestion]>>,
+);
+type InlineVisualCacheValue = (String, usize, u64, Option<Arc<inline_visual::InlineVisual>>);
+type InlineVisualCacheEntry = (
+    ChatContentStamp,
+    HashMap<(usize, usize), InlineVisualCacheValue>,
+);
+
 #[derive(Default)]
 pub(crate) struct ChatState {
     /// Each bot's item changes, as chat lines, and when they were read (Orca's item note rows).
@@ -914,6 +957,11 @@ pub(crate) struct ChatState {
     #[cfg(test)]
     pub workflow_call: Option<krill_app_core::agent_history::WorkflowCall>,
     request_tasks: BTreeMap<ChatKey, Task<()>>,
+    fork_rewind_tasks: HashMap<ChatKey, Task<()>>,
+    pub(super) prompt_cache_timers: HashMap<ChatKey, Task<()>>,
+    turn_diff_cache: HashMap<ChatKey, TurnDiffCacheEntry>,
+    suggestions_cache: HashMap<ChatKey, SuggestionsCacheEntry>,
+    inline_visual_cache: HashMap<ChatKey, InlineVisualCacheEntry>,
     prompt_failed: BTreeSet<ChatKey>,
     /// Detailed error text for failed prompt delivery (e.g. `BotRpcResponse::SessionRefused` /
     /// `Error` from `SendBotChatPrompt`, `DAEMON-2` / `CHAT-3`).
@@ -3000,6 +3048,11 @@ impl Shell {
         chat.earlier_tasks.remove(&old_key);
         chat.earlier_retry_after.remove(&old_key);
         chat.request_tasks.remove(&old_key);
+        chat.fork_rewind_tasks.remove(&old_key);
+        chat.prompt_cache_timers.remove(&old_key);
+        chat.turn_diff_cache.remove(&old_key);
+        chat.suggestions_cache.remove(&old_key);
+        chat.inline_visual_cache.remove(&old_key);
         chat.stop_cooldown.remove(&old_key);
         chat.stop_cooldown_timers.remove(&old_key);
         chat.auto_continue.remove(&old_key);
@@ -3333,6 +3386,11 @@ impl Shell {
         chat.earlier_retry_after.retain(|key, _| keep(key));
         chat.last_composer_poll.retain(|key, _| keep(key));
         chat.request_tasks.retain(|key, _| keep(key));
+        chat.fork_rewind_tasks.retain(|key, _| keep(key));
+        chat.prompt_cache_timers.retain(|key, _| keep(key));
+        chat.turn_diff_cache.retain(|key, _| keep(key));
+        chat.suggestions_cache.retain(|key, _| keep(key));
+        chat.inline_visual_cache.retain(|key, _| keep(key));
         chat.prompt_failed.retain(keep);
         chat.prompt_error_messages.retain(|key, _| keep(key));
         chat.dismissed_bot_session_errors.retain(|key, _| keep(key));
@@ -8683,6 +8741,11 @@ impl Shell {
         self.chat.rebased_pending_prompts.retain(|(k, _)| k != key);
         self.chat.turn_tasks.retain(|(k, _), _| k != key);
         self.chat.request_tasks.remove(key);
+        self.chat.fork_rewind_tasks.remove(key);
+        self.chat.prompt_cache_timers.remove(key);
+        self.chat.turn_diff_cache.remove(key);
+        self.chat.suggestions_cache.remove(key);
+        self.chat.inline_visual_cache.remove(key);
         if self
             .chat
             .selection_quote
@@ -9371,4 +9434,174 @@ fn bot_notes(items: &[krill_proto::bots::BotItem]) -> Vec<BotNote> {
     }
     out.sort_by_key(|n| n.note.at_ms);
     out
+}
+
+impl Shell {
+    pub(super) fn prompt_cache_timer_active(&self, key: &ChatKey, cx: &Context<Self>) -> bool {
+        if !krill_app_core::settings::prompt_cache_timer_enabled(cx) {
+            return false;
+        }
+        if self.chat_pane(key).is_none() {
+            return false;
+        }
+        if self.session_agent_state(&key.0, key.1, cx) == krill_proto::control::AgentState::Working
+        {
+            return false;
+        }
+        let ttl_ms = krill_app_core::settings::prompt_cache_ttl_ms(cx);
+        let completed_at_ms = self
+            .chat
+            .logs
+            .get(key)
+            .and_then(|l| {
+                l.last_turn_completed_at_ms.or_else(|| {
+                    l.context_usage
+                        .as_ref()
+                        .map(|u| u.captured_at_ms)
+                        .filter(|&ts| ts > 0)
+                })
+            })
+            .unwrap_or(0);
+        let now_ms = self.chat_now_epoch_ms();
+        composer::prompt_cache_remaining_ms(completed_at_ms, now_ms, ttl_ms).is_some()
+    }
+
+    pub(super) fn sync_prompt_cache_timer(
+        &mut self,
+        key: &ChatKey,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !active {
+            self.chat.prompt_cache_timers.remove(key);
+            return;
+        }
+        if self.chat.prompt_cache_timers.contains_key(key) {
+            return;
+        }
+        let timer_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_running = this
+                    .update(cx, |this, cx| {
+                        let still_active = this.prompt_cache_timer_active(&timer_key, cx);
+                        if !still_active {
+                            this.chat.prompt_cache_timers.remove(&timer_key);
+                        }
+                        cx.notify();
+                        still_active
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        });
+        self.chat.prompt_cache_timers.insert(key.clone(), task);
+    }
+}
+
+#[cfg(test)]
+mod turn_index_guard_tests {
+    use super::*;
+
+    fn user(text: &str) -> Arc<ChatItem> {
+        Arc::new(ChatItem {
+            kind: ChatItemKind::User,
+            text: text.to_owned(),
+            ..Default::default()
+        })
+    }
+
+    fn assistant(text: &str) -> Arc<ChatItem> {
+        Arc::new(ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: text.to_owned(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn turn_index_rejects_paginated_head_trimmed_and_missing_user_prefix() {
+        // 1. Paginated log (earlier.is_some()) must return None instead of a relative window index.
+        let paginated = SessionChatLog {
+            items: vec![user("later prompt"), assistant("later reply")],
+            base_index: CHAT_BASE_ORIGIN,
+            seeded: true,
+            earlier: Some(4096),
+            ..Default::default()
+        };
+        assert_eq!(paginated.turn_index_for_abs_idx(CHAT_BASE_ORIGIN), None);
+        assert_eq!(paginated.turn_index_for_abs_idx(CHAT_BASE_ORIGIN + 1), None);
+
+        // 2. Unseeded log with base_index > 0 must return None.
+        let shifted = SessionChatLog {
+            items: vec![user("q"), assistant("a")],
+            base_index: 5,
+            seeded: false,
+            earlier: None,
+            ..Default::default()
+        };
+        assert_eq!(shifted.turn_index_for_abs_idx(5), None);
+        assert_eq!(shifted.turn_index_for_abs_idx(6), None);
+
+        // 3. Head-trimmed log via append_and_trim must return None.
+        let mut trimmed = SessionChatLog::default();
+        trimmed.append_and_trim(
+            vec![
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "q0".into(),
+                    ..Default::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "a0".into(),
+                    ..Default::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "q1".into(),
+                    ..Default::default()
+                },
+            ],
+            2,
+        );
+        assert_eq!(trimmed.turn_index_for_abs_idx(trimmed.base_index), None);
+        assert_eq!(trimmed.turn_index_for_abs_idx(trimmed.base_index + 1), None);
+
+        // 4. Items with no preceding User item must return None (never fall back to 0).
+        let no_user = SessionChatLog {
+            items: vec![assistant("orphan reply"), user("first real prompt")],
+            ..Default::default()
+        };
+        assert_eq!(no_user.turn_index_for_abs_idx(0), None);
+        assert_eq!(no_user.turn_index_for_abs_idx(1), Some(0));
+
+        // 5. Seeded full transcript (earlier == None, not trimmed, base_index <= CHAT_BASE_ORIGIN) works.
+        let full_seeded = SessionChatLog {
+            items: vec![user("q0"), assistant("a0"), user("q1"), assistant("a1")],
+            base_index: CHAT_BASE_ORIGIN,
+            seeded: true,
+            earlier: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            full_seeded.turn_index_for_abs_idx(CHAT_BASE_ORIGIN),
+            Some(0)
+        );
+        assert_eq!(
+            full_seeded.turn_index_for_abs_idx(CHAT_BASE_ORIGIN + 1),
+            Some(0)
+        );
+        assert_eq!(
+            full_seeded.turn_index_for_abs_idx(CHAT_BASE_ORIGIN + 2),
+            Some(1)
+        );
+        assert_eq!(
+            full_seeded.turn_index_for_abs_idx(CHAT_BASE_ORIGIN + 3),
+            Some(1)
+        );
+    }
 }

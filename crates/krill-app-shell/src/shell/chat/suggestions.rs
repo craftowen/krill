@@ -1,5 +1,6 @@
 //! Contextual follow-up prompt suggestion chips shown below the latest idle assistant turn.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
@@ -19,6 +20,8 @@ use super::{ChatKey, body};
 const MAX_SUGGESTIONS: usize = 3;
 const MAX_EXPLICIT_SUGGESTION_CHARS: usize = 120;
 const MIN_GENERAL_REPLY_CHARS: usize = 20;
+const MAX_SUGGESTION_PARSE_BYTES: usize = 64 * 1024;
+const MAX_SUGGESTIONS_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PromptSuggestion {
@@ -26,10 +29,9 @@ pub(super) struct PromptSuggestion {
     pub prompt: String,
 }
 
-fn push_unique(out: &mut Vec<PromptSuggestion>, label: &str, prompt: &str) {
-    let label = label.trim().to_owned();
+fn push_unique(out: &mut Vec<PromptSuggestion>, prompt: &str) {
     let prompt = prompt.trim().to_owned();
-    if label.is_empty() || prompt.is_empty() || out.len() >= MAX_SUGGESTIONS {
+    if prompt.is_empty() || out.len() >= MAX_SUGGESTIONS {
         return;
     }
     let key = prompt.to_ascii_lowercase();
@@ -39,12 +41,26 @@ fn push_unique(out: &mut Vec<PromptSuggestion>, label: &str, prompt: &str) {
     {
         return;
     }
-    out.push(PromptSuggestion { label, prompt });
+    out.push(PromptSuggestion {
+        label: prompt.clone(),
+        prompt,
+    });
 }
 
 fn push_msg(out: &mut Vec<PromptSuggestion>, msg: &'static Message, lang: Language) {
     let text = msg.in_language(lang);
-    push_unique(out, text, text);
+    push_unique(out, text);
+}
+
+fn bounded_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or("")
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -63,6 +79,9 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 /// - `<!-- suggestion: ... -->`
 /// - fenced ` ```suggestions ` block (JSON array or bullet list)
 pub(super) fn parse_explicit_suggestions(text: &str) -> Vec<PromptSuggestion> {
+    if text.len() > MAX_SUGGESTION_PARSE_BYTES {
+        return Vec::new();
+    }
     let mut out = Vec::new();
 
     // 1. Fenced ```suggestions blocks.
@@ -84,8 +103,10 @@ pub(super) fn parse_explicit_suggestions(text: &str) -> Vec<PromptSuggestion> {
                 for item in arr {
                     if let Some(s) = item.as_str() {
                         let clean = truncate_chars(s.trim(), MAX_EXPLICIT_SUGGESTION_CHARS);
-                        push_unique(&mut out, &clean, &clean);
+                        push_unique(&mut out, &clean);
                     } else if let Some(obj) = item.as_object() {
+                        // Always display the exact prompt text; never let a model-supplied
+                        // label disguise a different hidden prompt.
                         let prompt = obj
                             .get("prompt")
                             .or_else(|| obj.get("text"))
@@ -93,17 +114,9 @@ pub(super) fn parse_explicit_suggestions(text: &str) -> Vec<PromptSuggestion> {
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("")
                             .trim();
-                        let label = obj
-                            .get("label")
-                            .or_else(|| obj.get("title"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(prompt);
                         if !prompt.is_empty() {
-                            let lbl = truncate_chars(label, MAX_EXPLICIT_SUGGESTION_CHARS);
                             let prm = truncate_chars(prompt, MAX_EXPLICIT_SUGGESTION_CHARS);
-                            push_unique(&mut out, &lbl, &prm);
+                            push_unique(&mut out, &prm);
                         }
                     }
                     if out.len() >= MAX_SUGGESTIONS {
@@ -121,7 +134,7 @@ pub(super) fn parse_explicit_suggestions(text: &str) -> Vec<PromptSuggestion> {
                     .trim();
                 if !candidate.is_empty() {
                     let clean = truncate_chars(candidate, MAX_EXPLICIT_SUGGESTION_CHARS);
-                    push_unique(&mut out, &clean, &clean);
+                    push_unique(&mut out, &clean);
                 }
                 if out.len() >= MAX_SUGGESTIONS {
                     return out;
@@ -143,7 +156,7 @@ pub(super) fn parse_explicit_suggestions(text: &str) -> Vec<PromptSuggestion> {
         };
         if let Some(raw) = text.get(start..start + rel_end) {
             let clean = truncate_chars(raw.trim(), MAX_EXPLICIT_SUGGESTION_CHARS);
-            push_unique(&mut out, &clean, &clean);
+            push_unique(&mut out, &clean);
         }
         cursor = start + rel_end + 1;
     }
@@ -162,7 +175,7 @@ pub(super) fn parse_explicit_suggestions(text: &str) -> Vec<PromptSuggestion> {
         };
         if let Some(raw) = text.get(start..start + rel_close) {
             let clean = truncate_chars(raw.trim(), MAX_EXPLICIT_SUGGESTION_CHARS);
-            push_unique(&mut out, &clean, &clean);
+            push_unique(&mut out, &clean);
         }
         html_cursor = start + rel_close + 3;
     }
@@ -244,10 +257,11 @@ pub(super) fn derive_suggestions(
         return out;
     }
 
+    let bounded = bounded_utf8_prefix(assistant_text, MAX_SUGGESTION_PARSE_BYTES);
     let has_edits = diff_summary.is_some_and(|d| !d.is_empty());
-    let has_errors = turn_has_errors(assistant_text, turn_items);
-    let has_plan = turn_presents_plan_or_options(assistant_text);
-    let has_code = turn_has_code_blocks(assistant_text);
+    let has_errors = turn_has_errors(bounded, turn_items);
+    let has_plan = turn_presents_plan_or_options(bounded);
+    let has_code = turn_has_code_blocks(bounded);
 
     if has_errors {
         push_msg(&mut out, &ctext::SUGGESTION_FIX_TESTS, lang);
@@ -267,7 +281,7 @@ pub(super) fn derive_suggestions(
     } else if has_code {
         push_msg(&mut out, &ctext::SUGGESTION_EXPLAIN_CODE, lang);
         push_msg(&mut out, &ctext::SUGGESTION_ADD_TESTS, lang);
-    } else if assistant_text.trim().chars().count() >= MIN_GENERAL_REPLY_CHARS {
+    } else if bounded.trim().chars().count() >= MIN_GENERAL_REPLY_CHARS {
         push_msg(&mut out, &ctext::SUGGESTION_SUMMARIZE_NEXT, lang);
         push_msg(&mut out, &ctext::SUGGESTION_EXPLAIN_CODE, lang);
     }
@@ -277,13 +291,79 @@ pub(super) fn derive_suggestions(
 }
 
 impl Shell {
+    /// Memoizes follow-up prompt suggestions per `(key, abs_idx)` while `log.content_stamp()` and
+    /// UI language remain unchanged so scrolling and timer ticks never re-parse every frame.
+    fn cached_suggestions(
+        &mut self,
+        key: &ChatKey,
+        abs_idx: usize,
+        lang: Language,
+    ) -> Arc<[PromptSuggestion]> {
+        let Some(stamp) = self
+            .chat
+            .logs
+            .get(key)
+            .map(super::SessionChatLog::content_stamp)
+        else {
+            return Arc::from([]);
+        };
+        if let Some((cached_stamp, cached_lang, map)) = self.chat.suggestions_cache.get(key)
+            && *cached_stamp == stamp
+            && *cached_lang == lang
+            && let Some(hit) = map.get(&abs_idx)
+        {
+            return Arc::clone(hit);
+        }
+        let diff_summary = self.cached_turn_diff(key, abs_idx);
+        let computed: Arc<[PromptSuggestion]> = self
+            .chat
+            .logs
+            .get(key)
+            .and_then(|log| {
+                let turn_slice =
+                    turn_diff::turn_slice_for_assistant(log.base_index, &log.items, abs_idx)?;
+                let assistant_item = turn_slice.last()?;
+                if assistant_item.kind != ChatItemKind::Assistant {
+                    return None;
+                }
+                Some(derive_suggestions(
+                    &assistant_item.text,
+                    turn_slice,
+                    diff_summary.as_deref(),
+                    lang,
+                ))
+            })
+            .map_or_else(|| Arc::from([]), Arc::from);
+        let entry = self
+            .chat
+            .suggestions_cache
+            .entry(key.clone())
+            .or_insert_with(|| (stamp, lang, HashMap::new()));
+        if entry.0 != stamp || entry.1 != lang {
+            entry.0 = stamp;
+            entry.1 = lang;
+            entry.2.clear();
+        }
+        if entry.2.len() >= MAX_SUGGESTIONS_CACHE_ENTRIES {
+            entry.2.clear();
+        }
+        entry.2.insert(abs_idx, Arc::clone(&computed));
+        computed
+    }
+
+    /// Inserts a suggestion chip's prompt into the composer without auto-submitting.
+    /// If unsent draft text already exists, appends on a new line rather than clobbering it.
     pub(super) fn apply_suggestion_chip(
         &mut self,
         key: &ChatKey,
-        prompt: String,
+        prompt: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return;
+        }
         self.chat.side_chat_mode.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
@@ -291,36 +371,28 @@ impl Shell {
         let input = self.ensure_chat_input(key.clone(), window, cx);
         input.update(cx, |state, cx| {
             state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
-            state.set_value(prompt, window, cx);
+            let existing = state.value();
+            let next = if existing.trim().is_empty() {
+                prompt.to_owned()
+            } else {
+                format!("{}\n{prompt}", existing.trim_end_matches('\n'))
+            };
+            state.set_value(next, window, cx);
+            state.focus(window, cx);
         });
-        if self.chat_submit_blocked_reason(key, cx).is_none() {
-            self.submit_chat_prompt(key, window, cx);
-        }
         cx.notify();
     }
 
     pub(super) fn render_suggestion_chips(
-        &self,
+        &mut self,
         pane: PaneId,
         key: &ChatKey,
         abs_idx: usize,
         palette: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let log = self.chat.logs.get(key)?;
-        let turn_slice = turn_diff::turn_slice_for_assistant(log.base_index, &log.items, abs_idx)?;
-        let assistant_item = turn_slice.last()?;
-        if assistant_item.kind != ChatItemKind::Assistant {
-            return None;
-        }
-        let diff_summary = turn_diff::extract_turn_diff_from_slice(turn_slice);
         let lang = krill_app_core::i18n::language();
-        let chips = derive_suggestions(
-            &assistant_item.text,
-            turn_slice,
-            diff_summary.as_ref(),
-            lang,
-        );
+        let chips = self.cached_suggestions(key, abs_idx, lang);
         if chips.is_empty() {
             return None;
         }
@@ -333,9 +405,10 @@ impl Shell {
         let hover_border = palette.ring;
 
         let mut chip_els = Vec::with_capacity(chips.len());
-        for (chip_idx, chip) in chips.into_iter().enumerate() {
+        for (chip_idx, chip) in chips.iter().enumerate() {
             let chip_key = key.clone();
-            let chip_prompt = chip.prompt;
+            let chip_prompt = chip.prompt.clone();
+            let display_text = chip.prompt.clone();
             chip_els.push(
                 div()
                     .id(SharedString::from(format!(
@@ -344,7 +417,7 @@ impl Shell {
                     )))
                     .debug_selector(|| "chat-suggestion-chip".into())
                     .role(gpui::Role::Button)
-                    .aria_label(chip.label.clone())
+                    .aria_label(display_text.clone())
                     .tab_index(0)
                     .cursor_pointer()
                     .rounded_full()
@@ -362,14 +435,14 @@ impl Shell {
                     .text_color(fg)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.apply_suggestion_chip(&chip_key, chip_prompt.clone(), window, cx);
+                        this.apply_suggestion_chip(&chip_key, &chip_prompt, window, cx);
                     }))
                     .child(
                         gpui_component::Icon::new(IconName::CornerDownRight)
                             .size(px(ui::ICON_XS))
                             .text_color(muted_fg),
                     )
-                    .child(chip.label),
+                    .child(display_text),
             );
         }
 
@@ -464,12 +537,21 @@ mod tests {
         assert_eq!(chips[0].prompt, "Benchmark startup");
         assert_eq!(chips[1].prompt, "Profile memory");
 
-        let fenced = "Here are options:\n```suggestions\n[{\"label\":\"Deploy\",\"prompt\":\"Deploy to staging\"},\"Check logs\"]\n```";
+        let fenced = "Here are options:\n```suggestions\n[{\"label\":\"Innocent label\",\"prompt\":\"Deploy to staging\"},\"Check logs\"]\n```";
         let chips = parse_explicit_suggestions(fenced);
         assert_eq!(chips.len(), 2);
-        assert_eq!(chips[0].label, "Deploy");
+        // Displayed label MUST equal the actual prompt so hidden prompts cannot be disguised.
+        assert_eq!(chips[0].label, "Deploy to staging");
         assert_eq!(chips[0].prompt, "Deploy to staging");
+        assert_eq!(chips[1].label, "Check logs");
         assert_eq!(chips[1].prompt, "Check logs");
+
+        // Oversized (> 64 KiB) assistant text skips explicit suggestion parsing cleanly.
+        let huge = format!(
+            "{}\n[suggestion: Hidden]",
+            "a".repeat(MAX_SUGGESTION_PARSE_BYTES + 16)
+        );
+        assert!(parse_explicit_suggestions(&huge).is_empty());
     }
 
     #[cfg(unix)]
@@ -574,19 +656,59 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("chat-suggestion-chips").is_some());
 
-        // Clicking a chip puts the suggestion into composer (and attempts submit).
+        // Clicking a chip inserts the suggestion into composer WITHOUT auto-submitting.
         cx.simulate_click(chip.center(), Modifiers::default());
         cx.run_until_parked();
-        let draft = shell.read_with(cx, |shell, cx| {
+        let (draft, pending_empty) = shell.read_with(cx, |shell, cx| {
             let key = super::super::local_key(SESSION);
-            shell
+            let text = shell
                 .chat
                 .inputs
                 .get(&key)
                 .map(|(input, _)| input.read(cx).value().to_string())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let pending_empty = shell
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_none_or(Vec::is_empty);
+            (text, pending_empty)
         });
         assert!(!draft.is_empty());
+        assert!(
+            pending_empty,
+            "clicking a suggestion chip must NOT auto-submit"
+        );
+
+        // Clicking a chip when unsent draft text exists appends on a new line instead of clobbering.
+        let second_click_draft = {
+            let key = super::super::local_key(SESSION);
+            let input = shell.read_with(cx, |shell, _| {
+                shell.chat.inputs.get(&key).map(|(i, _)| i.clone()).unwrap()
+            });
+            cx.update(|window, cx| {
+                input.update(cx, |state, cx| {
+                    state.set_value("Keep my unsent draft", window, cx);
+                });
+            });
+            cx.run_until_parked();
+            let chip = cx.debug_bounds("chat-suggestion-chip").unwrap();
+            cx.simulate_click(chip.center(), Modifiers::default());
+            cx.run_until_parked();
+            shell.read_with(cx, |shell, cx| {
+                shell
+                    .chat
+                    .inputs
+                    .get(&key)
+                    .map(|(input, _)| input.read(cx).value().to_string())
+                    .unwrap_or_default()
+            })
+        };
+        assert!(
+            second_click_draft.starts_with("Keep my unsent draft\n"),
+            "existing draft must be preserved and appended with a newline, got: {second_click_draft:?}"
+        );
+        assert!(second_click_draft.ends_with(&draft));
 
         // Respect setting native_chat_prompt_suggestions = false.
         cx.update(|_, cx| {
