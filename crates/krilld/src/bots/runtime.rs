@@ -1080,7 +1080,7 @@ impl BotRuntime {
                 let updated = {
                     // Canonical lock order: sessions -> turn_meta (MB-01).
                     let mut sessions = lock(&inner.sessions);
-                    let mut meta_map = lock(&inner.turn_meta);
+                    let meta_map = lock(&inner.turn_meta);
                     let epoch_matches = meta_map
                         .get(&session_id)
                         .is_some_and(|m| m.label_epoch == epoch);
@@ -1093,9 +1093,6 @@ impl BotRuntime {
                     {
                         binding.label = ai_title;
                         binding.label_source = BotChatLabelSource::Generated;
-                        if let Some(meta) = meta_map.get_mut(&session_id) {
-                            meta.title_gen_in_flight = false;
-                        }
                         true
                     } else {
                         false
@@ -8527,19 +8524,25 @@ mod tests {
             &make_hook_event(hook_payload.clone()),
         );
 
-        // Wait up to 8s for background CLI thread to upgrade Fallback -> Generated.
+        // Wait up to 8s for background CLI thread to upgrade Fallback -> Generated AND finish
+        // persist_bindings() (TitleGenInFlightGuard drops only after persist_bindings completes).
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut upgraded = false;
         while Instant::now() < deadline {
             let guard = lock(&rt.inner.sessions);
+            let meta_guard = lock(&rt.inner.turn_meta);
             if let Some(b) = guard.get(&sid_chat)
                 && b.label_source == BotChatLabelSource::Generated
                 && b.label == "AI 배포 점검"
+                && !meta_guard
+                    .get(&sid_chat)
+                    .is_some_and(|m| m.title_gen_in_flight)
                 && title_gen::available_title_gen_slots() == title_gen::MAX_CONCURRENT_TITLE_GENS
             {
                 upgraded = true;
                 break;
             }
+            drop(meta_guard);
             drop(guard);
             std::thread::sleep(Duration::from_millis(20));
         }
