@@ -1479,7 +1479,7 @@ fn bridge(
     registry: Arc<Registry>,
     hello: ServerHello,
 ) -> io::Result<()> {
-    let (mut local, server) = UnixStream::pair()?;
+    let (mut local, server) = krill_proto::os::socket_pair()?;
     let server_stop = server.try_clone()?;
     let mut outgoing = local.try_clone()?;
     let output = Arc::new(Mutex::new(socket.try_clone()?));

@@ -306,6 +306,110 @@ pub fn augment_windows_path_with(
 #[cfg(unix)]
 pub use std::os::unix::{ffi, fs, net};
 
+/// Creates an unnamed connected pair of `AF_UNIX` sockets without panicking.
+///
+/// - Unix: delegates directly to [`std::os::unix::net::UnixStream::pair`].
+/// - Windows: avoids `uds_windows::UnixStream::pair()` (which unwraps `UnixListener::bind` and
+///   ignores `KRILL_SOCKET_DIR`), binding a short unique socket under `KRILL_SOCKET_DIR` (when
+///   valid and absolute) or `std::env::temp_dir()` and removing the socket file on return.
+///
+/// # Errors
+/// Returns an `io::Error` if no usable socket directory fits within `SUN_PATH_MAX` or if
+/// creating, binding, connecting, or accepting the local socket pair fails.
+pub fn socket_pair() -> std::io::Result<(net::UnixStream, net::UnixStream)> {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::pair()
+    }
+    #[cfg(windows)]
+    {
+        windows_socket_pair()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_socket_pair_dirs(
+    override_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(raw) = override_dir.filter(|v| !v.is_empty()) {
+        let candidate = std::path::PathBuf::from(raw);
+        if candidate.is_absolute() {
+            dirs.push(candidate);
+        }
+    }
+    if !temp_dir.as_os_str().is_empty() && !dirs.iter().any(|d| d == temp_dir) {
+        dirs.push(temp_dir.to_path_buf());
+    }
+    dirs
+}
+
+#[cfg(any(windows, test))]
+fn windows_socket_pair_path(
+    dir: &std::path::Path,
+    pid: u32,
+    seq: u64,
+) -> Option<std::path::PathBuf> {
+    let path = dir.join(format!("kp-{pid}-{seq}.sock"));
+    (path.as_os_str().as_encoded_bytes().len() < crate::daemon::SUN_PATH_MAX).then_some(path)
+}
+
+#[cfg(windows)]
+fn windows_socket_pair() -> std::io::Result<(net::UnixStream, net::UnixStream)> {
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct SocketGuard(std::path::PathBuf);
+    impl Drop for SocketGuard {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    let override_dir = std::env::var_os("KRILL_SOCKET_DIR");
+    let temp_dir = std::env::temp_dir();
+    let dirs = windows_socket_pair_dirs(override_dir.as_deref(), &temp_dir);
+    let pid = std::process::id();
+    let mut last_err: Option<io::Error> = None;
+
+    for dir in dirs {
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            last_err = Some(err);
+            continue;
+        }
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let Some(path) = windows_socket_pair_path(&dir, pid, seq) else {
+            last_err = Some(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket pair directory path exceeds AF_UNIX SUN_PATH_MAX; set a shorter KRILL_SOCKET_DIR",
+            ));
+            continue;
+        };
+        std::fs::remove_file(&path).ok();
+        let _guard = SocketGuard(path.clone());
+        let listener = match net::UnixListener::bind(&path) {
+            Ok(listener) => listener,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let client = net::UnixStream::connect(&path)?;
+        let (server, _) = listener.accept()?;
+        return Ok((server, client));
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no usable directory for Windows AF_UNIX socket pair",
+        )
+    }))
+}
+
 /// 쓰기 측 권한 확장 트레이트(no-op).
 #[cfg(windows)]
 pub mod fs {
@@ -481,5 +585,49 @@ mod tests {
                 "ordinary name must not force verbatim prefix: {ordinary:?}"
             );
         }
+    }
+
+    #[test]
+    fn socket_pair_exchanges_bytes_cleanly() {
+        use std::io::{Read as _, Write as _};
+
+        let (mut a, mut b) = socket_pair().unwrap();
+        a.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        b.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+
+        b.write_all(b"pong").unwrap();
+        a.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"pong");
+    }
+
+    #[test]
+    fn windows_socket_pair_dir_selection_prefers_absolute_override_and_bounds_length() {
+        #[cfg(windows)]
+        let (temp_str, override_str, long_prefix) = (r"C:\tmp", r"C:\krill-sock", r"C:\");
+        #[cfg(not(windows))]
+        let (temp_str, override_str, long_prefix) = ("/tmp", "/var/krill-sock", "/");
+
+        let temp = std::path::Path::new(temp_str);
+        let override_abs = std::ffi::OsStr::new(override_str);
+        let dirs = windows_socket_pair_dirs(Some(override_abs), temp);
+        assert_eq!(
+            dirs,
+            vec![
+                std::path::PathBuf::from(override_str),
+                std::path::PathBuf::from(temp_str)
+            ]
+        );
+
+        let relative = std::ffi::OsStr::new("relative/dir");
+        assert_eq!(
+            windows_socket_pair_dirs(Some(relative), temp),
+            vec![std::path::PathBuf::from(temp_str)]
+        );
+
+        assert!(windows_socket_pair_path(temp, 42, 7).is_some());
+        let too_long = std::path::PathBuf::from(format!("{long_prefix}{}", "a".repeat(100)));
+        assert!(windows_socket_pair_path(&too_long, 42, 7).is_none());
     }
 }
