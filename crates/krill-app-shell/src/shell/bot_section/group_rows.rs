@@ -916,6 +916,7 @@ impl Shell {
             },
         );
         input.update(cx, |s, cx| s.focus(window, cx));
+        self.bot_ui.renaming_chat = None;
         self.bot_ui.renaming_group = Some((host.clone(), gid, input, sub));
         cx.notify();
     }

@@ -18,6 +18,7 @@ pub mod memory_tidy;
 pub mod runtime;
 pub mod secrets;
 pub mod store;
+pub mod title_gen;
 pub mod tool_relay;
 pub mod trackers;
 
@@ -1575,6 +1576,24 @@ impl BotsManager {
             ) {
                 Ok(()) => BotRpcResponse::Ok,
                 Err(err) => err.into_rpc_response(),
+            },
+            BotRpcRequest::RenameBotChat {
+                bot_id,
+                session_id,
+                title,
+            } => match self
+                .runtime
+                .rename_chat(&self.store, &bot_id, session_id, &title)
+            {
+                Ok(new_title) => BotRpcResponse::Text(new_title),
+                Err(err) => BotRpcResponse::Error(err),
+            },
+            BotRpcRequest::RegenerateBotChatTitle { bot_id, session_id } => match self
+                .runtime
+                .regenerate_chat_title(registry, &self.store, &bot_id, session_id)
+            {
+                Ok(new_title) => BotRpcResponse::Text(new_title),
+                Err(err) => BotRpcResponse::Error(err),
             },
             BotRpcRequest::ListBotSessions { bot_id } => BotRpcResponse::BotSessions(
                 self.runtime
@@ -3447,6 +3466,8 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::DeleteBot { .. }
         | BotRpcRequest::StartBotSession { .. }
         | BotRpcRequest::SendBotChatPrompt { .. }
+        | BotRpcRequest::RenameBotChat { .. }
+        | BotRpcRequest::RegenerateBotChatTitle { .. }
         | BotRpcRequest::StartSuggestion { .. }
         | BotRpcRequest::ResetBotChat { .. }
         | BotRpcRequest::StopBotSession { .. }
@@ -5051,6 +5072,8 @@ mod tests {
                 launch_token: None,
                 pid: 1234,
                 label: "Empty".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -5081,6 +5104,8 @@ mod tests {
                 launch_token: None,
                 pid: 1234,
                 label: "Kickoff".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_500,
                 owner_turn_pending: true,
                 last_prompt: Some("Say hello".to_owned()),
@@ -5245,6 +5270,8 @@ mod tests {
                 launch_token: None,
                 pid: 10,
                 label: "Alpha".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: true,
                 last_prompt: None,
@@ -5411,6 +5438,8 @@ mod tests {
                 launch_token: None,
                 pid: 10,
                 label: "Alpha".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -5553,6 +5582,8 @@ mod tests {
                 launch_token: None,
                 pid: 11,
                 label: "Alpha".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -5962,6 +5993,8 @@ mod tests {
                 launch_token: None,
                 pid: 0,
                 label: "Switch Bot".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -6179,6 +6212,8 @@ mod tests {
                 launch_token: None,
                 pid: 0,
                 label: "Refusal Bot".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: true,
                 last_prompt: Some("Check inbox".to_owned()),
@@ -6361,6 +6396,8 @@ mod tests {
                 launch_token: None,
                 pid: 0,
                 label: "Core Bot".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -6575,6 +6612,8 @@ mod tests {
                 launch_token: None,
                 pid: 1,
                 label: "alpha".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_000,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -6915,6 +6954,8 @@ mod tests {
                 launch_token: None,
                 pid: 0,
                 label: "Beta".to_owned(),
+                label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                first_prompt: None,
                 created_at_ms: 1_020,
                 owner_turn_pending: false,
                 last_prompt: None,
@@ -7386,6 +7427,8 @@ mod tests {
                     launch_token: None,
                     pid: std::process::id(),
                     label: "Ops Bot".to_owned(),
+                    label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
                     created_at_ms: bot.created_at_ms + 10,
                     owner_turn_pending: false,
                     last_prompt: None,
@@ -7426,6 +7469,8 @@ mod tests {
                     launch_token: None,
                     pid: 0,
                     label: "Ops Bot Dormant".to_owned(),
+                    label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
                     created_at_ms: bot.created_at_ms + 20,
                     owner_turn_pending: false,
                     last_prompt: None,
@@ -7533,6 +7578,8 @@ mod tests {
                         launch_token: None,
                         pid: 0,
                         label: "Ops Bot Reset".to_owned(),
+                        label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                        first_prompt: None,
                         created_at_ms: bot.created_at_ms + 30 + idx.0,
                         owner_turn_pending: false,
                         last_prompt: None,
@@ -7599,6 +7646,173 @@ mod tests {
                     .all(|m| !m.in_progress)
             );
         }
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn rename_and_regenerate_bot_chat_title_rpc_and_owner_only_guard() {
+        let state =
+            std::env::temp_dir().join(format!("krill-bot-title-rpc-guard-{}", std::process::id()));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(krill_proto::bots::CreateBotParams {
+                name: "GuardBot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("CreateBot should succeed");
+        };
+
+        let home_sid = SessionId(960);
+        let chat_sid = SessionId(961);
+        {
+            let mut sessions = lock(mgr.runtime.sessions_for_test());
+            sessions.insert(
+                home_sid,
+                crate::bots::runtime::BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 1,
+                    label: bot.name.clone(),
+                    label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: bot.created_at_ms.saturating_add(1),
+                    owner_turn_pending: false,
+                    last_prompt: Some("home msg".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            sessions.insert(
+                chat_sid,
+                crate::bots::runtime::BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 2,
+                    label: bot.name.clone(),
+                    label_source: crate::bots::runtime::BotChatLabelSource::Default,
+                    first_prompt: Some("원래 첫 질문입니다".to_owned()),
+                    created_at_ms: bot.created_at_ms.saturating_add(2),
+                    owner_turn_pending: false,
+                    last_prompt: Some("원래 첫 질문입니다".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+
+        // Bot-session peer is denied both RenameBotChat and RegenerateBotChatTitle (owner-only).
+        let denied_rename = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(home_sid),
+            false,
+            BotRpcRequest::RenameBotChat {
+                bot_id: bot.id.clone(),
+                session_id: chat_sid,
+                title: "Hijack".to_owned(),
+            },
+        );
+        assert!(
+            matches!(denied_rename, BotRpcResponse::Error(_)),
+            "bot session peer must be denied RenameBotChat: {denied_rename:?}"
+        );
+        let denied_regen = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(home_sid),
+            false,
+            BotRpcRequest::RegenerateBotChatTitle {
+                bot_id: bot.id.clone(),
+                session_id: chat_sid,
+            },
+        );
+        assert!(
+            matches!(denied_regen, BotRpcResponse::Error(_)),
+            "bot session peer must be denied RegenerateBotChatTitle: {denied_regen:?}"
+        );
+
+        // Observer peer is denied both write RPCs.
+        let obs_rename = mgr.handle_rpc_for_peer(
+            &reg,
+            None,
+            true,
+            BotRpcRequest::RenameBotChat {
+                bot_id: bot.id.clone(),
+                session_id: chat_sid,
+                title: "Observer".to_owned(),
+            },
+        );
+        assert!(matches!(obs_rename, BotRpcResponse::Error(_)));
+
+        // Owner can rename non-home chat and regenerate title.
+        assert_eq!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::RenameBotChat {
+                    bot_id: bot.id.clone(),
+                    session_id: chat_sid,
+                    title: "  수동 채팅 이름  ".to_owned(),
+                },
+            ),
+            BotRpcResponse::Text("수동 채팅 이름".to_owned())
+        );
+        assert_eq!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::RegenerateBotChatTitle {
+                    bot_id: bot.id.clone(),
+                    session_id: chat_sid,
+                },
+            ),
+            BotRpcResponse::Text("원래 첫 질문입니다".to_owned())
+        );
+
+        // Home Chat rejects both RPCs cleanly.
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::RenameBotChat {
+                    bot_id: bot.id.clone(),
+                    session_id: home_sid,
+                    title: "Nope".to_owned(),
+                },
+            ),
+            BotRpcResponse::Error(ref msg) if msg.contains("Home Chat")
+        ));
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::RegenerateBotChatTitle {
+                    bot_id: bot.id.clone(),
+                    session_id: home_sid,
+                },
+            ),
+            BotRpcResponse::Error(ref msg) if msg.contains("Home Chat")
+        ));
 
         mgr.shutdown();
         fs::remove_dir_all(&state).ok();

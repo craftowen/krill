@@ -110,6 +110,7 @@ impl UsageStop {
 pub(super) struct ChatFacts {
     pub session: SessionId,
     pub home: bool,
+    pub can_regenerate_title: bool,
     pub title: SharedString,
     pub working: bool,
     pub needs_you: bool,
@@ -305,6 +306,9 @@ impl Shell {
                 ChatFacts {
                     session: s.session_id,
                     home,
+                    can_regenerate_title: !home
+                        && s.kind == krill_proto::bots::BotSessionKind::Chat
+                        && s.link_id.is_none(),
                     title: crate::shell::bot_panel::chat_title(bot, s),
                     working,
                     needs_you,
@@ -1290,6 +1294,7 @@ impl Shell {
             s.focus(window, cx);
             s.select_all(window, cx);
         });
+        self.bot_ui.renaming_chat = None;
         self.bot_ui.renaming = Some((host.clone(), bot_id.clone(), input, sub));
         cx.notify();
     }

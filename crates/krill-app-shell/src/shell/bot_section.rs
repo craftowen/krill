@@ -127,6 +127,19 @@ pub(super) struct BotUi {
     pub renaming: Option<(HostId, BotId, Entity<InputState>, Subscription)>,
     /// The group row being renamed in place.
     pub renaming_group: Option<(HostId, String, Entity<InputState>, Subscription)>,
+    /// The non-home bot chat row being renamed in place (`in_panel` distinguishes the right
+    /// bot panel from the left sidebar so only the originating view draws the inline input).
+    pub renaming_chat: Option<(
+        HostId,
+        BotId,
+        krill_proto::SessionId,
+        Entity<InputState>,
+        Subscription,
+        bool,
+    )>,
+    /// Follow-up sidebar refresh tasks scheduled after `RegenerateBotChatTitle` so async
+    /// CLI-generated titles appear promptly without waiting for the background poll interval.
+    pub title_refresh_tasks: HashMap<(HostId, krill_proto::SessionId), Task<()>>,
     /// Decoded `avatar.png` per `(host, bot)` and the config time it belongs to (`None`: unreadable,
     /// so the poll doesn't fetch it again until the bot changes).
     pub avatars: BotAvatarCache,
@@ -1100,6 +1113,14 @@ impl Shell {
             .is_some_and(|(h, id, _, _)| h == &host_owned && id == &bot_id)
         {
             self.bot_ui.renaming = None;
+        }
+        if self
+            .bot_ui
+            .renaming_chat
+            .as_ref()
+            .is_some_and(|(h, id, _, _, _, _)| h == &host_owned && id == &bot_id)
+        {
+            self.bot_ui.renaming_chat = None;
         }
         if focused_deleted
             || self
