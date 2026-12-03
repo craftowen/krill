@@ -273,6 +273,28 @@ impl Shell {
                 ChatBodySegment::Code { lang, code } => {
                     let code_idx = next_code_idx;
                     next_code_idx += 1;
+                    if krill_app_core::settings::native_chat_inline_visuals(cx)
+                        && let Some(visual) =
+                            super::inline_visual::parse_inline_visual(lang.as_ref(), code.as_ref())
+                    {
+                        let visual_el = self.render_inline_visual_block(
+                            &visual,
+                            &super::inline_visual::VisualBlockCtx {
+                                pane,
+                                session,
+                                key: style.key,
+                                abs_idx,
+                                code_idx,
+                                epoch,
+                                lang: lang.as_ref(),
+                                code,
+                                palette: style.palette,
+                            },
+                            cx,
+                        );
+                        container = container.child(visual_el);
+                        continue;
+                    }
                     let display_lang = normalize_code_language(lang.as_ref());
                     let is_copied = self.chat.copied_code.as_ref().is_some_and(|(k, target)| {
                         k == style.key && target.abs_idx == abs_idx && target.block_idx == code_idx
@@ -1571,6 +1593,24 @@ impl Shell {
                 let meta_group =
                     SharedString::from(format!("chat-assistant-row-{}-{abs_idx}", pane.get()));
 
+                let turn_settled =
+                    !is_last_row || agent_state != krill_proto::control::AgentState::Working;
+                let turn_diff_card = (turn_settled
+                    && krill_app_core::settings::native_chat_turn_diff_summary(cx))
+                .then(|| self.render_turn_diff_card(pane, &key, abs_idx, palette, cx))
+                .flatten();
+                let has_pending_prompts = self
+                    .chat
+                    .pending_prompts
+                    .get(&key)
+                    .is_some_and(|pending| !pending.is_empty());
+                let suggestion_chips = (latest_response
+                    && turn_settled
+                    && !has_pending_prompts
+                    && krill_app_core::settings::native_chat_prompt_suggestions(cx))
+                .then(|| self.render_suggestion_chips(pane, &key, abs_idx, palette, cx))
+                .flatten();
+
                 // Orca's `NativeChatAgentControls`: Copy, Quote, Retry, Fork, scroll to top, time.
                 // Shown on the latest response, on hover elsewhere.
                 let assistant_el = div()
@@ -1582,6 +1622,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(body)
+                    .children(turn_diff_card)
                     .children(show_footer.then(|| {
                         div()
                             .mt_1()
@@ -1599,7 +1640,8 @@ impl Shell {
                             .children(open_file_button)
                             .child(scroll_top_btn)
                             .children(time_badge)
-                    }));
+                    }))
+                    .children(suggestion_chips);
 
                 return div()
                     .w_full()

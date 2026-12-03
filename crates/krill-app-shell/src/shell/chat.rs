@@ -43,14 +43,17 @@ mod catalog;
 mod code_view;
 mod composer;
 mod images;
+mod inline_visual;
 mod prompt;
 #[cfg(test)]
 mod prompt_tests;
 mod rate_limit;
 pub(crate) mod selection_quote;
 mod side_chat;
+mod suggestions;
 #[cfg(test)]
 mod tests;
+mod turn_diff;
 #[cfg(test)]
 mod ui_tests;
 mod view;
@@ -315,6 +318,8 @@ pub(crate) struct SessionChatLog {
     expanded_user_messages: BTreeSet<usize>,
     expanded_notices: BTreeSet<usize>,
     wrapped_code: BTreeSet<(usize, usize)>,
+    expanded_turn_diffs: BTreeSet<usize>,
+    visual_source_mode: BTreeSet<(usize, usize)>,
     timing: work_run::WorkRunTimingState,
     cached_feed: Option<Arc<work_run::DisplayFeed>>,
     pub answered: BTreeSet<String>,
@@ -506,6 +511,29 @@ impl SessionChatLog {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub(super) fn is_turn_diff_expanded(&self, abs_idx: usize) -> bool {
+        self.expanded_turn_diffs.contains(&abs_idx)
+    }
+
+    pub(super) fn toggle_turn_diff(&mut self, abs_idx: usize) {
+        if !self.expanded_turn_diffs.remove(&abs_idx) {
+            self.expanded_turn_diffs.insert(abs_idx);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn is_visual_source_mode(&self, abs_idx: usize, code_idx: usize) -> bool {
+        self.visual_source_mode.contains(&(abs_idx, code_idx))
+    }
+
+    pub(super) fn toggle_visual_source_mode(&mut self, abs_idx: usize, code_idx: usize) {
+        let key = (abs_idx, code_idx);
+        if !self.visual_source_mode.remove(&key) {
+            self.visual_source_mode.insert(key);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub(super) fn reset_transcript(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.replace_on_next_poll = false;
@@ -520,6 +548,8 @@ impl SessionChatLog {
         self.expanded_user_messages.clear();
         self.expanded_notices.clear();
         self.wrapped_code.clear();
+        self.expanded_turn_diffs.clear();
+        self.visual_source_mode.clear();
         self.timing.clear();
         self.cached_feed = None;
         self.multi_selected.clear();
@@ -576,6 +606,14 @@ impl SessionChatLog {
             .into_iter()
             .map(|(idx, code)| (idx.saturating_add(delta), code))
             .collect();
+        self.expanded_turn_diffs = std::mem::take(&mut self.expanded_turn_diffs)
+            .into_iter()
+            .map(|idx| idx.saturating_add(delta))
+            .collect();
+        self.visual_source_mode = std::mem::take(&mut self.visual_source_mode)
+            .into_iter()
+            .map(|(idx, code)| (idx.saturating_add(delta), code))
+            .collect();
         if let Some(unread) = self.unread_from.as_mut() {
             *unread = unread.saturating_add(delta);
         }
@@ -628,6 +666,8 @@ impl SessionChatLog {
             self.expanded_user_messages.retain(|index| *index >= base);
             self.expanded_notices.retain(|index| *index >= base);
             self.wrapped_code.retain(|(index, _)| *index >= base);
+            self.expanded_turn_diffs.retain(|index| *index >= base);
+            self.visual_source_mode.retain(|(index, _)| *index >= base);
             self.consumed_user_indices.retain(|index| *index >= base);
             self.observed_user_at_ms.retain(|index, _| *index >= base);
             self.timing.migrate_head_drain(old_run_abs_start, base);
