@@ -884,6 +884,9 @@ impl Shell {
             self.change(true, cx, |l| {
                 l.new_tab_after(l.tabs().len().saturating_sub(1));
                 if let Some(pane) = l.focused() {
+                    if l.host(pane) != &host {
+                        l.clear_launch(pane);
+                    }
                     l.set_host(pane, host.clone());
                     l.set_group_pane(pane, Some(target.clone()));
                     opened = Some(pane);
@@ -4121,8 +4124,74 @@ impl Shell {
                     }
                 }),
             )
+            .capture_action(cx.listener({
+                let key_up = key.clone();
+                let inp_up = input_state.clone();
+                move |this, _: &gpui_component::input::MoveUp, window, cx| {
+                    if Self::chat_input_is_composing(&inp_up, window, cx) {
+                        return;
+                    }
+                    let draft_now = inp_up.read(cx).value().to_string();
+                    let cursor_now = inp_up.read(cx).cursor();
+                    let members_now = this.group_members_for_key(&key_up);
+                    if let Some((_, _, candidates)) =
+                        this.active_group_mention(&key_up, &draft_now, cursor_now, &members_now)
+                    {
+                        if let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&key_up) {
+                            let len = candidates.len();
+                            room.mention_selected = if room.mention_selected == 0 {
+                                len.saturating_sub(1)
+                            } else {
+                                room.mention_selected.saturating_sub(1)
+                            };
+                            room.mention_scroll.scroll_to_item(room.mention_selected);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }))
+            .capture_action(cx.listener({
+                let key_down = key.clone();
+                let inp_down = input_state.clone();
+                move |this, _: &gpui_component::input::MoveDown, window, cx| {
+                    if Self::chat_input_is_composing(&inp_down, window, cx) {
+                        return;
+                    }
+                    let draft_now = inp_down.read(cx).value().to_string();
+                    let cursor_now = inp_down.read(cx).cursor();
+                    let members_now = this.group_members_for_key(&key_down);
+                    if let Some((_, _, candidates)) =
+                        this.active_group_mention(&key_down, &draft_now, cursor_now, &members_now)
+                    {
+                        if let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&key_down) {
+                            let len = candidates.len().max(1);
+                            room.mention_selected = (room.mention_selected + 1) % len;
+                            room.mention_scroll.scroll_to_item(room.mention_selected);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }))
+            .capture_action(cx.listener({
+                let key_tab = key.clone();
+                let inp_tab = input_state.clone();
+                move |this, _: &gpui_component::input::IndentInline, window, cx| {
+                    if Self::chat_input_is_composing(&inp_tab, window, cx) {
+                        return;
+                    }
+                    if this.accept_active_group_mention(&key_tab, &inp_tab, window, cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.modifiers.modified()
+                if window.default_prevented()
+                    || ev.keystroke.modifiers.modified()
                     || Self::chat_input_is_composing(&inp_kbd, window, cx)
                 {
                     return;

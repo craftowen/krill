@@ -628,8 +628,8 @@ impl Shell {
                     }
                     this.commit_rename_bot_chat(cx);
                 }
-                InputEvent::Blur => {
-                    this.cancel_rename_bot_chat(cx);
+                InputEvent::Blur if this.bot_ui.renaming_chat.take().is_some() => {
+                    Self::defer_notify(cx);
                 }
                 _ => {}
             },

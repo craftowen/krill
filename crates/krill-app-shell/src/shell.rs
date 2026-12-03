@@ -985,6 +985,15 @@ pub struct Shell {
     pub(super) pending_running_close: Option<(PendingRunningClose, bool)>,
     /// 기본 계정 전환 뒤 옮길 실행 중 세션을 고르는 모달.
     session_switch: Option<session_switch_modal::SessionSwitchModal>,
+    /// `(호스트, 공급자)`별 진행 중인 세션 전환 진단 작업과 세대 번호.
+    session_switch_inspect_gen: u64,
+    session_switch_inspect_tasks: HashMap<
+        (
+            krill_app_core::hosts::HostId,
+            krill_proto::usage::ProviderKind,
+        ),
+        (u64, Task<()>),
+    >,
     /// OWE-870: 탭 이름 인라인 편집.
     tab_rename: Option<tabs::TabRename>,
     pane_rename: Option<tabs::TabRename>,
@@ -1729,6 +1738,8 @@ impl Shell {
             tab_dialog_previous_focus: None,
             pending_running_close: None,
             session_switch: None,
+            session_switch_inspect_gen: 0,
+            session_switch_inspect_tasks: HashMap::new(),
             tab_rename: None,
             pane_rename: None,
             surface_bounds: Rc::default(),
@@ -3889,9 +3900,10 @@ impl Shell {
         }
         self.change(true, cx, |l| {
             l.new_tab();
-            if host.is_remote()
-                && let Some(pane) = l.focused()
-            {
+            if let Some(pane) = l.focused() {
+                if l.host(pane) != &host {
+                    l.clear_launch(pane);
+                }
                 l.set_host(pane, host);
             }
         });
@@ -5150,9 +5162,7 @@ impl Shell {
             self.change(true, cx, |l| {
                 l.new_tab();
                 if let Some(pane) = l.focused() {
-                    if target_host.is_remote() {
-                        l.set_host(pane, target_host);
-                    }
+                    l.set_host(pane, target_host);
                     l.set_launch(
                         pane,
                         Create {
@@ -5395,9 +5405,7 @@ impl Shell {
         self.change(true, cx, |l| {
             l.new_tab();
             let pane = l.active_tab().focused;
-            if host.is_remote() {
-                l.set_host(pane, host);
-            }
+            l.set_host(pane, host);
             l.set_launch(
                 pane,
                 Create {
@@ -7523,6 +7531,9 @@ impl Shell {
             } else {
                 l.new_tab();
                 if let Some(pane) = l.focused() {
+                    if l.host(pane) != &host {
+                        l.clear_launch(pane);
+                    }
                     l.set_host(pane, host);
                     l.set_session(pane, session);
                 }
@@ -10587,6 +10598,24 @@ impl Render for Shell {
                 }
                 this.open_bots(Some(window), cx);
             }))
+            .capture_action(
+                cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+                    if this.layout.mru_switching() {
+                        this.layout.cancel_mru();
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if !this.has_blocking_overlay()
+                        && !this.has_dialog_or_viewer_overlay()
+                        && this.cancel_active_voice_dictation(window, cx)
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 krill_app_core::star_nag::record_key_down(&e.keystroke.key, cx);
                 if this.layout.mru_switching() && e.keystroke.key == "escape" {

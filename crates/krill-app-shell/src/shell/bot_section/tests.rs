@@ -5014,3 +5014,187 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
         "RegenerateBotChatTitle RPC must be dispatched"
     );
 }
+
+#[gpui::test]
+fn group_chat_mention_autocomplete_handles_up_down_and_tab_actions(cx: &mut TestAppContext) {
+    use crate::shell::bot_group_chat::{GroupRoomKey, RoomState};
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupReplyAudience, BotGroupRoomView, BotGroupSummary, BotRpcResponse,
+    };
+
+    let (view, cx) = open(cx, state_path("bot-group-mention-arrows-tab"));
+    let grp = BotGroupChat {
+        id: "grp-mention-nav".into(),
+        name: "Mention Nav Crew".into(),
+        bot_ids: vec![BotId::new("alice").unwrap(), BotId::new("bob").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let room_view = BotGroupRoomView {
+        group: grp.clone(),
+        reply_audience: BotGroupReplyAudience::All,
+        threads: Vec::new(),
+        active_thread_id: None,
+        messages: Vec::new(),
+        has_earlier: false,
+        active_turns: Vec::new(),
+    };
+    let rv_clone = room_view.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall =
+        Arc::new(move |_| Ok(BotRpcResponse::GroupRoom(rv_clone.clone())));
+    let room_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: None,
+    };
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc.clone());
+            s.apply_sidebar_state(
+                0,
+                vec![
+                    bot("alice", "Alice", "", vec![chat("alice", 61, "")]),
+                    bot("bob", "Bob", "", vec![chat("bob", 62, "")]),
+                ],
+                vec![BotGroupSummary {
+                    group: grp.clone(),
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                }],
+                cx,
+            );
+            s.bot_ui.group_chat.rooms.insert(
+                room_key.clone(),
+                RoomState {
+                    room: Some(room_view),
+                    last_poll_ms: 1,
+                    ..RoomState::default()
+                },
+            );
+            s.open_bot_group(&grp.id, None, Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.group_chat.rooms[&room_key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                st.set_value("@", window, cx);
+                st.set_cursor_position(gpui_component::input::Position::new(0, 1), window, cx);
+            });
+            s.bot_ui.group_chat.rooms.get_mut(&room_key).unwrap().draft = "@".into();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("group-mention-menu").is_some(),
+        "typing '@' in group composer must open group-mention-menu"
+    );
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.bot_ui.group_chat.rooms[&room_key].mention_selected, 1,
+            "Down must advance group mention selection via capture_action(MoveDown)"
+        );
+    });
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.bot_ui.group_chat.rooms[&room_key].mention_selected, 0,
+            "Up must move group mention selection back via capture_action(MoveUp)"
+        );
+    });
+
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        let val = s.bot_ui.group_chat.rooms[&room_key]
+            .composer
+            .as_ref()
+            .unwrap()
+            .0
+            .read(cx)
+            .value()
+            .to_string();
+        assert!(
+            val.starts_with('@')
+                && val.ends_with(' ')
+                && !val.contains('\t')
+                && val.trim().len() > 1,
+            "Tab must accept the highlighted mention instead of indenting, got: {val:?}"
+        );
+    });
+
+    // When the @mention popup is NOT open, Up/Down must still perform normal multiline cursor editing.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let input = s.bot_ui.group_chat.rooms[&room_key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            input.update(cx, |st, cx| {
+                st.focus(window, cx);
+                st.set_value("first line\nsecond line", window, cx);
+                st.set_cursor_position(gpui_component::input::Position::new(1, 3), window, cx);
+            });
+            s.bot_ui.group_chat.rooms.get_mut(&room_key).unwrap().draft =
+                "first line\nsecond line".into();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("group-mention-menu").is_none(),
+        "plain multiline text must not open group-mention-menu"
+    );
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        let pos = s.bot_ui.group_chat.rooms[&room_key]
+            .composer
+            .as_ref()
+            .unwrap()
+            .0
+            .read(cx)
+            .cursor_position();
+        assert_eq!(
+            pos.line, 0,
+            "Up without mention popup must move cursor to previous line"
+        );
+    });
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        let pos = s.bot_ui.group_chat.rooms[&room_key]
+            .composer
+            .as_ref()
+            .unwrap()
+            .0
+            .read(cx)
+            .cursor_position();
+        assert_eq!(
+            pos.line, 1,
+            "Down without mention popup must move cursor to next line"
+        );
+    });
+}

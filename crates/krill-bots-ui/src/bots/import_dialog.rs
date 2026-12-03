@@ -79,7 +79,7 @@ pub(super) struct ImportDialog {
     pub imported_sources: Vec<(String, BotId)>,
     pub picture: PictureState,
     pub runs_on: Option<BotAgentSetup>,
-    scan_task: Option<Task<()>>,
+    pub(super) scan_task: Option<Task<()>>,
     subs: Vec<Subscription>,
 }
 
@@ -2195,5 +2195,86 @@ mod tests {
                 Some(created.id.clone())
             );
         }
+    }
+
+    #[gpui::test]
+    fn host_target_change_resets_import_dialog_creating_flag_so_escape_closes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let rpc: super::super::BotRpcCall = Arc::new(|_| Ok(BotRpcResponse::Ok));
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let closed = Arc::new(AtomicUsize::new(0));
+        let closed_sub = Arc::clone(&closed);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let mut v = View::with_rpc(rpc, None, cx);
+            v.screen = super::super::Screen::Import;
+            window.focus(&v.focus, cx);
+            v
+        });
+        vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, _: &super::super::Close, _| {
+                closed_sub.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+        });
+        vcx.run_until_parked();
+
+        // Simulate in-flight import creation/scan + topic read, then trigger a host target change.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.import_dialog.creating = true;
+                v.import_dialog.scanning = true;
+                v.import_dialog.scan_task = Some(cx.spawn(async move |_, _| {
+                    std::future::pending::<()>().await;
+                }));
+                v.import_create_task = Some(cx.spawn(async move |_, _| {
+                    std::future::pending::<()>().await;
+                }));
+                v.soul_memory.topic_loading = true;
+                v.topic_read_task = Some(cx.spawn(async move |_, _| {
+                    std::future::pending::<()>().await;
+                }));
+                v.rpc_is_mock = false;
+                v.set_host_target(HostId::Remote("host-reconnected".into()), None, Vec::new(), cx);
+                assert!(
+                    !v.import_dialog.creating,
+                    "set_host_target must clear import_dialog.creating when cancelling import_create_task"
+                );
+                assert!(
+                    !v.import_dialog.scanning,
+                    "set_host_target must clear import_dialog.scanning"
+                );
+                assert!(
+                    v.import_dialog.scan_task.is_none(),
+                    "set_host_target must cancel import_dialog.scan_task"
+                );
+                assert!(
+                    !v.soul_memory.topic_loading,
+                    "set_host_target must clear soul_memory.topic_loading"
+                );
+            });
+        });
+        vcx.run_until_parked();
+
+        // Escape must now close the import modal instead of being permanently locked out.
+        vcx.update(|window, cx| {
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert_eq!(
+            closed.load(Ordering::SeqCst),
+            1,
+            "Escape must emit Close after host target change clears import_dialog.creating"
+        );
     }
 }
