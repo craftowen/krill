@@ -1321,6 +1321,34 @@ enum Action {
         #[serde(default)]
         target_lang: Option<String>,
     },
+    #[serde(rename = "voice.stream_start")]
+    VoiceStreamStart {
+        #[serde(default)]
+        sample_rate: Option<u32>,
+        #[serde(default)]
+        target_kind: Option<String>,
+        #[serde(default)]
+        target_id: Option<String>,
+        #[serde(default)]
+        refine: Option<bool>,
+        #[serde(default)]
+        target_lang: Option<String>,
+    },
+    #[serde(rename = "voice.stream_feed")]
+    VoiceStreamFeed {
+        stream_id: String,
+        pcm_s16le_b64: String,
+    },
+    #[serde(rename = "voice.stream_finish")]
+    VoiceStreamFinish {
+        stream_id: String,
+        #[serde(default)]
+        pcm_s16le_b64: Option<String>,
+    },
+    #[serde(rename = "voice.stream_cancel")]
+    VoiceStreamCancel {
+        stream_id: String,
+    },
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3595,21 +3623,39 @@ impl Backend {
                 target_lang,
             } => {
                 let b64 = data_b64.or(audio_wav_b64).ok_or_else(invalid)?;
-                let wav_chunk = crate::voice::bridge::base64_decode(&b64)?;
+                let total = total_chunks.unwrap_or(1);
                 let kind = target_kind
                     .as_deref()
                     .and_then(krill_proto::voice::VoiceTargetKind::parse_str);
+                let (wav_chunk, passthrough_b64) = if total <= 1 {
+                    let trimmed = b64.trim();
+                    if trimmed.is_empty()
+                        || !trimmed.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(
+                                    b,
+                                    b'+' | b'/' | b'=' | b'-' | b'_' | b' ' | b'\n' | b'\r'
+                                )
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    (Vec::new(), Some(trimmed.to_owned()))
+                } else {
+                    (crate::voice::bridge::base64_decode(&b64)?, None)
+                };
                 let reply = self
                     .voice_service()
                     .transcribe(crate::voice::TranscribeInput {
                         audio_wav: wav_chunk,
+                        audio_wav_b64: passthrough_b64,
                         target_kind: kind,
                         target_id: target_id.as_deref(),
                         refine_override: refine,
                         target_lang: target_lang.as_deref(),
                         upload_id: upload_id.as_deref(),
                         chunk_index: chunk_index.unwrap_or(0),
-                        total_chunks: total_chunks.unwrap_or(1),
+                        total_chunks: total,
                     })?;
                 match reply {
                     krill_proto::voice::VoiceReply::ChunkAccepted {
@@ -3634,6 +3680,76 @@ impl Backend {
                     krill_proto::voice::VoiceReply::Error(msg) => Err(io::Error::other(msg)),
                     _ => Err(invalid()),
                 }
+            }
+            Action::VoiceStreamStart {
+                sample_rate,
+                target_kind,
+                target_id,
+                refine,
+                target_lang,
+            } => {
+                let kind = target_kind
+                    .as_deref()
+                    .and_then(krill_proto::voice::VoiceTargetKind::parse_str);
+                let cwd = match (kind, target_id.as_deref()) {
+                    (Some(k), Some(id)) => self
+                        .registry
+                        .upgrade()
+                        .and_then(|reg| reg.voice_target_cwd(k, id)),
+                    _ => None,
+                };
+                let (stream_id, live) =
+                    self.voice_service()
+                        .stream_start(crate::voice::StreamStartInput {
+                            target_kind: kind,
+                            target_id: target_id.as_deref(),
+                            target_cwd: cwd,
+                            refine_override: refine,
+                            target_lang: target_lang.as_deref(),
+                            sample_rate: sample_rate.unwrap_or(16_000),
+                        })?;
+                Ok(json!({
+                    "ok": true,
+                    "stream_id": stream_id,
+                    "live": live,
+                }))
+            }
+            Action::VoiceStreamFeed {
+                stream_id,
+                pcm_s16le_b64,
+            } => {
+                let pcm = crate::voice::bridge::base64_decode(&pcm_s16le_b64)?;
+                if pcm.len() > krill_proto::voice::MAX_VOICE_AUDIO_CHUNK_BYTES {
+                    return Err(invalid());
+                }
+                self.voice_service().stream_feed(&stream_id, &pcm)?;
+                Ok(json!({"ok": true}))
+            }
+            Action::VoiceStreamFinish {
+                stream_id,
+                pcm_s16le_b64,
+            } => {
+                let tail = match pcm_s16le_b64.as_deref().map(str::trim) {
+                    Some(b64) if !b64.is_empty() => crate::voice::bridge::base64_decode(b64)?,
+                    _ => Vec::new(),
+                };
+                if tail.len() > krill_proto::voice::MAX_VOICE_AUDIO_CHUNK_BYTES {
+                    return Err(invalid());
+                }
+                let res = self.voice_service().stream_finish(&stream_id, &tail)?;
+                Ok(json!({
+                    "silence": res.silence,
+                    "raw": res.raw,
+                    "text": res.text,
+                    "refined": res.refined,
+                    "refine_error": res.refine_error,
+                    "asr_ms": res.asr_ms,
+                    "refine_ms": res.refine_ms,
+                }))
+            }
+            Action::VoiceStreamCancel { stream_id } => {
+                self.voice_service().stream_cancel(&stream_id);
+                Ok(json!({"ok": true}))
             }
             Action::VoiceFeedback {
                 before,

@@ -20,8 +20,8 @@ use super::vocab::extract_vocab_tokens;
 const MAX_CACHED_TARGETS: usize = 64;
 /// 대상당 보관하는 최근 대화 턴 수.
 const MAX_STORED_TURNS: usize = 6;
-/// `surrounding` 최대 UTF-16 코드 유닛 길이(Pipito 로컬 브리지 계약).
-pub const MAX_SURROUNDING_UTF16: usize = 550;
+/// `surrounding` 최대 UTF-16 코드 유닛 길이(Pipito 릴레이 `PROMPT_SURROUNDING = 200`과 정렬).
+pub const MAX_SURROUNDING_UTF16: usize = 200;
 /// `session_vocab` 최대 단어 수.
 pub const MAX_SESSION_VOCAB: usize = 40;
 /// 워크스페이스 Git 브랜치·변경 파일 비동기 갱신 최소 주기(TTL >= 60초).
@@ -521,8 +521,8 @@ fn format_surrounding(turns: &VecDeque<(String, String)>) -> String {
     if turns.is_empty() {
         return String::new();
     }
-    // 최근 2~3턴을 선택한다.
-    let take_count = turns.len().min(3);
+    // 최근 2턴을 골라 가장 최신 발화가 200 UTF-16자 창에 남도록 뒤쪽을 보존한다.
+    let take_count = turns.len().min(2);
     let start = turns.len().saturating_sub(take_count);
     let mut lines = Vec::with_capacity(take_count);
     for (role, text) in turns.iter().skip(start) {
@@ -531,11 +531,29 @@ fn format_surrounding(turns: &VecDeque<(String, String)>) -> String {
             "assistant" | "bot" | "agent" => "A",
             _ => role.as_str(),
         };
-        let snippet = truncate_utf16(text, 200);
+        let snippet = truncate_utf16(text, 120);
         lines.push(format!("{label}: {snippet}"));
     }
     let joined = lines.join("\n");
-    truncate_utf16(&joined, MAX_SURROUNDING_UTF16)
+    truncate_utf16_tail(&joined, MAX_SURROUNDING_UTF16)
+}
+
+fn truncate_utf16_tail(s: &str, max_units: usize) -> String {
+    let total: usize = s.chars().map(char::len_utf16).sum();
+    if total <= max_units {
+        return s.to_owned();
+    }
+    let mut skip_units = total.saturating_sub(max_units);
+    let mut start_byte = 0;
+    for (idx, ch) in s.char_indices() {
+        if skip_units == 0 {
+            start_byte = idx;
+            break;
+        }
+        skip_units = skip_units.saturating_sub(ch.len_utf16());
+        start_byte = idx + ch.len_utf8();
+    }
+    s.get(start_byte..).unwrap_or("").to_owned()
 }
 
 #[must_use]
