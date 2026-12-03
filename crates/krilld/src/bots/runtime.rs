@@ -8984,19 +8984,20 @@ mod tests {
             &make_hook_event(hook_payload.clone()),
         );
 
-        // Wait up to 3s for background CLI thread to upgrade Fallback -> Generated and persist.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // Wait up to 8s for background CLI thread to upgrade Fallback -> Generated AND finish
+        // persist_bindings() (TitleGenInFlightGuard drops only after persist_bindings completes).
+        let deadline = Instant::now() + Duration::from_secs(8);
         let mut upgraded = false;
         while Instant::now() < deadline {
             let guard = lock(&rt.inner.sessions);
             let meta_guard = lock(&rt.inner.turn_meta);
-            let still_in_flight = meta_guard
-                .get(&sid_chat)
-                .is_some_and(|m| m.title_gen_in_flight);
             if let Some(b) = guard.get(&sid_chat)
                 && b.label_source == BotChatLabelSource::Generated
                 && b.label == "AI 배포 점검"
-                && !still_in_flight
+                && !meta_guard
+                    .get(&sid_chat)
+                    .is_some_and(|m| m.title_gen_in_flight)
+                && title_gen::available_title_gen_slots() == title_gen::MAX_CONCURRENT_TITLE_GENS
             {
                 upgraded = true;
                 break;
@@ -9095,8 +9096,20 @@ mod tests {
             .unwrap();
         assert_eq!(renamed, "내 수동 제목");
 
-        // Wait past the slow CLI duration + fire another prompt submit hook.
-        std::thread::sleep(Duration::from_millis(500));
+        // Wait past the slow CLI duration (and until its slot is released) + fire another prompt
+        // submit hook so Step 4 never races slow_cli's slot or in-flight state under CI load.
+        std::thread::sleep(Duration::from_millis(450));
+        let slow_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < slow_deadline
+            && title_gen::available_title_gen_slots() < title_gen::MAX_CONCURRENT_TITLE_GENS
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            title_gen::available_title_gen_slots(),
+            title_gen::MAX_CONCURRENT_TITLE_GENS,
+            "slow CLI thread must release its slot before subsequent steps"
+        );
         let hook2 = serde_json::json!({
             "hook_event_name": "UserPromptSubmit",
             "prompt": "두 번째 질문"
@@ -9115,13 +9128,14 @@ mod tests {
             .regenerate_chat_title(&reg, &store, &bot.id, sid_chat)
             .unwrap();
         assert!(regen_after.starts_with("배포 파이프라인"));
-        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let deadline2 = Instant::now() + Duration::from_secs(8);
         let mut regen_upgraded = false;
         while Instant::now() < deadline2 {
             let guard = lock(&rt.inner.sessions);
             if let Some(b) = guard.get(&sid_chat)
                 && b.label_source == BotChatLabelSource::Generated
                 && b.label == "AI 배포 점검"
+                && title_gen::available_title_gen_slots() == title_gen::MAX_CONCURRENT_TITLE_GENS
             {
                 regen_upgraded = true;
                 break;
@@ -9199,8 +9213,31 @@ mod tests {
             .find(|s| s.session_id == sid_backfill)
             .unwrap();
         assert_eq!(bf_summary.label, "백필 테스트용 첫 번째 요청");
+        // Wait for backfill's async CLI thread to finish and release its slot so it cannot race
+        // subsequent steps' runtime-bindings.json writes or title-gen slot checks.
+        let bf_deadline = Instant::now() + Duration::from_secs(8);
+        let mut bf_upgraded = false;
+        while Instant::now() < bf_deadline {
+            let guard = lock(&rt.inner.sessions);
+            if let Some(b) = guard.get(&sid_backfill)
+                && b.label_source == BotChatLabelSource::Generated
+                && b.label == "AI 배포 점검"
+                && title_gen::available_title_gen_slots() == title_gen::MAX_CONCURRENT_TITLE_GENS
+            {
+                bf_upgraded = true;
+                break;
+            }
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            bf_upgraded,
+            "backfill chat must complete async upgrade and release its slot"
+        );
 
         // 7. Backwards-compat rehydration infers User for legacy custom-labeled Chat sessions.
+        let legacy_bots_root = dir.join("bots-legacy");
+        fs::create_dir_all(&legacy_bots_root).unwrap();
         let legacy_json = serde_json::json!([{
             "session_id": sid_empty.0,
             "bot_id": bot.id.as_str(),
@@ -9215,11 +9252,11 @@ mod tests {
             "last_prompt": "something"
         }]);
         fs::write(
-            bots_root.join(RUNTIME_BINDINGS_FILE),
+            legacy_bots_root.join(RUNTIME_BINDINGS_FILE),
             serde_json::to_vec_pretty(&legacy_json).unwrap(),
         )
         .unwrap();
-        let rt_legacy = BotRuntime::with_root(bots_root.clone());
+        let rt_legacy = BotRuntime::with_root(legacy_bots_root);
         rt_legacy.rehydrate_from_disk_with_cuts(&store, &reg);
         {
             let guard = lock(&rt_legacy.inner.sessions);
@@ -9285,13 +9322,14 @@ mod tests {
             "prompt": "두 번째 후속 요청"
         });
         rt.on_hook_event(&reg, &store, None, sid_race, &make_hook_event(hook_second));
-        let deadline3 = Instant::now() + Duration::from_secs(3);
+        let deadline3 = Instant::now() + Duration::from_secs(8);
         let mut race_upgraded = false;
         while Instant::now() < deadline3 {
             let guard = lock(&rt.inner.sessions);
             if let Some(b) = guard.get(&sid_race)
                 && b.label_source == BotChatLabelSource::Generated
                 && b.label == "동시 훅 생존 제목"
+                && title_gen::available_title_gen_slots() == title_gen::MAX_CONCURRENT_TITLE_GENS
             {
                 race_upgraded = true;
                 break;
