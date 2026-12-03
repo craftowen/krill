@@ -639,7 +639,7 @@ pub fn execute_cleanup(
     summary
 }
 
-fn remove_worktree_live_or_git(
+pub(super) fn remove_worktree_live_or_git(
     paths: Option<&Paths>,
     req: &RemoveWorktree,
     state_dir: Option<&Path>,
@@ -840,13 +840,13 @@ fn delete_merged_branch_git(repo: &Path, branch: &str) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone)]
-struct GitWorktreeEntry {
-    path: PathBuf,
-    branch: Option<String>,
-    locked: bool,
+pub(super) struct GitWorktreeEntry {
+    pub(super) path: PathBuf,
+    pub(super) branch: Option<String>,
+    pub(super) locked: bool,
 }
 
-fn list_repo_worktrees(repo: &Path) -> Vec<GitWorktreeEntry> {
+pub(super) fn list_repo_worktrees(repo: &Path) -> Vec<GitWorktreeEntry> {
     let Ok(out) = run_git(repo, ["worktree", "list", "--porcelain", "-z"]) else {
         return Vec::new();
     };
@@ -887,7 +887,7 @@ fn parse_porcelain_worktrees(bytes: &[u8]) -> Vec<GitWorktreeEntry> {
     entries
 }
 
-fn effective_worktree_symlinks(repo: &Path, state_dir: Option<&Path>) -> Vec<String> {
+pub(super) fn effective_worktree_symlinks(repo: &Path, state_dir: Option<&Path>) -> Vec<String> {
     let resolved_state = state_dir
         .map(Path::to_path_buf)
         .or_else(|| daemon::state_dir_override().map(PathBuf::from));
@@ -1292,7 +1292,7 @@ fn read_head_branch(worktree: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn run_git<I, S>(cwd: &Path, args: I) -> Result<Output, String>
+pub(super) fn run_git<I, S>(cwd: &Path, args: I) -> Result<Output, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,

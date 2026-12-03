@@ -336,6 +336,22 @@ pub struct Settings {
     /// 아바타 생성에 마지막으로 고른 로컬 에이전트(`codex`, `grok`, `agy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_generation_agent: Option<String>,
+    /// 중첩 워커 최대 깊이(Orca `nestedWorkerMaxDepth`, 기본 4).
+    #[serde(
+        default = "default_nested_worker_max_depth",
+        alias = "nestedWorkerMaxDepth"
+    )]
+    pub nested_worker_max_depth: u32,
+    /// 완료된 오케스트레이션 워커 세션 자동 해제(Orca `orchestrationWorkerAutoReleaseEnabled`, 기본 true).
+    #[serde(
+        default = "default_true",
+        alias = "orchestrationWorkerAutoReleaseEnabled"
+    )]
+    pub orchestration_worker_auto_release_enabled: bool,
+    /// 워크스페이스 자동 정리 정책(Orca `workspaceCleanupPolicy`, 기본 모든 규칙 꺼짐).
+    /// TOML 테이블은 스칼라 키 뒤에 와야 하므로 구조체 끝부분에 둔다.
+    #[serde(default, alias = "workspaceCleanupPolicy")]
+    pub workspace_cleanup_policy: krill_proto::workspace_cleanup::WorkspaceCleanupPolicy,
     /// 가져온 사용자 터미널 테마(Ghostty·Warp, OWE-956).
     /// TOML 테이블 배열(`[[terminal_custom_themes]]`)은 스칼라 키 뒤에 와야 하므로 구조체 맨 끝에 둔다.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -427,6 +443,10 @@ fn step_f32(current: f32, dir: i8, step: f32, min: f32, max: f32) -> f32 {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_nested_worker_max_depth() -> u32 {
+    krill_proto::orchestration::NESTED_WORKER_MAX_DEPTH_DEFAULT
 }
 
 fn default_terminal_font_family() -> String {
@@ -538,6 +558,10 @@ impl Default for Settings {
             hide_bot_workspaces: true,
             bot_import_nudge_dismissed: false,
             avatar_generation_agent: None,
+            nested_worker_max_depth: default_nested_worker_max_depth(),
+            orchestration_worker_auto_release_enabled: true,
+            workspace_cleanup_policy:
+                krill_proto::workspace_cleanup::WorkspaceCleanupPolicy::default(),
             terminal_custom_themes: Vec::new(),
         }
     }

@@ -5392,12 +5392,13 @@ impl Registry {
             preflight_agy_background_launch(&launch.env)
                 .inspect_err(|_| self.discard_settings(session))?;
         }
+        let max_depth = state.as_deref().map_or(
+            krill_proto::orchestration::MAX_WORKER_DEPTH,
+            krill_proto::orchestration::load_nested_worker_max_depth,
+        );
         for (key, value) in [
             ("KRILL_ORCH_DEPTH", dispatch.depth.saturating_add(1)),
-            (
-                "KRILL_ORCH_MAX_DEPTH",
-                krill_proto::orchestration::MAX_WORKER_DEPTH,
-            ),
+            ("KRILL_ORCH_MAX_DEPTH", max_depth),
         ] {
             launch
                 .env
@@ -5839,12 +5840,10 @@ impl Registry {
         self.agents
             .remember_session(session, &metadata, agent_session_id, cwd.clone(), account)
             .inspect_err(|_| self.discard_settings(session))?;
+        let max_depth = krill_proto::orchestration::load_nested_worker_max_depth(&dir);
         for (key, value) in [
             ("KRILL_ORCH_DEPTH", dispatch.depth.saturating_add(1)),
-            (
-                "KRILL_ORCH_MAX_DEPTH",
-                krill_proto::orchestration::MAX_WORKER_DEPTH,
-            ),
+            ("KRILL_ORCH_MAX_DEPTH", max_depth),
         ] {
             launch
                 .env
@@ -5931,6 +5930,84 @@ impl Registry {
                 Err(err)
             }
         }
+    }
+
+    /// Sweeps completed orchestration workers whose `worker_done` has been acknowledged and
+    /// releases their idle/exited PTY sessions so finished workers do not linger indefinitely
+    /// (Orca `orchestrationWorkerAutoReleaseEnabled` parity). Never releases sessions that are
+    /// working, waiting, blocked, retained, borrowed, or have pending questions, unread mail,
+    /// or active child workers.
+    pub fn auto_release_completed_workers(&self, dir: &Path) -> io::Result<Vec<String>> {
+        use krill_proto::orchestration::{
+            DispatchStatus, ORCH_FILE, OrchestrationStore, load_auto_release_enabled,
+        };
+        if !load_auto_release_enabled(dir) || !dir.join(ORCH_FILE).exists() {
+            return Ok(Vec::new());
+        }
+        let store = OrchestrationStore::load(dir)?;
+        let candidates: Vec<(String, Option<u64>)> = store
+            .auto_release_eligible_dispatches(true)
+            .into_iter()
+            .filter(|d| store.has_acked_worker_done_message(&d.id))
+            .filter(|d| {
+                let Some(sid) = d.session_id else {
+                    return false;
+                };
+                // Only release when this dispatch still owns the session.
+                let owner = store
+                    .dispatches
+                    .iter()
+                    .rev()
+                    .find(|other| {
+                        other.session_id == Some(sid) && other.status == DispatchStatus::Active
+                    })
+                    .or_else(|| {
+                        store
+                            .dispatches
+                            .iter()
+                            .rev()
+                            .find(|other| other.session_id == Some(sid))
+                    });
+                if owner.is_none_or(|o| o.id != d.id) {
+                    return false;
+                }
+                let session = SessionId(sid);
+                let live_entry = lock(&self.state)
+                    .sessions
+                    .get(&session)
+                    .map(|entry| entry.session.tap().pulse().closed);
+                match live_entry {
+                    // Already exited/closed or absent: safe to release.
+                    None | Some(true) => true,
+                    // Live session: ONLY release when Done or Exited, never Working/Waiting/Blocked/Unknown.
+                    Some(false) => matches!(
+                        self.status.get(session).state,
+                        control::AgentState::Done | control::AgentState::Exited
+                    ),
+                }
+            })
+            .map(|d| (d.id.clone(), d.session_id))
+            .collect();
+
+        let mut released = Vec::new();
+        for (disp_id, sid) in candidates {
+            if let Some(sid) = sid {
+                self.close(
+                    &Peer {
+                        pid: None,
+                        scope: Scope::Full,
+                    },
+                    SessionId(sid),
+                )
+                .ok();
+            }
+            if OrchestrationStore::mutate(dir, |s| s.stop_or_release_worker(&disp_id, true)).is_ok()
+            {
+                self.notify_orch();
+                released.push(disp_id);
+            }
+        }
+        Ok(released)
     }
 
     /// Submit only a mailbox pointer to an idle live PTY, once per unacknowledged mail.
