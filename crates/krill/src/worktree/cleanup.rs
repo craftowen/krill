@@ -2153,11 +2153,11 @@ mod tests {
         );
         assert_eq!(unknown_report.counts.removed, 0);
         assert!(wt.exists());
-        let wt_canon = krill_proto::os::canonicalize(&wt).unwrap();
+        let wt_key = krill_proto::orchestration::worktree_key(&wt);
         let row = unknown_report
             .rows
             .iter()
-            .find(|r| r.verdict.path == wt_canon)
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
             .unwrap();
         assert_eq!(
             row.verdict.keep_cause,
@@ -2206,12 +2206,12 @@ mod tests {
         let p_with = preview_with_paths
             .rows
             .iter()
-            .find(|r| r.verdict.path == wt_canon)
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
             .unwrap();
         let p_without = preview_without_paths
             .rows
             .iter()
-            .find(|r| r.verdict.path == wt_canon)
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
             .unwrap();
         assert_eq!(
             p_with.verdict.action,
@@ -2239,7 +2239,7 @@ mod tests {
         let a_without = apply_without_paths
             .rows
             .iter()
-            .find(|r| r.verdict.path == wt_canon)
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
             .unwrap();
         assert_eq!(a_without.verdict, p_without.verdict);
 
@@ -2276,7 +2276,7 @@ mod tests {
         let recheck_row = rechecked
             .rows
             .iter()
-            .find(|r| r.verdict.path == wt_canon)
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
             .unwrap();
         assert!(recheck_row.kept_on_recheck);
         assert_eq!(
