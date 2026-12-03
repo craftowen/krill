@@ -154,6 +154,16 @@ impl Shell {
         if let Some(path) = self.layout.file(pane) {
             return krill_app_core::editor::file_name(path);
         }
+        if let Some(session_id) = self.layout.session(pane)
+            && let Some(bot) = self.bot_for_pane(pane)
+            && !super::bot_section::is_bot_home_session_record(bot, session_id)
+            && let Some(summary) = bot.sessions.iter().find(|s| s.session_id == session_id)
+        {
+            let label = summary.label.trim();
+            if !label.is_empty() && label != bot.name.trim() {
+                return label.to_owned();
+            }
+        }
         let title = self.titles.get(&pane).map(String::as_str);
         let host = self.layout.host(pane);
         if let Some(session) = self

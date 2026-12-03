@@ -4500,6 +4500,8 @@ fn bot_session_account_switch_rebinds_bot_runtime_and_preserves_instructions() {
             launch_token: Some(old_token.clone()),
             pid: 4100,
             label: "크릴".to_owned(),
+            label_source: crate::bots::runtime::BotChatLabelSource::Default,
+            first_prompt: None,
             created_at_ms: 1_795_400_000_000,
             owner_turn_pending: false,
             last_prompt: None,
