@@ -2,6 +2,8 @@
 (() => {
 const M = (globalThis.KrillMobile ||= {});
 M.screens ||= {};
+const isVertOnlyScroll = (p) =>
+/(?:^|\s)(?:bot-panel-body|bots-list|sheet)(?:\s|$)/.test(p.className || "") || p.id === "sheet-content";
 const sync = (parent, nodes) => {
 const active = document.activeElement;
 const scroll = [];
@@ -20,7 +22,7 @@ active.focus({ preventScroll: true });
 }
 for (const [p, top, left] of scroll) {
 p.scrollTop = top;
-p.scrollLeft = left;
+p.scrollLeft = isVertOnlyScroll(p) ? 0 : left;
 }
 };
 const text = (n, v) => {
@@ -813,15 +815,16 @@ const prMatch = kind === "pr" ? raw.match(/\/pull\/(\d+)/) : null;
 if (prMatch) {
 label = `PR #${prMatch[1]}`;
 } else {
+let path = raw.replace(/^https?:\/\//i, "").replace(/\/$/, "");
 try {
 const u = new URL(raw);
-label = `${u.hostname}${u.pathname === "/" ? "" : u.pathname}`.slice(0, 42);
-} catch {
-label = `${kind.toUpperCase()}: ${raw}`;
-}
+path = `${u.hostname}${u.pathname === "/" ? "" : u.pathname}`;
+} catch {}
+label = path.length > 42 ? `${path.slice(0, 41)}…` : path;
 }
 const a = el("a", label, "bot-link-chip");
 a.href = href;
+a.title = raw;
 a.target = "_blank";
 a.rel = "noopener noreferrer";
 return a;
@@ -1026,6 +1029,7 @@ let curReady = () => false;
 let curReload = async () => {};
 let curHosts = [];
 let selectedHostId = null;
+const busyTokens = new Set();
 hostSelect.addEventListener("change", () => {
 selectedHostId = hostSelect.value || null;
 });
@@ -1071,12 +1075,12 @@ el("strong", req.sender_name || req.sender_id || t("Sender")),
 el("small", meta, "muted"),
 );
 const actions = el("div", undefined, "bots-row-actions");
-let rowBusy = false;
+const tokKey = `${req._hostId || "local"}:${req.token}`;
 const allow = button(t("Approve"), () => decide(true), "primary small");
 const deny = button(t("Deny"), () => decide(false), "ghost small");
 const decide = async (approve) => {
-if (rowBusy || !ready()) return;
-rowBusy = true;
+if (busyTokens.has(tokKey) || !ready()) return;
+busyTokens.add(tokKey);
 allow.disabled = deny.disabled = true;
 try {
 await rpcHost(ctx, req._hostId, { action: "bots.access.decide", token: req.token, approve });
@@ -1085,11 +1089,11 @@ await refreshHost(ctx, req._hostId).catch(() => {});
 ctx.syncTabBar?.();
 await reload();
 } finally {
-rowBusy = false;
+busyTokens.delete(tokKey);
 allow.disabled = deny.disabled = !ready();
 }
 };
-allow.disabled = deny.disabled = !ready();
+allow.disabled = deny.disabled = !ready() || busyTokens.has(tokKey);
 actions.append(allow, deny);
 row.append(copy, actions);
 boxNodes.push(row);
@@ -1226,9 +1230,11 @@ return nodes;
 }
 function openItemDetailSheet(ctx, t, opts) {
 const { el, button } = ctx;
-const { item, bots, multiHost, ready, onReload, draftKey } = opts;
+const { item, bots, multiHost, ready, onReload, draftKey, onMountSheet } = opts;
 let curItem = item;
+let suppressReturn = false;
 ctx.sheet(curItem.title || t("Item details"), [], "", (body, sheetSignal) => {
+onMountSheet?.(sheetSignal, () => !suppressReturn);
 let busy = false;
 const runMutation = async (fn, toastMsg, closeAfter = true) => {
 if (busy || !ready()) return;
@@ -1245,7 +1251,7 @@ ctx.syncTabBar?.();
 await onReload();
 } finally {
 busy = false;
-if (!ctx.signal.aborted) drawSheet();
+if (!ctx.signal.aborted && !sheetSignal?.aborted) drawSheet();
 }
 };
 const metaRow = el("div", undefined, "bot-sheet-meta");
@@ -1255,6 +1261,7 @@ if (multiHost && curItem._hostName) metaRow.append(el("span", curItem._hostName,
 const ownerBtn = button(
 botDisplayName(bots, curItem.owner_bot_id),
 () => {
+suppressReturn = true;
 ctx.closeSheet?.();
 openBotDetail(ctx, curItem.owner_bot_id, curItem._hostId, "chat");
 },
@@ -1324,6 +1331,7 @@ const actionsGrid = el("div", undefined, "bot-sheet-actions");
 const chatBtn = button(
 t("Open chat"),
 () => {
+suppressReturn = true;
 ctx.closeSheet?.();
 openBotDetail(ctx, curItem.owner_bot_id, curItem._hostId, "chat");
 },
@@ -1395,8 +1403,13 @@ linkForm.append(linkInput, saveLinkBtn);
 const linkBtn = button(
 t("Add link"),
 () => {
-linkForm.hidden = !linkForm.hidden;
-if (!linkForm.hidden) linkInput.focus();
+const show = linkForm.hidden;
+waitForm.hidden = true;
+linkForm.hidden = !show;
+if (show) {
+linkForm.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+linkInput.focus({ preventScroll: true });
+}
 },
 "secondary small",
 );
@@ -1434,8 +1447,13 @@ waitForm.append(waitInput, saveWaitBtn);
 const waitBtn = button(
 t("Waiting"),
 () => {
-waitForm.hidden = !waitForm.hidden;
-if (!waitForm.hidden) waitInput.focus();
+const show = waitForm.hidden;
+linkForm.hidden = true;
+waitForm.hidden = !show;
+if (show) {
+waitForm.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+waitInput.focus({ preventScroll: true });
+}
 },
 "secondary small",
 );
@@ -1483,10 +1501,14 @@ rows.push(waitCard);
 }
 timeline.replaceChildren(...rows);
 }
+const linksWrap = el("div", undefined, "bot-item-links");
 function drawSheet() {
 const off = busy || !ready();
 statusPill.textContent = statusLabel(curItem.status, t);
 statusPill.className = `bot-status-pill ${statusTone(curItem.status)}`;
+const linkChips = (curItem.links || []).map((l) => formatItemLinkNode(el, l, t, false)).filter(Boolean);
+linksWrap.replaceChildren(...linkChips);
+linksWrap.hidden = !linkChips.length;
 const decNodes = buildDecisionNodes(ctx, t, {
 item: curItem,
 disabled: off,
@@ -1542,6 +1564,7 @@ const curSnoozeLbl = t(isSnoozed() ? "Unsnooze" : "Snooze 4h");
 snoozeBtn.textContent = curSnoozeLbl;
 snoozeBtn.setAttribute("aria-label", curSnoozeLbl);
 input.disabled = submitBtn.disabled = off;
+sheetVoice?.setDisabled?.(off);
 doneBtn.disabled = snoozeBtn.disabled = cancelBtn.disabled = off || isClosed();
 waitBtn.disabled = waitInput.disabled = saveWaitBtn.disabled = off || isClosed() || curItem.status === "needs_you";
 linkBtn.disabled = linkInput.disabled = saveLinkBtn.disabled = off;
@@ -1549,30 +1572,30 @@ linkBtn.disabled = linkInput.disabled = saveLinkBtn.disabled = off;
 const nodes = [metaRow];
 if (curItem.description) nodes.push(el("p", curItem.description, "bot-item-desc muted"));
 if (curItem.done_means) nodes.push(el("p", `${t("Done means")}: ${curItem.done_means}`, "bot-item-done muted"));
-const linkChips = (curItem.links || []).map((l) => formatItemLinkNode(el, l, t, false)).filter(Boolean);
-if (linkChips.length) {
-const lw = el("div", undefined, "bot-item-links");
-lw.append(...linkChips);
-nodes.push(lw);
-}
-nodes.push(decisionsBox, form, actionsGrid, linkForm, waitForm);
+nodes.push(linksWrap, decisionsBox, form, actionsGrid, linkForm, waitForm);
 nodes.push(el("p", t("Activity"), "sheet-field-label"));
 nodes.push(timeline);
 body.append(...nodes);
 drawSheet();
-});
+}, { closeLabel: t("Close") });
 }
 function renderItemsList(ctx, t, opts) {
 const { el, button } = ctx;
-const { items, bots, showBot, ready, onReload, cardMap, multiHost, hideEmpty, container, collapsible, expandedIds, onToggleExpand, sheetDetail } = opts;
+const { items, bots, showBot, ready, onReload, cardMap, multiHost, hideEmpty, container, collapsible, expandedIds, onToggleExpand, sheetDetail, onSubSheet } = opts;
 const wrap = container || el("div", undefined, "bots-items-list");
 if (!items.length) {
+for (const [k, stale] of cardMap) {
+stale.cardVoice?.cleanup?.();
+cardMap.delete(k);
+}
 sync(wrap, hideEmpty ? [] : [el("p", t("No items match this filter."), "empty")]);
 return wrap;
 }
+const liveKeys = new Set();
 const nodes = [];
 for (const item of items) {
 const cardKey = item._hostId ? `${item._hostId}:${item.uid}` : item.uid;
+liveKeys.add(cardKey);
 let entry = cardMap.get(cardKey);
 const draftKey = `bot-item:${cardKey}`;
 if (!entry) {
@@ -1672,6 +1695,7 @@ activityBtn,
 foot,
 sheetDetailBtn,
 chatJumpBtn,
+cardVoice,
 busy: false,
 current: item,
 onToggle: null,
@@ -1750,12 +1774,15 @@ snoozed_until_ms: snoozed ? "clear" : { set: Date.now() + 4 * 3600 * 1000 },
 };
 entry.onCancel = () => mutate({ status: "canceled" });
 entry.onLink = () => {
-ctx.sheet(t("Add link"), [], t("Attach a URL or reference to this item."), (body) => {
+ctx.sheet(t("Add link"), [], t("Attach a URL or reference to this item."), (body, sheetSignal) => {
+entry.onSubSheet?.(sheetSignal);
+const lf = el("form", undefined, "bot-item-form");
 const urlInput = el("input");
 urlInput.type = "text";
 urlInput.placeholder = "https://...";
 urlInput.setAttribute("aria-label", t("Link URL"));
-const add = async () => {
+const add = guardedAction(
+async () => {
 const raw = urlInput.value.trim();
 if (!raw) throw Error(t("Enter a link"));
 const link = /^https?:\/\//i.test(raw) ? { url: raw } : { file: raw };
@@ -1764,10 +1791,19 @@ action: "bots.item.link",
 item_id: entry.current.uid,
 link,
 });
-ctx.closeSheet?.();
+if (!sheetSignal?.aborted) ctx.closeSheet?.();
 ctx.toast?.(t("Link added"));
 await entry.onReload?.();
-};
+},
+() => [addBtn],
+() => !ready(),
+);
+const addBtn = button(t("Add link"), add, "primary");
+addBtn.disabled = !ready();
+lf.addEventListener("submit", (ev) => {
+ev.preventDefault();
+ctx.act(add);
+});
 urlInput.addEventListener("keydown", (ev) => {
 if (ev.key === "Enter") {
 if (ev.isComposing || ev.keyCode === 229) return;
@@ -1775,15 +1811,17 @@ ev.preventDefault();
 ctx.act(add);
 }
 });
-body.append(urlInput, button(t("Add link"), add, "primary"));
+lf.append(urlInput, addBtn);
+body.append(lf);
 });
 };
 }
 entry.current = item;
 entry.sync = syncItem;
 entry.onReload = onReload;
+entry.onSubSheet = onSubSheet;
 entry.onToggle = collapsible ? () => onToggleExpand?.(cardKey) : null;
-entry.onOpenSheet = () => openItemDetailSheet(ctx, t, { item: entry.current, bots, multiHost, ready, onReload, draftKey });
+entry.onOpenSheet = () => openItemDetailSheet(ctx, t, { item: entry.current, bots, multiHost, ready, onReload, draftKey, onMountSheet: entry.onSubSheet });
 function syncItem() {
 const cur = entry.current;
 const disabled = entry.busy || !ready();
@@ -1862,6 +1900,7 @@ entry.cancelBtn.disabled = disabled || isClosed;
 entry.linkBtn.disabled = disabled;
 entry.activityBtn.disabled = disabled;
 entry.input.disabled = disabled;
+entry.cardVoice?.setDisabled?.(disabled);
 entry.foot.hidden = !sheetDetail;
 if (sheetDetail) {
 const evCount = Array.isArray(cur.events) ? cur.events.length : 0;
@@ -1875,8 +1914,15 @@ syncItem();
 nodes.push(entry.card);
 }
 sync(wrap, nodes);
+for (const [k, stale] of cardMap) {
+if (!liveKeys.has(k)) {
+stale.cardVoice?.cleanup?.();
+cardMap.delete(k);
+}
+}
 return wrap;
 }
+const busySuggestions = new Set();
 function renderSuggestionsSection(ctx, t, suggestions, bots, ready, reload, showBot, multiHost, headerAction) {
 const { el, button } = ctx;
 if (!suggestions.length && !headerAction) return null;
@@ -1898,15 +1944,16 @@ el("small", [showBot ? botDisplayName(bots, s.bot_id) : null, multiHost && s._ho
 );
 if (s.ask) main.append(el("small", s.ask, "muted"));
 const actions = el("div", undefined, "bots-row-actions");
-let sugBusy = false;
+const sugKey = `${s._hostId || "local"}:${s.bot_id}:${s.id}`;
 const setSugBusy = (v) => {
-sugBusy = v;
+if (v) busySuggestions.add(sugKey);
+else busySuggestions.delete(sugKey);
 startBtn.disabled = dismissBtn.disabled = v || !ready();
 };
 const startBtn = button(
 t("Start"),
 async () => {
-if (sugBusy || !ready()) return;
+if (busySuggestions.has(sugKey) || !ready()) return;
 setSugBusy(true);
 try {
 const res = await rpcHost(ctx, s._hostId, {
@@ -1932,7 +1979,7 @@ setSugBusy(false);
 const dismissBtn = button(
 t("Dismiss"),
 async () => {
-if (sugBusy || !ready()) return;
+if (busySuggestions.has(sugKey) || !ready()) return;
 setSugBusy(true);
 try {
 await rpcHost(ctx, s._hostId, {
@@ -1947,7 +1994,7 @@ setSugBusy(false);
 },
 "ghost small",
 );
-startBtn.disabled = dismissBtn.disabled = !ready();
+startBtn.disabled = dismissBtn.disabled = !ready() || busySuggestions.has(sugKey);
 actions.append(startBtn, dismissBtn);
 row.append(main, actions);
 group.append(row);
@@ -2069,10 +2116,15 @@ await reload();
 () => [createBtn],
 );
 const createBtn = button(t("Create Bot"), create, "primary");
+const form = el("form", undefined, "bot-item-form");
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+ctx.act(create);
+});
 if (targetHosts.length > 1) {
-body.append(el("label", t("Desktop"), "sheet-field-label"), hostSelect);
+form.append(el("label", t("Desktop"), "sheet-field-label"), hostSelect);
 }
-body.append(
+form.append(
 el("label", t("Template"), "sheet-field-label"),
 tplSelect,
 el("label", t("Name"), "sheet-field-label"),
@@ -2085,6 +2137,7 @@ el("label", t("Emoji"), "sheet-field-label"),
 emojiInput,
 createBtn,
 );
+body.append(form);
 if (Array.isArray(opts.bots) && opts.bots.length >= 2) {
 body.append(
 button(
@@ -2172,16 +2225,22 @@ await reload();
 () => [createGroupBtn],
 );
 const createGroupBtn = button(t("Create Group"), submit, "primary");
+const form = el("form", undefined, "bot-item-form");
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+ctx.act(submit);
+});
 if (targetHosts.length > 1) {
-body.append(el("label", t("Desktop"), "sheet-field-label"), hostSelect);
+form.append(el("label", t("Desktop"), "sheet-field-label"), hostSelect);
 }
-body.append(
+form.append(
 nameInput,
 descInput,
 el("label", t("Bots"), "sheet-field-label"),
 picks,
 createGroupBtn,
 );
+body.append(form);
 });
 }
 M.screens.bots = (root, ctx) => {
@@ -2371,6 +2430,7 @@ let groupLoadSeq = 0;
 let lastHostSig = "";
 let groupPollTimer = null;
 let groupStopping = false;
+let groupThreadBusy = false;
 const stopGroupPolling = () => {
 clearTimeout(groupPollTimer);
 groupPollTimer = null;
@@ -2777,11 +2837,15 @@ threadNodes.push(tb);
 const newThread = button(
 `+ ${t("Thread")}`,
 async () => {
+if (groupThreadBusy || !ready()) return;
 const gSeq = groupLoadSeq;
 const lSeq = loadSeq;
 const gid = activeGroupId;
 const hid = activeGroupHost;
 const prevIds = new Set((groupView?.threads || []).map((th) => th.thread_id));
+groupThreadBusy = true;
+newThread.disabled = true;
+try {
 const res = await rpcHost(ctx, hid, { action: "bots.groups.new_thread", group_id: gid });
 if (ctx.signal.aborted || gSeq !== groupLoadSeq || lSeq !== loadSeq) return;
 if (res?.group) {
@@ -2792,10 +2856,14 @@ draw();
 } else {
 await loadGroup(gid, null, hid);
 }
+} finally {
+groupThreadBusy = false;
+if (!ctx.signal.aborted) newThread.disabled = !ready();
+}
 },
 "filter-chip",
 );
-newThread.disabled = !ready();
+newThread.disabled = !ready() || groupThreadBusy;
 threadNodes.push(newThread);
 sync(threadBar, threadNodes);
 const topNodes = [threadBar];
@@ -3188,7 +3256,7 @@ tabCell.addEventListener(
 "touchstart",
 (e) => {
 const touch = e.touches?.[0];
-if (!touch) return;
+if (!touch || e.touches.length !== 1) return;
 swipeStartX = touch.clientX;
 swipeStartY = touch.clientY;
 swipeStartTime = Date.now();
@@ -3202,7 +3270,10 @@ tabCell.addEventListener(
 "touchmove",
 (e) => {
 const touch = e.touches?.[0];
-if (!touch) return;
+if (!touch || e.touches.length !== 1) {
+if (swipeDragging) finishSwipe(false);
+return;
+}
 const live = liveBotSessions();
 if (live.length <= 1) return;
 const dx = touch.clientX - swipeStartX;
@@ -3213,7 +3284,7 @@ swipeLocked = true;
 swipeDragging = false;
 return;
 }
-if (Math.abs(dx) > 12 && Math.abs(dx) >= Math.abs(dy)) {
+if (Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy) * 1.5) {
 swipeLocked = true;
 swipeDragging = true;
 }
@@ -3222,8 +3293,9 @@ if (!swipeDragging) return;
 swipeDx = dx;
 const idx = currentLiveSessionIndex(live);
 const hasTarget = (dx > 0 && idx > 0) || (dx < 0 && idx >= 0 && idx < live.length - 1);
-const offset = hasTarget ? dx : dx * 0.25;
 const width = Math.max(tabCell.clientWidth || 240, 1);
+const rawOffset = hasTarget ? dx : dx * 0.25;
+const offset = Math.max(-width, Math.min(width, rawOffset));
 tabContent.style.transform = `translateX(${Math.round(offset)}px)`;
 tabContent.style.opacity = String(Math.max(0.4, 1 - Math.min(Math.abs(offset) / width, 1) * 0.6));
 },
@@ -3319,6 +3391,7 @@ const b = button(
 if (panelTab !== id) {
 panelTab = id;
 panelBody.scrollTop = 0;
+panelBody.scrollLeft = 0;
 }
 if (id === "settings" && !soulLoaded && !soulLoading) loadDocs().catch(() => {});
 renderBotPanel();
@@ -4094,8 +4167,26 @@ for (const item of res?.items || []) if (!seen.has(item.uid)) items.push(item);
 itemsCursor = res?.next_cursor || null;
 draw();
 }
+function attachPanelReturn(sheetSignal, returnTab, shouldReturn = () => true) {
+if (!returnTab || !sheetSignal?.addEventListener) return;
+sheetSignal.addEventListener(
+"abort",
+() => {
+Promise.resolve().then(() => {
+if (ctx.signal.aborted || panelOpen || !shouldReturn()) return;
+const dlg = globalThis.document?.querySelector?.("dialog.sheet");
+if (dlg?.open) return;
+openBotPanelSheet(returnTab, { preserveScroll: true });
+});
+},
+{ once: true },
+);
+}
 function openCreateItemSheet() {
+const returnTab = panelOpen ? panelTab : null;
 ctx.sheet(t("New Item"), [], t("Track a task or decision for this bot."), (body, sheetSignal) => {
+attachPanelReturn(sheetSignal, returnTab);
+const form = el("form", undefined, "bot-item-form");
 const titleInput = el("input");
 titleInput.type = "text";
 titleInput.placeholder = t("Item title");
@@ -4120,14 +4211,23 @@ ctx.toast?.(t("Item created"));
 await load(true);
 },
 () => [createItemBtn],
+() => !ready(),
 );
 const createItemBtn = button(t("Create Item"), create, "primary");
-body.append(titleInput, descInput, createItemBtn);
+createItemBtn.disabled = !ready();
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+ctx.act(create);
+});
+form.append(titleInput, descInput, createItemBtn);
+body.append(form);
 });
 }
 function openEditAgentSheet() {
 if (!bot) return;
+const returnTab = panelOpen ? panelTab : null;
 ctx.sheet(t("Agent"), [], t("Change this bot's provider, model, or effort."), (body, sheetSignal) => {
+attachPanelReturn(sheetSignal, returnTab);
 const snapshotAgents = ctx.state.snapshot?.agents || [];
 const baseChoices = [
 { id: "claude", name: "Claude Code" },
@@ -4186,10 +4286,11 @@ effortSelect.value = levels.includes(selected) ? selected : "";
 };
 let modelSeq = 0;
 let currentModelItems = [];
+let userTouchedModel = false;
 const fillModels = (agentId, selectedModel, selectedEffort = "") => {
 const seq = ++modelSeq;
 const canon = agentId === "antigravity" ? "agy" : agentId;
-const applyList = (listItems) => {
+const applyList = (listItems, wantModel, wantEffort) => {
 currentModelItems = listItems;
 modelSelect.replaceChildren();
 const d = el("option", t("Default"));
@@ -4203,7 +4304,7 @@ const opt = el("option", m.label || m.id);
 opt.value = m.id;
 modelSelect.append(opt);
 }
-const resolved = resolveBotModelChoiceId(canon, selectedModel, selectedEffort, listItems);
+const resolved = resolveBotModelChoiceId(canon, wantModel, wantEffort, listItems);
 if (resolved && !ids.has(resolved)) {
 const curOpt = el("option", formatBotModelSlug(resolved));
 curOpt.value = resolved;
@@ -4213,7 +4314,7 @@ modelSelect.value = resolved || "";
 };
 const cachedList = botModelCatalogs.get(canon);
 if (cachedList?.length) {
-applyList(cachedList);
+applyList(cachedList, selectedModel, selectedEffort);
 } else {
 currentModelItems = [];
 modelSelect.replaceChildren();
@@ -4237,19 +4338,26 @@ rpcHost(ctx, null, { action: "bots.models", agent_id: agentId })
 .then((res) => {
 if (ctx.signal.aborted || sheetSignal?.aborted || seq !== modelSeq) return;
 const listItems = Array.isArray(res?.models) ? res.models : [];
+if (!listItems.length && currentModelItems.length) return;
 if (listItems.length) botModelCatalogs.set(canon, listItems);
-applyList(listItems);
+applyList(
+listItems,
+userTouchedModel ? modelSelect.value : selectedModel,
+userTouchedModel ? effortSelect.value : selectedEffort,
+);
 })
 .catch(() => {});
 };
 fillModels(curAgent, bot.model || "", bot.effort || "");
 fillEfforts(curAgent, bot.effort || "");
 agentSelect.addEventListener("change", () => {
+userTouchedModel = false;
 const next = agentSelect.value || "claude";
 fillModels(next, "", "");
 fillEfforts(next, "");
 });
 modelSelect.addEventListener("change", () => {
+userTouchedModel = true;
 const activeAgent = agentSelect.value || "claude";
 if (activeAgent === "agy" || activeAgent === "antigravity") {
 const parsed = stripAgyEffortSuffix(modelSelect.value || "");
@@ -4261,6 +4369,7 @@ effortSelect.value = "";
 }
 });
 effortSelect.addEventListener("change", () => {
+userTouchedModel = true;
 const activeAgent = agentSelect.value || "claude";
 if (activeAgent === "agy" || activeAgent === "antigravity") {
 const nextEff = effortSelect.value || "";
@@ -4299,9 +4408,16 @@ await refreshHost(ctx, null).catch(() => {});
 await load(true);
 },
 () => [saveBtn],
+() => !ready(),
 );
 const saveBtn = button(t("Save"), save, "primary");
-body.append(
+saveBtn.disabled = !ready();
+const form = el("form", undefined, "bot-item-form");
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+ctx.act(save);
+});
+form.append(
 el("label", t("Agent"), "sheet-field-label"),
 agentSelect,
 el("label", t("Model"), "sheet-field-label"),
@@ -4310,6 +4426,7 @@ el("label", t("Effort"), "sheet-field-label"),
 effortSelect,
 saveBtn,
 );
+body.append(form);
 });
 }
 function openBotSwitcherSheet() {
@@ -4325,11 +4442,13 @@ if (!botsList.length) {
 grp.append(el("p", t("No other bots"), "empty"));
 } else {
 for (const b of botsList) {
-const needs = allItems.filter(
+const isCurrent = b.id === botId;
+const needs = isCurrent
+? currentNeedsCount()
+: allItems.filter(
 (i) => i.owner_bot_id === b.id && i.status === "needs_you" && !isActivelySnoozed(i, now),
 ).length;
 const working = allBotSessions.some((s) => s.bot_id === b.id && s.live && s.working);
-const isCurrent = b.id === botId;
 const row = button(
 "",
 () => {
@@ -4597,14 +4716,16 @@ panelTab === "work"
 : renderSettingsNodes();
 sync(panelBody, paneNodes);
 }
-function openBotPanelSheet(initialTab = "work") {
+function openBotPanelSheet(initialTab = "work", opts = {}) {
 panelTab = ["work", "automations", "settings"].includes(initialTab) ? initialTab : "work";
 panelOpen = true;
 if (panelTab === "settings" && !soulLoaded && !soulLoading) loadDocs().catch(() => {});
+const savedTop = opts.preserveScroll ? panelBody.scrollTop : 0;
 ctx.sheet(bot?.name || botId, [], "", (body, sheetSignal) => {
 body.append(panelWrap);
 renderBotPanel();
-panelBody.scrollTop = 0;
+panelBody.scrollTop = savedTop;
+panelBody.scrollLeft = 0;
 sheetSignal?.addEventListener?.(
 "abort",
 () => {
@@ -4613,7 +4734,7 @@ panelBtn.classList.toggle("active", false);
 },
 { once: true },
 );
-});
+}, { closeLabel: t("Close") });
 panelBtn.classList.toggle("active", true);
 }
 let lookAroundBusy = false;
@@ -4626,8 +4747,10 @@ if (failure) nodes.push(el("p", failure, "account-error"));
 // Persistent Items section with collapsible summary cards
 addItemBtn.disabled = !ready();
 closedBtn.className = includeClosed ? "filter-chip active" : "filter-chip";
+closedBtn.setAttribute("aria-pressed", String(includeClosed));
 snoozeBtn.className = includeSnoozed ? "filter-chip active" : "filter-chip";
-closedBtn.disabled = snoozeBtn.disabled = !ready();
+snoozeBtn.setAttribute("aria-pressed", String(includeSnoozed));
+closedBtn.disabled = snoozeBtn.disabled = !ready() || loading;
 renderItemsList(ctx, t, {
 items,
 bots: bot ? [bot] : [],
@@ -4638,6 +4761,7 @@ cardMap,
 container: itemsWrap,
 collapsible: true,
 expandedIds: expandedItems,
+onSubSheet: (sig, shouldReturn) => attachPanelReturn(sig, panelTab, shouldReturn),
 onToggleExpand: (key) => {
 if (expandedItems.has(key)) expandedItems.delete(key);
 else expandedItems.add(key);
@@ -4675,7 +4799,9 @@ if (requests.some((r) => r.status === "pending")) {
 nodes.push(accessCtrl.update({ requests, bots: bot ? [bot] : [], ready, reload: () => load(true), multiHost: false }));
 }
 // Persistent collapsible External Reply (keeps textarea identity, focus, and draft across draw)
-replyInput.disabled = replyBtn.disabled = !ready() || submitReply.isBusy();
+const replyOff = !ready() || submitReply.isBusy();
+replyInput.disabled = replyBtn.disabled = replyOff;
+replyVoice?.setDisabled?.(replyOff);
 nodes.push(replyDetails);
 return nodes;
 }
@@ -4959,6 +5085,7 @@ if (soulLoaded) {
 const delLabel = t(allowMemoryDelete ? "Deletions allowed" : "Protect facts");
 if (delToggle.textContent !== delLabel) delToggle.textContent = delLabel;
 delToggle.setAttribute("aria-label", delLabel);
+delToggle.setAttribute("aria-pressed", String(allowMemoryDelete));
 delToggle.className = allowMemoryDelete ? "filter-chip active" : "filter-chip";
 soulArea.disabled = memArea.disabled = !ready();
 saveSoul.disabled = !ready() || saveSoulAction.isBusy();
@@ -4981,14 +5108,8 @@ avatarNode.classList.add("bot-avatar-xs");
 headerAvatarSlot.replaceChildren(avatarNode);
 if (h1) h1.textContent = bot?.name || botId;
 headerTitleBtn.setAttribute("aria-label", `${bot?.name || botId} · ${t("Switch bot")}`);
-const metaTone = !ready()
+const metaTone = !ready() || !bot || bot.paused
 ? "unknown"
-: !bot
-? "unknown"
-: bot.paused
-? "unknown"
-: needsCount > 0
-? "waiting"
 : working
 ? "working"
 : "connected";
@@ -5105,6 +5226,8 @@ cleanup() {
 clearTimeout(detailSnapRefreshTimer);
 detailSnapRefreshTimer = null;
 panelOpen = false;
+for (const entry of cardMap.values()) entry.cardVoice?.cleanup?.();
+cardMap.clear();
 unmountChat();
 },
 };

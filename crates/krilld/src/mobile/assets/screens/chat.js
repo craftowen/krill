@@ -86,6 +86,21 @@ const clean = stripTrailingModelTags(raw).replace(/-\d{8}$/, ""),
 /^claude-(.+?)-(\d+)(?:-(\d+))?$/i.exec(clean) || [];
 if (family)
 return `${titleWord(family.toLowerCase())} ${major}${minor ? `.${minor}` : ""}`;
+const orch = /^gemini-pro-orchestrator(?:-([a-z0-9]+))?$/i.exec(clean);
+if (orch) return `Orchestrator (${titleWord((orch[1] || "carbon").toLowerCase())})`;
+if (/^gemini-/i.test(clean))
+return clean
+.split("-")
+.filter(Boolean)
+.map((p) => (/^\d/.test(p) ? p : titleWord(p.toLowerCase())))
+.join(" ");
+if (/^gpt-oss-/i.test(clean))
+return clean
+.split("-")
+.filter(Boolean)
+.map((p) => p.toUpperCase())
+.join("-")
+.replace(/^GPT-OSS-/, "GPT-OSS ");
 const stripped = clean.replace(/^claude[- ]/i, "");
 if (/[A-Z]/.test(stripped)) return stripped;
 if (stripped.includes(" "))
@@ -130,6 +145,7 @@ const base = decoded.split(/[\\/]/).filter(Boolean).pop() || decoded;
 const lineBadge = hashPart && /^L\d+(?:-L?\d+)?/i.test(hashPart) ? `#${hashPart}` : "";
 const cleanLabel = label && !/^file:\/\//i.test(label) ? (lineBadge && !label.includes("#") ? `${label}${lineBadge}` : label) : `${base}${lineBadge}`;
 const chip = el("span", cleanLabel, "chat-file-chip");
+chip.setAttribute("role", "button");
 chip.setAttribute("title", `${decoded}${lineBadge}`);
 chip.tabIndex = 0;
 const copyPath = () => {
@@ -240,10 +256,6 @@ chevronsUpDown: [
 ],
 arrowDown: [{ tag: "path", d: "M12 5v14m-7-7 7 7 7-7" }],
 check: [{ tag: "path", d: "M20 6 9 17l-5-5" }],
-search: [
-{ tag: "circle", cx: "11", cy: "11", r: "8" },
-{ tag: "path", d: "m21 21-4.3-4.3" },
-],
 moreHorizontal: [
 { tag: "circle", cx: "12", cy: "12", r: "1.5" },
 { tag: "circle", cx: "19", cy: "12", r: "1.5" },
@@ -446,6 +458,10 @@ const HIGHLIGHT_TYPES = new Set([
 function highlightCode(el, codeEl, code, langLabel) {
 const raw = String(code ?? "");
 if (!raw) return;
+if (raw.length > 20000) {
+codeEl.textContent = raw;
+return;
+}
 const lang = String(langLabel || "").toLowerCase();
 if (lang === "diff") {
 const lines = raw.split("\n");
@@ -523,7 +539,7 @@ out.push(cur.trim());
 return out;
 };
 const tableLine = (line) => /^\s*\|.*\|\s*$/.test(line),
-separator = (line) => cells(line).every((s) => /^:?-{3,}:?$/.test(s)),
+separator = (line) => cells(line).every((s) => /^:?-{1,}:?$/.test(s)),
 hrLine = (line) =>
 /^(?: {0,3}(?:-[ \t]*){3,}| {0,3}(?:\*[ \t]*){3,}| {0,3}(?:_[ \t]*){3,})$/.test(
 line,
@@ -704,11 +720,19 @@ String(text || "")
 .find(Boolean) || ""
 );
 }
+function cleanToolTarget(text) {
+const s = firstNonEmptyLine(text);
+if (!s || !s.startsWith("{")) return s;
+const pm = /"(?:Path|file_path|filePath|path|TargetFile|AbsolutePath|SearchPath)"\s*:\s*"([^"\\]+)"/.exec(s);
+if (pm) return pm[1].split(/[\\/]/).filter(Boolean).pop() || pm[1];
+const vm = /"(?:CommandLine|command|cmd|Query|query|Pattern|pattern|Url|url|description)"\s*:\s*"([^"\\]{1,80})"/.exec(s);
+return vm ? vm[1] : "";
+}
 function toolDetail(item) {
 return (
 firstNonEmptyLine(item.title) ||
 firstNonEmptyLine(item.file_path) ||
-firstNonEmptyLine(item.text)
+cleanToolTarget(item.text)
 );
 }
 const TOOL_CATEGORY_ICONS = {
@@ -752,7 +776,7 @@ baseName = rawPath
 ? rawPath.split(/[\\/]/).filter(Boolean).pop() || rawPath
 : "",
 title = firstNonEmptyLine(item.title),
-lineText = firstNonEmptyLine(item.text);
+lineText = cleanToolTarget(item.text);
 let verb = "",
 target = "";
 if (cat === "read") {
@@ -1337,15 +1361,15 @@ earlierQueued = true;
 drainEarlier();
 }
 });
-let touchStartY = null, touchHistory = false, wheelAt = -Infinity;
+let touchStartX = null, touchStartY = null, touchHistory = false, wheelAt = -Infinity;
 function earlierGesture() {
 if (!capability("chat_tail") || !canReadEarlier() || feed.scrollHeight > feed.clientHeight + 1) return;
 following = false; syncLiveCardVisibility(); fillPages = 0; autoBlocked = null; earlierQueued = true; drainEarlier();
 }
-feed.addEventListener("touchstart", e => {markUserScroll(); touchStartY = e.touches?.[0]?.clientY ?? null; touchHistory = false;}, {passive:true});
-feed.addEventListener("touchmove", e => {markUserScroll(); if (touchStartY !== null && !touchHistory && (e.touches?.[0]?.clientY ?? touchStartY) - touchStartY > 12) {touchHistory = true; earlierGesture();}}, {passive:true});
-feed.addEventListener("touchend", () => touchStartY = null, {passive:true});
-feed.addEventListener("touchcancel", () => touchStartY = null, {passive:true});
+feed.addEventListener("touchstart", e => {markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} touchStartX = e.touches?.[0]?.clientX ?? null; touchStartY = e.touches?.[0]?.clientY ?? null; touchHistory = false;}, {passive:true});
+feed.addEventListener("touchmove", e => {markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} if (touchStartY !== null && !touchHistory) {const dy = (e.touches?.[0]?.clientY ?? touchStartY) - touchStartY, dx = touchStartX !== null ? Math.abs((e.touches?.[0]?.clientX ?? touchStartX) - touchStartX) : 0; if (dy > 12 && dy > dx) {touchHistory = true; earlierGesture();}}}, {passive:true});
+feed.addEventListener("touchend", () => {touchStartX = touchStartY = null;}, {passive:true});
+feed.addEventListener("touchcancel", () => {touchStartX = touchStartY = null;}, {passive:true});
 feed.addEventListener("wheel", e => {markUserScroll(); const now = Date.now(), continuing = now - wheelAt < 250; wheelAt = now; if (e.deltaY < 0 && !continuing) earlierGesture();}, {passive:true});
 function followLatest() {
 if (failedEarlier) requestLatest();
@@ -1501,7 +1525,10 @@ targetRun.thoughtDetail ||
 targetRun.noteDetail;
 mainParts = [statusPart, ...stepParts, finalDetail].filter(Boolean);
 }
-const mainText = mainParts.join(" · "),
+const mainText = mainParts
+.map((p) => String(p || "").replace(/^[\s·•]+|[\s·•]+$/g, "").trim())
+.filter(Boolean)
+.join(" · "),
 summaryNodes = [],
 iconWrap = el("span", undefined, "chat-tool-summary-icon"),
 glyph = svgIcon(runCategoryIcon(targetRun));
@@ -1510,11 +1537,12 @@ if (glyph) iconWrap.append(glyph);
 summaryNodes.push(iconWrap);
 if (mainText)
 summaryNodes.push(el("span", mainText, "chat-tool-summary-text"));
-if (
+const hasDiff = Boolean(
 targetRun.diffFiles?.size ||
 targetRun.diffAdded ||
-targetRun.diffDeleted
-) {
+targetRun.diffDeleted,
+);
+if (hasDiff) {
 const fileCount = targetRun.diffFiles?.size || 1,
 files = String(fileCount),
 added = String(targetRun.diffAdded || 0),
@@ -1535,7 +1563,7 @@ el("span", diffText, "chat-run-diff-summary"),
 );
 }
 if (elapsedBadge) {
-if (mainText)
+if (mainText || hasDiff)
 summaryNodes.push(el("span", " · ", "chat-tool-summary-sep"));
 summaryNodes.push(
 el("span", elapsedBadge, "chat-tool-summary-elapsed"),
@@ -1799,8 +1827,15 @@ M.i18n?.formatNumber
 addRow("Tokens", `${fmtNum(used)} / ${fmtNum(limit)}`);
 }
 body.append(group);
-});
+}, { closeLabel: t("Close") });
 }
+const focusInputIfDesktop = () => {
+if (
+typeof globalThis.matchMedia !== "function" ||
+!globalThis.matchMedia("(pointer: coarse)")?.matches
+)
+input.focus?.();
+};
 const suggestions = el("div", undefined, "chat-composer-suggestions"),
 modelDialog = el("dialog", undefined, "chat-model-sheet"),
 choiceList = el("div", undefined, "chat-composer-options");
@@ -1812,7 +1847,7 @@ modelDialog.addEventListener("cancel", (event) => {
 event.preventDefault();
 if (!suggestions.dataset.pending) {
 closeSuggestions();
-input.focus?.();
+focusInputIfDesktop();
 }
 });
 modelDialog.addEventListener("click", (event) => {
@@ -1821,7 +1856,7 @@ event.target === modelDialog &&
 !suggestions.dataset.pending
 ) {
 closeSuggestions();
-input.focus?.();
+focusInputIfDesktop();
 }
 });
 suggestions.addEventListener("click", (event) => {
@@ -1831,7 +1866,7 @@ event.target === suggestions &&
 !suggestions.dataset.pending
 ) {
 closeSuggestions();
-input.focus?.();
+focusInputIfDesktop();
 }
 });
 choiceList.setAttribute("role", "listbox");
@@ -2093,12 +2128,12 @@ input.setAttribute("aria-expanded", "false");
 input.setAttribute("aria-activedescendant", "");
 }
 function paintChoices(items, message) {
+const isModels = picker?.kind === "models";
 choices = items;
-choiceIndex = 0;
+choiceIndex = isModels ? Math.max(0, items.findIndex((i) => i.current)) : 0;
 suggestions.replaceChildren();
 choiceList.replaceChildren();
 suggestions.hidden = false;
-const isModels = picker?.kind === "models";
 if (isModels) suggestions.dataset.kind = "models";
 else delete suggestions.dataset.kind;
 const head = el("div", undefined, "chat-actions"),
@@ -2106,7 +2141,8 @@ close = button(
 t(isModels ? "Done" : "Close suggestions"),
 () => {
 closeSuggestions();
-input.focus?.();
+if (isModels) focusInputIfDesktop();
+else input.focus?.();
 },
 isModels ? "ghost small chat-model-done" : "ghost small",
 );
@@ -2173,7 +2209,7 @@ if (glyph) check.append(glyph);
 else check.textContent = "✓";
 node.append(check);
 }
-node.addEventListener("pointerdown", (event) => event.preventDefault());
+if (!isModels) node.addEventListener("pointerdown", (event) => event.preventDefault());
 (group ? row : choiceList).append(node);
 item.node = node;
 }
@@ -2205,7 +2241,9 @@ input.setAttribute(
 "aria-activedescendant",
 choices[choiceIndex]?.node.id || "",
 );
-choices[choiceIndex]?.node.scrollIntoView?.({ block: "nearest" });
+if (!(picker?.kind === "models" && suggestions.dataset.pending)) {
+choices[choiceIndex]?.node.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
 }
 async function discover(action, query = "") {
 const context = scope(),
@@ -3317,12 +3355,13 @@ state.connection?.phase !== "ready";
 for (const [idx, item] of items.entries()) {
 const firstAtt = item.attachments?.[0] || item.photo,
 row = el("div", undefined, "chat-queued-item"),
+rowActions = el("div", undefined, "chat-queued-actions"),
 preview =
 String(item.text || "").trim() ||
 (isFileAttachment(firstAtt) ? firstAtt.name || t("File") : t("Photo"));
 row.append(el("span", preview, "chat-queued-label"));
 if (idx === 0 && entry.queuePaused) {
-row.append(
+rowActions.append(
 button(
 t("Retry"),
 () => {
@@ -3387,7 +3426,7 @@ queuedItem: item,
 "ghost small chat-queued-steer",
 );
 sendQueuedBtn.disabled = sendDisabled;
-row.append(
+rowActions.append(
 sendQueuedBtn,
 button(
 t("Remove queued"),
@@ -3406,6 +3445,7 @@ if (!entry.queuePaused) Promise.resolve().then(() => { if (!disposed) flushQueue
 "ghost small",
 ),
 );
+row.append(rowActions);
 queuedStrip.append(row);
 }
 }
@@ -3750,6 +3790,7 @@ updateComposer();
 );
 attachment.append(chip);
 }
+syncComposerHeight();
 }
 async function prepareFile(file, targetAtt = null) {
 entry.attachments ||= [];
@@ -3983,7 +4024,12 @@ setClass(activeCard, "chat-search-active", true);
 searchCount.textContent = `${searchIdx + 1} / ${searchHits.length}`;
 searchPrevBtn.disabled = false;
 searchNextBtn.disabled = false;
-if (shouldScroll) activeCard.scrollIntoView?.({ block: "center" });
+if (shouldScroll) {
+following = false;
+syncJumpButton();
+syncLiveCardVisibility();
+activeCard.scrollIntoView?.({ block: "center", inline: "nearest" });
+}
 }
 function stepSearch(delta) {
 if (!searchHits.length) return;
@@ -4024,12 +4070,26 @@ stepSearch(e.shiftKey ? -1 : 1);
 }
 });
 const onDocKeyDown = (e) => {
+if (!active() || !isVisible()) return;
+if (e.key === "Escape") {
+if (!suggestions.hidden && !suggestions.dataset.pending) {
+const wasModels = picker?.kind === "models";
+e.preventDefault?.();
+closeSuggestions();
+if (wasModels) focusInputIfDesktop();
+else input.focus?.();
+return;
+}
+if (actionsDialog.open) {
+e.preventDefault?.();
+closeActionsSheet();
+return;
+}
+}
 if (
 (e.metaKey || e.ctrlKey) &&
 !e.altKey &&
-String(e.key || "").toLowerCase() === "f" &&
-active() &&
-isVisible()
+String(e.key || "").toLowerCase() === "f"
 ) {
 e.preventDefault?.();
 openSearch();
@@ -4165,6 +4225,12 @@ setBusy(false);
 permOtherBtn.disabled = isBusy || state.connection?.phase !== "ready" || !String(permOtherInput.value || "").trim();
 permOtherInput.addEventListener("input", () => {
 permOtherBtn.disabled = isBusy || state.connection?.phase !== "ready" || !String(permOtherInput.value || "").trim();
+});
+permOtherInput.addEventListener("keydown", (ev) => {
+if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229 && !permOtherBtn.disabled) {
+ev.preventDefault?.();
+permOtherBtn.click?.();
+}
 });
 const permOtherRow = el("div", undefined, "chat-other-row");
 permOtherRow.append(permOtherInput, permOtherBtn);
@@ -4417,7 +4483,7 @@ target.row.focus?.();
 });
 const lpForModal =
 capability("live_prompt_reply") &&
-entry.composerStatus?.agent === chatAgent()
+matchesChatAgent(entry.composerStatus?.agent)
 ? entry.composerStatus?.live_prompt
 : null;
 const otherModalIndex =
@@ -4473,7 +4539,13 @@ updateComposer();
 );
 otherBtn.disabled = true;
 otherInput.addEventListener("input", () => {
-otherBtn.disabled = entry.questionSending || !String(otherInput.value || "").trim();
+otherBtn.disabled = entry.questionSending || state.connection?.phase !== "ready" || !String(otherInput.value || "").trim();
+});
+otherInput.addEventListener("keydown", (ev) => {
+if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229 && !otherBtn.disabled) {
+ev.preventDefault?.();
+otherBtn.click?.();
+}
 });
 otherRow = el("div", undefined, "chat-other-row");
 otherRow.append(otherInput, otherBtn);
@@ -5267,14 +5339,14 @@ isLatest =
 lastPermIdx >= 0 &&
 itemKey(entry.items[lastPermIdx], lastPermIdx) === key,
 statusLp =
-entry.composerStatus?.agent === chatAgent()
+matchesChatAgent(entry.composerStatus?.agent)
 ? entry.composerStatus?.live_prompt
 : null,
 lp =
 isLatest && !activeQuestionKey && capability("live_prompt_reply")
 ? statusLp
 : null,
-modeKey = lp ? JSON.stringify([lp, permBusy]) : "hist";
+modeKey = lp ? JSON.stringify([lp, permBusy, state.connection?.phase === "ready"]) : "hist";
 if (permMode === modeKey) return;
 permMode = modeKey;
 const children = [
@@ -5379,7 +5451,7 @@ t("Send other"),
 const question = currentLive(),
 lp =
 capability("live_prompt_reply") &&
-entry.composerStatus?.agent === chatAgent()
+matchesChatAgent(entry.composerStatus?.agent)
 ? entry.composerStatus?.live_prompt
 : null,
 text = String(custom.value || "").trim(),
@@ -5507,7 +5579,7 @@ b.disabled = !enabled;
 });
 const lp =
 capability("live_prompt_reply") &&
-entry.composerStatus?.agent === chatAgent()
+matchesChatAgent(entry.composerStatus?.agent)
 ? entry.composerStatus?.live_prompt
 : null,
 otherLiveIndex =

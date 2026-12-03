@@ -194,10 +194,10 @@ function fixture(options = {}) {
       return p;
     },
     refresh: async () => {},
-    sheet(title, _, __, render) {
+    sheet(title, _, __, render, opts) {
       const body = el("body");
       render(body);
-      sheets.push({ title, body });
+      sheets.push({ title, body, opts });
     },
   };
   if (options.voice) sandbox.KrillMobile.voice = options.voice;
@@ -8250,8 +8250,8 @@ async function unboundEmptyAndVisibilityTransitions() {
       f.state.sessions.get(7).agent = "agy";
       f.update();
       await flush();
-      // Even BEFORE poll1 resolves (entry.generation === ""), chat_composer response was accepted!
-      assert.equal(f.find("composer-model-name").textContent, "gemini-4-neon", "initial chat_composer with non-empty data.generation is accepted when entry.generation is empty");
+      // Even BEFORE poll1 resolves (entry.generation === ""), chat_composer response was accepted and formatted cleanly!
+      assert.equal(f.find("composer-model-name").textContent, "Gemini 4 Neon", "initial chat_composer with non-empty data.generation is accepted and formats gemini slug cleanly");
       assert.equal(f.find("composer-model-effort").textContent, "High", "initial effort displays before chat_poll settles");
       // Cold catalog MUST schedule short-interval retry instead of locking out for 15s!
       const retryEntry = [...f.timers.entries()].find(([, fn]) => fn.ms === 700 || fn.ms === 1500);
@@ -8310,7 +8310,114 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(readerFx.calls.length, callsBefore, "async fractional-DPR scroll after restoreReader triggers no spurious fetch");
       assert.equal(readerFx.button("Back to latest").hidden, false, "async fractional-DPR scroll keeps reader unpinned");
       readerFx.dispose();
-      console.log("PASS bot initial chat_composer empty-generation acceptance, cold-catalog retry convergence, and chat async scroll guard");
+
+      // BC-11..18 & live dogfood #11 (#6, #15, #16): Escape dismisses model picker, search unpins following,
+      // matchesChatAgent + reconnect modeKey on permission cards, JSON tool target cleanup, no double middot,
+      // GFM short table separator, file-chip role=button, large highlightCode fast-path, Context closeLabel.
+      {
+        let connPhase = "disconnected";
+        const fx = fixture({
+          session: { id: 7, agent: "agy", state: "Working", cwd: "/work" },
+          capabilities: {
+            chat_tail: true,
+            chat_composer: true,
+            composer_models: true,
+            live_prompt_reply: true,
+            chat_interrupt: true,
+          },
+          handler: async (q) => {
+            if (q.action === "chat_poll") {
+              return {
+                bound: true,
+                generation: "g-bc",
+                agent: "agy",
+                next_offset: 5,
+                items: [
+                  { id: "m1", kind: "assistant", text: "Needle first\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n[bots.js](file:///tmp/bots.js#L10)" },
+                  { id: "t1", kind: "tool_call", tool_name: "read_file", text: '{"EndLine":175,"Path":"/work/bots.js","StartLine":1}', at: 1000 },
+                  { id: "t2", kind: "tool_call", tool_name: "run_command", title: " · echo hi · ", text: "echo hi", at: 65000 },
+                  { id: "p1", kind: "permission", title: "Allow tool", text: "Run command?" },
+                ],
+              };
+            }
+            if (q.action === "chat_composer") {
+              return {
+                agent: "antigravity",
+                supported: true,
+                model: "gemini-4-neon",
+                effort: "high",
+                effort_supported: true,
+                context: { percent: 42 },
+                live_prompt: { kind: "yes_no", prompt: "Run command?" },
+              };
+            }
+            if (q.action === "composer_models") {
+              return {
+                supported: true,
+                current: "gemini-4-neon",
+                items: [
+                  { id: "gemini-4-carbon", label: "Gemini 4 Carbon", efforts: ["low", "high"] },
+                  { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["low", "high"] },
+                ],
+              };
+            }
+            return { ok: true };
+          },
+        });
+        await flush();
+        // Model slug formatted cleanly, Context sheet passes closeLabel: Close
+        assert.equal(fx.find("composer-model-name").textContent, "Gemini 4 Neon");
+        fx.find("composer-context").action();
+        assert.equal(fx.sheets.at(-1)?.opts?.closeLabel, "Close", "Context sheet uses Close label");
+        // JSON tool args summarized cleanly to basename, no raw JSON in summary/title, no double middot
+        const toolTitles = fx.root.descendants().filter((n) => n.className === "chat-tool-title").map((n) => n.textContent);
+        assert(toolTitles.includes("bots.js"), "JSON tool arg summarizes Path to basename");
+        assert(!toolTitles.some((s) => s.includes("EndLine")), "no raw JSON in tool header");
+        const runSummary = fx.find("chat-tool-summary").textContent;
+        assert(!runSummary.includes("· ·") && !runSummary.includes("··"), "no double middot in tool run summary: " + runSummary);
+        // GFM short table separator parsed as <th> + <td> (1 header row + 1 data row = 2 rows, separator excluded)
+        const table = fx.root.descendants().find((n) => n.className === "chat-table");
+        assert(table && table.children.length === 2, "GFM | - | - | separator parsed as table header");
+        // file:// chip has role=button
+        const fChip = fx.root.descendants().find((n) => n.className === "chat-file-chip");
+        assert.equal(fChip?.attrs?.role, "button");
+        // Huge code block >20KB uses fast plain-text path without tens of thousands of token spans
+        const hugePre = fx.M.chat.renderRichText(fx.ctx.el, "```js\n" + "const x = 1;\n".repeat(2500) + "```");
+        const codeNode = hugePre.descendants().find((n) => n.tag === "code");
+        assert.equal(codeNode.children.length, 0, "huge code block skips per-token span creation");
+        // Escape key on document dismisses Model picker sheet
+        fx.find("composer-pill").action();
+        await flush();
+        assert.equal(fx.find("chat-composer-suggestions").hidden, false);
+        const escEv = new Event("keydown", { cancelable: true });
+        escEv.key = "Escape";
+        fx.doc.dispatchEvent(escEv);
+        assert.equal(fx.find("chat-composer-suggestions").hidden, true, "Escape dismisses model picker cleanly");
+        // matchesChatAgent activates live_prompt for "antigravity" vs "agy", and reconnect re-enables buttons
+        fx.state.connection.phase = connPhase;
+        fx.update();
+        await flush();
+        const permCardOff = fx.root.descendants().find((n) => String(n.className || "").includes("chat-permission"));
+        const approveOff = permCardOff.descendants().find((n) => n.tag === "button" && n.textContent === "Approve");
+        assert(approveOff && approveOff.disabled === true, "permission button matches antigravity==agy and disables offline");
+        fx.state.connection.phase = "ready";
+        fx.update();
+        await flush();
+        const approveOn = permCardOff.descendants().find((n) => n.tag === "button" && n.textContent === "Approve");
+        assert(approveOn && approveOn.disabled === false, "permission button re-enables on reconnect");
+        // Search jump unpins following so jump button appears and ResizeObserver won't yank back to bottom
+        fx.find("icon-button composer-icon chat-search-toggle").action();
+        const sIn = fx.find("chat-search-input");
+        sIn.value = "Needle";
+        sIn.dispatchEvent(new Event("input"));
+        assert.equal(fx.find("chat-jump-bottom").hidden, false, "search jump sets following=false");
+        // Queued prompt wraps buttons in .chat-queued-actions
+        fx.input("queued follow-up");
+        fx.button("Queue").action();
+        assert(fx.root.descendants().some((n) => n.className === "chat-queued-actions"), "queued row wraps actions for narrow wrap");
+        fx.dispose();
+      }
+      console.log("PASS bot initial chat_composer empty-generation acceptance, cold-catalog retry convergence, chat async scroll guard, and BC-11..18 regressions");
     }
   }
 }
