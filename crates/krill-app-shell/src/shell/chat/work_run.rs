@@ -1147,10 +1147,24 @@ fn fold_turns(
         };
         let user_abs = user_row.span().start();
         let mut body: Vec<DisplayRow> = Vec::new();
+        let mut trailing_after_boundary: Vec<DisplayRow> = Vec::new();
+        let mut hit_boundary = false;
         while let Some((_, row)) = rows.next_if(|(pos, _)| *pos < next_user) {
-            body.push(row);
+            if !hit_boundary
+                && matches!(
+                    row,
+                    DisplayRow::Notice { .. } | DisplayRow::ContextCleared { .. }
+                )
+            {
+                hit_boundary = true;
+            }
+            if hit_boundary {
+                trailing_after_boundary.push(row);
+            } else {
+                body.push(row);
+            }
         }
-        let last_turn = turn + 1 == users.len();
+        let last_turn = turn + 1 == users.len() && !hit_boundary;
         let raw_end = body
             .iter()
             .map(|r| r.span().end())
@@ -1176,6 +1190,7 @@ fn fold_turns(
         }
         if !fold.fold_settled {
             out.extend(body);
+            out.extend(trailing_after_boundary);
             continue;
         }
         let worked = start.and_then(|start| {
@@ -1184,6 +1199,7 @@ fn fold_turns(
         });
         let Some(worked_secs) = worked else {
             out.extend(body);
+            out.extend(trailing_after_boundary);
             continue;
         };
         let answer = body.iter().rposition(
@@ -1217,6 +1233,7 @@ fn fold_turns(
                 .filter(|(pos, row)| expanded || !folded(*pos, row))
                 .map(|(_, row)| row),
         );
+        out.extend(trailing_after_boundary);
     }
     out.extend(rows.map(|(_, row)| row));
     out
@@ -2458,9 +2475,7 @@ impl WorkRunTimingState {
             live_keys.push(key);
             let is_live = ix == last_ix && agent_state == AgentState::Working;
             if let Some(entry) = self.runs.get_mut(&key) {
-                if is_live {
-                    entry.completed_at = None;
-                } else if entry.completed_at.is_none() {
+                if !is_live && entry.completed_at.is_none() {
                     entry.completed_at = Some(now);
                 }
             } else if is_live {
@@ -2850,5 +2865,94 @@ mod preview_and_spacing_tests {
                 more: false,
             }
         );
+    }
+
+    #[test]
+    fn fold_turns_splits_on_notice_and_context_cleared_boundaries() {
+        let items: Vec<Arc<ChatItem>> = vec![
+            Arc::new(ChatItem {
+                kind: ChatItemKind::User,
+                text: "turn 1 question".into(),
+                at: "2026-12-03T10:00:00Z".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "turn 1 reply".into(),
+                at: "2026-12-03T10:00:10Z".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::User,
+                text: "[Krill bot mail from peer-bot] Subject: ping\nhello 3 hours later".into(),
+                at: "2026-12-03T13:05:00Z".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "reply to peer notice".into(),
+                at: "2026-12-03T13:05:05Z".into(),
+                ..Default::default()
+            }),
+        ];
+        let expanded = BTreeSet::new();
+        let fold = TurnFold {
+            live: false,
+            fold_settled: true,
+            expanded,
+        };
+        let feed = DisplayFeed::project_with_notes(0, &items, None, &[], &[], Some(&fold));
+        // Turn 1's TurnBar must report 10s (NOT 3h 5m), and both replies must stay visible
+        // instead of turn 1's reply being folded into a mega-turn spanning the Notice.
+        let turn_bars: Vec<Option<u64>> = feed
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::TurnBar { worked_secs, .. } => Some(*worked_secs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turn_bars, vec![Some(10)]);
+        let assistant_texts: Vec<&str> = feed
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Item { item, .. } if item.kind == ChatItemKind::Assistant => {
+                    Some(item.text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant_texts,
+            vec!["turn 1 reply", "reply to peer notice"]
+        );
+    }
+
+    #[test]
+    fn work_run_timing_completed_entry_never_reopens() {
+        use std::time::Duration;
+
+        let items = vec![Arc::new(ChatItem {
+            kind: ChatItemKind::ToolCall,
+            tool_name: "Read".into(),
+            text: "README.md".into(),
+            ..Default::default()
+        })];
+        let feed = DisplayFeed::project(0, &items);
+        let mut timing = WorkRunTimingState::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(12);
+        let t2 = t0 + Duration::from_mins(185);
+
+        // Run starts live at t0 and settles at t1 (12s duration).
+        timing.sync(&feed, AgentState::Working, t0);
+        timing.sync(&feed, AgentState::Done, t1);
+        assert_eq!(timing.elapsed_secs(0, t2), Some(12));
+
+        // Even if a later sync runs while `AgentState::Working` (making the tail WorkRun live),
+        // an already-completed WorkRun must NEVER reset `completed_at` to `None`.
+        timing.sync(&feed, AgentState::Working, t2);
+        assert_eq!(timing.elapsed_secs(0, t2), Some(12));
     }
 }

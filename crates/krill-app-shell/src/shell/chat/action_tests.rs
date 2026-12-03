@@ -1123,3 +1123,107 @@ fn chat_stop_is_blocked_while_prompt_is_in_flight(cx: &mut gpui::TestAppContext)
         "interrupt bytes must never be sent while prompt delivery is in flight"
     );
 }
+
+#[gpui::test]
+fn chat_numbered_menu_deny_fails_closed_and_exit_plan_mode_empty_prompt_matches(
+    cx: &mut TestAppContext,
+) {
+    let plan_perm = ChatItem {
+        kind: ChatItemKind::Permission,
+        tool_id: "plan-1".into(),
+        tool_name: "ExitPlanMode".into(),
+        title: "ExitPlanMode".into(),
+        text: String::new(),
+        options: vec![
+            ChatQuestionOption {
+                label: "Yes, proceed with plan".into(),
+                description: String::new(),
+            },
+            ChatQuestionOption {
+                label: "No, keep planning".into(),
+                description: String::new(),
+            },
+        ],
+        ..Default::default()
+    };
+
+    // 1. NumberedMenu Deny with unrecognized screen options must FAIL CLOSED (never send raw `n\r`).
+    let (view, cx, request, sent) = fixture(
+        cx,
+        "chat-numbered-menu-deny-fail-closed",
+        &plan_perm,
+        "Yes, proceed with plan\n❯ 1. Yes, proceed with plan\n  2. Something unrelated",
+    );
+    view.update(cx, |shell, cx| {
+        shell.approve_chat_permission(request.clone(), false, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "NumberedMenu deny must fail closed when no cancel option matches instead of falling through to y/n"
+    );
+
+    // 2. ExitPlanMode with empty prompt text still matches via first option label on Approve.
+    let (view2, cx2, request2, sent2) = fixture(
+        cx,
+        "chat-exit-plan-empty-prompt-approve",
+        &plan_perm,
+        "❯ 1. Yes, proceed with plan\n  2. No, keep planning",
+    );
+    view2.update(cx2, |shell, cx| {
+        shell.approve_chat_permission(request2.clone(), true, cx);
+    });
+    cx2.run_until_parked();
+    assert_eq!(
+        *sent2.lock().unwrap(),
+        vec![b"\r".to_vec()],
+        "ExitPlanMode approve must match option label even when prompt text is empty"
+    );
+}
+
+#[gpui::test]
+fn chat_question_other_answer_types_custom_text_after_screen_switches_to_input(
+    cx: &mut TestAppContext,
+) {
+    let mut q = question(false);
+    q.options.push(ChatQuestionOption {
+        label: "Type something".into(),
+        description: String::new(),
+    });
+    let (view, cx, request, sent) = fixture(
+        cx,
+        "chat-question-other-custom-input",
+        &q,
+        "Choose one\n❯ Fast\n  Safe\n  Type something",
+    );
+    view.update(cx, |shell, cx| {
+        shell.answer_chat_question_other(request.clone(), 2, "custom value", cx);
+    });
+    cx.run_until_parked();
+    // Advance past navigation + Enter steps (2 x Down + Enter) and simulate TUI switching screen
+    // to an inline text-input field where the original static option labels are no longer visible.
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_millis(65));
+        cx.run_until_parked();
+    }
+    view.update(cx, |shell, cx| {
+        let pane = shell.layout.focused().unwrap();
+        screen(shell, pane, "Enter custom answer: > ", cx);
+    });
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_millis(65));
+        cx.run_until_parked();
+    }
+
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![
+            b"\x1b[B".to_vec(),
+            b"\x1b[B".to_vec(),
+            b"\r".to_vec(),
+            b"custom value".to_vec(),
+            b"\r".to_vec(),
+        ],
+        "answer_chat_question_other must finish typing custom text + Enter after screen enters inline input"
+    );
+}

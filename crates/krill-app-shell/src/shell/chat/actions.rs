@@ -196,11 +196,7 @@ impl Shell {
         })
     }
 
-    pub(super) fn chat_request_is_current(
-        &self,
-        request: &RequestIdentity,
-        cx: &gpui::App,
-    ) -> bool {
+    fn chat_request_transport_current(&self, request: &RequestIdentity, cx: &gpui::App) -> bool {
         !self.paste_queue.has_pending_for(request.pane)
             && self
                 .sidebar
@@ -224,7 +220,17 @@ impl Shell {
                     && !live.pane.is_cold()
                     && !live.pane.is_closed()
                     && !live.pane.account_switching()
-                    && screen_matches(&request.item, &live.pane.screen().rows)
+            })
+    }
+
+    pub(super) fn chat_request_is_current(
+        &self,
+        request: &RequestIdentity,
+        cx: &gpui::App,
+    ) -> bool {
+        self.chat_request_transport_current(request, cx)
+            && self.live.get(&request.pane).is_some_and(|live| {
+                screen_matches(&request.item, &live.pane.screen().rows)
                     && (!request.item.multi_select
                         || checked_options(
                             &live.pane.screen().rows,
@@ -366,10 +372,14 @@ impl Shell {
         else {
             return;
         };
-        self.set_chat_submission(&valid[0].0, Submission::Sending);
+        for (req, _, _) in &valid {
+            self.set_chat_submission(req, Submission::Sending);
+        }
         let task = cx.spawn(async move |this, cx| {
             let mut awaiting: Vec<RequestIdentity> = Vec::with_capacity(valid.len());
-            for (step_pos, (request, selected, multi)) in valid.into_iter().enumerate() {
+            let mut failed_rest: Vec<(RequestIdentity, Submission)> = Vec::new();
+            let mut iter = valid.into_iter().enumerate();
+            while let Some((step_pos, (request, selected, multi))) = iter.next() {
                 let steps = if step_pos == 0 {
                     first_steps.clone()
                 } else {
@@ -393,20 +403,15 @@ impl Shell {
                             .await;
                     }
                     let Some(steps) = planned else {
-                        this.update(cx, |this, cx| {
-                            this.set_chat_submission(&request, Submission::ReviewRequired);
-                            cx.notify();
-                        })
-                        .ok();
-                        return;
+                        failed_rest.push((request, Submission::ReviewRequired));
+                        for (_, (rem_req, _, _)) in iter {
+                            failed_rest.push((rem_req, Submission::ReviewRequired));
+                        }
+                        break;
                     };
-                    this.update(cx, |this, cx| {
-                        this.set_chat_submission(&request, Submission::Sending);
-                        cx.notify();
-                    })
-                    .ok();
                     steps
                 };
+                let mut step_failed = false;
                 for (sent, bytes) in steps.into_iter().enumerate() {
                     if sent > 0 {
                         cx.background_executor()
@@ -420,20 +425,21 @@ impl Shell {
                         })
                         .unwrap_or(false);
                     if !ok {
-                        this.update(cx, |this, cx| {
-                            this.set_chat_submission(
-                                &request,
-                                if sent > 0 || step_pos > 0 {
-                                    Submission::ReviewRequired
-                                } else {
-                                    Submission::Failed
-                                },
-                            );
-                            cx.notify();
-                        })
-                        .ok();
-                        return;
+                        let status = if sent > 0 || step_pos > 0 {
+                            Submission::ReviewRequired
+                        } else {
+                            Submission::Failed
+                        };
+                        failed_rest.push((request.clone(), status));
+                        for (_, (rem_req, _, _)) in iter.by_ref() {
+                            failed_rest.push((rem_req, Submission::ReviewRequired));
+                        }
+                        step_failed = true;
+                        break;
                     }
+                }
+                if step_failed {
+                    break;
                 }
                 this.update(cx, |this, cx| {
                     this.set_chat_submission(&request, Submission::Awaiting);
@@ -441,6 +447,18 @@ impl Shell {
                 })
                 .ok();
                 awaiting.push(request);
+            }
+            if !failed_rest.is_empty() {
+                this.update(cx, |this, cx| {
+                    for (req, status) in failed_rest {
+                        this.set_chat_submission(&req, status);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+            if awaiting.is_empty() {
+                return;
             }
             cx.background_executor().timer(Duration::from_secs(5)).await;
             this.update(cx, |this, cx| {
@@ -514,7 +532,8 @@ impl Shell {
             },
             bracketed,
         ) {
-            self.start_chat_request(request, steps, cx);
+            let relax_after = Some(steps.len().saturating_sub(2));
+            self.start_chat_request_with_screen_guard(request, steps, relax_after, cx);
             return;
         }
         // Fallback for unnumbered AskUserQuestion menus matching exact option labels.
@@ -541,7 +560,30 @@ impl Shell {
         };
         steps.push(payload);
         steps.push(b"\r".to_vec());
-        self.start_chat_request(request, steps, cx);
+        let relax_after = Some(steps.len().saturating_sub(2));
+        self.start_chat_request_with_screen_guard(request, steps, relax_after, cx);
+    }
+
+    fn numbered_menu_expected(
+        prompt: &str,
+        options: &[krill_proto::screen::prompt::PromptOption],
+        is_plan_approval: bool,
+        item: &ChatItem,
+    ) -> String {
+        if !prompt.trim().is_empty() {
+            return prompt.to_owned();
+        }
+        if is_plan_approval
+            && (item.tool_name.eq_ignore_ascii_case("ExitPlanMode")
+                || item.title.eq_ignore_ascii_case("ExitPlanMode"))
+            && let Some(first_label) = options
+                .iter()
+                .map(|o| o.label.trim())
+                .find(|label| label.chars().count() >= 3)
+        {
+            return first_label.to_owned();
+        }
+        item.text.clone()
     }
 
     pub(super) fn approve_chat_permission_choice(
@@ -568,12 +610,13 @@ impl Shell {
             return;
         };
         let expected = match &detected {
-            krill_proto::screen::prompt::PromptKind::NumberedMenu { prompt, .. }
-                if !prompt.trim().is_empty() =>
-            {
-                prompt.clone()
-            }
-            _ => request.item.text.clone(),
+            krill_proto::screen::prompt::PromptKind::NumberedMenu {
+                prompt,
+                options,
+                is_plan_approval,
+                ..
+            } => Self::numbered_menu_expected(prompt, options, *is_plan_approval, &request.item),
+            krill_proto::screen::prompt::PromptKind::YesNo { .. } => request.item.text.clone(),
         };
         let Ok(steps) = krill_proto::screen::prompt::verify_and_plan(
             rows,
@@ -599,30 +642,33 @@ impl Shell {
             && let Some(krill_proto::screen::prompt::PromptKind::NumberedMenu {
                 prompt,
                 options,
+                is_plan_approval,
                 ..
             }) = krill_proto::screen::prompt::detect(&live.pane.screen().rows)
             && !options.is_empty()
         {
             let choice_idx = if yes {
-                0
+                Some(0)
             } else {
-                options
-                    .iter()
-                    .rposition(|opt| {
-                        let lower = opt.label.to_ascii_lowercase();
-                        lower == "no"
-                            || lower.starts_with("no,")
-                            || lower.contains("reject")
-                            || lower.contains("cancel")
-                            || lower.contains("keep planning")
-                    })
-                    .unwrap_or_else(|| options.len().saturating_sub(1))
+                options.iter().rposition(|opt| {
+                    let lower = opt.label.to_ascii_lowercase();
+                    lower == "no"
+                        || lower.starts_with("no,")
+                        || lower.starts_with("no ")
+                        || lower.contains("reject")
+                        || lower.contains("deny")
+                        || lower.contains("cancel")
+                        || lower.contains("keep planning")
+                        || lower.contains("don't")
+                })
             };
-            let expected = if prompt.trim().is_empty() {
-                request.item.text.clone()
-            } else {
-                prompt
+            let Some(choice_idx) = choice_idx else {
+                // CHAT-4: Never guess an arbitrary option or fall through to `n\r` on a live
+                // `NumberedMenu` when no deny/cancel option matches.
+                return;
             };
+            let expected =
+                Self::numbered_menu_expected(&prompt, &options, is_plan_approval, &request.item);
             let rows = &live.pane.screen().rows;
             let bracketed = live
                 .pane
@@ -635,8 +681,10 @@ impl Shell {
                 bracketed,
             ) {
                 self.start_chat_request(request, steps, cx);
-                return;
             }
+            // CHAT-4: Never fall through to raw `y\r`/`n\r` on a live `NumberedMenu`, because
+            // `n` is ignored and `\r` would silently approve cursor option 1 (`Yes`).
+            return;
         }
         self.start_chat_request(
             request,
@@ -653,6 +701,16 @@ impl Shell {
         &mut self,
         request: RequestIdentity,
         steps: Vec<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_chat_request_with_screen_guard(request, steps, None, cx);
+    }
+
+    fn start_chat_request_with_screen_guard(
+        &mut self,
+        request: RequestIdentity,
+        steps: Vec<Vec<u8>>,
+        relax_screen_after: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         if !self.chat_request_is_current(&request, cx)
@@ -675,9 +733,16 @@ impl Shell {
                 }
                 let ok = this
                     .update(cx, |this, cx| {
-                        // Recheck identity for every key; cursor movement itself need
-                        // not preserve the old cursor position, only the same prompt.
-                        this.chat_request_is_current(&request, cx)
+                        // Recheck identity for every key; once a custom "Other" answer has opened
+                        // inline text input, verify transport/binding/state without requiring static
+                        // option labels to stay unchanged (`CHAT-5`).
+                        let still_current = if relax_screen_after.is_some_and(|after| sent >= after)
+                        {
+                            this.chat_request_transport_current(&request, cx)
+                        } else {
+                            this.chat_request_is_current(&request, cx)
+                        };
+                        still_current
                             && this.send_to_chat_pane(request.pane, request.session, &bytes, cx)
                     })
                     .unwrap_or(false);

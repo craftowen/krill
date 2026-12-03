@@ -86,6 +86,8 @@ pub(super) struct RateLimitCutRecord {
     pub recorded_at: u64,
     #[serde(default)]
     pub relaunched: bool,
+    #[serde(default)]
+    pub manually_armed: bool,
     pub disposition: CutDisposition,
 }
 
@@ -154,10 +156,15 @@ impl RateLimitLedger {
     ) -> bool {
         if let Some(existing) = self.get_mut(host, session_id) {
             if existing.disposition != CutDisposition::Pending {
-                let is_new_cycle = match (existing.reset_at, reset_at) {
-                    (Some(prev), Some(next)) => next > prev,
-                    _ => false,
-                };
+                let account_changed = existing.limited_account_id.is_some()
+                    && limited_account_id.is_some()
+                    && existing.limited_account_id != limited_account_id;
+                let is_new_cycle = account_changed
+                    || match (existing.reset_at, reset_at) {
+                        (Some(prev), Some(next)) => next > prev,
+                        (None, Some(_)) => existing.disposition == CutDisposition::Continued,
+                        _ => false,
+                    };
                 if !is_new_cycle {
                     return false;
                 }
@@ -171,6 +178,7 @@ impl RateLimitLedger {
                         reset_at,
                         recorded_at: now,
                         relaunched: false,
+                        manually_armed: false,
                         disposition: CutDisposition::Pending,
                     };
                 }
@@ -198,6 +206,7 @@ impl RateLimitLedger {
             reset_at,
             recorded_at: now,
             relaunched: false,
+            manually_armed: false,
             disposition: CutDisposition::Pending,
         });
         if self.cuts.len() > MAX_PERSISTED_CUTS {
@@ -215,11 +224,13 @@ impl RateLimitLedger {
         account_id: Option<String>,
         reset_at: Option<u64>,
         now: u64,
+        manually_armed: bool,
     ) -> u64 {
         if let Some(existing) = self.get_mut(host, session_id) {
             existing.limited_account_id = account_id;
             existing.reset_at = reset_at;
             existing.recorded_at = now;
+            existing.manually_armed |= manually_armed;
             existing.disposition = CutDisposition::Pending;
             return existing.cut_id;
         }
@@ -232,6 +243,7 @@ impl RateLimitLedger {
             reset_at,
             recorded_at: now,
             relaunched: false,
+            manually_armed,
             disposition: CutDisposition::Pending,
         });
         cut_id
@@ -574,12 +586,14 @@ impl Shell {
             return false;
         }
         let hk = host_key(&key.0);
+        let manually_armed = !krill_app_core::settings::chat_auto_continue_after_rate_limit(cx);
         let cut_id = self.chat.rate_limit_ledger.ledger.arm_cut(
             &hk,
             key.1.0,
             Some(account_id.clone()),
             Some(info.reset_at),
             now,
+            manually_armed,
         );
         self.save_rate_limit_ledger(cx);
         self.chat.auto_continue_declined.remove(key);
@@ -806,7 +820,9 @@ impl Shell {
             .cloned()
             && record.disposition == CutDisposition::Pending
         {
-            if krill_app_core::settings::chat_auto_continue_after_rate_limit(cx) {
+            if krill_app_core::settings::chat_auto_continue_after_rate_limit(cx)
+                || record.manually_armed
+            {
                 let early = should_continue_early_on_account_switch(
                     &record,
                     current_account.as_deref(),
@@ -837,6 +853,12 @@ impl Shell {
         }
         if !rate_limited {
             self.chat.auto_continue_declined.remove(key);
+            if let Some(rec) = self.chat.rate_limit_ledger.ledger.get(&hk, key.1.0)
+                && rec.disposition == CutDisposition::Continued
+            {
+                self.chat.rate_limit_ledger.ledger.remove(&hk, key.1.0);
+                self.save_rate_limit_ledger(cx);
+            }
             return;
         }
         if !krill_app_core::settings::chat_auto_continue_after_rate_limit(cx) {
@@ -866,6 +888,15 @@ impl Shell {
         if !log.meta.rate_limited {
             return false;
         }
+        if self.session_agent_state(&key.0, key.1, cx) == AgentState::Exited {
+            return false;
+        }
+        if let Some(pane) = self.chat_pane(key)
+            && let Some(live) = self.live.get(&pane)
+            && (live.pane.account_switching() || live.pane.account_switch_failed())
+        {
+            return false;
+        }
         if log.rate_limit_account_switched {
             return true;
         }
@@ -878,7 +909,12 @@ impl Shell {
 
     /// Sends the manual continue prompt after an account switch or reset (`#47079`).
     pub(super) fn continue_after_rate_limit(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
-        self.cancel_auto_continue(key, cx);
+        if self.chat_submit_blocked_reason(key, cx).is_some()
+            || self.session_agent_state(&key.0, key.1, cx) == AgentState::Exited
+        {
+            return;
+        }
+        self.mark_auto_continue_resolved_by_user(key, cx);
         let text = ctext::AUTO_CONTINUE_PROMPT.get().to_owned();
         let Some(submitted_payload) = build_submitted_chat_payload(&text, &[]) else {
             return;
@@ -940,11 +976,14 @@ impl Shell {
             return;
         };
         if !self.is_pane_chat_view(pane, cx)
-            || self
-                .live
-                .get(&pane)
-                .is_some_and(|live| live.pane.account_switching())
-            || self.session_agent_state(&key.0, key.1, cx) == AgentState::Exited
+            || self.chat_submit_blocked_reason(key, cx).is_some()
+            || matches!(
+                self.session_agent_state(&key.0, key.1, cx),
+                AgentState::Working
+                    | AgentState::Waiting
+                    | AgentState::Blocked
+                    | AgentState::Exited
+            )
         {
             return;
         }
@@ -962,17 +1001,16 @@ impl Shell {
         }
         self.chat.next_pending_id = self.chat.next_pending_id.wrapping_add(1);
         let id = self.chat.next_pending_id;
-        self.chat
-            .logs
-            .entry(key.clone())
-            .or_default()
-            .queued_prompts
-            .push_front(QueuedChatPrompt {
-                id,
-                display_text: text,
-                submitted_payload,
-                attachments: Vec::new(),
-            });
+        let log = self.chat.logs.entry(key.clone()).or_default();
+        log.meta.rate_limited = false;
+        log.rate_limited_account = None;
+        log.rate_limit_account_switched = false;
+        log.queued_prompts.push_front(QueuedChatPrompt {
+            id,
+            display_text: text,
+            submitted_payload,
+            attachments: Vec::new(),
+        });
         self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
         self.chat
             .auto_continue_declined
@@ -1129,6 +1167,7 @@ mod tests {
             reset_at: Some(NOW + 3_600),
             recorded_at: NOW,
             relaunched: false,
+            manually_armed: false,
             disposition: CutDisposition::Pending,
         };
 
@@ -1230,6 +1269,20 @@ mod tests {
             after_second_restart.get("local", 99).unwrap().disposition,
             CutDisposition::Continued
         );
+
+        // CHAT-12b: A later rate limit on a different account starts a fresh Pending cycle.
+        assert!(after_second_restart.record_pending_cut(
+            "local",
+            99,
+            Some("fresh".into()),
+            Some(NOW + 7_200),
+            NOW + 120
+        ));
+        let second = after_second_restart.get("local", 99).unwrap();
+        assert_eq!(second.disposition, CutDisposition::Pending);
+        assert_eq!(second.limited_account_id.as_deref(), Some("fresh"));
+        assert!(second.cut_id >= 2);
+        assert!(!second.manually_armed);
 
         fs::remove_dir_all(&dir).ok();
     }

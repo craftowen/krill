@@ -5072,9 +5072,11 @@ fn s2_16_18_19_20_wave2b_permission_host_cards_steer_queue_and_lifecycle(cx: &mu
         Some(super::BotCardResolution::Removed)
     );
 
-    // S2-19: steer_queued_chat_prompt preserves queued message & attachments when multiline paste blocks.
+    // S2-19: steer_queued_chat_prompt preserves queued message & attachments when PTY multiline
+    // paste blocks (non-bot PTY path), while Bot RPC sessions bypass PTY bracketed-paste gating.
     cx.update(|window, cx| {
         shell.update(cx, |s, cx| {
+            let saved_rpc = s.bot_rpc_override.take();
             let log = s.chat.logs.entry(key.clone()).or_default();
             log.queued_prompts.push_back(super::QueuedChatPrompt {
                 id: 77,
@@ -5101,6 +5103,7 @@ fn s2_16_18_19_20_wave2b_permission_host_cards_steer_queue_and_lifecycle(cx: &mu
                 .expect("S2-19: queued prompt must NOT be deleted when multiline paste blocks");
             assert_eq!(q.id, 77);
             assert_eq!(q.attachments.len(), 1);
+            s.bot_rpc_override = saved_rpc;
         });
     });
 
@@ -9696,5 +9699,153 @@ fn execute_chat_clear_is_blocked_on_exited_session(cx: &mut TestAppContext) {
                 "blocked execute_chat_clear must preserve visible chat history"
             );
         });
+    });
+}
+
+#[gpui::test]
+fn pending_card_renders_raw_image_path_chip_and_orders_queued_below_live_activity(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::control::AgentState;
+
+    let tmp_img =
+        std::env::temp_dir().join(format!("krill-chat-pending-img-{}.png", std::process::id()));
+    // Minimal 1x1 PNG bytes so thumbnail decode can succeed cleanly.
+    let img_buf = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 128, 255, 255]));
+    img_buf.save(&tmp_img).unwrap();
+
+    let (shell, cx) = fixture(
+        cx,
+        "chat-pending-raw-img-and-order",
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "turn 1".into(),
+                at: "2026-12-03T10:00:00Z".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "turn 1 answer".into(),
+                at: "2026-12-03T10:00:10Z".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "turn 2 live".into(),
+                at: "2026-12-03T10:01:00Z".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    let key = local_key(SESSION);
+    set_phase2b_session_state(&shell, cx, AgentState::Working, 500);
+    cx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let epoch = s.chat.logs[&key].epoch;
+            s.chat.pending_prompts.insert(
+                key.clone(),
+                vec![super::PendingChatPrompt {
+                    id: 501,
+                    origin_item: 3,
+                    submitted_payload: format!("{} follow-up text", tmp_img.display()),
+                    display_text: format!("{} follow-up text", tmp_img.display()),
+                    attachments: Vec::new(),
+                    status: super::PendingStatus::Queued,
+                    submitted_at_ms: 1_796_110_000_000,
+                }],
+            );
+            s.chat.pending_epochs.insert((key.clone(), 501), epoch);
+            s.chat.pending_revision = s.chat.pending_revision.wrapping_add(1);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // CHAT-1d: Raw pasted image path in `display_text` must render an image tile (`#1`).
+    assert!(
+        cx.debug_bounds("chat-message-image-0").is_some(),
+        "pending card with leading local image path must render an image chip"
+    );
+
+    // CHAT-3: Active TurnBar and live activity row must stay contiguous ABOVE the Queued card.
+    let live_bounds = cx
+        .debug_bounds("chat-turn-status")
+        .or_else(|| cx.debug_bounds("chat-live-activity"))
+        .expect("live activity row must render");
+    let pending_bounds = cx
+        .debug_bounds("chat-pending-card")
+        .expect("queued pending card must render");
+    assert!(
+        pending_bounds.origin.y >= live_bounds.origin.y,
+        "Queued pending card ({:?}) must render BELOW active live activity ({:?})",
+        pending_bounds.origin.y,
+        live_bounds.origin.y
+    );
+
+    std::fs::remove_file(&tmp_img).ok();
+}
+
+#[gpui::test]
+fn chat_find_escape_respects_ime_and_close_focuses_composer(cx: &mut TestAppContext) {
+    let (shell, cx) = fixture(
+        cx,
+        "chat-find-ime-escape-and-refocus",
+        vec![ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "searchable needle".into(),
+            ..Default::default()
+        }],
+    );
+    let key = local_key(SESSION);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        shell.update(cx, |s, cx| {
+            s.ensure_chat_input(key.clone(), window, cx);
+            s.toggle_chat_find(window, cx);
+            let find_input = s.chat.finds[&key].input.clone();
+            find_input.update(cx, |st, cx| {
+                gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                    st, None, "한", None, window, cx,
+                );
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    // CHAT-14a: Escape during IME composition in Find must NOT close Chat Find.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.chat.finds.contains_key(&key),
+            "Escape during Korean IME composition must not close Chat Find"
+        );
+    });
+
+    // Clear IME composition and press Escape again: Find closes and focus returns to composer (CHAT-14b).
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let find_input = s.chat.finds[&key].input.clone();
+            find_input.update(cx, |st, cx| {
+                gpui::EntityInputHandler::unmark_text(st, window, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = shell.read(cx);
+        assert!(
+            !s.chat.finds.contains_key(&key),
+            "Escape after IME commit must close Chat Find"
+        );
+        let composer = &s.chat.inputs[&key].0;
+        assert!(
+            gpui::Focusable::focus_handle(composer.read(cx), cx).is_focused(window),
+            "closing Chat Find must return focus to the chat composer"
+        );
     });
 }

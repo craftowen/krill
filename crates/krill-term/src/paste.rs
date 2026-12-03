@@ -103,6 +103,7 @@ pub fn is_image_path(path: &[u8]) -> bool {
             b"bmp",
             b"tif",
             b"tiff",
+            b"heic",
         ]
         .iter()
         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
@@ -336,6 +337,8 @@ mod tests {
         );
         assert!(dropped_with_policy([b"/a\n.png".as_slice()], policy).is_none());
         assert!(!is_image_path(b"/folder.png/plain"));
+        assert!(is_image_path(b"/tmp/photo.HEIC"));
+        assert!(is_image_path(b"/tmp/photo.heic"));
         assert_eq!(
             dropped_with_policy(
                 [br"C:\tmp\it's a b.png".as_slice()],
