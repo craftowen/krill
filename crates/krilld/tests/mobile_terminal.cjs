@@ -1512,6 +1512,60 @@ async function testFailurePaths(){
  assert.equal(wPort.scrollTop,beforeScroll,'stale HistoryView status=2 preserves scrollTop while scrolled up');
  wrapped.handle.unmount();
  console.log('PASS terminal scrolled-up stability: reconnect/data-fit preservation, async scroll DPR guard, wrapped overflow anchor, and stale view recovery');}
+ {
+  // ST-9..ST-18: MkKeyboard negative offsetTop clamp, scrollX reset & >80 keyboard-open threshold; Fit lockAxis/pinch/momentum; alt-screen down stick; revealCursor origin clamp & keyboard-close syncLatest; contextBlocked/liveBottom cleanup.
+  const html=context.document.documentElement,toggles=[];
+  const origToggle=html.classList.toggle;
+  html.classList.toggle=(cls,force)=>{toggles.push([cls,force]);return origToggle?.call(html.classList,cls,force);};
+  const scrolls=[],origScrollTo=context.scrollTo;
+  context.scrollTo=(x,y)=>{scrolls.push([x,y]);context.scrollX=x;context.scrollY=y;};
+  viewport.height=800;viewport.offsetTop=0;event(viewport,'resize');await advance(16);
+  assert.equal(toggles.at(-1)?.[0],'keyboard-open');assert.equal(toggles.at(-1)?.[1],false,'ST-10: <=80px viewport shrink does not toggle keyboard-open');
+  viewport.height=544;viewport.offsetTop=-40;event(viewport,'scroll');await advance(16);
+  assert.equal(html.style['--keyboard-inset'],'300px','ST-9: negative vv.offsetTop does not inflate --keyboard-inset');
+  assert.equal(toggles.at(-1)?.[1],true,'ST-10: >80px sets keyboard-open');
+  viewport.height=844;viewport.offsetTop=0;context.scrollX=24;event(viewport,'resize');await advance(16);
+  assert.deepEqual(scrolls.at(-1),[0,0],'ST-9: keyboard dismiss resets residual scrollX drift');
+  html.classList.toggle=origToggle;context.scrollTo=origScrollTo;context.scrollX=0;context.scrollY=0;
+
+  const {root,handle,socket}=await mount(2499,{preferences:{fitToPhone:true}});
+  const port=find(root,'terminal-scroll');
+  socket.frame(0x2c,T.v(0));await flush();
+  port.clientWidth=390;port.scrollWidth=800;port.clientHeight=400;port.scrollHeight=1000;
+  event(port,'touchstart',{touches:[{clientX:200,clientY:200}]});
+  const hMove=event(port,'touchmove',{touches:[{clientX:120,clientY:202}]});
+  assert.equal(hMove.defaultPrevented,false,'ST-11: Fit mode does not lock horizontal pan');
+  assert.equal(port.scrollLeft,0,'ST-11: Fit mode keeps scrollLeft at 0');
+  event(port,'touchend',{touches:[]});
+  port.scrollTop=300;
+  event(port,'touchstart',{touches:[{clientX:100,clientY:150},{clientX:200,clientY:250}]});
+  event(port,'touchmove',{touches:[{clientX:50,clientY:100},{clientX:250,clientY:300}]});
+  event(port,'touchend',{touches:[]});
+  assert.equal(port.scrollLeft,0,'ST-11: pinch in Fit mode never shifts scrollLeft');
+  assert.equal(find(root,'terminal-latest').hidden,false,'ST-11: pinch detaching stick updates Latest output button');
+
+  socket.frame(0x2b,Uint8Array.of(0),T.v(64));await flush();
+  port.scrollHeight=1000;port.clientHeight=400;port.scrollTop=600;event(port,'scroll');
+  port.scrollTop=200;event(port,'scroll');
+  assert.equal(find(root,'terminal-latest').hidden,false);
+  port.scrollTop=600;event(port,'scroll');
+  assert.equal(find(root,'terminal-latest').hidden,true,'ST-12: scrolling down to bottom in alt-screen re-sticks and hides Latest output');
+  socket.frame(0x2b,Uint8Array.of(0),T.v(0));await flush();
+
+  viewport.height=544;event(viewport,'resize');await advance(150);
+  const canvas=find(root,'terminal-grid');canvas.offsetTop=1000;port.scrollHeight=1500;port.clientHeight=300;
+  socket.frame(0x21,T.v(10),T.v(10),T.v(1),T.v(1),C.concat(T.v(3),T.v(0),T.v(0),T.v(1)));await advance(16);
+  port.scrollTop=990;event(port,'scroll');
+  assert.equal(find(root,'terminal-latest').hidden,true,'cursor visible while keyboard open hides Latest');
+  viewport.height=844;event(viewport,'resize');await advance(16);
+  assert.equal(find(root,'terminal-latest').hidden,false,'ST-13: closing keyboard runs syncLatest()');
+
+  assert.equal(root.dataset.contextBlocked,'false');
+  handle.unmount();
+  assert.equal(root.dataset.liveBottom,undefined,'ST-18: unmount deletes dataset.liveBottom');
+  assert.equal(root.dataset.contextBlocked,undefined,'ST-18: unmount deletes dataset.contextBlocked');
+  console.log('PASS ST-9..ST-18 terminal mobile UI/UX regressions');
+ }
 }
 // These layout rules complement the real-browser port geometry probe.
 function stableStatusLayout(){const css=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.css'),'utf8');

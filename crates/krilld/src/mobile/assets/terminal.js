@@ -40,25 +40,32 @@ globalThis.MkKeyboard = (() => {
     frame = 0,
     resized = false;
 
-  const shrunk = () =>
-      !vv || Math.abs((vv.scale ?? 1) - 1) > 0.01
-        ? 0
-        : Math.max(0, Math.round(innerHeight - vv.height)),
+  const unzoomed = () => !!vv && Math.abs((vv.scale ?? 1) - 1) <= 0.01,
+    shrunk = () =>
+      !unzoomed() ? 0 : Math.max(0, Math.round(innerHeight - vv.height)),
     occlusion = () =>
-      !vv || Math.abs((vv.scale ?? 1) - 1) > 0.01
+      !unzoomed()
         ? 0
-        : Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop));
+        : Math.max(
+            0,
+            Math.round(innerHeight - vv.height - Math.max(0, vv.offsetTop || 0)),
+          );
   const measure = () => {
     frame = 0;
     let next = occlusion(),
       height = shrunk();
+    const pannedX =
+        (globalThis.scrollX || 0) !== 0 || (vv?.offsetLeft || 0) !== 0,
+      pannedY = (globalThis.scrollY || 0) > 0 || (vv?.offsetTop || 0) > 0;
 
     if (
-      height > 0 &&
-      doc?.activeElement?.closest?.(
-        ".command-dock,.chat-composer,.sheet,.workspace-search,.agents-search-bar,.gate-card,.bot-group-panel,.bot-item-form,.bot-first-chat-form,.bots-redeem-form,.voice-add-row,.chat-search-bar",
-      ) &&
-      ((globalThis.scrollY || 0) > 0 || (vv.offsetTop || 0) > 0)
+      unzoomed() &&
+      ((height > 0 &&
+        doc?.activeElement?.closest?.(
+          ".command-dock,.chat-composer,.sheet,.workspace-search,.agents-search-bar,.gate-card,.bot-group-panel,.bot-item-form,.bot-first-chat-form,.bots-redeem-form,.voice-add-row,.chat-search-bar",
+        ) &&
+        (pannedY || pannedX)) ||
+        (height === 0 && (pannedX || (globalThis.scrollY || 0) !== 0)))
     ) {
       globalThis.scrollTo?.(0, 0);
       next = occlusion();
@@ -81,7 +88,7 @@ globalThis.MkKeyboard = (() => {
     if (changed || topChanged)
       doc?.documentElement?.classList?.toggle?.(
         "keyboard-open",
-        inset + top > 0,
+        inset + top > 80,
       );
 
     if (notify) for (const fn of listeners) fn(inset, inset + top);
@@ -96,8 +103,15 @@ globalThis.MkKeyboard = (() => {
   }
   for (const type of ["resize", "orientationchange"])
     globalThis.addEventListener?.(type, schedule);
+  globalThis.addEventListener?.("scroll", schedule, { passive: true });
   for (const type of ["focusin", "focusout"])
     doc?.addEventListener?.(type, schedule);
+  if (
+    shrunk() > 0 ||
+    (globalThis.scrollX || 0) !== 0 ||
+    (globalThis.scrollY || 0) !== 0
+  )
+    schedule();
   return Object.freeze({
     inset: () => inset,
     height: () => inset + top,
@@ -821,6 +835,7 @@ globalThis.MkTerminalCodec = (() => {
       );
       this.phase = phase;
       this.root.dataset.phase = waiting ? "input-pending" : phase;
+      this.root.dataset.contextBlocked = String(!!this.contextBlocked);
       this.updateLiveInput();
       this.syncQuestion();
       if (
@@ -1037,8 +1052,15 @@ globalThis.MkTerminalCodec = (() => {
             held = true;
           }, 350);
         });
-        for (const event of ["pointerup", "pointercancel", "pointerleave"])
-          this.listen(photo, event, () => clearTimeout(timer));
+        this.listen(photo, "pointerup", () => clearTimeout(timer));
+        for (const event of ["pointercancel", "pointerleave"])
+          this.listen(photo, event, () => {
+            clearTimeout(timer);
+            held = false;
+          });
+        this.listen(photo, "contextmenu", (e) => {
+          if (held) e.preventDefault();
+        });
         this.listen(photo, "click", () => {
           clearTimeout(timer);
           const picker = held ? files : images;
@@ -1120,12 +1142,12 @@ globalThis.MkTerminalCodec = (() => {
           }
           const delta = top - this.lastScrollTop,
             up = delta < -0.5 && !this.alt,
-            down = delta > 0.5 && !this.alt,
+            down = delta > 0.5,
             refresh =
               up &&
               this.stick &&
               this.historyLoadedVersion !== this.historyVersion;
-          if (down && this.historyWindowed) {
+          if (down && !this.alt && this.historyWindowed) {
             this.lastScrollTop = top;
             this.root.dataset.liveBottom = "false";
             if (this.historyViewActive || this.historyViewSupported) {
@@ -1420,6 +1442,7 @@ globalThis.MkTerminalCodec = (() => {
               if (stale || needInitial || nearTop) {
                 pan.pulled = true;
                 this.stick = false;
+                this.root.dataset.liveBottom = "false";
                 this.latestButton.hidden = false;
                 this.guard(() => this.loadHistory(false, stale));
               }
@@ -1432,7 +1455,7 @@ globalThis.MkTerminalCodec = (() => {
         const g = this.pan,
           pinch = this.pinch;
         this.pan = null;
-        this.touching = false;
+        this.touching = (e?.touches?.length || 0) > 0;
         if (g && e?.type === "touchend") this.fling(g);
         this.flushText();
         if (!pinch) return;
@@ -1448,9 +1471,14 @@ globalThis.MkTerminalCodec = (() => {
         this.setFontScale(this.previewScale || this.fontScale);
         const ratio = prevScale > 0 ? this.fontScale / prevScale : 1;
         if (Number.isFinite(ratio) && ratio > 0 && ratio !== 1) {
-          this.port.scrollLeft = Math.max(0, (left + midX) * ratio - midX);
+          if (!this.fit) {
+            this.port.scrollLeft = Math.max(0, (left + midX) * ratio - midX);
+            this.lastScrollLeft = this.port.scrollLeft || 0;
+          } else this.port.scrollLeft = this.lastScrollLeft = 0;
           this.setScrollTop(Math.max(0, (top + midY) * ratio - midY));
           this.stick = false;
+          this.root.dataset.liveBottom = "false";
+          this.syncLatest();
         }
         clearTimeout(this.pinchTimer);
         this.pinchTimer = setTimeout(() => {
@@ -1496,7 +1524,10 @@ globalThis.MkTerminalCodec = (() => {
       }
       if (this.options.onQuestionOpen) {
         this.question.hidden =
-          !this.isVisible() || this.inputActive === false || !this.ready;
+          !this.isVisible() ||
+          this.inputActive === false ||
+          !this.ready ||
+          !!this.pasteReview;
         if (!this.questionSummary) {
           const card = make("div", "terminal-question-summary"),
             title = make("strong", "question-label"),
@@ -1524,6 +1555,7 @@ globalThis.MkTerminalCodec = (() => {
           this.historyWindowed ||
           !this.stick ||
           this.contextBlocked ||
+          !!this.pasteReview ||
           !this.ready,
         visibilityChanged = this.question.hidden !== hidden;
       this.question.hidden = hidden;
@@ -1893,10 +1925,11 @@ globalThis.MkTerminalCodec = (() => {
     }
 
     lockAxis(dx, dy) {
+      if (this.fit) return "y";
       const p = this.port,
         wide =
           p.scrollWidth === undefined
-            ? !this.fit
+            ? true
             : p.scrollWidth > p.clientWidth + 1;
       return wide && Math.abs(dx) > 1.25 * Math.abs(dy) ? "x" : "y";
     }
@@ -2029,8 +2062,13 @@ globalThis.MkTerminalCodec = (() => {
         m.v *= decay;
         let ok;
         if (axis === "x") {
+          if (this.fit) {
+            this.stopMomentum();
+            return;
+          }
           m.left -= delta;
           this.port.scrollLeft = m.left;
+          this.lastScrollLeft = this.port.scrollLeft || 0;
           ok = Math.abs((this.port.scrollLeft || 0) - m.left) < 2;
         } else ok = this.remoteScroll(delta, g.point, g, 8) === true;
         if (!ok || Math.abs(m.v) < 0.02 || now - start > 1800)
@@ -2748,6 +2786,7 @@ globalThis.MkTerminalCodec = (() => {
       label.append(editor);
       review.append(label, send, cancel);
       this.dock.append(review);
+      this.syncQuestion();
       this.capture.blur();
       this.stopRepeat();
       let composing = false;
@@ -2786,7 +2825,7 @@ globalThis.MkTerminalCodec = (() => {
         this.cancelPaste();
         this.guard(() => this.controlInput(prefix + bytes));
       });
-      editor.focus();
+      editor.focus({ preventScroll: true });
     }
 
     pasteClipboard() {
@@ -2847,8 +2886,10 @@ globalThis.MkTerminalCodec = (() => {
       });
     }
     cancelPaste() {
+      const had = !!this.pasteReview;
       this.pasteReview?.remove();
       this.pasteReview = null;
+      if (had) this.syncQuestion();
     }
 
     deferComposition(action) {
@@ -3001,15 +3042,17 @@ globalThis.MkTerminalCodec = (() => {
         if (this.disposed) return;
         this.keyboardInset = total;
         const open = total > 80;
+        const prevOpen = this.root.dataset.keyboardOpen === "true";
         if (
           open &&
-          this.root.dataset.keyboardOpen !== "true" &&
+          !prevOpen &&
           (this.stick || this.hasKeyboardFocus())
         )
           (globalThis.requestAnimationFrame || setTimeout)(() => {
             if (this.stick || this.hasKeyboardFocus()) this.revealCursor();
           });
         this.root.dataset.keyboardOpen = String(open);
+        if (open !== prevOpen) this.syncLatest();
         this.updateLiveInput();
         this.queueFit();
       };
@@ -3027,7 +3070,14 @@ globalThis.MkTerminalCodec = (() => {
       viewport(MkKeyboard.inset(), MkKeyboard.height?.());
       if (globalThis.ResizeObserver) {
         this.observer = new ResizeObserver(() => {
-          if (this.stick) this.scrollBottom();
+          if (this.stick) {
+            if (
+              this.root.dataset.keyboardOpen === "true" &&
+              this.model.cursor?.visible
+            )
+              this.revealCursor();
+            else this.scrollBottom();
+          }
           if (this.capture?.value)
             this.liveSubtitle.scrollLeft = this.liveSubtitle.scrollWidth || 0;
           this.maybeLoadInitialHistory();
@@ -3568,7 +3618,7 @@ globalThis.MkTerminalCodec = (() => {
         top = origin + c.line * this.cellHeight,
         bottom = origin + (last + 1) * this.cellHeight;
       if (top < p.scrollTop || bottom > p.scrollTop + p.clientHeight)
-        this.setScrollTop(Math.min(top, bottom - p.clientHeight));
+        this.setScrollTop(Math.max(origin, Math.min(top, bottom - p.clientHeight)));
     }
     input(text, { reveal = true, question = false } = {}) {
       if (this.disposed || this.retired || !this.ready)
@@ -3666,7 +3716,10 @@ globalThis.MkTerminalCodec = (() => {
         this.fit = enabled;
         this.root.dataset.fit = nextFit;
         this.syncDisplayMode();
-        if (enabled) this.port.scrollLeft = this.lastScrollLeft = 0;
+        if (enabled) {
+          this.stopMomentum();
+          this.port.scrollLeft = this.lastScrollLeft = 0;
+        }
         if (!this.stick && anchor) this.restoreHistoryAnchor(anchor, 0);
         if (save) {
           this.autoFit = enabled;
@@ -4434,7 +4487,10 @@ globalThis.MkTerminalCodec = (() => {
           this.historyControls.hidden =
             (this.alt && !reveal) || !this.historyRows.length;
           this.canvas.hidden = this.textLayer.hidden = this.historyWindowed;
-          if (this.historyWindowed) this.stick = false;
+          if (this.historyWindowed) {
+            this.stick = false;
+            this.root.dataset.liveBottom = "false";
+          }
           this.historyElement.prepend(...olderChron.map(makeLine));
           let measuredPrependDelta = null;
           if (firstChild && Number.isFinite(firstChildTop)) {
@@ -4475,6 +4531,7 @@ globalThis.MkTerminalCodec = (() => {
         this.historyReveal = false;
         this.setScrollTop(0);
         this.stick = false;
+        this.root.dataset.liveBottom = "false";
       }
       this.syncLatest();
 
@@ -4677,6 +4734,7 @@ globalThis.MkTerminalCodec = (() => {
         this.historyReveal = false;
         this.setScrollTop(0);
         this.stick = false;
+        this.root.dataset.liveBottom = "false";
       }
       this.syncLatest();
 
@@ -5106,6 +5164,7 @@ globalThis.MkTerminalCodec = (() => {
       }
       this.channel = null;
       this.socket?.close();
+      this.socket = null;
       this.syncDisplayMode();
       this.status(
         phase,
@@ -5127,6 +5186,10 @@ globalThis.MkTerminalCodec = (() => {
       clearTimeout(this.labelTimer);
       if (this.rafId)
         (globalThis.cancelAnimationFrame || clearTimeout)(this.rafId);
+      if (this.sizeFrame) {
+        (globalThis.cancelAnimationFrame || clearTimeout)(this.sizeFrame);
+        this.sizeFrame = 0;
+      }
       this.frame.remove();
       this.dock.remove();
       this.root.classList.remove("terminal-mount");
@@ -5136,6 +5199,8 @@ globalThis.MkTerminalCodec = (() => {
       delete this.root.dataset.phase;
       delete this.root.dataset.fit;
       delete this.root.dataset.alt;
+      delete this.root.dataset.liveBottom;
+      delete this.root.dataset.contextBlocked;
     }
   }
   const mobile = globalThis.KrillMobile || (globalThis.KrillMobile = {});

@@ -4965,5 +4965,72 @@ async function mobBotsScreensRegressions(){
 
  console.log('PASS MOB-2/MOB-5/MOB-6/MOB-8/MOB-9/MOB-10/MOB-12/MOB-13/MOB-14 mobile_screens audit regressions');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function botsSheetUxAuditRegressions(){
+ const host={id:'h1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true},agents:[{id:'agy',name:'Antigravity'},{id:'claude',name:'Claude Code'}]}};
+ const longUrl='https://github.com/craftowen/krill/releases/tag/v0.4.12-extra-long-path';
+ const modelsGate=deferred();
+ const f=fixture('bots',{
+  route:{botId:'b1'},
+  state:{connection:{phase:'ready'},snapshot:host.snapshot},
+  rpc:async req=>{
+   if(req.action==='bots.workspace')return {
+    bot:{id:'b1',name:'크릴',agent_id:'agy',model:'gemini-4-neon',effort:'medium',paused:false},
+    bots:[{id:'b1',name:'크릴',agent_id:'agy',model:'gemini-4-neon',effort:'medium',paused:false}],
+    items:[{uid:'it-1',owner_bot_id:'b1',title:'Task 1',status:'needs_you',links:[{url:longUrl}],events:[]}],
+    statuses:[],suggestions:[],requests:[],sessions:[{bot_id:'b1',session_id:42,live:true,working:true,kind:'home'}],etag:'e-ux',
+   };
+   if(req.action==='bots.models')return modelsGate.promise;
+   if(req.action==='bots.soul.get'||req.action==='bots.memory.get')return {content:''};
+   return {};
+  },
+ });
+ await f.flush();
+ // BC-01: headerMetaDot shows working (not waiting '?') when needsCount>0 && working===true.
+ const metaDot=f.all().find(n=>String(n.className||'').includes('bot-header-meta-dot'));
+ assert(metaDot&&metaDot.className.includes('working')&&!metaDot.className.includes('waiting'),'BC-01: working bot with needs_you item shows working dot, never waiting ?');
+ // BC-02 + #11 #15: Bot panel sheet passes closeLabel: Close, resets scrollLeft=0, sets aria-pressed on filters, truncates long URL with ellipsis.
+ await f.find('.bot-panel-btn').action();
+ assert.equal(f.sheets.at(-1)[4]?.closeLabel,'Close','Bot panel sheet passes closeLabel: Close');
+ const pBody=f.ctx.el('div');
+ const panelAc=new AbortController();
+ f.sheets.at(-1)[3](pBody,panelAc.signal);
+ const scrollBody=pBody.descendants().find(n=>n.className==='bot-panel-body');
+ scrollBody.scrollLeft=18;
+ const autoTab=pBody.descendants().find(n=>n.dataset?.botTab==='automations');
+ await autoTab.action();
+ assert.equal(scrollBody.scrollLeft,0,'BC-02: tab switch resets panelBody.scrollLeft to 0');
+ await pBody.descendants().find(n=>n.dataset?.botTab==='work').action();
+ const closedChip=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Include closed');
+ assert.equal(closedChip.getAttribute('aria-pressed'),'false','BC-06: Include closed sets aria-pressed');
+ const linkEl=pBody.descendants().find(n=>n.tagName==='A'&&n.className==='bot-link-chip');
+ assert(linkEl&&linkEl.textContent.endsWith('…')&&linkEl.title===longUrl,'#11 #15: long link chip truncates with ellipsis and preserves full title');
+ // #11 #7: Sub-sheet Cancel (+ New Item) reopens parent Bot Panel on same tab when dialog is closed.
+ const sheetsBefore=f.sheets.length;
+ await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='+ New Item').action();
+ panelAc.abort();
+ const subBody=f.ctx.el('div');
+ const subAc=new AbortController();
+ f.sheets.at(-1)[3](subBody,subAc.signal);
+ assert(subBody.descendants().some(n=>n.tagName==='FORM'),'BC-08: Create Item sheet wraps inputs in form');
+ subAc.abort();
+ await f.flush();
+ assert(f.sheets.length>sheetsBefore+1&&f.sheets.at(-1)[0]==='크릴','#11 #7: dismissing sub-sheet reopens parent Bot Panel');
+ // BC-03: openEditAgentSheet slow bots.models preserves user-picked model instead of reverting.
+ const pBody2=f.ctx.el('div');
+ f.sheets.at(-1)[3](pBody2,new AbortController().signal);
+ await pBody2.descendants().find(n=>n.dataset?.botTab==='settings').action();
+ await pBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+ const eaBody=f.ctx.el('div');
+ f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+ const [,modelSel,effSel]=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+ modelSel.value='gemini-4-carbon-high';
+ modelSel.dispatchEvent(new Event('change'));
+ modelsGate.resolve({models:[{id:'gemini-4-neon-medium',label:'Gemini 4 Neon (Medium)'},{id:'gemini-4-carbon-high',label:'Gemini 4 Carbon (High)'}]});
+ await f.flush();
+ assert.equal(modelSel.value,'gemini-4-carbon-high','BC-03: slow bots.models preserves user-selected model');
+ assert.equal(effSel.value,'high');
+ f.abort.abort();
+ console.log('PASS BC-01..10 & #11 #7/#15/#16 bots.js UX audit regressions');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

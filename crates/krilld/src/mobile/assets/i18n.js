@@ -149,6 +149,7 @@
     "Waiting for the current question. Check Term if this continues.": "현재 질문을 확인하고 있습니다. 계속되면 터미널에서 확인하세요.",
     "Could not confirm the selection. Check the current question in Term.": "선택이 반영됐는지 확인하지 못했습니다. 터미널에서 현재 질문을 확인하세요.",
     Close: "닫기",
+    close: "닫기",
     Add: "추가",
     "Saved on this phone. Could not sync quick actions to desktop. Reconnect and save again.": "이 휴대폰에 저장했습니다. 데스크톱과 퀵액션을 동기화하지 못했습니다. 다시 연결한 뒤 저장하세요.",
     "Add quick action": "퀵액션 추가",
