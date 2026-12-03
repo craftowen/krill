@@ -119,9 +119,10 @@ fn parse(args: &[OsString], remote: bool) -> Result<ParsedRemove, String> {
     let repo = repo
         .map_or_else(std::env::current_dir, Ok)
         .map_err(|e| e.to_string())?;
-    let repo =
-        std::fs::canonicalize(repo).map_err(|e| format!("cannot resolve repository: {e}"))?;
-    let path = std::fs::canonicalize(path).map_err(|e| format!("cannot resolve worktree: {e}"))?;
+    let repo = krill_proto::os::canonicalize(&repo)
+        .map_err(|e| format!("cannot resolve repository: {e}"))?;
+    let path = krill_proto::os::canonicalize(&path)
+        .map_err(|e| format!("cannot resolve worktree: {e}"))?;
     Ok(ParsedRemove {
         req: RemoveWorktree {
             repo: repo.as_os_str().as_bytes().to_vec(),
@@ -215,6 +216,19 @@ mod tests {
         .unwrap();
         assert!(parsed.req.force);
         assert_eq!(parsed.trust_archive.as_deref(), Some(hash.as_str()));
+        let repo_str = String::from_utf8_lossy(&parsed.req.repo);
+        let path_str = String::from_utf8_lossy(&parsed.req.path);
+        assert!(
+            !repo_str.starts_with(r"\\?\"),
+            "parsed local repo must not carry Windows verbatim prefix: {repo_str}"
+        );
+        assert!(
+            !path_str.starts_with(r"\\?\"),
+            "parsed local worktree path must not carry Windows verbatim prefix: {path_str}"
+        );
+        let expected = krill_proto::os::canonicalize(&dir).unwrap();
+        assert_eq!(parsed.req.repo, expected.as_os_str().as_bytes().to_vec());
+        assert_eq!(parsed.req.path, expected.as_os_str().as_bytes().to_vec());
         assert!(
             parse(
                 &[

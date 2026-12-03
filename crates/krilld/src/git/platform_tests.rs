@@ -174,3 +174,13 @@ fn trusted_archive_uses_git_shell_on_windows_and_keeps_trust_gate() {
     );
     assert!(!tree.exists());
 }
+
+#[test]
+fn git_command_normalizes_repo_current_dir_via_shell_path() {
+    let verbatim = Path::new(r"\\?\C:\krill-repo");
+    let cmd = command(Path::new("git"), verbatim, &[]);
+    let expected = krill_proto::os::shell_path(verbatim);
+    assert_eq!(cmd.get_current_dir(), Some(expected.as_path()));
+    #[cfg(windows)]
+    assert_eq!(cmd.get_current_dir(), Some(Path::new(r"C:\krill-repo")));
+}

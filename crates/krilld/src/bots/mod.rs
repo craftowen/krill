@@ -1047,10 +1047,17 @@ impl BotsManager {
             return Ok(());
         }
         let key = (bot_id.clone(), sched.id.clone());
-        let target = lock(&self.active_cron_sessions)
-            .get(&key)
-            .copied()
-            .filter(|&sid| registry.is_bot_session_live(sid));
+        let target = {
+            let mut active = lock(&self.active_cron_sessions);
+            match active.get(&key).copied() {
+                Some(sid) if registry.is_bot_session_live(sid) => Some(sid),
+                Some(_) => {
+                    active.remove(&key);
+                    None
+                }
+                None => None,
+            }
+        };
         if let Some(sid) = target {
             match self
                 .runtime
@@ -1063,17 +1070,23 @@ impl BotsManager {
                     return Ok(());
                 }
                 Err(err) => {
-                    let start_err = runtime::BotStartError::Other(err);
-                    self.scheduler_state
-                        .record_schedule_error(
-                            bot_id,
-                            &sched.id,
-                            start_err.message(),
-                            None,
-                            now_ms(),
-                        )
-                        .ok();
-                    return Err(start_err);
+                    if registry.is_bot_session_live(sid) {
+                        let start_err = runtime::BotStartError::Other(err);
+                        self.scheduler_state
+                            .record_schedule_error(
+                                bot_id,
+                                &sched.id,
+                                start_err.message(),
+                                None,
+                                now_ms(),
+                            )
+                            .ok();
+                        return Err(start_err);
+                    }
+                    let mut active = lock(&self.active_cron_sessions);
+                    if active.get(&key).copied() == Some(sid) {
+                        active.remove(&key);
+                    }
                 }
             }
         }
@@ -7813,6 +7826,105 @@ mod tests {
             ),
             BotRpcResponse::Error(ref msg) if msg.contains("Home Chat")
         ));
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon1_schedule_running_is_false_and_run_schedule_evicts_exited_agent_session() {
+        use std::io::Read as _;
+
+        let state =
+            std::env::temp_dir().join(format!("krill-daemon1-cron-exited-{}", std::process::id()));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot = mgr
+            .store()
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "Cron Guard".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let sched = krill_proto::bots::BotScheduleConfig {
+            id: "sched-hourly".to_owned(),
+            name: "Hourly".to_owned(),
+            cron: "0 * * * *".to_owned(),
+            prompt: "echo cron-check".to_owned(),
+            enabled: true,
+            timezone: None,
+        };
+
+        let sid = SessionId(981);
+        let mut peer = reg
+            .insert_dummy_session_for_test(sid, state.clone())
+            .unwrap();
+        peer.set_nonblocking(true).unwrap();
+        reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Exited);
+        {
+            lock(mgr.runtime.sessions_for_test()).insert(
+                sid,
+                runtime::BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Schedule,
+                    memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Cron Guard".to_owned(),
+                    label_source: runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_010,
+                    owner_turn_pending: true,
+                    last_prompt: Some("old cron".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        let key = (bot.id.clone(), sched.id.clone());
+        lock(&mgr.active_cron_sessions).insert(key.clone(), sid);
+
+        // Even with owner_turn_pending == true, an exited agent in a live shell must NOT report running.
+        assert!(
+            !mgr.schedule_running(&reg, &bot.id, &sched.id),
+            "schedule_running must return false when the bound session's agent has exited"
+        );
+
+        // run_schedule must evict the stale active_cron_sessions entry and write zero bytes to its PTY.
+        let run_res = mgr.run_schedule(&reg, &bot.id, &sched, None);
+        assert!(
+            run_res.is_err(),
+            "without a live holder, run_schedule should attempt a fresh spawn rather than reusing exited-agent shell"
+        );
+        assert!(
+            !lock(&mgr.active_cron_sessions).contains_key(&key),
+            "stale exited-agent session must be evicted from active_cron_sessions"
+        );
+        let mut buf = [0u8; 64];
+        match peer.read(&mut buf) {
+            Ok(0) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            other => panic!("run_schedule wrote unexpected bytes to exited-agent PTY: {other:?}"),
+        }
 
         mgr.shutdown();
         fs::remove_dir_all(&state).ok();

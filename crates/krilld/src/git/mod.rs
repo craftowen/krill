@@ -376,7 +376,7 @@ fn command(program: &Path, repo: &Path, args: &[OsString]) -> Command {
     crate::child::own_group(&mut cmd)
         .args(FIXED_ARGS)
         .args(args)
-        .current_dir(repo)
+        .current_dir(krill_proto::os::shell_path(repo))
         .env("PATH", path)
         .envs(FIXED_ENV)
         .stdin(Stdio::null());
