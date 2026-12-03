@@ -261,6 +261,76 @@ pub enum Request {
     Bot(crate::bots::BotRpcRequest),
     /// 로컬 Pipito 음성 받아쓰기·설정·자동학습 RPC.
     Voice(crate::voice::VoiceRequest),
+    /// Global past session full-text search across agent transcripts and bot chat logs.
+    SearchSessions {
+        #[serde(deserialize_with = "agent_text")]
+        query: String,
+        #[serde(default, deserialize_with = "optional_search_text")]
+        agent: Option<String>,
+        #[serde(default, deserialize_with = "optional_search_text")]
+        cwd: Option<String>,
+        #[serde(default)]
+        limit: Option<u16>,
+    },
+}
+
+/// Default hit cap for [`Request::SearchSessions`] (Orca parity).
+pub const DEFAULT_SESSION_SEARCH_LIMIT: u16 = 30;
+/// Hard upper bound on hits returned by [`Reply::SessionSearchResults`].
+pub const MAX_SESSION_SEARCH_LIMIT: usize = 100;
+/// Maximum number of highlight ranges attached to one [`SessionSearchHit`] snippet.
+pub const MAX_SESSION_SEARCH_MATCH_RANGES: usize = 32;
+
+/// Highlight byte range `[start, end)` within [`SessionSearchHit::snippet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchMatchRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// One deduplicated past-session full-text search hit returned by [`Reply::SessionSearchResults`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    #[serde(deserialize_with = "agent_text")]
+    pub agent: String,
+    #[serde(deserialize_with = "agent_text")]
+    pub session_id: String,
+    #[serde(deserialize_with = "agent_text")]
+    pub cwd: String,
+    #[serde(deserialize_with = "agent_text")]
+    pub title: String,
+    #[serde(deserialize_with = "agent_text")]
+    pub snippet: String,
+    #[serde(deserialize_with = "agent_text")]
+    pub role: String,
+    /// Matched UTF-8 byte ranges within `snippet` (sorted, non-overlapping).
+    #[serde(default, deserialize_with = "session_search_match_ranges")]
+    pub match_ranges: Vec<SessionSearchMatchRange>,
+    /// Last updated timestamp in Unix milliseconds.
+    pub updated_at_ms: u64,
+    /// Relevance score (higher is better).
+    pub score: u32,
+    /// Ready-to-run resume command when applicable (empty for non-CLI bot chat logs).
+    #[serde(default, deserialize_with = "agent_text")]
+    pub resume_command: String,
+}
+
+fn optional_search_text<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    optional_preparation_base(d)
+}
+
+fn session_search_match_ranges<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<SessionSearchMatchRange>, D::Error> {
+    bounded::<D, SessionSearchMatchRange, MAX_SESSION_SEARCH_MATCH_RANGES>(d)
+}
+
+fn session_search_hits<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<SessionSearchHit>, D::Error> {
+    bounded::<D, SessionSearchHit, MAX_SESSION_SEARCH_LIMIT>(d)
 }
 
 /// A dialog owns one token; cancellation also applies if it arrives before preparation.
@@ -1318,6 +1388,8 @@ pub enum Reply {
     Bot(crate::bots::BotRpcResponse),
     /// [`Request::Voice`]의 응답.
     Voice(crate::voice::VoiceReply),
+    /// [`Request::SearchSessions`]의 응답.
+    SessionSearchResults(#[serde(deserialize_with = "session_search_hits")] Vec<SessionSearchHit>),
 }
 
 fn worktree_refs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {

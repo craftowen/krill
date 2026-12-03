@@ -13,6 +13,7 @@ use serde_json::Value;
 
 pub(crate) mod chat;
 pub(crate) mod opencode_sqlite;
+pub(crate) mod search;
 pub(crate) mod vault;
 
 /// 탐색/IO 예산. 실제 성능 측정값이 아닌 구현 상한이다.

@@ -11,7 +11,10 @@ use krill_proto::agent_history::{
     Action, FEAT_AGENT_HISTORY, FEAT_AI_VAULT, MAX_ENTRIES, Response, SearchQuery, SearchSnapshot,
     VaultAgent,
 };
-use krill_proto::control::{FEAT_CONTROL, Reply, Request};
+use krill_proto::control::{
+    DEFAULT_SESSION_SEARCH_LIMIT, FEAT_CONTROL, MAX_SESSION_SEARCH_LIMIT, Reply, Request,
+    SessionSearchHit, SessionSearchMatchRange,
+};
 use krill_proto::daemon::{self, Paths};
 use krill_proto::ipc::{self, ClientRole};
 use krill_proto::screen::Msg as _;
@@ -298,6 +301,271 @@ fn format_text(snapshot: &SearchSnapshot) -> String {
     lines.join("")
 }
 
+const SESSIONS_SEARCH_USAGE: &str = "usage: krill sessions search [--] <query> [--agent <claude|codex|agy|opencode|pi|bot>] [--cwd <path>] [--limit <n>] [--json]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSessionsSearchArgs {
+    query: String,
+    agent: Option<String>,
+    cwd: Option<String>,
+    limit: Option<u16>,
+    json: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionsJsonReport {
+    hits: Vec<SessionsJsonHit>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionsJsonRange {
+    start: u32,
+    end: u32,
+}
+
+impl From<&SessionSearchMatchRange> for SessionsJsonRange {
+    fn from(r: &SessionSearchMatchRange) -> Self {
+        Self {
+            start: r.start,
+            end: r.end,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SessionsJsonHit {
+    agent: String,
+    session_id: String,
+    cwd: String,
+    title: String,
+    snippet: String,
+    role: String,
+    match_ranges: Vec<SessionsJsonRange>,
+    updated_at_ms: u64,
+    score: u32,
+    resume_command: String,
+}
+
+pub fn run_sessions_search(raw: &[OsString]) -> ExitCode {
+    if has_help_before_separator(raw) {
+        println!("{SESSIONS_SEARCH_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let Ok(args) = raw
+        .iter()
+        .cloned()
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("arguments must be UTF-8");
+        return ExitCode::from(2);
+    };
+    let parsed = match parse_sessions_search_args(&args) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    match execute_sessions_search(&parsed) {
+        Ok(hits) => {
+            if parsed.json {
+                println!("{}", format_sessions_json(&hits));
+            } else {
+                print!("{}", format_sessions_text(&hits));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("sessions search: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn is_valid_session_search_agent(part: &str) -> bool {
+    VaultAgent::parse(part).is_some()
+        || part.eq_ignore_ascii_case("bot")
+        || part.eq_ignore_ascii_case("bots")
+}
+
+fn parse_sessions_search_args(args: &[String]) -> Result<ParsedSessionsSearchArgs, String> {
+    if args.is_empty() {
+        return Err(SESSIONS_SEARCH_USAGE.to_owned());
+    }
+    let mut query_parts = Vec::new();
+    let mut agents: Vec<String> = Vec::new();
+    let mut cwd: Option<String> = None;
+    let mut limit: Option<u16> = Some(DEFAULT_SESSION_SEARCH_LIMIT);
+    let mut json = false;
+    let mut idx = 0usize;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--" => {
+                for word in args.get(idx.saturating_add(1)..).unwrap_or_default() {
+                    query_parts.push(word.clone());
+                }
+                break;
+            }
+            "-h" | "--help" => return Err(SESSIONS_SEARCH_USAGE.to_owned()),
+            "--json" => {
+                json = true;
+                idx = idx.saturating_add(1);
+            }
+            "--agent" | "-a" => {
+                let val = args
+                    .get(idx.saturating_add(1))
+                    .ok_or_else(|| format!("missing value for {arg}\n{SESSIONS_SEARCH_USAGE}"))?;
+                for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !is_valid_session_search_agent(part) {
+                        return Err(format!(
+                            "unknown agent '{part}' (expected claude, codex, agy, opencode, pi, or bot)"
+                        ));
+                    }
+                    let canonical = VaultAgent::parse(part)
+                        .map_or_else(|| "bot".to_owned(), |a| a.profile().to_owned());
+                    if !agents.contains(&canonical) {
+                        agents.push(canonical);
+                    }
+                }
+                idx = idx.saturating_add(2);
+            }
+            "--cwd" | "--path" | "-p" => {
+                let val = args
+                    .get(idx.saturating_add(1))
+                    .ok_or_else(|| format!("missing value for {arg}\n{SESSIONS_SEARCH_USAGE}"))?;
+                cwd = Some(resolve_filter_path(val));
+                idx = idx.saturating_add(2);
+            }
+            "--limit" | "-n" => {
+                let val = args
+                    .get(idx.saturating_add(1))
+                    .ok_or_else(|| format!("missing value for {arg}\n{SESSIONS_SEARCH_USAGE}"))?;
+                let parsed: u16 = val
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= 1 && usize::from(n) <= MAX_SESSION_SEARCH_LIMIT)
+                    .ok_or_else(|| {
+                        format!("invalid --limit '{val}' (must be 1..={MAX_SESSION_SEARCH_LIMIT})")
+                    })?;
+                limit = Some(parsed);
+                idx = idx.saturating_add(2);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'\n{SESSIONS_SEARCH_USAGE}"));
+            }
+            word => {
+                query_parts.push(word.to_owned());
+                idx = idx.saturating_add(1);
+            }
+        }
+    }
+
+    let query = query_parts.join(" ");
+    if query.trim().is_empty() && agents.is_empty() && cwd.is_none() {
+        return Err(SESSIONS_SEARCH_USAGE.to_owned());
+    }
+
+    Ok(ParsedSessionsSearchArgs {
+        query,
+        agent: (!agents.is_empty()).then(|| agents.join(",")),
+        cwd,
+        limit,
+        json,
+    })
+}
+
+fn execute_sessions_search(
+    parsed: &ParsedSessionsSearchArgs,
+) -> Result<Vec<SessionSearchHit>, String> {
+    let paths = Paths::dev().map_err(|e| e.to_string())?;
+    let mut hello = daemon::client_hello(ClientRole::Cli, "krill sessions search");
+    hello.features |= FEAT_CONTROL;
+    let mut conn = daemon::connect(&paths, &hello).map_err(|e| e.to_string())?;
+    if conn.negotiated.features & FEAT_CONTROL != FEAT_CONTROL {
+        return Err("krilld does not support control requests; update the daemon".to_owned());
+    }
+    let timeout = Some(Duration::from_secs(15));
+    conn.stream
+        .set_read_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    conn.stream
+        .set_write_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    conn.stream
+        .write_all(
+            &Request::SearchSessions {
+                query: parsed.query.clone(),
+                agent: parsed.agent.clone(),
+                cwd: parsed.cwd.clone(),
+                limit: parsed.limit,
+            }
+            .encode()
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let (kind, body) = ipc::read_frame(&mut conn.stream)
+        .map_err(|e| e.to_string())?
+        .ok_or("krilld disconnected")?;
+    match Reply::decode(kind, &body).map_err(|e| e.to_string())? {
+        Reply::SessionSearchResults(hits) => Ok(hits),
+        Reply::Failed(e) => Err(e.to_string()),
+        _ => Err("unexpected daemon reply".to_owned()),
+    }
+}
+
+fn format_sessions_json(hits: &[SessionSearchHit]) -> String {
+    let report = SessionsJsonReport {
+        hits: hits
+            .iter()
+            .map(|h| SessionsJsonHit {
+                agent: h.agent.clone(),
+                session_id: h.session_id.clone(),
+                cwd: h.cwd.clone(),
+                title: h.title.clone(),
+                snippet: h.snippet.clone(),
+                role: h.role.clone(),
+                match_ranges: h.match_ranges.iter().map(SessionsJsonRange::from).collect(),
+                updated_at_ms: h.updated_at_ms,
+                score: h.score,
+                resume_command: h.resume_command.clone(),
+            })
+            .collect(),
+    };
+    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn format_sessions_text(hits: &[SessionSearchHit]) -> String {
+    if hits.is_empty() {
+        return "no matching sessions found\n".to_owned();
+    }
+    let mut lines = Vec::new();
+    for hit in hits {
+        let title = if hit.title.is_empty() {
+            hit.session_id.as_str()
+        } else {
+            hit.title.as_str()
+        };
+        lines.push(format!("[{}] {title} ({})\n", hit.agent, hit.session_id));
+        if !hit.cwd.is_empty() {
+            lines.push(format!("  cwd: {}\n", hit.cwd));
+        }
+        if !hit.snippet.is_empty() {
+            let role_prefix = if hit.role.is_empty() {
+                String::new()
+            } else {
+                format!("{}: ", hit.role)
+            };
+            lines.push(format!("  match: {role_prefix}{}\n", hit.snippet));
+        }
+        if !hit.resume_command.is_empty() {
+            lines.push(format!("  resume: {}\n", hit.resume_command));
+        }
+    }
+    lines.join("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +673,68 @@ mod tests {
         assert!(json.contains(
             "\"resume_command\": \"agy --conversation 33333333-2222-4333-8444-555555555555\""
         ));
+    }
+
+    #[test]
+    fn sessions_search_parse_args_supports_query_agent_cwd_limit_and_json() {
+        let parsed = parse_sessions_search_args(&vec_str(&[
+            "oauth",
+            "refresh",
+            "--agent",
+            "claude,bot",
+            "--cwd",
+            "/tmp/repo",
+            "--limit",
+            "45",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.query, "oauth refresh");
+        assert_eq!(parsed.agent.as_deref(), Some("claude,bot"));
+        assert!(parsed.cwd.is_some());
+        assert_eq!(parsed.limit, Some(45));
+        assert!(parsed.json);
+
+        // Default limit is 30 (Orca parity)
+        let def = parse_sessions_search_args(&vec_str(&["hello"])).unwrap();
+        assert_eq!(def.limit, Some(DEFAULT_SESSION_SEARCH_LIMIT));
+        assert!(!def.json);
+    }
+
+    #[test]
+    fn sessions_search_parse_args_rejects_invalid_options_and_limits() {
+        assert!(parse_sessions_search_args(&[]).is_err());
+        assert!(parse_sessions_search_args(&vec_str(&["--agent", "bogus", "hi"])).is_err());
+        assert!(parse_sessions_search_args(&vec_str(&["--limit", "0", "hi"])).is_err());
+        assert!(parse_sessions_search_args(&vec_str(&["--limit", "101", "hi"])).is_err());
+        assert_eq!(
+            run_sessions_search(&[OsString::from("--help")]),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn sessions_search_formats_text_and_json() {
+        let hits = vec![SessionSearchHit {
+            agent: "codex".into(),
+            session_id: "22222222-2222-4333-8444-555555555555".into(),
+            cwd: "/tmp/repo".into(),
+            title: "Shared Codex Server".into(),
+            snippet: "Verified OAuth refresh fallback".into(),
+            role: "assistant".into(),
+            match_ranges: vec![SessionSearchMatchRange { start: 9, end: 14 }],
+            updated_at_ms: 1_760_000_000_000,
+            score: 120,
+            resume_command: "codex resume 22222222-2222-4333-8444-555555555555".into(),
+        }];
+        let text = format_sessions_text(&hits);
+        assert!(text.contains("[codex] Shared Codex Server"));
+        assert!(text.contains("assistant: Verified OAuth refresh fallback"));
+        assert!(text.contains("codex resume 22222222-2222-4333-8444-555555555555"));
+
+        let json = format_sessions_json(&hits);
+        assert!(json.contains("\"session_id\": \"22222222-2222-4333-8444-555555555555\""));
+        assert!(json.contains("\"start\": 9"));
+        assert!(json.contains("\"end\": 14"));
     }
 }

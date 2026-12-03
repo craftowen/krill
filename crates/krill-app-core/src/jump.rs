@@ -19,7 +19,7 @@ use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use krill_proto::SessionId;
 use krill_proto::agent_history::{VaultAgent, VaultHit, VaultScope, VaultTarget};
-use krill_proto::control::AgentState;
+use krill_proto::control::{AgentState, SessionSearchHit};
 
 use crate::hosts::HostId;
 use crate::i18n::catalog::agent_history as vault_text;
@@ -819,6 +819,10 @@ pub struct Palette {
     quick_matches: Vec<usize>,
     vault_hits: Vec<VaultHit>,
     vault_matches: Vec<usize>,
+    session_search_hits: Vec<SessionSearchHit>,
+    session_search_task: Option<gpui::Task<()>>,
+    session_search_generation: u64,
+    session_search_enabled: bool,
     projects: Vec<String>,
     scope: VaultScope,
     agent_filter: Option<VaultAgent>,
@@ -875,6 +879,7 @@ impl Palette {
                         }
                     });
                 }
+                p.schedule_session_search(cx);
                 cx.notify();
             }
         });
@@ -898,6 +903,10 @@ impl Palette {
             selection_epoch: 0,
             vault_hits: Vec::new(),
             vault_matches: Vec::new(),
+            session_search_hits: Vec::new(),
+            session_search_task: None,
+            session_search_generation: 0,
+            session_search_enabled: false,
             projects: Vec::new(),
             scope: VaultScope::All,
             agent_filter: None,
@@ -942,6 +951,10 @@ impl Palette {
         });
         self.history = Some(history.clone());
         self.history_sub = Some(sub);
+        self.session_search_enabled = self
+            .history_context
+            .as_ref()
+            .is_none_or(|(host, _)| host.is_local());
         let query = self.query.clone();
         let scope = self.scope;
         let agent_filter = self.agent_filter;
@@ -1006,10 +1019,79 @@ impl Palette {
     }
 
     pub fn set_vault_hits(&mut self, hits: Vec<VaultHit>, cx: &mut Context<Self>) {
-        self.vault_hits = hits;
+        self.vault_hits = if self.session_search_hits.is_empty() {
+            hits
+        } else {
+            merge_session_search_into_vault(&hits, &self.session_search_hits)
+        };
         self.rebuild_projects();
         self.recompute_all_matches(cx);
         cx.notify();
+    }
+
+    /// Enables or disables non-blocking daemon full-text session search (`Request::SearchSessions`)
+    /// while querying in the Jump palette.
+    pub fn set_session_search_enabled(&mut self, enabled: bool) {
+        self.session_search_enabled = enabled;
+        if !enabled {
+            self.session_search_generation = self.session_search_generation.wrapping_add(1);
+            self.session_search_task = None;
+            self.session_search_hits.clear();
+        }
+    }
+
+    /// Returns the latest full-text past-session search hits delivered for the active Jump query.
+    #[must_use]
+    pub fn session_search_hits(&self) -> &[SessionSearchHit] {
+        &self.session_search_hits
+    }
+
+    /// Merges full-text past-session search hits into the Jump palette's past-session matches.
+    pub fn set_session_search_hits(&mut self, hits: Vec<SessionSearchHit>, cx: &mut Context<Self>) {
+        self.session_search_hits = hits;
+        self.vault_hits =
+            merge_session_search_into_vault(&self.vault_hits, &self.session_search_hits);
+        self.rebuild_projects();
+        self.recompute_all_matches(cx);
+        cx.notify();
+    }
+
+    fn schedule_session_search(&mut self, cx: &mut Context<Self>) {
+        self.session_search_generation = self.session_search_generation.wrapping_add(1);
+        self.session_search_task = None;
+        if !self.session_search_enabled || self.mode != Mode::Jump {
+            return;
+        }
+        let query = self.query.trim().to_owned();
+        if query.chars().count() < 2 {
+            self.session_search_hits.clear();
+            return;
+        }
+        let generation = self.session_search_generation;
+        let agent = self.agent_filter.map(|a| a.profile().to_owned());
+        let cwd = match self.scope {
+            VaultScope::All => None,
+            VaultScope::Workspace => self.workspace_path.clone(),
+            VaultScope::Project => self
+                .project_paths
+                .first()
+                .cloned()
+                .or_else(|| self.workspace_path.clone()),
+        };
+        self.session_search_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { query_daemon_session_search(&query, agent, cwd, Some(20)) })
+                .await;
+            if let Ok(hits) = result {
+                this.update(cx, |this, cx| {
+                    if this.session_search_generation == generation {
+                        this.set_session_search_hits(hits, cx);
+                    }
+                })
+                .ok();
+            }
+        }));
     }
 
     pub fn set_worktrees<I, T>(&mut self, worktrees: I, cx: &mut Context<Self>)
@@ -2988,3 +3070,166 @@ impl Render for Palette {
 #[cfg(test)]
 #[path = "jump/tests.rs"]
 mod tests;
+
+/// Converts a daemon [`SessionSearchHit`] for a supported vault agent into a [`VaultHit`].
+#[must_use]
+pub fn session_search_hit_to_vault_hit(hit: &SessionSearchHit) -> Option<VaultHit> {
+    let agent = VaultAgent::parse(&hit.agent)?;
+    Some(VaultHit {
+        agent,
+        id: hit.session_id.clone(),
+        cwd: hit.cwd.clone(),
+        modified: hit.updated_at_ms / 1_000,
+        title: hit.title.clone(),
+        summary: String::new(),
+        snippet: hit.snippet.clone(),
+        role: hit.role.clone(),
+        score: hit.score,
+    })
+}
+
+/// Merges full-text [`SessionSearchHit`] rows into an existing [`VaultHit`] list without
+/// duplicating `(agent, id)`, upgrading snippet/score when full-text search found a better match.
+#[must_use]
+pub fn merge_session_search_into_vault(
+    existing: &[VaultHit],
+    extra: &[SessionSearchHit],
+) -> Vec<VaultHit> {
+    let mut merged = existing.to_vec();
+    for raw in extra {
+        let Some(candidate) = session_search_hit_to_vault_hit(raw) else {
+            continue;
+        };
+        if let Some(slot) = merged
+            .iter_mut()
+            .find(|h| h.agent == candidate.agent && h.id == candidate.id)
+        {
+            if candidate.score > slot.score
+                || (slot.snippet.is_empty() && !candidate.snippet.is_empty())
+            {
+                slot.snippet = candidate.snippet;
+                slot.role = candidate.role;
+                slot.score = slot.score.max(candidate.score);
+                if slot.title.is_empty() && !candidate.title.is_empty() {
+                    slot.title = candidate.title;
+                }
+            }
+        } else {
+            merged.push(candidate);
+        }
+    }
+    merged
+}
+
+/// Executes a bounded, non-blocking-friendly `Request::SearchSessions` query against local `krilld`.
+fn query_daemon_session_search(
+    query: &str,
+    agent: Option<String>,
+    cwd: Option<String>,
+    limit: Option<u16>,
+) -> Result<Vec<SessionSearchHit>, String> {
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    use krill_proto::control::{FEAT_CONTROL, Reply, Request};
+    use krill_proto::daemon::{self, Paths};
+    use krill_proto::ipc::{self, ClientRole};
+    use krill_proto::screen::Msg as _;
+
+    let paths = Paths::dev().map_err(|e| e.to_string())?;
+    let mut hello = daemon::client_hello(ClientRole::App, "krill jump search");
+    hello.features |= FEAT_CONTROL;
+    let mut conn = daemon::connect(&paths, &hello).map_err(|e| e.to_string())?;
+    if conn.negotiated.features & FEAT_CONTROL != FEAT_CONTROL {
+        return Ok(Vec::new());
+    }
+    let timeout = Some(Duration::from_secs(2));
+    conn.stream
+        .set_read_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    conn.stream
+        .set_write_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    let frame = Request::SearchSessions {
+        query: query.to_owned(),
+        agent,
+        cwd,
+        limit,
+    }
+    .encode()
+    .map_err(|e| e.to_string())?;
+    conn.stream.write_all(&frame).map_err(|e| e.to_string())?;
+    let (kind, body) = ipc::read_frame(&mut conn.stream)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "krilld disconnected".to_owned())?;
+    match Reply::decode(kind, &body).map_err(|e| e.to_string())? {
+        Reply::SessionSearchResults(hits) => Ok(hits),
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod session_search_merge_tests {
+    use super::*;
+    use krill_proto::control::SessionSearchMatchRange;
+
+    #[test]
+    fn merges_session_search_hits_and_upgrades_snippets_without_duplicates() {
+        let existing = vec![VaultHit {
+            agent: VaultAgent::Claude,
+            id: "sess-1".into(),
+            cwd: "/work/app".into(),
+            modified: 100,
+            title: "Initial".into(),
+            summary: String::new(),
+            snippet: String::new(),
+            role: String::new(),
+            score: 10,
+        }];
+        let extra = vec![
+            SessionSearchHit {
+                agent: "claude".into(),
+                session_id: "sess-1".into(),
+                cwd: "/work/app".into(),
+                title: "Initial".into(),
+                snippet: "Fixed OAuth refresh race".into(),
+                role: "assistant".into(),
+                match_ranges: vec![SessionSearchMatchRange { start: 6, end: 11 }],
+                updated_at_ms: 100_000,
+                score: 95,
+                resume_command: "claude --resume sess-1".into(),
+            },
+            SessionSearchHit {
+                agent: "codex".into(),
+                session_id: "sess-2".into(),
+                cwd: "/work/codex".into(),
+                title: "Codex hit".into(),
+                snippet: "Shared server ready".into(),
+                role: "assistant".into(),
+                match_ranges: Vec::new(),
+                updated_at_ms: 200_000,
+                score: 80,
+                resume_command: "codex resume sess-2".into(),
+            },
+            SessionSearchHit {
+                agent: "bot".into(),
+                session_id: "krill-bot-log-7".into(),
+                cwd: String::new(),
+                title: "Bot log".into(),
+                snippet: "Bot reply".into(),
+                role: "assistant".into(),
+                match_ranges: Vec::new(),
+                updated_at_ms: 300_000,
+                score: 50,
+                resume_command: String::new(),
+            },
+        ];
+        let merged = merge_session_search_into_vault(&existing, &extra);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "sess-1");
+        assert_eq!(merged[0].snippet, "Fixed OAuth refresh race");
+        assert_eq!(merged[0].score, 95);
+        assert_eq!(merged[1].agent, VaultAgent::Codex);
+        assert_eq!(merged[1].id, "sess-2");
+    }
+}

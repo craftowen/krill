@@ -312,6 +312,8 @@ pub struct Registry {
     /// Serializes concurrent worker launches for the same `dispatch_id` without holding
     /// the global `orchestration.json` flock across holder spawn.
     orch_launching: (Mutex<HashSet<String>>, std::sync::Condvar),
+    /// Opt-in shared `codex app-server` process manager (per `CODEX_HOME`).
+    codex_servers: Arc<crate::agent::codex_server::SharedCodexServerManager>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -406,6 +408,14 @@ impl Registry {
             orch_cache: Mutex::default(),
             orch_mail_notified_done: Mutex::default(),
             orch_launching: (Mutex::default(), std::sync::Condvar::new()),
+            codex_servers: Arc::new(crate::agent::codex_server::SharedCodexServerManager::new(
+                crate::agent::codex_server::SharedCodexServerConfig {
+                    experimental_shared_codex_servers: dir.is_some_and(
+                        crate::agent::codex_server::read_experimental_shared_codex_servers,
+                    ),
+                    ..crate::agent::codex_server::SharedCodexServerConfig::default()
+                },
+            )),
             watch: crate::watch::Watch::new(if holder.is_some() {
                 HolderStatus::Linked
             } else {
@@ -1674,6 +1684,28 @@ impl Registry {
                     Err(Failure::Denied)
                 }
             }
+            Request::SearchSessions {
+                query,
+                agent,
+                cwd,
+                limit,
+            } => {
+                if peer.scope.full() {
+                    let params = crate::agent_history::search::SessionSearchParams {
+                        query,
+                        agent,
+                        cwd_prefix: cwd,
+                        since_unix_ms: None,
+                        limit,
+                    };
+                    let hits =
+                        crate::agent_history::search::search(self.state_dir().as_deref(), &params);
+                    Ok(Reply::SessionSearchResults(hits))
+                } else {
+                    peer.deny("search-sessions", &self.audit);
+                    Err(Failure::Denied)
+                }
+            }
         };
         r.unwrap_or_else(Reply::Failed)
     }
@@ -2642,6 +2674,7 @@ impl Registry {
         let size = crate::term::clamp_size(WinSize { cols, rows });
         let mut initial_cwd = PathBuf::from(std::ffi::OsStr::from_bytes(&cwd));
         env.extend(crate::git::worktree::environment(&initial_cwd));
+        let shared_codex_home = self.attach_shared_codex_server_env(id, &mut env);
         crate::shell::dedupe_env(&mut env);
         // 자식은 Spawned 응답보다 먼저 hook을 보낼 수 있다. 루트·세션을 모두 등록하기 전에는
         // socket hook 적용과 spool 소거를 막아 최초 이벤트가 미귀속 상태로 ACK/폐기되지 않게 한다.
@@ -2719,6 +2752,9 @@ impl Registry {
                         wrapped,
                     },
                 );
+                if let Some(codex_home) = shared_codex_home {
+                    self.codex_servers.register_session(id, &codex_home);
+                }
                 Ok((id, pid))
             }
             (FromHolder::Failed { errno, .. }, _) => {
@@ -3586,6 +3622,7 @@ impl Registry {
         };
         self.status.exited(id);
         drop(commit);
+        self.codex_servers.unregister_session(id);
         if !closing {
             self.prune_ended_pending_account_handoff(id);
             // DAEMON-7: Non-closing exit (process crashed or exited naturally) must still
@@ -3637,6 +3674,7 @@ impl Registry {
             st.roots.remove(id);
         }
         drop(st);
+        self.codex_servers.unregister_session(id);
         self.status.remove(id);
         lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
         self.clear_sleeping(id);
@@ -5116,6 +5154,68 @@ impl Registry {
         if let Ok(mgr) = self.bots() {
             mgr.tick_periodic(self, now);
         }
+    }
+
+    /// Reaps idle shared `codex app-server` child processes that no live Codex session references.
+    pub fn reap_idle_codex_servers(&self) {
+        if let Some(dir) = self.dir.as_deref() {
+            self.codex_servers.sync_enabled_from_state_dir(dir);
+        }
+        self.codex_servers.reap_idle(Instant::now());
+    }
+
+    /// Gracefully shuts down all managed shared `codex app-server` child processes on daemon exit.
+    pub fn shutdown_codex_servers(&self) {
+        self.codex_servers.shutdown();
+    }
+
+    /// Returns a reference to the shared Codex server manager.
+    pub fn codex_servers(&self) -> &crate::agent::codex_server::SharedCodexServerManager {
+        &self.codex_servers
+    }
+
+    /// If `experimental_shared_codex_servers` is enabled and `id` is a Codex launch, attaches
+    /// shared `codex app-server` endpoint env vars (falling back transparently to standalone CLI).
+    fn attach_shared_codex_server_env(
+        &self,
+        id: SessionId,
+        env: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Option<PathBuf> {
+        if let Some(dir) = self.dir.as_deref() {
+            self.codex_servers.sync_enabled_from_state_dir(dir);
+        }
+        if !self.codex_servers.is_enabled() {
+            return None;
+        }
+        let stored = self.agents.stored(id).ok().flatten()?;
+        if krill_proto::agent::canonical_id(&stored.profile) != "codex" {
+            return None;
+        }
+        let codex_home = stored
+            .account
+            .as_ref()
+            .filter(|a| !a.dir.is_empty())
+            .map(|a| PathBuf::from(&a.dir))
+            .or_else(|| crate::agent::codex::launch_home(env))
+            .unwrap_or_else(|| {
+                crate::usage::accounts::host_default_dir(
+                    &crate::usage::accounts::default_home(),
+                    krill_proto::usage::ProviderKind::Codex,
+                )
+            });
+        let program = self.agents.agents().ok().and_then(|agents| {
+            agents
+                .profiles
+                .get(&stored.profile)
+                .and_then(|p| p.program().map(str::to_owned))
+        });
+        let extra = self
+            .codex_servers
+            .endpoint_env_for_account(&codex_home, program.as_deref())?;
+        for (k, v) in extra {
+            env.push((k.into_bytes(), v.into_bytes()));
+        }
+        Some(codex_home)
     }
 
     /// Returns a [`Tap`] for a live session (internal daemon helper for Bots runtime).
@@ -7096,6 +7196,7 @@ fn read_only(req: &Request) -> bool {
             | Request::RemoteFs(_)
             | Request::Bot(_)
             | Request::Voice(_)
+            | Request::SearchSessions { .. }
     ) && !matches!(req, Request::RemoteFs(r) if !r.is_read_only())
         && !matches!(req, Request::Bot(r) if !r.is_read_only())
         && !matches!(req, Request::Voice(r) if !r.is_read_only())
