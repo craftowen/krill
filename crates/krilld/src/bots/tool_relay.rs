@@ -438,9 +438,13 @@ impl BotToolRelay {
     /// Removes all routes and launch tokens for `bot_id` and stops the relay if unused.
     pub fn unregister_bot(&self, bot_id: &BotId) {
         {
-            let mut st = lock(&self.state);
+            let mut guard = lock(&self.state);
+            let st = &mut *guard;
             st.routes.retain(|_, r| &r.bot_id != bot_id);
             st.grants.retain(|g| &g.bot_id != bot_id);
+            let routes = &st.routes;
+            st.last_errors.retain(|cid, _| routes.contains_key(cid));
+            st.tool_counts.retain(|cid, _| routes.contains_key(cid));
         }
         self.stop_if_unused();
     }
@@ -2373,6 +2377,59 @@ mod tests {
             .expect("registered sentry tool status");
         assert_eq!(sentry.bot_id.as_ref(), Some(&bot_id));
         assert_eq!(sentry.tool_id.as_deref(), Some("sentry"));
+
+        relay.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unregister_bot_prunes_last_errors_and_tool_counts_for_removed_bot_only() {
+        let dir = temp_dir("daemon24-unregister-prune");
+        let secrets = Arc::new(SecretVault::with_static_key(dir.clone(), [0x55; 32]));
+        let relay = BotToolRelay::new(secrets);
+
+        let bot_a = BotId::new("bot-a").unwrap();
+        let bot_b = BotId::new("bot-b").unwrap();
+        let cred_a = make_cred_id(&bot_a, "sentry");
+        let cred_b = make_cred_id(&bot_b, "sentry");
+
+        for (cred_id, bot_id) in [(&cred_a, &bot_a), (&cred_b, &bot_b)] {
+            relay.register_route(ToolRoute {
+                cred_id: cred_id.clone(),
+                bot_id: bot_id.clone(),
+                tool_id: "sentry".to_owned(),
+                kind: RouteKind::McpTool,
+                name: "Sentry".to_owned(),
+                upstream_url: "https://mcp.sentry.dev/mcp".to_owned(),
+                auth_kind: BotMcpAuthKind::BearerHeader,
+                header_names: Vec::new(),
+                secret_ref: None,
+                fallback_secret_key: "mcp:sentry".to_owned(),
+            });
+        }
+        {
+            let mut st = lock(&relay.state);
+            st.last_errors
+                .insert(cred_a.clone(), "upstream 502".to_owned());
+            st.last_errors
+                .insert(cred_b.clone(), "upstream 503".to_owned());
+            st.tool_counts.insert(cred_a.clone(), 4);
+            st.tool_counts.insert(cred_b.clone(), 7);
+        }
+
+        relay.unregister_bot(&bot_a);
+
+        let st = lock(&relay.state);
+        assert!(!st.routes.contains_key(&cred_a));
+        assert!(!st.last_errors.contains_key(&cred_a));
+        assert!(!st.tool_counts.contains_key(&cred_a));
+        assert!(st.routes.contains_key(&cred_b));
+        assert_eq!(
+            st.last_errors.get(&cred_b).map(String::as_str),
+            Some("upstream 503")
+        );
+        assert_eq!(st.tool_counts.get(&cred_b).copied(), Some(7));
+        drop(st);
 
         relay.shutdown();
         fs::remove_dir_all(&dir).ok();

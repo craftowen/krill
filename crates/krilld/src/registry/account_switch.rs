@@ -984,7 +984,7 @@ impl Registry {
         }
     }
 
-    pub(super) fn acknowledge_retained_handoff(&self, session: SessionId) {
+    pub(crate) fn acknowledge_retained_handoff(&self, session: SessionId) {
         if !lock(&self.account_handoffs).has_retained_replacement(session) {
             return;
         }
@@ -2297,7 +2297,8 @@ impl Registry {
         };
         self.agents.watch_account_resume(new);
         let cwd_path = Path::new(std::ffi::OsStr::from_bytes(&cwd));
-        let bot_launch = if let Some(bots) = self.bots_if_initialized() {
+        let bot_launch = if let Some(bots) = self.bots_if_configured() {
+            bots.ensure_runtime_rehydrated(self);
             bots.prepare_account_switch_launch(old, new, cwd_path)
                 .map_err(|err| {
                     prepare_failure(old, "bot_launch_preparation", &std::io::Error::other(err))
@@ -2632,13 +2633,14 @@ impl Registry {
         // Transfer bot ownership before retiring `old` so `registry.remove(old)` never drops
         // the bot's runtime binding, active group turn, or cron entry.
         let new_bot_token = replacement.bot_grant_token.take();
-        let rebound_bot = self.bots_if_initialized().and_then(|bots| {
+        let rebound_bot = self.bots_if_configured().and_then(|bots| {
+            bots.ensure_runtime_rehydrated(self);
             bots.rebind_session(self, old, new, new_pid, new_bot_token.clone(), true)
         });
         if !self.account_original_ended(old)
             && let Err(error) = self.close(peer, old)
         {
-            if let (Some(bots), Some(rebound)) = (self.bots_if_initialized(), rebound_bot) {
+            if let (Some(bots), Some(rebound)) = (self.bots_if_configured(), rebound_bot) {
                 bots.rebind_session(self, new, old, old_pid, rebound.previous_token, false);
                 bots.revoke_launch_token(new_bot_token.as_ref());
             }
@@ -2663,7 +2665,7 @@ impl Registry {
             std::thread::sleep(Duration::from_millis(10));
         }
         if !self.account_original_ended(old) {
-            if let (Some(bots), Some(rebound)) = (self.bots_if_initialized(), rebound_bot) {
+            if let (Some(bots), Some(rebound)) = (self.bots_if_configured(), rebound_bot) {
                 bots.revoke_launch_token(rebound.previous_token.as_ref());
             }
             lock(&self.account_handoffs).insert(
@@ -2680,7 +2682,7 @@ impl Registry {
             self.agents.finish_account_resume(new);
             return Err(Failure::Os(libc::ETIMEDOUT).into());
         }
-        if let (Some(bots), Some(rebound)) = (self.bots_if_initialized(), rebound_bot) {
+        if let (Some(bots), Some(rebound)) = (self.bots_if_configured(), rebound_bot) {
             bots.revoke_launch_token(rebound.previous_token.as_ref());
         }
         replacement.mark_committed();

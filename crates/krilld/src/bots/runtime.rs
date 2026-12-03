@@ -354,6 +354,7 @@ struct RuntimeCallbacks {
 struct RuntimeInner {
     bots_root: Option<PathBuf>,
     bindings_io_lock: Mutex<()>,
+    home_launch_locks: Mutex<HashMap<BotId, Arc<Mutex<()>>>>,
     sessions: Mutex<HashMap<SessionId, BotSessionBinding>>,
     turn_controls: Mutex<HashMap<SessionId, Arc<SessionTurnControl>>>,
     turn_meta: Mutex<HashMap<SessionId, SessionTurnMeta>>,
@@ -368,6 +369,7 @@ impl Default for RuntimeInner {
         Self {
             bots_root: None,
             bindings_io_lock: Mutex::new(()),
+            home_launch_locks: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             turn_controls: Mutex::new(HashMap::new()),
             turn_meta: Mutex::new(HashMap::new()),
@@ -468,6 +470,17 @@ impl BotRuntime {
     #[cfg(all(test, unix))]
     pub(crate) fn set_title_cli_override_for_test(&self, cli: Option<PathBuf>) {
         *lock(&self.inner.title_cli_override) = cli;
+    }
+
+    /// Returns a per-bot mutex serializing Home session lookup/resume/spawn so concurrent
+    /// `StartBotSession` / `deliver_or_wake_bot` callers never spawn duplicate live `Home` PTYs.
+    /// MUST be acquired strictly outside `bindings_io_lock -> sessions -> turn_controls -> turn_meta`.
+    pub(crate) fn home_launch_lock(&self, bot_id: &BotId) -> Arc<Mutex<()>> {
+        let mut map = lock(&self.inner.home_launch_locks);
+        Arc::clone(
+            map.entry(bot_id.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     /// Returns `true` if `session_id` belongs to a bot session.
@@ -618,9 +631,56 @@ impl BotRuntime {
                 let memory = store.get_memory(&rec.bot_id).unwrap_or_default();
                 let bot_name = bot_cfg.as_ref().map(|b| b.name.clone());
                 kept_sids.insert(rec.session_id);
-                kept_records.push((rec, pid, memory, bot_name));
+                kept_records.push((rec, pid, is_live, memory, bot_name));
             } else {
                 pruned_any = true;
+            }
+        }
+
+        // DAEMON-2: Enforce at most one `Home` binding per bot on rehydration (healing legacy
+        // `runtime-bindings.json` files with duplicate live Home sessions). Keep the newest live
+        // Home session (falling back to newest dormant Home) and demote extras to `Chat`.
+        let mut best_home: HashMap<BotId, (bool, u64, SessionId)> = HashMap::new();
+        for (rec, _pid, is_live, _memory, _bot_name) in &kept_records {
+            let inferred_kind = rec.kind.unwrap_or_else(|| {
+                if rec.link_id.is_some() {
+                    BotSessionKind::External
+                } else if rec.group_key.is_some() {
+                    BotSessionKind::Group
+                } else {
+                    BotSessionKind::Home
+                }
+            });
+            if inferred_kind == BotSessionKind::Home && rec.link_id.is_none() {
+                let candidate = (*is_live, rec.created_at_ms, rec.session_id);
+                best_home
+                    .entry(rec.bot_id.clone())
+                    .and_modify(|cur| {
+                        if candidate > *cur {
+                            *cur = candidate;
+                        }
+                    })
+                    .or_insert(candidate);
+            }
+        }
+        for (rec, _pid, _is_live, _memory, _bot_name) in &mut kept_records {
+            let inferred_kind = rec.kind.unwrap_or_else(|| {
+                if rec.link_id.is_some() {
+                    BotSessionKind::External
+                } else if rec.group_key.is_some() {
+                    BotSessionKind::Group
+                } else {
+                    BotSessionKind::Home
+                }
+            });
+            if inferred_kind == BotSessionKind::Home
+                && rec.link_id.is_none()
+                && best_home
+                    .get(&rec.bot_id)
+                    .is_some_and(|(_, _, best_sid)| *best_sid != rec.session_id)
+            {
+                rec.kind = Some(BotSessionKind::Chat);
+                needs_persist = true;
             }
         }
 
@@ -666,7 +726,7 @@ impl BotRuntime {
             let mut sessions = lock(&self.inner.sessions);
             let mut controls = lock(&self.inner.turn_controls);
             let mut meta_map = lock(&self.inner.turn_meta);
-            for (rec, pid, memory, bot_name) in kept_records {
+            for (rec, pid, _is_live, memory, bot_name) in kept_records {
                 let mut turn_seq = rec.turn_seq;
                 let mut pending_turns = VecDeque::new();
                 for prompt in rec.pending_turns {
@@ -735,12 +795,19 @@ impl BotRuntime {
                 if sessions.contains_key(&sid) {
                     continue;
                 }
+                let has_home = sessions.values().any(|b| {
+                    b.bot_id == bot_id && b.kind == BotSessionKind::Home && b.link_id.is_none()
+                });
                 sessions.insert(
                     sid,
                     BotSessionBinding {
                         bot_id,
                         link_id: None,
-                        kind: BotSessionKind::Home,
+                        kind: if has_home {
+                            BotSessionKind::Chat
+                        } else {
+                            BotSessionKind::Home
+                        },
                         memory_snapshot: MemorySnapshot::capture(&memory),
                         chat_offset: 0,
                         explicit_reply_posted: false,
@@ -1146,27 +1213,90 @@ impl BotRuntime {
                 .map(|(&sid, b)| (sid, b.first_prompt.clone(), b.last_prompt.clone()))
                 .collect()
         };
+        let mut transcript_candidates = Vec::new();
         for (sid, first_prompt, last_prompt) in candidates {
             let live = registry.is_session_live(sid);
-            let prompt = first_prompt
+            let mem_prompt = first_prompt
                 .as_deref()
                 .and_then(title_gen::strip_launch_preamble_from_prompt)
-                .or_else(|| extract_first_user_prompt(registry, sid))
                 .or_else(|| {
                     last_prompt
                         .as_deref()
                         .and_then(title_gen::strip_launch_preamble_from_prompt)
                 });
-            let titled = prompt
-                .as_deref()
-                .and_then(|p| self.maybe_title_chat_from_prompt(store, sid, p, false))
-                .is_some();
-            if !titled {
-                let mut meta_map = lock(&self.inner.turn_meta);
-                let meta = meta_map.entry(sid).or_default();
-                meta.last_title_backfill_at = Some(Instant::now());
-                if !live {
-                    meta.title_gen_attempted = true;
+            if let Some(prompt) = mem_prompt {
+                let titled = self
+                    .maybe_title_chat_from_prompt(store, sid, &prompt, false)
+                    .is_some();
+                if !titled {
+                    let mut meta_map = lock(&self.inner.turn_meta);
+                    let meta = meta_map.entry(sid).or_default();
+                    meta.last_title_backfill_at = Some(Instant::now());
+                    if !live {
+                        meta.title_gen_attempted = true;
+                    }
+                }
+            } else {
+                transcript_candidates.push((sid, live));
+            }
+        }
+        if !transcript_candidates.is_empty() {
+            // DAEMON-21: Offload transcript disk scans (`chat_poll(0)`) off the `ListBotSessions`
+            // RPC thread when daemon callbacks are attached, marking `last_title_backfill_at`
+            // immediately so repeated sidebar polls never stampede background threads.
+            let cb_pair = {
+                let cb = lock(&self.inner.callbacks);
+                cb.as_ref()
+                    .and_then(|c| Some((c.registry.upgrade()?, c.store.upgrade()?)))
+            };
+            if let Some((reg_arc, store_arc)) = cb_pair {
+                {
+                    let mut meta_map = lock(&self.inner.turn_meta);
+                    let now = Instant::now();
+                    for &(sid, _) in &transcript_candidates {
+                        meta_map.entry(sid).or_default().last_title_backfill_at = Some(now);
+                    }
+                }
+                let inner_bg = Arc::clone(&self.inner);
+                std::thread::Builder::new()
+                    .name("bot-title-backfill".to_owned())
+                    .stack_size(TITLE_GEN_STACK_SIZE)
+                    .spawn(move || {
+                        let rt = BotRuntime { inner: inner_bg };
+                        for (sid, live) in transcript_candidates {
+                            let prompt = extract_first_user_prompt(&reg_arc, sid);
+                            let titled = prompt
+                                .as_deref()
+                                .and_then(|p| {
+                                    rt.maybe_title_chat_from_prompt(&store_arc, sid, p, false)
+                                })
+                                .is_some();
+                            if !titled {
+                                let mut meta_map = lock(&rt.inner.turn_meta);
+                                let meta = meta_map.entry(sid).or_default();
+                                meta.last_title_backfill_at = Some(Instant::now());
+                                if !live {
+                                    meta.title_gen_attempted = true;
+                                }
+                            }
+                        }
+                    })
+                    .ok();
+            } else {
+                for (sid, live) in transcript_candidates {
+                    let prompt = extract_first_user_prompt(registry, sid);
+                    let titled = prompt
+                        .as_deref()
+                        .and_then(|p| self.maybe_title_chat_from_prompt(store, sid, p, false))
+                        .is_some();
+                    if !titled {
+                        let mut meta_map = lock(&self.inner.turn_meta);
+                        let meta = meta_map.entry(sid).or_default();
+                        meta.last_title_backfill_at = Some(Instant::now());
+                        if !live {
+                            meta.title_gen_attempted = true;
+                        }
+                    }
                 }
             }
         }
@@ -1759,11 +1889,17 @@ impl BotRuntime {
                                     "bot composer not detected before timeout; falling back to input delivery"
                                 );
                             }
+                            let is_working = || {
+                                lock(&inner_thread.callbacks)
+                                    .as_ref()
+                                    .and_then(|cb| cb.registry.upgrade())
+                                    .is_some_and(|reg| reg.agent_working(session_id))
+                            };
                             if let Err(err) = deliver_and_confirm_submit(
                                 &tap,
                                 Some(&canonical_agent),
                                 &bytes,
-                                &|| false,
+                                &is_working,
                             ) {
                                 Some(format!("deliver_input_to_tap failed: {err}"))
                             } else {
@@ -1968,7 +2104,12 @@ impl BotRuntime {
     ) -> Result<(SessionId, bool), String> {
         let bot = store.get_bot(bot_id).ok().flatten();
         let bot_created_at_ms = bot.as_ref().map_or(0, |b| b.created_at_ms);
+        // DAEMON-2: Serialize Home lookup/resume/spawn per bot so concurrent triggers
+        // (pollers, mail, item answers, UI) never spawn duplicate live Home sessions.
+        let home_lock = self.home_launch_lock(bot_id);
+        let home_guard = lock(&home_lock);
         if let Some(sid) = self.live_session_for_bot_since(registry, bot_id, bot_created_at_ms) {
+            drop(home_guard);
             self.deliver_turn(registry, store, sid, bot_id, prompt)?;
             let _ = now_ms;
             return Ok((sid, false));
@@ -1981,6 +2122,7 @@ impl BotRuntime {
         {
             match registry.resume_bot_session(dormant_sid) {
                 Ok((resumed_sid, _pid)) => {
+                    drop(home_guard);
                     self.deliver_turn(registry, store, resumed_sid, bot_id, prompt)?;
                     return Ok((resumed_sid, true));
                 }
@@ -2008,6 +2150,7 @@ impl BotRuntime {
                 BotSessionKind::Home,
             )
             .map_err(|err| err.message())?;
+        drop(home_guard);
         Ok((sid, true))
     }
 
@@ -2168,6 +2311,9 @@ impl BotRuntime {
         let _serial = ctrl.as_ref().map(|c| lock(&c.delivery_lock));
 
         // Check startup failure recorded by `bot-preamble` / `bot-ready` before writing bytes.
+        // DAEMON-1: Re-probe the live PTY screen so a session that recovered (e.g. user signed in,
+        // cleared a trust dialog, or slow CLI finished rendering its composer) is NOT permanently
+        // bricked by a stale `failed_turn`.
         let startup_failure = lock(&self.inner.turn_meta)
             .get(&session_id)
             .and_then(|m| m.failed_turn.as_ref())
@@ -2180,12 +2326,23 @@ impl BotRuntime {
             })
             .and_then(|ft| ft.error_text.clone());
         if let Some(err_text) = startup_failure {
-            if err_text.contains("auth_required") {
-                return Err(BotStartError::Refused(BotSessionRefusal::auth_required(
-                    &canonical_agent,
-                )));
+            if Self::session_recovered_from_startup_failure(
+                registry,
+                session_id,
+                &canonical_agent,
+                &err_text,
+            ) {
+                if let Some(meta) = lock(&self.inner.turn_meta).get_mut(&session_id) {
+                    meta.failed_turn = None;
+                }
+            } else {
+                if err_text.contains("auth_required") {
+                    return Err(BotStartError::Refused(BotSessionRefusal::auth_required(
+                        &canonical_agent,
+                    )));
+                }
+                return Err(BotStartError::Other(err_text));
             }
-            return Err(BotStartError::Other(err_text));
         }
 
         if !registry.is_bot_session_live(session_id) {
@@ -2221,8 +2378,15 @@ impl BotRuntime {
                 failed_turn: meta.failed_turn.take(),
             };
             binding.owner_turn_pending = true;
-            binding.explicit_reply_posted = false;
-            binding.last_prompt = Some(trimmed.to_owned());
+            // DAEMON-7: When a turn is already in flight (`prev.owner_turn_pending == true`),
+            // mid-turn owner steering must NOT reset `explicit_reply_posted` or clobber
+            // `last_prompt`, preserving active connector/group turn invariants (R4D-01).
+            if !prev.owner_turn_pending {
+                binding.explicit_reply_posted = false;
+                binding.last_prompt = Some(trimmed.to_owned());
+            } else if binding.last_prompt.is_none() {
+                binding.last_prompt = Some(trimmed.to_owned());
+            }
             if let Some(ref mem) = fresh_memory {
                 binding.memory_snapshot = MemorySnapshot::capture(mem);
             }
@@ -2276,6 +2440,43 @@ impl BotRuntime {
         );
         self.maybe_title_chat_from_prompt(store, session_id, trimmed, false);
         Ok(())
+    }
+
+    /// Returns `true` when positive live PTY evidence proves a previously recorded startup failure
+    /// (`auth_required`, blocking/trust screen, or readiness timeout) has cleared (`DAEMON-1`).
+    fn session_recovered_from_startup_failure(
+        registry: &Registry,
+        session_id: SessionId,
+        canonical_agent: &str,
+        err_text: &str,
+    ) -> bool {
+        use crate::registry::prompt_delivery::{
+            ComposerState, blocking_or_loading_screen, composer_state, has_structured_composer,
+            screen_plain_text,
+        };
+        if !registry.is_bot_session_live(session_id) {
+            return false;
+        }
+        let Some(tap) = registry.session_tap(session_id) else {
+            return false;
+        };
+        let pulse = tap.pulse();
+        if pulse.closed || pulse.end == 0 {
+            return false;
+        }
+        let screen = tap.capture().0;
+        if krill_proto::screen::agy::auth_login_screen(&screen) {
+            return false;
+        }
+        let plain = screen_plain_text(&screen);
+        if blocking_or_loading_screen(canonical_agent, &plain) {
+            return false;
+        }
+        if has_structured_composer(canonical_agent) {
+            composer_state(canonical_agent, &screen) != ComposerState::NotVisible
+        } else {
+            !err_text.contains("auth_required")
+        }
     }
 
     /// Delivers `prompt` into the live bot session `sid` as the bot's next turn.
@@ -2588,6 +2789,7 @@ impl BotRuntime {
             registry.kill_bot_session(sid).ok();
             self.on_session_removed(relay, sid);
         }
+        lock(&self.inner.home_launch_locks).remove(bot_id);
         targets
     }
 
@@ -2753,6 +2955,43 @@ impl BotRuntime {
                 .filter_map(|(&sid, b)| {
                     let (gid, tid) = meta_map.get(&sid)?.group_key.as_ref()?;
                     if gid == group_id && thread_id.is_none_or(|want| tid == want) {
+                        Some((b.bot_id.clone(), sid))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let mut stopped = Vec::with_capacity(targets.len());
+        for (bid, sid) in targets {
+            if self.stop_session(registry, relay, &bid, sid).is_ok() {
+                stopped.push(sid);
+            }
+        }
+        stopped
+    }
+
+    /// Stops all live group PTY sessions belonging to specific removed member bots in `group_id`
+    /// (`DAEMON-19`).
+    pub fn stop_sessions_for_group_bots(
+        &self,
+        registry: &Registry,
+        relay: &BotToolRelay,
+        group_id: &str,
+        removed_bot_ids: &[BotId],
+    ) -> Vec<SessionId> {
+        if removed_bot_ids.is_empty() {
+            return Vec::new();
+        }
+        let targets: Vec<(BotId, SessionId)> = {
+            // Canonical lock order: sessions -> turn_meta (MB-01).
+            let sessions = lock(&self.inner.sessions);
+            let meta_map = lock(&self.inner.turn_meta);
+            sessions
+                .iter()
+                .filter_map(|(&sid, b)| {
+                    let (gid, _) = meta_map.get(&sid)?.group_key.as_ref()?;
+                    if gid == group_id && removed_bot_ids.contains(&b.bot_id) {
                         Some((b.bot_id.clone(), sid))
                     } else {
                         None
@@ -3058,7 +3297,8 @@ impl BotRuntime {
                 if let Some(entry) = sessions.get_mut(&session_id) {
                     let mut meta_map = lock(&self.inner.turn_meta);
                     let meta = meta_map.entry(session_id).or_default();
-                    if !entry.owner_turn_pending {
+                    let was_pending = entry.owner_turn_pending;
+                    if !was_pending {
                         entry.owner_turn_pending = true;
                         entry.explicit_reply_posted = false;
                         meta.turn_seq = meta.turn_seq.saturating_add(1);
@@ -3071,7 +3311,12 @@ impl BotRuntime {
                     if meta.failed_turn.take().is_some() {
                         changed = true;
                     }
-                    if let Some(ref prompt) = submitted_prompt {
+                    // DAEMON-7: Do not overwrite `last_prompt` on repeated mid-turn hooks
+                    // (e.g. Antigravity `PreInvocation` repeating `lastUserInput` on every step).
+                    if (!was_pending || entry.last_prompt.is_none())
+                        && let Some(ref prompt) = submitted_prompt
+                        && entry.last_prompt.as_deref() != Some(prompt.as_str())
+                    {
                         entry.last_prompt = Some(prompt.clone());
                         changed = true;
                     }
@@ -3759,6 +4004,7 @@ impl BotRuntime {
     /// [`SessionTurnControl`] and spawns a readiness waiter on `new`'s PTY tap so subsequent
     /// prompts wait until the resumed agent CLI finishes rendering its composer. Pass
     /// `wait_for_ready = false` when rolling back to an already-running predecessor session.
+    #[cfg(all(test, unix))]
     #[expect(clippy::too_many_arguments, reason = "session rebind context")]
     pub(crate) fn rebind_session(
         &self,
@@ -3770,6 +4016,42 @@ impl BotRuntime {
         new_token: Option<Zeroizing<String>>,
         wait_for_ready: bool,
     ) -> Option<ReboundBotSession> {
+        self.rebind_session_with_prompt(
+            registry,
+            store,
+            old,
+            new,
+            new_pid,
+            new_token,
+            wait_for_ready,
+            None,
+        )
+    }
+
+    /// Rebinds `old -> new` and, when `initial_prompt` is provided with `wait_for_ready == true`,
+    /// marks the turn pending synchronously and delivers `initial_prompt` inside `bot-ready`
+    /// BEFORE releasing `delivery_lock`/`preamble_gate` (`DAEMON-5`), rolling back and recording
+    /// `failed_turn` on error instead of swallowing it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "session rebind with prompt context"
+    )]
+    pub(crate) fn rebind_session_with_prompt(
+        &self,
+        registry: Option<&Registry>,
+        store: Option<&BotStore>,
+        old: SessionId,
+        new: SessionId,
+        new_pid: u32,
+        new_token: Option<Zeroizing<String>>,
+        wait_for_ready: bool,
+        initial_prompt: Option<&str>,
+    ) -> Option<ReboundBotSession> {
+        let trimmed_prompt = initial_prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let deliver_prompt = wait_for_ready && trimmed_prompt.is_some();
         let (previous_token, link_id, bot_id) = {
             let mut sessions = lock(&self.inner.sessions);
             let mut binding = sessions.remove(&old)?;
@@ -3777,6 +4059,12 @@ impl BotRuntime {
             let link_id = binding.link_id.clone();
             let bot_id = binding.bot_id.clone();
             binding.pid = new_pid;
+            if deliver_prompt {
+                binding.owner_turn_pending = true;
+                binding.explicit_reply_posted = false;
+                binding.rate_limit_pause = None;
+                binding.last_prompt.clone_from(&trimmed_prompt);
+            }
             sessions.insert(new, binding);
             (prev_token, link_id, bot_id)
         };
@@ -3794,18 +4082,41 @@ impl BotRuntime {
         };
         {
             let mut meta = lock(&self.inner.turn_meta);
-            if let Some(mut entry) = meta.remove(&old) {
-                if wait_for_ready {
-                    entry.failed_turn = None;
-                }
-                // Any background title-gen thread still running targets `old` and will no-op
-                // once `old` is removed; clear `title_gen_in_flight` so `new` is never stuck.
-                entry.title_gen_in_flight = false;
-                meta.insert(new, entry);
+            let mut entry = meta.remove(&old).unwrap_or_default();
+            if wait_for_ready {
+                entry.failed_turn = None;
             }
+            if deliver_prompt {
+                entry.turn_seq = entry.turn_seq.saturating_add(1);
+                entry.active_turn_seq = Some(entry.turn_seq);
+            }
+            // Any background title-gen thread still running targets `old` and will no-op
+            // once `old` is removed; clear `title_gen_in_flight` so `new` is never stuck.
+            entry.title_gen_in_flight = false;
+            meta.insert(new, entry);
+        }
+        if deliver_prompt
+            && let (Some(prompt_text), Some(agent)) =
+                (trimmed_prompt.as_deref(), agent_id.as_deref())
+        {
+            chat_log::record_turn_if_non_vault(
+                self.inner.bots_root.as_deref(),
+                agent,
+                new,
+                "user",
+                prompt_text,
+                now_ms(),
+            );
         }
         if wait_for_ready {
-            self.spawn_ready_waiter(registry, new, agent_id.as_deref(), &new_ctrl);
+            self.spawn_ready_waiter(
+                registry,
+                &bot_id,
+                new,
+                agent_id.as_deref(),
+                &new_ctrl,
+                trimmed_prompt,
+            );
         }
         self.inner.persist_bindings();
         Some(ReboundBotSession {
@@ -3816,34 +4127,75 @@ impl BotRuntime {
 
     /// Registers a resumed bot session whose prior binding was absent from `runtime-bindings.json`.
     /// Installs a readiness waiter (`DAEMON-9`) on `session_id`'s PTY tap when `registry` is live.
+    #[cfg(all(test, unix))]
     #[expect(clippy::too_many_arguments, reason = "adopted resumed session inputs")]
     pub(crate) fn adopt_resumed_session(
         &self,
         registry: Option<&Registry>,
         store: &BotStore,
-        bot_id: BotId,
+        bot_id: &BotId,
         session_id: SessionId,
         pid: u32,
         launch_token: Option<Zeroizing<String>>,
         created_at_ms: u64,
     ) {
-        let bot_cfg = store.get_bot(&bot_id).ok().flatten();
+        self.adopt_resumed_session_with_prompt(
+            registry,
+            store,
+            bot_id,
+            session_id,
+            pid,
+            launch_token,
+            created_at_ms,
+            None,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "adopted resumed session inputs")]
+    pub(crate) fn adopt_resumed_session_with_prompt(
+        &self,
+        registry: Option<&Registry>,
+        store: &BotStore,
+        bot_id: &BotId,
+        session_id: SessionId,
+        pid: u32,
+        launch_token: Option<Zeroizing<String>>,
+        created_at_ms: u64,
+        initial_prompt: Option<&str>,
+    ) {
+        let trimmed_prompt = initial_prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let has_prompt = trimmed_prompt.is_some();
+        let bot_cfg = store.get_bot(bot_id).ok().flatten();
         let label = bot_cfg
             .as_ref()
             .map_or_else(|| bot_id.as_str().to_owned(), |b| b.name.clone());
         let agent_id = bot_cfg.map(|b| b.agent_id);
-        let memory = store.get_memory(&bot_id).unwrap_or_default();
+        let memory = store.get_memory(bot_id).unwrap_or_default();
         let ctrl = SessionTurnControl::new(false);
         {
             let mut sessions = lock(&self.inner.sessions);
             let mut controls = lock(&self.inner.turn_controls);
             let mut meta = lock(&self.inner.turn_meta);
+            // DAEMON-2: Do not duplicate `Home` when another `Home` binding already exists.
+            let has_home = sessions.iter().any(|(&sid, b)| {
+                sid != session_id
+                    && &b.bot_id == bot_id
+                    && b.kind == BotSessionKind::Home
+                    && b.link_id.is_none()
+            });
             sessions.insert(
                 session_id,
                 BotSessionBinding {
-                    bot_id,
+                    bot_id: bot_id.clone(),
                     link_id: None,
-                    kind: BotSessionKind::Home,
+                    kind: if has_home {
+                        BotSessionKind::Chat
+                    } else {
+                        BotSessionKind::Home
+                    },
                     memory_snapshot: MemorySnapshot::capture(&memory),
                     chat_offset: 0,
                     explicit_reply_posted: false,
@@ -3853,80 +4205,160 @@ impl BotRuntime {
                     label_source: BotChatLabelSource::Default,
                     first_prompt: None,
                     created_at_ms,
-                    owner_turn_pending: false,
-                    last_prompt: None,
+                    owner_turn_pending: has_prompt,
+                    last_prompt: trimmed_prompt.clone(),
                     status_message_id: None,
                     rate_limit_pause: None,
                 },
             );
             controls.insert(session_id, Arc::clone(&ctrl));
-            meta.entry(session_id).or_default();
+            let m = meta.entry(session_id).or_default();
+            if has_prompt {
+                m.turn_seq = m.turn_seq.saturating_add(1);
+                m.active_turn_seq = Some(m.turn_seq);
+            }
         }
-        self.spawn_ready_waiter(registry, session_id, agent_id.as_deref(), &ctrl);
+        if let (Some(prompt_text), Some(agent)) = (trimmed_prompt.as_deref(), agent_id.as_deref()) {
+            chat_log::record_turn_if_non_vault(
+                self.inner.bots_root.as_deref(),
+                agent,
+                session_id,
+                "user",
+                prompt_text,
+                now_ms(),
+            );
+        }
+        self.spawn_ready_waiter(
+            registry,
+            bot_id,
+            session_id,
+            agent_id.as_deref(),
+            &ctrl,
+            trimmed_prompt,
+        );
         self.inner.persist_bindings();
     }
 
     fn spawn_ready_waiter(
         &self,
         registry: Option<&Registry>,
+        bot_id: &BotId,
         session_id: SessionId,
         agent_id: Option<&str>,
         ctrl: &Arc<SessionTurnControl>,
+        initial_prompt: Option<String>,
     ) {
+        let has_prompt = initial_prompt.is_some();
         let Some(tap) = registry.and_then(|reg| reg.session_tap(session_id)) else {
-            ctrl.mark_ready();
+            if has_prompt {
+                let reason = "session PTY tap unavailable for resumed initial prompt delivery";
+                let completed_seq = self.inner.record_initial_prompt_failure(session_id, reason);
+                ctrl.mark_ready();
+                self.inner
+                    .finish_initial_prompt_failure(bot_id, session_id, completed_seq, reason);
+            } else {
+                ctrl.mark_ready();
+            }
             return;
         };
         let inner_thread = Arc::clone(&self.inner);
         let ctrl_thread = Arc::clone(ctrl);
+        let bot_id_thread = bot_id.clone();
         let canonical_agent = agent_id
             .map(|a| krill_proto::agent::canonical_id(a).to_owned())
             .filter(|a| !a.is_empty());
+        let prompt_bytes = initial_prompt.map(String::into_bytes);
         let spawn_res = std::thread::Builder::new()
             .name(format!("bot-ready-{}", session_id.0))
             .stack_size(STACK_SIZE)
             .spawn(move || {
                 use crate::registry::prompt_delivery::{
-                    ReadyWaitOutcome, blocking_or_loading_screen, screen_plain_text,
-                    wait_for_agent_ready,
+                    ReadyWaitOutcome, blocking_or_loading_screen, deliver_and_confirm_submit,
+                    screen_plain_text, wait_for_agent_ready,
                 };
-                let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_thread));
-                let _serial = lock(&ctrl_thread.delivery_lock);
-                let outcome = wait_for_agent_ready(
-                    &tap,
-                    canonical_agent.as_deref(),
-                    PREAMBLE_READY_WAIT,
-                );
-                let failure_reason: Option<String> = if outcome == ReadyWaitOutcome::AuthRequired {
-                    Some(
-                        "auth_required: Antigravity session requires sign-in before accepting prompts"
-                            .to_owned(),
-                    )
-                } else if outcome == ReadyWaitOutcome::Closed || tap.pulse().closed {
-                    Some("pty closed before resumed session became ready".to_owned())
-                } else if outcome == ReadyWaitOutcome::TimedOut
-                    && let Some(ref agent) = canonical_agent
-                    && blocking_or_loading_screen(agent, &screen_plain_text(&tap.capture().0))
-                {
-                    Some(format!(
-                        "{agent} resumed session remained on a blocking/loading screen"
-                    ))
-                } else {
-                    None
+                let post_guard_failure: Option<(String, Option<u64>)> = {
+                    let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_thread));
+                    let _serial = lock(&ctrl_thread.delivery_lock);
+                    let outcome = wait_for_agent_ready(
+                        &tap,
+                        canonical_agent.as_deref(),
+                        PREAMBLE_READY_WAIT,
+                    );
+                    let failure_reason: Option<String> = if outcome == ReadyWaitOutcome::AuthRequired
+                    {
+                        Some(
+                            "auth_required: Antigravity session requires sign-in before accepting prompts"
+                                .to_owned(),
+                        )
+                    } else if outcome == ReadyWaitOutcome::Closed || tap.pulse().closed {
+                        Some("pty closed before resumed session became ready".to_owned())
+                    } else if outcome == ReadyWaitOutcome::TimedOut
+                        && let Some(ref agent) = canonical_agent
+                        && blocking_or_loading_screen(agent, &screen_plain_text(&tap.capture().0))
+                    {
+                        Some(format!(
+                            "{agent} resumed session remained on a blocking/loading screen"
+                        ))
+                    } else if let Some(bytes) = prompt_bytes {
+                        let is_working = || {
+                            lock(&inner_thread.callbacks)
+                                .as_ref()
+                                .and_then(|cb| cb.registry.upgrade())
+                                .is_some_and(|reg| reg.agent_working(session_id))
+                        };
+                        if let Err(err) = deliver_and_confirm_submit(
+                            &tap,
+                            canonical_agent.as_deref(),
+                            &bytes,
+                            &is_working,
+                        ) {
+                            Some(format!("deliver_input_to_tap failed: {err}"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    // DAEMON-2 / DAEMON-5 / DAEMON-9: Record failure BEFORE `_serial` and
+                    // `_ready_guard` drop so waiters unblocked by `ctrl.mark_ready()` observe
+                    // `failed_turn` immediately.
+                    if let Some(reason) = failure_reason {
+                        if has_prompt {
+                            let completed_seq =
+                                inner_thread.record_initial_prompt_failure(session_id, &reason);
+                            Some((reason, completed_seq))
+                        } else {
+                            inner_thread.record_startup_failure(session_id, &reason);
+                            tracing::warn!(
+                                session = session_id.0,
+                                reason = %reason,
+                                "resumed bot session readiness check failed"
+                            );
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 };
-                // DAEMON-2 / DAEMON-9: Record startup failure BEFORE `_serial` and `_ready_guard`
-                // drop so waiters unblocked by `ctrl.mark_ready()` observe `failed_turn` immediately.
-                if let Some(reason) = failure_reason {
-                    inner_thread.record_startup_failure(session_id, &reason);
-                    tracing::warn!(
-                        session = session_id.0,
-                        reason = %reason,
-                        "resumed bot session readiness check failed"
+                if let Some((reason, completed_seq)) = post_guard_failure {
+                    inner_thread.finish_initial_prompt_failure(
+                        &bot_id_thread,
+                        session_id,
+                        completed_seq,
+                        &reason,
                     );
                 }
             });
         if spawn_res.is_err() {
-            ctrl.mark_ready();
+            if has_prompt {
+                let reason = "failed to spawn resumed initial prompt delivery thread";
+                let completed_seq = self.inner.record_initial_prompt_failure(session_id, reason);
+                ctrl.mark_ready();
+                self.inner
+                    .finish_initial_prompt_failure(bot_id, session_id, completed_seq, reason);
+            } else {
+                ctrl.mark_ready();
+            }
         }
     }
 
@@ -4155,6 +4587,15 @@ impl BotRuntime {
             if !registry.is_bot_session_live(sid) {
                 continue;
             }
+            // DAEMON-10: Never autonomously wake or prompt a paused bot after rate-limit cooldown.
+            if store
+                .get_bot(&bot_id)
+                .ok()
+                .flatten()
+                .is_none_or(|b| b.paused)
+            {
+                continue;
+            }
             let current_account = registry.session_account_id(sid);
             if !bot_rate_limit_ready_to_continue(
                 &pause,
@@ -4233,6 +4674,51 @@ impl BotRuntime {
             }
         }
         continued
+    }
+
+    /// Drains any persisted queued turns on live idle sessions (e.g. after daemon restart
+    /// reconciled a finished active turn to `owner_turn_pending = false`, `DAEMON-11`).
+    pub(crate) fn drain_pending_idle_turns(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        groups: Option<&GroupCoordinator>,
+        connectors: Option<&ConnectorManager>,
+    ) {
+        let idle_queued: Vec<(SessionId, BotId)> = {
+            // Canonical lock order: sessions -> turn_meta (MB-01).
+            let sessions = lock(&self.inner.sessions);
+            let meta_map = lock(&self.inner.turn_meta);
+            sessions
+                .iter()
+                .filter_map(|(&sid, b)| {
+                    if b.owner_turn_pending {
+                        return None;
+                    }
+                    let meta = meta_map.get(&sid)?;
+                    if meta.failed_turn.is_some() || meta.pending_turns.is_empty() {
+                        return None;
+                    }
+                    Some((sid, b.bot_id.clone()))
+                })
+                .collect()
+        };
+        let ts = now_ms();
+        for (sid, bot_id) in idle_queued {
+            if !registry.is_bot_session_live(sid) {
+                continue;
+            }
+            if store
+                .get_bot(&bot_id)
+                .ok()
+                .flatten()
+                .is_none_or(|b| b.paused)
+            {
+                continue;
+            }
+            self.inner
+                .drain_next_queued_turn(registry, store, groups, connectors, &bot_id, sid, ts);
+        }
     }
     /// Cleans up session state and revokes the session's ephemeral `BotToolRelay` token.
     pub fn on_session_removed(&self, relay: &BotToolRelay, session_id: SessionId) {
@@ -4759,67 +5245,100 @@ impl RuntimeInner {
 }
 
 /// Extracts the latest assistant reply via `agent_history/chat.rs` (`claude`/`codex`/`agy`/`opencode`/`pi`)
-/// with bounded JSONL flush wait, safe `snap.reset` handling (never re-reading `0` when
-/// `prev_offset > 0` unless `snap.reset == true`), and clean fallback to PTY screen tail.
+/// by advancing across all paginated transcript chunks up to EOF (`DAEMON-4`), with bounded JSONL
+/// flush retries, safe `snap.reset` handling, and PTY screen tail fallback ONLY when no native
+/// structured transcript is bound (never leaking 40 lines of raw TUI chrome for bound transcripts).
 pub fn extract_final_reply(
     registry: &Registry,
     session_id: SessionId,
     prev_offset: u64,
 ) -> (Option<String>, u64) {
-    let mut snap = registry.chat_poll(session_id, prev_offset);
-    let mut saw_reset = snap.reset;
-    // DAEMON-3: Daemon-managed bot chat logs are populated *by* this extractor, so never read
-    // our own prior turns back or burn flush retries waiting for native JSONL.
-    if snap.bound && !chat_log::is_bot_chat_log_session_id(&snap.session_id) {
-        if snap.reset && prev_offset > 0 {
-            let full = registry.chat_poll(session_id, 0);
-            let reset_text = last_assistant_text(&full.items);
-            if reset_text.is_some() {
-                return (reset_text, full.next_offset);
-            }
-            snap = full;
-        } else if let Some(text) = last_assistant_text(&snap.items) {
-            return (Some(text), snap.next_offset);
-        }
+    const MAX_EXTRACT_PAGES: usize = 64;
 
+    fn poll_to_eof(
+        registry: &Registry,
+        session_id: SessionId,
+        start_offset: u64,
+    ) -> (Option<String>, u64, bool, bool) {
+        let mut cursor = start_offset;
+        let mut best_text: Option<String> = None;
+        let mut saw_reset = false;
+        let mut resets = 0usize;
+        for _ in 0..MAX_EXTRACT_PAGES {
+            let snap = registry.chat_poll(session_id, cursor);
+            // DAEMON-3: Daemon-managed bot chat logs are populated *by* this extractor, so never
+            // read our own prior turns back or burn flush retries waiting for native JSONL.
+            if !snap.bound || chat_log::is_bot_chat_log_session_id(&snap.session_id) {
+                return (None, snap.next_offset, false, saw_reset || snap.reset);
+            }
+            if snap.reset && cursor > 0 && resets == 0 {
+                saw_reset = true;
+                resets += 1;
+                cursor = 0;
+                best_text = None;
+                continue;
+            }
+            if snap.reset {
+                saw_reset = true;
+            }
+            if let Some(text) = last_assistant_text(&snap.items) {
+                best_text = Some(text);
+            }
+            if snap.next_offset <= cursor {
+                cursor = snap.next_offset;
+                break;
+            }
+            cursor = snap.next_offset;
+        }
+        (best_text, cursor, true, saw_reset)
+    }
+
+    let (mut best_text, mut cursor, mut bound, mut saw_reset) =
+        poll_to_eof(registry, session_id, prev_offset);
+    if bound {
+        if best_text.is_some() {
+            return (best_text, cursor);
+        }
         // Bounded JSONL flush retry (up to ~225ms) so `Stop` hook races do not drop fresh output.
         for _ in 0..JSONL_FLUSH_RETRIES {
             std::thread::sleep(JSONL_FLUSH_SLEEP);
-            let poll_from = if saw_reset || snap.reset {
-                0
-            } else {
-                prev_offset
-            };
-            let next_snap = registry.chat_poll(session_id, poll_from);
-            if !next_snap.bound {
-                snap = next_snap;
-                break;
-            }
-            if next_snap.reset {
+            let (next_text, next_cursor, next_bound, next_reset) =
+                poll_to_eof(registry, session_id, cursor);
+            if next_reset {
                 saw_reset = true;
             }
-            if next_snap.reset && poll_from > 0 {
-                let full = registry.chat_poll(session_id, 0);
-                if let Some(text) = last_assistant_text(&full.items) {
-                    return (Some(text), full.next_offset);
-                }
-                snap = full;
+            cursor = if next_reset {
+                next_cursor
             } else {
-                snap = next_snap;
-                if let Some(text) = last_assistant_text(&snap.items) {
-                    return (Some(text), snap.next_offset);
-                }
+                next_cursor.max(cursor)
+            };
+            if !next_bound {
+                bound = false;
+                break;
             }
+            if next_text.is_some() {
+                best_text = next_text;
+                return (best_text, cursor);
+            }
+        }
+        // DAEMON-4: When a native structured transcript is bound, NEVER fall back to raw PTY
+        // scrollback (which leaks 40 lines of TUI chrome into Slack/Discord/Telegram/Group chat).
+        if bound {
+            let next_offset = if saw_reset {
+                cursor
+            } else {
+                cursor.max(prev_offset)
+            };
+            return (None, next_offset);
         }
     }
 
-    // Fallback for agents without structured transcript normalization (`grok`/`omp`/`cursor`)
-    // or if no JSONL assistant record flushed within budget.
+    // Fallback for agents without structured transcript normalization (`grok`/`omp`/`cursor`).
     let pty_tail = registry.capture_session_plain_tail(session_id);
-    let next_offset = if saw_reset || snap.reset {
-        snap.next_offset
+    let next_offset = if saw_reset {
+        cursor
     } else {
-        snap.next_offset.max(prev_offset)
+        cursor.max(prev_offset)
     };
     (pty_tail, next_offset)
 }
@@ -5068,7 +5587,10 @@ fn extract_prompt_submit(payload: &[u8]) -> PromptSubmitEvent {
     }
     match f.hook_event_name.as_deref() {
         Some("UserPromptSubmit" | "BeforeAgent" | "beforeSubmitPrompt" | "PreInvocation") => {
-            PromptSubmitEvent::Submitted(f.prompt)
+            let cleaned = f
+                .prompt
+                .map(|raw| crate::agent_history::vault::extract_agy_user_request(&raw));
+            PromptSubmitEvent::Submitted(cleaned)
         }
         _ => PromptSubmitEvent::None,
     }
@@ -9472,6 +9994,568 @@ mod tests {
             "Fallback chat that hit slot exhaustion must be retried by backfill and reach Generated"
         );
         drop(peers);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon1_stale_startup_failure_recovers_once_live_pty_renders_composer() {
+        use std::io::Write as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("krilld-rt-daemon1-recover-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "Recover Bot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Registry::new(None, Some(&dir));
+        let rt = BotRuntime::with_root(bots_root);
+        let sid = SessionId(941);
+        let mut peer = reg.insert_dummy_session_for_test(sid, dir.clone()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(80))).ok();
+        {
+            lock(&rt.inner.sessions).insert(
+                sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: bot.name.clone(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_500,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            lock(&rt.inner.turn_controls).insert(sid, SessionTurnControl::new(true));
+        }
+        rt.inner
+            .record_startup_failure(sid, "claude session remained on a blocking/loading screen");
+
+        // 1. With no PTY output yet, stale startup failure still refuses delivery.
+        assert!(
+            rt.deliver_owner_prompt(&reg, &store, &bot.id, sid, "before ready")
+                .is_err()
+        );
+
+        // 2. Once the live PTY renders Claude's interactive composer, `deliver_owner_prompt`
+        //    must detect recovery, clear stale `failed_turn`, and deliver cleanly.
+        let border = "─".repeat(60);
+        let composer = format!("\x1b[2J\x1b[H{border}\r\n❯ \r\n{border}\r\n");
+        peer.write_all(composer.as_bytes()).unwrap();
+        let tap = reg.session_tap(sid).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline && tap.pulse().end == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Drain PTY writes in background so `deliver_owner_prompt` completes promptly.
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = [0u8; 256];
+            let mut out = Vec::new();
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match peer.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                    Err(_) => {}
+                }
+            }
+            out
+        });
+
+        rt.deliver_owner_prompt(&reg, &store, &bot.id, sid, "after recovery")
+            .expect("deliver_owner_prompt must recover once live composer is visible");
+        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let written = reader.join().unwrap();
+        assert!(
+            String::from_utf8_lossy(&written).contains("after recovery"),
+            "recovered prompt must reach PTY: {:?}",
+            String::from_utf8_lossy(&written)
+        );
+        let failed = lock(&rt.inner.turn_meta)
+            .get(&sid)
+            .and_then(|m| m.failed_turn.clone());
+        assert_eq!(
+            failed, None,
+            "stale failed_turn must be cleared on recovery"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon2_rehydration_dedupes_multiple_home_sessions_and_adoption_respects_home() {
+        let dir = std::env::temp_dir().join(format!(
+            "krilld-rt-daemon2-dedup-home-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "Single Home Bot".to_owned(),
+                    agent_id: "agy".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Registry::new(None, Some(&dir));
+        let _p1 = reg
+            .insert_dummy_session_for_test(SessionId(942), dir.clone())
+            .unwrap();
+        let _p2 = reg
+            .insert_dummy_session_for_test(SessionId(943), dir.clone())
+            .unwrap();
+        let _p3 = reg
+            .insert_dummy_session_for_test(SessionId(944), dir.clone())
+            .unwrap();
+
+        let rt1 = BotRuntime::with_root(bots_root.clone());
+        {
+            let mut sessions = lock(&rt1.inner.sessions);
+            for (sid, created_at_ms) in [
+                (SessionId(942), 2_000),
+                (SessionId(943), 3_000),
+                (SessionId(944), 4_000),
+            ] {
+                sessions.insert(
+                    sid,
+                    BotSessionBinding {
+                        bot_id: bot.id.clone(),
+                        link_id: None,
+                        kind: BotSessionKind::Home,
+                        memory_snapshot: MemorySnapshot::capture(""),
+                        chat_offset: 0,
+                        explicit_reply_posted: false,
+                        launch_token: None,
+                        pid: std::process::id(),
+                        label: bot.name.clone(),
+                        label_source: BotChatLabelSource::Default,
+                        first_prompt: None,
+                        created_at_ms,
+                        owner_turn_pending: false,
+                        last_prompt: None,
+                        status_message_id: None,
+                        rate_limit_pause: None,
+                    },
+                );
+            }
+        }
+        rt1.inner.persist_bindings();
+
+        let rt2 = BotRuntime::with_root(bots_root);
+        let kept = rt2.rehydrate_from_disk(&store, &reg);
+        assert_eq!(kept, 3);
+        let listed = rt2.list_sessions(&reg, Some(&bot.id));
+        let homes: Vec<SessionId> = listed
+            .iter()
+            .filter(|s| s.kind == BotSessionKind::Home)
+            .map(|s| s.session_id)
+            .collect();
+        let chats: Vec<SessionId> = listed
+            .iter()
+            .filter(|s| s.kind == BotSessionKind::Chat)
+            .map(|s| s.session_id)
+            .collect();
+        assert_eq!(
+            homes,
+            vec![SessionId(944)],
+            "newest live Home must stay Home"
+        );
+        assert_eq!(chats.len(), 2, "extra legacy Homes must demote to Chat");
+
+        // Adopting another resumed session when a Home exists must tag it as Chat.
+        rt2.adopt_resumed_session(
+            Some(&reg),
+            &store,
+            &bot.id,
+            SessionId(945),
+            std::process::id(),
+            None,
+            5_000,
+        );
+        assert_eq!(
+            lock(&rt2.inner.sessions)
+                .get(&SessionId(945))
+                .map(|b| b.kind),
+            Some(BotSessionKind::Chat)
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon4_extract_final_reply_advances_multi_page_and_never_leaks_pty_tail_when_bound() {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "krilld-rt-daemon4-multipage-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(None, Some(&dir));
+        let sid = SessionId(946);
+        let mut peer = reg.insert_dummy_session_for_test(sid, dir.clone()).unwrap();
+        peer.write_all(b"RAW TERMINAL CHROME LINE THAT MUST NOT LEAK\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Build a >600 KiB Claude JSONL transcript so page 1 stops before EOF.
+        let transcript = dir.join("claude-multipage.jsonl");
+        let filler = "x".repeat(4_000);
+        let mut content = String::new();
+        content.push_str(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"STALE_FIRST_PAGE_REPLY\"}}\n",
+        );
+        for i in 0..160 {
+            writeln!(
+                content,
+                "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t{i}\",\"name\":\"Bash\",\"input\":{{\"cmd\":\"{filler}\"}}}}]}}}}"
+            )
+            .unwrap();
+        }
+        let before_final_offset = u64::try_from(content.len()).unwrap();
+        content.push_str(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"FINAL_EOF_REPLY\"}}\n",
+        );
+        fs::write(&transcript, &content).unwrap();
+        let full_len = fs::metadata(&transcript).unwrap().len();
+        assert!(full_len > 512 * 1024);
+
+        let launch = krill_proto::control::AgentLaunch {
+            profile: "claude".to_owned(),
+            permission: krill_proto::agent::Permission::Manual,
+        };
+        reg.agent_control()
+            .remember_session(
+                sid,
+                &launch,
+                Some("conv-946".to_owned()),
+                dir.to_string_lossy().as_bytes().to_vec(),
+                None,
+            )
+            .unwrap();
+        reg.agent_control()
+            .bind_discovered_session(sid, "conv-946", Some(&transcript));
+
+        // 1. From offset 0 across >512 KiB, must loop to EOF and extract FINAL_EOF_REPLY.
+        let (reply, next_off) = extract_final_reply(&reg, sid, 0);
+        assert_eq!(reply.as_deref(), Some("FINAL_EOF_REPLY"));
+        assert_eq!(next_off, full_len);
+
+        // 2. When transcript is bound at EOF with no new assistant reply, must return None
+        //    (NEVER falling back to raw PTY scrollback).
+        let (no_reply, same_off) = extract_final_reply(&reg, sid, full_len);
+        assert_eq!(no_reply, None);
+        assert_eq!(same_off, full_len);
+        assert!(before_final_offset < full_len);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon7_mid_turn_steering_preserves_explicit_reply_and_unwraps_user_request() {
+        let dir =
+            std::env::temp_dir().join(format!("krilld-rt-daemon7-steer-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "Steer Bot".to_owned(),
+                    agent_id: "agy".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Registry::new(None, Some(&dir));
+        let rt = BotRuntime::with_root(bots_root);
+        let sid = SessionId(947);
+        let mut peer = reg.insert_dummy_session_for_test(sid, dir.clone()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+        {
+            lock(&rt.inner.sessions).insert(
+                sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: Some("lnk-1".to_owned()),
+                    kind: BotSessionKind::External,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: true,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: bot.name.clone(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_500,
+                    owner_turn_pending: true,
+                    last_prompt: Some("original external prompt".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            lock(&rt.inner.turn_controls).insert(sid, SessionTurnControl::new(true));
+        }
+
+        // 1. `<USER_REQUEST>` wrapper in PreInvocation is unwrapped cleanly.
+        assert!(matches!(
+            extract_prompt_submit(
+                br#"{"hook_event_name":"PreInvocation","lastUserInput":"<USER_REQUEST>\nhello clean\n</USER_REQUEST>"}"#
+            ),
+            PromptSubmitEvent::Submitted(Some(ref p)) if p == "hello clean"
+        ));
+
+        // 2. Repeated PreInvocation mid-turn must NOT clobber `last_prompt`.
+        rt.on_hook_event_with_groups(
+            &reg,
+            &store,
+            None,
+            None,
+            sid,
+            &HookEvent {
+                id: krill_proto::hook::EventId {
+                    pid: 1,
+                    unix_ns: 2_000,
+                },
+                agent: "agy".to_owned(),
+                ppid: 1,
+                input: krill_proto::hook::Input::Complete,
+                payload: br#"{"hook_event_name":"PreInvocation","lastUserInput":"<USER_REQUEST>\nstale repeated\n</USER_REQUEST>"}"#.to_vec(),
+            },
+        );
+        assert_eq!(
+            lock(&rt.inner.sessions)
+                .get(&sid)
+                .and_then(|b| b.last_prompt.as_deref()),
+            Some("original external prompt")
+        );
+
+        // 3. Mid-turn `deliver_owner_prompt` must NOT clear `explicit_reply_posted` or clobber `last_prompt`.
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = [0u8; 128];
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if matches!(peer.read(&mut buf), Ok(0)) {
+                    break;
+                }
+            }
+        });
+        rt.deliver_owner_prompt(&reg, &store, &bot.id, sid, "owner steer note")
+            .unwrap();
+        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().ok();
+
+        let guard = lock(&rt.inner.sessions);
+        let binding = guard.get(&sid).unwrap();
+        assert!(
+            binding.explicit_reply_posted,
+            "mid-turn owner steering must preserve explicit_reply_posted"
+        );
+        assert_eq!(
+            binding.last_prompt.as_deref(),
+            Some("original external prompt"),
+            "mid-turn owner steering must preserve active turn last_prompt"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon10_and_daemon11_paused_bot_skips_auto_continue_and_idle_queued_drains() {
+        let dir =
+            std::env::temp_dir().join(format!("krilld-rt-daemon10-11-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "Paused Bot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let mk_pause_update = |paused: bool| krill_proto::bots::UpdateBotParams {
+            bot_id: bot.id.clone(),
+            name: None,
+            description: None,
+            emoji: krill_proto::bots::FieldPatch::Unchanged,
+            avatar: krill_proto::bots::FieldPatch::Unchanged,
+            agent_id: None,
+            model: krill_proto::bots::FieldPatch::Unchanged,
+            effort: krill_proto::bots::FieldPatch::Unchanged,
+            permission_mode: None,
+            workspace: krill_proto::bots::FieldPatch::Unchanged,
+            paused: Some(paused),
+            first_run_completed: None,
+            notifications: None,
+            look_around: None,
+            memory_tidy: None,
+            schedules: None,
+            mcp_tools: None,
+        };
+        store.update_bot(mk_pause_update(true), 1_100).unwrap();
+
+        let reg = Registry::new(None, Some(&dir));
+        let sid = SessionId(948);
+        let mut peer = reg.insert_dummy_session_for_test(sid, dir.clone()).unwrap();
+        peer.set_nonblocking(true).unwrap();
+
+        let rt = BotRuntime::with_root(bots_root);
+        {
+            lock(&rt.inner.sessions).insert(
+                sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: bot.name.clone(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_500,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: Some(PersistedRateLimitPause {
+                        cut_id: 1,
+                        limited_account_id: None,
+                        reset_at_secs: Some(1_000),
+                        recorded_at_secs: 900,
+                        continued: false,
+                        cancelled: false,
+                    }),
+                },
+            );
+            let mut meta = SessionTurnMeta::default();
+            meta.pending_turns.push_back(QueuedBotTurn {
+                prompt: "queued after restart".to_owned(),
+                turn_seq: 2,
+                link_id: None,
+            });
+            lock(&rt.inner.turn_meta).insert(sid, meta);
+        }
+
+        // DAEMON-10: Paused bot must NOT auto-continue after rate limit reset.
+        let snap = AccountsSnapshot::default();
+        assert!(
+            rt.poll_rate_limit_auto_continues(&reg, &store, true, &snap, 2_000)
+                .is_empty(),
+            "paused bot must never auto-continue"
+        );
+
+        // DAEMON-11: Unpause bot -> `drain_pending_idle_turns` dispatches queued turn.
+        store.update_bot(mk_pause_update(false), 1_200).unwrap();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = [0u8; 256];
+            let mut out = Vec::new();
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match peer.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                    Err(_) => {}
+                }
+            }
+            out
+        });
+        rt.drain_pending_idle_turns(&reg, &store, None, None);
+        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let out = reader.join().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("queued after restart"),
+            "idle queued turn must drain on boot recovery: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            lock(&rt.inner.turn_meta)
+                .get(&sid)
+                .unwrap()
+                .pending_turns
+                .is_empty()
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

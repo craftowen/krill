@@ -322,6 +322,22 @@ impl ConversationRouter {
         lock(&self.senders).remove(&(bot_id.clone(), source));
     }
 
+    /// Removes all registered platform senders and runtime state belonging to `bot_id`.
+    pub fn unregister_all_for_bot(&self, bot_id: &BotId) {
+        lock(&self.senders).retain(|(id, _), _| id != bot_id);
+        lock(&self.active_turns).retain(|(id, _), _| id != bot_id);
+        lock(&self.pending_notice_throttle).retain(|(id, _, _, _), _| id != bot_id);
+        lock(&self.held_messages).retain(|_, held| &held.msg.bot_id != bot_id);
+    }
+
+    /// Prunes all registered platform senders and runtime state for bots not present in `active_bot_ids`.
+    pub fn prune_senders_not_in(&self, active_bot_ids: &BTreeSet<BotId>) {
+        lock(&self.senders).retain(|(id, _), _| active_bot_ids.contains(id));
+        lock(&self.active_turns).retain(|(id, _), _| active_bot_ids.contains(id));
+        lock(&self.pending_notice_throttle).retain(|(id, _, _, _), _| active_bot_ids.contains(id));
+        lock(&self.held_messages).retain(|_, held| active_bot_ids.contains(&held.msg.bot_id));
+    }
+
     pub fn clear_all(&self) {
         lock(&self.senders).clear();
         lock(&self.active_turns).clear();
@@ -3743,5 +3759,56 @@ mod tests {
         let sent = lock(&sender.sent);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1, "Rebound reply delivered");
+    }
+
+    #[test]
+    fn unregister_all_and_prune_senders_clean_up_deleted_bot_state() {
+        let bot_a =
+            BotConfig::new(BotId::new("bot-prune-a").unwrap(), "BotA", "claude", 1_000).unwrap();
+        let bot_b =
+            BotConfig::new(BotId::new("bot-prune-b").unwrap(), "BotB", "claude", 1_000).unwrap();
+        let bridge = Arc::new(MockBridge {
+            bot: Mutex::new(bot_a.clone()),
+            decision: Mutex::new(AccessDecision::Allowed),
+            dispatched: Mutex::new(Vec::new()),
+            gates: Mutex::new(Vec::new()),
+        });
+        let router = ConversationRouter::new(bridge as Arc<dyn ConnectorBridge>);
+        let sender = Arc::new(MockSender::default());
+
+        router.register_sender(bot_a.id.clone(), ExternalSource::GitHub, sender.clone());
+        router.register_sender(bot_a.id.clone(), ExternalSource::Linear, sender.clone());
+        router.register_sender(bot_b.id.clone(), ExternalSource::GitHub, sender.clone());
+
+        router.unregister_all_for_bot(&bot_a.id);
+        assert!(
+            router
+                .sender_for(&bot_a.id, ExternalSource::GitHub)
+                .is_none()
+        );
+        assert!(
+            router
+                .sender_for(&bot_a.id, ExternalSource::Linear)
+                .is_none()
+        );
+        assert!(
+            router
+                .sender_for(&bot_b.id, ExternalSource::GitHub)
+                .is_some()
+        );
+
+        router.register_sender(bot_a.id.clone(), ExternalSource::GitHub, sender);
+        let active: BTreeSet<BotId> = [bot_b.id.clone()].into_iter().collect();
+        router.prune_senders_not_in(&active);
+        assert!(
+            router
+                .sender_for(&bot_a.id, ExternalSource::GitHub)
+                .is_none()
+        );
+        assert!(
+            router
+                .sender_for(&bot_b.id, ExternalSource::GitHub)
+                .is_some()
+        );
     }
 }

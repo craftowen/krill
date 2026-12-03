@@ -38,7 +38,7 @@ const MAX_SKIP_BYTES: u64 = 64 * 1024 * 1024;
 /// `krill_proto::ipc::MAX_FRAME` (1 MiB) so large histories paginate instead of hitting `EMSGSIZE`.
 const MAX_CHAT_RESPONSE_BYTES: usize = 512 * 1024;
 
-fn estimated_chat_item_wire_bytes(item: &ChatItem) -> usize {
+pub(crate) fn estimated_chat_item_wire_bytes(item: &ChatItem) -> usize {
     let options_bytes: usize = item
         .options
         .iter()
@@ -409,6 +409,74 @@ struct AcceptedTailLine {
     items: Vec<ChatItem>,
 }
 
+fn oldest_needs_boundary_partner(accepted: &[AcceptedTailLine]) -> bool {
+    let Some(oldest) = accepted.iter().rev().find(|l| !l.items.is_empty()) else {
+        return false;
+    };
+    let is_codex_event = oldest.codex_record == Some(true)
+        && oldest.items.first().is_some_and(|item| {
+            matches!(
+                item.kind,
+                ChatItemKind::User | ChatItemKind::Assistant | ChatItemKind::Reasoning
+            )
+        });
+    let is_claude_image_only = matches!(
+        oldest.items.as_slice(),
+        [only] if only.kind == ChatItemKind::User && only.text.is_empty()
+    );
+    is_codex_event || is_claude_image_only
+}
+
+fn line_is_boundary_partner(
+    accepted: &[AcceptedTailLine],
+    codex_record: Option<bool>,
+    line_items: &[ChatItem],
+    count: usize,
+    page_bytes: usize,
+    line_bytes: usize,
+) -> bool {
+    let Some(oldest) = accepted.iter().rev().find(|l| !l.items.is_empty()) else {
+        return false;
+    };
+    let Some(prev_last) = line_items.last() else {
+        return false;
+    };
+    if oldest.codex_record == Some(true)
+        && codex_record == Some(false)
+        && let Some(first) = oldest.items.first()
+        && matches!(
+            first.kind,
+            ChatItemKind::User | ChatItemKind::Assistant | ChatItemKind::Reasoning
+        )
+        && prev_last.kind == first.kind
+        && prev_last.text == first.text
+    {
+        let merged_count = count.saturating_sub(1).saturating_add(line_items.len());
+        let first_bytes = estimated_chat_item_wire_bytes(first);
+        let merged_bytes = page_bytes
+            .saturating_sub(first_bytes)
+            .saturating_add(line_bytes);
+        return merged_count <= MAX_CHAT_ITEMS
+            && (count <= 1 || merged_bytes <= MAX_CHAT_RESPONSE_BYTES);
+    }
+    if let [only] = oldest.items.as_slice()
+        && only.kind == ChatItemKind::User
+        && only.text.is_empty()
+        && prev_last.kind == ChatItemKind::User
+    {
+        let merged_count = count.saturating_sub(1).saturating_add(line_items.len());
+        let only_bytes = estimated_chat_item_wire_bytes(only);
+        let merged_bytes = page_bytes
+            .saturating_sub(only_bytes)
+            .saturating_add(line_bytes)
+            .saturating_add(only.file_path.len())
+            .saturating_add(1);
+        return merged_count <= MAX_CHAT_ITEMS
+            && (count <= 1 || merged_bytes <= MAX_CHAT_RESPONSE_BYTES);
+    }
+    false
+}
+
 /// A bounded tail window for mobile's first paint, or the page before its oldest row.
 /// The resolved snapshot supplies the path; the client only supplies a byte boundary.
 pub(crate) fn latest_page(
@@ -417,6 +485,15 @@ pub(crate) fn latest_page(
 ) -> std::io::Result<(ChatPollSnapshot, u64)> {
     if !snapshot.bound {
         return Ok((snapshot, 0));
+    }
+    if crate::bots::chat_log::is_bot_chat_log_session_id(&snapshot.session_id) {
+        let path = Path::new(&snapshot.transcript_path);
+        return crate::bots::chat_log::latest_bot_chat_log_page(
+            &snapshot.agent,
+            &snapshot.session_id,
+            path,
+            before,
+        );
     }
     let agent = VaultAgent::parse(&snapshot.agent)
         .ok_or_else(|| std::io::Error::other("unknown chat transcript agent"))?;
@@ -505,9 +582,13 @@ pub(crate) fn latest_page(
         let page = poll_transcript_file_until(agent, &snapshot.session_id, path, start, Some(end));
         return Ok((page, start));
     }
+    let max_boundary_lookback = 16usize;
     let mut count = 0usize;
     let mut page_bytes = 0usize;
     let mut accepted: Vec<AcceptedTailLine> = Vec::new();
+    let mut closing = false;
+    let mut zero_lookback = 0usize;
+    let mut pending_zero: Vec<AcceptedTailLine> = Vec::new();
     for line in bytes
         .get(leading..complete)
         .unwrap_or_default()
@@ -533,14 +614,66 @@ pub(crate) fn latest_page(
             parse_line_into_items(agent, &value, &mut line_items);
         }
         let line_bytes: usize = line_items.iter().map(estimated_chat_item_wire_bytes).sum();
+        let line_len = u64::try_from(line.len()).unwrap_or(0);
+        if closing {
+            if line_items.is_empty() {
+                if zero_lookback >= max_boundary_lookback {
+                    break;
+                }
+                zero_lookback += 1;
+                pending_zero.push(AcceptedTailLine {
+                    bytes: line_len,
+                    codex_record,
+                    agy_media,
+                    items: line_items,
+                });
+                continue;
+            }
+            if line_is_boundary_partner(
+                &accepted,
+                codex_record,
+                &line_items,
+                count,
+                page_bytes,
+                line_bytes,
+            ) {
+                for zero_line in pending_zero.drain(..) {
+                    start = start.saturating_sub(zero_line.bytes);
+                    accepted.push(zero_line);
+                }
+                start = start.saturating_sub(line_len);
+                accepted.push(AcceptedTailLine {
+                    bytes: line_len,
+                    codex_record,
+                    agy_media,
+                    items: line_items,
+                });
+            }
+            break;
+        }
         if count > 0
             && !line_items.is_empty()
             && (count.saturating_add(line_items.len()) > MAX_CHAT_ITEMS
                 || page_bytes.saturating_add(line_bytes) > MAX_CHAT_RESPONSE_BYTES)
         {
+            if line_is_boundary_partner(
+                &accepted,
+                codex_record,
+                &line_items,
+                count,
+                page_bytes,
+                line_bytes,
+            ) {
+                start = start.saturating_sub(line_len);
+                accepted.push(AcceptedTailLine {
+                    bytes: line_len,
+                    codex_record,
+                    agy_media,
+                    items: line_items,
+                });
+            }
             break;
         }
-        let line_len = u64::try_from(line.len()).unwrap_or(0);
         count = count.saturating_add(line_items.len());
         page_bytes = page_bytes.saturating_add(line_bytes);
         start = start.saturating_sub(line_len);
@@ -551,7 +684,11 @@ pub(crate) fn latest_page(
             items: line_items,
         });
         if count >= MAX_CHAT_ITEMS || page_bytes >= MAX_CHAT_RESPONSE_BYTES {
-            break;
+            if oldest_needs_boundary_partner(&accepted) {
+                closing = true;
+            } else {
+                break;
+            }
         }
     }
     accepted.reverse();
@@ -566,9 +703,6 @@ pub(crate) fn latest_page(
         items: mut line_items,
     } in accepted
     {
-        if !agy_media.is_empty() {
-            apply_agy_media_fallback(&mut items, &agy_media);
-        }
         // Claude names a prompt's pasted images in the next record: fold them into that prompt.
         if let [only] = line_items.as_slice()
             && only.kind == ChatItemKind::User
@@ -596,7 +730,7 @@ pub(crate) fn latest_page(
             add_image_paths(previous, &paths);
             line_items.remove(0);
             previous_codex_record = None;
-        } else {
+        } else if !line_items.is_empty() {
             previous_codex_record = codex_record;
         }
         let mut line_bytes: usize = line_items.iter().map(estimated_chat_item_wire_bytes).sum();
@@ -613,6 +747,9 @@ pub(crate) fn latest_page(
         consumed = consumed.saturating_add(n_u64);
         out_bytes = out_bytes.saturating_add(line_bytes);
         items.extend(line_items);
+        if !agy_media.is_empty() {
+            apply_agy_media_fallback(&mut items, &agy_media);
+        }
         if items.len() > MAX_CHAT_ITEMS || out_bytes >= MAX_CHAT_RESPONSE_BYTES {
             break;
         }
@@ -773,12 +910,11 @@ fn poll_transcript_file_until(
         };
         let mut line_items = Vec::new();
         parse_line_into_items(agent, &val, &mut line_items);
-        if agent == VaultAgent::Agy {
-            let agy_media = agy_media_image_paths(&val);
-            if !agy_media.is_empty() {
-                apply_agy_media_fallback(&mut items, &agy_media);
-            }
-        }
+        let agy_media = if agent == VaultAgent::Agy {
+            agy_media_image_paths(&val)
+        } else {
+            Vec::new()
+        };
         // Claude names a prompt's pasted images in the next record: fold them into that prompt.
         if let [only] = line_items.as_slice()
             && only.kind == ChatItemKind::User
@@ -808,7 +944,7 @@ fn poll_transcript_file_until(
             add_image_paths(previous, &paths);
             line_items.remove(0);
             previous_codex_record = None;
-        } else {
+        } else if !line_items.is_empty() {
             previous_codex_record = codex_record;
         }
         let mut line_bytes: usize = line_items.iter().map(estimated_chat_item_wire_bytes).sum();
@@ -825,6 +961,9 @@ fn poll_transcript_file_until(
         consumed = consumed.saturating_add(n_u64);
         page_bytes = page_bytes.saturating_add(line_bytes);
         items.extend(line_items);
+        if !agy_media.is_empty() {
+            apply_agy_media_fallback(&mut items, &agy_media);
+        }
         if items.len() > MAX_CHAT_ITEMS || page_bytes >= MAX_CHAT_RESPONSE_BYTES {
             break;
         }
@@ -898,9 +1037,26 @@ fn poll_opencode_session(
         page.items.clear();
         return page;
     }
+    if let Some(lim) = limit
+        && lim >= OPENCODE_END
+        && lim != end_cursor
+    {
+        page.items.clear();
+        page.next_offset = 0;
+        page.reset = true;
+        page.bound = false;
+        return page;
+    }
     let stale = offset >= OPENCODE_END;
     let requested = usize::try_from(offset).unwrap_or(usize::MAX);
     let reset = stale || requested > total;
+    if reset && limit.is_some() {
+        page.items.clear();
+        page.next_offset = 0;
+        page.reset = true;
+        page.bound = false;
+        return page;
+    }
     let start = if reset { 0 } else { requested };
     let slice_limit = limit
         .filter(|n| *n < OPENCODE_END)
@@ -1082,6 +1238,7 @@ fn poll_opencode_database(
         page.reset = offset > 0;
         return page;
     };
+    let total = session.message_count;
     let mut consumed = start;
     let end = limit
         .filter(|n| *n < DB_PARTIAL)
@@ -1141,16 +1298,9 @@ fn latest_opencode_database(
     before: Option<u64>,
 ) -> std::io::Result<(ChatPollSnapshot, u64)> {
     let path = Path::new(&snapshot.transcript_path);
-    let meta = super::opencode_sqlite::read_page(path, &snapshot.session_id, 0)
-        .map_err(std::io::Error::other)?;
-    if meta.truncated || meta.skipped {
-        return Err(std::io::Error::other("incomplete OpenCode database page"));
-    }
-    let total = meta
-        .sessions
-        .first()
-        .ok_or_else(|| std::io::Error::other("missing OpenCode session"))?
-        .message_count;
+    let total = super::opencode_sqlite::message_count(path, &snapshot.session_id)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::other("missing OpenCode session"))?;
     let proof = before
         .filter(|end| *end >= DB_PARTIAL)
         .map(|end| {
@@ -1398,6 +1548,7 @@ fn resolve_transcript_uncached(
 ) -> Option<(PathBuf, String)> {
     let mut sid = stored.session_id.as_deref().unwrap_or("").trim().to_owned();
     let mut agy_bound_root: Option<PathBuf> = None;
+    let mut opencode_bound_db: Option<PathBuf> = None;
     if let Some(tp) = stored.transcript_path.as_deref()
         && crate::agent::control::valid_transcript_path(tp)
     {
@@ -1422,25 +1573,41 @@ fn resolve_transcript_uncached(
             };
             return Some((full, inferred_sid));
         } else if p.is_file() {
-            let inferred_sid = if sid.is_empty() {
-                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                if agent == VaultAgent::Pi {
-                    stem.rsplit_once('_')
-                        .map_or(stem, |(_, suffix)| suffix)
-                        .to_owned()
-                } else {
-                    stem.to_owned()
-                }
+            if agent == VaultAgent::OpenCode
+                && p.extension().is_some_and(|e| e == "db")
+                && sid.is_empty()
+            {
+                opencode_bound_db = Some(p.to_path_buf());
             } else {
-                sid
-            };
-            return Some((p.to_path_buf(), inferred_sid));
+                let inferred_sid = if sid.is_empty() {
+                    if agent == VaultAgent::Agy
+                        && let Some((_, conv_id)) = super::vault::agy_root_and_id_from_path(p)
+                    {
+                        conv_id
+                    } else {
+                        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        if agent == VaultAgent::Pi {
+                            stem.rsplit_once('_')
+                                .map_or(stem, |(_, suffix)| suffix)
+                                .to_owned()
+                        } else {
+                            stem.to_owned()
+                        }
+                    }
+                } else {
+                    sid
+                };
+                return Some((p.to_path_buf(), inferred_sid));
+            }
         }
     }
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Some(root) = agy_bound_root {
         search_dirs.push(root);
+    }
+    if let Some(db_path) = opencode_bound_db {
+        search_dirs.push(db_path);
     }
     if let Some(acc) = &stored.account
         && !acc.dir.is_empty()
@@ -2490,11 +2657,21 @@ fn peek_jsonl_id_and_cwd(path: &Path) -> Option<(String, String)> {
         if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             return None;
         }
+        let is_session_header = matches!(
+            v.get("type").and_then(Value::as_str),
+            Some("session" | "session_meta")
+        );
         if let Some(s) = v
             .get("sessionId")
             .or_else(|| v.get("conversationId"))
-            .or_else(|| v.get("id"))
-            .or_else(|| v.get("payload").and_then(|p| p.get("id")))
+            .or_else(|| {
+                if is_session_header || sid.is_empty() {
+                    v.get("id")
+                        .or_else(|| v.get("payload").and_then(|p| p.get("id")))
+                } else {
+                    None
+                }
+            })
             .and_then(Value::as_str)
             && !s.trim().is_empty()
         {
@@ -2565,7 +2742,9 @@ fn parse_line_into_items(agent: VaultAgent, v: &Value, out: &mut Vec<ChatItem>) 
     let at = record_time(v);
     if !at.is_empty() {
         for item in out.iter_mut().skip(start) {
-            item.at.clone_from(&at);
+            if item.at.is_empty() {
+                item.at.clone_from(&at);
+            }
         }
     }
 }
@@ -2723,11 +2902,7 @@ fn parse_codex_line(v: &Value, out: &mut Vec<ChatItem>) {
                     .or_else(|| payload.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let output = payload
-                    .get("output")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                let output = payload.get("output").map(value_summary).unwrap_or_default();
                 let is_error = output.starts_with("Process exited with code ")
                     && !output.starts_with("Process exited with code 0");
                 push_item(
@@ -2735,7 +2910,7 @@ fn parse_codex_line(v: &Value, out: &mut Vec<ChatItem>) {
                     ChatItem {
                         kind: ChatItemKind::ToolResult,
                         tool_id: bounded(call_id, MAX_TEXT),
-                        text: bounded(output, MAX_CHAT_TEXT),
+                        text: bounded(&output, MAX_CHAT_TEXT),
                         is_error,
                         ..ChatItem::default()
                     },
@@ -2887,9 +3062,14 @@ fn parse_agy_line(v: &Value, out: &mut Vec<ChatItem>) {
             .or_else(|| v.get("error"))
             .map(value_summary)
             .unwrap_or_default();
+        let has_error_value = v.get("error").is_some_and(|err| match err {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        });
         let is_error = v.get("is_error").and_then(Value::as_bool) == Some(true)
             || v.get("status").and_then(Value::as_str) == Some("ERROR")
-            || v.get("error").is_some();
+            || has_error_value;
         push_item(
             out,
             ChatItem {
@@ -2958,6 +3138,26 @@ fn parse_opencode_value(
 }
 
 fn parse_opencode_message_record(
+    v: &Value,
+    storage_root: Option<&Path>,
+    out: &mut Vec<ChatItem>,
+    remaining: &mut u64,
+    fingerprint: Option<&mut std::collections::hash_map::DefaultHasher>,
+) {
+    let start = out.len();
+    parse_opencode_message_record_inner(v, storage_root, out, remaining, fingerprint);
+    let at = record_time(v);
+    for item in out.iter_mut().skip(start) {
+        if item.kind == ChatItemKind::User {
+            take_leading_image_paths(item);
+        }
+        if item.at.is_empty() && !at.is_empty() {
+            item.at.clone_from(&at);
+        }
+    }
+}
+
+fn parse_opencode_message_record_inner(
     v: &Value,
     storage_root: Option<&Path>,
     out: &mut Vec<ChatItem>,
@@ -3913,25 +4113,46 @@ fn extract_tool_summary(tool_name: &str, input: &Value, file_path: &str) -> Stri
     value_summary(input)
 }
 
+fn is_image_content_block(val: &Value) -> bool {
+    val.get("type").and_then(Value::as_str).is_some_and(|t| {
+        t.eq_ignore_ascii_case("image")
+            || t.eq_ignore_ascii_case("input_image")
+            || t.eq_ignore_ascii_case("image_url")
+    })
+}
+
 fn value_summary(val: &Value) -> String {
     match val {
         Value::Null => String::new(),
         Value::String(s) => s.trim().to_owned(),
         Value::Array(arr) => {
             let mut parts = Vec::new();
+            let mut saw_image = false;
             for item in arr {
                 if let Some(s) = item.as_str() {
-                    parts.push(s.trim().to_owned());
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                } else if is_image_content_block(item) {
+                    saw_image = true;
                 } else if let Some(t) = item
                     .get("text")
                     .or_else(|| item.get("content"))
                     .and_then(Value::as_str)
                 {
-                    parts.push(t.trim().to_owned());
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
                 }
             }
             if parts.is_empty() {
-                val.to_string()
+                if saw_image {
+                    "[image]".to_owned()
+                } else {
+                    val.to_string()
+                }
             } else {
                 parts.join("\n")
             }
@@ -3975,6 +4196,27 @@ struct InlineImageFilter {
     overflow: bool,
 }
 
+fn trim_trailing_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(0, |i| i + 1);
+    bytes.get(..end).unwrap_or(&[])
+}
+
+fn ends_with_inline_image_key_open(out: &[u8]) -> bool {
+    let Some(before_quote) = out.strip_suffix(b"\"") else {
+        return false;
+    };
+    let trimmed_after_colon = trim_trailing_ascii_whitespace(before_quote);
+    let Some(before_colon) = trimmed_after_colon.strip_suffix(b":") else {
+        return false;
+    };
+    let trimmed_before_colon = trim_trailing_ascii_whitespace(before_colon);
+    trimmed_before_colon.ends_with(br#""data""#)
+        || trimmed_before_colon.ends_with(br#""image_url""#)
+}
+
 impl InlineImageFilter {
     fn feed(&mut self, chunk: &[u8], out: &mut Vec<u8>, cap: usize) {
         for &b in chunk {
@@ -4000,7 +4242,7 @@ impl InlineImageFilter {
                 return;
             }
             out.push(b);
-            if out.ends_with(br#""data":""#) || out.ends_with(br#""image_url":""#) {
+            if b == b'"' && ends_with_inline_image_key_open(out) {
                 self.skipping = true;
             }
         }
@@ -4044,9 +4286,57 @@ fn user_image_paths(text: &str) -> Vec<String> {
     paths
 }
 
-/// Krill sends attachments as shell-quoted paths ahead of the prompt. When the agent keeps them
-/// as text, they become the prompt's images instead of raw temp paths in the bubble.
-fn take_leading_image_paths(item: &mut ChatItem) {
+fn parse_double_quoted_token(s: &str) -> Option<(String, &str)> {
+    let inner = s.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let (_, next_ch) = chars.next()?;
+                if matches!(next_ch, '"' | '\\') {
+                    out.push(next_ch);
+                } else {
+                    out.push('\\');
+                    out.push(next_ch);
+                }
+            }
+            '"' => {
+                let after = inner.get(idx.saturating_add(1)..).unwrap_or("");
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    return Some((out, after));
+                }
+                return None;
+            }
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+fn parse_single_quoted_token(s: &str) -> Option<(String, &str)> {
+    let mut rem = s.strip_prefix('\'')?;
+    let mut out = String::new();
+    loop {
+        let q = rem.find('\'')?;
+        out.push_str(rem.get(..q).unwrap_or(""));
+        rem = rem.get(q.saturating_add(1)..).unwrap_or("");
+        if let Some(next) = rem.strip_prefix("\\''") {
+            out.push('\'');
+            rem = next;
+            continue;
+        }
+        if rem.is_empty() || rem.starts_with(char::is_whitespace) {
+            return Some((out, rem));
+        }
+        return None;
+    }
+}
+
+/// Extracts leading absolute image file paths (unquoted, single-quoted with POSIX `'\''`,
+/// double-quoted with `\"` / `\\`, and optional leading `@`) from `text`, returning
+/// `(paths, remaining_text)`.
+pub(crate) fn strip_leading_image_paths(text: &str) -> (Vec<String>, String) {
     const IMAGE_EXTENSIONS: [&str; 9] = [
         "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic",
     ];
@@ -4059,30 +4349,81 @@ fn take_leading_image_paths(item: &mut ChatItem) {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
     };
-    let mut rest = item.text.as_str();
+    let mut rest = text;
     let mut paths = Vec::new();
     loop {
         let s = rest.trim_start();
-        let (token, after) = if let Some(quoted) = s.strip_prefix('\'') {
-            let Some(split) = quoted.split_once('\'') else {
+        let candidate = s.strip_prefix('@').unwrap_or(s);
+        let (token, after) = if candidate.starts_with('\'') {
+            let Some(parsed) = parse_single_quoted_token(candidate) else {
                 break;
             };
-            split
+            parsed
+        } else if candidate.starts_with('"') {
+            let Some(parsed) = parse_double_quoted_token(candidate) else {
+                break;
+            };
+            parsed
         } else {
-            let end = s.find(char::is_whitespace).unwrap_or(s.len());
-            (s.get(..end).unwrap_or(""), s.get(end..).unwrap_or(""))
+            let end = candidate
+                .find(char::is_whitespace)
+                .unwrap_or(candidate.len());
+            (
+                candidate.get(..end).unwrap_or("").to_owned(),
+                candidate.get(end..).unwrap_or(""),
+            )
         };
-        if !is_image_file(token) {
+        if !is_image_file(&token) {
             break;
         }
-        paths.push(token.to_owned());
+        paths.push(token);
         rest = after;
     }
     if paths.is_empty() {
+        return (Vec::new(), text.to_owned());
+    }
+    (paths, rest.trim().to_owned())
+}
+
+/// Krill sends attachments as shell-quoted paths ahead of the prompt. When the agent keeps them
+/// as text, they become the prompt's images instead of raw temp paths in the bubble.
+pub(crate) fn take_leading_image_paths(item: &mut ChatItem) {
+    let (paths, remaining) = strip_leading_image_paths(&item.text);
+    if paths.is_empty() {
         return;
     }
-    item.text = rest.trim().to_owned();
+    item.text = remaining;
     add_image_paths(item, &paths);
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'%')
+            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        if let Some(&b) = bytes.get(i) {
+            out.push(b);
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Extracts local image paths from Antigravity `GENERIC` `media: [{"uri": "file://..."}]` records.
@@ -4095,18 +4436,26 @@ fn agy_media_image_paths(v: &Value) -> Vec<String> {
         let Some(uri) = entry.get("uri").and_then(Value::as_str) else {
             continue;
         };
-        let Some(raw_path) = uri.trim().strip_prefix("file://") else {
+        let Some(raw_uri_path) = uri.trim().strip_prefix("file://") else {
             continue;
         };
+        let stripped_host = raw_uri_path
+            .strip_prefix("localhost/")
+            .map_or(raw_uri_path, |_| {
+                raw_uri_path
+                    .get("localhost".len()..)
+                    .unwrap_or(raw_uri_path)
+            });
+        let decoded = percent_decode_uri_path(stripped_host);
         let path_str = if cfg!(windows)
-            && raw_path.starts_with('/')
+            && decoded.starts_with('/')
             && matches!(
-                raw_path.as_bytes().get(1..3),
+                decoded.as_bytes().get(1..3),
                 Some(&[drive, b':']) if drive.is_ascii_alphabetic()
             ) {
-            raw_path.strip_prefix('/').unwrap_or(raw_path)
+            decoded.strip_prefix('/').unwrap_or(&decoded)
         } else {
-            raw_path
+            decoded.as_str()
         };
         if !path_str.is_empty() && Path::new(path_str).is_absolute() {
             out.push(path_str.to_owned());
@@ -6540,6 +6889,431 @@ mod performance_tests {
         assert_eq!(latest.items.len(), 11);
         let replayed = replay_page(by_cwd, 0, latest.next_offset).unwrap();
         assert_eq!(replayed.items.len(), 11);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn daemon14_codex_dedup_survives_zero_item_records_and_latest_page_boundary_partners() {
+        let dir =
+            std::env::temp_dir().join(format!("daemon14-codex-claude-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Intervening zero-item records (turn_context, token_count, task_started) must not break Codex dedup.
+        let codex_path = dir.join("codex-intervening.jsonl");
+        let mut codex_lines = vec![
+            // Prefix turns before the boundary pair so the boundary pair sits right at MAX_CHAT_ITEMS.
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"older turn"}]}}"#
+                .to_owned(),
+            // Boundary pair: response_item + zero-item records + event_msg.
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<image name=[Image #1] path=\"/tmp/boundary.png\">"},{"type":"input_text","text":"</image>"},{"type":"input_text","text":"boundary prompt"}]}}"#
+                .to_owned(),
+            r#"{"type":"turn_context","payload":{"cwd":"/repo"}}"#.to_owned(),
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total":10}}}"#
+                .to_owned(),
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#.to_owned(),
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"boundary prompt"}}"#
+                .to_owned(),
+        ];
+        // Add MAX_CHAT_ITEMS - 1 distinct tail turns so `event_msg` lands right on the reverse-scan cap!
+        for i in 0..(MAX_CHAT_ITEMS - 1) {
+            codex_lines.push(format!(
+                r#"{{"type":"event_msg","payload":{{"type":"agent_message","message":"tail-{i:03}"}}}}"#
+            ));
+        }
+        fs::write(&codex_path, format!("{}\n", codex_lines.join("\n"))).unwrap();
+
+        // Forward poll deduplicates the pair despite intervening zero-item records.
+        let mut all_forward = Vec::new();
+        let mut offset = 0;
+        loop {
+            let snap = poll_transcript_file(VaultAgent::Codex, "codex-d14", &codex_path, offset);
+            if snap.items.is_empty() {
+                break;
+            }
+            all_forward.extend(snap.items);
+            offset = snap.next_offset;
+        }
+        assert_eq!(
+            all_forward
+                .iter()
+                .filter(|i| i.text == "boundary prompt")
+                .count(),
+            1,
+            "intervening zero-item records must not cause duplicate Codex message"
+        );
+        let boundary_item = all_forward
+            .iter()
+            .find(|i| i.text == "boundary prompt")
+            .unwrap();
+        assert_eq!(boundary_item.file_path, "/tmp/boundary.png");
+
+        // Reverse scan `latest_page` must pull in the preceding `response_item` + intervening zero-item
+        // records so `boundary prompt` is deduplicated and keeps its image path without duplicating across pages.
+        let seed = ChatPollSnapshot {
+            agent: "codex".into(),
+            session_id: "codex-d14".into(),
+            transcript_path: codex_path.to_string_lossy().into_owned(),
+            bound: true,
+            ..ChatPollSnapshot::default()
+        };
+        let (tail, start) = latest_page(seed.clone(), None).unwrap();
+        assert_eq!(tail.items.len(), MAX_CHAT_ITEMS);
+        assert_eq!(tail.items.first().unwrap().text, "boundary prompt");
+        assert_eq!(tail.items.first().unwrap().file_path, "/tmp/boundary.png");
+        assert_eq!(
+            tail.items.last().unwrap().text,
+            format!("tail-{:03}", MAX_CHAT_ITEMS - 2)
+        );
+        let (earlier, earlier_start) = latest_page(seed, Some(start)).unwrap();
+        assert_eq!(earlier_start, 0);
+        assert_eq!(earlier.items.len(), 1);
+        assert_eq!(earlier.items[0].text, "older turn");
+
+        // 2. Claude empty-text User image meta record right at MAX_CHAT_ITEMS pulls in its preceding User prompt.
+        let claude_path = dir.join("claude-boundary.jsonl");
+        let mut claude_lines = Vec::new();
+        claude_lines.push(
+            r#"{"type":"assistant","message":{"role":"assistant","content":"before-image-turn"}}"#
+                .to_owned(),
+        );
+        claude_lines.push(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"look at screenshot"}]}}"#
+                .to_owned(),
+        );
+        claude_lines.push(
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":[{"type":"text","text":"[Image: source: /tmp/claude-shot.png]"}]}}"#
+                .to_owned(),
+        );
+        for i in 0..(MAX_CHAT_ITEMS - 1) {
+            claude_lines.push(format!(
+                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"reply-{i:03}"}}]}}}}"#
+            ));
+        }
+        fs::write(&claude_path, format!("{}\n", claude_lines.join("\n"))).unwrap();
+
+        let claude_seed = ChatPollSnapshot {
+            agent: "claude".into(),
+            session_id: "claude-d14".into(),
+            transcript_path: claude_path.to_string_lossy().into_owned(),
+            bound: true,
+            ..ChatPollSnapshot::default()
+        };
+        let (claude_tail, claude_start) = latest_page(claude_seed.clone(), None).unwrap();
+        assert_eq!(claude_tail.items.len(), MAX_CHAT_ITEMS);
+        assert_eq!(claude_tail.items[0].kind, ChatItemKind::User);
+        assert_eq!(claude_tail.items[0].text, "look at screenshot");
+        assert_eq!(claude_tail.items[0].file_path, "/tmp/claude-shot.png");
+        let (claude_prev, prev_start) = latest_page(claude_seed, Some(claude_start)).unwrap();
+        assert_eq!(prev_start, 0);
+        assert_eq!(claude_prev.items.len(), 1);
+        assert_eq!(claude_prev.items[0].text, "before-image-turn");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn daemon15_resolve_transcript_infers_agy_conv_id_and_falls_through_opencode_db() {
+        let dir = std::env::temp_dir().join(format!("daemon15-resolve-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+
+        // 1. Agy transcript_full.jsonl without stored session_id must resolve conversation UUID, not "transcript_full".
+        let agy_root = dir.join("agy");
+        let agy_conv = "conv-uuid-1501";
+        let agy_logs = agy_root
+            .join("brain")
+            .join(agy_conv)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&agy_logs).unwrap();
+        let agy_full = agy_logs.join("transcript_full.jsonl");
+        fs::write(
+            &agy_full,
+            r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hello agy"}"#,
+        )
+        .unwrap();
+
+        let stored_agy = StoredLaunch {
+            profile: "agy".into(),
+            permission: krill_proto::agent::Permission::Manual,
+            session_id: None,
+            transcript_path: Some(agy_full.to_string_lossy().into_owned()),
+            cwd: b"/ws/agy".to_vec(),
+            hibernation_blocked: false,
+            account: None,
+            bot_instructions: None,
+            launched_at: None,
+        };
+        let roots = VaultRoots {
+            agy: vec![agy_root],
+            ..VaultRoots::default()
+        };
+        let agy_snap = poll_session_in(&roots, Some(&stored_agy), b"", 0);
+        assert!(agy_snap.bound);
+        assert_eq!(agy_snap.session_id, agy_conv);
+
+        // 2. OpenCode opencode.db with empty session_id must NOT infer "opencode"; falls through to CWD lookup.
+        let oc_root = dir.join("opencode");
+        fs::create_dir_all(&oc_root).unwrap();
+        let oc_db = oc_root.join("opencode.db");
+        let oc_cwd = dir.join("ws-opencode").to_string_lossy().into_owned();
+        let db = rusqlite::Connection::open(&oc_db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER);
+             CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,data TEXT,time_created INTEGER);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session VALUES('ses_real_oc_15',?1,'Real OC',1000,2000)",
+            [&oc_cwd],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message VALUES('m1','ses_real_oc_15','{\"role\":\"user\",\"content\":\"hi oc\"}',1500)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let stored_oc = StoredLaunch {
+            profile: "opencode".into(),
+            permission: krill_proto::agent::Permission::Manual,
+            session_id: None,
+            transcript_path: Some(oc_db.to_string_lossy().into_owned()),
+            cwd: oc_cwd.as_bytes().to_vec(),
+            hibernation_blocked: false,
+            account: None,
+            bot_instructions: None,
+            launched_at: None,
+        };
+        let oc_snap = poll_session_in(&VaultRoots::default(), Some(&stored_oc), b"", 0);
+        assert!(oc_snap.bound);
+        assert_eq!(oc_snap.session_id, "ses_real_oc_15");
+        assert_eq!(oc_snap.items.len(), 1);
+        assert_eq!(oc_snap.items[0].text, "hi oc");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn daemon16_strip_leading_image_paths_supports_quotes_escapes_and_at_prefix() {
+        // Double-quoted with \" and \\ unescaping
+        let (paths, rest) = strip_leading_image_paths(r#""/tmp/My \"Shot\"\\1.png" explain this"#);
+        assert_eq!(paths, vec![r#"/tmp/My "Shot"\1.png"#]);
+        assert_eq!(rest, "explain this");
+
+        // Single-quoted with POSIX '\'' unescaping
+        let (paths, rest) =
+            strip_leading_image_paths(r"'/Users/me/O'\''Brien Shot.JPG' check the header");
+        assert_eq!(paths, vec!["/Users/me/O'Brien Shot.JPG"]);
+        assert_eq!(rest, "check the header");
+
+        // Optional leading @ with unquoted, single-quoted, and double-quoted paths
+        let (paths, rest) = strip_leading_image_paths(
+            r#"@/path/IMG.PNG @'/path/My Shot.png' @"/path/Other Shot.webp" compare these"#,
+        );
+        assert_eq!(
+            paths,
+            vec![
+                "/path/IMG.PNG",
+                "/path/My Shot.png",
+                "/path/Other Shot.webp"
+            ]
+        );
+        assert_eq!(rest, "compare these");
+
+        // Non-image @ mention stays untouched
+        let (paths, rest) = strip_leading_image_paths("@alice please review");
+        assert!(paths.is_empty());
+        assert_eq!(rest, "@alice please review");
+
+        // Image-only text leaves empty remaining string
+        let (paths, rest) = strip_leading_image_paths("@/Users/macmini/Downloads/IMG_6269.PNG");
+        assert_eq!(paths, vec!["/Users/macmini/Downloads/IMG_6269.PNG"]);
+        assert!(rest.is_empty());
+
+        // take_leading_image_paths updates ChatItem cleanly
+        let mut item = ChatItem {
+            kind: ChatItemKind::User,
+            text: r#"@"/tmp/shot 1.heic" what is wrong?"#.into(),
+            ..ChatItem::default()
+        };
+        take_leading_image_paths(&mut item);
+        assert_eq!(item.text, "what is wrong?");
+        assert_eq!(item.file_path, "/tmp/shot 1.heic");
+    }
+
+    #[test]
+    fn daemon18_and_daemon23_opencode_json_timestamps_images_and_stale_replay_rejection() {
+        let dir = std::env::temp_dir().join(format!("daemon18-23-oc-json-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        let storage = dir.join("storage");
+        let sess_dir = storage.join("session/proj");
+        let msg_dir = storage.join("message/ses-json-18");
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::create_dir_all(&msg_dir).unwrap();
+
+        let sess_path = sess_dir.join("ses-json-18.json");
+        fs::write(
+            &sess_path,
+            serde_json::json!({
+                "id": "ses-json-18",
+                "directory": "/ws/oc"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            msg_dir.join("001.json"),
+            serde_json::json!({
+                "id": "m1",
+                "role": "user",
+                "time": { "created": 1_700_000_100_000_u64 },
+                "content": "@/tmp/chart.png summarize this"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let snap1 = poll_transcript_file(VaultAgent::OpenCode, "ses-json-18", &sess_path, 0);
+        assert!(snap1.bound && !snap1.reset);
+        assert_eq!(snap1.items.len(), 1);
+        assert_eq!(snap1.items[0].at, "1700000100000");
+        assert_eq!(snap1.items[0].text, "summarize this");
+        assert_eq!(snap1.items[0].file_path, "/tmp/chart.png");
+        assert!(snap1.next_offset >= OPENCODE_END);
+
+        // Append a second message so the session's end_cursor hash changes.
+        fs::write(
+            msg_dir.join("002.json"),
+            serde_json::json!({
+                "id": "m2",
+                "role": "assistant",
+                "time": { "created": 1_700_000_200_000_u64 },
+                "content": "newly appended reply"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Replaying with the stale OPENCODE_END token must return reset = true instead of leaking m2.
+        let stale_replay = replay_page(snap1.clone(), 0, snap1.next_offset).unwrap();
+        assert!(stale_replay.reset);
+        assert!(!stale_replay.bound);
+        assert!(stale_replay.items.is_empty());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn daemon22_agy_media_error_codex_multimodal_value_summary_filter_and_peek_id() {
+        let dir = std::env::temp_dir().join(format!("daemon22-parsers-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        let media_dir = dir.join("My Media");
+        fs::create_dir_all(&media_dir).unwrap();
+        let korean_img = media_dir.join("스크린샷 1.png");
+        fs::write(&korean_img, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        // 1. agy_media_image_paths decodes %20 and UTF-8 Korean percent-encoding, and
+        //    apply_agy_media_fallback applies even when `media` is on the same USER_INPUT record.
+        let encoded_uri = format!(
+            "file://{}/My%20Media/%EC%8A%A4%ED%81%AC%EB%A6%B0%EC%83%B7%201.png",
+            dir.to_string_lossy()
+        );
+        let agy_same_record = dir.join("agy-same-record.jsonl");
+        let rec = serde_json::json!({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "/nonexistent/krill-paste/gone.png check this",
+            "media": [{ "uri": encoded_uri }]
+        });
+        fs::write(&agy_same_record, format!("{rec}\n")).unwrap();
+        let polled = poll_transcript_file(VaultAgent::Agy, "agy-d22", &agy_same_record, 0);
+        assert_eq!(polled.items.len(), 1);
+        assert_eq!(polled.items[0].file_path, korean_img.to_string_lossy());
+        let (latest, _) = latest_page(polled, None).unwrap();
+        assert_eq!(latest.items[0].file_path, korean_img.to_string_lossy());
+
+        // 2. parse_agy_line does not treat "error": null / "" / false as is_error: true.
+        for non_err in [
+            serde_json::json!({"type":"TOOL_RESULT","output":"ok","error":null}),
+            serde_json::json!({"type":"TOOL_RESULT","output":"ok","error":""}),
+            serde_json::json!({"type":"TOOL_RESULT","output":"ok","error":false}),
+        ] {
+            let mut out = Vec::new();
+            parse_agy_line(&non_err, &mut out);
+            assert_eq!(out.len(), 1);
+            assert!(!out[0].is_error, "unexpected error flag for {non_err}");
+        }
+        let mut err_out = Vec::new();
+        parse_agy_line(
+            &serde_json::json!({"type":"TOOL_RESULT","error":"boom"}),
+            &mut err_out,
+        );
+        assert_eq!(err_out.len(), 1);
+        assert!(err_out[0].is_error);
+
+        // 3. parse_codex_line uses value_summary for multimodal non-string output, and
+        //    value_summary returns "[image]" for image-only arrays without dumping base64.
+        let mut codex_out = Vec::new();
+        parse_codex_line(
+            &serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [
+                        {"type": "input_image", "image_url": "data:image/png;base64,SECRET_BASE64"}
+                    ]
+                }
+            }),
+            &mut codex_out,
+        );
+        assert_eq!(codex_out.len(), 1);
+        assert_eq!(codex_out[0].text, "[image]");
+        assert!(!codex_out[0].text.contains("SECRET_BASE64"));
+
+        let claude_img_only = serde_json::json!([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "RAW_B64"}}
+        ]);
+        assert_eq!(value_summary(&claude_img_only), "[image]");
+
+        // 4. InlineImageFilter strips values when optional ASCII whitespace surrounds `:`.
+        let mut filter = InlineImageFilter::default();
+        let mut reduced = Vec::new();
+        let big = "A".repeat(4096);
+        let spaced = format!(r#"{{"data" : "{big}", "image_url": "{big}", "text": "keep"}}"#);
+        filter.feed(spaced.as_bytes(), &mut reduced, 512);
+        assert!(!filter.overflow);
+        let parsed: Value = serde_json::from_slice(&reduced).unwrap();
+        assert_eq!(parsed.get("data").and_then(Value::as_str), Some(""));
+        assert_eq!(parsed.get("image_url").and_then(Value::as_str), Some(""));
+        assert_eq!(parsed.get("text").and_then(Value::as_str), Some("keep"));
+
+        // 5. peek_jsonl_id_and_cwd ignores generic "id" on non-header lines while honoring session headers.
+        let jsonl = dir.join("real-session-stem.jsonl");
+        let lines = format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "message", "id": "msg-1", "cwd": "/ws/repo"}),
+            serde_json::json!({"type": "message", "id": "msg-2"})
+        );
+        fs::write(&jsonl, lines).unwrap();
+        assert_eq!(
+            peek_jsonl_id_and_cwd(&jsonl),
+            Some(("real-session-stem".to_owned(), "/ws/repo".to_owned()))
+        );
+
+        let header_jsonl = dir.join("2026-12-03_raw.jsonl");
+        let header_lines = format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "session_meta", "payload": {"id": "codex-real-id"}}),
+            serde_json::json!({"type": "response_item", "payload": {"id": "rs-999", "cwd": "/ws/codex"}})
+        );
+        fs::write(&header_jsonl, header_lines).unwrap();
+        assert_eq!(
+            peek_jsonl_id_and_cwd(&header_jsonl),
+            Some(("codex-real-id".to_owned(), "/ws/codex".to_owned()))
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

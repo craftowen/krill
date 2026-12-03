@@ -368,6 +368,10 @@ impl ConnectorManager {
             Some(id) => self.bridge.get_bot_config(id).into_iter().collect(),
             None => self.bridge.list_bots(),
         };
+        let active_bot_ids: Option<BTreeSet<BotId>> = bot_id
+            .is_none()
+            .then(|| bots.iter().map(|b| b.id.clone()).collect());
+        let target_bot_deleted = bot_id.is_some() && bots.is_empty();
 
         let mut desired: BTreeMap<(BotId, ExternalSource), DesiredWorker> = BTreeMap::new();
         let mut missing_secret_statuses: Vec<BotConnectorStatus> = Vec::new();
@@ -585,6 +589,13 @@ impl ConnectorManager {
             if let Some(jh) = handle.handle.take() {
                 jh.join().ok();
             }
+        }
+
+        // Prune stateless senders (e.g. GitHub/Linear) for deleted bots so decrypted tokens never leak.
+        if let Some(ref active_ids) = active_bot_ids {
+            self.router.prune_senders_not_in(active_ids);
+        } else if target_bot_deleted && let Some(deleted_id) = bot_id {
+            self.router.unregister_all_for_bot(deleted_id);
         }
 
         // Remove status rows for disabled/removed connectors in scope.
@@ -967,6 +978,34 @@ impl ConnectorManager {
     ) -> bool {
         self.router
             .report_restart_cut_turn(bot, link, turn_seq, status_message_id)
+    }
+
+    /// Stops all connector workers and unregisters all senders/statuses for a deleted `bot_id`.
+    pub fn unregister_bot(&self, bot_id: &BotId) {
+        let _reload_guard = lock(&self.reload_lock);
+        let to_stop: Vec<WorkerHandle> = {
+            let mut workers = lock(&self.workers);
+            let keys: Vec<(BotId, ExternalSource)> = workers
+                .keys()
+                .filter(|(id, _)| id == bot_id)
+                .cloned()
+                .collect();
+            let mut drained = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(handle) = workers.remove(&key) {
+                    handle.stop.signal();
+                    drained.push(handle);
+                }
+            }
+            drained
+        };
+        for mut handle in to_stop {
+            if let Some(jh) = handle.handle.take() {
+                jh.join().ok();
+            }
+        }
+        self.router.unregister_all_for_bot(bot_id);
+        lock(&self.statuses).retain(|(id, _), _| id != bot_id);
     }
 
     /// Stops all connector workers cleanly and clears runtime state.
@@ -1362,5 +1401,145 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(&*resolved, "xoxb-secret-val");
+    }
+
+    #[test]
+    fn reload_and_unregister_bot_prune_stateless_github_and_linear_senders() {
+        struct TokenBridge {
+            bots: Mutex<Vec<BotConfig>>,
+        }
+        impl ConnectorBridge for TokenBridge {
+            fn dispatch_external_message(
+                &self,
+                _: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                Err(io::Error::other("unused"))
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                key: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                match key {
+                    "github_token" => Ok(Some(Zeroizing::new("ghp_secret".to_owned()))),
+                    "linear_api_key" => Ok(Some(Zeroizing::new("lin_secret".to_owned()))),
+                    _ => Ok(None),
+                }
+            }
+            fn lookup_or_create_link(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+                _: ActsFor,
+            ) -> io::Result<ExternalConversationLink> {
+                Err(io::Error::other("unused"))
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                lock(&self.bots).iter().find(|b| &b.id == bot_id).cloned()
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                lock(&self.bots).clone()
+            }
+        }
+
+        let bot_a_id = BotId::new("bot-del-a").unwrap();
+        let mut bot_a = BotConfig::new(bot_a_id.clone(), "DelA", "claude", 1_000).unwrap();
+        bot_a.connectors.github.enabled = true;
+        bot_a.connectors.linear.enabled = true;
+
+        let bot_b_id = BotId::new("bot-del-b").unwrap();
+        let mut bot_b = BotConfig::new(bot_b_id.clone(), "DelB", "claude", 1_000).unwrap();
+        bot_b.connectors.github.enabled = true;
+        bot_b.connectors.linear.enabled = true;
+
+        let bridge = Arc::new(TokenBridge {
+            bots: Mutex::new(vec![bot_a, bot_b.clone()]),
+        });
+        let mgr = ConnectorManager::new(Arc::clone(&bridge) as Arc<dyn ConnectorBridge>);
+        mgr.reload(None).unwrap();
+        assert!(
+            mgr.router()
+                .sender_for(&bot_a_id, ExternalSource::GitHub)
+                .is_some()
+        );
+        assert!(
+            mgr.router()
+                .sender_for(&bot_a_id, ExternalSource::Linear)
+                .is_some()
+        );
+        assert!(
+            mgr.router()
+                .sender_for(&bot_b_id, ExternalSource::GitHub)
+                .is_some()
+        );
+        assert!(
+            mgr.router()
+                .sender_for(&bot_b_id, ExternalSource::Linear)
+                .is_some()
+        );
+
+        // Delete bot_a from store and run reload(None): bot_a senders must be pruned while bot_b stays.
+        *lock(&bridge.bots) = vec![bot_b];
+        mgr.reload(None).unwrap();
+        assert!(
+            mgr.router()
+                .sender_for(&bot_a_id, ExternalSource::GitHub)
+                .is_none()
+        );
+        assert!(
+            mgr.router()
+                .sender_for(&bot_a_id, ExternalSource::Linear)
+                .is_none()
+        );
+        assert!(
+            mgr.router()
+                .sender_for(&bot_b_id, ExternalSource::GitHub)
+                .is_some()
+        );
+        assert!(
+            mgr.router()
+                .sender_for(&bot_b_id, ExternalSource::Linear)
+                .is_some()
+        );
+
+        // Direct unregister_bot removes bot_b senders and statuses immediately.
+        mgr.unregister_bot(&bot_b_id);
+        assert!(
+            mgr.router()
+                .sender_for(&bot_b_id, ExternalSource::GitHub)
+                .is_none()
+        );
+        assert!(
+            mgr.router()
+                .sender_for(&bot_b_id, ExternalSource::Linear)
+                .is_none()
+        );
+        assert!(mgr.statuses(Some(&bot_b_id)).is_empty());
+
+        mgr.shutdown();
     }
 }

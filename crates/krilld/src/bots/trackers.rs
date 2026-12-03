@@ -5,8 +5,10 @@
 //! `linear`. Uses `krill_proto::os::background_command` (`CREATE_NO_WINDOW` on Windows) for `gh`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,6 +20,7 @@ use krill_proto::bots::{
     BotItemActor, BotItemLink, BotItemStatus, ConnectorHealthState, CreateBotItemParams,
     ExternalSource,
 };
+use krill_proto::os::ffi::OsStrExt as _;
 
 use crate::bots::http_client::{self, HttpRequest, SsrfPolicy};
 use crate::bots::items::BotItemsStore;
@@ -58,6 +61,28 @@ impl Default for TrackerEndpoints {
     }
 }
 
+fn resolve_secret_with_fallback(
+    secrets: &SecretVault,
+    bot_id: &BotId,
+    explicit_ref: Option<&str>,
+    primary_key: &str,
+    secondary_key: &str,
+) -> io::Result<Option<zeroize::Zeroizing<String>>> {
+    if let Some(val) = secrets.resolve_secret(bot_id, explicit_ref, primary_key)? {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(zeroize::Zeroizing::new(trimmed.to_owned())));
+        }
+    }
+    if let Some(val) = secrets.resolve_secret(bot_id, None, secondary_key)? {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(zeroize::Zeroizing::new(trimmed.to_owned())));
+        }
+    }
+    Ok(None)
+}
+
 /// Polls GitHub PRs/issues/notifications for `bot` via REST token or local `gh` CLI.
 /// Returns the number of newly created items.
 pub fn poll_github_bot(
@@ -67,28 +92,24 @@ pub fn poll_github_bot(
     endpoints: &TrackerEndpoints,
     current_ms: u64,
 ) -> Result<usize, BotErrorDetail> {
-    let token = secrets
-        .resolve_secret(
-            &bot.id,
-            bot.connectors.github.token_secret_ref.as_deref(),
-            "github_token",
-        )
-        .map_err(|err| BotErrorDetail {
-            category: BotErrorCategory::NotSetUp,
-            agent_name: None,
-            message: format!("failed reading GitHub token from vault: {}", err.kind()),
-            resets_at_ms: None,
-        })?;
+    let token = resolve_secret_with_fallback(
+        secrets,
+        &bot.id,
+        bot.connectors.github.token_secret_ref.as_deref(),
+        "github_token",
+        "github",
+    )
+    .map_err(|err| BotErrorDetail {
+        category: BotErrorCategory::NotSetUp,
+        agent_name: None,
+        message: format!("failed reading GitHub token from vault: {}", err.kind()),
+        resets_at_ms: None,
+    })?;
 
     let actor = BotItemActor::System {
         reason: "github-poller".to_owned(),
     };
     let mut created = 0usize;
-
-    let token = token.and_then(|t| {
-        let trimmed = t.trim();
-        (!trimmed.is_empty()).then(|| zeroize::Zeroizing::new(trimmed.to_owned()))
-    });
 
     if let Some(token) = token {
         let auth = format!("Bearer {}", *token);
@@ -412,8 +433,43 @@ fn drain_bounded_pipe<R: io::Read + Send + 'static>(
         })
 }
 
+fn resolve_gh_binary_with_path(login_path: &OsStr) -> PathBuf {
+    if let Some(found) = krill_proto::agent::which("gh", login_path) {
+        return found;
+    }
+    if let Some(env_path) = std::env::var_os("PATH")
+        && let Some(found) = krill_proto::agent::which("gh", &env_path)
+    {
+        return found;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(home) = krill_proto::os::home_dir() {
+            let fallback = crate::shell::fallback_agent_path(Some(home.as_os_str().as_bytes()));
+            if let Some(found) = krill_proto::agent::which("gh", OsStr::from_bytes(&fallback)) {
+                return found;
+            }
+        }
+        for dir in [
+            std::path::Path::new("/opt/homebrew/bin"),
+            std::path::Path::new("/usr/local/bin"),
+        ] {
+            if let Some(found) = krill_proto::agent::which("gh", dir.as_os_str()) {
+                return found;
+            }
+        }
+    }
+    PathBuf::from("gh")
+}
+
 fn run_gh_cli(args: &[&str]) -> Result<String, BotErrorDetail> {
-    let mut child = krill_proto::os::background_command("gh")
+    let login_path = OsStr::from_bytes(crate::shell::login_path());
+    let gh_bin = resolve_gh_binary_with_path(login_path);
+    let mut cmd = krill_proto::os::background_command(&gh_bin);
+    if !login_path.is_empty() {
+        cmd.env("PATH", login_path);
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -504,24 +560,25 @@ pub fn poll_linear_bot(
     endpoints: &TrackerEndpoints,
     current_ms: u64,
 ) -> Result<usize, BotErrorDetail> {
-    let api_key = secrets
-        .resolve_secret(
-            &bot.id,
-            bot.connectors.linear.api_key_secret_ref.as_deref(),
-            "linear_api_key",
-        )
-        .map_err(|err| BotErrorDetail {
-            category: BotErrorCategory::NotSetUp,
-            agent_name: None,
-            message: format!("failed reading Linear API key: {}", err.kind()),
-            resets_at_ms: None,
-        })?
-        .ok_or_else(|| BotErrorDetail {
-            category: BotErrorCategory::NotSetUp,
-            agent_name: None,
-            message: "Linear API key not configured in secret vault".to_owned(),
-            resets_at_ms: None,
-        })?;
+    let api_key = resolve_secret_with_fallback(
+        secrets,
+        &bot.id,
+        bot.connectors.linear.api_key_secret_ref.as_deref(),
+        "linear_api_key",
+        "linear",
+    )
+    .map_err(|err| BotErrorDetail {
+        category: BotErrorCategory::NotSetUp,
+        agent_name: None,
+        message: format!("failed reading Linear API key: {}", err.kind()),
+        resets_at_ms: None,
+    })?
+    .ok_or_else(|| BotErrorDetail {
+        category: BotErrorCategory::NotSetUp,
+        agent_name: None,
+        message: "Linear API key not configured in secret vault".to_owned(),
+        resets_at_ms: None,
+    })?;
 
     let query = serde_json::json!({
         "query": "query KrillBotIssues { viewer { assignedIssues(first: 15, filter: { state: { type: { nin: [\"completed\", \"canceled\"] } } }) { nodes { id identifier title description url team { key } } } } }"
@@ -757,18 +814,13 @@ pub fn test_github(
     secrets: &SecretVault,
     endpoints: &TrackerEndpoints,
 ) -> BotConnectorTestResult {
-    let resolved = secrets
-        .resolve_secret(
-            &bot.id,
-            bot.connectors.github.token_secret_ref.as_deref(),
-            "github_token",
-        )
-        .map(|opt| {
-            opt.and_then(|t| {
-                let trimmed = t.trim();
-                (!trimmed.is_empty()).then(|| zeroize::Zeroizing::new(trimmed.to_owned()))
-            })
-        });
+    let resolved = resolve_secret_with_fallback(
+        secrets,
+        &bot.id,
+        bot.connectors.github.token_secret_ref.as_deref(),
+        "github_token",
+        "github",
+    );
     match resolved {
         Ok(Some(token)) => {
             let base = endpoints.github_api_base.trim_end_matches('/');
@@ -853,10 +905,12 @@ pub fn test_linear(
     secrets: &SecretVault,
     endpoints: &TrackerEndpoints,
 ) -> BotConnectorTestResult {
-    let api_key = match secrets.resolve_secret(
+    let api_key = match resolve_secret_with_fallback(
+        secrets,
         &bot.id,
         bot.connectors.linear.api_key_secret_ref.as_deref(),
         "linear_api_key",
+        "linear",
     ) {
         Ok(Some(k)) => k,
         Ok(None) => {
@@ -1402,7 +1456,6 @@ mod tests {
     use std::fs;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
-    use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     use zeroize::Zeroizing;
 
@@ -1948,6 +2001,125 @@ mod tests {
             status_for("Passive thread #9"),
             Some(BotItemStatus::Planned)
         );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tracker_secret_fallback_supports_short_github_and_linear_keys() {
+        let dir = temp_dir("daemon20-secret-fallback");
+        let secrets = SecretVault::with_static_key(dir.clone(), [0x44; 32]);
+        let items = BotItemsStore::new(dir.join("items.db"));
+        let bot_id = BotId::new("bot-short-keys").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "ShortKeyBot", "claude", 1_000).unwrap();
+        bot.connectors.github.enabled = true;
+        bot.connectors.github.use_gh_cli = false;
+        bot.connectors.linear.enabled = true;
+
+        // Store under secondary keys `"github"` and `"linear"` instead of `"github_token"` / `"linear_api_key"`.
+        secrets
+            .set_secret(
+                &bot_id,
+                "github",
+                Zeroizing::new("  ghp_short_key \n".to_owned()),
+            )
+            .unwrap();
+        secrets
+            .set_secret(
+                &bot_id,
+                "linear",
+                Zeroizing::new("  lin_api_short \n".to_owned()),
+            )
+            .unwrap();
+
+        let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+        mock.set_nonblocking(true).unwrap();
+        let addr = mock.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let (mut sock, _) = match mock.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                sock.set_nonblocking(false).ok();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+                let line = req.lines().next().unwrap_or("");
+                let body = if line.contains("/user") {
+                    assert!(req.contains("Authorization: Bearer ghp_short_key\r\n"));
+                    r#"{"login":"short-gh"}"#
+                } else if line.contains("/notifications") {
+                    assert!(req.contains("Authorization: Bearer ghp_short_key\r\n"));
+                    r#"[{"reason":"mention","subject":{"title":"Short key notif","type":"Issue","url":"https://api.github.com/repos/o/r/issues/1"}}]"#
+                } else {
+                    assert!(req.contains("Authorization: lin_api_short\r\n"));
+                    r#"{"data":{"viewer":{"id":"u1","name":"Short","email":"short@example.com","assignedIssues":{"nodes":[{"id":"i1","identifier":"ENG-1","title":"Fallback key issue","description":"","url":"https://linear.app/o/issue/ENG-1","team":{"key":"ENG"}}]}}}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).ok();
+            }
+        });
+
+        let ep = TrackerEndpoints {
+            github_api_base: format!("http://{addr}"),
+            linear_graphql_url: format!("http://{addr}/graphql"),
+        };
+
+        let gh_test = test_github(&bot, &secrets, &ep);
+        assert!(
+            gh_test.ok,
+            "test_github must resolve secondary `github` key: {gh_test:?}"
+        );
+        assert_eq!(gh_test.account_label.as_deref(), Some("@short-gh"));
+
+        let lin_test = test_linear(&bot, &secrets, &ep);
+        assert!(
+            lin_test.ok,
+            "test_linear must resolve secondary `linear` key: {lin_test:?}"
+        );
+        assert_eq!(lin_test.account_label.as_deref(), Some("short@example.com"));
+
+        assert_eq!(
+            poll_github_bot(&bot, &secrets, &items, &ep, 2_000).unwrap(),
+            1
+        );
+        assert_eq!(
+            poll_linear_bot(&bot, &secrets, &items, &ep, 2_000).unwrap(),
+            1
+        );
+
+        stop.store(true, Ordering::Release);
+        server.join().ok();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_gh_binary_prefers_login_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("daemon20-gh-login-path");
+        let fake_gh = dir.join("gh");
+        fs::write(&fake_gh, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&fake_gh).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_gh, perms).unwrap();
+
+        let resolved = resolve_gh_binary_with_path(dir.as_os_str());
+        assert_eq!(resolved, fake_gh);
 
         fs::remove_dir_all(&dir).ok();
     }

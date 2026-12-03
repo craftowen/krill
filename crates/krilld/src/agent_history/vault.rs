@@ -2102,10 +2102,20 @@ impl Indexer {
                 return;
             };
             saw_json = true;
+            let is_session_header = matches!(
+                v.get("type").and_then(Value::as_str),
+                Some("session" | "session_meta")
+            );
             if let Some(cid) = v
                 .get("conversationId")
                 .or_else(|| v.get("sessionId"))
-                .or_else(|| v.get("id"))
+                .or_else(|| {
+                    if is_session_header || id.is_empty() {
+                        v.get("id")
+                    } else {
+                        None
+                    }
+                })
                 .and_then(Value::as_str)
                 && !cid.trim().is_empty()
             {
@@ -2538,9 +2548,19 @@ impl Indexer {
                 return;
             };
             saw_json = true;
+            let is_session_header = matches!(
+                v.get("type").and_then(Value::as_str),
+                Some("session" | "session_meta")
+            );
             if let Some(s) = v
-                .get("id")
-                .or_else(|| v.get("sessionId"))
+                .get("sessionId")
+                .or_else(|| {
+                    if is_session_header || id.is_empty() {
+                        v.get("id")
+                    } else {
+                        None
+                    }
+                })
                 .and_then(Value::as_str)
                 && !s.trim().is_empty()
             {
@@ -2841,7 +2861,7 @@ pub(crate) fn is_injected_user_context(raw: &str) -> bool {
         || (trimmed.starts_with("<image ") && trimmed.ends_with('>'))
 }
 
-pub(super) fn extract_agy_user_request(content: &str) -> String {
+pub(crate) fn extract_agy_user_request(content: &str) -> String {
     let opener = "<USER_REQUEST>";
     let closer = "</USER_REQUEST>";
     if let Some(start) = content.find(opener) {
@@ -4844,5 +4864,90 @@ mod sweep_regressions {
             Reply::decode(wire[4], wire.get(5..).unwrap()).is_ok(),
             "empty-query SearchSnapshot must decode within MAX_TEXT limits"
         );
+    }
+
+    #[test]
+    fn daemon22_agy_and_opencode_jsonl_ignore_generic_record_id_on_non_header_lines() {
+        let root = std::env::temp_dir().join(format!("daemon22-vault-id-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+
+        // 1. Agy brain transcript: fallback_id is the conversation UUID; message/tool "id" must not clobber it.
+        let agy_root = root.join("agy");
+        let agy_conv_id = "conv-agy-real-001";
+        let agy_logs = agy_root
+            .join("brain")
+            .join(agy_conv_id)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&agy_logs).unwrap();
+        let agy_cwd = root.join("ws-agy").to_string_lossy().into_owned();
+        let agy_body = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "id": "msg-step-1",
+                "cwd": agy_cwd,
+                "content": "DAEMON22_AGY_NEEDLE"
+            }),
+            serde_json::json!({
+                "source": "TOOL",
+                "type": "TOOL_RESULT",
+                "id": "tool-step-2",
+                "output": "ok"
+            })
+        );
+        fs::write(agy_logs.join("transcript_full.jsonl"), agy_body).unwrap();
+
+        // 2. OpenCode JSONL: session header sets id; subsequent message "id" must not clobber it.
+        let oc_root = root.join("opencode");
+        let oc_sessions = oc_root.join("sessions");
+        fs::create_dir_all(&oc_sessions).unwrap();
+        let oc_cwd = root.join("ws-oc").to_string_lossy().into_owned();
+        let oc_body = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "session",
+                "id": "ses-oc-header-001",
+                "directory": oc_cwd
+            }),
+            serde_json::json!({
+                "id": "msg-oc-001",
+                "role": "user",
+                "content": "DAEMON22_OC_NEEDLE"
+            }),
+            serde_json::json!({
+                "id": "msg-oc-002",
+                "role": "assistant",
+                "content": "reply"
+            })
+        );
+        fs::write(oc_sessions.join("raw-file-name.jsonl"), oc_body).unwrap();
+
+        let roots = VaultRoots {
+            agy: vec![agy_root],
+            opencode: vec![oc_root],
+            ..VaultRoots::default()
+        };
+        let agy_snap = search_in(
+            &roots,
+            &SearchQuery {
+                query: "DAEMON22_AGY_NEEDLE".into(),
+                ..SearchQuery::default()
+            },
+        );
+        assert_eq!(agy_snap.hits.len(), 1);
+        assert_eq!(agy_snap.hits[0].id, agy_conv_id);
+
+        let oc_snap = search_in(
+            &roots,
+            &SearchQuery {
+                query: "DAEMON22_OC_NEEDLE".into(),
+                ..SearchQuery::default()
+            },
+        );
+        assert_eq!(oc_snap.hits.len(), 1);
+        assert_eq!(oc_snap.hits[0].id, "ses-oc-header-001");
+
+        fs::remove_dir_all(&root).ok();
     }
 }

@@ -403,9 +403,18 @@ impl SchedulerStateStore {
             .as_mut()
             .ok_or_else(|| io::Error::other("missing state"))?;
         let before = st.clone();
-        let out = f(st)?;
-        if *st != before {
-            self.write_state_locked(st)?;
+        let out = match f(st) {
+            Ok(val) => val,
+            Err(err) => {
+                *st = before;
+                return Err(err);
+            }
+        };
+        if *st != before
+            && let Err(err) = self.write_state_locked(st)
+        {
+            *st = before;
+            return Err(err);
         }
         Ok(out)
     }
@@ -2364,6 +2373,38 @@ mod tests {
             1,
             "dismissed suggestion must resurface after 7-day cooldown expires"
         );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn with_state_mut_rolls_back_in_memory_cache_when_persist_fails() {
+        let root = temp_dir("daemon24-sched-rollback");
+        let sched = SchedulerStateStore::new(root.clone());
+        let bot_id = BotId::new("bot-rollback").unwrap();
+
+        sched.record_look_around(&bot_id, 1_000).unwrap();
+        assert_eq!(sched.last_runs(&bot_id).look, Some(1_000));
+
+        // Replace state file with a directory so atomic rename in `write_state_locked` fails.
+        let state_path = root.join(SCHEDULER_STATE_FILE);
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir(&state_path).unwrap();
+
+        let err = sched
+            .record_look_around(&bot_id, 2_000)
+            .expect_err("persisting over a directory must fail");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            sched.last_runs(&bot_id).look,
+            Some(1_000),
+            "in-memory scheduler cache must roll back to `before` on write failure"
+        );
+
+        // Once the obstruction is removed, subsequent writes succeed normally.
+        fs::remove_dir(&state_path).unwrap();
+        sched.record_look_around(&bot_id, 3_000).unwrap();
+        assert_eq!(sched.last_runs(&bot_id).look, Some(3_000));
 
         fs::remove_dir_all(&root).ok();
     }
