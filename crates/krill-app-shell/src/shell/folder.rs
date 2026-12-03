@@ -99,9 +99,7 @@ impl Shell {
         self.change(true, cx, |l| {
             l.new_tab();
             if let Some(pane) = l.focused() {
-                if host.is_remote() {
-                    l.set_host(pane, host);
-                }
+                l.set_host(pane, host);
                 l.set_launch(
                     pane,
                     Create {

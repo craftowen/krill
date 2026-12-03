@@ -12928,3 +12928,91 @@ fn schedule_editor_modal_traps_tab_prioritizes_escape_and_restores_focus(cx: &mu
 
     fs::remove_dir_all(d).ok();
 }
+
+#[gpui::test]
+fn hiding_settings_cancels_shortcut_recording_and_releases_keystroke_intercept(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::sync::Arc;
+
+    let d = dir("shortcut-hide-cancel");
+    let keys_path = d.join(KEYS_FILE);
+    init(cx, &d);
+
+    let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.set_tab(AdminTab::Shortcuts, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_recording("settings::ZoomIn", Some("cmd-=".into()), window, cx);
+            assert!(v.shortcuts.intercept.is_some());
+            assert!(v.shortcuts.target.is_some());
+        });
+    });
+
+    // Hiding SettingsView must cancel recording and drop the window-global keystroke interceptor.
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.set_visible(false, cx)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(
+            v.shortcuts.intercept.is_none(),
+            "set_visible(false) must drop shortcuts.intercept"
+        );
+        assert!(
+            v.shortcuts.target.is_none(),
+            "set_visible(false) must clear shortcuts.target"
+        );
+    });
+
+    // Subsequent modified keystrokes must NOT be intercepted or rebind keys.toml.
+    let key_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let key_seen_bg = Arc::clone(&key_seen);
+    let _obs = vcx.update(|_, cx| {
+        cx.observe_keystrokes(move |ev, _, _| {
+            if ev.keystroke.key == "k" && ev.keystroke.modifiers.platform {
+                key_seen_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+    });
+    vcx.simulate_keystrokes("cmd-k");
+    vcx.run_until_parked();
+    assert_eq!(
+        key_seen.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "hidden settings must not swallow window keystrokes"
+    );
+    assert!(
+        !keys_path.exists(),
+        "hidden settings must not write keys.toml"
+    );
+
+    // Defense-in-depth: even if `visible` flips false without dropping `intercept`,
+    // the interceptor closure itself must cancel and let the keystroke propagate.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_visible(true, cx);
+            v.start_recording("settings::ZoomIn", Some("cmd-=".into()), window, cx);
+            v.visible = false;
+        });
+    });
+    vcx.simulate_keystrokes("cmd-k");
+    vcx.run_until_parked();
+    assert_eq!(
+        key_seen.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "interceptor guard must not call stop_propagation when hidden"
+    );
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.shortcuts.intercept.is_none());
+        assert!(v.shortcuts.target.is_none());
+    });
+    assert!(
+        !keys_path.exists(),
+        "guarded interceptor must not write keys.toml while hidden"
+    );
+
+    fs::remove_dir_all(d).ok();
+}

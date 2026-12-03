@@ -388,13 +388,16 @@ impl SettingsView {
             loop {
                 let Ok((generation, poll, had_offer, auto_mint, mode, custom_address)) = this
                     .read_with(cx, |this, _| {
+                        let on_screen = this.visible
+                            && (this.mobile_page || this.tab == super::AdminTab::Mobile);
                         (
                             this.mobile.generation,
-                            this.visible && this.tab == super::AdminTab::Mobile
+                            on_screen
                                 || this.mobile.pairing_pending()
                                 || this.mobile.offer.is_some(),
                             this.mobile.offer.is_some(),
-                            this.mobile_page
+                            this.visible
+                                && this.mobile_page
                                 && (this.mobile.mode != ConnectMode::Tunnel
                                     || !this.mobile.account.required
                                     || this.mobile.account.email.is_some()),

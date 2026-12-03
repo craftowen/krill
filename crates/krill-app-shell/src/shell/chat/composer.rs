@@ -2089,10 +2089,10 @@ impl Shell {
                         this.close_chat_find(&escape_key, window, cx);
                         window.prevent_default();
                         cx.stop_propagation();
-                    } else if !this.dismiss_chat_selection_quote(&escape_key, window, cx)
-                        && this.session_agent_state(&escape_key.0, escape_key.1, cx)
+                    } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
+                        || (this.session_agent_state(&escape_key.0, escape_key.1, cx)
                             == krill_proto::control::AgentState::Working
-                        && this.interrupt_chat_turn(&escape_key, cx)
+                            && this.interrupt_chat_turn(&escape_key, cx))
                     {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -2123,11 +2123,12 @@ impl Shell {
                     } else if this.chat.finds.contains_key(&escape_key) {
                         this.close_chat_find(&escape_key, window, cx);
                         cx.stop_propagation();
-                    } else if !this.dismiss_chat_selection_quote(&escape_key, window, cx)
-                        && this.session_agent_state(&escape_key.0, escape_key.1, cx)
+                    } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
+                        || (this.session_agent_state(&escape_key.0, escape_key.1, cx)
                             == krill_proto::control::AgentState::Working
-                        && this.interrupt_chat_turn(&escape_key, cx)
+                            && this.interrupt_chat_turn(&escape_key, cx))
                     {
+                        window.prevent_default();
                         cx.stop_propagation();
                     }
                 }

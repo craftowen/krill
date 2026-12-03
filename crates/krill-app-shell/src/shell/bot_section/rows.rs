@@ -1283,9 +1283,8 @@ impl Shell {
                     this.bot_ui.renaming = None;
                     this.rename_bot_on(&host_owned, id.clone(), name, cx);
                 }
-                InputEvent::Blur => {
-                    this.bot_ui.renaming = None;
-                    cx.notify();
+                InputEvent::Blur if this.bot_ui.renaming.take().is_some() => {
+                    Self::defer_notify(cx);
                 }
                 _ => {}
             },

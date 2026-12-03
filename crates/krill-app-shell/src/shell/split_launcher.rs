@@ -260,9 +260,7 @@ impl Shell {
                 l.focus(pane);
                 l.split(axis);
                 let new_pane = l.focused()?;
-                if host.is_remote() {
-                    l.set_host(new_pane, host);
-                }
+                l.set_host(new_pane, host);
                 l.set_launch(
                     new_pane,
                     Create {
@@ -298,9 +296,7 @@ impl Shell {
         self.change_with_launcher(Some(bot.id), bot_folder, cx, |l| {
             l.new_tab();
             let new_pane = l.focused()?;
-            if host.is_remote() {
-                l.set_host(new_pane, host);
-            }
+            l.set_host(new_pane, host);
             l.set_launch(
                 new_pane,
                 Create {

@@ -4456,6 +4456,7 @@ impl SettingsView {
         }
         self.visible = visible;
         if !visible {
+            self.cancel_shortcut_recording();
             self.stop_voice_shortcut_capture();
             self.abandon_antigravity_sign_in(cx);
         }
@@ -4501,6 +4502,7 @@ impl SettingsView {
             });
         }
         self.disarm(cx);
+        self.cancel_shortcut_recording();
         self.shortcuts = shortcuts::Recorder::default();
         self.stop_voice_shortcut_capture();
         if tab == AdminTab::Machines && !self.tailscale_loaded {

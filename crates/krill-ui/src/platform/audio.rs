@@ -589,9 +589,7 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use super::{
-        AudioLevelHandle, AudioPcmTap, StoppedAudio, pcm_s16le_level, wrap_s16le_wav_16k_mono,
-    };
+    use super::{AudioLevelHandle, AudioPcmTap, StoppedAudio, wrap_s16le_wav_16k_mono};
 
     #[derive(Clone, Debug)]
     pub(super) struct PcmTapInner {
@@ -880,26 +878,19 @@ mod imp {
             // SAFETY: 최대 20ms 대기하며 완료된 버퍼를 수거한다.
             let _ = unsafe { WaitForSingleObject(event, 20) };
             for (hdr, buf) in hdrs.iter_mut().zip(raw_bufs.iter()) {
-                if hdr.dw_flags & WHDR_DONE != 0 {
-                    let recorded = (hdr.dw_bytes_recorded as usize).min(buf.len());
-                    if recorded > 0
-                        && let Some(slice) = buf.get(..recorded)
-                    {
-                        level.set(pcm_s16le_level(slice));
-                        let mut guard = pcm
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let room = MAX_PCM_BYTES.saturating_sub(guard.len());
-                        if let Some(capped) = slice.get(..recorded.min(room)) {
-                            guard.extend_from_slice(capped);
-                        }
-                    }
-                    if !stop_flag.load(Ordering::Acquire) {
-                        hdr.dw_bytes_recorded = 0;
-                        let hdr_ptr = &raw mut *hdr;
-                        // SAFETY: 완료된 버퍼를 다시 장치에 넣는다.
-                        let _ = unsafe { waveInAddBuffer(hwi, hdr_ptr, hdr_size) };
-                    }
+                if hdr.dw_flags & WHDR_DONE != 0
+                    && super::drain_winmm_buffer(
+                        &mut hdr.dw_bytes_recorded,
+                        buf,
+                        pcm,
+                        MAX_PCM_BYTES,
+                        Some(level),
+                        !stop_flag.load(Ordering::Acquire),
+                    )
+                {
+                    let hdr_ptr = &raw mut *hdr;
+                    // SAFETY: 완료된 버퍼를 다시 장치에 넣는다.
+                    let _ = unsafe { waveInAddBuffer(hwi, hdr_ptr, hdr_size) };
                 }
             }
         }
@@ -909,18 +900,14 @@ mod imp {
         // SAFETY: 대기 중 버퍼를 모두 반환시킨다.
         let _ = unsafe { waveInReset(hwi) };
         for (hdr, buf) in hdrs.iter_mut().zip(raw_bufs.iter()) {
-            let recorded = (hdr.dw_bytes_recorded as usize).min(buf.len());
-            if recorded > 0
-                && let Some(slice) = buf.get(..recorded)
-            {
-                let mut guard = pcm
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let room = MAX_PCM_BYTES.saturating_sub(guard.len());
-                if let Some(capped) = slice.get(..recorded.min(room)) {
-                    guard.extend_from_slice(capped);
-                }
-            }
+            let _ = super::drain_winmm_buffer(
+                &mut hdr.dw_bytes_recorded,
+                buf,
+                pcm,
+                MAX_PCM_BYTES,
+                None,
+                false,
+            );
             let hdr_ptr = &raw mut *hdr;
             // SAFETY: 헤더 준비를 해제한다.
             let _ = unsafe { waveInUnprepareHeader(hwi, hdr_ptr, hdr_size) };
@@ -1118,6 +1105,37 @@ mod imp {
 
 pub use imp::AudioRecorder;
 
+/// Windows `winmm` 완료 버퍼의 녹음 바이트를 `pcm`으로 비우고 `dw_bytes_recorded`를 0으로 초기화한다.
+/// `stop_flag`가 켜진 직후에도 무조건 0으로 비워 `waveInReset` 뒤의 최종 drain 패스에서
+/// 같은 청크가 두 번 덧붙는 문제를 막는다. 버퍼 재등록 가능 여부를 반환한다.
+#[cfg(any(target_os = "windows", test))]
+fn drain_winmm_buffer(
+    dw_bytes_recorded: &mut u32,
+    buf: &[u8],
+    pcm: &std::sync::Mutex<Vec<u8>>,
+    max_pcm_bytes: usize,
+    level: Option<&AudioLevelHandle>,
+    requeue_allowed: bool,
+) -> bool {
+    let recorded = (*dw_bytes_recorded as usize).min(buf.len());
+    if recorded > 0
+        && let Some(slice) = buf.get(..recorded)
+    {
+        if let Some(level) = level {
+            level.set(pcm_s16le_level(slice));
+        }
+        let mut guard = pcm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let room = max_pcm_bytes.saturating_sub(guard.len());
+        if let Some(capped) = slice.get(..recorded.min(room)) {
+            guard.extend_from_slice(capped);
+        }
+    }
+    *dw_bytes_recorded = 0;
+    requeue_allowed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1178,5 +1196,48 @@ mod tests {
         assert!(shared.get().abs() < 1e-6);
         handle.set(f32::NAN);
         assert!(shared.get().abs() < 1e-6);
+    }
+
+    #[test]
+    fn winmm_drain_resets_bytes_recorded_when_stopping_to_avoid_duplicate_tail() {
+        let pcm = std::sync::Mutex::new(Vec::new());
+        let level = AudioLevelHandle::new();
+        let chunk: Vec<u8> = [1_200_i16, -1_200, 2_400, -2_400]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let mut dw_bytes_recorded = u32::try_from(chunk.len()).unwrap();
+
+        // Capture loop sees WHDR_DONE right after stop_flag becomes true (requeue_allowed = false).
+        let should_requeue = drain_winmm_buffer(
+            &mut dw_bytes_recorded,
+            &chunk,
+            &pcm,
+            1024,
+            Some(&level),
+            false,
+        );
+        assert!(!should_requeue);
+        assert_eq!(dw_bytes_recorded, 0);
+        assert!(level.get() > 0.0);
+
+        // Post-waveInReset final drain pass runs on the same header and must not append again.
+        let post_requeue =
+            drain_winmm_buffer(&mut dw_bytes_recorded, &chunk, &pcm, 1024, None, false);
+        assert!(!post_requeue);
+        assert_eq!(*pcm.lock().unwrap(), chunk);
+
+        // While still recording (requeue_allowed = true), helper drains, resets, and signals requeue.
+        let mut second_recorded = u32::try_from(chunk.len()).unwrap();
+        assert!(drain_winmm_buffer(
+            &mut second_recorded,
+            &chunk,
+            &pcm,
+            1024,
+            Some(&level),
+            true,
+        ));
+        assert_eq!(second_recorded, 0);
+        assert_eq!(pcm.lock().unwrap().len(), chunk.len() * 2);
     }
 }

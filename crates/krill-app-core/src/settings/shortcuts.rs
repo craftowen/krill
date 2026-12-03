@@ -227,7 +227,7 @@ pub(super) struct Recorder {
     pub(super) error: Option<SharedString>,
     /// 오류가 난 행의 액션. `None`이면 특정 행의 일이 아니라 목록 위에 보인다.
     error_action: Option<&'static str>,
-    intercept: Option<gpui::Subscription>,
+    pub(super) intercept: Option<gpui::Subscription>,
     return_focus: Option<gpui::FocusHandle>,
     pub(super) filter: ShortcutFilter,
     pub(super) search: Option<(
@@ -599,6 +599,14 @@ impl SettingsView {
         }
     }
 
+    pub(super) fn cancel_shortcut_recording(&mut self) -> bool {
+        let had_intercept = self.shortcuts.intercept.take().is_some();
+        let had_target = self.shortcuts.target.take().is_some();
+        let had_conflict = self.shortcuts.conflict.take().is_some();
+        let had_focus = self.shortcuts.return_focus.take().is_some();
+        had_intercept || had_target || had_conflict || had_focus
+    }
+
     /// 키캡 클릭: 다음 키 조합을 가로챈다. 바인딩 매칭 전에 가로채므로 ⌘Q·⌘W 같은 키도 실행되지 않고 기록된다.
     pub(super) fn start_recording(
         &mut self,
@@ -614,6 +622,20 @@ impl SettingsView {
         let id = window.window_handle().window_id();
         let intercept = cx.intercept_keystrokes(move |ev, window, cx| {
             if window.window_handle().window_id() != id {
+                return;
+            }
+            let active = view
+                .read_with(cx, |this, _| {
+                    this.visible && this.tab == super::AdminTab::Shortcuts
+                })
+                .unwrap_or(false);
+            if !active {
+                view.update(cx, |this, cx| {
+                    if this.cancel_shortcut_recording() {
+                        cx.notify();
+                    }
+                })
+                .ok();
                 return;
             }
             cx.stop_propagation();
