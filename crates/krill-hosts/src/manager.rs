@@ -25,6 +25,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const OFFLINE_AFTER_FAILURES: u32 = 10;
 /// 꺼진 기기 재시도 간격. 사이드바 '다시 연결'([`HostManager::reconnect_now`])은 이 대기를 바로 푼다.
 const OFFLINE_BACKOFF: Duration = Duration::from_secs(60);
+/// 살아 있는 터널에서 요청이 이만큼 잇달아 시간 초과될 때만 터널을 내린다.
+/// 한 번에 내리면 느린 원격(Windows git 감시 등)마다 ssh를 새로 맺는다: 2026-12-03 tp-pc에서 한 시간에 약 775회.
+/// 정말 멈춘 터널은 이 횟수를 채우거나 ssh `ServerAlive`가 끊어 `reap_dead_tunnel`이 거둔다.
+const TIMEOUTS_BEFORE_TUNNEL_DROP: u32 = 3;
 /// SSH 인증 실패(잠긴 `ssh-agent`·키 미등록·암호 필요) 전용 느린 지수 백오프: 2분 → 5분 → 10분 상한.
 /// 원격 fail2ban/CrowdSec이 사용자 IP를 차단하지 않도록 빠른 네트워크 재시도와 분리한다.
 const AUTH_BACKOFF_SCHEDULE: [Duration; 3] = [
@@ -188,6 +192,8 @@ struct RemoteSlot {
     tunnel: Option<Tunnel>,
     placeholder_socket: PathBuf,
     failures: u32,
+    /// 살아 있는 터널에서 잇달아 난 요청 시간 초과 수. 성공·터널 교체 때 0으로 돌아간다.
+    timeouts: u32,
     auth_failures: u32,
     next_retry_at: Option<Instant>,
     last_error: Option<String>,
@@ -216,6 +222,7 @@ impl RemoteSlot {
             tunnel: None,
             placeholder_socket,
             failures: 0,
+            timeouts: 0,
             auth_failures: 0,
             next_retry_at: None,
             last_error: None,
@@ -1011,6 +1018,7 @@ impl HostManager {
                 s.last_agent_probe = None;
                 s.linger = linger;
                 s.tunnel_starts = s.tunnel_starts.saturating_add(1);
+                s.timeouts = 0;
                 let result = Ok((
                     sock,
                     Arc::clone(&s.registration),
@@ -1170,6 +1178,7 @@ impl HostManager {
             }
             if ok {
                 s.failures = 0;
+                s.timeouts = 0;
                 s.auth_failures = 0;
                 s.agent_fingerprint = None;
                 s.last_agent_probe = None;
@@ -1192,6 +1201,23 @@ impl HostManager {
                 s.status = HostStatus::AuthFailed;
                 return;
             }
+            let timed_out = err.is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                )
+            });
+            if timed_out && s.tunnel.as_mut().is_some_and(Tunnel::is_alive) {
+                s.timeouts = s.timeouts.saturating_add(1);
+                if s.timeouts < TIMEOUTS_BEFORE_TUNNEL_DROP {
+                    // 그 요청의 소켓은 호출자가 이미 버렸다. 터널·세대·백오프는 그대로 둬 다른 연결을 살린다.
+                    if let Some(e) = err {
+                        s.last_error = Some(e.to_string());
+                    }
+                    return;
+                }
+            }
+            s.timeouts = 0;
             s.transport_epoch.fetch_add(1, Ordering::Release);
             let mut dropped_tunnel = false;
             if let Some(t) = &mut s.tunnel
@@ -1286,11 +1312,31 @@ exec /usr/bin/perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => $A
         assert!(manager.tunnel_pid("studio").is_some());
 
         let timeout = io::Error::new(io::ErrorKind::TimedOut, "ServerHello timed out");
+        let pid = manager.tunnel_pid("studio");
+        let status = manager.status("studio");
+        for _ in 1..TIMEOUTS_BEFORE_TUNNEL_DROP {
+            manager.record_ipc_outcome("studio", false, Some(&timeout));
+        }
+        assert_eq!(
+            manager.tunnel_pid("studio"),
+            pid,
+            "a slow reply on a live tunnel must not tear it down"
+        );
+        assert_eq!(manager.status("studio"), status);
+        manager.ensure_tunnel_socket("studio").unwrap();
+
+        // 사이에 성공이 끼면 다시 센다.
+        manager.record_ipc_outcome("studio", true, None);
+        for _ in 1..TIMEOUTS_BEFORE_TUNNEL_DROP {
+            manager.record_ipc_outcome("studio", false, Some(&timeout));
+        }
+        assert_eq!(manager.tunnel_pid("studio"), pid);
+
         manager.record_ipc_outcome("studio", false, Some(&timeout));
         assert_eq!(
             manager.tunnel_pid("studio"),
             None,
-            "TimedOut must drop the wedged tunnel"
+            "consecutive TimedOut must drop the wedged tunnel"
         );
         assert_eq!(manager.status("studio"), HostStatus::Disconnected);
         let retry_err = manager.ensure_tunnel_socket("studio").unwrap_err();
@@ -1448,11 +1494,13 @@ exec /usr/bin/perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => $A
         let epoch_before = target.transport_epoch();
 
         let raw_would_block = io::Error::from(io::ErrorKind::WouldBlock);
-        manager.record_ipc_outcome("rem01-host", false, Some(&raw_would_block));
+        for _ in 0..TIMEOUTS_BEFORE_TUNNEL_DROP {
+            manager.record_ipc_outcome("rem01-host", false, Some(&raw_would_block));
+        }
         assert_eq!(
             manager.tunnel_pid("rem01-host"),
             None,
-            "raw OS WouldBlock must immediately drop the wedged tunnel"
+            "repeated raw OS WouldBlock must drop the wedged tunnel"
         );
         assert!(
             target.transport_epoch() > epoch_before,
