@@ -15,8 +15,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use krill_proto::control::CaptureFormat;
 use krill_proto::schedule::{
     Cron, MAX_OUTPUT_BYTES, MAX_PRECHECK_TIMEOUT_SECS, MAX_RUNS, PREVIOUS_RUNS, RUN_NOW, RUNS,
-    ScheduleRun as Run, Schedules, WorkspaceMode, coalesce_runs, load_runs, take_run_now,
-    tokenize_command_line, truncate_output,
+    Schedule, ScheduleRun as Run, Schedules, WorkspaceMode, coalesce_runs, has_automation_schedule,
+    load_runs, once_claimed, once_due_at, once_run_finished, take_run_now, tokenize_command_line,
+    truncate_output,
+};
+
+pub mod triggers;
+pub use triggers::{
+    LoopbackWebhookServer, WEBHOOK_SECRETS_FILE, WebhookSecrets, compute_hmac_sha256_header,
+    format_event_prompt, format_event_summary, handle_webhook_http, verify_webhook_auth,
 };
 
 use crate::child::{PipeReader, own_group, spawn};
@@ -299,10 +306,9 @@ impl Registry {
         {
             return Ok(());
         }
-        let seconds = now
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs();
+        let now_duration = now.duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+        let seconds = now_duration.as_secs();
+        let now_ms = u64::try_from(now_duration.as_millis()).unwrap_or(u64::MAX);
         let minute = seconds / 60;
         let has_run_now = dir.join(RUN_NOW).exists();
         if !has_run_now && lock(&self.schedule_minute).is_some_and(|previous| previous >= minute) {
@@ -343,6 +349,7 @@ impl Registry {
             if gone {
                 for mut run in runs {
                     run.phase = "finished".into();
+                    history.push(run.clone());
                     journal.append(&run)?;
                 }
                 continue;
@@ -375,6 +382,7 @@ impl Registry {
                     if let Some(out) = &captured {
                         run.output = Some(out.clone());
                     }
+                    history.push(run.clone());
                     journal.append(&run)?;
                 }
                 self.close(
@@ -387,13 +395,37 @@ impl Registry {
                 .ok();
             }
         }
+        let mut completed_once_ids: Vec<String> = Vec::new();
         for entry in schedules.schedule {
             let forced = forced_ids.iter().any(|id| id == &entry.id);
+            let entry_history: Vec<Run> = history
+                .iter()
+                .filter(|r| r.id == entry.id)
+                .cloned()
+                .collect();
+            if entry.once.is_some() && once_run_finished(&entry_history) {
+                completed_once_ids.push(entry.id.clone());
+                continue;
+            }
             if !forced && !entry.enabled {
                 continue;
             }
             let target_minute = if forced {
                 Some(minute)
+            } else if entry.once.is_some() {
+                if once_claimed(&entry_history) {
+                    None
+                } else if let Some(due_ms) = once_due_at(&entry, now_ms)
+                    && now_ms >= due_ms
+                    && !journal.claimed(&entry.id, minute)
+                {
+                    Some(minute)
+                } else {
+                    None
+                }
+            } else if !has_automation_schedule(&entry) {
+                // Event-only automation: starts only on incoming events (or explicit run-now).
+                None
             } else if cron_due {
                 let cron = match Cron::parse(&entry.cron) {
                     Ok(cron) => cron,
@@ -429,312 +461,361 @@ impl Registry {
             let Some(target_minute) = target_minute else {
                 continue;
             };
-            let summaries = coalesce_runs(&history);
-            let previous = summaries
-                .iter()
-                .filter(|r| r.id == entry.id)
-                .collect::<Vec<_>>();
-            let run_number = previous
-                .iter()
-                .filter_map(|r| r.run_number)
-                .max()
-                .unwrap_or(0)
-                .max(u64::try_from(previous.len()).unwrap_or(u64::MAX))
-                .saturating_add(1);
-            let mut run = Run {
-                id: entry.id.clone(),
-                minute: target_minute,
-                phase: "started".into(),
-                trigger: Some(if forced { "manual" } else { "scheduled" }.into()),
-                run_number: Some(run_number),
-                ..Default::default()
-            };
-            history.push(run.clone());
-            journal.append(&run)?;
-            if let Some(precheck) = entry.precheck.as_deref().filter(|s| !s.trim().is_empty()) {
-                let res =
-                    run_precheck(Path::new(&entry.cwd), precheck, entry.precheck_timeout_secs);
-                if !res.passed {
-                    run.phase = "skipped".into();
-                    run.duration_ms = Some(res.duration_ms);
-                    run.timed_out = Some(res.timed_out);
-                    run.status = res.status;
-                    run.output = res.output;
-                    run.error = res.error;
-                    journal.append(&run)?;
-                    continue;
+            let entry_id = entry.id.clone();
+            let is_once = entry.once.is_some();
+            let outcome = self.execute_schedule_entry(
+                entry,
+                RunExecutionContext {
+                    dir,
+                    target_minute,
+                    trigger: if forced { "manual" } else { "scheduled" },
+                    event_key: None,
+                    event_summary: None,
+                    prompt_override: None,
+                },
+                &mut journal,
+                &mut history,
+            )?;
+            if outcome == RunOutcomeRecord::UpgradeStop {
+                break;
+            }
+            if is_once && !forced {
+                let updated_history: Vec<Run> = history
+                    .iter()
+                    .filter(|r| r.id == entry_id)
+                    .cloned()
+                    .collect();
+                if once_run_finished(&updated_history) {
+                    completed_once_ids.push(entry_id);
                 }
             }
-            if entry.workspace_mode == WorkspaceMode::Reuse
-                && entry.reuse_session
-                && !entry.prompt.is_empty()
-            {
-                let prior = previous.iter().find_map(|r| r.session);
-                if let Some(id) = prior.map(krill_proto::SessionId) {
-                    let peer = Peer {
-                        pid: None,
-                        scope: Scope::Full,
-                    };
-                    let alive = {
-                        let state = lock(&self.state);
-                        !state.exited.contains_key(&id)
-                            && state
-                                .sessions
-                                .get(&id)
-                                .is_some_and(|e| !e.session.is_closed())
-                    };
-                    if alive && let Some(tap) = self.tap(&peer, id) {
-                        let upgrading = lock(&self.upgrading);
-                        if *upgrading {
-                            run.phase = "failed".into();
-                            run.error = Some("daemon upgrade in progress".into());
-                            journal.append(&run)?;
-                            break;
-                        }
-                        let canonical = self
-                            .agents
-                            .stored(id)
-                            .ok()
-                            .flatten()
-                            .map(|stored| {
-                                krill_proto::agent::canonical_id(&stored.profile).to_owned()
-                            })
-                            .or_else(|| {
-                                entry
-                                    .resolved_agent()
-                                    .map(|a| krill_proto::agent::canonical_id(a).to_owned())
-                            });
-                        let agy_baseline = if canonical.as_deref() == Some("agy") {
-                            krill_proto::screen::agy::count_queued_matches(
-                                &tap.capture().0,
-                                &entry.prompt,
-                            )
-                            .count
-                        } else {
-                            0
-                        };
-                        if let Err(e) =
-                            Registry::deliver_input_to_tap(&tap, entry.prompt.as_bytes(), true)
-                        {
-                            run.phase = "failed".into();
-                            run.error = Some(format!("session input failed: {e}"));
-                        } else {
-                            let after_ns = tap.last_input_ns();
-                            if canonical
-                                .as_deref()
-                                .is_some_and(super::prompt_delivery::has_structured_composer)
-                            {
-                                let confirm_tap = tap.clone();
-                                let confirm_prompt = entry.prompt.clone();
-                                std::thread::Builder::new()
-                                    .name(format!("sched-confirm-{}", id.0))
-                                    .spawn(move || {
-                                        let _ = super::prompt_delivery::confirm_submit_or_nudge(
-                                            &confirm_tap,
-                                            canonical.as_deref(),
-                                            &confirm_prompt,
-                                            after_ns,
-                                            agy_baseline,
-                                            &|| false,
-                                        );
-                                    })
-                                    .ok();
-                            }
-                            run.phase = "spawned".into();
-                            run.session = Some(id.0);
-                            run.cwd = Some(entry.cwd.clone());
-                        }
-                        drop(upgrading);
-                        journal.append(&run)?;
-                        continue;
-                    }
-                }
-            }
-            let run_cwd = match entry.workspace_mode {
-                WorkspaceMode::Reuse => PathBuf::from(&entry.cwd),
-                WorkspaceMode::Isolate => {
-                    let wt_name = format!("schedule-{}-{target_minute}", entry.id);
-                    match create_isolated(
-                        &entry.cwd,
-                        &wt_name,
-                        dir,
-                        entry
-                            .base_branch
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty()),
-                    ) {
-                        Ok(path) => {
-                            run.cwd = Some(path.to_string_lossy().into_owned());
-                            path
-                        }
-                        Err(err) => {
-                            run.phase = "failed".into();
-                            run.error = Some(err);
-                            journal.append(&run)?;
-                            continue;
-                        }
-                    }
-                }
-            };
-            run.cwd = Some(run_cwd.to_string_lossy().into_owned());
-            let launch_as_agent = entry.agent.is_some()
-                || (entry.command.len() == 1 && entry.resolved_agent().is_some());
-            let extra_tokens = match entry
-                .extra_agent_args
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(tokenize_command_line)
-                .transpose()
-            {
-                Ok(tokens) => tokens.unwrap_or_default(),
-                Err(err) => {
-                    run.phase = "failed".into();
-                    run.error = Some(err.to_string());
-                    journal.append(&run)?;
-                    tracing::warn!("skipping schedule entry with invalid extra_agent_args");
-                    continue;
-                }
-            };
-            let mut command = entry.command.into_iter();
-            let Some(program) = command.next() else {
-                run.phase = "failed".into();
-                run.error = Some("schedule command is empty".into());
-                journal.append(&run)?;
-                continue;
-            };
-            let mut extra_args: Vec<String> = command.collect();
-            if launch_as_agent {
-                extra_args.extend(extra_tokens);
-            }
-            let resolved_agent = self
-                .agents
-                .agents()
-                .ok()
-                .and_then(|a| a.resolve(&program).map(|(c, p)| (c.to_owned(), p.clone())));
-            let cwd_bytes = run_cwd.as_os_str().as_bytes().to_vec();
-            let is_agent_launch = launch_as_agent;
-            let prompt = entry.prompt;
-            let target = schedule_target(
-                &program,
-                extra_args,
-                &prompt,
-                is_agent_launch,
-                resolved_agent.as_ref(),
-            );
-            let peer = Peer {
-                pid: None,
-                scope: Scope::Full,
-            };
-            let created = {
-                // Acquire `self.upgrading` only around session creation, never during precheck/worktree.
-                let upgrading = lock(&self.upgrading);
-                if *upgrading {
-                    run.phase = "failed".into();
-                    run.error = Some("daemon upgrade in progress".into());
-                    journal.append(&run)?;
-                    break;
-                }
-                if self
-                    .holder
-                    .as_ref()
-                    .is_some_and(|holder| !holder.is_connected())
-                {
-                    run.phase = "failed".into();
-                    run.error = Some("session holder disconnected".into());
-                    journal.append(&run)?;
-                    break;
-                }
-                self.create_schedule_session(&peer, target, cwd_bytes)
-            };
-            if let Ok(Reply::Created { session, .. }) = created {
-                run.phase = "spawned".into();
-                run.session = Some(session.0);
-                if is_agent_launch
-                    && !prompt.is_empty()
-                    && let Some(tap) = self.tap(&peer, session)
-                {
-                    let prompt_bytes = prompt.into_bytes();
-                    let canonical_agent = resolved_agent
-                        .as_ref()
-                        .map(|(canon, _)| krill_proto::agent::canonical_id(canon).to_owned());
-                    let is_agy = canonical_agent.as_deref() == Some("agy");
-                    std::thread::Builder::new()
-                        .name(format!("sched-prompt-{}", session.0))
-                        .spawn(move || {
-                            use super::prompt_delivery::{
-                                ReadyWaitOutcome, blocking_or_loading_screen,
-                                deliver_and_confirm_submit, screen_plain_text,
-                                wait_for_agent_ready,
-                            };
-                            let outcome = wait_for_agent_ready(
-                                &tap,
-                                canonical_agent.as_deref(),
-                                SCHEDULE_AGENT_READY_WAIT,
-                            );
-                            match outcome {
-                                ReadyWaitOutcome::AuthRequired => {
-                                    tracing::warn!(
-                                        session = session.0,
-                                        "aborted scheduled prompt delivery: Antigravity sign-in screen detected (auth_required)"
-                                    );
-                                }
-                                ReadyWaitOutcome::Closed => {}
-                                ReadyWaitOutcome::TimedOut if is_agy => {
-                                    tracing::warn!(
-                                        session = session.0,
-                                        "aborted scheduled agy prompt delivery: composer did not become ready within timeout"
-                                    );
-                                }
-                                ReadyWaitOutcome::TimedOut | ReadyWaitOutcome::Ready => {
-                                    let canonical_str = canonical_agent.as_deref().unwrap_or("");
-                                    let screen = tap.capture().0;
-                                    if krill_proto::screen::agy::auth_login_screen(&screen)
-                                        || (outcome == ReadyWaitOutcome::TimedOut
-                                            && blocking_or_loading_screen(
-                                                canonical_str,
-                                                &screen_plain_text(&screen),
-                                            ))
-                                    {
-                                        tracing::warn!(
-                                            session = session.0,
-                                            agent = canonical_str,
-                                            "aborted scheduled prompt delivery: blocking/auth screen active"
-                                        );
-                                        return;
-                                    }
-                                    if outcome == ReadyWaitOutcome::TimedOut {
-                                        tracing::warn!(
-                                            session = session.0,
-                                            agent = canonical_str,
-                                            "scheduled agent composer not detected before timeout; falling back to input delivery"
-                                        );
-                                    }
-                                    if let Err(err) = deliver_and_confirm_submit(
-                                        &tap,
-                                        canonical_agent.as_deref(),
-                                        &prompt_bytes,
-                                        &|| false,
-                                    ) {
-                                        tracing::warn!(
-                                            session = session.0,
-                                            agent = canonical_str,
-                                            error = %err,
-                                            "scheduled prompt delivery failed"
-                                        );
-                                    }
-                                }
-                            }
-                        })
-                        .ok();
-                }
-            } else {
-                run.phase = "failed".into();
-                run.error = Some("session creation failed".into());
-            }
-            journal.append(&run)?;
+        }
+        if !completed_once_ids.is_empty() {
+            triggers::cleanup_finished_once_schedules(dir, &completed_once_ids)?;
         }
         Ok(())
+    }
+
+    pub(super) fn execute_schedule_entry(
+        &self,
+        entry: Schedule,
+        ctx: RunExecutionContext<'_>,
+        journal: &mut Journal<'_>,
+        history: &mut Vec<Run>,
+    ) -> io::Result<RunOutcomeRecord> {
+        let dir = ctx.dir;
+        let target_minute = ctx.target_minute;
+        let prompt = ctx.prompt_override.unwrap_or_else(|| entry.prompt.clone());
+        let summaries = coalesce_runs(history);
+        let previous = summaries
+            .iter()
+            .filter(|r| r.id == entry.id)
+            .collect::<Vec<_>>();
+        let run_number = previous
+            .iter()
+            .filter_map(|r| r.run_number)
+            .max()
+            .unwrap_or(0)
+            .max(u64::try_from(previous.len()).unwrap_or(u64::MAX))
+            .saturating_add(1);
+        let mut run = Run {
+            id: entry.id.clone(),
+            minute: target_minute,
+            phase: "started".into(),
+            trigger: Some(ctx.trigger.into()),
+            run_number: Some(run_number),
+            event_key: ctx.event_key,
+            event_summary: ctx.event_summary,
+            ..Default::default()
+        };
+        history.push(run.clone());
+        journal.append(&run)?;
+        if let Some(precheck) = entry.precheck.as_deref().filter(|s| !s.trim().is_empty()) {
+            let res = run_precheck(Path::new(&entry.cwd), precheck, entry.precheck_timeout_secs);
+            if !res.passed {
+                run.phase = "skipped".into();
+                run.duration_ms = Some(res.duration_ms);
+                run.timed_out = Some(res.timed_out);
+                run.status = res.status;
+                run.output = res.output;
+                run.error = res.error;
+                history.push(run.clone());
+                journal.append(&run)?;
+                return Ok(RunOutcomeRecord::Skipped);
+            }
+        }
+        if entry.workspace_mode == WorkspaceMode::Reuse && entry.reuse_session && !prompt.is_empty()
+        {
+            let prior = previous.iter().find_map(|r| r.session);
+            if let Some(id) = prior.map(krill_proto::SessionId) {
+                let peer = Peer {
+                    pid: None,
+                    scope: Scope::Full,
+                };
+                let alive = {
+                    let state = lock(&self.state);
+                    !state.exited.contains_key(&id)
+                        && state
+                            .sessions
+                            .get(&id)
+                            .is_some_and(|e| !e.session.is_closed())
+                };
+                if alive && let Some(tap) = self.tap(&peer, id) {
+                    let upgrading = lock(&self.upgrading);
+                    if *upgrading {
+                        run.phase = "failed".into();
+                        run.error = Some("daemon upgrade in progress".into());
+                        history.push(run.clone());
+                        journal.append(&run)?;
+                        return Ok(RunOutcomeRecord::UpgradeStop);
+                    }
+                    let canonical = self
+                        .agents
+                        .stored(id)
+                        .ok()
+                        .flatten()
+                        .map(|stored| krill_proto::agent::canonical_id(&stored.profile).to_owned())
+                        .or_else(|| {
+                            entry
+                                .resolved_agent()
+                                .map(|a| krill_proto::agent::canonical_id(a).to_owned())
+                        });
+                    let agy_baseline = if canonical.as_deref() == Some("agy") {
+                        krill_proto::screen::agy::count_queued_matches(&tap.capture().0, &prompt)
+                            .count
+                    } else {
+                        0
+                    };
+                    let outcome = if let Err(e) =
+                        Registry::deliver_input_to_tap(&tap, prompt.as_bytes(), true)
+                    {
+                        run.phase = "failed".into();
+                        run.error = Some(format!("session input failed: {e}"));
+                        RunOutcomeRecord::Failed
+                    } else {
+                        let after_ns = tap.last_input_ns();
+                        if canonical
+                            .as_deref()
+                            .is_some_and(super::prompt_delivery::has_structured_composer)
+                        {
+                            let confirm_tap = tap.clone();
+                            let confirm_prompt = prompt.clone();
+                            std::thread::Builder::new()
+                                .name(format!("sched-confirm-{}", id.0))
+                                .spawn(move || {
+                                    let _ = super::prompt_delivery::confirm_submit_or_nudge(
+                                        &confirm_tap,
+                                        canonical.as_deref(),
+                                        &confirm_prompt,
+                                        after_ns,
+                                        agy_baseline,
+                                        &|| false,
+                                    );
+                                })
+                                .ok();
+                        }
+                        run.phase = "spawned".into();
+                        run.session = Some(id.0);
+                        run.cwd = Some(entry.cwd.clone());
+                        RunOutcomeRecord::Spawned
+                    };
+                    drop(upgrading);
+                    history.push(run.clone());
+                    journal.append(&run)?;
+                    return Ok(outcome);
+                }
+            }
+        }
+        let run_cwd = match entry.workspace_mode {
+            WorkspaceMode::Reuse => PathBuf::from(&entry.cwd),
+            WorkspaceMode::Isolate => {
+                let wt_name = format!("schedule-{}-{target_minute}", entry.id);
+                match create_isolated(
+                    &entry.cwd,
+                    &wt_name,
+                    dir,
+                    entry
+                        .base_branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    Ok(path) => {
+                        run.cwd = Some(path.to_string_lossy().into_owned());
+                        path
+                    }
+                    Err(err) => {
+                        run.phase = "failed".into();
+                        run.error = Some(err);
+                        history.push(run.clone());
+                        journal.append(&run)?;
+                        return Ok(RunOutcomeRecord::Failed);
+                    }
+                }
+            }
+        };
+        run.cwd = Some(run_cwd.to_string_lossy().into_owned());
+        let launch_as_agent =
+            entry.agent.is_some() || (entry.command.len() == 1 && entry.resolved_agent().is_some());
+        let extra_tokens = match entry
+            .extra_agent_args
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(tokenize_command_line)
+            .transpose()
+        {
+            Ok(tokens) => tokens.unwrap_or_default(),
+            Err(err) => {
+                run.phase = "failed".into();
+                run.error = Some(err.to_string());
+                history.push(run.clone());
+                journal.append(&run)?;
+                tracing::warn!("skipping schedule entry with invalid extra_agent_args");
+                return Ok(RunOutcomeRecord::Failed);
+            }
+        };
+        let mut command = entry.command.into_iter();
+        let Some(program) = command.next() else {
+            run.phase = "failed".into();
+            run.error = Some("schedule command is empty".into());
+            history.push(run.clone());
+            journal.append(&run)?;
+            return Ok(RunOutcomeRecord::Failed);
+        };
+        let mut extra_args: Vec<String> = command.collect();
+        if launch_as_agent {
+            extra_args.extend(extra_tokens);
+        }
+        let resolved_agent = self
+            .agents
+            .agents()
+            .ok()
+            .and_then(|a| a.resolve(&program).map(|(c, p)| (c.to_owned(), p.clone())));
+        let cwd_bytes = run_cwd.as_os_str().as_bytes().to_vec();
+        let is_agent_launch = launch_as_agent;
+        let target = schedule_target(
+            &program,
+            extra_args,
+            &prompt,
+            is_agent_launch,
+            resolved_agent.as_ref(),
+        );
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let created = {
+            // Acquire `self.upgrading` only around session creation, never during precheck/worktree.
+            let upgrading = lock(&self.upgrading);
+            if *upgrading {
+                run.phase = "failed".into();
+                run.error = Some("daemon upgrade in progress".into());
+                history.push(run.clone());
+                journal.append(&run)?;
+                return Ok(RunOutcomeRecord::UpgradeStop);
+            }
+            if self
+                .holder
+                .as_ref()
+                .is_some_and(|holder| !holder.is_connected())
+            {
+                run.phase = "failed".into();
+                run.error = Some("session holder disconnected".into());
+                history.push(run.clone());
+                journal.append(&run)?;
+                return Ok(RunOutcomeRecord::UpgradeStop);
+            }
+            self.create_schedule_session(&peer, target, cwd_bytes)
+        };
+        let outcome = if let Ok(Reply::Created { session, .. }) = created {
+            run.phase = "spawned".into();
+            run.session = Some(session.0);
+            if is_agent_launch
+                && !prompt.is_empty()
+                && let Some(tap) = self.tap(&peer, session)
+            {
+                let prompt_bytes = prompt.into_bytes();
+                let canonical_agent = resolved_agent
+                    .as_ref()
+                    .map(|(canon, _)| krill_proto::agent::canonical_id(canon).to_owned());
+                let is_agy = canonical_agent.as_deref() == Some("agy");
+                std::thread::Builder::new()
+                    .name(format!("sched-prompt-{}", session.0))
+                    .spawn(move || {
+                        use super::prompt_delivery::{
+                            ReadyWaitOutcome, blocking_or_loading_screen,
+                            deliver_and_confirm_submit, screen_plain_text, wait_for_agent_ready,
+                        };
+                        let outcome = wait_for_agent_ready(
+                            &tap,
+                            canonical_agent.as_deref(),
+                            SCHEDULE_AGENT_READY_WAIT,
+                        );
+                        match outcome {
+                            ReadyWaitOutcome::AuthRequired => {
+                                tracing::warn!(
+                                    session = session.0,
+                                    "aborted scheduled prompt delivery: Antigravity sign-in screen detected (auth_required)"
+                                );
+                            }
+                            ReadyWaitOutcome::Closed => {}
+                            ReadyWaitOutcome::TimedOut if is_agy => {
+                                tracing::warn!(
+                                    session = session.0,
+                                    "aborted scheduled agy prompt delivery: composer did not become ready within timeout"
+                                );
+                            }
+                            ReadyWaitOutcome::TimedOut | ReadyWaitOutcome::Ready => {
+                                let canonical_str = canonical_agent.as_deref().unwrap_or("");
+                                let screen = tap.capture().0;
+                                if krill_proto::screen::agy::auth_login_screen(&screen)
+                                    || (outcome == ReadyWaitOutcome::TimedOut
+                                        && blocking_or_loading_screen(
+                                            canonical_str,
+                                            &screen_plain_text(&screen),
+                                        ))
+                                {
+                                    tracing::warn!(
+                                        session = session.0,
+                                        agent = canonical_str,
+                                        "aborted scheduled prompt delivery: blocking/auth screen active"
+                                    );
+                                    return;
+                                }
+                                if outcome == ReadyWaitOutcome::TimedOut {
+                                    tracing::warn!(
+                                        session = session.0,
+                                        agent = canonical_str,
+                                        "scheduled agent composer not detected before timeout; falling back to input delivery"
+                                    );
+                                }
+                                if let Err(err) = deliver_and_confirm_submit(
+                                    &tap,
+                                    canonical_agent.as_deref(),
+                                    &prompt_bytes,
+                                    &|| false,
+                                ) {
+                                    tracing::warn!(
+                                        session = session.0,
+                                        agent = canonical_str,
+                                        error = %err,
+                                        "scheduled prompt delivery failed"
+                                    );
+                                }
+                            }
+                        }
+                    })
+                    .ok();
+            }
+            RunOutcomeRecord::Spawned
+        } else {
+            run.phase = "failed".into();
+            run.error = Some("session creation failed".into());
+            RunOutcomeRecord::Failed
+        };
+        history.push(run.clone());
+        journal.append(&run)?;
+        Ok(outcome)
     }
 
     fn create_schedule_session(
@@ -822,6 +903,23 @@ impl Registry {
             }
         }
     }
+}
+
+pub(super) struct RunExecutionContext<'a> {
+    pub(super) dir: &'a Path,
+    pub(super) target_minute: u64,
+    pub(super) trigger: &'a str,
+    pub(super) event_key: Option<String>,
+    pub(super) event_summary: Option<String>,
+    pub(super) prompt_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunOutcomeRecord {
+    Spawned,
+    Skipped,
+    Failed,
+    UpgradeStop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -978,7 +1076,7 @@ fn create_isolated(
     }
 }
 
-fn exclusive(dir: &Path) -> io::Result<File> {
+pub(super) fn exclusive(dir: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -990,7 +1088,7 @@ fn exclusive(dir: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-struct Journal<'a> {
+pub(super) struct Journal<'a> {
     dir: &'a Path,
     file: File,
     latest: HashMap<String, u64>,
@@ -1027,7 +1125,7 @@ fn track_session_run(sessions: &mut HashMap<u64, Vec<Run>>, run: &Run) {
 }
 
 impl<'a> Journal<'a> {
-    fn open(dir: &'a Path) -> io::Result<Self> {
+    pub(super) fn open(dir: &'a Path) -> io::Result<Self> {
         let mut latest = HashMap::<String, u64>::new();
         let mut sessions = HashMap::new();
         for name in [PREVIOUS_RUNS, RUNS] {

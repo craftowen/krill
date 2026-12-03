@@ -222,6 +222,7 @@ fn schedule_log_viewer_classifies_nonzero_finished_run_as_failed(cx: &mut TestAp
         run_number: None,
         duration_ms: None,
         timed_out: None,
+        ..Default::default()
     };
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| {

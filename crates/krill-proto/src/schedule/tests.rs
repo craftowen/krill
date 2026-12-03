@@ -630,3 +630,352 @@ future_schedule_field = "v0.4.0"
     assert_eq!(parsed.schedule[0].id, "daily-check");
     assert_eq!(parsed.schedule[0].cron, "0 9 * * MON-SUN");
 }
+
+#[test]
+fn once_expiry_deadline_validation_and_skip_does_not_claim() {
+    let created = 1_700_000_000_000_u64;
+    let mut sched = Schedule {
+        id: "wait-pr".into(),
+        cron: EVENT_ONLY_SCHEDULE.into(),
+        cwd: TEST_CWD.into(),
+        command: vec!["claude".into()],
+        created_at_ms: Some(created),
+        once: Some(ScheduleOnce { by_ms: None }),
+        triggers: vec![AutomationEventTrigger::Github {
+            event: "pr_merged".into(),
+            repo: Some("craftowen/krill".into()),
+            branch: Some("dev".into()),
+            from: None,
+        }],
+        ..Default::default()
+    };
+    sched.validate().unwrap();
+    assert_eq!(
+        once_due_at(&sched, 0),
+        Some(created.saturating_add(WAIT_EXPIRY_MS))
+    );
+
+    // Explicit deadline within 365 days is valid and takes precedence over default expiry.
+    let deadline = created + 3_600_000;
+    sched.once = Some(ScheduleOnce {
+        by_ms: Some(deadline),
+    });
+    sched.validate().unwrap();
+    assert_eq!(once_due_at(&sched, 0), Some(deadline));
+
+    // Deadline at or before created_at_ms is rejected.
+    sched.once = Some(ScheduleOnce {
+        by_ms: Some(created),
+    });
+    assert!(sched.validate().is_err());
+
+    // Deadline beyond 365 days is rejected.
+    sched.once = Some(ScheduleOnce {
+        by_ms: Some(created + WAIT_MAX_DEADLINE_MS + 1),
+    });
+    assert!(sched.validate().is_err());
+
+    // Combining once with a recurring cron schedule is rejected.
+    sched.once = Some(ScheduleOnce {
+        by_ms: Some(deadline),
+    });
+    sched.cron = "0 9 * * *".into();
+    assert!(sched.validate().is_err());
+
+    // Once without triggers and without deadline is rejected.
+    sched.cron = EVENT_ONLY_SCHEDULE.into();
+    sched.triggers.clear();
+    sched.once = Some(ScheduleOnce { by_ms: None });
+    assert!(sched.validate().is_err());
+
+    // Skipped runs (including skipped_* and coalesced started->skipped) and manual runs never claim once.
+    let non_claiming = vec![
+        ScheduleRun {
+            id: "wait-pr".into(),
+            minute: 10,
+            phase: "started".into(),
+            trigger: Some("event".into()),
+            run_number: Some(1),
+            ..Default::default()
+        },
+        ScheduleRun {
+            id: "wait-pr".into(),
+            minute: 10,
+            phase: "skipped".into(),
+            trigger: Some("event".into()),
+            run_number: Some(1),
+            ..Default::default()
+        },
+        ScheduleRun {
+            id: "wait-pr".into(),
+            minute: 11,
+            phase: "skipped_refused".into(),
+            trigger: Some("event".into()),
+            run_number: Some(2),
+            ..Default::default()
+        },
+        ScheduleRun {
+            id: "wait-pr".into(),
+            minute: 12,
+            phase: "skipped_missed".into(),
+            trigger: Some("scheduled".into()),
+            run_number: Some(3),
+            ..Default::default()
+        },
+        ScheduleRun {
+            id: "wait-pr".into(),
+            minute: 13,
+            phase: "finished".into(),
+            trigger: Some("manual".into()),
+            run_number: Some(4),
+            ..Default::default()
+        },
+    ];
+    assert!(!once_claimed(&non_claiming));
+    assert!(!once_run_finished(&non_claiming));
+
+    // A non-skipped event run claims the wait, and finishes once terminal.
+    let mut active = non_claiming.clone();
+    active.push(ScheduleRun {
+        id: "wait-pr".into(),
+        minute: 14,
+        phase: "spawned".into(),
+        trigger: Some("event".into()),
+        run_number: Some(5),
+        session: Some(42),
+        ..Default::default()
+    });
+    assert!(once_claimed(&active));
+    assert!(!once_run_finished(&active));
+
+    active.push(ScheduleRun {
+        id: "wait-pr".into(),
+        minute: 14,
+        phase: "finished".into(),
+        trigger: Some("event".into()),
+        run_number: Some(5),
+        session: Some(42),
+        status: Some(0),
+        ..Default::default()
+    });
+    assert!(once_claimed(&active));
+    assert!(once_run_finished(&active));
+}
+
+#[test]
+fn event_triggers_toml_roundtrip_validation_and_matching() {
+    let secret_hash = hash_webhook_secret("super-secret-token");
+    assert!(secret_hash.starts_with("sha256:"));
+    assert!(decode_secret_hash(&secret_hash).is_some());
+
+    let schedules = Schedules {
+        schedule: vec![Schedule {
+            id: "event-hub".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: TEST_CWD.into(),
+            command: vec!["claude".into()],
+            prompt: "handle event".into(),
+            triggers: vec![
+                AutomationEventTrigger::Github {
+                    event: "ci_completed".into(),
+                    repo: Some("craftowen/krill".into()),
+                    branch: Some("dev".into()),
+                    from: Some("owen".into()),
+                },
+                AutomationEventTrigger::Google {
+                    event: "gmail.new_email".into(),
+                    from: Some("alerts@vendor.com".into()),
+                    subject: Some("invoice".into()),
+                },
+                AutomationEventTrigger::Connector {
+                    source: "slack".into(),
+                    channel: Some("#ops".into()),
+                    from: Some("alice".into()),
+                    contains: Some("deploy".into()),
+                },
+                AutomationEventTrigger::Webhook {
+                    hook_id: "deploy_hook_01".into(),
+                    secret_hash: Some(secret_hash.clone()),
+                    filter: Some(WebhookFilter {
+                        contains: Some("release".into()),
+                        clauses: vec![
+                            WebhookWhere {
+                                path: "action".into(),
+                                op: WebhookFilterOp::Eq,
+                                value: Some("published".into()),
+                                values: Vec::new(),
+                            },
+                            WebhookWhere {
+                                path: "env".into(),
+                                op: WebhookFilterOp::In,
+                                value: None,
+                                values: vec!["prod".into(), "staging".into()],
+                            },
+                            WebhookWhere {
+                                path: "release.tag".into(),
+                                op: WebhookFilterOp::Exists,
+                                value: None,
+                                values: Vec::new(),
+                            },
+                            WebhookWhere {
+                                path: "draft".into(),
+                                op: WebhookFilterOp::NotExists,
+                                value: None,
+                                values: Vec::new(),
+                            },
+                        ],
+                    }),
+                },
+            ],
+            ..Default::default()
+        }],
+    };
+    let serialized = toml::to_string(&schedules).unwrap();
+    let reparsed = Schedules::parse(&serialized).unwrap();
+    assert_eq!(reparsed, schedules);
+
+    let triggers = &reparsed.schedule[0].triggers;
+    // GitHub: ci_completed matches ci_finished event and checks repo/branch/from.
+    let gh_ok = AutomationIncomingEvent {
+        source: "github".into(),
+        event: "ci_finished".into(),
+        repo: Some("CraftOwen/Krill".into()),
+        branch: Some("dev".into()),
+        actor: Some("Owen".into()),
+        ..Default::default()
+    };
+    assert!(matches_event(&triggers[0], &gh_ok));
+    let mut gh_wrong_branch = gh_ok.clone();
+    gh_wrong_branch.branch = Some("main".into());
+    assert!(!matches_event(&triggers[0], &gh_wrong_branch));
+
+    // Google: gmail source matches gmail.new_email trigger.
+    let google_ok = AutomationIncomingEvent {
+        source: "gmail".into(),
+        event: "new_email".into(),
+        actor: Some("Billing <alerts@vendor.com>".into()),
+        subject: Some("Monthly Invoice #42".into()),
+        ..Default::default()
+    };
+    assert!(matches_event(&triggers[1], &google_ok));
+
+    // Connector: slack channel strips leading # and checks contains.
+    let slack_ok = AutomationIncomingEvent {
+        source: "slack".into(),
+        event: "message".into(),
+        channel: Some("ops".into()),
+        actor: Some("Alice".into()),
+        text: Some("Please DEPLOY v0.4.13".into()),
+        ..Default::default()
+    };
+    assert!(matches_event(&triggers[2], &slack_ok));
+
+    // Webhook: matches hook_id, contains, and JSON dot-path clauses.
+    let wh_ok = AutomationIncomingEvent {
+        source: "webhook".into(),
+        event: "call".into(),
+        hook_id: Some("deploy_hook_01".into()),
+        payload_json: Some(
+            r#"{"action":"published","env":"prod","release":{"tag":"v0.4.13"}}"#.into(),
+        ),
+        ..Default::default()
+    };
+    assert!(matches_event(&triggers[3], &wh_ok));
+    let mut wh_bad_env = wh_ok.clone();
+    wh_bad_env.payload_json =
+        Some(r#"{"action":"published","env":"dev","release":{"tag":"v0.4.13"}}"#.into());
+    assert!(!matches_event(&triggers[3], &wh_bad_env));
+
+    // Validation rejects duplicate webhook triggers, unknown events, and workflow_finished without --once --by.
+    assert!(
+        validate_event_triggers(
+            &[
+                AutomationEventTrigger::Webhook {
+                    hook_id: "h1".into(),
+                    secret_hash: None,
+                    filter: None,
+                },
+                AutomationEventTrigger::Webhook {
+                    hook_id: "h2".into(),
+                    secret_hash: None,
+                    filter: None,
+                },
+            ],
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_event_triggers(
+            &[AutomationEventTrigger::Github {
+                event: "workflow_finished".into(),
+                repo: None,
+                branch: None,
+                from: None,
+            }],
+            Some(&ScheduleOnce { by_ms: None }),
+        )
+        .is_err()
+    );
+    assert!(
+        validate_event_triggers(
+            &[AutomationEventTrigger::Github {
+                event: "bogus_event".into(),
+                repo: None,
+                branch: None,
+                from: None,
+            }],
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn fire_event_request_redacts_secrets_and_roundtrips_control_ipc() {
+    use crate::control::{Reply, Request};
+    use crate::screen::Msg as _;
+
+    let req = FireEventRequest {
+        event: AutomationIncomingEvent {
+            key: Some("delivery-1".into()),
+            source: "webhook".into(),
+            event: "call".into(),
+            occurred_at_ms: 1_700_000_000_000,
+            hook_id: Some("wh_abc".into()),
+            payload_json: Some(r#"{"ok":true}"#.into()),
+            ..Default::default()
+        },
+        raw_body: Some(br#"{"ok":true}"#.to_vec()),
+        signature: Some("sha256=secret_signature_value".into()),
+        bearer_token: Some("super_secret_bearer_token".into()),
+    };
+    let debug = format!("{req:?}");
+    assert!(!debug.contains("secret_signature_value"));
+    assert!(!debug.contains("super_secret_bearer_token"));
+    assert!(debug.contains("[REDACTED]"));
+
+    let frame = Request::FireAutomationEvent(req.clone()).encode().unwrap();
+    let (kind, body) = crate::ipc::read_frame(&mut std::io::Cursor::new(&frame))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Request::decode(kind, &body).unwrap(),
+        Request::FireAutomationEvent(req)
+    );
+
+    let resp = FireEventResponse {
+        matched_ids: vec!["a".into()],
+        triggered_ids: vec!["a".into()],
+        skipped_ids: Vec::new(),
+        rejected_auth_ids: Vec::new(),
+    };
+    let rframe = Reply::AutomationEventFired(resp.clone()).encode().unwrap();
+    let (rkind, rbody) = crate::ipc::read_frame(&mut std::io::Cursor::new(&rframe))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Reply::decode(rkind, &rbody).unwrap(),
+        Reply::AutomationEventFired(resp)
+    );
+}

@@ -325,6 +325,12 @@ catalog! {
         FOOTER_AUTO_NOTE => ("저장하면 일시정지할 때까지 스케줄에 따라 자동 실행됩니다.", "Once saved, runs automatically on schedule until paused."),
         CREATE_BTN => ("만들기", "Create"),
         SAVE_CHANGES_BTN => ("변경사항 저장", "Save Changes"),
+        BADGE_ONCE => ("1회", "Once"),
+        BADGE_EVENT_ONLY => ("이벤트", "Event"),
+        META_TRIGGERS => ("이벤트 트리거", "Event triggers"),
+        NEXT_RUN_ON_EVENT => ("이벤트 대기", "On event"),
+        NEXT_RUN_ONCE_DEADLINE => ("마감 · {time}", "By {time}"),
+        TRIGGERS_NONE => ("없음", "None"),
     }
     bots {
         TITLE => ("봇", "Bots"),

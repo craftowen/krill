@@ -15,7 +15,7 @@ pub fn run_outcome_for(phase: &str, status: Option<i32>) -> RunOutcome {
         "finished" if status.is_none_or(|s| s == 0) => RunOutcome::Succeeded,
         "finished" | "failed" => RunOutcome::Failed,
         "spawned" | "started" => RunOutcome::Active,
-        "skipped" => RunOutcome::Skipped,
+        p if p == "skipped" || p.starts_with("skipped_") => RunOutcome::Skipped,
         _ => RunOutcome::Unknown,
     }
 }
