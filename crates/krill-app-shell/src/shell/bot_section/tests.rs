@@ -5014,3 +5014,102 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
         "RegenerateBotChatTitle RPC must be dispatched"
     );
 }
+
+#[gpui::test]
+fn opening_bot_home_with_exited_agent_state_resumes_in_place_even_if_summary_live_stale(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotRpcRequest, BotRpcResponse, BotSessionKind};
+    use krill_proto::control::{AgentState, AgentStatus};
+    use std::sync::Mutex;
+
+    let (view, cx) = open(cx, state_path("exited-agent-stale-live-home"));
+    let rpc_calls: Arc<Mutex<Vec<BotRpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_ref = Arc::clone(&rpc_calls);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        calls_ref.lock().unwrap().push(req.clone());
+        match req {
+            BotRpcRequest::StartBotSession { bot_id, .. } => Ok(BotRpcResponse::SessionStarted {
+                bot_id: bot_id.clone(),
+                session_id: SessionId(701),
+                pid: 9901,
+            }),
+            _ => Ok(BotRpcResponse::Ok),
+        }
+    });
+
+    // Simulate a stale bot snapshot where `live` is still `true` while sidebar already reports
+    // `AgentState::Exited` (bare fallback zsh PTY).
+    let mut stale_live_home = chat("fixer", 700, "크릴 에러 수정봇");
+    stale_live_home.live = true;
+    stale_live_home.kind = BotSessionKind::Home;
+    let fixer_row = bot("fixer", "크릴 에러 수정봇", "", vec![stale_live_home]);
+    let snap = sidebar::Snapshot {
+        sessions: vec![sidebar::Session {
+            id: SessionId(700),
+            status: AgentStatus {
+                state: AgentState::Exited,
+                agent: "agy".into(),
+                ..AgentStatus::UNKNOWN
+            },
+            worktree: None,
+            cwd: None,
+            account: None,
+        }],
+        trees: std::collections::BTreeMap::new(),
+    };
+
+    let initial_pane = view.update(cx, |s, cx| {
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(0, vec![fixer_row], Vec::new(), cx);
+        s.sidebar
+            .update(cx, |sb, cx| sb.connect_source(Arc::new(Memory(snap)), cx));
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, SessionId(700));
+        pane
+    });
+    cx.run_until_parked();
+
+    view.update(cx, |s, cx| {
+        s.open_bot_home_on(&HostId::Local, BotId::new("fixer").unwrap(), None, cx);
+    });
+    cx.run_until_parked();
+
+    let calls = rpc_calls.lock().unwrap();
+    let started: Vec<_> = calls
+        .iter()
+        .filter_map(|r| match r {
+            BotRpcRequest::StartBotSession { bot_id, .. } => Some(bot_id.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        vec!["fixer".to_owned()],
+        "clicking a bot whose Home Chat agent exited must route through StartBotSession even before s.live refreshes"
+    );
+
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.layout.session(initial_pane),
+            Some(SessionId(701)),
+            "existing Home Chat pane must be rebound in place to the resumed session"
+        );
+        let fixer = s
+            .sidebar_bots
+            .iter()
+            .find(|b| b.id.as_str() == "fixer")
+            .unwrap();
+        let resumed = fixer
+            .sessions
+            .iter()
+            .find(|sess| sess.session_id == SessionId(701))
+            .unwrap();
+        assert_eq!(
+            resumed.kind,
+            BotSessionKind::Home,
+            "resumed replacement must be tagged Home rather than secondary Chat"
+        );
+    });
+}

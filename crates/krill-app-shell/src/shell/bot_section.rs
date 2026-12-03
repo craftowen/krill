@@ -506,7 +506,10 @@ impl Shell {
             .sidebar_bots
             .iter()
             .find(|b| &b.host == host && b.id == bot_id);
-        if let Some(live) = bot.and_then(live_bot_home_session) {
+        if let Some(live) = bot.and_then(live_bot_home_session).filter(|s| {
+            self.session_agent_state(host, s.session_id, cx)
+                != krill_proto::control::AgentState::Exited
+        }) {
             let session = live.session_id;
             if let Some(draft) = kickoff {
                 self.bot_ui.panel.pending_draft = Some((host.clone(), bot_id.clone(), draft));
@@ -521,14 +524,18 @@ impl Shell {
             cx.notify();
             return;
         }
+        let existing_home_pane = bot
+            .and_then(bot_home_session_record)
+            .and_then(|s| self.tab_pane_for_machine_session(host, s.session_id, cx))
+            .map(|(_, pane)| pane);
         if as_draft {
             if let Some(draft) = kickoff {
                 self.bot_ui.panel.pending_draft = Some((host.clone(), bot_id.clone(), draft));
             }
-            self.start_bot_session_on(host, bot_id, None, cx);
+            self.start_bot_session_in_on(host, bot_id, None, existing_home_pane, cx);
             return;
         }
-        self.start_bot_session_on(host, bot_id, kickoff, cx);
+        self.start_bot_session_in_on(host, bot_id, kickoff, existing_home_pane, cx);
     }
 
     /// Opens a bot's Home Chat on `host`: focuses its live session, or starts one (with `kickoff`
@@ -646,7 +653,10 @@ impl Shell {
                             .iter()
                             .find(|b| b.host == host && b.id == bot_id)
                             .and_then(live_bot_home_session)
-                            .is_some();
+                            .is_some_and(|s| {
+                                this.session_agent_state(&host, s.session_id, cx)
+                                    != krill_proto::control::AgentState::Exited
+                            });
                         let new_summary = krill_proto::bots::BotSessionSummary {
                             session_id,
                             bot_id: bot_id.clone(),
@@ -676,7 +686,7 @@ impl Shell {
                                 existing.last_error = None;
                             } else {
                                 // krilld lists the Home Chat first, then newest.
-                                let at = usize::from(live_bot_home_session(row).is_some());
+                                let at = usize::from(has_live_home);
                                 row.sessions.insert(at, new_summary.clone());
                             }
                         }
@@ -691,7 +701,7 @@ impl Shell {
                                 existing.pid = pid;
                                 existing.last_error = None;
                             } else {
-                                let at = usize::from(live_bot_home_session(row).is_some());
+                                let at = usize::from(has_live_home);
                                 row.sessions.insert(at, new_summary);
                             }
                         }
@@ -711,7 +721,7 @@ impl Shell {
                                 &host, &bot_id, session_id, pane, bot_folder, cx,
                             );
                         } else {
-                            this.open_bot_session_on(&host, &bot_id, session_id, cx);
+                            this.open_bot_session_on_inner(&host, &bot_id, session_id, false, cx);
                         }
                         this.refresh_bots_for_host(&host, true, cx);
                     }
@@ -835,6 +845,17 @@ impl Shell {
         session: krill_proto::SessionId,
         cx: &mut Context<Self>,
     ) {
+        self.open_bot_session_on_inner(host, bot_id, session, true, cx);
+    }
+
+    fn open_bot_session_on_inner(
+        &mut self,
+        host: &HostId,
+        bot_id: &BotId,
+        session: krill_proto::SessionId,
+        allow_resume: bool,
+        cx: &mut Context<Self>,
+    ) {
         use krill_proto::os::ffi::OsStrExt as _;
         let bot = self
             .sidebar_bots
@@ -843,17 +864,23 @@ impl Shell {
             .cloned();
         // CHAT-1: Opening an exited/dormant Home Chat resumes it cleanly through
         // `StartBotSession` (`DAEMON-10`) instead of attaching a cold dead pane or spawning a
-        // bare `Program::Login` shell.
-        if let Some(ref b) = bot
+        // bare `Program::Login` shell. Also catch live bare-shell PTYs whose agent has already
+        // exited (`AgentState::Exited`) before the next bot snapshot poll clears `s.live`.
+        if allow_resume
+            && let Some(ref b) = bot
             && !b.paused
+            && is_bot_home_session_record(b, session)
             && b.sessions.iter().any(|s| {
                 s.session_id == session
-                    && !s.live
-                    && s.link_id.is_none()
-                    && s.kind == krill_proto::bots::BotSessionKind::Home
+                    && (!s.live
+                        || self.session_agent_state(host, session, cx)
+                            == krill_proto::control::AgentState::Exited)
             })
         {
-            self.start_bot_session_on(host, bot_id.clone(), None, cx);
+            let existing_pane = self
+                .tab_pane_for_machine_session(host, session, cx)
+                .map(|(_, pane)| pane);
+            self.start_bot_session_in_on(host, bot_id.clone(), None, existing_pane, cx);
             return;
         }
         if let Some(meta) = bot.as_ref().map(SidebarBot::session_meta) {

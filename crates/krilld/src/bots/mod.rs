@@ -215,7 +215,7 @@ impl BotsManager {
         }
         self.ensure_runtime_rehydrated(registry);
         self.groups
-            .reconcile_live_sessions(|sid| registry.is_session_live(sid));
+            .reconcile_live_sessions(|sid| registry.is_bot_session_live(sid));
         self.reconcile_enabled_workers();
         let cut_turns = self.runtime.pending_unnotified_restart_cuts();
         if !cut_turns.is_empty() {
@@ -1050,7 +1050,7 @@ impl BotsManager {
         let target = {
             let mut active = lock(&self.active_cron_sessions);
             match active.get(&key).copied() {
-                Some(sid) if registry.is_agent_session_active(sid) => Some(sid),
+                Some(sid) if registry.is_bot_session_live(sid) => Some(sid),
                 Some(_) => {
                     active.remove(&key);
                     None
@@ -1070,7 +1070,7 @@ impl BotsManager {
                     return Ok(());
                 }
                 Err(err) => {
-                    if registry.is_agent_session_active(sid) {
+                    if registry.is_bot_session_live(sid) {
                         let start_err = runtime::BotStartError::Other(err);
                         self.scheduler_state
                             .record_schedule_error(
@@ -1129,9 +1129,7 @@ impl BotsManager {
         lock(&self.active_cron_sessions)
             .get(&(bot_id.clone(), sched_id.to_owned()))
             .copied()
-            .is_some_and(|sid| {
-                registry.is_agent_session_active(sid) && self.runtime.turn_running(sid)
-            })
+            .is_some_and(|sid| registry.is_bot_session_live(sid) && self.runtime.turn_running(sid))
     }
 
     /// Cleanly shuts down all lazy background components.
@@ -3277,7 +3275,7 @@ impl BotsManager {
                     // Deliver to the originating live group/linked session when still alive
                     // before falling back to private Home (`BOT-17`), and log failures.
                     let delivered_origin = if let Some(origin_sid) = outcome.origin_session_id
-                        && registry.is_agent_session_active(origin_sid)
+                        && registry.is_bot_session_live(origin_sid)
                         && self.runtime.session_belongs_to_bot(origin_sid, &bot.id)
                     {
                         if self
