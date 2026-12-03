@@ -3505,7 +3505,8 @@ mod prompt_cache_timer_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         const SESSION: SessionId = SessionId(894);
-        let t0 = 1_760_000_000_000_u64;
+        let t0_secs = 1_760_000_000_u64;
+        let t0_ms = t0_secs * 1_000;
         let (shell, cx) = open(cx, state_path("prompt-cache-live-tick"));
         let key = super::super::local_key(SESSION);
 
@@ -3518,7 +3519,7 @@ mod prompt_cache_timer_tests {
         shell.update(cx, |s, cx| {
             s.sidebar_collapsed = true;
             s.panel_collapsed = true;
-            s.chat.now_override = Some(t0);
+            s.chat.now_override = Some(t0_secs);
             let pane = s.layout.focused().unwrap();
             s.layout.set_session(pane, SESSION);
             s.layout.set_chat_view(pane, true);
@@ -3542,7 +3543,7 @@ mod prompt_cache_timer_tests {
                     context_usage: Some(ContextUsageSnapshot {
                         input_tokens: 1_000,
                         context_window_tokens: 100_000,
-                        captured_at_ms: t0,
+                        captured_at_ms: t0_ms,
                         ..Default::default()
                     }),
                     session_id: "cache-tick".into(),
@@ -3561,7 +3562,7 @@ mod prompt_cache_timer_tests {
 
         // Advance 1s -> still within 2s TTL, timer stays active and pill stays visible.
         shell.update(cx, |s, _| {
-            s.chat.now_override = Some(t0 + 1_000);
+            s.chat.now_override = Some(t0_secs + 1);
         });
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
@@ -3570,7 +3571,7 @@ mod prompt_cache_timer_tests {
 
         // Advance past 2s TTL -> next 1s tick re-renders, hides the pill, and stops the timer.
         shell.update(cx, |s, _| {
-            s.chat.now_override = Some(t0 + 2_000);
+            s.chat.now_override = Some(t0_secs + 2);
         });
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();

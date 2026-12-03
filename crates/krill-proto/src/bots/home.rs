@@ -740,7 +740,7 @@ pub fn strip_recent_chats_block(text: &str) -> &str {
     let body_and_rest = after_header.get(open_nl.saturating_add(1)..).unwrap_or("");
     let mut offset = 0usize;
     for raw_line in body_and_rest.split('\n') {
-        let clean = raw_line.trim_end_matches('\r');
+        let clean = raw_line.trim_end();
         let next_offset = offset
             .saturating_add(raw_line.len())
             .saturating_add(usize::from(

@@ -386,7 +386,7 @@ fn main() -> ExitCode {
                                 && let Err(err) = r.auto_release_completed_workers(&bot_state_dir)
                             {
                                 tracing::warn!(
-                                    error = %err,
+                                    kind = ?err.kind(),
                                     "periodic orchestration worker auto-release failed"
                                 );
                             }

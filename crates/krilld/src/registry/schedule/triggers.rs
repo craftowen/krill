@@ -579,6 +579,9 @@ impl LoopbackWebhookServer {
                                 })
                                 .is_ok();
                             if !acquired {
+                                drop(stream.set_nonblocking(true));
+                                let mut drain = [0u8; 4096];
+                                drop(stream.read(&mut drain));
                                 drop(stream.set_nonblocking(false));
                                 drop(stream.set_write_timeout(Some(Duration::from_secs(1))));
                                 drop(write_http_response(
@@ -586,6 +589,7 @@ impl LoopbackWebhookServer {
                                     503,
                                     r#"{"error":"too many concurrent webhook requests"}"#,
                                 ));
+                                drop(stream.shutdown(std::net::Shutdown::Write));
                                 continue;
                             }
                             let guard = ActiveConnGuard {
@@ -600,7 +604,7 @@ impl LoopbackWebhookServer {
                                 })
                             {
                                 tracing::warn!(
-                                    error = %err,
+                                    kind = ?err.kind(),
                                     "failed to spawn webhook connection worker"
                                 );
                             }

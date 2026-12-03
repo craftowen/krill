@@ -414,7 +414,6 @@ impl SharedCodexServerManager {
         };
         if !supported {
             tracing::info!(
-                binary = %exe.display(),
                 "codex app-server with ws capability-token auth unsupported by binary; falling back to standalone codex"
             );
             return None;
@@ -445,7 +444,6 @@ impl SharedCodexServerManager {
                 let mut inner = lock(&self.inner);
                 inner.support_cache.insert(epoch, false);
                 tracing::warn!(
-                    binary = %exe.display(),
                     "codex app-server rejected listen/auth flags; marking binary epoch unsupported"
                 );
                 None
@@ -461,7 +459,6 @@ impl SharedCodexServerManager {
                     inner.support_cache.insert(epoch, false);
                     inner.failures.remove(&account_key);
                     tracing::warn!(
-                        codex_home = %account_key.display(),
                         failures = next_failures,
                         reason,
                         "shared codex app-server failed repeatedly; marking epoch unsupported and falling back"
@@ -480,7 +477,6 @@ impl SharedCodexServerManager {
                         },
                     );
                     tracing::warn!(
-                        codex_home = %account_key.display(),
                         failures = next_failures,
                         backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
                         reason,

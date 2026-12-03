@@ -9372,6 +9372,7 @@ mod orchestration_delivery_tests {
         std::fs::create_dir_all(&dir)?;
 
         let (daemon_end, holder_end) = UnixStream::pair()?;
+        holder_end.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut holder_link = Link::new(OwnedFd::from(holder_end));
         for m in [
             FromHolder::Hello {
@@ -9512,13 +9513,14 @@ mod orchestration_delivery_tests {
         std::fs::write(
             dir.join(krill_proto::agent::FILE_NAME),
             format!(
-                "permission = \"manual\"\n[profiles.claude]\nname = \"Claude\"\nlaunch = [{:?}]\n[profiles.codex]\nname = \"Codex\"\nlaunch = [{:?}]\n",
+                "permission = \"manual\"\n[agent.claude]\nname = \"Claude\"\nlaunch = [{:?}]\n[agent.codex]\nname = \"Codex\"\nlaunch = [{:?}]\n",
                 fake_bin.to_str().unwrap(),
                 fake_bin.to_str().unwrap(),
             ),
         )?;
 
         let (daemon_end, holder_end) = UnixStream::pair()?;
+        holder_end.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut holder_link = Link::new(OwnedFd::from(holder_end));
         for m in [
             FromHolder::Hello {
@@ -9715,12 +9717,13 @@ mod orchestration_delivery_tests {
         std::fs::write(
             dir.join(krill_proto::agent::FILE_NAME),
             format!(
-                "permission = \"manual\"\n[profiles.custom]\nname = \"Custom\"\nlaunch = [{:?}]\n",
+                "permission = \"manual\"\n[agent.custom]\nname = \"Custom\"\nlaunch = [{:?}]\n",
                 fake_bin.to_str().unwrap(),
             ),
         )?;
 
         let (daemon_end, holder_end) = UnixStream::pair()?;
+        holder_end.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut holder_link = Link::new(OwnedFd::from(holder_end));
         for m in [
             FromHolder::Hello {
@@ -9781,32 +9784,37 @@ mod orchestration_delivery_tests {
             4_000,
         )?;
 
-        let holder_thread = std::thread::spawn(move || {
-            let pkt = holder_link.recv().unwrap().unwrap();
-            let ToHolder::Spawn { req, id, .. } = ToHolder::decode(pkt.frame()).unwrap() else {
-                panic!("expected Spawn");
+        let holder_thread = std::thread::spawn(move || -> Option<(Link, UnixStream)> {
+            let pkt = holder_link.recv().ok()??;
+            let ToHolder::Spawn { req, id, .. } = ToHolder::decode(pkt.frame()).ok()? else {
+                return None;
             };
-            let (master, mut pty_peer) = UnixStream::pair().unwrap();
+            let (master, mut pty_peer) = UnixStream::pair().ok()?;
             holder_link
                 .send(
-                    &FromHolder::Spawned { req, id, pid: 902 }.encode().unwrap(),
+                    &FromHolder::Spawned { req, id, pid: 902 }.encode().ok()?,
                     &[master.as_fd()],
                 )
-                .unwrap();
+                .ok()?;
             // Emit initial prompt bytes so `wait_for_agent_ready` sees non-empty ready PTY.
-            pty_peer.write_all(b"ready> ").unwrap();
-            (holder_link, pty_peer)
+            pty_peer.write_all(b"ready> ").ok()?;
+            Some((holder_link, pty_peer))
         });
 
-        let (reply, mut pty_peer) = std::thread::scope(|scope| {
+        let (reply_res, pty_peer) = std::thread::scope(|scope| {
             let holder = reg.holder.as_ref().unwrap();
             let pump = scope.spawn(move || holder.run(link, |_, _| {}));
-            let reply = reg.fork_chat_session(&peer, old_sid, 0, None).unwrap();
-            let (holder_link, pty_peer) = holder_thread.join().unwrap();
-            drop(holder_link);
+            let reply_res = reg.fork_chat_session(&peer, old_sid, 0, None);
+            let joined = holder_thread.join().unwrap();
+            let pty_peer = joined.map(|(holder_link, pty_peer)| {
+                drop(holder_link);
+                pty_peer
+            });
             pump.join().unwrap();
-            (reply, pty_peer)
+            (reply_res, pty_peer)
         });
+        let reply = reply_res.unwrap();
+        let mut pty_peer = pty_peer.expect("holder should have received Spawn");
         assert!(matches!(reply, Reply::ChatSessionForked { .. }));
 
         // Read the delivered handoff prompt written to the newly spawned PTY.

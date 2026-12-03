@@ -14131,6 +14131,9 @@ mod host_fence_tests {
                     precheck: mk_input(window, cx),
                     workspace_mode: krill_proto::schedule::WorkspaceMode::Reuse,
                     enabled: true,
+                    triggers: Vec::new(),
+                    once: None,
+                    created_at_ms: None,
                     error: None,
                 });
                 prompt.update(cx, |ta, cx| {

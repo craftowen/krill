@@ -43,6 +43,9 @@ pub(super) struct ScheduleModal {
     pub precheck: gpui::Entity<InputState>,
     pub workspace_mode: WorkspaceMode,
     pub enabled: bool,
+    pub triggers: Vec<krill_proto::schedule::AutomationEventTrigger>,
+    pub once: Option<krill_proto::schedule::ScheduleOnce>,
+    pub created_at_ms: Option<u64>,
     pub error: Option<SharedString>,
 }
 
@@ -424,6 +427,9 @@ impl SettingsView {
             ),
             workspace_mode,
             enabled,
+            triggers: existing.map_or_else(Vec::new, |s| s.triggers.clone()),
+            once: existing.and_then(|s| s.once.clone()),
+            created_at_ms: existing.and_then(|s| s.created_at_ms),
             error: None,
         });
         if let Some(modal) = &self.schedule_modal {
@@ -561,11 +567,20 @@ impl SettingsView {
             .as_deref()
             .and_then(|old_id| self.services.schedules.iter().find(|s| s.id == old_id))
             .cloned();
-        let (existing_triggers, existing_once, existing_created_at_ms) = existing_schedule
-            .map_or_else(
-                || (Vec::new(), None, None),
-                |s| (s.triggers, s.once, s.created_at_ms),
-            );
+        let existing_triggers = if modal.triggers.is_empty() {
+            existing_schedule
+                .as_ref()
+                .map_or_else(Vec::new, |s| s.triggers.clone())
+        } else {
+            modal.triggers.clone()
+        };
+        let existing_once = modal
+            .once
+            .clone()
+            .or_else(|| existing_schedule.as_ref().and_then(|s| s.once.clone()));
+        let existing_created_at_ms = modal
+            .created_at_ms
+            .or_else(|| existing_schedule.as_ref().and_then(|s| s.created_at_ms));
         let allow_event_only = krill_proto::schedule::is_event_only_schedule(&cron)
             && (!existing_triggers.is_empty() || existing_once.is_some());
 
