@@ -519,6 +519,120 @@ fn settings_parse_defaults_and_zoom() {
 }
 
 #[test]
+fn default_theme_is_dark_and_explicit_choices_roundtrip() {
+    assert_eq!(ThemeChoice::default(), ThemeChoice::Dark);
+    assert_eq!(Settings::default().theme, ThemeChoice::Dark);
+    assert_eq!(Settings::parse("").unwrap().theme, ThemeChoice::Dark);
+    assert_eq!(
+        Settings::parse("notifications = false\n").unwrap().theme,
+        ThemeChoice::Dark
+    );
+    assert_eq!(
+        serde_json::from_str::<Settings>("{}").unwrap().theme,
+        ThemeChoice::Dark
+    );
+
+    for (raw, expected) in [
+        ("dark", ThemeChoice::Dark),
+        ("light", ThemeChoice::Light),
+        ("system", ThemeChoice::System),
+    ] {
+        let parsed = Settings::parse(&format!("theme = \"{raw}\"\n")).unwrap();
+        assert_eq!(parsed.theme, expected, "{raw}");
+        assert_eq!(
+            Settings::parse(&parsed.to_toml()).unwrap().theme,
+            expected,
+            "{raw} roundtrip"
+        );
+    }
+}
+
+#[gpui::test]
+fn default_dark_theme_ignores_light_os_appearance_and_explicit_modes_work(cx: &mut TestAppContext) {
+    let d = dir("default-dark-theme");
+    init(cx, &d);
+
+    // Missing settings.toml defaults to Dark even when OS/window appearance is Light or changes.
+    cx.update(|cx| {
+        assert_eq!(current(cx).theme, ThemeChoice::Dark);
+        assert_eq!(cx.theme().mode, ThemeMode::Dark);
+        assert_eq!(crate::ui::palette(cx), &crate::ui::GRAPHITE);
+    });
+    for appearance in [
+        gpui::WindowAppearance::Light,
+        gpui::WindowAppearance::VibrantLight,
+    ] {
+        cx.update(|cx| system_appearance_changed(appearance, cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cx.theme().mode, ThemeMode::Dark);
+            assert_eq!(crate::ui::palette(cx), &crate::ui::GRAPHITE);
+        });
+    }
+
+    // Existing settings.toml with `theme` omitted also defaults to Dark and ignores Light OS changes.
+    fs::write(d.join(SETTINGS_FILE), "notifications = false\n").unwrap();
+    cx.update(reload);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(current(cx).theme, ThemeChoice::Dark);
+        assert_eq!(cx.theme().mode, ThemeMode::Dark);
+        system_appearance_changed(gpui::WindowAppearance::Light, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(cx.theme().mode, ThemeMode::Dark));
+
+    // Explicit System choice still tracks OS/window appearance changes.
+    cx.update(|cx| edit(cx, |s| s.theme = ThemeChoice::System));
+    cx.run_until_parked();
+    cx.update(|cx| system_appearance_changed(gpui::WindowAppearance::Light, cx));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(current(cx).theme, ThemeChoice::System);
+        assert_eq!(cx.theme().mode, ThemeMode::Light);
+        assert_eq!(crate::ui::palette(cx), &crate::ui::LIGHT);
+    });
+    cx.update(|cx| system_appearance_changed(gpui::WindowAppearance::Dark, cx));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(cx.theme().mode, ThemeMode::Dark);
+        assert_eq!(crate::ui::palette(cx), &crate::ui::GRAPHITE);
+    });
+    let saved_system =
+        Settings::parse(&fs::read_to_string(d.join(SETTINGS_FILE)).unwrap()).unwrap();
+    assert_eq!(saved_system.theme, ThemeChoice::System);
+
+    // Explicit Light choice stays Light even when OS/window appearance changes to Dark.
+    cx.update(|cx| edit(cx, |s| s.theme = ThemeChoice::Light));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(current(cx).theme, ThemeChoice::Light);
+        assert_eq!(cx.theme().mode, ThemeMode::Light);
+        system_appearance_changed(gpui::WindowAppearance::Dark, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(cx.theme().mode, ThemeMode::Light);
+        assert_eq!(crate::ui::palette(cx), &crate::ui::LIGHT);
+    });
+    let saved_light = Settings::parse(&fs::read_to_string(d.join(SETTINGS_FILE)).unwrap()).unwrap();
+    assert_eq!(saved_light.theme, ThemeChoice::Light);
+
+    // Switching back to explicit Dark restores Dark and ignores Light OS appearance.
+    cx.update(|cx| edit(cx, |s| s.theme = ThemeChoice::Dark));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(current(cx).theme, ThemeChoice::Dark);
+        assert_eq!(cx.theme().mode, ThemeMode::Dark);
+        system_appearance_changed(gpui::WindowAppearance::Light, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(cx.theme().mode, ThemeMode::Dark));
+
+    fs::remove_dir_all(&d).ok();
+}
+
+#[test]
 fn terminal_typography_and_visual_settings_defaults_and_clamping() {
     let def = Settings::default();
     assert_eq!(def.terminal_font_weight, 400);
@@ -3424,7 +3538,7 @@ fn owe658_terminal_settings_defaults_and_serialization(cx: &mut TestAppContext) 
     assert_eq!(s.terminal_cursor_shape, TerminalCursorShape::Block);
     assert!(s.terminal_cursor_blink && !s.option_as_meta && !s.copy_on_select);
     // 새 키가 없는 기존 파일도 그대로 읽힌다(빠진 키는 기본값).
-    assert_eq!(Settings::parse("theme = \"system\"\n").unwrap(), s);
+    assert_eq!(Settings::parse("theme = \"dark\"\n").unwrap(), s);
     let parsed = Settings::parse(
         "terminal_font_family = \"Monaco\"\nterminal_cursor_shape = \"bar\"\n\
          terminal_cursor_blink = true\noption_as_meta = true\ncopy_on_select = true\n",
