@@ -149,6 +149,7 @@ function fixture(options = {}) {
     sessions: new Map([[7, options.session || { id: 7, state: "Waiting", cwd: "/work" }]]),
     connection: { phase: options.phase || "ready" },
     drafts: new Map(),
+    ...(options.chatCache ? { chatCache: options.chatCache } : {}),
     snapshot: { capabilities: options.capabilities || {} },
   };
   const root = new Element("root"),
@@ -206,6 +207,7 @@ function fixture(options = {}) {
     sessionId: 7,
     visible: options.visible,
     botSession: options.botSession,
+    onSendExited: options.onSendExited,
     getQuestion: options.getQuestion,
     onAnswerQuestion: options.onAnswerQuestion,
     onSwitchTerm: () => term++,
@@ -8418,6 +8420,217 @@ async function unboundEmptyAndVisibilityTransitions() {
         fx.dispose();
       }
       console.log("PASS bot initial chat_composer empty-generation acceptance, cold-catalog retry convergence, chat async scroll guard, and BC-11..18 regressions");
+    }
+
+    // MOB-BOT-1, MOB-BOT-3, MOB-BOT-4, MOB-BOT-5, MOB-BOT-8 regressions
+    {
+      // MOB-BOT-1: newline-separated item.file_path renders attachment chips in user bubbles (including image-only)
+      const fImg = fixture({
+        capabilities: { chat_tail: true },
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? {
+                generation: "g-mob-bot-1",
+                agent: "agy",
+                bound: true,
+                page_start: 0,
+                next_offset: 100,
+                items: [
+                  {
+                    id: "u1",
+                    kind: "user",
+                    text: "이거 확인해줘",
+                    file_path: "/Users/macmini/Downloads/IMG_6269.PNG\n/tmp/shot2.heic\n/tmp/spec.pdf",
+                    at: "2026-12-03T09:55:54Z",
+                  },
+                  {
+                    id: "u2",
+                    kind: "user",
+                    text: "",
+                    file_path: "/tmp/only_image.png",
+                    at: "2026-12-03T09:56:00Z",
+                  },
+                ],
+              }
+            : {},
+      });
+      await flush();
+      const userCards = fImg.root.descendants().filter((n) => String(n.className || "").includes("chat-user-bubble"));
+      assert.equal(userCards.length, 2, "MOB-BOT-1: both user bubbles rendered");
+      const chips1 = userCards[0].descendants().filter((n) => String(n.className || "").includes("chat-user-attachment-chip"));
+      assert.deepEqual(
+        chips1.map((c) => c.textContent),
+        ["#1 IMG_6269.PNG", "#2 shot2.heic", "spec.pdf"],
+        "MOB-BOT-1: renders newline-separated image and file attachment chips",
+      );
+      const chips2 = userCards[1].descendants().filter((n) => String(n.className || "").includes("chat-user-attachment-chip"));
+      assert.deepEqual(chips2.map((c) => c.textContent), ["#1 only_image.png"], "MOB-BOT-1: image-only user bubble renders chip");
+      assert(!userCards[1].descendants().some((n) => n.className === "chat-md"), "MOB-BOT-1: image-only bubble omits empty chat-md body");
+      fImg.dispose();
+
+      // MOB-BOT-3: structured data.refusal on Action::Prompt error uses phone-worded refusal copy (wired to bots.js M.botRefusal)
+      const botsVm = { KrillMobile: {}, console, Date, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, navigator: {}, document: { hidden: false } };
+      vm.createContext(botsVm);
+      vm.runInContext(
+        fs.readFileSync(path.join(__dirname, "../src/mobile/assets/screens/bots.js"), "utf8"),
+        botsVm,
+      );
+      const fRef = fixture({
+        capabilities: { chat_tail: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return { generation: "g-ref", agent: "agy", bound: true, page_start: 0, next_offset: 0, items: [] };
+          }
+          if (req.action === "prompt") {
+            throw Object.assign(Error("Session 7: HTTP 401 /Users/macmini/secret"), {
+              data: { refusal: { code: "bot_paused", agent: "agy", detail: "크릴" } },
+            });
+          }
+          return {};
+        },
+      });
+      fRef.M.botRefusal = botsVm.KrillMobile.botRefusal;
+      await flush();
+      fRef.input("hello");
+      fRef.submit();
+      await flush();
+      assert(
+        fRef.errors.some((e) => String(e).includes("Bot '크릴' is paused")),
+        "MOB-BOT-3: cleanRpcError formats structured data.refusal via bots.js M.botRefusal: " + fRef.errors.join("; "),
+      );
+      fRef.dispose();
+
+      // MOB-BOT-4: exited bot chat with staged file attachment invokes onSendExited and forwards prompt to new sessionId
+      let openedForAtt = false;
+      const fEx = fixture({
+        capabilities: { chat_tail: true, file_attachments: true },
+        session: { id: 7, agent: "agy", state: "Exited", exited: true },
+        botSession: true,
+        onSendExited: async (text, meta) => {
+          openedForAtt = Boolean(meta?.keepAttachments) && text === undefined;
+          return 99;
+        },
+        attachFile: async () => ({
+          kind: "file",
+          attachmentId: "a".repeat(32),
+          name: "report.pdf",
+          size: 512,
+        }),
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? { generation: "g-ex", agent: "agy", bound: true, page_start: 0, next_offset: 0, items: [] }
+            : { sent: true },
+      });
+      await flush();
+      const exPicker = fEx.root.descendants().find((n) => n.tag === "input" && n.type === "file");
+      exPicker.files = [{ name: "report.pdf", type: "application/pdf", size: 512 }];
+      exPicker.dispatchEvent(new Event("change"));
+      await flush();
+      fEx.input("please review");
+      fEx.submit();
+      await flush();
+      assert.equal(openedForAtt, true, "MOB-BOT-4: exited bot chat with attachment calls onSendExited with keepAttachments");
+      const sentToNew = fEx.calls.find((c) => c.action === "prompt");
+      assert.equal(sentToNew?.session, 99, "MOB-BOT-4: prompt with attachment dispatched to newly opened bot session 99");
+      assert.deepEqual([...(sentToNew?.attachments || [])], ["a".repeat(32)]);
+      fEx.dispose();
+
+      // MOB-BOT-5: empty res.reset poll does not wipe pre-seeded optimistic bubble; confirms attachment-stripped prompt
+      let pollCount5 = 0;
+      const preCache = new Map([
+        [
+          7,
+          {
+            items: [],
+            offset: 0,
+            generation: "",
+            agent: "agy",
+            bound: false,
+            initialized: false,
+            loaded: false,
+            lastSuccess: 0,
+            retainedBytes: 0,
+            pages: [],
+            live: null,
+            progress: {
+              phase: "accepted",
+              text: "first bot prompt",
+              photo: true,
+              at: Date.now(),
+              canConfirm: true,
+              generation: "",
+              ids: new Set(),
+            },
+            sending: false,
+            disclosures: new Map(),
+            mounts: 0,
+            lastUsed: Date.now(),
+          },
+        ],
+      ]);
+      const fOpt = fixture({
+        capabilities: { chat_tail: true },
+        chatCache: preCache,
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            pollCount5++;
+            if (pollCount5 === 1) {
+              return { generation: "g-opt-1", agent: "agy", bound: true, reset: true, page_start: 0, next_offset: 0, items: [] };
+            }
+            return {
+              generation: "g-opt-1",
+              agent: "agy",
+              bound: true,
+              reset: false,
+              page_start: 0,
+              next_offset: 50,
+              items: [{ id: "u-arrived", kind: "user", text: "first bot prompt", file_path: "/tmp/img.png", at: Date.now() }],
+            };
+          }
+          return {};
+        },
+      });
+      await flush();
+      assert(
+        fOpt.root.descendants().some((n) => String(n.className || "").includes("chat-optimistic")),
+        "MOB-BOT-5: empty reset poll preserves optimistic bubble instead of flashing empty state",
+      );
+      fOpt.update();
+      await flush();
+      assert.equal(fOpt.entry.progress.confirmed, true, "MOB-BOT-5: attachment-stripped user item confirms optimistic progress");
+      assert(
+        !fOpt.root.descendants().some((n) => String(n.className || "").includes("chat-optimistic")),
+        "MOB-BOT-5: optimistic bubble clears once user item arrives",
+      );
+      fOpt.dispose();
+
+      // MOB-BOT-8: >= 1h work-run elapsed formats hours + minutes (not 185m 00s)
+      const fHrs = fixture({
+        capabilities: { chat_tail: true },
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? {
+                generation: "g-hrs",
+                agent: "agy",
+                bound: true,
+                page_start: 0,
+                next_offset: 200,
+                items: [
+                  { id: "u0", kind: "user", text: "work long", at: "2026-12-03T09:55:54Z" },
+                  { id: "t1", kind: "tool_call", tool_name: "run_command", title: "step1", at: "2026-12-03T09:55:54Z" },
+                  { id: "r1", kind: "tool_result", tool_name: "run_command", text: "ok", at: "2026-12-03T13:01:07Z" },
+                  { id: "a1", kind: "assistant", text: "done", at: "2026-12-03T13:01:07Z" },
+                ],
+              }
+            : {},
+      });
+      await flush();
+      const hrsSummary = fHrs.find("chat-tool-summary").textContent;
+      assert(hrsSummary.includes("3h 5m"), "MOB-BOT-8: 3h 5m elapsed formats as hours+mins, got: " + hrsSummary);
+      assert(!hrsSummary.includes("185m"), "MOB-BOT-8: must not format 3h5m as 185m");
+      fHrs.dispose();
+
+      console.log("PASS MOB-BOT-1, MOB-BOT-3, MOB-BOT-4, MOB-BOT-5, MOB-BOT-8 mobile_chat regressions");
     }
   }
 }

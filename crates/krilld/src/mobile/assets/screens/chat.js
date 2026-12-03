@@ -3,9 +3,23 @@
 const M = (globalThis.KrillMobile ||= {});
 M.screens ||= {};
 const pushHandlers = new Set();
+function fmtT(t, s, ...v) {
+const b = typeof t === "function" ? t(s, ...v) : s;
+return v.reduce((o, val, i) => o.replaceAll(`{${i}}`, String(val)), String(b ?? s));
+}
 function cleanRpcError(err, t) {
+const tr = (s, ...v) => fmtT(t, s, ...v);
+const refusal =
+M.botRefusal?.read?.(err) ||
+(err?.data?.refusal && typeof err.data.refusal.code === "string"
+? err.data.refusal
+: null);
+if (refusal) {
+if (M.botRefusal?.format) return M.botRefusal.format(refusal, tr);
+const detail = typeof refusal.detail === "string" ? refusal.detail.trim() : "";
+return detail ? tr(detail) : tr("Couldn’t start the chat");
+}
 const raw = String(err?.message || err || "").trim();
-const tr = typeof t === "function" ? t : (s) => s;
 if (!raw)
 return tr("Request failed. Check the desktop connection and try again.");
 if (
@@ -919,15 +933,15 @@ return Number.isFinite(ms) && ms > 0 ? ms : null;
 }
 function formatElapsedSecs(secs, t) {
 if (!Number.isFinite(secs) || secs < 1) return "";
-const tr =
-typeof t === "function"
-? t
-: (s, ...v) => v.reduce((o, val, i) => o.replaceAll(`{${i}}`, String(val)), s);
+const tr = (s, ...v) => fmtT(t, s, ...v);
 const whole = Math.floor(secs);
 if (whole < 60) return tr("{0}s", whole);
-const mins = Math.floor(whole / 60),
-rem = String(whole % 60).padStart(2, "0");
-return tr("{0}m {1}s", mins, rem);
+if (whole < 3600) {
+return tr("{0}m {1}s", Math.floor(whole / 60), String(whole % 60).padStart(2, "0"));
+}
+const hrs = Math.floor(whole / 3600),
+mins = Math.floor((whole % 3600) / 60);
+return mins > 0 ? `${tr("{0}h", hrs)} ${tr("{0}m", mins)}` : tr("{0}h", hrs);
 }
 function setClass(node, cls, on) {
 if (!node) return;
@@ -1576,8 +1590,36 @@ if (caretGlyph) caretWrap.append(caretGlyph);
 summaryNodes.push(caretWrap);
 targetRun.summary.replaceChildren(...summaryNodes);
 }
+let runElapsedTimer = null;
+function clearRunElapsedTimer() {
+clearTimeout(runElapsedTimer);
+runElapsedTimer = null;
+}
+function syncRunElapsedTimer() {
+const needsTick = Boolean(
+!disposed &&
+isVisible() &&
+tailRun &&
+tailRun.minAtMs !== null &&
+!entry.live &&
+tailRun.endIndex === entry.items.length &&
+state.sessions?.get(sessionId)?.state === "Working",
+);
+if (!needsTick) {
+clearRunElapsedTimer();
+return;
+}
+if (runElapsedTimer) return;
+runElapsedTimer = setTimeout(() => {
+runElapsedTimer = null;
+if (disposed || !isVisible()) return;
+syncTailRunSummary();
+}, 1000);
+runElapsedTimer?.unref?.();
+}
 function syncTailRunSummary() {
 if (tailRun) syncRunSummary(tailRun, true);
+syncRunElapsedTimer();
 }
 function syncDraft() {
 if (!ownsEntry() || entry.sending) return;
@@ -3593,9 +3635,9 @@ t(
 voiceCtl?.onSend?.(text);
 if (
 state.sessions?.get(sessionId)?.exited &&
-typeof opts.onSendExited === "function" &&
-!attList.length
+typeof opts.onSendExited === "function"
 ) {
+if (!attList.length) {
 await opts.onSendExited(text);
 if (entry.progress === progress) entry.progress.phase = "accepted";
 entry.notifyComposer?.();
@@ -3610,6 +3652,27 @@ entry.notifyComposer?.({ version, text });
 }
 }
 return;
+}
+const nextSid = Number(
+await opts.onSendExited(undefined, { keepAttachments: true }),
+);
+if (!Number.isSafeInteger(nextSid) || nextSid <= 0) {
+throw Error(t("Could not open bot chat"));
+}
+rpcPayload.session = nextSid;
+if (state.chatCache) {
+const nextEntry = state.chatCache.get(nextSid);
+if (nextEntry) {
+nextEntry.progress = {
+...progress,
+phase: "sending",
+canConfirm: Boolean(nextEntry.loaded && nextEntry.bound),
+generation: nextEntry.generation || "",
+ids: new Set((nextEntry.items || []).map((item) => item.id)),
+};
+nextEntry.notifyComposer?.();
+}
+}
 }
 const maybeClear = /^\/(clear|new)$/i.test(text.trim());
 if (maybeClear) entry.clearing = true;
@@ -3662,8 +3725,17 @@ entry.attachments = (entry.attachments || []).filter(
 syncEntryPhoto();
 }
 }
+if (rpcPayload.session !== sessionId) {
+const nextEntry = state.chatCache?.get?.(rpcPayload.session);
+if (nextEntry?.progress && nextEntry.progress.phase === "sending") {
+nextEntry.progress.phase = "accepted";
+nextEntry.notifyComposer?.();
+}
+}
 if (!disposed) {
 await pollNow();
+await ctx.refresh?.();
+} else if (rpcPayload.session !== sessionId) {
 await ctx.refresh?.();
 }
 } catch (error) {
@@ -5197,6 +5269,12 @@ details.addEventListener("toggle", () => {
 if (details.open) load();
 });
 }
+function userAttachmentPaths(item) {
+return String(item?.file_path || "")
+.split(/\r?\n/)
+.map((s) => s.trim())
+.filter(Boolean);
+}
 function renderCard(item, key) {
 const kind = item.kind || "assistant",
 card = el("article", undefined, `chat-card chat-${kind}`),
@@ -5204,7 +5282,24 @@ richOpts = richOptsFor(key);
 codeButtonsByCard.set(key, []);
 if (kind === "user") {
 const bubble = el("div", undefined, "chat-user-bubble"),
-body = renderRichText(el, item.text, richOpts);
+attPaths = userAttachmentPaths(item),
+hasText = Boolean(String(item.text || "").trim());
+if (attPaths.length) {
+const attRow = el("div", undefined, "chat-user-attachments");
+let imgNum = 0;
+for (const rawPath of attPaths) {
+const base = rawPath.split(/[\\/]/).filter(Boolean).pop() || rawPath,
+isImg = /\.(?:png|jpe?g|gif|webp|bmp|heic|heif|svg)$/i.test(base),
+label = isImg ? `#${++imgNum} ${base}` : base,
+chip = el("span", label, "chat-file-chip chat-user-attachment-chip");
+chip.setAttribute("title", rawPath);
+chip.dataset.attachmentPath = rawPath;
+attRow.append(chip);
+}
+bubble.append(attRow);
+}
+if (hasText || !attPaths.length) {
+const body = renderRichText(el, item.text, richOpts);
 if (userMessageFolds(item.text)) {
 const foldKey = `user:${key}`,
 foldWrap = el("div", undefined, "chat-user-fold"),
@@ -5232,6 +5327,7 @@ syncFold();
 bubble.append(foldWrap, toggleBtn);
 } else {
 bubble.append(body);
+}
 }
 card.append(bubble, messageMeta(item));
 } else if (kind === "assistant") {
@@ -5751,16 +5847,24 @@ progress = entry.progress;
 const currentItems = entry.live?.items || entry.items;
 if (progress?.phase === "accepted" && sess?.state === "Working")
 progress.confirmed = true;
+const normProgressText = (s) =>
+String(s || "")
+.trim()
+.replace(/\s+/g, " ");
 if (
 progress?.canConfirm &&
 !progress.confirmed &&
-progress.generation === entry.generation &&
-currentItems.some(
-(item) =>
-item.kind === "user" &&
-!progress.ids.has(item.id) &&
-item.text === progress.text,
-)
+(!progress.generation || progress.generation === entry.generation) &&
+currentItems.some((item) => {
+if (item.kind !== "user" || progress.ids.has(item.id)) return false;
+const want = normProgressText(progress.text),
+got = normProgressText(item.text);
+if (got === want) return true;
+if ((progress.photo || progress.fileLabel) && userAttachmentPaths(item).length > 0) {
+return !want || got === want;
+}
+return false;
+})
 )
 progress.confirmed = true;
 const stallMsg = sess?.startup_stall
@@ -6114,7 +6218,17 @@ anchor =
 (!sameTail && (rItems.length || metaChanged)) || !pollStatus.hidden
 ? readerAnchor()
 : null;
-if (res.reset && entry.progress && entry.progress.phase !== "sending")
+const generationSwitched = Boolean(
+entry.progress?.generation &&
+res.generation &&
+entry.progress.generation !== res.generation,
+);
+if (
+res.reset &&
+entry.progress &&
+entry.progress.phase !== "sending" &&
+(generationSwitched || rItems.length > 0)
+)
 entry.progress.rendered = true;
 const generationChanged = Boolean(
 !res.bound ||
@@ -6743,6 +6857,7 @@ clearCopiedCode();
 clearTimeout(pollTimer);
 clearTimeout(appliedTimer);
 clearTimeout(stopCooldownTimer);
+clearRunElapsedTimer();
 clearStatusRetry();
 clearProgrammaticScroll();
 pollTimer = null;

@@ -243,6 +243,17 @@ default:
 return detail ? t(detail) : t("Couldn’t start the chat");
 }
 };
+M.botRefusal = { read: readBotRefusal, format: mobileBotRefusalText };
+const hostBotSnapSig = (hostId, snap, known) => {
+const b = snap?.bots;
+const s = known?.size
+? (snap?.sessions || [])
+.filter((x) => known.has(Number(x.id)))
+.map((x) => `${x.id}:${x.exited ? 1 : 0}:${x.state || ""}`)
+.join(".")
+: "";
+return `${hostId ?? "local"}|${b?.count ?? ""}:${b?.needs_you ?? ""}:${b?.pending_access ?? ""}:${b?.live_sessions ?? ""}|${s}`;
+};
 const formatSource = (source, t) => {
 const raw = String(source || "").trim();
 if (!raw) return "";
@@ -1923,7 +1934,7 @@ cardMap.delete(k);
 return wrap;
 }
 const busySuggestions = new Set();
-function renderSuggestionsSection(ctx, t, suggestions, bots, ready, reload, showBot, multiHost, headerAction) {
+function renderSuggestionsSection(ctx, t, suggestions, bots, ready, reload, showBot, multiHost, headerAction, onOpenSession) {
 const { el, button } = ctx;
 if (!suggestions.length && !headerAction) return null;
 const sec = el("section", undefined, "bots-section");
@@ -1963,8 +1974,18 @@ suggestion_id: s.id,
 });
 if (ctx.signal.aborted) return;
 if (Number.isSafeInteger(Number(res?.session_id)) && Number(res.session_id) > 0) {
+const sid = Number(res.session_id);
+const targetHostId = s._hostId || resolveHostConn(ctx, null)?.id || null;
+const bucket = botsCacheBucket(ctx, targetHostId);
+bucket.activeSessions.set(s.bot_id, sid);
+saveBotsSeed(bucket);
 if (s._hostId && ctx.activateHost) ctx.activateHost(s._hostId);
+ctx.closeSheet?.();
 await refreshHost(ctx, s._hostId).catch(() => {});
+if (ctx.route?.botId === s.bot_id && typeof onOpenSession === "function") {
+onOpenSession(sid);
+return;
+}
 openBotDetail(ctx, s.bot_id, s._hostId, "chat");
 return;
 }
@@ -2474,17 +2495,18 @@ groupView = null;
 lastGroupDraftKey = null;
 };
 const hostSig = () => botHosts().map((h) => h.id ?? "local").sort().join(",");
-const botSnapSig = () =>
-botHosts()
-.map((h) => {
-const b = h.snapshot?.bots;
-const s = (h.snapshot?.sessions || [])
-.map((x) => `${x.id}:${x.exited ? 1 : 0}:${x.state || ""}`)
-.join(".");
-return `${h.id ?? "local"}|${b?.count ?? ""}:${b?.needs_you ?? ""}:${b?.pending_access ?? ""}:${b?.live_sessions ?? ""}|${s}`;
-})
+const botSnapSig = () => {
+const byHost = new Map();
+for (const s of botSessions) {
+const hid = s._hostId ?? null, sid = Number(s.session_id);
+if (!Number.isSafeInteger(sid) || sid <= 0) continue;
+(byHost.get(hid) || byHost.set(hid, new Set()).get(hid)).add(sid);
+}
+return botHosts()
+.map((h) => hostBotSnapSig(h.id, h.snapshot, byHost.get(h.id ?? null)))
 .sort()
 .join(";");
+};
 let lastSnapSig = "";
 let snapRefreshTimer = null;
 const scheduleSnapRefresh = () => {
@@ -2656,6 +2678,7 @@ if (res?.unchanged && prevHub) {
 prevHub.at = Date.now();
 return {
 host: h,
+unchanged: true,
 bots: tag(prevHub.bots),
 cursor: prevHub.cursor || null,
 items: tag(prevHub.items),
@@ -2756,6 +2779,7 @@ requests = perHost.flatMap((r) => r.requests);
 statuses = perHost.flatMap((r) => r.statuses);
 groups = perHost.flatMap((r) => r.groups);
 botSessions = perHost.flatMap((r) => r.sessions);
+lastSnapSig = botSnapSig();
 syncAvatarsFromCache(perHost.map((r) => r.host));
 loaded = true;
 const matchedGroup = activeGroupId
@@ -2763,7 +2787,10 @@ const matchedGroup = activeGroupId
 : null;
 if (matchedGroup) {
 activeGroupHost = matchedGroup._hostId ?? null;
+const hostOutcome = perHost.find((r) => (r.host.id ?? null) === (activeGroupHost ?? null));
+if (reset || !groupView || !hostOutcome?.unchanged) {
 await loadGroup(matchedGroup.id, activeThreadId, activeGroupHost).catch(() => {});
+}
 } else if (activeGroupId) {
 clearActiveGroup();
 }
@@ -3320,7 +3347,7 @@ const velocity = Math.abs(dx) / dt;
 if (Math.abs(dx) > Math.max(48, width * 0.35) || velocity > 0.45) {
 const nextIdx = dx > 0 ? idx - 1 : idx + 1;
 if (nextIdx >= 0 && nextIdx < live.length) {
-activeSessionId = Number(live[nextIdx].session_id);
+setActiveSession(live[nextIdx].session_id);
 draw();
 }
 }
@@ -3433,15 +3460,21 @@ itemSec.append(itemHead, itemFilters, itemsWrap);
 const replyDetails = el("details", undefined, "bot-reply-fold");
 replyDetails.append(el("summary", t("External reply"), "bot-reply-fold-summary"));
 const replyBox = el("div", undefined, "inset-group bot-reply-card");
-const replyDraftKey = `bot-reply:${botId}`;
+const activeHostId = () => resolveHostConn(ctx, null)?.id ?? null;
+const detailHostDraftScope = () => activeHostId() || "local";
+const replyDraftKey = () => `bot-reply:${detailHostDraftScope()}:${botId}`;
 const replyForm = el("form", undefined, "bot-item-form");
 const replyInput = el("textarea");
 replyInput.rows = 2;
 replyInput.placeholder = t("Send reply to latest linked external thread…");
 replyInput.setAttribute("aria-label", t("External reply"));
 replyInput.dataset.autofocus = "false";
-replyInput.value = ctx.state.drafts?.get?.(replyDraftKey) || "";
-replyInput.addEventListener("input", () => ctx.state.drafts?.set?.(replyDraftKey, replyInput.value));
+let lastReplyDraftKey = replyDraftKey();
+replyInput.value = ctx.state.drafts?.get?.(lastReplyDraftKey) || "";
+replyInput.addEventListener("input", () => {
+lastReplyDraftKey = replyDraftKey();
+ctx.state.drafts?.set?.(lastReplyDraftKey, replyInput.value);
+});
 const submitReply = guardedAction(
 async () => {
 if (!ready()) return;
@@ -3451,7 +3484,7 @@ replyVoice?.onSend?.(text);
 await ctx.rpc({ action: "bots.reply", bot_id: botId, text });
 if (ctx.signal.aborted) return;
 replyInput.value = "";
-ctx.state.drafts?.delete?.(replyDraftKey);
+ctx.state.drafts?.delete?.(replyDraftKey());
 ctx.toast?.(t("Reply posted"));
 },
 () => [replyBtn, replyInput],
@@ -3548,12 +3581,29 @@ function currentLiveSession(live = liveBotSessions()) {
 const idx = currentLiveSessionIndex(live);
 return idx >= 0 ? live[idx] : null;
 }
-function sessionTabLabel(sess, idx) {
+function setActiveSession(sid) {
+const num = Number(sid);
+if (!Number.isSafeInteger(num) || num <= 0) return;
+activeSessionId = num;
+const bucket = botsCacheBucket(ctx, activeHostId());
+bucket.activeSessions.set(botId, num);
+saveBotsSeed(bucket);
+}
+function sessionTabLabel(sess, idx, live = liveBotSessions()) {
+const homeCount = (Array.isArray(live) ? live : []).filter((s) => isHomeBotSession(s)).length;
+const formatHome = () => {
+if (homeCount <= 1) return t("Home Chat");
+const rawLbl = String(sess?.label || "").trim();
+if (rawLbl && !/^home$/i.test(rawLbl) && rawLbl !== t("Home Chat")) {
+return `${t("Home Chat")} · ${rawLbl}`;
+}
+return `${t("Home Chat")} #${Number(sess?.session_id)}`;
+};
 if (sess?.kind) {
-return sess.kind === "home" ? t("Home Chat") : sess.label || `#${Number(sess.session_id)}`;
+return sess.kind === "home" ? formatHome() : sess.label || `#${Number(sess.session_id)}`;
 }
 if (isHomeBotSession(sess) || (idx === 0 && isUserBotChat(sess))) {
-return t("Home Chat");
+return formatHome();
 }
 return sess?.label || `#${Number(sess?.session_id)}`;
 }
@@ -3609,23 +3659,24 @@ const s = botSessions.find((x) => Number(x.session_id) === wantSid);
 const existing = ctx.state.sessions?.get?.(wantSid);
 if (existing && !existing._synthetic) {
 if (s?.last_error) existing.last_error = s.last_error;
-lastKnownBotSession = existing;
+lastKnownBotSessions.set(wantSid, existing);
 return;
 }
+const lastKnown = lastKnownBotSessions.get(wantSid) || null;
 const droppedFromSnapshot = Boolean(
 ctx.state.snapshot &&
 ctx.state.snapshot.truncated !== true &&
-lastKnownBotSession &&
-Number(lastKnownBotSession.id) === wantSid &&
+lastKnown &&
+Number(lastKnown.id) === wantSid &&
 !existing,
 );
-if (lastKnownBotSession && Number(lastKnownBotSession.id) === wantSid) {
-const exited = droppedFromSnapshot || (s ? !s.live : !!lastKnownBotSession.exited);
+if (lastKnown && Number(lastKnown.id) === wantSid) {
+const exited = droppedFromSnapshot || (s ? !s.live : !!lastKnown.exited);
 ctx.state.sessions?.set?.(wantSid, {
-...lastKnownBotSession,
-state: exited ? "Exited" : s ? (s.working ? "Working" : "Done") : lastKnownBotSession.state,
+...lastKnown,
+state: exited ? "Exited" : s ? (s.working ? "Working" : "Done") : lastKnown.state,
 exited,
-last_error: s?.last_error || lastKnownBotSession.last_error || null,
+last_error: s?.last_error || lastKnown.last_error || null,
 });
 if (droppedFromSnapshot && ready()) scheduleDetailSnapRefresh();
 return;
@@ -3652,13 +3703,12 @@ existing.last_error = s.last_error || null;
 if (normAgent && !existing.agent) existing.agent = normAgent;
 }
 }
-let lastKnownBotSession = null;
+const lastKnownBotSessions = new Map();
 const botModelCatalogs = new Map();
 const botModelCatalogPending = new Set();
 let loaded = false;
 let wasReady = ready();
 const detailNoStatusHosts = new Set();
-const activeHostId = () => resolveHostConn(ctx, null)?.id ?? null;
 const detailFilterKey = () => `${botId}:${includeClosed ? 1 : 0}:${includeSnoozed ? 1 : 0}`;
 const syncAvatarsFromBucket = () => {
 const bucket = botsCacheBucket(ctx, activeHostId());
@@ -3771,9 +3821,7 @@ chatHandle?.pollNow?.();
 chatHandle?.refreshStatus?.(true)?.catch?.(() => {});
 }
 },
-onSendExited: async (text) => {
-await startOrOpenBotChat(text);
-},
+onSendExited: async (text) => startOrOpenBotChat(text),
 onSwitchTerm: () => openBotTerminalSession(ctx, t, wantSid, null),
 });
 chatHandle?.setQuestion?.(botLiveQuestion(wantSid));
@@ -3828,9 +3876,12 @@ ids: new Set((ce.items || []).map((i) => i.id)),
 }
 activeSessionId = sid;
 chatRefusal = null;
-botsCacheBucket(ctx, activeHostId()).activeSessions.set(botId, sid);
+const bucket = botsCacheBucket(ctx, activeHostId());
+bucket.activeSessions.set(botId, sid);
+saveBotsSeed(bucket);
 await refreshHost(ctx, null).catch(() => {});
 await load(true);
+return sid;
 } catch (error) {
 if (ctx.signal.aborted) return;
 const refusal = readBotRefusal(error);
@@ -3883,7 +3934,7 @@ resumeBtn,
 );
 } else {
 box.append(el("p", t("Send a message to start chatting with this bot."), "muted"));
-const draftKey = `bot-first-chat:${botId}`;
+const draftKey = `bot-first-chat:${detailHostDraftScope()}:${botId}`;
 const form = el("form", undefined, "bot-first-chat-form");
 const input = el("textarea");
 input.rows = 2;
@@ -4049,6 +4100,7 @@ at: Date.now(),
 });
 saveBotsSeed(bucket);
 }
+lastDetailSnapSig = detailSnapSig();
 loaded = true;
 } else {
 const [botsRes, itemsRes, allItemsRes, statusRes, sugRes, accRes, upRes, sessRes, grpRes] = await Promise.all([
@@ -4127,6 +4179,7 @@ etagKey: null,
 at: Date.now(),
 });
 saveBotsSeed(bucket);
+lastDetailSnapSig = detailSnapSig();
 loaded = true;
 }
 syncAvatarsFromBucket();
@@ -4526,7 +4579,7 @@ function openSessionActionSheet(sess) {
 const live = liveBotSessions();
 const idx = live.findIndex((s) => Number(s.session_id) === Number(sess.session_id));
 const sid = Number(sess.session_id);
-const lbl = sessionTabLabel(sess, idx >= 0 ? idx : 0);
+const lbl = sessionTabLabel(sess, idx >= 0 ? idx : 0, live);
 const actions = [
 {
 label: t("Open in terminal"),
@@ -4561,12 +4614,12 @@ grp.append(el("p", t("No active chats"), "empty"));
 live.forEach((s, idx) => {
 const sid = Number(s.session_id);
 const isActive = Number(activeSessionId) === sid;
-const lbl = sessionTabLabel(s, idx);
+const lbl = sessionTabLabel(s, idx, live);
 const row = el("div", undefined, "tab-sheet-row");
 const mainBtn = button(
 "",
 () => {
-activeSessionId = sid;
+setActiveSession(sid);
 ctx.closeSheet?.();
 draw();
 },
@@ -4793,12 +4846,32 @@ if (panelOpen) renderBotPanel();
 "secondary small",
 );
 lookBtn.disabled = !ready() || !!bot?.paused || lookAroundBusy;
-const sugNode = renderSuggestionsSection(ctx, t, suggestions, bot ? [bot] : [], ready, () => load(true), false, false, lookBtn);
+const sugNode = renderSuggestionsSection(
+ctx,
+t,
+suggestions,
+bot ? [bot] : [],
+ready,
+() => load(true),
+false,
+false,
+lookBtn,
+(sid) => {
+setActiveSession(sid);
+draw();
+load(true);
+},
+);
 if (sugNode) nodes.push(sugNode);
 if (requests.some((r) => r.status === "pending")) {
 nodes.push(accessCtrl.update({ requests, bots: bot ? [bot] : [], ready, reload: () => load(true), multiHost: false }));
 }
 // Persistent collapsible External Reply (keeps textarea identity, focus, and draft across draw)
+const curReplyDraftKey = replyDraftKey();
+if (curReplyDraftKey !== lastReplyDraftKey) {
+lastReplyDraftKey = curReplyDraftKey;
+replyInput.value = ctx.state.drafts?.get?.(curReplyDraftKey) || "";
+}
 const replyOff = !ready() || submitReply.isBusy();
 replyInput.disabled = replyBtn.disabled = replyOff;
 replyVoice?.setDisabled?.(replyOff);
@@ -4927,7 +5000,10 @@ ctx.toast?.(safeMsg(err, t));
 } finally {
 busyAutomations.delete(runKey);
 if (!ctx.signal.aborted) {
-runBtn.disabled = !ready() || running;
+const stillRunning = Boolean(
+(upcoming?.schedules || []).find((u) => u.id === sid)?.running,
+);
+runBtn.disabled = !ready() || stillRunning;
 if (panelOpen) renderBotPanel();
 }
 }
@@ -5145,7 +5221,7 @@ screenNodes.push(needsStrip);
 if (live.length > 0) {
 const activeIdx = currentLiveSessionIndex(live);
 const activeSess = live[activeIdx];
-const activeLbl = sessionTabLabel(activeSess, activeIdx);
+const activeLbl = sessionTabLabel(activeSess, activeIdx, live);
 tabStatusDot.className = `status-dot ${activeSess.working ? "working" : "connected"}`;
 tabTitleEl.textContent = activeLbl;
 tabPressBtn.setAttribute(
@@ -5178,12 +5254,9 @@ ensureChatMounted();
 if (panelOpen) renderBotPanel();
 }
 const detailSnapSig = () => {
-const snap = ctx.state.snapshot;
-const b = snap?.bots;
-const s = (snap?.sessions || [])
-.map((x) => `${x.id}:${x.exited ? 1 : 0}:${x.state || ""}`)
-.join(".");
-return `${activeHostId() ?? "local"}|${b?.count ?? ""}:${b?.needs_you ?? ""}:${b?.pending_access ?? ""}:${b?.live_sessions ?? ""}|${s}`;
+const known = new Set(botSessions.map((bs) => Number(bs.session_id)).filter((n) => Number.isSafeInteger(n) && n > 0));
+if (Number.isSafeInteger(Number(activeSessionId)) && Number(activeSessionId) > 0) known.add(Number(activeSessionId));
+return hostBotSnapSig(activeHostId(), ctx.state.snapshot, known);
 };
 let lastDetailSnapSig = detailSnapSig();
 ctx.signal.addEventListener(
