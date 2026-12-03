@@ -55,7 +55,7 @@ mod hook_identity;
 mod orch_cache;
 pub(crate) mod persistence;
 pub(crate) mod prompt_delivery;
-mod schedule;
+pub mod schedule;
 mod session_ids;
 mod sidebar;
 #[cfg(all(test, unix))]
@@ -78,6 +78,20 @@ const SIGHUP: i32 = libc::SIGHUP;
 /// holder 프로토콜 값(POSIX 번호). Windows holder는 아직 없다(Phase 3).
 #[cfg(windows)]
 const SIGHUP: i32 = 1;
+/// Operation-not-supported errno translated identically across macOS/Linux/Windows by `control::wire_errno`.
+#[cfg(unix)]
+const UNSUPPORTED_ERRNO: i32 = libc::EOPNOTSUPP;
+/// `WSAEOPNOTSUPP` (translated to/from POSIX `EOPNOTSUPP` by `control::wire_errno`).
+#[cfg(windows)]
+const UNSUPPORTED_ERRNO: i32 = 10_045;
+#[cfg(not(test))]
+const FORK_HANDOFF_READY_WAIT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const FORK_HANDOFF_READY_WAIT: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const REWIND_TERMINATE_WAIT: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const REWIND_TERMINATE_WAIT: Duration = Duration::from_millis(150);
 /// 감시 스레드에서 보존 기간·전역 디스크 상한을 확인하는 간격.
 const GC_INTERVAL: Duration = Duration::from_secs(60);
 /// holder가 `Session`에 크기를 싣지 않아 PTY에서 읽지 못했을 때.
@@ -312,6 +326,8 @@ pub struct Registry {
     /// Serializes concurrent worker launches for the same `dispatch_id` without holding
     /// the global `orchestration.json` flock across holder spawn.
     orch_launching: (Mutex<HashSet<String>>, std::sync::Condvar),
+    /// Opt-in shared `codex app-server` process manager (per `CODEX_HOME`).
+    codex_servers: Arc<crate::agent::codex_server::SharedCodexServerManager>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -373,6 +389,10 @@ impl Registry {
         });
         let (holder, kept) = holder.map_or((None, Vec::new()), |(h, k)| (Some(Arc::new(h)), k));
         let kept_count = kept.len();
+        let kept_live = kept
+            .iter()
+            .filter(|session| session.status.is_none())
+            .count();
         let kept_ids: Vec<_> = kept.iter().map(|session| session.id).collect();
         let closed_ledger = closed_sessions::ClosedLedger::open(dir, &kept_ids);
         let reg = Self {
@@ -406,6 +426,15 @@ impl Registry {
             orch_cache: Mutex::default(),
             orch_mail_notified_done: Mutex::default(),
             orch_launching: (Mutex::default(), std::sync::Condvar::new()),
+            codex_servers: Arc::new(crate::agent::codex_server::SharedCodexServerManager::new(
+                crate::agent::codex_server::SharedCodexServerConfig {
+                    experimental_shared_codex_servers: dir.is_some_and(
+                        crate::agent::codex_server::read_experimental_shared_codex_servers,
+                    ),
+                    state_dir: dir.map(Path::to_path_buf),
+                    ..crate::agent::codex_server::SharedCodexServerConfig::default()
+                },
+            )),
             watch: crate::watch::Watch::new(if holder.is_some() {
                 HolderStatus::Linked
             } else {
@@ -463,6 +492,13 @@ impl Registry {
             crate::agent::claude::sweep(d, &live);
         }
         drop(st);
+        if dir.is_some() {
+            if kept_live == 0 {
+                reg.codex_servers.reap_stale_orphans();
+            } else {
+                reg.codex_servers.prune_dead_persisted_pids();
+            }
+        }
         // A missing recorder must not turn recoverable launch metadata into an orphan.
         if reg.store.is_some()
             && let Err(error) = reg.agents.sweep(&kept_ids, SystemTime::now())
@@ -1674,6 +1710,48 @@ impl Registry {
                     Err(Failure::Denied)
                 }
             }
+            Request::FireAutomationEvent(req) => {
+                if peer.scope.full() {
+                    self.fire_event_request(&req)
+                        .map(Reply::AutomationEventFired)
+                        .map_err(|e| os(&e))
+                } else {
+                    peer.deny("automation-event", &self.audit);
+                    Err(Failure::Denied)
+                }
+            }
+            Request::ForkChatSession {
+                session,
+                turn_index,
+                message_id,
+            } => self.fork_chat_session(peer, session, turn_index, message_id.as_deref()),
+            Request::RewindChatSession {
+                session,
+                turn_index,
+                message_id,
+            } => self.rewind_chat_session(peer, session, turn_index, message_id.as_deref()),
+            Request::SearchSessions {
+                query,
+                agent,
+                cwd,
+                limit,
+            } => {
+                if peer.scope.full() {
+                    let params = crate::agent_history::search::SessionSearchParams {
+                        query,
+                        agent,
+                        cwd_prefix: cwd,
+                        since_unix_ms: None,
+                        limit,
+                    };
+                    let hits =
+                        crate::agent_history::search::search(self.state_dir().as_deref(), &params);
+                    Ok(Reply::SessionSearchResults(hits))
+                } else {
+                    peer.deny("search-sessions", &self.audit);
+                    Err(Failure::Denied)
+                }
+            }
         };
         r.unwrap_or_else(Reply::Failed)
     }
@@ -2094,6 +2172,560 @@ impl Registry {
             c.rows,
         )?;
         Ok(Reply::Created { session, pid })
+    }
+
+    /// Forks a chat session from a specific turn/message boundary into a new session.
+    /// Never destroys or modifies the original session's PTY.
+    fn fork_chat_session(
+        &self,
+        peer: &Peer,
+        old: SessionId,
+        turn_index: u32,
+        message_id: Option<&str>,
+    ) -> Result<Reply, Failure> {
+        if !peer.authorize("fork-chat", old, &self.audit) {
+            return Err(Failure::Denied);
+        }
+        let stored = self.agents.stored(old).map_err(|e| os(&e))?;
+        let state = self.state_dir();
+        let has_old = lock(&self.state).sessions.contains_key(&old);
+        let resolved = self.resolve_chat_transcript(old);
+        if !has_old && stored.is_none() && !resolved.bound {
+            return Err(Failure::NoSession);
+        }
+
+        let mut cwd = stored
+            .as_ref()
+            .filter(|s| !s.cwd.is_empty())
+            .map(|s| s.cwd.clone())
+            .or_else(|| {
+                use krill_proto::os::ffi::OsStrExt as _;
+                self.session_cwd(old)
+                    .map(|p| p.as_os_str().as_bytes().to_vec())
+            })
+            .unwrap_or_default();
+        sanitize_spawn_cwd(&mut cwd);
+        let size = self
+            .session_tap(old)
+            .and_then(|tap| tap.size().ok())
+            .unwrap_or(FALLBACK_SIZE);
+
+        let is_claude_jsonl = resolved.agent.eq_ignore_ascii_case("claude")
+            && !resolved.transcript_path.is_empty()
+            && Path::new(&resolved.transcript_path).is_file();
+
+        let (forked_conversation_id, forked_claude_path, handoff_text) = if is_claude_jsonl {
+            let result = crate::agent_history::fork_rewind::fork_claude_jsonl(
+                Path::new(&resolved.transcript_path),
+                turn_index,
+                message_id,
+                None,
+            )
+            .map_err(|e| rewind_io_err(&e))?;
+            (
+                result.forked_conversation_id,
+                Some(result.forked_path),
+                None,
+            )
+        } else {
+            let full = self.chat_poll(old, 0);
+            let agent_label = if !resolved.agent.is_empty() {
+                resolved.agent.as_str()
+            } else if let Some(s) = &stored {
+                s.profile.as_str()
+            } else {
+                "chat"
+            };
+            let result = crate::agent_history::fork_rewind::build_generic_fork_handoff(
+                agent_label,
+                &full.items,
+                turn_index,
+                message_id,
+                state.as_deref(),
+            )
+            .map_err(|e| rewind_io_err(&e))?;
+            if result.retained_turns == 0 || result.handoff_text.trim().is_empty() {
+                return Err(Failure::BadRequest);
+            }
+            (
+                result.forked_conversation_id,
+                None,
+                Some(result.handoff_text),
+            )
+        };
+
+        let Some(holder) = self.holder.as_ref() else {
+            return Err(Failure::NoHolder);
+        };
+        let agents = self.agents.agents().map_err(|_| Failure::UnknownAgent)?;
+        let status_agent = self.status.get(old).agent;
+        let profile_id = stored
+            .as_ref()
+            .map(|s| s.profile.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!resolved.agent.is_empty()).then_some(resolved.agent.as_str()))
+            .or_else(|| (!status_agent.is_empty()).then_some(status_agent.as_str()))
+            .unwrap_or("claude");
+        let (canonical, profile) = agents.resolve(profile_id).ok_or(Failure::UnknownAgent)?;
+        let permission = stored.as_ref().map_or(agents.permission, |s| s.permission);
+        let recorded_account = stored.as_ref().and_then(|s| s.account.as_ref());
+        let account = crate::agent::resume_target(
+            profile,
+            state.as_deref(),
+            None,
+            recorded_account,
+            Some(&forked_conversation_id),
+        )
+        .map_err(|e| os(&e))?;
+
+        let new_session = self
+            .reserve_session_id(Some(old))
+            .map_err(|error| os(&error))?;
+        crate::agent::pre_trust_workspace_with_state(
+            profile,
+            &cwd,
+            account.as_ref(),
+            state.as_deref(),
+            false,
+        );
+
+        let (launch, remembered_sid, account) = if forked_claude_path.is_some() {
+            crate::agent::resume_in(
+                profile,
+                permission,
+                new_session,
+                state.as_deref(),
+                Some(&forked_conversation_id),
+                account.as_ref(),
+            )
+            .map_err(|e| {
+                self.discard_settings(new_session);
+                os(&e)
+            })?
+        } else {
+            crate::agent::launch_selected_in(
+                profile,
+                permission,
+                new_session,
+                state.as_deref(),
+                account
+                    .as_ref()
+                    .filter(|a| !a.id.is_empty())
+                    .map(|a| a.id.as_str()),
+            )
+            .map_err(|e| {
+                self.discard_settings(new_session);
+                os(&e)
+            })?
+        };
+        let metadata = control::AgentLaunch {
+            profile: canonical.to_owned(),
+            permission,
+        };
+        let stored_sid = remembered_sid.or_else(|| {
+            forked_claude_path
+                .is_some()
+                .then(|| forked_conversation_id.clone())
+        });
+        self.agents
+            .remember_session(new_session, &metadata, stored_sid, cwd.clone(), account)
+            .map_err(|e| {
+                self.discard_settings(new_session);
+                os(&e)
+            })?;
+        if let Some(path) = &forked_claude_path {
+            self.agents
+                .bind_discovered_session(new_session, &forked_conversation_id, Some(path));
+        }
+        let (spawned, _) = self.spawn_holder(
+            holder,
+            new_session,
+            launch.argv,
+            launch.env,
+            cwd,
+            size.cols,
+            size.rows,
+        )?;
+        // For non-Claude providers without native UUID transcript cloning, actually deliver the
+        // truncated handoff context into the newly spawned session once its prompt is ready.
+        if let Some(handoff_text) = handoff_text {
+            let Some(tap) = self.session_tap(spawned) else {
+                self.close(
+                    &Peer {
+                        pid: None,
+                        scope: Scope::Full,
+                    },
+                    spawned,
+                )
+                .ok();
+                return Err(Failure::Os(libc::EIO));
+            };
+            let canonical_owned = canonical.to_owned();
+            let weak_reg = self.self_ref.get().cloned().unwrap_or_default();
+            let spawn_res = std::thread::Builder::new()
+                .name(format!("fork-handoff-{}", spawned.0))
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    use prompt_delivery::{
+                        ReadyWaitOutcome, blocking_or_loading_screen, deliver_and_confirm_submit,
+                        screen_plain_text, wait_for_agent_ready,
+                    };
+                    let outcome =
+                        wait_for_agent_ready(&tap, Some(&canonical_owned), FORK_HANDOFF_READY_WAIT);
+                    if outcome == ReadyWaitOutcome::Closed
+                        || outcome == ReadyWaitOutcome::AuthRequired
+                        || tap.pulse().closed
+                    {
+                        tracing::warn!(
+                            session = spawned.0,
+                            outcome = ?outcome,
+                            "fork handoff prompt skipped: spawned session not ready"
+                        );
+                        return;
+                    }
+                    if outcome == ReadyWaitOutcome::TimedOut
+                        && blocking_or_loading_screen(
+                            &canonical_owned,
+                            &screen_plain_text(&tap.capture().0),
+                        )
+                    {
+                        tracing::warn!(
+                            session = spawned.0,
+                            agent = %canonical_owned,
+                            "fork handoff prompt skipped: spawned session on blocking screen"
+                        );
+                        return;
+                    }
+                    if let Err(err) = deliver_and_confirm_submit(
+                        &tap,
+                        Some(&canonical_owned),
+                        handoff_text.as_bytes(),
+                        &|| {
+                            weak_reg.upgrade().is_some_and(|reg| {
+                                reg.status.get(spawned).state == control::AgentState::Working
+                            })
+                        },
+                    ) {
+                        tracing::warn!(
+                            session = spawned.0,
+                            error = %err,
+                            "failed to deliver fork handoff prompt to spawned session"
+                        );
+                    }
+                });
+            if spawn_res.is_err() {
+                self.close(
+                    &Peer {
+                        pid: None,
+                        scope: Scope::Full,
+                    },
+                    spawned,
+                )
+                .ok();
+                return Err(Failure::Os(libc::EIO));
+            }
+        }
+        Ok(Reply::ChatSessionForked {
+            session: spawned,
+            forked_conversation_id,
+        })
+    }
+
+    /// Rewinds a chat session back to a chosen turn/message boundary.
+    ///
+    /// Safety invariants:
+    /// - Rejects sessions that are `Working` or `Waiting` (or any live session not in `Done`) so
+    ///   a live transcript is never truncated mid-turn.
+    /// - Returns an honest unsupported error (`EOPNOTSUPP`) for providers without safe native
+    ///   transcript truncation instead of silently succeeding.
+    /// - Validates transcript, target `message_id`/`turn_index`, and resume configuration BEFORE
+    ///   terminating the live PTY so a bad request never kills a running session.
+    /// - Terminates the old PTY cleanly BEFORE atomically backing up and rewriting `<sid>.jsonl`,
+    ///   then spawns the resumed session on the rewound `<sid>`.
+    fn rewind_chat_session(
+        &self,
+        peer: &Peer,
+        old: SessionId,
+        turn_index: u32,
+        message_id: Option<&str>,
+    ) -> Result<Reply, Failure> {
+        if !peer.authorize("rewind-chat", old, &self.audit) {
+            return Err(Failure::Denied);
+        }
+        let stored = self.agents.stored(old).map_err(|e| os(&e))?;
+        let state = self.state_dir();
+        let (has_old, exited_old) = {
+            let st = lock(&self.state);
+            (st.sessions.contains_key(&old), st.exited.contains_key(&old))
+        };
+        let resolved = self.resolve_chat_transcript(old);
+        if !has_old && stored.is_none() && !resolved.bound {
+            return Err(Failure::NoSession);
+        }
+        let pty_alive = has_old && !exited_old;
+        let status = self.status.get(old);
+        if matches!(
+            status.state,
+            control::AgentState::Working | control::AgentState::Waiting
+        ) || (pty_alive && status.state != control::AgentState::Done)
+        {
+            tracing::warn!(
+                session = old.0,
+                state = ?status.state,
+                pty_alive,
+                "rejecting chat rewind: session must be Done before rewinding transcript"
+            );
+            return Err(Failure::BadRequest);
+        }
+
+        let sid_label = if resolved.session_id.is_empty() {
+            format!("session-{}", old.0)
+        } else {
+            resolved.session_id.clone()
+        };
+        let is_claude_jsonl = resolved.agent.eq_ignore_ascii_case("claude")
+            && !resolved.transcript_path.is_empty()
+            && Path::new(&resolved.transcript_path).is_file();
+        let is_bot_log = crate::bots::chat_log::is_bot_chat_log_session_id(&resolved.session_id)
+            && !resolved.transcript_path.is_empty()
+            && Path::new(&resolved.transcript_path).is_file();
+
+        // Non-Claude providers (and live non-VaultAgent bot sessions whose runtime holds its own
+        // conversation memory) do not support native in-place transcript rewind.
+        if !is_claude_jsonl && (!is_bot_log || pty_alive) {
+            tracing::info!(
+                session = old.0,
+                agent = %resolved.agent,
+                pty_alive,
+                "chat rewind unsupported for provider without native transcript truncation"
+            );
+            return Err(Failure::Os(UNSUPPORTED_ERRNO));
+        }
+
+        let _claim = self.claim_resume(old).ok_or(Failure::BadRequest)?;
+
+        // Phase 1: validate transcript, target turn/message_id, and respawn configuration BEFORE
+        // terminating any live PTY so bad requests never destroy a running session.
+        let respawn_plan = if is_claude_jsonl {
+            crate::agent_history::fork_rewind::validate_claude_rewind(
+                Path::new(&resolved.transcript_path),
+                turn_index,
+                message_id,
+            )
+            .map_err(|e| rewind_io_err(&e))?;
+
+            if pty_alive && self.holder.is_none() {
+                return Err(Failure::NoHolder);
+            }
+            if self.holder.is_some() && !resolved.session_id.is_empty() {
+                let agents = self.agents.agents().map_err(|_| Failure::UnknownAgent)?;
+                let (canonical, profile) = agents.resolve("claude").ok_or(Failure::UnknownAgent)?;
+                let permission = stored.as_ref().map_or(agents.permission, |s| s.permission);
+                let mut cwd = stored
+                    .as_ref()
+                    .filter(|s| !s.cwd.is_empty())
+                    .map(|s| s.cwd.clone())
+                    .or_else(|| {
+                        use krill_proto::os::ffi::OsStrExt as _;
+                        self.session_cwd(old)
+                            .map(|p| p.as_os_str().as_bytes().to_vec())
+                    })
+                    .unwrap_or_default();
+                sanitize_spawn_cwd(&mut cwd);
+                let size = self
+                    .session_tap(old)
+                    .and_then(|tap| tap.size().ok())
+                    .unwrap_or(FALLBACK_SIZE);
+                let recorded_account = stored.as_ref().and_then(|s| s.account.as_ref());
+                let account = crate::agent::resume_target(
+                    profile,
+                    state.as_deref(),
+                    None,
+                    recorded_account,
+                    Some(&resolved.session_id),
+                )
+                .map_err(|e| os(&e))?;
+                Some((
+                    canonical.to_owned(),
+                    profile.clone(),
+                    permission,
+                    cwd,
+                    size,
+                    account,
+                ))
+            } else {
+                None
+            }
+        } else {
+            crate::agent_history::fork_rewind::validate_bot_chat_log_rewind(
+                Path::new(&resolved.transcript_path),
+                turn_index,
+                message_id,
+            )
+            .map_err(|e| rewind_io_err(&e))?;
+            None
+        };
+
+        // Phase 2: terminate the live PTY BEFORE rewriting `<sid>.jsonl` so the old agent process
+        // cannot append stale turns on top of the truncated transcript.
+        if pty_alive {
+            let holder = self.holder.as_ref().ok_or(Failure::NoHolder)?;
+            self.terminate_session_before_rewind(holder, old)?;
+        } else if has_old
+            && exited_old
+            && let Some(holder) = self.holder.as_ref()
+        {
+            holder
+                .request(|req| ToHolder::Release { req, id: old })
+                .ok();
+            self.mark_closed(old);
+            self.remove(old);
+        }
+
+        // Phase 3: atomically back up and truncate the transcript on disk.
+        let rewind = if is_claude_jsonl {
+            crate::agent_history::fork_rewind::rewind_claude_jsonl(
+                Path::new(&resolved.transcript_path),
+                state.as_deref(),
+                &sid_label,
+                turn_index,
+                message_id,
+            )
+            .map_err(|e| rewind_io_err(&e))?
+        } else {
+            crate::agent_history::fork_rewind::rewind_bot_chat_log(
+                Path::new(&resolved.transcript_path),
+                state.as_deref(),
+                &sid_label,
+                turn_index,
+                message_id,
+            )
+            .map_err(|e| rewind_io_err(&e))?
+        };
+
+        // Phase 4: spawn the resumed Claude session on the rewound `<sid>`.
+        let mut target_session = old;
+        if let Some((canonical, profile, permission, cwd, size, account)) = respawn_plan
+            && let Some(holder) = self.holder.as_ref()
+        {
+            let new_session = self
+                .reserve_session_id(Some(old))
+                .map_err(|error| os(&error))?;
+            crate::agent::pre_trust_workspace_with_state(
+                &profile,
+                &cwd,
+                account.as_ref(),
+                state.as_deref(),
+                false,
+            );
+            let (launch, remembered_sid, account) = crate::agent::resume_in(
+                &profile,
+                permission,
+                new_session,
+                state.as_deref(),
+                Some(&resolved.session_id),
+                account.as_ref(),
+            )
+            .map_err(|e| {
+                self.discard_settings(new_session);
+                os(&e)
+            })?;
+            let metadata = control::AgentLaunch {
+                profile: canonical,
+                permission,
+            };
+            self.agents
+                .remember_session(
+                    new_session,
+                    &metadata,
+                    remembered_sid.or_else(|| Some(resolved.session_id.clone())),
+                    cwd.clone(),
+                    account,
+                )
+                .map_err(|e| {
+                    self.discard_settings(new_session);
+                    os(&e)
+                })?;
+            self.agents.bind_discovered_session(
+                new_session,
+                &resolved.session_id,
+                Some(Path::new(&resolved.transcript_path)),
+            );
+            let (spawned, _) = self.spawn_holder(
+                holder,
+                new_session,
+                launch.argv,
+                launch.env,
+                cwd,
+                size.cols,
+                size.rows,
+            )?;
+            target_session = spawned;
+        }
+
+        crate::mobile::pwa_rpc::composer_status::invalidate_all();
+        Ok(Reply::ChatSessionRewound {
+            session: target_session,
+            retained_turns: rewind.retained_turns,
+        })
+    }
+
+    /// Cleanly terminates `old` via the holder and waits briefly for process exit/PTY close
+    /// before rewriting its transcript on disk.
+    fn terminate_session_before_rewind(
+        &self,
+        holder: &Holder,
+        old: SessionId,
+    ) -> Result<(), Failure> {
+        let tap = self.session_tap(old);
+        let first = {
+            let mut st = lock(&self.state);
+            if !st.sessions.contains_key(&old) || st.exited.contains_key(&old) {
+                return Ok(());
+            }
+            st.closing.insert(old)
+        };
+        self.cancel_queued_account_switch(old);
+        let end = |req| {
+            if holder.version() >= TERMINATE_SINCE {
+                ToHolder::Terminate { req, id: old }
+            } else {
+                ToHolder::Kill {
+                    req,
+                    id: old,
+                    signal: SIGHUP,
+                }
+            }
+        };
+        match holder.request(end) {
+            Ok((FromHolder::Done { .. }, _)) => {}
+            Ok((FromHolder::Failed { errno, .. }, _)) if errno == libc::ESRCH => {}
+            other => {
+                let mut st = lock(&self.state);
+                if st.sessions.contains_key(&old) && !st.exited.contains_key(&old) && first {
+                    st.closing.remove(&old);
+                }
+                return Err(match other {
+                    Ok((FromHolder::Failed { errno, .. }, _)) => Failure::Os(errno),
+                    Ok(_) => Failure::Os(libc::EIO),
+                    Err(_) => Failure::NoHolder,
+                });
+            }
+        }
+        let deadline = Instant::now() + REWIND_TERMINATE_WAIT;
+        while Instant::now() < deadline {
+            let stopped = {
+                let st = lock(&self.state);
+                !st.sessions.contains_key(&old) || st.exited.contains_key(&old)
+            } || tap.as_ref().is_some_and(|t| t.pulse().closed);
+            if stopped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        lock(&self.state).resumed.insert(old);
+        self.mark_closed(old);
+        Ok(())
     }
 }
 
@@ -2642,6 +3274,7 @@ impl Registry {
         let size = crate::term::clamp_size(WinSize { cols, rows });
         let mut initial_cwd = PathBuf::from(std::ffi::OsStr::from_bytes(&cwd));
         env.extend(crate::git::worktree::environment(&initial_cwd));
+        let shared_codex_home = self.attach_shared_codex_server_env(id, &mut env);
         crate::shell::dedupe_env(&mut env);
         // 자식은 Spawned 응답보다 먼저 hook을 보낼 수 있다. 루트·세션을 모두 등록하기 전에는
         // socket hook 적용과 spool 소거를 막아 최초 이벤트가 미귀속 상태로 ACK/폐기되지 않게 한다.
@@ -2719,6 +3352,9 @@ impl Registry {
                         wrapped,
                     },
                 );
+                if let Some(codex_home) = shared_codex_home {
+                    self.codex_servers.register_session(id, &codex_home);
+                }
                 Ok((id, pid))
             }
             (FromHolder::Failed { errno, .. }, _) => {
@@ -3586,6 +4222,7 @@ impl Registry {
         };
         self.status.exited(id);
         drop(commit);
+        self.codex_servers.unregister_session(id);
         if !closing {
             self.prune_ended_pending_account_handoff(id);
             // DAEMON-7: Non-closing exit (process crashed or exited naturally) must still
@@ -3637,6 +4274,7 @@ impl Registry {
             st.roots.remove(id);
         }
         drop(st);
+        self.codex_servers.unregister_session(id);
         self.status.remove(id);
         lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
         self.clear_sleeping(id);
@@ -4436,6 +5074,7 @@ impl Registry {
                     reset: !resolve_only && offset > 0,
                     bound: false,
                     items: Vec::new(),
+                    context_usage: None,
                 };
             }
         }
@@ -5118,6 +5757,79 @@ impl Registry {
         }
     }
 
+    /// Reaps idle shared `codex app-server` child processes that no live Codex session references.
+    pub fn reap_idle_codex_servers(&self) {
+        if let Some(dir) = self.dir.as_deref() {
+            self.codex_servers.sync_enabled_from_state_dir(dir);
+        }
+        self.codex_servers.reap_idle(Instant::now());
+    }
+
+    /// Gracefully shuts down all managed shared `codex app-server` child processes on daemon exit.
+    pub fn shutdown_codex_servers(&self) {
+        self.codex_servers.shutdown();
+    }
+
+    /// Detaches live shared `codex app-server` child processes during daemon upgrade handover so
+    /// active Codex sessions keep their server connections alive across `krilld` replacement.
+    pub fn detach_codex_servers_for_handover(&self) {
+        self.codex_servers.detach_for_handover();
+    }
+
+    /// Returns `true` once a daemon upgrade handover has been initiated.
+    pub fn is_upgrading(&self) -> bool {
+        *lock(&self.upgrading)
+    }
+
+    /// Returns a reference to the shared Codex server manager.
+    pub fn codex_servers(&self) -> &crate::agent::codex_server::SharedCodexServerManager {
+        &self.codex_servers
+    }
+
+    /// If `experimental_shared_codex_servers` is enabled and `id` is a Codex launch, attaches
+    /// shared `codex app-server` endpoint env vars (falling back transparently to standalone CLI).
+    fn attach_shared_codex_server_env(
+        &self,
+        id: SessionId,
+        env: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Option<PathBuf> {
+        if let Some(dir) = self.dir.as_deref() {
+            self.codex_servers.sync_enabled_from_state_dir(dir);
+        }
+        if !self.codex_servers.is_enabled() {
+            return None;
+        }
+        let stored = self.agents.stored(id).ok().flatten()?;
+        if krill_proto::agent::canonical_id(&stored.profile) != "codex" {
+            return None;
+        }
+        let codex_home = stored
+            .account
+            .as_ref()
+            .filter(|a| !a.dir.is_empty())
+            .map(|a| PathBuf::from(&a.dir))
+            .or_else(|| crate::agent::codex::launch_home(env))
+            .unwrap_or_else(|| {
+                crate::usage::accounts::host_default_dir(
+                    &crate::usage::accounts::default_home(),
+                    krill_proto::usage::ProviderKind::Codex,
+                )
+            });
+        let program = self.agents.agents().ok().and_then(|agents| {
+            agents
+                .profiles
+                .get(&stored.profile)
+                .and_then(|p| p.program().map(str::to_owned))
+        });
+        let extra = self
+            .codex_servers
+            .endpoint_env_for_account(&codex_home, program.as_deref())?;
+        for (k, v) in extra {
+            env.push((k.into_bytes(), v.into_bytes()));
+        }
+        Some(codex_home)
+    }
+
     /// Returns a [`Tap`] for a live session (internal daemon helper for Bots runtime).
     pub(crate) fn session_tap(&self, id: SessionId) -> Option<Tap> {
         lock(&self.state).sessions.get(&id).map(|e| e.session.tap())
@@ -5392,12 +6104,13 @@ impl Registry {
             preflight_agy_background_launch(&launch.env)
                 .inspect_err(|_| self.discard_settings(session))?;
         }
+        let max_depth = state.as_deref().map_or(
+            krill_proto::orchestration::MAX_WORKER_DEPTH,
+            krill_proto::orchestration::load_nested_worker_max_depth,
+        );
         for (key, value) in [
             ("KRILL_ORCH_DEPTH", dispatch.depth.saturating_add(1)),
-            (
-                "KRILL_ORCH_MAX_DEPTH",
-                krill_proto::orchestration::MAX_WORKER_DEPTH,
-            ),
+            ("KRILL_ORCH_MAX_DEPTH", max_depth),
         ] {
             launch
                 .env
@@ -5845,12 +6558,10 @@ impl Registry {
         self.agents
             .remember_session(session, &metadata, agent_session_id, cwd.clone(), account)
             .inspect_err(|_| self.discard_settings(session))?;
+        let max_depth = krill_proto::orchestration::load_nested_worker_max_depth(&dir);
         for (key, value) in [
             ("KRILL_ORCH_DEPTH", dispatch.depth.saturating_add(1)),
-            (
-                "KRILL_ORCH_MAX_DEPTH",
-                krill_proto::orchestration::MAX_WORKER_DEPTH,
-            ),
+            ("KRILL_ORCH_MAX_DEPTH", max_depth),
         ] {
             launch
                 .env
@@ -5936,6 +6647,115 @@ impl Registry {
                 .ok();
                 Err(err)
             }
+        }
+    }
+
+    /// Sweeps completed orchestration workers whose `worker_done` has been acknowledged and
+    /// releases their idle/exited PTY sessions so finished workers do not linger indefinitely
+    /// (Orca `orchestrationWorkerAutoReleaseEnabled` parity). Never releases sessions that are
+    /// working, waiting, blocked, retained, borrowed, or have pending questions, unread mail,
+    /// or active child workers.
+    ///
+    /// Re-verifies all store and runtime eligibility atomically inside [`OrchestrationStore::mutate`]
+    /// and marks dispatches released BEFORE closing their PTYs.
+    pub fn auto_release_completed_workers(&self, dir: &Path) -> io::Result<Vec<String>> {
+        use krill_proto::orchestration::{
+            DispatchStatus, ORCH_FILE, OrchestrationStore, load_auto_release_enabled,
+        };
+        if !load_auto_release_enabled(dir) || !dir.join(ORCH_FILE).exists() {
+            return Ok(Vec::new());
+        }
+        // Fast unlocked pre-check so periodic ticks do not acquire the orchestration flock when
+        // nothing is eligible.
+        let snapshot = OrchestrationStore::load(dir)?;
+        let has_candidate = snapshot
+            .auto_release_eligible_dispatches(true)
+            .into_iter()
+            .any(|d| snapshot.has_acked_worker_done_message(&d.id) && d.session_id.is_some());
+        if !has_candidate {
+            return Ok(Vec::new());
+        }
+
+        let to_close: Vec<(String, u64)> = OrchestrationStore::mutate(dir, |store| {
+            let eligible: Vec<(String, u64)> = store
+                .auto_release_eligible_dispatches(true)
+                .into_iter()
+                .filter(|d| store.has_acked_worker_done_message(&d.id))
+                .filter_map(|d| {
+                    let sid = d.session_id?;
+                    // Only release when this dispatch still owns the session.
+                    let owner = store
+                        .dispatches
+                        .iter()
+                        .rev()
+                        .find(|other| {
+                            other.session_id == Some(sid) && other.status == DispatchStatus::Active
+                        })
+                        .or_else(|| {
+                            store
+                                .dispatches
+                                .iter()
+                                .rev()
+                                .find(|other| other.session_id == Some(sid))
+                        });
+                    if owner.is_none_or(|o| o.id != d.id) {
+                        return None;
+                    }
+                    if !self.is_session_idle_for_auto_release(SessionId(sid)) {
+                        return None;
+                    }
+                    Some((d.id.clone(), sid))
+                })
+                .collect();
+
+            let mut marked = Vec::with_capacity(eligible.len());
+            for (disp_id, sid) in eligible {
+                if store.stop_or_release_worker(&disp_id, true).is_ok() {
+                    marked.push((disp_id, sid));
+                }
+            }
+            Ok(marked)
+        })?;
+
+        if to_close.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.notify_orch();
+
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let mut released = Vec::with_capacity(to_close.len());
+        for (disp_id, sid) in to_close {
+            if let Err(err) = self.close(&peer, SessionId(sid))
+                && !matches!(err, Failure::NoSession)
+            {
+                tracing::warn!(
+                    dispatch = %disp_id,
+                    session = sid,
+                    error = %err,
+                    "auto-release marked worker released but failed to close session PTY"
+                );
+            }
+            released.push(disp_id);
+        }
+        Ok(released)
+    }
+
+    fn is_session_idle_for_auto_release(&self, session: SessionId) -> bool {
+        let live_entry = lock(&self.state)
+            .sessions
+            .get(&session)
+            .map(|entry| entry.session.tap().pulse().closed);
+        match live_entry {
+            // Already exited/closed or absent: safe to release.
+            None | Some(true) => true,
+            // Live session: ONLY release when Done or Exited, never Working/Waiting/Blocked/Unknown.
+            Some(false) => matches!(
+                self.status.get(session).state,
+                control::AgentState::Done | control::AgentState::Exited
+            ),
         }
     }
 
@@ -6128,6 +6948,17 @@ impl Registry {
         }
     }
 
+    fn orchestration_caller_session_id(&self, peer: &Peer) -> Option<u64> {
+        match peer.scope {
+            Scope::Session(id) => Some(id.0),
+            Scope::Full => peer.pid.and_then(|pid| {
+                let st = lock(&self.state);
+                scope::session_of(pid, &st.roots).map(|id| id.0)
+            }),
+            Scope::Restricted => None,
+        }
+    }
+
     fn orchestration(
         &self,
         peer: &Peer,
@@ -6219,30 +7050,52 @@ impl Registry {
                 prompt,
                 depth,
                 max_depth,
-            } => OrchestrationStore::mutate(&dir, |s| {
-                s.start_worker_with_depth(
-                    &run_id,
-                    task_id.as_deref(),
-                    &worker_name,
-                    &agent,
-                    session_id,
-                    &cwd,
-                    &prompt,
-                    depth,
-                    max_depth,
-                )
-            })
-            .map(|d| {
-                self.notify_orch();
-                OrchResponse::Dispatch(Box::new(d))
-            }),
-            OrchAction::StartWorkerConfigured { spec } => {
-                OrchestrationStore::mutate(&dir, |s| s.start_worker_configured(&spec)).map(
-                    |dispatch| {
-                        self.notify_orch();
-                        OrchResponse::DispatchV2(Box::new(dispatch))
-                    },
-                )
+            } => {
+                let caller_session_id = self.orchestration_caller_session_id(peer);
+                let settings_max = krill_proto::orchestration::load_nested_worker_max_depth(&dir);
+                let effective_max = max_depth.min(settings_max);
+                OrchestrationStore::mutate(&dir, |s| {
+                    let effective_depth = s
+                        .inferred_child_depth(caller_session_id)
+                        .map_or(depth, |lineage_depth| depth.max(lineage_depth));
+                    s.start_worker_with_depth(
+                        &run_id,
+                        task_id.as_deref(),
+                        &worker_name,
+                        &agent,
+                        session_id,
+                        &cwd,
+                        &prompt,
+                        effective_depth,
+                        effective_max,
+                    )
+                })
+                .map(|d| {
+                    self.notify_orch();
+                    OrchResponse::Dispatch(Box::new(d))
+                })
+            }
+            OrchAction::StartWorkerConfigured { mut spec } => {
+                let caller_session_id = self.orchestration_caller_session_id(peer);
+                let settings_max = krill_proto::orchestration::load_nested_worker_max_depth(&dir);
+                let effective_max = match spec.max_depth {
+                    Some(req) => req.min(settings_max),
+                    None => settings_max,
+                };
+                spec.max_depth = Some(effective_max);
+                OrchestrationStore::mutate(&dir, |s| {
+                    if let Some(lineage_depth) = s.inferred_child_depth(caller_session_id) {
+                        spec.depth = Some(
+                            spec.depth
+                                .map_or(lineage_depth, |req| req.max(lineage_depth)),
+                        );
+                    }
+                    s.start_worker_configured(&spec)
+                })
+                .map(|dispatch| {
+                    self.notify_orch();
+                    OrchResponse::DispatchV2(Box::new(dispatch))
+                })
             }
             OrchAction::LaunchWorker {
                 dispatch_id,
@@ -6567,6 +7420,14 @@ impl Registry {
 
 fn os(e: &io::Error) -> Failure {
     Failure::Os(e.raw_os_error().unwrap_or(libc::EIO))
+}
+
+fn rewind_io_err(e: &io::Error) -> Failure {
+    match e.kind() {
+        io::ErrorKind::NotFound => Failure::Os(libc::ENOENT),
+        io::ErrorKind::InvalidInput => Failure::BadRequest,
+        _ => os(e),
+    }
 }
 
 /// [`krill_proto::ipc::MAX_FRAME`]을 넘는 `reply`(본문 `bytes`) 대신 보내는 작은 응답. 어떤 Reply 종류든
@@ -7102,6 +7963,7 @@ fn read_only(req: &Request) -> bool {
             | Request::RemoteFs(_)
             | Request::Bot(_)
             | Request::Voice(_)
+            | Request::SearchSessions { .. }
     ) && !matches!(req, Request::RemoteFs(r) if !r.is_read_only())
         && !matches!(req, Request::Bot(r) if !r.is_read_only())
         && !matches!(req, Request::Voice(r) if !r.is_read_only())
@@ -8359,6 +9221,630 @@ mod orchestration_delivery_tests {
             "expected sanitized sender in pointer: {}",
             String::from_utf8_lossy(&sent)
         );
+        drop(reg);
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn start_worker_configured_enforces_settings_max_depth_and_prevents_depth_spoofing()
+    -> io::Result<()> {
+        use krill_proto::orchestration::{OrchResponse, WorkerStartSpec};
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-orch-depth-enforce-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+        // Cap nested depth at 1 in daemon settings.
+        std::fs::write(dir.join("settings.toml"), "nested_worker_max_depth = 1\n")?;
+
+        let reg = Registry::new(None, Some(&dir));
+        let root_peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let Reply::Orchestration(OrchResponse::Run(run)) = reg
+            .orchestration(
+                &root_peer,
+                OrchAction::CreateRun {
+                    title: "depth-guard".into(),
+                    coordinator_session_id: Some(100),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+
+        // Root starts worker-1 at depth 1 (allowed under settings max_depth = 1).
+        let Reply::Orchestration(OrchResponse::DispatchV2(w1)) = reg
+            .orchestration(
+                &root_peer,
+                OrchAction::StartWorkerConfigured {
+                    spec: WorkerStartSpec {
+                        run_id: Some(run.id.clone()),
+                        worker: Some("worker-1".into()),
+                        agent: Some("claude".into()),
+                        session_id: Some(101),
+                        cwd: Some(dir.display().to_string()),
+                        prompt: Some("root work".into()),
+                        depth: Some(1),
+                        max_depth: Some(5),
+                        ..WorkerStartSpec::default()
+                    },
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected DispatchV2");
+        };
+        assert_eq!(w1.depth, 1);
+
+        // Worker-1 (session 101) tries to spoof `--depth 0 --max-depth 5` -> MUST BE REJECTED
+        // because daemon settings cap max_depth at 1 and lineage depth is 2.
+        let worker1_peer = Peer {
+            pid: None,
+            scope: Scope::Session(SessionId(101)),
+        };
+        let spoof_blocked = reg
+            .orchestration(
+                &worker1_peer,
+                OrchAction::StartWorkerConfigured {
+                    spec: WorkerStartSpec {
+                        run_id: Some(run.id.clone()),
+                        worker: Some("worker-2".into()),
+                        agent: Some("claude".into()),
+                        cwd: Some(dir.display().to_string()),
+                        prompt: Some("nested spoof".into()),
+                        depth: Some(0),
+                        max_depth: Some(5),
+                        ..WorkerStartSpec::default()
+                    },
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(spoof_blocked, Reply::Orchestration(OrchResponse::Error(_))),
+            "worker-1 spoofing depth 0 must be rejected when settings cap is 1: {spoof_blocked:?}"
+        );
+
+        // Legacy StartWorker action must also enforce settings cap & lineage depth.
+        let legacy_blocked = reg
+            .orchestration(
+                &worker1_peer,
+                OrchAction::StartWorker {
+                    run_id: run.id.clone(),
+                    task_id: None,
+                    worker_name: "worker-2-legacy".into(),
+                    agent: "claude".into(),
+                    session_id: None,
+                    cwd: dir.display().to_string(),
+                    prompt: "nested legacy".into(),
+                    depth: 0,
+                    max_depth: 5,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(legacy_blocked, Reply::Orchestration(OrchResponse::Error(_))),
+            "legacy StartWorker must also reject spoofed depth: {legacy_blocked:?}"
+        );
+
+        // Raise settings cap to 2: worker-1 trying depth=0 now succeeds, but MUST be recorded
+        // with true lineage depth 2 (never spoofed 0).
+        std::fs::write(dir.join("settings.toml"), "nested_worker_max_depth = 2\n")?;
+        let Reply::Orchestration(OrchResponse::DispatchV2(w2)) = reg
+            .orchestration(
+                &worker1_peer,
+                OrchAction::StartWorkerConfigured {
+                    spec: WorkerStartSpec {
+                        run_id: Some(run.id),
+                        worker: Some("worker-2".into()),
+                        agent: Some("claude".into()),
+                        cwd: Some(dir.display().to_string()),
+                        prompt: Some("nested allowed".into()),
+                        depth: Some(0),
+                        max_depth: Some(5),
+                        ..WorkerStartSpec::default()
+                    },
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected DispatchV2");
+        };
+        assert_eq!(w2.depth, 2, "daemon must enforce store lineage depth");
+
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn auto_release_completed_workers_skips_working_then_marks_released_before_closing()
+    -> io::Result<()> {
+        use crate::holder::link::Link;
+        use crate::os::OwnedFd;
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use krill_proto::orchestration::DispatchReleaseState;
+        use krill_proto::os::net::UnixStream;
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-orch-autorelease-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let (daemon_end, holder_end) = UnixStream::pair()?;
+        holder_end.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for m in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: std::process::id(),
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&m.encode().unwrap(), &[])?;
+        }
+        let (holder, link, _, _) = Holder::connect(OwnedFd::from(daemon_end))?;
+        let reg = Arc::new(Registry::new(Some((holder, Vec::new())), Some(&dir)));
+
+        let sid = SessionId(55);
+        let (master, _pty_peer) = UnixStream::pair()?;
+        let session = Session::start(
+            sid,
+            OwnedFd::from(master),
+            WinSize { cols: 80, rows: 24 },
+            Arc::clone(&reg.look),
+            None,
+        )?;
+        lock(&reg.state).sessions.insert(
+            sid,
+            Entry {
+                session,
+                pid: std::process::id(),
+                cwd: dir.clone(),
+                wrapped: false,
+            },
+        );
+        reg.status
+            .set_state_for_test(sid, control::AgentState::Working);
+
+        let disp_id = OrchestrationStore::mutate(&dir, |s| {
+            let run = s.create_run("auto-release-run", Some(1))?;
+            let disp = s.start_worker(
+                &run.id,
+                None,
+                "worker-a",
+                "claude",
+                Some(sid.0),
+                &dir.display().to_string(),
+                "do work",
+            )?;
+            s.send_message(&SendParams {
+                from: "worker-a".into(),
+                to: "coordinator".into(),
+                msg_type: MessageType::WorkerDone,
+                summary: "finished".into(),
+                body: String::new(),
+                run_id: Some(run.id.clone()),
+                task_id: None,
+                dispatch_id: Some(disp.id.clone()),
+                outcome: Some("succeeded".into()),
+                reply_to: None,
+            })?;
+            let _ = s.check_messages(Some("coordinator"), &[MessageType::WorkerDone], true, true);
+            Ok(disp.id)
+        })?;
+
+        // While live session is still Working, auto-release MUST NOT mark released or close PTY.
+        assert!(reg.auto_release_completed_workers(&dir)?.is_empty());
+        let store_before = OrchestrationStore::load(&dir)?;
+        assert_eq!(
+            store_before
+                .dispatches
+                .iter()
+                .find(|d| d.id == disp_id)
+                .unwrap()
+                .release_state,
+            DispatchReleaseState::Active
+        );
+
+        // Once session is Done, auto-release marks Released INSIDE mutate BEFORE sending Terminate.
+        reg.status
+            .set_state_for_test(sid, control::AgentState::Done);
+        let dir_check = dir.clone();
+        let disp_check = disp_id.clone();
+        let holder_thread = std::thread::spawn(move || {
+            let pkt = holder_link.recv().unwrap().unwrap();
+            let msg = ToHolder::decode(pkt.frame()).unwrap();
+            let ToHolder::Terminate { req, id } = msg else {
+                panic!("expected Terminate, got {msg:?}");
+            };
+            assert_eq!(id, sid);
+            // Prove the store was ALREADY mutated to Released before close/Terminate was sent!
+            let store_at_close = OrchestrationStore::load(&dir_check).unwrap();
+            assert_eq!(
+                store_at_close
+                    .dispatches
+                    .iter()
+                    .find(|d| d.id == disp_check)
+                    .unwrap()
+                    .release_state,
+                DispatchReleaseState::Released
+            );
+            holder_link
+                .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                .unwrap();
+            holder_link
+        });
+
+        let released = std::thread::scope(|scope| {
+            let holder = reg.holder.as_ref().unwrap();
+            let pump = scope.spawn(move || holder.run(link, |_, _| {}));
+            let released = reg.auto_release_completed_workers(&dir).unwrap();
+            let holder_link = holder_thread.join().unwrap();
+            drop(holder_link);
+            pump.join().unwrap();
+            released
+        });
+        assert_eq!(released, vec![disp_id]);
+
+        drop(reg);
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn rewind_enforces_done_state_honest_unsupported_and_terminates_before_truncating()
+    -> io::Result<()> {
+        use crate::holder::link::Link;
+        use crate::os::OwnedFd;
+        use krill_proto::agent::Permission;
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use krill_proto::os::net::UnixStream;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("krill-rewind-safety-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let fake_bin = dir.join("claude");
+        std::fs::write(&fake_bin, "#!/bin/sh\nprintf '2.1.299\\n'\n")?;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(
+            dir.join(krill_proto::agent::FILE_NAME),
+            format!(
+                "permission = \"manual\"\n[agent.claude]\nname = \"Claude\"\nlaunch = [{:?}]\n[agent.codex]\nname = \"Codex\"\nlaunch = [{:?}]\n",
+                fake_bin.to_str().unwrap(),
+                fake_bin.to_str().unwrap(),
+            ),
+        )?;
+
+        let (daemon_end, holder_end) = UnixStream::pair()?;
+        holder_end.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for m in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: std::process::id(),
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&m.encode().unwrap(), &[])?;
+        }
+        let (holder, link, _, _) = Holder::connect(OwnedFd::from(daemon_end))?;
+        let reg = Arc::new(Registry::new(Some((holder, Vec::new())), Some(&dir)));
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+
+        let claude_sid = SessionId(71);
+        let conv_id = "11111111-2222-4333-8444-555555555571";
+        let transcript = dir.join(format!("{conv_id}.jsonl"));
+        let original_jsonl = concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"11111111-2222-4333-8444-555555555571\",\"message\":{\"role\":\"user\",\"content\":\"Turn 0\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"11111111-2222-4333-8444-555555555571\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Reply 0\"}]}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"parentUuid\":\"a1\",\"sessionId\":\"11111111-2222-4333-8444-555555555571\",\"message\":{\"role\":\"user\",\"content\":\"Turn 1\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"u2\",\"sessionId\":\"11111111-2222-4333-8444-555555555571\",\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Reply 1\"}]}}\n"
+        );
+        std::fs::write(&transcript, original_jsonl)?;
+        reg.agents.remember_session(
+            claude_sid,
+            &control::AgentLaunch {
+                profile: "claude".into(),
+                permission: Permission::Manual,
+            },
+            Some(conv_id.into()),
+            dir.as_os_str().as_encoded_bytes().to_vec(),
+            None,
+        )?;
+        reg.agents
+            .bind_discovered_session(claude_sid, conv_id, Some(&transcript));
+
+        let (master1, _peer1) = UnixStream::pair()?;
+        let session1 = Session::start(
+            claude_sid,
+            OwnedFd::from(master1),
+            WinSize { cols: 80, rows: 24 },
+            Arc::clone(&reg.look),
+            None,
+        )?;
+        lock(&reg.state).sessions.insert(
+            claude_sid,
+            Entry {
+                session: session1,
+                pid: std::process::id(),
+                cwd: dir.clone(),
+                wrapped: false,
+            },
+        );
+
+        // Working and Waiting sessions MUST be rejected without touching the transcript.
+        for busy in [control::AgentState::Working, control::AgentState::Waiting] {
+            reg.status.set_state_for_test(claude_sid, busy);
+            assert_eq!(
+                reg.rewind_chat_session(&peer, claude_sid, 0, None),
+                Err(Failure::BadRequest)
+            );
+            assert_eq!(std::fs::read_to_string(&transcript)?, original_jsonl);
+        }
+
+        // Non-existent message_id MUST fail BEFORE terminating the live session.
+        reg.status
+            .set_state_for_test(claude_sid, control::AgentState::Done);
+        assert_eq!(
+            reg.rewind_chat_session(&peer, claude_sid, 0, Some("no-such-msg")),
+            Err(Failure::Os(libc::ENOENT))
+        );
+        assert!(lock(&reg.state).sessions.contains_key(&claude_sid));
+        assert_eq!(std::fs::read_to_string(&transcript)?, original_jsonl);
+
+        // Non-Claude (codex) session MUST return an honest unsupported error instead of faking Ok.
+        let codex_sid = SessionId(72);
+        reg.agents.remember_session(
+            codex_sid,
+            &control::AgentLaunch {
+                profile: "codex".into(),
+                permission: Permission::Manual,
+            },
+            Some("codex-thread-1".into()),
+            dir.as_os_str().as_encoded_bytes().to_vec(),
+            None,
+        )?;
+        reg.status
+            .set_state_for_test(codex_sid, control::AgentState::Done);
+        assert_eq!(
+            reg.rewind_chat_session(&peer, codex_sid, 0, None),
+            Err(Failure::Os(UNSUPPORTED_ERRNO))
+        );
+
+        // Valid Claude rewind while Done: holder MUST receive Terminate BEFORE transcript is
+        // rewritten and BEFORE Spawn of the resumed session!
+        let transcript_check = transcript.clone();
+        let original_len = original_jsonl.len();
+        let holder_thread = std::thread::spawn(move || {
+            // 1. Terminate old PTY while transcript is STILL intact on disk!
+            let pkt1 = holder_link.recv().unwrap().unwrap();
+            let msg1 = ToHolder::decode(pkt1.frame()).unwrap();
+            let ToHolder::Terminate { req: term_req, id } = msg1 else {
+                panic!("expected Terminate first, got {msg1:?}");
+            };
+            assert_eq!(id, claude_sid);
+            assert_eq!(
+                std::fs::read_to_string(&transcript_check).unwrap().len(),
+                original_len,
+                "transcript must NOT be rewritten before old PTY is terminated"
+            );
+            holder_link
+                .send(&FromHolder::Done { req: term_req }.encode().unwrap(), &[])
+                .unwrap();
+
+            // 2. Spawn new resumed session AFTER transcript has been rewritten!
+            let pkt2 = holder_link.recv().unwrap().unwrap();
+            let msg2 = ToHolder::decode(pkt2.frame()).unwrap();
+            let ToHolder::Spawn {
+                req: spawn_req,
+                id: new_id,
+                ..
+            } = msg2
+            else {
+                panic!("expected Spawn second, got {msg2:?}");
+            };
+            let rewound_now = std::fs::read_to_string(&transcript_check).unwrap();
+            assert!(
+                !rewound_now.contains("Turn 1"),
+                "transcript must already be rewound before spawning resumed session"
+            );
+            let (new_master, new_peer) = UnixStream::pair().unwrap();
+            holder_link
+                .send(
+                    &FromHolder::Spawned {
+                        req: spawn_req,
+                        id: new_id,
+                        pid: 901,
+                    }
+                    .encode()
+                    .unwrap(),
+                    &[new_master.as_fd()],
+                )
+                .unwrap();
+            (holder_link, new_id, new_peer)
+        });
+
+        let reply = std::thread::scope(|scope| {
+            let holder = reg.holder.as_ref().unwrap();
+            let pump = scope.spawn(move || holder.run(link, |_, _| {}));
+            let reply = reg.rewind_chat_session(&peer, claude_sid, 0, None).unwrap();
+            let (holder_link, new_id, _new_peer) = holder_thread.join().unwrap();
+            drop(holder_link);
+            pump.join().unwrap();
+            (reply, new_id)
+        });
+        assert_eq!(
+            reply.0,
+            Reply::ChatSessionRewound {
+                session: reply.1,
+                retained_turns: 1,
+            }
+        );
+        let final_text = std::fs::read_to_string(&transcript)?;
+        assert!(final_text.contains("Turn 0"));
+        assert!(!final_text.contains("Turn 1"));
+
+        drop(reg);
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn fork_non_claude_delivers_handoff_prompt_to_spawned_session() -> io::Result<()> {
+        use crate::holder::link::Link;
+        use crate::os::OwnedFd;
+        use krill_proto::agent::Permission;
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use krill_proto::os::net::UnixStream;
+        use std::io::Write as _;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("krill-fork-handoff-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let fake_bin = dir.join("custom-agent");
+        std::fs::write(&fake_bin, "#!/bin/sh\necho ok\n")?;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(
+            dir.join(krill_proto::agent::FILE_NAME),
+            format!(
+                "permission = \"manual\"\n[agent.custom]\nname = \"Custom\"\nlaunch = [{:?}]\n",
+                fake_bin.to_str().unwrap(),
+            ),
+        )?;
+
+        let (daemon_end, holder_end) = UnixStream::pair()?;
+        holder_end.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for m in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: std::process::id(),
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&m.encode().unwrap(), &[])?;
+        }
+        let (holder, link, _, _) = Holder::connect(OwnedFd::from(daemon_end))?;
+        let reg = Arc::new(Registry::new(Some((holder, Vec::new())), Some(&dir)));
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+
+        let old_sid = SessionId(81);
+        reg.agents.remember_session(
+            old_sid,
+            &control::AgentLaunch {
+                profile: "custom".into(),
+                permission: Permission::Manual,
+            },
+            None,
+            dir.as_os_str().as_encoded_bytes().to_vec(),
+            None,
+        )?;
+        // Seed daemon bot chat log for this non-Claude agent so `chat_poll` has 2 turns.
+        let bots_root = dir.join("bots");
+        crate::bots::chat_log::append_turn_in_bots_root(
+            &bots_root,
+            old_sid,
+            "user",
+            "Turn 0 prompt",
+            1_000,
+        )?;
+        crate::bots::chat_log::append_turn_in_bots_root(
+            &bots_root,
+            old_sid,
+            "assistant",
+            "Turn 0 answer",
+            2_000,
+        )?;
+        crate::bots::chat_log::append_turn_in_bots_root(
+            &bots_root,
+            old_sid,
+            "user",
+            "Turn 1 prompt",
+            3_000,
+        )?;
+        crate::bots::chat_log::append_turn_in_bots_root(
+            &bots_root,
+            old_sid,
+            "assistant",
+            "Turn 1 answer",
+            4_000,
+        )?;
+
+        let holder_thread = std::thread::spawn(move || -> Option<(Link, UnixStream)> {
+            let pkt = holder_link.recv().ok()??;
+            let ToHolder::Spawn { req, id, .. } = ToHolder::decode(pkt.frame()).ok()? else {
+                return None;
+            };
+            let (master, mut pty_peer) = UnixStream::pair().ok()?;
+            holder_link
+                .send(
+                    &FromHolder::Spawned { req, id, pid: 902 }.encode().ok()?,
+                    &[master.as_fd()],
+                )
+                .ok()?;
+            // Emit initial prompt bytes so `wait_for_agent_ready` sees non-empty ready PTY.
+            pty_peer.write_all(b"ready> ").ok()?;
+            Some((holder_link, pty_peer))
+        });
+
+        let (reply_res, pty_peer) = std::thread::scope(|scope| {
+            let holder = reg.holder.as_ref().unwrap();
+            let pump = scope.spawn(move || holder.run(link, |_, _| {}));
+            let reply_res = reg.fork_chat_session(&peer, old_sid, 0, None);
+            let joined = holder_thread.join().unwrap();
+            let pty_peer = joined.map(|(holder_link, pty_peer)| {
+                drop(holder_link);
+                pty_peer
+            });
+            pump.join().unwrap();
+            (reply_res, pty_peer)
+        });
+        let reply = reply_res.unwrap();
+        let mut pty_peer = pty_peer.expect("holder should have received Spawn");
+        assert!(matches!(reply, Reply::ChatSessionForked { .. }));
+
+        // Read the delivered handoff prompt written to the newly spawned PTY.
+        pty_peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut delivered = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match pty_peer.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    delivered.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&delivered).contains("Turn 0 answer") {
+                        break;
+                    }
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&delivered);
+        assert!(
+            text.contains("[Forked conversation context")
+                && text.contains("Turn 0 prompt")
+                && text.contains("Turn 0 answer"),
+            "expected handoff prompt to be delivered to non-Claude forked PTY, got: {text:?}"
+        );
+        assert!(
+            !text.contains("Turn 1 prompt"),
+            "fork at turn 0 must exclude later turns: {text:?}"
+        );
+
         drop(reg);
         std::fs::remove_dir_all(dir)
     }

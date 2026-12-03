@@ -16,10 +16,12 @@ use krill_proto::control::{FEAT_CLI, FEAT_CONTROL, Failure, Reply, Request};
 use krill_proto::daemon;
 use krill_proto::ipc::{self, ClientRole};
 use krill_proto::orchestration::{
-    DEFAULT_MAX_WORKER_DEPTH, Dispatch, DispatchReleaseState, DispatchSessionOrigin,
-    DispatchStatus, FEAT_ORCH_SNAPSHOT_PAGE, FRAME_LIMIT_ERROR, GateStatus, MessageType,
-    OrchAction, OrchMessage, OrchResponse, OrchestrationStore, Run, RunStatus, SendParams,
-    TaskStatus, WorkerOperation, WorkerStartSpec, worker_preamble,
+    DEFAULT_MAX_WORKER_DEPTH, Dispatch, DispatchSessionOrigin, DispatchStatus,
+    FEAT_ORCH_SNAPSHOT_PAGE, FIRST_WORKER_DEPTH, FRAME_LIMIT_ERROR, GateStatus, MessageType,
+    NESTED_WORKER_DEPTH_EXCEEDED_CODE, OrchAction, OrchMessage, OrchResponse, OrchestrationStore,
+    Run, RunStatus, SendParams, TaskStatus, WorkerOperation, WorkerStartSpec,
+    canonical_sender_name, is_background_wake_sender, load_auto_release_enabled,
+    load_nested_worker_max_depth, worker_preamble,
 };
 use krill_proto::screen::Msg;
 
@@ -52,7 +54,7 @@ usage: krill [--host <user@host>] orchestration <subcommand> [options]
   worker-read <worker-or-dispatch> [--lines <N>] [--json]
   worker-stop <worker-or-dispatch> [--json]
   worker-retain <worker-or-dispatch> [--json]
-  worker-release <worker-or-dispatch> [--json]
+  worker-release (<worker-or-dispatch> | --auto) [--json]
   worker-abandon <worker-or-dispatch> [--json]
   reset (--run <run-id> | --yes) [--json]   (--yes resets every run)";
 
@@ -310,6 +312,8 @@ fn classify_orch_error(msg: String) -> io::Error {
         || msg.contains("unknown ")
         || msg.contains("invalid ")
         || msg.contains("max_depth")
+        || msg.contains(NESTED_WORKER_DEPTH_EXCEEDED_CODE)
+        || msg.contains("background wake sender")
     {
         io::Error::new(io::ErrorKind::InvalidInput, msg)
     } else {
@@ -1187,15 +1191,18 @@ fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         std::env::var("KRILL_ORCH_DEPTH").ok().as_deref(),
         std::env::var("MK_WORKER_DEPTH").ok().as_deref(),
     );
-    let max_depth = explicit_max_depth
-        .or(spec.max_depth)
-        .or_else(|| {
+    let (max_depth, wire_max_depth) = resolve_worker_max_depth(
+        explicit_max_depth.or(spec.max_depth),
+        if ctx.is_remote() {
+            None
+        } else {
             std::env::var("KRILL_ORCH_MAX_DEPTH")
                 .or_else(|_| std::env::var("MK_MAX_WORKER_DEPTH"))
                 .ok()
-                .and_then(|v| v.parse().ok())
-        })
-        .unwrap_or(DEFAULT_MAX_WORKER_DEPTH);
+                .and_then(|v| v.trim().parse().ok())
+        },
+        (!ctx.is_remote()).then(|| load_nested_worker_max_depth(ctx.state_dir)),
+    );
 
     let mut work_cwd = resolve_worker_cwd(spec.cwd.as_deref(), ctx.is_remote())?;
     // setup 옵션 검증도 작업·워크트리 생성 전에 기존 worktree 파서를 통과시킨다.
@@ -1215,12 +1222,14 @@ fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         }
         None => return Err(bad_arg("missing --worker")),
     };
-    let current_pane = ctx.resolve_caller_pane(std::env::var("MK_PANE_ID").ok().as_deref());
-    let depth = explicit_depth
-        .or(spec.depth)
-        .or(env_depth)
-        .or_else(|| store.inferred_child_depth(current_pane))
-        .unwrap_or(0);
+    let current_pane = ctx
+        .caller_session()
+        .map(u64::from)
+        .or_else(|| ctx.resolve_caller_pane(std::env::var("KRILL_PANE_ID").ok().as_deref()))
+        .or_else(|| ctx.resolve_caller_pane(std::env::var("KRILL_SESSION_ID").ok().as_deref()))
+        .or_else(|| ctx.resolve_caller_pane(std::env::var("MK_PANE_ID").ok().as_deref()));
+    let inferred_depth = store.inferred_child_depth(current_pane);
+    let depth = resolve_worker_depth(explicit_depth.or(spec.depth), env_depth, inferred_depth);
     let run_id = resolve_or_create_worker_run(ctx, &mut store, spec.run_id, &prompt, &worker_name)?;
     store.validate_worker_start_with_depth(
         &run_id,
@@ -1280,7 +1289,9 @@ fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
             cwd: Some(cwd_str),
             prompt: Some(prompt.clone()),
             depth: Some(depth),
-            max_depth: Some(max_depth),
+            // Omitted unless the user overrode the limit, so N-1/remote daemons with a lower
+            // `MAX_WORKER_DEPTH` accept the start and apply their own default.
+            max_depth: wire_max_depth,
             model: spec.model.clone(),
             effort: spec.effort.clone(),
             retry_of: spec.retry_of.clone(),
@@ -1697,10 +1708,16 @@ fn cmd_send_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         body.push_str("report_path: ");
         body.push_str(rp.trim());
     }
-    let from = from.ok_or_else(|| bad_arg("missing --from"))?;
+    let raw_from = from.ok_or_else(|| bad_arg("missing --from"))?;
+    let from = canonical_sender_name(&raw_from).to_owned();
+    let is_bg_wake = is_background_wake_sender(&from);
     let to = to.unwrap_or_else(|| "coordinator".to_owned());
     let summary = summary.ok_or_else(|| bad_arg("missing --summary"))?;
-    if run_id.is_none()
+    if is_bg_wake {
+        // Background-task wake mail never re-parents dispatches or counts as new coordinator work.
+        task_id = None;
+        dispatch_id = None;
+    } else if run_id.is_none()
         && let Some(sid) = ctx.caller_session()
     {
         run_id = ctx.load_store()?.session_runs.get(&sid).cloned();
@@ -2441,34 +2458,102 @@ fn dispatch_owns_session(all_dispatches: &[Dispatch], disp: &Dispatch) -> bool {
     owner.is_some_and(|o| o.id == disp.id)
 }
 
+fn effective_auto_release_enabled(state_dir: &Path) -> bool {
+    if let Ok(raw) = std::env::var("KRILL_ORCH_AUTO_RELEASE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => return false,
+            "1" | "true" | "on" | "yes" => return true,
+            _ => {}
+        }
+    }
+    load_auto_release_enabled(state_dir)
+}
+
+fn session_ready_for_auto_release(
+    dispatches: &[Dispatch],
+    disp: &Dispatch,
+    observed: &[crate::session::ObservedSession],
+) -> bool {
+    use krill_proto::control::AgentState;
+    dispatch_owns_session(dispatches, disp)
+        && disp.session_id.is_some_and(|sid| {
+            observed.iter().find(|s| s.id == sid).is_none_or(|s| {
+                s.exit_code.is_some()
+                    || matches!(s.agent_state, Some(AgentState::Done | AgentState::Exited))
+            })
+        })
+}
+
 /// Dispatches `check` releases after acknowledging `acked`: a created worker whose `worker_done`
-/// is among them, whose dispatch settled without a retain or release decision, and whose session
-/// is idle, exited, or gone. A worker still mid-turn waits for the final `worker-list` sweep.
+/// is among them, whose dispatch settled without a retain or release decision, with no pending
+/// questions, unread mail, or active child workers, and whose session is idle, exited, or gone.
 fn auto_release_targets<'a>(
-    dispatches: &'a [Dispatch],
+    store: &'a OrchestrationStore,
     acked: &[OrchMessage],
     observed: &[crate::session::ObservedSession],
+    auto_release_enabled: bool,
 ) -> Vec<&'a Dispatch> {
-    use krill_proto::control::AgentState;
-    dispatches
+    if !auto_release_enabled {
+        return Vec::new();
+    }
+    store
+        .dispatches
         .iter()
         .filter(|d| {
             acked.iter().any(|m| {
                 m.msg_type == MessageType::WorkerDone && m.dispatch_id.as_deref() == Some(&d.id)
-            }) && !matches!(
-                d.status,
-                DispatchStatus::Active | DispatchStatus::Retained | DispatchStatus::Released
-            ) && d.release_state == DispatchReleaseState::Active
-                && d.session_origin == DispatchSessionOrigin::Created
-                && dispatch_owns_session(dispatches, d)
-                && d.session_id.is_some_and(|sid| {
-                    observed.iter().find(|s| s.id == sid).is_none_or(|s| {
-                        s.exit_code.is_some()
-                            || matches!(s.agent_state, Some(AgentState::Done | AgentState::Exited))
-                    })
-                })
+            }) && store.evaluate_auto_release(d, true).is_ok()
+                && session_ready_for_auto_release(&store.dispatches, d, observed)
         })
         .collect()
+}
+
+/// All completed worker dispatches eligible for auto-release sweep whose sessions are idle/exited/gone.
+fn auto_release_completed_targets<'a>(
+    store: &'a OrchestrationStore,
+    observed: &[crate::session::ObservedSession],
+    auto_release_enabled: bool,
+) -> Vec<&'a Dispatch> {
+    store
+        .auto_release_eligible_dispatches(auto_release_enabled)
+        .into_iter()
+        .filter(|d| session_ready_for_auto_release(&store.dispatches, d, observed))
+        .collect()
+}
+
+/// Sweeps completed eligible orchestration workers and releases their idle/exited PTY sessions.
+fn auto_release_completed_workers(ctx: &OrchCtx<'_>, auto_release_enabled: bool) -> Vec<String> {
+    if !auto_release_enabled {
+        return Vec::new();
+    }
+    let store = match ctx.load_store() {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("orchestration: warning: skipped worker auto-release sweep: {e}");
+            return Vec::new();
+        }
+    };
+    // Unknown session state (no daemon) is not idle.
+    let Some(observed) = observe_daemon_sessions(ctx) else {
+        return Vec::new();
+    };
+    let mut released = Vec::new();
+    for d in auto_release_completed_targets(&store, &observed, true) {
+        match stop_dispatch(ctx, &store.dispatches, d, true) {
+            Ok(_) => {
+                eprintln!(
+                    "orchestration: auto-released completed worker {} ({})",
+                    d.id, d.worker_name
+                );
+                released.push(d.id.clone());
+            }
+            Err(e) => eprintln!(
+                "orchestration: warning: could not auto-release {} ({}): {e}",
+                d.id, d.worker_name
+            ),
+        }
+    }
+    released
 }
 
 /// Formats the unacknowledged delivery reminder line, omitting it once the delivery is already acked.
@@ -2501,6 +2586,9 @@ fn select_acked_for_auto_release<'a>(
 
 /// Best effort: a failed release leaves the mail acknowledged and the worker for `worker-list`.
 fn auto_release_acked_workers(ctx: &OrchCtx<'_>, acked: &[OrchMessage]) -> Vec<String> {
+    if !effective_auto_release_enabled(ctx.state_dir) {
+        return Vec::new();
+    }
     if !acked.iter().any(|m| m.msg_type == MessageType::WorkerDone) {
         return Vec::new();
     }
@@ -2516,7 +2604,7 @@ fn auto_release_acked_workers(ctx: &OrchCtx<'_>, acked: &[OrchMessage]) -> Vec<S
         return Vec::new();
     };
     let mut released = Vec::new();
-    for d in auto_release_targets(&store.dispatches, acked, &observed) {
+    for d in auto_release_targets(&store, acked, &observed, true) {
         match stop_dispatch(ctx, &store.dispatches, d, true) {
             Ok(_) => {
                 eprintln!(
@@ -2956,6 +3044,29 @@ fn parse_worker_or_dispatch_args(args: &[String]) -> io::Result<(String, bool)> 
 }
 
 fn cmd_worker_stop_ctx(ctx: &OrchCtx<'_>, args: &[String], release: bool) -> io::Result<()> {
+    if release && args.iter().any(|a| a == "--auto") {
+        let mut json = false;
+        for arg in args {
+            match arg.as_str() {
+                "--auto" => {}
+                "--json" => json = true,
+                _ => return Err(bad_arg(format!("unexpected argument {arg}"))),
+            }
+        }
+        let enabled = effective_auto_release_enabled(ctx.state_dir);
+        let released = auto_release_completed_workers(ctx, enabled);
+        if json {
+            print_json(&serde_json::json!({
+                "auto_release_enabled": enabled,
+                "auto_released": released,
+            }))?;
+        } else if released.is_empty() {
+            println!("no completed workers eligible for auto-release");
+        } else {
+            println!("auto-released {}", released.join(", "));
+        }
+        return Ok(());
+    }
     let (target_name, json) = parse_worker_or_dispatch_args(args)?;
     let store = ctx.load_store()?;
     let selected = store
@@ -5006,12 +5117,20 @@ mod delivery_and_launch_cli_tests {
             live(7, None),
         ];
         let targets = |acked: &[OrchMessage]| -> Vec<String> {
-            auto_release_targets(&store.dispatches, acked, &observed)
+            auto_release_targets(&store, acked, &observed, true)
                 .into_iter()
                 .map(|d| d.worker_name.clone())
                 .collect()
         };
         assert_eq!(targets(&done), ["idle", "gone", "exited"]);
+        assert!(auto_release_targets(&store, &done, &observed, false).is_empty());
+        assert_eq!(
+            auto_release_completed_targets(&store, &observed, true)
+                .into_iter()
+                .map(|d| d.worker_name.clone())
+                .collect::<Vec<_>>(),
+            ["idle", "gone", "exited"]
+        );
         assert!(targets(&[]).is_empty());
         let mut not_done = done.clone();
         for m in &mut not_done {
@@ -5061,6 +5180,38 @@ mod delivery_and_launch_cli_tests {
         );
         Ok(())
     }
+}
+
+/// Depth of the worker about to start. `env` (`KRILL_ORCH_DEPTH`, set by krilld to the parent
+/// dispatch depth + 1) and `inferred` (parent dispatch depth + 1) both already name the child's
+/// depth. With neither, the caller is a root coordinator and the worker is the first generation
+/// ([`FIRST_WORKER_DEPTH`] = 1), so `max_depth = N` allows exactly `N` generations.
+fn resolve_worker_depth(explicit: Option<u32>, env: Option<u32>, inferred: Option<u32>) -> u32 {
+    explicit
+        .or_else(|| match (env, inferred) {
+            (Some(e), Some(i)) => Some(e.max(i)),
+            (Some(e), None) => Some(e),
+            (None, i) => i,
+        })
+        .unwrap_or(FIRST_WORKER_DEPTH)
+}
+
+/// Returns `(effective, wire)`: `effective` is the limit validated locally, `wire` is what goes
+/// into [`WorkerStartSpec::max_depth`]. An explicit `--max-depth`/spec value is always sent.
+/// Inherited env or settings values are sent only when they differ from the daemon default, so
+/// the common case sends `None` and N-1 or remote daemons (whose maximum may be lower) accept the
+/// start and apply their own default.
+fn resolve_worker_max_depth(
+    explicit: Option<u32>,
+    env: Option<u32>,
+    settings: Option<u32>,
+) -> (u32, Option<u32>) {
+    if let Some(v) = explicit {
+        return (v, Some(v));
+    }
+    let effective = env.or(settings).unwrap_or(DEFAULT_MAX_WORKER_DEPTH);
+    let wire = (effective != DEFAULT_MAX_WORKER_DEPTH).then_some(effective);
+    (effective, wire)
 }
 
 fn resolve_env_depth_for(
@@ -5277,6 +5428,324 @@ mod snapshot_fallback_tests {
         assert_eq!(unbound_disp.run_id, unbound.id);
 
         std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn nested_worker_depth_inferred_from_parent_allows_4_and_refuses_5() -> io::Result<()> {
+        let args = |raw: &[&str]| -> Vec<String> { raw.iter().map(|s| (*s).to_owned()).collect() };
+        let dir =
+            std::env::temp_dir().join(format!("mk-orch-nested-depth-cli-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let run = OrchestrationStore::mutate(&dir, |s| s.create_run("depth-chain", Some(1)))?;
+        // Seed a depth-3 worker bound to session 30, and a depth-4 worker bound to session 40.
+        OrchestrationStore::mutate(&dir, |s| {
+            s.start_worker_with_depth(
+                &run.id,
+                None,
+                "parent-d3",
+                "claude",
+                Some(30),
+                &dir.to_string_lossy(),
+                "d3",
+                3,
+                krill_proto::orchestration::NESTED_WORKER_MAX_DEPTH_DEFAULT,
+            )?;
+            s.start_worker_with_depth(
+                &run.id,
+                None,
+                "parent-d4",
+                "claude",
+                Some(40),
+                &dir.to_string_lossy(),
+                "d4",
+                4,
+                krill_proto::orchestration::NESTED_WORKER_MAX_DEPTH_DEFAULT,
+            )?;
+            Ok(())
+        })?;
+
+        // Spawning from depth-3 parent (session 30) produces depth 4 -> allowed!
+        let caller_d3 = OrchCtx::local(&dir).with_caller(Some(30), false);
+        cmd_worker_start_ctx(
+            &caller_d3,
+            &args(&[
+                "--run",
+                &run.id,
+                "--worker",
+                "child-d4",
+                "--cwd",
+                &dir.to_string_lossy(),
+                "--prompt",
+                "level 4 task",
+                "--no-spawn",
+                "--json",
+            ]),
+        )?;
+        let store = OrchestrationStore::load(&dir)?;
+        let child_d4 = store
+            .dispatches
+            .iter()
+            .find(|d| d.worker_name == "child-d4")
+            .expect("depth-4 child dispatch");
+        assert_eq!(child_d4.depth, 4);
+
+        // Spawning from depth-4 parent (session 40) computes depth 5 -> refused with Orca wording!
+        let caller_d4 = OrchCtx::local(&dir).with_caller(Some(40), false);
+        let err = cmd_worker_start_ctx(
+            &caller_d4,
+            &args(&[
+                "--run",
+                &run.id,
+                "--worker",
+                "child-d5",
+                "--cwd",
+                &dir.to_string_lossy(),
+                "--prompt",
+                "level 5 task",
+                "--no-spawn",
+                "--json",
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let text = err.to_string();
+        assert!(text.contains(NESTED_WORKER_DEPTH_EXCEEDED_CODE), "{text}");
+        assert!(
+            text.contains(&krill_proto::orchestration::nested_worker_depth_exceeded_message(5, 4)),
+            "{text}"
+        );
+        assert!(
+            text.contains(krill_proto::orchestration::NESTED_WORKER_DEPTH_EXCEEDED_NEXT_STEPS[0]),
+            "{text}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn root_coordinator_worker_is_generation_1_and_max_depth_is_omitted_by_default() {
+        // Root coordinator (no explicit depth, no KRILL_ORCH_DEPTH, no parent dispatch).
+        assert_eq!(resolve_worker_depth(None, None, None), 1);
+        assert_eq!(resolve_worker_depth(None, None, Some(3)), 3);
+        assert_eq!(resolve_worker_depth(None, Some(2), Some(4)), 4);
+        assert_eq!(resolve_worker_depth(Some(2), Some(4), Some(4)), 2);
+        // With max_depth = N, generations 1..=N fit and generation N + 1 is refused.
+        let max = DEFAULT_MAX_WORKER_DEPTH;
+        let mut depth = resolve_worker_depth(None, None, None);
+        let mut generations = 0;
+        while krill_proto::orchestration::check_nested_worker_depth(depth, max).is_ok() {
+            generations += 1;
+            depth = resolve_worker_depth(None, None, Some(depth + 1));
+        }
+        assert_eq!(generations, max);
+
+        // N-1 daemon compatibility: no override sends `None` (daemon default applies).
+        assert_eq!(
+            resolve_worker_max_depth(None, None, None),
+            (DEFAULT_MAX_WORKER_DEPTH, None)
+        );
+        assert_eq!(
+            resolve_worker_max_depth(None, None, Some(DEFAULT_MAX_WORKER_DEPTH)),
+            (DEFAULT_MAX_WORKER_DEPTH, None)
+        );
+        assert_eq!(
+            resolve_worker_max_depth(None, Some(DEFAULT_MAX_WORKER_DEPTH), None),
+            (DEFAULT_MAX_WORKER_DEPTH, None)
+        );
+        // Explicit `--max-depth`/spec values are always sent, even when equal to the default.
+        assert_eq!(resolve_worker_max_depth(Some(4), None, None), (4, Some(4)));
+        assert_eq!(
+            resolve_worker_max_depth(Some(2), Some(3), Some(1)),
+            (2, Some(2))
+        );
+        // A non-default env (`KRILL_ORCH_MAX_DEPTH`) or settings value is honored and sent.
+        assert_eq!(
+            resolve_worker_max_depth(None, Some(2), Some(3)),
+            (2, Some(2))
+        );
+        assert_eq!(resolve_worker_max_depth(None, None, Some(3)), (3, Some(3)));
+    }
+
+    #[test]
+    fn cli_send_canonicalizes_background_wake_sender_without_reparenting() -> io::Result<()> {
+        let args = |raw: &[&str]| -> Vec<String> { raw.iter().map(|s| (*s).to_owned()).collect() };
+        let dir = std::env::temp_dir().join(format!("mk-orch-bg-wake-cli-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let run = OrchestrationStore::mutate(&dir, |s| s.create_run("bg-cli", Some(1)))?;
+        let disp = OrchestrationStore::mutate(&dir, |s| {
+            s.start_worker_with_depth(
+                &run.id,
+                None,
+                "worker-a",
+                "claude",
+                Some(10),
+                &dir.to_string_lossy(),
+                "task",
+                1,
+                krill_proto::orchestration::NESTED_WORKER_MAX_DEPTH_DEFAULT,
+            )
+        })?;
+
+        let ctx = OrchCtx::local(&dir).with_caller(Some(10), false);
+        cmd_send_ctx(
+            &ctx,
+            &args(&[
+                "--from",
+                "orca-bg-wake",
+                "--to",
+                "worker-a",
+                "--type",
+                "status",
+                "--dispatch",
+                &disp.id,
+                "--summary",
+                "build finished",
+                "--json",
+            ]),
+        )?;
+        let store = OrchestrationStore::load(&dir)?;
+        let wake_msg = store
+            .messages
+            .iter()
+            .find(|m| m.summary == "build finished")
+            .expect("background wake message");
+        assert_eq!(
+            wake_msg.from,
+            krill_proto::orchestration::BACKGROUND_WAKE_SENDER
+        );
+        assert!(wake_msg.is_background_wake());
+        assert!(!wake_msg.is_coordinator_work());
+        assert_eq!(wake_msg.dispatch_id, None);
+        assert_eq!(wake_msg.task_id, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn auto_release_completed_targets_skips_waiting_working_and_parent_with_active_child()
+    -> io::Result<()> {
+        use crate::session::ObservedSession;
+        use krill_proto::control::AgentState;
+
+        let mut store = OrchestrationStore::default();
+        let run = store.create_run("auto-rel-guards", Some(1))?;
+
+        let d_done = store.start_worker_with_depth(
+            &run.id,
+            None,
+            "done-idle",
+            "claude",
+            Some(101),
+            "/tmp",
+            "work",
+            1,
+            4,
+        )?;
+        let d_waiting = store.start_worker_with_depth(
+            &run.id,
+            None,
+            "done-waiting",
+            "claude",
+            Some(102),
+            "/tmp",
+            "work",
+            1,
+            4,
+        )?;
+        let d_parent = store.start_worker_with_depth(
+            &run.id,
+            None,
+            "done-parent",
+            "claude",
+            Some(103),
+            "/tmp",
+            "work",
+            1,
+            4,
+        )?;
+        let _d_active_child = store.start_worker_with_depth(
+            &run.id,
+            None,
+            "active-child",
+            "claude",
+            Some(104),
+            "/tmp",
+            "child work",
+            2,
+            4,
+        )?;
+
+        for (name, id) in [
+            ("done-idle", &d_done.id),
+            ("done-waiting", &d_waiting.id),
+            ("done-parent", &d_parent.id),
+        ] {
+            store.send_message(&SendParams {
+                from: name.to_owned(),
+                to: "coordinator".to_owned(),
+                msg_type: MessageType::WorkerDone,
+                summary: "finished".to_owned(),
+                body: String::new(),
+                run_id: Some(run.id.clone()),
+                task_id: None,
+                dispatch_id: Some(id.clone()),
+                outcome: Some("succeeded".to_owned()),
+                reply_to: None,
+            })?;
+        }
+
+        let observed = [
+            ObservedSession {
+                id: 101,
+                exit_code: None,
+                agent_state: Some(AgentState::Done),
+            },
+            ObservedSession {
+                id: 102,
+                exit_code: None,
+                agent_state: Some(AgentState::Waiting),
+            },
+            ObservedSession {
+                id: 103,
+                exit_code: None,
+                agent_state: Some(AgentState::Done),
+            },
+            ObservedSession {
+                id: 104,
+                exit_code: None,
+                agent_state: Some(AgentState::Working),
+            },
+        ];
+
+        // While active-child (depth 2) is Active, every depth-1 dispatch in the same run sees an active child.
+        assert!(auto_release_completed_targets(&store, &observed, true).is_empty());
+
+        // Settle active-child -> now done-idle & done-parent become eligible, while done-waiting stays protected!
+        store.send_message(&SendParams {
+            from: "active-child".to_owned(),
+            to: "coordinator".to_owned(),
+            msg_type: MessageType::WorkerDone,
+            summary: "child finished".to_owned(),
+            body: String::new(),
+            run_id: Some(run.id.clone()),
+            task_id: None,
+            dispatch_id: None,
+            outcome: Some("succeeded".to_owned()),
+            reply_to: None,
+        })?;
+        let names: Vec<String> = auto_release_completed_targets(&store, &observed, true)
+            .into_iter()
+            .map(|d| d.worker_name.clone())
+            .collect();
+        assert_eq!(names, ["done-idle", "done-parent"]);
+        assert!(auto_release_completed_targets(&store, &observed, false).is_empty());
         Ok(())
     }
 }

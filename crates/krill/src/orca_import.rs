@@ -4474,6 +4474,7 @@ fn import_automations(
             enabled: auto
                 .enabled
                 .unwrap_or_else(|| existing_entry.is_none_or(|s| s.enabled)),
+            ..Schedule::default()
         };
 
         if let Err(reason) = validate_schedule_candidate(&candidate, &mut seen_ids) {

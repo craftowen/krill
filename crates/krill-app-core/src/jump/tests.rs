@@ -1368,3 +1368,113 @@ fn set_mode_recomputes_matches_and_vault_rows_show_remote_host_badge(cx: &mut Te
         "remote Vault hit must display resolved remote host badge rather than LOCAL_MAC"
     );
 }
+
+#[gpui::test]
+fn switching_history_host_to_remote_clears_and_disables_local_session_search(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use krill_proto::agent_history::{Action, Response, SearchSnapshot, Snapshot};
+    use krill_proto::control::{Reply, Request, SessionSearchHit};
+
+    // Default test-mode daemon search must be a safe no-op (never spawns global krilld).
+    assert_eq!(
+        super::query_daemon_session_search("oauth", None, None, Some(10)),
+        Ok(Vec::new())
+    );
+
+    let history_call: crate::agent_history::Call = Arc::new(|req| {
+        let Request::AgentHistory(action) = req else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        Ok(Reply::AgentHistory(match action {
+            Action::Scan => Response::Scanned(Snapshot {
+                entries: Vec::new(),
+                truncated: false,
+                skipped: false,
+            }),
+            Action::Search(_) => Response::Searched(SearchSnapshot::default()),
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        }))
+    });
+
+    let search_calls = Arc::new(AtomicUsize::new(0));
+    let search_calls_ref = Arc::clone(&search_calls);
+    let mock_session_search: super::SessionSearchCall = Arc::new(move |query, _, _, _| {
+        search_calls_ref.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![SessionSearchHit {
+            agent: "claude".into(),
+            session_id: "local-fts-1".into(),
+            cwd: "/tmp/local-repo".into(),
+            title: format!("Local FTS match for {query}"),
+            snippet: "oauth refresh fix".into(),
+            role: "assistant".into(),
+            match_ranges: Vec::new(),
+            updated_at_ms: 1_700_000_000_000,
+            score: 99,
+            resume_command: "claude --resume local-fts-1".into(),
+        }])
+    });
+
+    let (view, _, cx) = open(cx, vec![item(1, "session-1", false)]);
+    let history = cx.update(|_, cx| cx.new(|_| crate::agent_history::Panel::new(history_call)));
+    cx.update(|_, cx| {
+        view.update(cx, |p, cx| {
+            p.session_search_call = Some(mock_session_search);
+            p.connect_history(&history, cx);
+            assert!(p.session_search_enabled);
+        });
+    });
+    cx.run_until_parked();
+
+    // Querying while on Local invokes local full-text search and merges hits into vault_hits.
+    cx.simulate_input("oauth");
+    cx.run_until_parked();
+    assert_eq!(search_calls.load(Ordering::SeqCst), 1);
+    let gen_before_switch = cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert_eq!(p.session_search_hits().len(), 1);
+        assert!(p.vault_hits.iter().any(|h| h.id == "local-fts-1"));
+        p.session_search_generation
+    });
+
+    // Switching history panel to a Remote host must disable local session search, bump
+    // generation, clear session_search_hits, and purge stale local hits from vault_hits.
+    history.update(cx, |h, cx| {
+        h.set_host(HostId::Remote("studio".into()), None, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert!(
+            !p.session_search_enabled,
+            "switching to remote host must disable local daemon session search"
+        );
+        assert!(
+            p.session_search_hits().is_empty(),
+            "switching to remote host must clear stale local session_search_hits"
+        );
+        assert!(
+            !p.vault_hits.iter().any(|h| h.id == "local-fts-1"),
+            "switching to remote host must purge stale local hits from vault_hits"
+        );
+        assert_ne!(
+            p.session_search_generation, gen_before_switch,
+            "switching to remote host must bump session_search_generation"
+        );
+    });
+
+    // Typing another query while on Remote must NEVER call local daemon session search.
+    cx.simulate_input(" token");
+    cx.run_until_parked();
+    assert_eq!(
+        search_calls.load(Ordering::SeqCst),
+        1,
+        "remote workspace must never query local daemon session search"
+    );
+    cx.update(|_, cx| {
+        assert!(view.read(cx).session_search_hits().is_empty());
+    });
+}

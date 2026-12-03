@@ -1,6 +1,7 @@
 // Adapted from Orca (Copyright (c) 2026 Lovecast Inc., MIT License).
 //! Krill Bots protocol, home management, catalog, sanitized packaging, and RPC contract.
 
+pub mod ask_advice;
 pub mod catalog;
 pub mod external;
 pub mod home;
@@ -10,6 +11,7 @@ pub mod refusal;
 pub mod rpc;
 pub mod types;
 
+pub use ask_advice::{AskAdvice, AskAdviceCode, bot_item_ask_advice, bot_item_ask_advice_without};
 pub use catalog::{
     BOT_MCP_APPS, BUILTIN_BOT_SKILLS, BUILTIN_BOT_TEMPLATES, BotMcpAppCatalogEntry,
     BotMcpAppCategory, BotTemplate, BotTemplateCategory, BotTemplateEvent, BotTemplateSchedule,
@@ -25,12 +27,13 @@ pub use external::{
 };
 pub use home::{
     BOT_FIRST_RUN_RULES, BOT_MEMORY_INDEX_LINE_CAP, BOT_MEMORY_SEED, BOT_MEMORY_SOURCE_SEPARATOR,
-    BOT_QUIET_MARKER, MemoryDeletionViolation, MemoryFact, MemorySnapshot, append_memory_fact,
-    assert_bot_owns_home, build_launch_preamble, build_launch_preamble_in, cap_memory_index,
-    count_memory_lines, fence_quoted_text, forget_memory_fact, init_bot_home, is_quiet_reply,
-    materialize_bot_skills, parse_memory_facts, render_bot_agents_md, render_bot_claude_md,
-    restore_deleted_memory_facts, soul_description, starter_soul, strip_launch_preamble,
-    strip_quiet_marker, validate_memory_edit,
+    BOT_QUIET_MARKER, MemoryDeletionViolation, MemoryFact, MemorySnapshot,
+    RECENT_CHATS_HEADER_PREFIX, append_memory_fact, assert_bot_owns_home, build_launch_preamble,
+    build_launch_preamble_in, cap_memory_index, count_memory_lines, fence_quoted_text,
+    forget_memory_fact, init_bot_home, is_quiet_reply, materialize_bot_skills, parse_memory_facts,
+    render_bot_agents_md, render_bot_claude_md, restore_deleted_memory_facts, soul_description,
+    starter_soul, strip_launch_preamble, strip_quiet_marker, strip_recent_chats_block,
+    validate_memory_edit,
 };
 pub use package::{
     BOT_PACKAGE_SCHEMA_VERSION, BotPackageData, BotPackageExportOptions, MAX_AVATAR_PNG_BYTES,
@@ -63,9 +66,9 @@ pub use types::{
     BotItem, BotItemActor, BotItemDecision, BotItemEvent, BotItemEventKind, BotItemLink,
     BotItemStatus, BotItemsPage, BotItemsStale, BotLookAroundConfig, BotMcpAuthKind,
     BotMcpOAuthState, BotMcpToolConfig, BotMember, BotMemoryHistoryEntry, BotMemoryTidyConfig,
-    BotMemoryTidyStatus, BotMemoryTopicInfo, BotNotifications, BotOffer, BotScheduleConfig,
-    BotSessionKind, BotSessionSummary, BotSettingsExtras, BotSlug, BotSuggestion,
-    BotToolRelayStatus, BotToolServerStatus, BotValidationError, ComposioConfig,
+    BotMemoryTidyStatus, BotMemoryTopicInfo, BotNotifications, BotOffer, BotRecentChat,
+    BotScheduleConfig, BotSessionKind, BotSessionSummary, BotSettingsExtras, BotSlug,
+    BotSuggestion, BotToolRelayStatus, BotToolServerStatus, BotValidationError, ComposioConfig,
     ComposioConnectionInfo, ConnectorHealthState, DEFAULT_CONNECTOR_POLL_INTERVAL_SECS,
     DEFAULT_LOOK_AROUND_INTERVAL_SECS, DEFAULT_LOOK_AROUND_MAX_SUGGESTIONS,
     DEFAULT_MEMORY_TIDY_INTERVAL_SECS, DESKTOP_BOT_CAPABILITIES, DefaultTrackerBots, DiscordConfig,

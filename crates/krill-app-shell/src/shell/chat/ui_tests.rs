@@ -8598,6 +8598,7 @@ fn chat4_transient_unbound_poll_preserves_loaded_transcript(cx: &mut TestAppCont
                 reset: false,
                 bound: false,
                 items: Vec::new(),
+                context_usage: None,
             },
             None,
         );
@@ -8939,6 +8940,7 @@ fn chat9_apply_chat_tail_rebases_indices_preserves_queued_and_stays_unseeded_unb
                     reset: false,
                     bound: false,
                     items: Vec::new(),
+                    context_usage: None,
                 },
                 start: 0,
                 has_earlier: false,
@@ -9003,6 +9005,7 @@ fn chat9_apply_chat_tail_rebases_indices_preserves_queued_and_stays_unseeded_unb
                         text: "hello".into(),
                         ..Default::default()
                     }],
+                    context_usage: None,
                 },
                 start: 50,
                 has_earlier: true,
@@ -9071,6 +9074,7 @@ fn chat9_apply_chat_tail_rebases_indices_preserves_queued_and_stays_unseeded_unb
                         text: "hello".into(),
                         ..Default::default()
                     }],
+                    context_usage: None,
                 },
                 start: 50,
                 has_earlier: true,
@@ -9216,6 +9220,7 @@ fn chat14_split_pane_1on1_chat_renders_without_id_collisions(cx: &mut TestAppCon
                     text: "second pane body".into(),
                     ..Default::default()
                 }],
+                context_usage: None,
             },
             None,
         );
@@ -9342,6 +9347,7 @@ fn chat19_open_memory_notes_are_scoped_per_chat_key(cx: &mut TestAppContext) {
                 reset: true,
                 bound: true,
                 items: Vec::new(),
+                context_usage: None,
             },
             None,
         );
@@ -9697,4 +9703,156 @@ fn execute_chat_clear_is_blocked_on_exited_session(cx: &mut TestAppContext) {
             );
         });
     });
+}
+
+#[gpui::test]
+fn chat_composer_context_badge_prompt_cache_timer_and_fork_rewind_controls(
+    cx: &mut gpui::TestAppContext,
+) {
+    use krill_proto::agent_history::ContextUsageSnapshot;
+
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+
+    let (shell, cx) = fixture(
+        cx,
+        "chat-context-cache-fork-rewind",
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "First prompt".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "First reply".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "Second prompt".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "Second reply".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    let key = local_key(SESSION);
+
+    // Apply snapshot with live ContextUsageSnapshot captured 10s ago (preserving fixture binding).
+    let usage = ContextUsageSnapshot {
+        input_tokens: 1_200,
+        cache_creation_input_tokens: 4_800,
+        cache_read_input_tokens: 78_000,
+        output_tokens: 450,
+        context_window_tokens: 200_000,
+        model: "claude-sonnet-4-5".into(),
+        captured_at_ms: now_ms.saturating_sub(10_000),
+    };
+    shell.update(cx, |s, cx| {
+        let (sid, tp) = s
+            .chat
+            .logs
+            .get(&key)
+            .map(|l| l.binding.clone())
+            .unwrap_or_default();
+        let next_offset = s.chat.logs.get(&key).map_or(64, |l| l.offset);
+        s.apply_chat_poll(
+            SESSION,
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: sid,
+                transcript_path: tp,
+                next_offset,
+                reset: false,
+                bound: true,
+                items: Vec::new(),
+                context_usage: Some(usage),
+            },
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // Context usage badge renders; prompt cache timer stays hidden while setting defaults to false.
+    assert!(cx.debug_bounds("chat-composer-context").is_some());
+    assert!(cx.debug_bounds("chat-composer-cache-timer").is_none());
+    // Both Fork and Rewind action buttons render on chat turns.
+    assert!(cx.debug_bounds("chat-fork-item").is_some());
+    assert!(cx.debug_bounds("chat-rewind-item").is_some());
+
+    // Enabling prompt_cache_timer_enabled reveals the 5-minute countdown pill.
+    cx.update(|_window, cx| {
+        krill_app_core::settings::edit(cx, |s| {
+            s.prompt_cache_timer_enabled = true;
+            s.prompt_cache_ttl_ms = 300_000;
+        });
+    });
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-composer-cache-timer").is_some(),
+        "prompt cache countdown pill must render when enabled and within TTL"
+    );
+
+    // Triggering fork_chat_from_turn and rewind_chat_to_turn dispatches daemon IPC cleanly.
+    let recorded: Arc<std::sync::Mutex<Vec<Request>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_ref = Arc::clone(&recorded);
+    let orig_pane = shell.update(cx, |s, cx| {
+        let pane = s.layout.focused().unwrap();
+        s.chat.poll_call = Some(Arc::new(move |req: &Request| {
+            recorded_ref.lock().unwrap().push(req.clone());
+            match req {
+                Request::ForkChatSession { .. } => Ok(Reply::ChatSessionForked {
+                    session: SessionId(99),
+                    forked_conversation_id: "11111111-2222-4333-8444-555555555555".into(),
+                }),
+                Request::RewindChatSession { .. } => Ok(Reply::ChatSessionRewound {
+                    session: SESSION,
+                    retained_turns: 1,
+                }),
+                _ => Ok(Reply::AgentHistory(Response::ChatPolled(
+                    ChatPollSnapshot::default(),
+                ))),
+            }
+        }));
+        s.fork_chat_from_turn(pane, 1, cx);
+        pane
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.layout.tabs().len(), 2, "fork must open a new tab");
+        let focused = s.layout.focused().unwrap();
+        assert_eq!(s.layout.session(focused), Some(SessionId(99)));
+    });
+    assert!(matches!(
+        recorded.lock().unwrap().first(),
+        Some(Request::ForkChatSession {
+            session,
+            turn_index: 0,
+            ..
+        }) if *session == SESSION
+    ));
+
+    // Rewind on original pane dispatches RewindChatSession and resets the chat log cleanly.
+    shell.update(cx, |s, cx| {
+        s.rewind_chat_to_turn(orig_pane, 0, cx);
+    });
+    cx.run_until_parked();
+    assert!(recorded.lock().unwrap().iter().any(|r| matches!(
+        r,
+        Request::RewindChatSession {
+            session,
+            turn_index: 0,
+            ..
+        } if *session == SESSION
+    )));
 }

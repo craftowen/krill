@@ -9,23 +9,99 @@
 //! `--json` 출력 스키마는 `krill_proto::worktree_space`에 고정돼 있다: `space` → `SpaceReport`,
 //! `cleanup` → `CleanupReport`. `krill-app`(`settings/space.rs`)이 이 출력을 그대로 파싱하므로 필드를 바꾸면 앱도 함께 바꾼다.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, UNIX_EPOCH};
 
+use krill_proto::control::{FEAT_CONTROL, FEAT_SIDEBAR, RemoveWorktree, Reply, Request};
 use krill_proto::daemon::{self, Paths};
+use krill_proto::ipc::{self, ClientRole};
+use krill_proto::orchestration::{OrchestrationStore, WorktreeStore};
+use krill_proto::os::ffi::OsStrExt as _;
+use krill_proto::screen::Msg as _;
+use krill_proto::workspace_cleanup::{
+    CleanupAction, CleanupInactiveAction, CleanupKeepWhen, CleanupOutcome, CleanupRule,
+    CleanupRuleReason, OrchestrationWorktreeUse, WORKSPACE_CLEANUP_POLICY_MAX_DAYS,
+    WORKSPACE_CLEANUP_REPORT_ROW_LIMIT, WORKSPACE_CLEANUP_ROW_IGNORED_FILE_LIMIT,
+    WorkspaceCleanupCounts, WorkspaceCleanupPolicy, WorkspaceCleanupReport, WorkspaceCleanupRow,
+    WorkspaceCleanupVerdict, WorktreePolicyFacts, evaluate_worktree_policy,
+    load_workspace_cleanup_policy,
+};
 use krill_proto::worktree_space::{
-    CleanupFilter, CleanupItemOutcome, CleanupPrFilter, CleanupReport, CleanupSummary, SpaceReport,
-    WorktreeCleanupCandidate, filter_cleanup_candidates, format_bytes,
+    CleanupFilter, CleanupItemOutcome, CleanupPrFilter, CleanupPrState, CleanupReport,
+    CleanupSummary, SECS_PER_DAY, SpaceReport, WorktreeCleanupCandidate, filter_cleanup_candidates,
+    format_bytes,
 };
 
 use super::space::{
-    discover_cleanup_candidates, discover_repositories, execute_cleanup as run_cleanup_engine,
-    normalize_repo_roots, now_unix_secs, scan_workspace_space,
+    discover_cleanup_candidates, discover_repositories, effective_worktree_symlinks,
+    execute_cleanup as run_cleanup_engine, list_repo_worktrees, normalize_repo_roots,
+    now_unix_secs, remove_worktree_live_or_git, run_git, scan_workspace_space, scan_worktree_space,
 };
 
-const CLEANUP_USAGE: &str = "usage: krill worktree cleanup [--repo <path>] [--pr merged|closed|merged-or-closed|any] [--merged] [--closed] [--idle-days <7|14|30|N>] [--exclude-dirty|--include-dirty|--force] [--worktree <path>]... [--dry-run] [--yes] [--json]";
+const CLEANUP_USAGE: &str = "usage: krill worktree cleanup [--repo <path>] [--policy] [--keep-when uncommitted|any-local-files] [--inactive-action delete|archive] [--pr merged|closed|merged-or-closed|any] [--merged] [--closed] [--idle-days <7|14|30|N>] [--exclude-dirty|--include-dirty|--force] [--worktree <path>]... [--dry-run] [--apply|--yes] [--json]";
 const SPACE_USAGE: &str = "usage: krill worktree space [--repo <path>] [--json]";
+const POLICY_DAEMON_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+const ACTIVE_GIT_OP_MARKERS: [&str; 8] = [
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "index.lock",
+];
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI rule toggle overrides"
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PolicyOverrides {
+    enabled: bool,
+    keep_when: Option<CleanupKeepWhen>,
+    inactive_action: Option<CleanupInactiveAction>,
+    rule_merged: bool,
+    rule_unchanged_days: Option<u32>,
+    rule_inactive_days: Option<u32>,
+    rule_automation_runs: bool,
+    rule_orchestration_workers: bool,
+}
+
+impl PolicyOverrides {
+    fn apply_to(&self, mut base: WorkspaceCleanupPolicy) -> WorkspaceCleanupPolicy {
+        if let Some(keep_when) = self.keep_when {
+            base.keep_when = keep_when;
+        }
+        if self.rule_merged {
+            base.merged = CleanupRule::toggle(true);
+        }
+        if let Some(days) = self.rule_unchanged_days {
+            base.unchanged = CleanupRule::after_days(true, days);
+        }
+        if let Some(days) = self.rule_inactive_days {
+            let action = self
+                .inactive_action
+                .unwrap_or_else(|| base.inactive.effective_inactive_action());
+            base.inactive = CleanupRule::inactive(true, days, action);
+        } else if let Some(action) = self.inactive_action {
+            base.inactive.action = Some(action);
+        }
+        if self.rule_automation_runs {
+            base.automation_runs = CleanupRule::toggle(true);
+        }
+        if self.rule_orchestration_workers {
+            base.orchestration_workers = CleanupRule::toggle(true);
+        }
+        base.normalize()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CleanupArgs {
@@ -33,6 +109,7 @@ struct CleanupArgs {
     filter: CleanupFilter,
     /// 비어 있지 않으면 필터 일치 후보 중 이 경로들만 남긴다.
     worktrees: Vec<PathBuf>,
+    policy: PolicyOverrides,
     dry_run: bool,
     yes: bool,
     json: bool,
@@ -67,6 +144,10 @@ pub fn run_cleanup(args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if parsed.policy.enabled {
+        return run_policy_cleanup_cli(&parsed, &repos, state_dir.as_deref());
+    }
 
     let all_candidates = discover_cleanup_candidates(&repos, state_dir.as_deref(), now_unix_secs());
     let matched = select_candidates(&all_candidates, &parsed);
@@ -324,10 +405,13 @@ fn parse_cleanup_args(args: &[OsString]) -> Result<CleanupArgs, String> {
         repos: Vec::new(),
         filter: CleanupFilter::default(),
         worktrees: Vec::new(),
+        policy: PolicyOverrides::default(),
         dry_run: false,
         yes: false,
         json: false,
     };
+
+    let mut legacy_flag: Option<&'static str> = None;
 
     while let Some(raw) = it.next() {
         let arg = utf8(raw)?;
@@ -336,12 +420,26 @@ fn parse_cleanup_args(args: &[OsString]) -> Result<CleanupArgs, String> {
         } else if let Some(val) = arg.strip_prefix("--worktree=") {
             out.worktrees.push(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--pr=") {
+            legacy_flag.get_or_insert("--pr");
             out.filter.pr_filter = CleanupPrFilter::parse(val)?;
+        } else if let Some(val) = arg.strip_prefix("--keep-when=") {
+            out.policy.enabled = true;
+            out.policy.keep_when = Some(CleanupKeepWhen::parse(val)?);
+        } else if let Some(val) = arg.strip_prefix("--inactive-action=") {
+            out.policy.enabled = true;
+            out.policy.inactive_action = Some(CleanupInactiveAction::parse(val)?);
+        } else if let Some(val) = arg.strip_prefix("--unchanged-days=") {
+            out.policy.enabled = true;
+            out.policy.rule_unchanged_days = Some(parse_u32_days(val)?);
+        } else if let Some(val) = arg.strip_prefix("--inactive-days=") {
+            out.policy.enabled = true;
+            out.policy.rule_inactive_days = Some(parse_u32_days(val)?);
         } else if let Some(val) = arg
             .strip_prefix("--idle-days=")
             .or_else(|| arg.strip_prefix("--days="))
             .or_else(|| arg.strip_prefix("--older-than="))
         {
+            legacy_flag.get_or_insert("--idle-days");
             out.filter.min_idle_days = parse_days(val)?;
         } else {
             match arg {
@@ -353,24 +451,82 @@ fn parse_cleanup_args(args: &[OsString]) -> Result<CleanupArgs, String> {
                     let val = utf8(it.next().ok_or("missing --worktree value")?)?;
                     out.worktrees.push(PathBuf::from(val));
                 }
+                "--policy" => out.policy.enabled = true,
+                "--keep-when" => {
+                    let val = utf8(it.next().ok_or("missing --keep-when value")?)?;
+                    out.policy.enabled = true;
+                    out.policy.keep_when = Some(CleanupKeepWhen::parse(val)?);
+                }
+                "--inactive-action" => {
+                    let val = utf8(it.next().ok_or("missing --inactive-action value")?)?;
+                    out.policy.enabled = true;
+                    out.policy.inactive_action = Some(CleanupInactiveAction::parse(val)?);
+                }
+                "--rule-merged" => {
+                    out.policy.enabled = true;
+                    out.policy.rule_merged = true;
+                }
+                "--unchanged-days" => {
+                    let val = utf8(it.next().ok_or("missing --unchanged-days value")?)?;
+                    out.policy.enabled = true;
+                    out.policy.rule_unchanged_days = Some(parse_u32_days(val)?);
+                }
+                "--inactive-days" => {
+                    let val = utf8(it.next().ok_or("missing --inactive-days value")?)?;
+                    out.policy.enabled = true;
+                    out.policy.rule_inactive_days = Some(parse_u32_days(val)?);
+                }
+                "--rule-automation-runs" => {
+                    out.policy.enabled = true;
+                    out.policy.rule_automation_runs = true;
+                }
+                "--rule-orchestration-workers" => {
+                    out.policy.enabled = true;
+                    out.policy.rule_orchestration_workers = true;
+                }
                 "--pr" => {
                     let val = utf8(it.next().ok_or("missing --pr value")?)?;
+                    legacy_flag.get_or_insert("--pr");
                     out.filter.pr_filter = CleanupPrFilter::parse(val)?;
                 }
-                "--merged" => out.filter.pr_filter = CleanupPrFilter::Merged,
-                "--closed" => out.filter.pr_filter = CleanupPrFilter::Closed,
+                "--merged" => {
+                    legacy_flag.get_or_insert("--merged");
+                    out.filter.pr_filter = CleanupPrFilter::Merged;
+                }
+                "--closed" => {
+                    legacy_flag.get_or_insert("--closed");
+                    out.filter.pr_filter = CleanupPrFilter::Closed;
+                }
                 "--idle-days" | "--days" | "--older-than" => {
                     let val = utf8(it.next().ok_or("missing --idle-days value")?)?;
+                    legacy_flag.get_or_insert("--idle-days");
                     out.filter.min_idle_days = parse_days(val)?;
                 }
-                "--exclude-dirty" => out.filter.exclude_dirty = true,
-                "--include-dirty" | "--force" => out.filter.exclude_dirty = false,
+                "--exclude-dirty" => {
+                    legacy_flag.get_or_insert("--exclude-dirty");
+                    out.filter.exclude_dirty = true;
+                }
+                "--include-dirty" => {
+                    legacy_flag.get_or_insert("--include-dirty");
+                    out.filter.exclude_dirty = false;
+                }
+                "--force" => {
+                    legacy_flag.get_or_insert("--force");
+                    out.filter.exclude_dirty = false;
+                }
                 "--dry-run" | "-n" => out.dry_run = true,
-                "--yes" | "-y" => out.yes = true,
+                "--yes" | "-y" | "--apply" => out.yes = true,
                 "--json" => out.json = true,
                 _ => return Err(format!("unexpected argument {arg:?}")),
             }
         }
+    }
+    if out.policy.enabled
+        && let Some(flag) = legacy_flag
+    {
+        return Err(format!(
+            "{flag} cannot be combined with --policy; use policy flags (--rule-merged, --unchanged-days, --inactive-days, --keep-when) instead"
+        ));
     }
     Ok(out)
 }
@@ -401,6 +557,763 @@ fn parse_days(raw: &str) -> Result<u64, String> {
     trimmed
         .parse::<u64>()
         .map_err(|_| format!("invalid idle days {raw:?}; expected a non-negative integer"))
+}
+
+fn parse_u32_days(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim().trim_end_matches('d').trim_end_matches('D');
+    trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("invalid days {raw:?}; expected a positive integer"))
+}
+
+fn policy_daemon_request(
+    stream: &mut krill_proto::os::net::UnixStream,
+    req: &Request,
+) -> Result<Reply, String> {
+    let encoded = req.encode().map_err(|e| e.to_string())?;
+    stream.write_all(&encoded).map_err(|e| e.to_string())?;
+    let (kind, body) = ipc::read_frame(stream)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "krilld disconnected".to_owned())?;
+    let reply = Reply::decode(kind, &body).map_err(|e| e.to_string())?;
+    if let Reply::Failed(err) = reply {
+        return Err(err.to_string());
+    }
+    Ok(reply)
+}
+
+/// Queries live session `cwd`s directly from `krilld` at `socket`.
+///
+/// Unlike `crate::session::running_session_cwds`, an unreachable/absent daemon returns `Err`
+/// instead of `Ok(vec![])` so policy cleanup fails closed (`session_state_unknown = true`).
+fn query_policy_live_session_cwds_at(socket: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut c = daemon::handshake(
+        socket,
+        &daemon::client_hello(ClientRole::Cli, "krill"),
+        POLICY_DAEMON_IO_TIMEOUT,
+    )
+    .map_err(|e| format!("cannot reach krilld: {e}"))?;
+    if c.negotiated.features & (FEAT_CONTROL | FEAT_SIDEBAR) != FEAT_CONTROL | FEAT_SIDEBAR {
+        return Err("krilld cannot list session directories; update the daemon".to_owned());
+    }
+    c.stream
+        .set_read_timeout(Some(POLICY_DAEMON_IO_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    c.stream
+        .set_write_timeout(Some(POLICY_DAEMON_IO_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    let Reply::Sessions(sessions) = policy_daemon_request(&mut c.stream, &Request::List)? else {
+        return Err("unexpected session list reply".to_owned());
+    };
+    let Reply::Sidebar(sb) = policy_daemon_request(&mut c.stream, &Request::Sidebar)? else {
+        return Err("unexpected sidebar reply".to_owned());
+    };
+    Ok(sb
+        .sessions
+        .iter()
+        .filter(|e| {
+            sessions
+                .iter()
+                .any(|s| s.session == e.session && s.status.is_none())
+        })
+        .map(|e| PathBuf::from(String::from_utf8_lossy(&e.cwd).into_owned()))
+        .collect())
+}
+
+fn query_policy_live_session_cwds(paths: Option<&Paths>) -> Result<Vec<PathBuf>, String> {
+    let Some(paths) = paths else {
+        return Err("cannot resolve krilld socket path".to_owned());
+    };
+    query_policy_live_session_cwds_at(&paths.socket)
+}
+
+fn run_policy_cleanup_cli(
+    parsed: &CleanupArgs,
+    repos: &[PathBuf],
+    state_dir: Option<&Path>,
+) -> ExitCode {
+    let base_policy = state_dir
+        .map(load_workspace_cleanup_policy)
+        .unwrap_or_default();
+    let policy = parsed.policy.apply_to(base_policy);
+    let preview = parsed.preview();
+    // Resolve daemon paths identically in dry-run and `--apply` so archive-script trust parity
+    // holds and preview never under-reports deletions.
+    let paths = Paths::dev().ok();
+    let initial_live_cwds = match query_policy_live_session_cwds(paths.as_ref()) {
+        Ok(cwds) => Some(cwds),
+        Err(e) => {
+            eprintln!(
+                "worktree cleanup: warning: cannot check running sessions ({e}); keeping all worktrees"
+            );
+            None
+        }
+    };
+    let mut requery_live_cwds = || query_policy_live_session_cwds(paths.as_ref()).ok();
+    let report = run_policy_cleanup_with_inputs(
+        repos,
+        &parsed.worktrees,
+        &policy,
+        initial_live_cwds.as_deref(),
+        &mut requery_live_cwds,
+        now_unix_secs(),
+        preview,
+        paths.as_ref(),
+        state_dir,
+    );
+
+    if parsed.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("worktree cleanup: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return if report.counts.failed == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    if preview {
+        let planned_remove = report
+            .rows
+            .iter()
+            .filter(|r| r.verdict.action == CleanupAction::Delete)
+            .count();
+        let planned_archive = report
+            .rows
+            .iter()
+            .filter(|r| r.verdict.action == CleanupAction::Archive)
+            .count();
+        println!(
+            "dry-run: would remove {planned_remove}, archive {planned_archive}, keep {}.",
+            report.counts.kept
+        );
+        for row in &report.rows {
+            println!(
+                "  {}\t{}\t{}\t{}",
+                row.verdict.name,
+                row.verdict.repo_name,
+                row.verdict.action.as_str(),
+                row.verdict.why
+            );
+        }
+        if !parsed.dry_run {
+            println!("nothing was removed; re-run with --apply to execute");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "Removed {}, archived {}, kept {}, failed {}. Freed {}.",
+        report.counts.removed,
+        report.counts.archived,
+        report.counts.kept,
+        report.counts.failed,
+        format_bytes(report.freed_bytes)
+    );
+    for row in &report.rows {
+        let detail = row.error.as_deref().unwrap_or(&row.verdict.why);
+        println!(
+            "  {}\t{}\t{}\t{}",
+            row.verdict.name,
+            row.verdict.repo_name,
+            row.outcome.as_str(),
+            detail
+        );
+    }
+    if report.counts.failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "policy evaluation engine takes repos, scope filter, policy, live sessions, time, mode, and state"
+)]
+fn run_policy_cleanup_with_inputs(
+    repos: &[PathBuf],
+    only_worktrees: &[PathBuf],
+    policy: &WorkspaceCleanupPolicy,
+    initial_live_cwds: Option<&[PathBuf]>,
+    live_session_cwds: &mut dyn FnMut() -> Option<Vec<PathBuf>>,
+    now_secs: u64,
+    dry_run: bool,
+    paths: Option<&Paths>,
+    state_dir: Option<&Path>,
+) -> WorkspaceCleanupReport {
+    let policy = policy.normalize();
+    let wt_store = state_dir
+        .and_then(|dir| WorktreeStore::load(dir).ok())
+        .unwrap_or_default();
+    let worker_use = state_dir.map_or_else(OrchestrationWorktreeUse::default, |dir| {
+        OrchestrationWorktreeUse::from_dispatches(
+            &OrchestrationStore::load(dir).unwrap_or_default().dispatches,
+        )
+    });
+    let (canonical_live_cwds, session_state_unknown) = match initial_live_cwds {
+        Some(cwds) => (
+            cwds.iter()
+                .map(|p| krill_proto::os::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                .collect::<Vec<_>>(),
+            false,
+        ),
+        None => (Vec::new(), true),
+    };
+    let wanted_worktrees: Vec<PathBuf> = only_worktrees
+        .iter()
+        .map(|p| krill_proto::os::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let daemon_socket_ready = paths.is_some_and(|p| p.socket.exists());
+
+    let mut report = WorkspaceCleanupReport {
+        dry_run,
+        policy: policy.clone(),
+        counts: WorkspaceCleanupCounts::default(),
+        freed_bytes: 0,
+        rows: Vec::new(),
+    };
+
+    let mut seen = BTreeSet::new();
+    for repo in repos {
+        let entries = list_repo_worktrees(repo);
+        let Some(main) = entries.first() else {
+            continue;
+        };
+        let main_path = main.path.clone();
+        let repo_name = main_path.file_name().map_or_else(
+            || main_path.display().to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        let symlinks = effective_worktree_symlinks(&main_path, state_dir);
+        let archive_script_configured =
+            krill_proto::orchestration::offline_archive_configured(&main_path, state_dir)
+                .unwrap_or(true);
+
+        for (idx, entry) in entries.iter().enumerate() {
+            if report.rows.len() >= WORKSPACE_CLEANUP_REPORT_ROW_LIMIT {
+                break;
+            }
+            if !seen.insert(entry.path.clone()) {
+                continue;
+            }
+            let wt_canon =
+                krill_proto::os::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+            if !wanted_worktrees.is_empty()
+                && !wanted_worktrees
+                    .iter()
+                    .any(|w| w == &wt_canon || krill_proto::path::equivalent(w, &wt_canon))
+                && !only_worktrees.contains(&entry.path)
+            {
+                continue;
+            }
+            let is_main = idx == 0 || entry.path == main_path;
+            let has_nested = entries
+                .iter()
+                .any(|o| o.path != entry.path && o.path.starts_with(&entry.path));
+            let name = entry.path.file_name().map_or_else(
+                || entry.path.display().to_string(),
+                |s| s.to_string_lossy().into_owned(),
+            );
+            let has_live_session = cli_has_live_session_in(&wt_canon, &canonical_live_cwds);
+
+            let mut facts = WorktreePolicyFacts {
+                repo: main_path.clone(),
+                repo_name: repo_name.clone(),
+                path: entry.path.clone(),
+                name,
+                branch: entry.branch.clone(),
+                is_main,
+                is_locked_or_pinned: entry.locked,
+                has_nested_worktrees: has_nested,
+                has_live_session,
+                session_state_unknown,
+                is_released_orchestration_worker: worker_use.is_released_child_worker(
+                    &entry.path,
+                    is_main,
+                    &wt_store,
+                ),
+                ..WorktreePolicyFacts::default()
+            };
+
+            if !is_main && !has_nested {
+                let wt_key = krill_proto::orchestration::worktree_key(&entry.path);
+                facts.is_already_archived = wt_store
+                    .statuses
+                    .get(&wt_key)
+                    .is_some_and(|st| st.eq_ignore_ascii_case("archived"));
+                let pr_merged = wt_store
+                    .pr_states
+                    .get(&wt_key)
+                    .and_then(|s| CleanupPrState::parse(s))
+                    == Some(CleanupPrState::Merged);
+                let last_active = wt_store
+                    .updated_at
+                    .get(&wt_key)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        fs::metadata(&entry.path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map_or(now_secs, |d| d.as_secs())
+                    });
+                facts.idle_days =
+                    u32::try_from(now_secs.saturating_sub(last_active) / SECS_PER_DAY)
+                        .unwrap_or(u32::MAX);
+                facts.disk_bytes =
+                    scan_worktree_space(&main_path, &entry.path, entry.branch.clone(), false)
+                        .total_bytes;
+                facts.has_active_git_operation =
+                    cli_has_active_git_operation(&main_path, &entry.path);
+
+                match cli_inspect_status(&main_path, &entry.path, &symlinks) {
+                    Ok((has_uncommitted, ignored_files)) => {
+                        facts.has_uncommitted_changes = has_uncommitted;
+                        facts.ignored_files = ignored_files;
+                    }
+                    Err(_) => facts.git_status_unknown = true,
+                }
+                match cli_inspect_commit_relation(&main_path, &entry.path) {
+                    Ok((merged_into_main, unchanged_from_main, has_unpushed)) => {
+                        facts.is_merged = pr_merged || merged_into_main;
+                        facts.is_unchanged_from_base = unchanged_from_main;
+                        facts.has_unpushed_commits = has_unpushed;
+                    }
+                    Err(_) => facts.git_status_unknown = true,
+                }
+                facts.has_untrusted_archive_script =
+                    archive_script_configured && !daemon_socket_ready;
+            }
+
+            let verdict = evaluate_worktree_policy(&facts, &policy, false);
+
+            if dry_run {
+                if verdict.action == CleanupAction::Keep {
+                    report.counts.kept = report.counts.kept.saturating_add(1);
+                }
+                report.rows.push(WorkspaceCleanupRow {
+                    verdict,
+                    outcome: CleanupOutcome::Kept,
+                    branch_deleted: false,
+                    freed_bytes: 0,
+                    kept_on_recheck: false,
+                    warnings: Vec::new(),
+                    error: None,
+                });
+                continue;
+            }
+
+            match verdict.action {
+                CleanupAction::Keep => {
+                    report.counts.kept = report.counts.kept.saturating_add(1);
+                    report.rows.push(WorkspaceCleanupRow {
+                        verdict,
+                        outcome: CleanupOutcome::Kept,
+                        branch_deleted: false,
+                        freed_bytes: 0,
+                        kept_on_recheck: false,
+                        warnings: Vec::new(),
+                        error: None,
+                    });
+                }
+                CleanupAction::Delete => {
+                    let (recheck_verdict, has_only_ignored) = cli_recheck_before_action(
+                        &verdict,
+                        &symlinks,
+                        live_session_cwds,
+                        &policy,
+                        state_dir,
+                    );
+                    if recheck_verdict.action == CleanupAction::Keep {
+                        report.counts.kept = report.counts.kept.saturating_add(1);
+                        report.rows.push(WorkspaceCleanupRow {
+                            verdict: recheck_verdict,
+                            outcome: CleanupOutcome::Kept,
+                            branch_deleted: false,
+                            freed_bytes: 0,
+                            kept_on_recheck: true,
+                            warnings: Vec::new(),
+                            error: None,
+                        });
+                        continue;
+                    }
+                    let allow_ignored_force =
+                        policy.keep_when == CleanupKeepWhen::Uncommitted && has_only_ignored;
+                    let req = RemoveWorktree {
+                        repo: verdict.repo.as_os_str().as_bytes().to_vec(),
+                        path: verdict.path.as_os_str().as_bytes().to_vec(),
+                        force: allow_ignored_force,
+                    };
+                    let lineage_key = krill_proto::orchestration::worktree_key(&verdict.path);
+                    match remove_worktree_live_or_git(paths, &req, state_dir) {
+                        Ok(removed) => {
+                            if let Some(dir) = state_dir {
+                                WorktreeStore::mutate(dir, |store| {
+                                    store.remove_worktree_lineage(&lineage_key);
+                                    Ok(())
+                                })
+                                .ok();
+                            }
+                            let freed = verdict.disk_bytes;
+                            report.counts.removed = report.counts.removed.saturating_add(1);
+                            report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                            report.rows.push(WorkspaceCleanupRow {
+                                verdict,
+                                outcome: CleanupOutcome::Removed,
+                                branch_deleted: removed.branch_deleted,
+                                freed_bytes: freed,
+                                kept_on_recheck: false,
+                                warnings: removed.warnings,
+                                error: None,
+                            });
+                        }
+                        Err(err) => {
+                            report.counts.failed = report.counts.failed.saturating_add(1);
+                            report.rows.push(WorkspaceCleanupRow {
+                                verdict,
+                                outcome: CleanupOutcome::Failed,
+                                branch_deleted: false,
+                                freed_bytes: 0,
+                                kept_on_recheck: false,
+                                warnings: Vec::new(),
+                                error: Some(err),
+                            });
+                        }
+                    }
+                }
+                CleanupAction::Archive => {
+                    let (recheck_verdict, _) = cli_recheck_before_action(
+                        &verdict,
+                        &symlinks,
+                        live_session_cwds,
+                        &policy,
+                        state_dir,
+                    );
+                    if recheck_verdict.action == CleanupAction::Keep {
+                        report.counts.kept = report.counts.kept.saturating_add(1);
+                        report.rows.push(WorkspaceCleanupRow {
+                            verdict: recheck_verdict,
+                            outcome: CleanupOutcome::Kept,
+                            branch_deleted: false,
+                            freed_bytes: 0,
+                            kept_on_recheck: true,
+                            warnings: Vec::new(),
+                            error: None,
+                        });
+                        continue;
+                    }
+                    let archived = if let Some(dir) = state_dir {
+                        let key = krill_proto::orchestration::worktree_key(&verdict.path);
+                        WorktreeStore::mutate(dir, |store| {
+                            store.statuses.insert(key, "archived".to_owned());
+                            Ok(())
+                        })
+                        .map_err(|e| format!("failed to mark worktree archived: {e}"))
+                    } else {
+                        Ok(())
+                    };
+                    match archived {
+                        Ok(()) => {
+                            report.counts.archived = report.counts.archived.saturating_add(1);
+                            report.rows.push(WorkspaceCleanupRow {
+                                verdict,
+                                outcome: CleanupOutcome::Archived,
+                                branch_deleted: false,
+                                freed_bytes: 0,
+                                kept_on_recheck: false,
+                                warnings: Vec::new(),
+                                error: None,
+                            });
+                        }
+                        Err(err) => {
+                            report.counts.failed = report.counts.failed.saturating_add(1);
+                            report.rows.push(WorkspaceCleanupRow {
+                                verdict,
+                                outcome: CleanupOutcome::Failed,
+                                branch_deleted: false,
+                                freed_bytes: 0,
+                                kept_on_recheck: false,
+                                warnings: Vec::new(),
+                                error: Some(err),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    report
+}
+
+fn cli_has_live_session_in(wt_canon: &Path, canonical_live_cwds: &[PathBuf]) -> bool {
+    canonical_live_cwds.iter().any(|cwd| {
+        cwd == wt_canon || cwd.starts_with(wt_canon) || krill_proto::path::equivalent(cwd, wt_canon)
+    })
+}
+
+fn cli_recheck_before_action(
+    original: &WorkspaceCleanupVerdict,
+    symlinks: &[String],
+    live_session_cwds: &mut dyn FnMut() -> Option<Vec<PathBuf>>,
+    policy: &WorkspaceCleanupPolicy,
+    state_dir: Option<&Path>,
+) -> (WorkspaceCleanupVerdict, bool) {
+    let wt_canon =
+        krill_proto::os::canonicalize(&original.path).unwrap_or_else(|_| original.path.clone());
+    let (has_live_session, session_state_unknown) = match live_session_cwds() {
+        Some(cwds) => {
+            let canonical: Vec<PathBuf> = cwds
+                .iter()
+                .map(|p| krill_proto::os::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                .collect();
+            (cli_has_live_session_in(&wt_canon, &canonical), false)
+        }
+        None => (false, true),
+    };
+    let is_main = original.path == original.repo;
+    let still_released_worker = original.reason == Some(CleanupRuleReason::OrchestrationWorker)
+        && {
+            let wt_store = state_dir
+                .and_then(|dir| WorktreeStore::load(dir).ok())
+                .unwrap_or_default();
+            let worker_use = state_dir.map_or_else(OrchestrationWorktreeUse::default, |dir| {
+                OrchestrationWorktreeUse::from_dispatches(
+                    &OrchestrationStore::load(dir).unwrap_or_default().dispatches,
+                )
+            });
+            worker_use.is_released_child_worker(&original.path, is_main, &wt_store)
+        };
+    let mut facts = WorktreePolicyFacts {
+        repo: original.repo.clone(),
+        repo_name: original.repo_name.clone(),
+        path: original.path.clone(),
+        name: original.name.clone(),
+        branch: original.branch.clone(),
+        is_main,
+        has_live_session,
+        session_state_unknown,
+        has_active_git_operation: cli_has_active_git_operation(&original.repo, &original.path),
+        is_merged: original.reason == Some(CleanupRuleReason::Merged),
+        is_unchanged_from_base: original.reason == Some(CleanupRuleReason::Unchanged),
+        is_finished_automation_run: original.reason == Some(CleanupRuleReason::AutomationRun),
+        is_released_orchestration_worker: still_released_worker,
+        idle_days: if matches!(
+            original.reason,
+            Some(CleanupRuleReason::Unchanged | CleanupRuleReason::Inactive)
+        ) {
+            WORKSPACE_CLEANUP_POLICY_MAX_DAYS
+        } else {
+            0
+        },
+        disk_bytes: original.disk_bytes,
+        ..WorktreePolicyFacts::default()
+    };
+
+    match cli_inspect_status(&original.repo, &original.path, symlinks) {
+        Ok((has_uncommitted, ignored_files)) => {
+            facts.has_uncommitted_changes = has_uncommitted;
+            facts.ignored_files = ignored_files;
+        }
+        Err(_) => facts.git_status_unknown = true,
+    }
+    match cli_inspect_commit_relation(&original.repo, &original.path) {
+        Ok((_, _, has_unpushed)) => facts.has_unpushed_commits = has_unpushed,
+        Err(_) => facts.git_status_unknown = true,
+    }
+
+    let has_only_ignored = !facts.has_uncommitted_changes
+        && !facts.has_active_git_operation
+        && !facts.git_status_unknown
+        && !facts.has_unpushed_commits
+        && !facts.ignored_files.is_empty();
+    let verdict = evaluate_worktree_policy(&facts, policy, false);
+    (verdict, has_only_ignored)
+}
+
+fn cli_has_active_git_operation(repo: &Path, wt: &Path) -> bool {
+    let Ok(out) = run_git(
+        repo,
+        [
+            OsString::from("-C"),
+            wt.as_os_str().to_owned(),
+            OsString::from("rev-parse"),
+            OsString::from("--path-format=absolute"),
+            OsString::from("--git-dir"),
+        ],
+    ) else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let git_dir = PathBuf::from(raw.trim());
+    ACTIVE_GIT_OP_MARKERS
+        .iter()
+        .any(|marker| git_dir.join(marker).exists())
+}
+
+fn cli_inspect_status(
+    repo: &Path,
+    wt: &Path,
+    symlinks: &[String],
+) -> Result<(bool, Vec<String>), String> {
+    let out = run_git(
+        repo,
+        [
+            OsString::from("-C"),
+            wt.as_os_str().to_owned(),
+            OsString::from("status"),
+            OsString::from("--porcelain"),
+            OsString::from("-z"),
+            OsString::from("--untracked-files=all"),
+            OsString::from("--ignored=matching"),
+            OsString::from("--ignore-submodules=none"),
+        ],
+    )?;
+    if !out.status.success() {
+        return Err("git status failed".to_owned());
+    }
+    let active_symlinks: Vec<&str> = symlinks
+        .iter()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| {
+            !s.is_empty()
+                && fs::symlink_metadata(wt.join(s)).is_ok_and(|m| m.file_type().is_symlink())
+        })
+        .collect();
+    let mut has_uncommitted = false;
+    let mut ignored_files = Vec::new();
+    let mut iter = out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty());
+    while let Some(entry) = iter.next() {
+        if entry.len() >= 3
+            && (matches!(entry.first(), Some(b'R' | b'C'))
+                || matches!(entry.get(1), Some(b'R' | b'C')))
+        {
+            let _ = iter.next();
+            has_uncommitted = true;
+            continue;
+        }
+        if let Some(rel_bytes) = entry.strip_prefix(b"!! ") {
+            let rel_str = String::from_utf8_lossy(rel_bytes);
+            if active_symlinks.contains(&rel_str.trim_end_matches('/')) {
+                continue;
+            }
+            if ignored_files.len() < WORKSPACE_CLEANUP_ROW_IGNORED_FILE_LIMIT {
+                ignored_files.push(rel_str.into_owned());
+            }
+        } else if let Some(rel_bytes) = entry.strip_prefix(b"?? ") {
+            let rel_str = String::from_utf8_lossy(rel_bytes);
+            if active_symlinks.contains(&rel_str.trim_end_matches('/')) {
+                continue;
+            }
+            has_uncommitted = true;
+        } else {
+            has_uncommitted = true;
+        }
+    }
+    Ok((has_uncommitted, ignored_files))
+}
+
+fn cli_inspect_commit_relation(repo: &Path, wt: &Path) -> Result<(bool, bool, bool), String> {
+    let wt_out = run_git(
+        repo,
+        [
+            OsString::from("-C"),
+            wt.as_os_str().to_owned(),
+            OsString::from("rev-parse"),
+            OsString::from("HEAD"),
+        ],
+    )?;
+    if !wt_out.status.success() {
+        return Err("cannot resolve worktree HEAD".to_owned());
+    }
+    let wt_head = String::from_utf8_lossy(&wt_out.stdout).trim().to_owned();
+    let main_out = run_git(repo, ["rev-parse", "HEAD"])?;
+    if !main_out.status.success() {
+        return Err("cannot resolve main HEAD".to_owned());
+    }
+    let main_head = String::from_utf8_lossy(&main_out.stdout).trim().to_owned();
+
+    let anc = run_git(
+        repo,
+        ["merge-base", "--is-ancestor", "--", &wt_head, &main_head],
+    )?;
+    let is_ancestor = match anc.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        _ => return Err("merge-base failed".to_owned()),
+    };
+    let merged = wt_head != main_head
+        && is_ancestor
+        && !cli_on_first_parent_line(repo, &wt_head, &main_head)?;
+    let unchanged = wt_head == main_head || is_ancestor;
+    let unpushed = if is_ancestor {
+        false
+    } else {
+        let up = run_git(
+            repo,
+            [
+                OsString::from("-C"),
+                wt.as_os_str().to_owned(),
+                OsString::from("rev-parse"),
+                OsString::from("--abbrev-ref"),
+                OsString::from("--symbolic-full-name"),
+                OsString::from("@{u}"),
+            ],
+        )?;
+        if up.status.success() {
+            let cnt = run_git(
+                repo,
+                [
+                    OsString::from("-C"),
+                    wt.as_os_str().to_owned(),
+                    OsString::from("rev-list"),
+                    OsString::from("--count"),
+                    OsString::from("@{u}..HEAD"),
+                ],
+            )?;
+            if !cnt.status.success() {
+                return Err("rev-list failed".to_owned());
+            }
+            let n = String::from_utf8_lossy(&cnt.stdout)
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "invalid rev-list count".to_owned())?;
+            n > 0
+        } else {
+            true
+        }
+    };
+    Ok((merged, unchanged, unpushed))
+}
+
+fn cli_on_first_parent_line(repo: &Path, wt_head: &str, main_head: &str) -> Result<bool, String> {
+    let exclude = format!("^{wt_head}");
+    let walk = run_git(
+        repo,
+        ["rev-list", "--first-parent", main_head, exclude.as_str()],
+    )?;
+    if !walk.status.success() {
+        return Err("rev-list --first-parent failed".to_owned());
+    }
+    let walk_text = String::from_utf8_lossy(&walk.stdout);
+    let Some(oldest) = walk_text.lines().map(str::trim).rfind(|l| !l.is_empty()) else {
+        return Ok(true);
+    };
+    let parents = run_git(repo, ["rev-list", "--parents", "-n", "1", oldest])?;
+    if !parents.status.success() {
+        return Err("rev-list --parents failed".to_owned());
+    }
+    let parents_text = String::from_utf8_lossy(&parents.stdout);
+    Ok(parents_text.split_whitespace().nth(1) == Some(wt_head))
 }
 
 fn utf8(s: &OsStr) -> Result<&str, String> {
@@ -762,6 +1675,614 @@ mod tests {
         assert!(!branches.iter().any(|b| b == "feat-merged"));
         assert!(branches.iter().any(|b| b == "feat-closed"));
         assert!(branches.iter().any(|b| b == "feat-dirty"));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn policy_cleanup_args_and_dry_run_vs_apply_work_safely() {
+        let args = [
+            "--repo",
+            "/tmp/repo",
+            "--policy",
+            "--rule-merged",
+            "--keep-when",
+            "any-local-files",
+            "--dry-run",
+            "--apply",
+            "--json",
+        ]
+        .map(OsString::from);
+        let parsed = parse_cleanup_args(&args).unwrap();
+        assert!(parsed.policy.enabled);
+        assert!(parsed.policy.rule_merged);
+        assert_eq!(
+            parsed.policy.keep_when,
+            Some(CleanupKeepWhen::AnyLocalFiles)
+        );
+        assert!(parsed.yes);
+        assert!(parsed.preview(), "--dry-run must override --apply");
+
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let root =
+            std::env::temp_dir().join(format!("mk-cli-policy-cleanup-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let wt_clean = root.join("wt-clean");
+        let wt_ignored = root.join("wt-ignored");
+        let wt_live = root.join("wt-live");
+        for (wt, branch, file) in [
+            (&wt_clean, "b-clean", "clean.txt"),
+            (&wt_ignored, "b-ignored", "ignored.txt"),
+            (&wt_live, "b-live", "live.txt"),
+        ] {
+            git(
+                &repo,
+                &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+            );
+            fs::write(wt.join(file), "merged\n").unwrap();
+            git(wt, &["add", "."]);
+            git(wt, &["commit", "-m", branch]);
+            git(&repo, &["merge", "--no-ff", "-m", branch, branch]);
+        }
+        fs::write(wt_ignored.join(".env"), "KEY=1\n").unwrap();
+
+        let policy = WorkspaceCleanupPolicy {
+            merged: CleanupRule::toggle(true),
+            ..WorkspaceCleanupPolicy::default()
+        };
+
+        let mut live_cb = || Some(vec![wt_live.clone()]);
+        let preview = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            Some(std::slice::from_ref(&wt_live)),
+            &mut live_cb,
+            now_unix_secs(),
+            true,
+            None,
+            Some(&state),
+        );
+        assert!(preview.dry_run);
+        assert!(wt_clean.exists());
+        assert_eq!(preview.counts.removed, 0);
+
+        let applied = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            Some(std::slice::from_ref(&wt_live)),
+            &mut live_cb,
+            now_unix_secs(),
+            false,
+            None,
+            Some(&state),
+        );
+        assert_eq!(applied.counts.removed, 1);
+        assert!(!wt_clean.exists());
+        assert!(wt_ignored.exists(), "AnyLocalFiles must keep .env worktree");
+        assert!(wt_live.exists(), "live session worktree must be kept");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn policy_cleanup_rejects_legacy_flags_and_filters_by_worktree_scope() {
+        for bad in [
+            vec!["--policy", "--pr", "merged"],
+            vec!["--pr=closed", "--policy"],
+            vec!["--policy", "--merged"],
+            vec!["--policy", "--closed"],
+            vec!["--policy", "--idle-days", "7"],
+            vec!["--idle-days=14", "--rule-merged"],
+            vec!["--policy", "--exclude-dirty"],
+            vec!["--policy", "--include-dirty"],
+            vec!["--policy", "--force"],
+        ] {
+            let os_args: Vec<OsString> = bad.iter().map(OsString::from).collect();
+            let err = parse_cleanup_args(&os_args).unwrap_err();
+            assert!(
+                err.contains("--policy"),
+                "expected clear --policy conflict error for {bad:?}, got {err}"
+            );
+        }
+
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let root = std::env::temp_dir().join(format!("mk-cli-policy-scope-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "r\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let wt_a = root.join("wt-a");
+        let wt_b = root.join("wt-b");
+        for (wt, branch, file) in [(&wt_a, "feat-a", "a.txt"), (&wt_b, "feat-b", "b.txt")] {
+            git(
+                &repo,
+                &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+            );
+            fs::write(wt.join(file), "x\n").unwrap();
+            git(wt, &["add", "."]);
+            git(wt, &["commit", "-m", branch]);
+            git(&repo, &["merge", "--no-ff", "-m", branch, branch]);
+        }
+
+        let policy = WorkspaceCleanupPolicy {
+            merged: CleanupRule::toggle(true),
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let mut no_live = || Some(Vec::new());
+        let applied = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            std::slice::from_ref(&wt_a),
+            &policy,
+            Some(&[]),
+            &mut no_live,
+            now_unix_secs(),
+            false,
+            None,
+            Some(&state),
+        );
+        assert_eq!(applied.rows.len(), 1);
+        assert_eq!(applied.counts.removed, 1);
+        assert!(!wt_a.exists(), "selected worktree should be removed");
+        assert!(wt_b.exists(), "unselected worktree must not be touched");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn policy_cleanup_does_not_treat_fresh_or_behind_worktree_as_merged() {
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let root = std::env::temp_dir().join(format!("mk-cli-policy-fresh-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "r\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        // Untouched branch that falls behind main and behind another branch's merge commit.
+        let wt_behind = root.join("wt-behind");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-behind",
+                wt_behind.to_str().unwrap(),
+            ],
+        );
+
+        fs::write(repo.join("main.txt"), "m\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "advance main"]);
+
+        let wt_merged = root.join("wt-merged");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-merged",
+                wt_merged.to_str().unwrap(),
+            ],
+        );
+        fs::write(wt_merged.join("merged.txt"), "ok\n").unwrap();
+        git(&wt_merged, &["add", "."]);
+        git(&wt_merged, &["commit", "-m", "feat-merged"]);
+        git(
+            &repo,
+            &["merge", "--no-ff", "-m", "merge feat-merged", "feat-merged"],
+        );
+
+        // Fresh worktree at current main HEAD (wt_head == main_head).
+        let wt_fresh = root.join("wt-fresh");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-fresh",
+                wt_fresh.to_str().unwrap(),
+            ],
+        );
+
+        let policy = WorkspaceCleanupPolicy {
+            merged: CleanupRule::toggle(true),
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let mut no_live = || Some(Vec::new());
+        let applied = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            Some(&[]),
+            &mut no_live,
+            now_unix_secs(),
+            false,
+            None,
+            Some(&state),
+        );
+        assert_eq!(applied.counts.removed, 1);
+        assert!(
+            !wt_merged.exists(),
+            "merged branch worktree should be removed"
+        );
+        assert!(
+            wt_fresh.exists(),
+            "fresh worktree (wt_head == main_head) must not be treated as merged"
+        );
+        assert!(
+            wt_behind.exists(),
+            "untouched behind-main worktree must not be treated as merged"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn policy_cleanup_orchestration_worker_protects_main_ordinary_and_active_dispatch() {
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let root = std::env::temp_dir().join(format!("mk-cli-policy-orch-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "r\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let wt_ordinary = root.join("wt-ordinary");
+        let wt_child_active = root.join("wt-child-active");
+        let wt_child_released = root.join("wt-child-released");
+        for (wt, branch) in [
+            (&wt_ordinary, "b-ordinary"),
+            (&wt_child_active, "b-child-active"),
+            (&wt_child_released, "b-child-released"),
+        ] {
+            git(
+                &repo,
+                &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+            );
+        }
+
+        // Only child worktrees have recorded Krill parent lineage.
+        WorktreeStore::mutate(&state, |store| {
+            store.set_parent(
+                &wt_child_active.to_string_lossy(),
+                Some(&repo.to_string_lossy()),
+            )?;
+            store.set_parent(
+                &wt_child_released.to_string_lossy(),
+                Some(&repo.to_string_lossy()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        OrchestrationStore::mutate(&state, |store| {
+            let run = store.create_run("cli-orch-cleanup", None)?;
+            let mut release_in = |name: &str, dir: &Path| -> std::io::Result<()> {
+                let d = store.start_worker(
+                    &run.id,
+                    None,
+                    name,
+                    "claude",
+                    None,
+                    &dir.to_string_lossy(),
+                    "work",
+                )?;
+                store.stop_or_release_worker(&d.id, false)?;
+                store.stop_or_release_worker(&d.id, true)?;
+                Ok(())
+            };
+            release_in("w-main", &repo)?;
+            release_in("w-ordinary", &wt_ordinary)?;
+            release_in("w-child-active-old", &wt_child_active)?;
+            release_in("w-child-released", &wt_child_released)?;
+            store.start_worker(
+                &run.id,
+                None,
+                "w-child-active-now",
+                "claude",
+                None,
+                &wt_child_active.to_string_lossy(),
+                "active",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let policy = WorkspaceCleanupPolicy {
+            orchestration_workers: CleanupRule::toggle(true),
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let mut no_live = || Some(Vec::new());
+        let applied = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            Some(&[]),
+            &mut no_live,
+            now_unix_secs(),
+            false,
+            None,
+            Some(&state),
+        );
+        assert_eq!(applied.counts.removed, 1);
+        assert!(repo.exists(), "main worktree must never be deleted");
+        assert!(
+            wt_ordinary.exists(),
+            "ordinary worktree without child lineage must never be deleted"
+        );
+        assert!(
+            wt_child_active.exists(),
+            "child worktree with an active dispatch must never be deleted"
+        );
+        assert!(
+            !wt_child_released.exists(),
+            "released child worktree with no active dispatch should be deleted"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn policy_cleanup_dry_run_archive_parity_missing_daemon_and_live_recheck() {
+        use krill_proto::workspace_cleanup::CleanupKeepCause;
+
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let root =
+            std::env::temp_dir().join(format!("mk-cli-policy-parity-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "r\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let wt = root.join("wt-merged");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "feat-m", wt.to_str().unwrap()],
+        );
+        fs::write(wt.join("m.txt"), "m\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "feat-m"]);
+        git(&repo, &["merge", "--no-ff", "-m", "merge feat-m", "feat-m"]);
+
+        // 1. Missing daemon socket returns Err (never Ok(vec![])), keeping all worktrees.
+        let missing_sock = root.join("no-such-krilld.sock");
+        assert!(
+            query_policy_live_session_cwds_at(&missing_sock).is_err(),
+            "unreachable daemon must return Err so policy cleanup fails closed"
+        );
+        let policy = WorkspaceCleanupPolicy {
+            merged: CleanupRule::toggle(true),
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let mut unreachable = || None;
+        let unknown_report = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            None,
+            &mut unreachable,
+            now_unix_secs(),
+            false,
+            None,
+            Some(&state),
+        );
+        assert_eq!(unknown_report.counts.removed, 0);
+        assert!(wt.exists());
+        let wt_key = krill_proto::orchestration::worktree_key(&wt);
+        let row = unknown_report
+            .rows
+            .iter()
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
+            .unwrap();
+        assert_eq!(
+            row.verdict.keep_cause,
+            Some(CleanupKeepCause::TerminalUnknown)
+        );
+
+        // 2. Dry-run and apply evaluate archive-script trust identically when `paths` is shared.
+        WorktreeStore::mutate(&state, |store| {
+            store.archive_scripts.insert(
+                krill_proto::orchestration::worktree_key(&repo),
+                "echo bye".to_owned(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        let fake_sock = root.join("fake-krilld.sock");
+        fs::write(&fake_sock, b"").unwrap();
+        let fake_paths = Paths {
+            socket: fake_sock,
+            holder: root.join("holder"),
+            krilld: root.join("krilld"),
+        };
+        let mut no_live = || Some(Vec::new());
+        let preview_with_paths = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            Some(&[]),
+            &mut no_live,
+            now_unix_secs(),
+            true,
+            Some(&fake_paths),
+            Some(&state),
+        );
+        let preview_without_paths = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            Some(&[]),
+            &mut no_live,
+            now_unix_secs(),
+            true,
+            None,
+            Some(&state),
+        );
+        let p_with = preview_with_paths
+            .rows
+            .iter()
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
+            .unwrap();
+        let p_without = preview_without_paths
+            .rows
+            .iter()
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
+            .unwrap();
+        assert_eq!(
+            p_with.verdict.action,
+            CleanupAction::Delete,
+            "dry-run with daemon paths must match apply and plan Delete"
+        );
+        assert_eq!(
+            p_without.verdict.keep_cause,
+            Some(CleanupKeepCause::ArchiveScript),
+            "without daemon paths, archive hook blocks deletion"
+        );
+        let apply_without_paths = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            Some(&[]),
+            &mut no_live,
+            now_unix_secs(),
+            false,
+            None,
+            Some(&state),
+        );
+        assert_eq!(apply_without_paths.counts.removed, 0);
+        assert!(wt.exists());
+        let a_without = apply_without_paths
+            .rows
+            .iter()
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
+            .unwrap();
+        assert_eq!(a_without.verdict, p_without.verdict);
+
+        // Clear archive script so we can test live-session re-query right before removal.
+        WorktreeStore::mutate(&state, |store| {
+            store.archive_scripts.clear();
+            Ok(())
+        })
+        .unwrap();
+        // 3. Initial evaluation sees 0 live sessions, but re-query right before removal sees a
+        //    live session in `wt` -> kept on recheck!
+        let mut recheck_calls = 0usize;
+        let mut newly_live = || {
+            recheck_calls += 1;
+            Some(vec![wt.clone()])
+        };
+        let rechecked = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            Some(&[]),
+            &mut newly_live,
+            now_unix_secs(),
+            false,
+            None,
+            Some(&state),
+        );
+        assert_eq!(recheck_calls, 1);
+        assert_eq!(rechecked.counts.removed, 0);
+        assert!(
+            wt.exists(),
+            "worktree with newly started session must be kept"
+        );
+        let recheck_row = rechecked
+            .rows
+            .iter()
+            .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
+            .unwrap();
+        assert!(recheck_row.kept_on_recheck);
+        assert_eq!(
+            recheck_row.verdict.keep_cause,
+            Some(CleanupKeepCause::TerminalRunning)
+        );
 
         fs::remove_dir_all(&root).ok();
     }

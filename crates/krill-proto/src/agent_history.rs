@@ -303,6 +303,60 @@ pub struct ChatItem {
     pub at: String,
 }
 
+/// Real-time context window usage captured from the latest transcript turn (Orca parity).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsageSnapshot {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Context window capacity in tokens for the active model (`0` if unknown).
+    #[serde(default)]
+    pub context_window_tokens: u64,
+    #[serde(default, deserialize_with = "text")]
+    pub model: String,
+    /// Epoch milliseconds when this turn usage was captured (`0` if unknown).
+    #[serde(default)]
+    pub captured_at_ms: u64,
+}
+
+impl ContextUsageSnapshot {
+    /// Everything the model read on that request, which is what fills the context window.
+    /// Matches Orca's `contextTokensFromUsage`.
+    #[must_use]
+    pub const fn used_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_creation_input_tokens)
+            .saturating_add(self.cache_read_input_tokens)
+    }
+
+    /// Rounded context window usage percentage (`0..=100`), or `None` when the window size is unknown.
+    #[must_use]
+    pub fn percent(&self) -> Option<u8> {
+        if self.context_window_tokens == 0 {
+            return None;
+        }
+        let used = u128::from(self.used_tokens());
+        let window = u128::from(self.context_window_tokens);
+        let half = window >> 1;
+        let pct = used
+            .saturating_mul(100)
+            .saturating_add(half)
+            .checked_div(window)?;
+        Some(u8::try_from(pct.min(100)).unwrap_or(100))
+    }
+
+    /// Whether this snapshot carries any observed token counts.
+    #[must_use]
+    pub const fn has_usage(&self) -> bool {
+        self.used_tokens() > 0 || self.output_tokens > 0
+    }
+}
+
 /// Zero-State 증분 트랜스크립트 리더 응답(OWE-945 / MK-242).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatPollSnapshot {
@@ -319,6 +373,9 @@ pub struct ChatPollSnapshot {
     pub bound: bool,
     #[serde(default, deserialize_with = "chat_items")]
     pub items: Vec<ChatItem>,
+    /// Latest turn context window usage parsed from the transcript, when available.
+    #[serde(default)]
+    pub context_usage: Option<ContextUsageSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -84,7 +84,7 @@ pub(super) fn ensure_trust(
 
 /// 실행될 Codex의 `CODEX_HOME`. PREFLIGHT·Windows 런처처럼 계정이 Codex를 맡으면 그 프로필 폴더
 /// (비면 호스트 기본)이고, 아니면 프로필 env 값이다. `None`은 호스트 기본이라 설치기가 맡는다.
-pub(super) fn launch_home(env: &[(Vec<u8>, Vec<u8>)]) -> Option<PathBuf> {
+pub(crate) fn launch_home(env: &[(Vec<u8>, Vec<u8>)]) -> Option<PathBuf> {
     let value = |key: &str| {
         env.iter()
             .rev()

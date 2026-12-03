@@ -28,7 +28,8 @@ use crate::usage::accounts;
 use control::LaunchAccount;
 
 pub(crate) mod claude;
-mod codex;
+pub(crate) mod codex;
+pub mod codex_server;
 pub(crate) mod control;
 mod skills;
 #[cfg(any(windows, test))]

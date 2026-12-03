@@ -17,7 +17,8 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::{Disableable as _, IconName, Sizable as _};
 use krill_proto::schedule::{
-    Cron, Schedule, ScheduleRun, Schedules, WorkspaceMode, load_coalesced_runs, request_run_now,
+    Cron, Schedule, ScheduleRun, Schedules, WorkspaceMode, has_automation_schedule,
+    load_coalesced_runs, request_run_now,
 };
 
 use crate::i18n::catalog::automations as text;
@@ -336,6 +337,62 @@ pub fn infer_agent_from_command(command: &[String]) -> (AgentFilter, &'static st
         (AgentFilter::Pi, "Pi")
     } else {
         (AgentFilter::Claude, "Claude")
+    }
+}
+
+/// Compact badge labels for a schedule's configured event triggers (e.g. `github:pr_merged`).
+#[must_use]
+pub fn trigger_badge_labels(sched: &Schedule) -> Vec<String> {
+    sched
+        .triggers
+        .iter()
+        .map(krill_proto::schedule::AutomationEventTrigger::badge_label)
+        .collect()
+}
+
+/// Human-friendly schedule summary supporting recurring cron, event-only, and one-shot waits.
+#[must_use]
+pub fn format_schedule_summary(sched: &Schedule) -> String {
+    if sched.once.is_some() {
+        if !sched.triggers.is_empty() {
+            return format!(
+                "{} · {}",
+                text::BADGE_ONCE.get(),
+                text::BADGE_EVENT_ONLY.get()
+            );
+        }
+        return text::BADGE_ONCE.get().to_owned();
+    }
+    if !has_automation_schedule(sched) {
+        return text::BADGE_EVENT_ONLY.get().to_owned();
+    }
+    format_cron_summary(&sched.cron)
+}
+
+/// Next run display string supporting paused, one-shot deadlines, event-only waits, and cron schedules.
+#[must_use]
+pub fn format_next_run_summary(sched: &Schedule, now_min: u64) -> String {
+    if !sched.enabled {
+        return text::NEXT_RUN_PAUSED.get().to_owned();
+    }
+    if let Some(once) = &sched.once {
+        if let Some(by_ms) = once.by_ms {
+            return text::NEXT_RUN_ONCE_DEADLINE
+                .format(&[("time", &format_run_minute(by_ms / 60_000))]);
+        }
+        if let Some(created) = sched.created_at_ms {
+            let due_min = once.due_at_ms(created) / 60_000;
+            return text::NEXT_RUN_ONCE_DEADLINE.format(&[("time", &format_run_minute(due_min))]);
+        }
+        return text::NEXT_RUN_ON_EVENT.get().to_owned();
+    }
+    if !has_automation_schedule(sched) {
+        return text::NEXT_RUN_ON_EVENT.get().to_owned();
+    }
+    if let Some(next_m) = next_run_minute(&sched.cron, now_min) {
+        format_run_minute(next_m)
+    } else {
+        sched.cron.clone()
     }
 }
 
@@ -898,6 +955,17 @@ impl View {
         let workspace_mode = modal.workspace_mode;
         let enabled = modal.enabled;
         let editing_id = modal.editing_id.clone();
+        let existing_schedule = editing_id
+            .as_deref()
+            .and_then(|old_id| self.schedules.iter().find(|s| s.id == old_id))
+            .cloned();
+        let (existing_triggers, existing_once, existing_created_at_ms) = existing_schedule
+            .map_or_else(
+                || (Vec::new(), None, None),
+                |s| (s.triggers, s.once, s.created_at_ms),
+            );
+        let allow_event_only = krill_proto::schedule::is_event_only_schedule(&cron)
+            && (!existing_triggers.is_empty() || existing_once.is_some());
 
         let fail = |modal: &mut EditorModal, msg: String, cx: &mut Context<Self>| {
             modal.error = Some(msg.into());
@@ -917,7 +985,7 @@ impl View {
             fail(modal, stext::SCHEDULE_ERR_CWD.get().to_owned(), cx);
             return;
         }
-        if Cron::parse(&cron).is_err() {
+        if !allow_event_only && Cron::parse(&cron).is_err() {
             fail(modal, stext::SCHEDULE_ERR_CRON.get().to_owned(), cx);
             return;
         }
@@ -949,6 +1017,9 @@ impl View {
             precheck,
             workspace_mode,
             enabled,
+            created_at_ms: existing_created_at_ms,
+            once: existing_once,
+            triggers: existing_triggers,
             ..Schedule::default()
         };
         let Some(dir) = self.state_dir.clone() else {
@@ -1184,12 +1255,16 @@ impl View {
             }
         }
         if !self.query.is_empty() {
+            let trigger_terms = trigger_badge_labels(sched).join(" ");
+            let once_term = if sched.once.is_some() { "once" } else { "" };
             let haystack = format!(
-                "{} {} {} {}",
+                "{} {} {} {} {} {}",
                 sched.id,
                 sched.cwd,
                 sched.prompt,
-                format_command_args(&sched.command)
+                format_command_args(&sched.command),
+                trigger_terms,
+                once_term,
             )
             .to_lowercase();
             if !self
@@ -1859,13 +1934,11 @@ impl View {
                 let row_id = format!("automation-row-{id}");
                 let row_sel = row_id.clone();
                 let (agent_kind, agent_name) = infer_agent_from_command(&sched.command);
-                let next_run_str = if !sched.enabled {
-                    text::NEXT_RUN_PAUSED.get().to_owned()
-                } else if let Some(next_m) = next_run_minute(&sched.cron, now_min) {
-                    format_run_minute(next_m)
-                } else {
-                    sched.cron.clone()
-                };
+                let next_run_str = format_next_run_summary(&sched, now_min);
+                let trigger_badges = trigger_badge_labels(&sched);
+                let has_cron = has_automation_schedule(&sched);
+                let schedule_summary = format_schedule_summary(&sched);
+                let is_once = sched.once.is_some();
                 let last_run = self.latest_run_for(&id);
                 let (last_run_text, last_run_color) = if let Some(r) = last_run {
                     let (_, phase_label) = run_outcome_badge_spec(r);
@@ -1911,11 +1984,44 @@ impl View {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(ui::TEXT_SM)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.foreground)
-                                        .truncate()
-                                        .child(sched.id.clone()),
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_size(ui::TEXT_SM)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.foreground)
+                                                .truncate()
+                                                .child(sched.id.clone()),
+                                        )
+                                        .when(is_once, |d| {
+                                            let badge_sel = format!("automation-badge-once-{id}");
+                                            d.child(
+                                                ui::badge(
+                                                    p,
+                                                    ui::BadgeTone::Warning,
+                                                    text::BADGE_ONCE.get(),
+                                                )
+                                                .debug_selector(move || badge_sel.clone()),
+                                            )
+                                        })
+                                        .children(trigger_badges.iter().take(2).enumerate().map(
+                                            |(idx, label)| {
+                                                let badge_sel =
+                                                    format!("automation-badge-trigger-{id}-{idx}");
+                                                ui::badge(p, ui::BadgeTone::Accent, label.clone())
+                                                    .debug_selector(move || badge_sel.clone())
+                                            },
+                                        ))
+                                        .when(trigger_badges.len() > 2, |d| {
+                                            d.child(ui::badge(
+                                                p,
+                                                ui::BadgeTone::Muted,
+                                                format!("+{}", trigger_badges.len() - 2),
+                                            ))
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1941,16 +2047,18 @@ impl View {
                                         .text_size(ui::TEXT_XS)
                                         .text_color(p.foreground)
                                         .truncate()
-                                        .child(format_cron_summary(&sched.cron)),
+                                        .child(schedule_summary),
                                 )
-                                .child(
-                                    div()
-                                        .font_family(ui::FONT_MONO)
-                                        .text_size(ui::TEXT_XS)
-                                        .text_color(p.muted_foreground)
-                                        .truncate()
-                                        .child(sched.cron.clone()),
-                                ),
+                                .when(has_cron, |d| {
+                                    d.child(
+                                        div()
+                                            .font_family(ui::FONT_MONO)
+                                            .text_size(ui::TEXT_XS)
+                                            .text_color(p.muted_foreground)
+                                            .truncate()
+                                            .child(sched.cron.clone()),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -2273,12 +2381,14 @@ impl View {
         let body = match tab {
             DetailTab::Overview => {
                 let now_min = current_epoch_minute();
-                let next_run_str = if !sched.enabled {
-                    text::NEXT_RUN_PAUSED.get().to_owned()
-                } else if let Some(next_m) = next_run_minute(&sched.cron, now_min) {
-                    format_run_minute(next_m)
+                let next_run_str = format_next_run_summary(&sched, now_min);
+                let detail_triggers = trigger_badge_labels(&sched);
+                let detail_has_cron = has_automation_schedule(&sched);
+                let detail_is_once = sched.once.is_some();
+                let detail_schedule_str = if detail_has_cron {
+                    format!("{} ({})", format_cron_summary(&sched.cron), sched.cron)
                 } else {
-                    sched.cron.clone()
+                    format_schedule_summary(&sched)
                 };
                 let (agent_kind, agent_name) = infer_agent_from_command(&sched.command);
                 let last_run_str = matching_runs.first().map_or_else(
@@ -2361,6 +2471,7 @@ impl View {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap_2()
                                             .child(
@@ -2381,6 +2492,31 @@ impl View {
                                                     text::STATUS_ENABLED.get()
                                                 } else {
                                                     text::STATUS_PAUSED.get()
+                                                },
+                                            ))
+                                            .when(detail_is_once, |d| {
+                                                d.child(
+                                                    ui::badge(
+                                                        p,
+                                                        ui::BadgeTone::Warning,
+                                                        text::BADGE_ONCE.get(),
+                                                    )
+                                                    .debug_selector(|| {
+                                                        "automations-detail-badge-once".into()
+                                                    }),
+                                                )
+                                            })
+                                            .children(detail_triggers.iter().enumerate().map(
+                                                |(idx, label)| {
+                                                    let sel = format!(
+                                                        "automations-detail-badge-trigger-{idx}"
+                                                    );
+                                                    ui::badge(
+                                                        p,
+                                                        ui::BadgeTone::Accent,
+                                                        label.clone(),
+                                                    )
+                                                    .debug_selector(move || sel.clone())
                                                 },
                                             )),
                                     )
@@ -2493,10 +2629,15 @@ impl View {
                             .flex()
                             .flex_wrap()
                             .gap_4()
-                            .child(metric_item(
-                                text::META_SCHEDULE.get(),
-                                format!("{} ({})", format_cron_summary(&sched.cron), sched.cron),
-                            ))
+                            .child(metric_item(text::META_SCHEDULE.get(), detail_schedule_str))
+                            .when(detail_is_once || !detail_triggers.is_empty(), |d| {
+                                let value = if detail_triggers.is_empty() {
+                                    text::TRIGGERS_NONE.get().to_owned()
+                                } else {
+                                    detail_triggers.join(", ")
+                                };
+                                d.child(metric_item(text::META_TRIGGERS.get(), value))
+                            })
                             .child(metric_item(text::META_NEXT_RUN.get(), next_run_str))
                             .child(metric_item(
                                 text::META_RUN_LOCATION.get(),
@@ -4392,6 +4533,7 @@ mod tests {
             run_number: None,
             duration_ms: None,
             timed_out: None,
+            ..Default::default()
         };
         let sched = Schedule {
             id: "nightly".into(),
@@ -4543,6 +4685,7 @@ mod tests {
                         run_number: None,
                         duration_ms: None,
                         timed_out: None,
+                        ..Default::default()
                     }),
                     return_to_detail: None,
                 };
@@ -4757,6 +4900,230 @@ mod tests {
                 v.error.is_none(),
                 "closing editor modal must clear stale save error banner"
             );
+        });
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn automations_renders_once_and_event_trigger_badges_in_list_and_detail(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::schedule::{AutomationEventTrigger, EVENT_ONLY_SCHEDULE, ScheduleOnce};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+
+        let sched = Schedule {
+            id: "wait-pr-merge".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: "/tmp/repo".into(),
+            command: vec!["claude".into(), "-p".into()],
+            prompt: "deploy once merged".into(),
+            enabled: true,
+            created_at_ms: Some(1_760_000_000_000),
+            once: Some(ScheduleOnce {
+                by_ms: Some(1_760_003_600_000),
+            }),
+            triggers: vec![
+                AutomationEventTrigger::Github {
+                    event: "pr_merged".into(),
+                    repo: Some("craftowen/krill".into()),
+                    branch: Some("dev".into()),
+                    from: None,
+                },
+                AutomationEventTrigger::Webhook {
+                    hook_id: "deploy_prod".into(),
+                    secret_hash: Some(krill_proto::schedule::hash_webhook_secret("ui-test-secret")),
+                    filter: None,
+                },
+            ],
+            ..Schedule::default()
+        };
+
+        assert_eq!(
+            trigger_badge_labels(&sched),
+            vec![
+                "github:pr_merged".to_owned(),
+                "webhook:deploy_prod".to_owned()
+            ]
+        );
+        assert!(format_schedule_summary(&sched).contains(text::BADGE_ONCE.get()));
+        assert!(format_schedule_summary(&sched).contains(text::BADGE_EVENT_ONLY.get()));
+        assert!(!format_next_run_summary(&sched, 0).is_empty());
+
+        let (view, visual) = cx.add_window_view(|_, cx| {
+            let mut v = View::new(None, Some(PathBuf::from("/tmp/repo")), cx);
+            v.schedules = vec![sched.clone()];
+            v
+        });
+        visual.simulate_resize(gpui::size(px(1100.), px(700.)));
+        visual.run_until_parked();
+
+        // List view renders compact Once and event trigger badges.
+        assert!(
+            visual
+                .debug_bounds("automation-badge-once-wait-pr-merge")
+                .is_some(),
+            "list row must render Once badge"
+        );
+        assert!(
+            visual
+                .debug_bounds("automation-badge-trigger-wait-pr-merge-0")
+                .is_some(),
+            "list row must render first event trigger badge"
+        );
+        assert!(
+            visual
+                .debug_bounds("automation-badge-trigger-wait-pr-merge-1")
+                .is_some(),
+            "list row must render second event trigger badge"
+        );
+
+        // Search matches by event trigger label and once keyword.
+        visual.read_entity(&view, |v, _| {
+            let mut probe = v.schedules[0].clone();
+            probe.id = "wait-pr-merge".into();
+            assert!(v.matches_schedule(&probe));
+        });
+        view.update(visual, |v, cx| {
+            v.query = "github:pr_merged".into();
+            assert!(v.matches_schedule(&v.schedules[0]));
+            v.query = "once".into();
+            assert!(v.matches_schedule(&v.schedules[0]));
+            v.query.clear();
+            v.open_detail("wait-pr-merge".into(), cx);
+        });
+        visual.run_until_parked();
+
+        // Detail overview renders Once badge and event trigger badges.
+        assert!(
+            visual
+                .debug_bounds("automations-detail-badge-once")
+                .is_some(),
+            "detail view must render Once badge"
+        );
+        assert!(
+            visual
+                .debug_bounds("automations-detail-badge-trigger-0")
+                .is_some(),
+            "detail view must render first event trigger badge"
+        );
+        assert!(
+            visual
+                .debug_bounds("automations-detail-badge-trigger-1")
+                .is_some(),
+            "detail view must render second event trigger badge"
+        );
+    }
+
+    #[gpui::test]
+    fn automations_editor_modal_edit_preserves_triggers_once_created_at_and_event_only_cron(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::schedule::{
+            AutomationEventTrigger, EVENT_ONLY_SCHEDULE, ScheduleOnce, hash_webhook_secret,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-automations-edit-preserve-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let triggers = vec![
+            AutomationEventTrigger::Github {
+                event: "pr_merged".into(),
+                repo: Some("craftowen/krill".into()),
+                branch: Some("dev".into()),
+                from: None,
+            },
+            AutomationEventTrigger::Webhook {
+                hook_id: "deploy_prod".into(),
+                secret_hash: Some(hash_webhook_secret("automations-edit-secret")),
+                filter: None,
+            },
+        ];
+        let once = Some(ScheduleOnce {
+            by_ms: Some(1_760_003_600_000),
+        });
+        let created_at_ms = Some(1_760_000_000_000);
+        let original = Schedule {
+            id: "wait-pr".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: cwd.clone(),
+            command: vec!["claude".into(), "-p".into()],
+            prompt: "initial".into(),
+            enabled: true,
+            created_at_ms,
+            once: once.clone(),
+            triggers: triggers.clone(),
+            ..Schedule::default()
+        };
+        Schedules {
+            schedule: vec![original.clone()],
+        }
+        .save(&dir)
+        .unwrap();
+
+        cx.update(gpui_component::init);
+        let (view, visual) =
+            cx.add_window_view(|_, cx| View::new(Some(dir.clone()), Some(dir.clone()), cx));
+        visual.run_until_parked();
+
+        // Editing an event-only + once schedule must succeed and preserve triggers/once/created_at_ms.
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_editor_modal(Some(&original), window, cx);
+                let modal = v.modal.as_ref().unwrap();
+                modal
+                    .prompt
+                    .update(cx, |s, cx| s.set_value("edited prompt", window, cx));
+                v.submit_modal(window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        visual.read_entity(&view, |v, _| {
+            assert!(
+                v.modal.is_none(),
+                "saving edited event-only schedule must succeed, err={:?}",
+                v.modal.as_ref().and_then(|m| m.error.clone())
+            );
+        });
+        let saved = Schedules::load(&dir).unwrap();
+        assert_eq!(saved.schedule.len(), 1);
+        let edited = &saved.schedule[0];
+        assert_eq!(edited.prompt, "edited prompt");
+        assert_eq!(edited.cron, EVENT_ONLY_SCHEDULE);
+        assert_eq!(edited.triggers, triggers);
+        assert_eq!(edited.once, once);
+        assert_eq!(edited.created_at_ms, created_at_ms);
+
+        // Creating a new schedule with `event-only` cron (without triggers/once) is still rejected.
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_editor_modal(None, window, cx);
+                let modal = v.modal.as_ref().unwrap();
+                modal
+                    .id
+                    .update(cx, |s, cx| s.set_value("bad-event-only", window, cx));
+                modal.cron.update(cx, |s, cx| {
+                    s.set_value(EVENT_ONLY_SCHEDULE, window, cx);
+                });
+                modal
+                    .cwd
+                    .update(cx, |s, cx| s.set_value(cwd.clone(), window, cx));
+                v.submit_modal(window, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.read_entity(&view, |v, _| {
+            assert!(v.modal.is_some());
+            assert!(v.modal.as_ref().unwrap().error.is_some());
         });
 
         std::fs::remove_dir_all(dir).ok();
