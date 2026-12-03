@@ -348,13 +348,13 @@ pub fn sanitize_generated_title(raw: &str) -> Option<String> {
 /// accept system instructions separately (`instructions_given == false`).
 #[must_use]
 pub fn strip_launch_preamble_from_prompt(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    let trimmed = krill_proto::bots::strip_recent_chats_block(raw.trim()).trim();
     if trimmed.is_empty() {
         return None;
     }
     if trimmed.starts_with("You are ") {
         if let Some((_, after)) = trimmed.split_once("\n\n---\n\n") {
-            let user_part = after.trim();
+            let user_part = krill_proto::bots::strip_recent_chats_block(after.trim()).trim();
             return (!user_part.is_empty()).then(|| user_part.to_owned());
         }
         if trimmed.contains("SOUL.md")

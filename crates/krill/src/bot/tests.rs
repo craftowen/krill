@@ -3038,3 +3038,177 @@ fn export_zip_rejects_traversal_and_absolute_daemon_filenames() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn bot_chats_cli_parses_executes_and_formats_recent_chats() {
+    assert_eq!(
+        parse_command(&s(&["chats", "bot-pr-1"]), None).unwrap(),
+        BotCommand::ChatsList {
+            bot: "bot-pr-1".to_owned(),
+            all: false,
+            json: false,
+        }
+    );
+    assert_eq!(
+        parse_command(&s(&["chats", "--all", "--json"]), Some("bot-pr-1")).unwrap(),
+        BotCommand::ChatsList {
+            bot: "bot-pr-1".to_owned(),
+            all: true,
+            json: true,
+        }
+    );
+    assert!(parse_command(&s(&["chats"]), None).is_err());
+
+    let bot = sample_bot();
+    let now = 10_000_000_u64;
+    let recent = vec![krill_proto::bots::BotRecentChat {
+        session_id: krill_proto::SessionId(42),
+        title: "PR #42 review".to_owned(),
+        last_activity_at_ms: now - 5 * 60_000,
+        last_said: Some("Ready to merge.".to_owned()),
+        running_workers: vec!["Run clippy".to_owned()],
+        kind: krill_proto::bots::BotSessionKind::Chat,
+        live: true,
+    }];
+
+    // Inside a bot session (MK_PANE_ID=7), CLI passes exclude_session_id: Some(SessionId(7)).
+    let mut client = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::BotRecentChats(recent.clone()),
+    ]);
+    let mut empty = Cursor::new(Vec::<u8>::new());
+    let text_out = execute_online(
+        parse_command(&s(&["chats", "bot-pr-1"]), None).unwrap(),
+        &mut client,
+        &mut empty,
+        now,
+        |var| (var == "MK_PANE_ID").then(|| "7".to_owned()),
+    )
+    .unwrap();
+    assert!(text_out.contains("chat:42"), "{text_out}");
+    assert!(text_out.contains("PR #42 review"), "{text_out}");
+    assert!(text_out.contains("Ready to merge."), "{text_out}");
+    assert!(
+        text_out.contains("worker running: Run clippy"),
+        "{text_out}"
+    );
+    assert_eq!(
+        client.recorded.get(1),
+        Some(&BotRpcRequest::ListBotRecentChats {
+            bot_id: bot.id.clone(),
+            exclude_session_id: Some(krill_proto::SessionId(7)),
+        })
+    );
+
+    // --all clears exclude_session_id and --json emits JSON array.
+    let mut json_client = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::BotRecentChats(recent),
+    ]);
+    let json_out = execute_online(
+        parse_command(&s(&["chats", "bot-pr-1", "--all", "--json"]), None).unwrap(),
+        &mut json_client,
+        &mut empty,
+        now,
+        |var| (var == "MK_PANE_ID").then(|| "7".to_owned()),
+    )
+    .unwrap();
+    assert_eq!(
+        json_client.recorded.get(1),
+        Some(&BotRpcRequest::ListBotRecentChats {
+            bot_id: bot.id,
+            exclude_session_id: None,
+        })
+    );
+    let parsed: Vec<krill_proto::bots::BotRecentChat> = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].session_id, krill_proto::SessionId(42));
+}
+
+#[test]
+fn bot_items_update_surfaces_ask_advice_in_text_and_json() {
+    let bot = sample_bot();
+    let item = sample_item();
+    let mut empty = Cursor::new(Vec::<u8>::new());
+
+    // Bad ask (prose choices without --option) surfaces advice tip in text mode.
+    let mut client_text = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::Item(Box::new(item.clone())),
+    ]);
+    let text_out = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "update",
+                "42",
+                "--ask",
+                "Deploy now? Reply **yes** or **no**.",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut client_text,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(text_out.contains("Posted. Tip:"), "{text_out}");
+    assert!(text_out.contains("--option"), "{text_out}");
+
+    // Bad ask in --json mode attaches "advice" object alongside item fields.
+    let mut client_json = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::Item(Box::new(item.clone())),
+    ]);
+    let json_out = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "update",
+                "42",
+                "--ask",
+                "Please approve without question mark",
+                "--option",
+                "Approve",
+                "--json",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut client_json,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["advice"]["code"], "no_question");
+    assert!(parsed["uid"].is_string());
+
+    // Clean ask produces NO advice in text or JSON mode.
+    let mut client_clean = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot)),
+        BotRpcResponse::Item(Box::new(item)),
+    ]);
+    let clean_out = execute_online(
+        parse_command(
+            &s(&[
+                "items", "bot-pr-1", "update", "42", "--ask", "Ship v2?", "--option", "Ship",
+                "--option", "Wait", "--json",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut client_clean,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    let clean_val: serde_json::Value = serde_json::from_str(&clean_out).unwrap();
+    assert!(clean_val.get("advice").is_none());
+}

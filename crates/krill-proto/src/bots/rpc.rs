@@ -23,8 +23,8 @@ use super::types::{
     BotId, BotItem, BotItemDecision, BotItemLink, BotItemStatus, BotItemsPage, BotItemsStale,
     BotLookAroundConfig, BotMcpOAuthState, BotMcpToolConfig, BotMember, BotMemoryHistoryEntry,
     BotMemoryTidyConfig, BotMemoryTidyStatus, BotMemoryTopicInfo, BotNotifications, BotOffer,
-    BotScheduleConfig, BotSessionKind, BotSessionSummary, BotSettingsExtras, BotSlug,
-    BotSuggestion, BotToolRelayStatus, BotToolServerStatus, ComposioConnectionInfo,
+    BotRecentChat, BotScheduleConfig, BotSessionKind, BotSessionSummary, BotSettingsExtras,
+    BotSlug, BotSuggestion, BotToolRelayStatus, BotToolServerStatus, ComposioConnectionInfo,
     DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp, ExternalSource,
     LookAroundEvery, TidyEvery,
 };
@@ -947,6 +947,13 @@ pub enum BotRpcRequest {
         bot_id: BotId,
         session_id: SessionId,
     },
+    /// Lists a bot's recent chats active in the last 48 hours (newest first, max 10),
+    /// optionally excluding the caller's own session. Appended at end for N-1 postcard safety.
+    ListBotRecentChats {
+        bot_id: BotId,
+        #[serde(default)]
+        exclude_session_id: Option<SessionId>,
+    },
 }
 
 impl BotRpcRequest {
@@ -988,6 +995,7 @@ impl BotRpcRequest {
                 | Self::ListImportedSources
                 | Self::ListGroupSummaries
                 | Self::ReadGroupRoom { .. }
+                | Self::ListBotRecentChats { .. }
         )
     }
 }
@@ -1589,6 +1597,14 @@ impl fmt::Debug for BotRpcRequest {
                 .field("bot_id", bot_id)
                 .field("session_id", session_id)
                 .finish(),
+            Self::ListBotRecentChats {
+                bot_id,
+                exclude_session_id,
+            } => f
+                .debug_struct("ListBotRecentChats")
+                .field("bot_id", bot_id)
+                .field("exclude_session_id", exclude_session_id)
+                .finish(),
         }
     }
 }
@@ -1747,6 +1763,8 @@ pub enum BotRpcResponse {
     },
     /// Structured refusal when a bot chat or schedule run could not start (`b10792b6`).
     SessionRefused(Box<super::BotSessionRefusal>),
+    /// Reply to [`BotRpcRequest::ListBotRecentChats`]. Appended at end for N-1 postcard safety.
+    BotRecentChats(Vec<BotRecentChat>),
 }
 
 impl fmt::Debug for BotRpcResponse {
@@ -1933,6 +1951,9 @@ impl fmt::Debug for BotRpcResponse {
                 .finish(),
             Self::SessionRefused(refusal) => {
                 f.debug_tuple("SessionRefused").field(refusal).finish()
+            }
+            Self::BotRecentChats(chats) => {
+                f.debug_tuple("BotRecentChats").field(&chats.len()).finish()
             }
         }
     }

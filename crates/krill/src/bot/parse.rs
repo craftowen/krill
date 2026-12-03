@@ -249,6 +249,11 @@ pub(crate) enum BotCommand {
         bot: Option<String>,
         json: bool,
     },
+    ChatsList {
+        bot: String,
+        all: bool,
+        json: bool,
+    },
     SessionsReset {
         bot: String,
         session_id: Option<u64>,
@@ -712,6 +717,7 @@ pub(crate) fn help_text(topic: Option<&str>) -> &'static str {
         Some("sessions" | "session") => {
             "usage: krill bot sessions [<bot>] [ls | reset [--session <id>] | stop <session-id> | retry-kickoff | take-over <session-id> | run-again <session-id>] [--json]"
         }
+        Some("chats") => "usage: krill bot chats [<bot>] [--bot <bot>] [--all] [--json]",
         Some("connectors" | "connector") => {
             "usage: krill bot connectors [<bot>] [status | reload | sync [--source <src>] | test <source> | slack-manifest <bot-name> | telegram [--enable|--disable] [--secret-ref <ref>] [--allowed-chats <ids>] [--allowed-users <ids>] [--acts-for ...] | slack [--enable|--disable] [--app-token-ref <ref>] [--bot-token-ref <ref>] [--allowed-channels <ids>] [--allowed-users <ids>] [--mirror|--no-mirror] [--acts-for ...] | discord [--enable|--disable] [--bot-token-ref <ref>] [--allowed-guilds <ids>] [--allowed-channels <ids>] [--allowed-users <ids>] [--acts-for ...] | google-setup [--enable|--disable] [--poll-secs <N>] [--services ...] [--client-secret-ref <ref>] [--token-secret-ref <ref>] [--start-oauth] | github [--enable|--disable] [--repos owner/repo,...] [--use-gh-cli|--no-gh-cli] [--token-ref <ref>] [--poll-secs <N>] | linear [--enable|--disable] [--teams KEY,...] [--api-key-ref <ref>] [--poll-secs <N>] | composio [--enable|--disable] [--apps app1,app2] [--api-key-ref <ref>]] [--json]"
         }
@@ -773,6 +779,7 @@ pub(crate) fn parse_command(
         "suggestions" | "suggestion" => parse_suggestions(rest, default_bot),
         "up-next" => parse_up_next(rest, default_bot),
         "schedules" | "schedule" => parse_schedules(rest, default_bot),
+        "chats" => parse_chats(rest, default_bot),
         "sessions" | "session" => parse_sessions(rest, default_bot),
         "reply" => parse_reply(rest, default_bot),
         "offer" => parse_offer(rest, default_bot),
@@ -4040,6 +4047,34 @@ fn parse_schedules(args: &[String], default_bot: Option<&str>) -> Result<BotComm
         }
         _ => Err(CliError::usage(help_text(Some("schedules")))),
     }
+}
+
+fn parse_chats(args: &[String], default_bot: Option<&str>) -> Result<BotCommand, CliError> {
+    let mut bot: Option<String> = None;
+    let mut all = false;
+    let mut json = false;
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--all" {
+            all = true;
+        } else if let Some(val) = take_opt(args, &mut idx, "--bot")? {
+            bot = Some(val.to_owned());
+        } else if !arg.starts_with('-') && bot.is_none() {
+            bot = Some(arg.clone());
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}' for chats"
+            )));
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(BotCommand::ChatsList {
+        bot: require_bot(bot, default_bot, "chats")?,
+        all,
+        json,
+    })
 }
 
 fn parse_sessions(args: &[String], default_bot: Option<&str>) -> Result<BotCommand, CliError> {

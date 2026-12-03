@@ -85,6 +85,7 @@ Look Around, Schedules, Sessions & Messaging:
   up-next seen [--bot <bot>] [--json]
   schedules [<bot>] [ls | add --name <n> --cron <expr> --prompt <text> [--id <id>] [--timezone <tz>] [--disabled]
                      | enable <id> | disable <id> | rm <id>] [--json]
+  chats [<bot>] [--all] [--json]
   sessions [<bot>] [ls | reset [--session <id>] | stop <id> | retry-kickoff | take-over <id> | run-again <id>] [--json]
   offer [<bot> | --bot <bot>] --name <n> --purpose <p> [--json]
   reply [<bot>] (<text> | --text <text>) [--link <external-id>] [--file <path>...] [--react <emoji>] [--json]

@@ -699,7 +699,57 @@ pub fn strip_launch_preamble(text: &str) -> Option<&str> {
         .filter_map(|tail| body.find(tail).map(|at| at.saturating_add(tail.len())))
         .max();
     let rest = end.and_then(|at| body.get(at..)).unwrap_or_default();
+    let rest = strip_recent_chats_block(rest);
     Some(rest.strip_prefix("\n\n---\n\n").unwrap_or(rest).trim())
+}
+
+/// Header prefix injected before a bot's recent-chats quoted-data block.
+pub const RECENT_CHATS_HEADER_PREFIX: &str =
+    "[Krill: your other chats active in the last 48 h, newest first.";
+
+/// Strips a leading `[Krill: your other chats active in the last 48 h, ...]` fenced block from
+/// `text`, returning the remainder (or `text` unchanged if no complete block is present).
+#[must_use]
+pub fn strip_recent_chats_block(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with(RECENT_CHATS_HEADER_PREFIX) {
+        return text;
+    }
+    let Some(header_nl) = trimmed.find('\n') else {
+        return text;
+    };
+    let after_header = trimmed.get(header_nl.saturating_add(1)..).unwrap_or("");
+    let Some(open_nl) = after_header.find('\n') else {
+        return text;
+    };
+    let open_line = after_header
+        .get(..open_nl)
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    if open_line.len() < 3 || !open_line.bytes().all(|b| b == b'<') {
+        return text;
+    }
+    let fence_len = open_line.len();
+    let body_and_rest = after_header.get(open_nl.saturating_add(1)..).unwrap_or("");
+    let mut offset = 0usize;
+    for raw_line in body_and_rest.split('\n') {
+        let clean = raw_line.trim_end_matches('\r');
+        let next_offset = offset
+            .saturating_add(raw_line.len())
+            .saturating_add(usize::from(
+                body_and_rest
+                    .as_bytes()
+                    .get(offset.saturating_add(raw_line.len()))
+                    == Some(&b'\n'),
+            ));
+        if clean.len() == fence_len && clean.bytes().all(|b| b == b'>') {
+            return body_and_rest
+                .get(offset.saturating_add(raw_line.len())..)
+                .unwrap_or("");
+        }
+        offset = next_offset;
+    }
+    text
 }
 
 /// Returns `true` when `text` ends with [`BOT_QUIET_MARKER`] (`[[KRILL_QUIET]]`),

@@ -21,7 +21,7 @@ use krill_proto::bots::{
     BotMcpToolConfig, BotRpcRequest, BotRpcResponse, BotScheduleConfig, BotSlug,
     CreateBotItemParams, CreateBotParams, CreateBotV2Params, FieldPatch, GoogleServicesConfig,
     MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams, UpdateBotItemParams, UpdateBotParams,
-    validate_bot_slug,
+    bot_item_ask_advice, validate_bot_slug,
 };
 
 use super::format;
@@ -790,6 +790,24 @@ where
                 )));
             }
             update_bot_schedules(client, cfg.id, schedules, json)
+        }
+        BotCommand::ChatsList { bot, all, json } => {
+            let cfg = resolve_bot(client, &bot)?;
+            let exclude_session_id = if all {
+                None
+            } else {
+                get_env("MK_PANE_ID")
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    .map(SessionId)
+            };
+            let resp = client.call(BotRpcRequest::ListBotRecentChats {
+                bot_id: cfg.id.clone(),
+                exclude_session_id,
+            })?;
+            let BotRpcResponse::BotRecentChats(chats) = resp else {
+                return Err(CliError::fail("unexpected reply for ListBotRecentChats"));
+            };
+            format::format_recent_chats(&cfg.name, &chats, now_ms, json)
         }
         BotCommand::SessionsList { bot, json } => {
             let bot_id = match bot {
@@ -1985,6 +2003,13 @@ fn exec_items_update(
     } else {
         FieldPatch::Unchanged
     };
+    let advice = if !args.decisions.is_empty()
+        || (args.status == Some(BotItemStatus::NeedsYou) && args.comment.is_some())
+    {
+        bot_item_ask_advice(args.comment.as_deref(), &args.decisions)
+    } else {
+        None
+    };
     let (_, qualified) = qualify_item_id(client, args.bot.as_deref(), &args.item_id)?;
     let resp = client.call(BotRpcRequest::UpdateItem(Box::new(UpdateBotItemParams {
         item_id: qualified,
@@ -2001,7 +2026,7 @@ fn exec_items_update(
     let BotRpcResponse::Item(item) = resp else {
         return Err(CliError::fail("unexpected reply for UpdateItem"));
     };
-    format::format_item_detail(&item, args.json)
+    format::format_item_detail_with_advice(&item, advice.as_ref(), args.json)
 }
 
 fn exec_connector_configure(
