@@ -316,6 +316,15 @@ pub struct Settings {
     /// 채팅 한도 배너: 리셋 시각이 보이면 그 뒤에 이어서 진행하라는 프롬프트를 자동 전송(기본 켬, Orca #47221).
     #[serde(default = "default_true")]
     pub chat_auto_continue_after_rate_limit: bool,
+    /// 채팅 턴 하단에 수정 파일·증감 줄 수 요약 카드를 표시할지(기본 켬).
+    #[serde(default = "default_true")]
+    pub native_chat_turn_diff_summary: bool,
+    /// 완료된 최신 어시스턴트 응답 아래에 후속 프롬프트 제안 칩을 표시할지(기본 켬).
+    #[serde(default = "default_true")]
+    pub native_chat_prompt_suggestions: bool,
+    /// 채팅 마크다운의 차트·다이어그램·시각 코드 블록을 인라인 시각 카드로 렌더링할지(기본 켬).
+    #[serde(default = "default_true")]
+    pub native_chat_inline_visuals: bool,
     /// 재부팅이나 데몬 크래시로 터미널 워커가 끊어졌을 때 저장된 대화를 자동 재개할지(기본 끔, Orca #46643).
     #[serde(default)]
     pub resume_work_on_restart: bool,
@@ -550,6 +559,9 @@ impl Default for Settings {
             show_mobile_button: true,
             running_session_switch_policy: RunningSessionSwitchPolicy::Ask,
             chat_auto_continue_after_rate_limit: true,
+            native_chat_turn_diff_summary: true,
+            native_chat_prompt_suggestions: true,
+            native_chat_inline_visuals: true,
             resume_work_on_restart: false,
             bot_sidebar_sort: krill_ui::bot_types::BotSidebarSort::Manual,
             bot_sidebar_hide_paused: false,
@@ -2008,6 +2020,24 @@ pub fn copy_on_select(cx: &App) -> bool {
 pub fn chat_auto_continue_after_rate_limit(cx: &App) -> bool {
     cx.try_global::<Config>()
         .is_none_or(|c| c.settings.chat_auto_continue_after_rate_limit)
+}
+
+/// 채팅 턴 하단에 수정 파일·증감 줄 수 요약 카드를 표시할지. `init` 전이면 기본값 true.
+pub fn native_chat_turn_diff_summary(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_none_or(|c| c.settings.native_chat_turn_diff_summary)
+}
+
+/// 완료된 최신 어시스턴트 응답 아래에 후속 프롬프트 제안 칩을 표시할지. `init` 전이면 기본값 true.
+pub fn native_chat_prompt_suggestions(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_none_or(|c| c.settings.native_chat_prompt_suggestions)
+}
+
+/// 채팅 마크다운의 시각 코드 블록을 인라인 시각 카드로 렌더링할지. `init` 전이면 기본값 true.
+pub fn native_chat_inline_visuals(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_none_or(|c| c.settings.native_chat_inline_visuals)
 }
 
 /// 재부팅·데몬 크래시 뒤 중단된 터미널 워커 대화를 자동 재개할지. `init` 전이면 기본값 false.
