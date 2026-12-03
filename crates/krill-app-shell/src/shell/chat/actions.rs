@@ -723,6 +723,140 @@ impl Shell {
         self.chat.request_tasks.insert(key, task);
         cx.notify();
     }
+
+    /// Forks the conversation from a specific response/turn into a new chat tab via daemon IPC.
+    pub(super) fn fork_chat_from_turn(
+        &mut self,
+        pane: super::super::PaneId,
+        abs_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.layout.session(pane) else {
+            return;
+        };
+        let host = self.layout.host(pane).clone();
+        let key = (host.clone(), session);
+        let turn_index = self
+            .chat
+            .logs
+            .get(&key)
+            .and_then(|log| log.turn_index_for_abs_idx(abs_idx))
+            .unwrap_or(0);
+        let tab_idx = self
+            .layout
+            .tabs()
+            .iter()
+            .position(|t| t.root.contains(pane))
+            .unwrap_or_else(|| self.layout.active());
+        let target = self.target_for_host(&host);
+        let call = krill_app_core::agent_history::daemon_call_for(target);
+        #[cfg(test)]
+        let call = self.chat.poll_call.clone().unwrap_or(call);
+        let req = Request::ForkChatSession {
+            session,
+            turn_index,
+            message_id: None,
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { call(&req) })
+                .await;
+            this.update(cx, |this, cx| {
+                match reply {
+                    Ok(Reply::ChatSessionForked {
+                        session: forked_session,
+                        ..
+                    }) => {
+                        this.change(true, cx, |l| {
+                            l.new_tab_after(tab_idx);
+                            if let Some(new_pane) = l.focused() {
+                                l.set_host(new_pane, host.clone());
+                                l.set_session(new_pane, forked_session);
+                                l.set_chat_view(new_pane, true);
+                            }
+                        });
+                    }
+                    _ => {
+                        this.notice = Some(ctext::FORK_FAILED.get().to_owned());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.chat.request_tasks.insert(key, task);
+        cx.notify();
+    }
+
+    /// Rewinds the conversation back to `abs_idx`'s turn via daemon IPC and refreshes the chat.
+    pub(super) fn rewind_chat_to_turn(
+        &mut self,
+        pane: super::super::PaneId,
+        abs_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.layout.session(pane) else {
+            return;
+        };
+        let host = self.layout.host(pane).clone();
+        let key = (host.clone(), session);
+        let turn_index = self
+            .chat
+            .logs
+            .get(&key)
+            .and_then(|log| log.turn_index_for_abs_idx(abs_idx))
+            .unwrap_or(0);
+        let target = self.target_for_host(&host);
+        let call = krill_app_core::agent_history::daemon_call_for(target);
+        #[cfg(test)]
+        let call = self.chat.poll_call.clone().unwrap_or(call);
+        let req = Request::RewindChatSession {
+            session,
+            turn_index,
+            message_id: None,
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { call(&req) })
+                .await;
+            this.update(cx, |this, cx| {
+                match reply {
+                    Ok(Reply::ChatSessionRewound {
+                        session: target_session,
+                        retained_turns,
+                    }) => {
+                        if target_session != session {
+                            this.change(true, cx, |l| {
+                                l.rebind_session(&host, session, target_session);
+                            });
+                        }
+                        let target_key = (host.clone(), target_session);
+                        let log = this.chat.logs.entry(target_key).or_default();
+                        log.offset = 0;
+                        log.reset_transcript();
+                        log.replace_on_next_poll = true;
+                        this.notice = Some(
+                            ctext::REWIND_DONE
+                                .get()
+                                .replace("{n}", &retained_turns.to_string()),
+                        );
+                        if this.layout.pane_exists(pane) {
+                            this.poll_session_chat(pane, target_session, cx);
+                        }
+                    }
+                    _ => {
+                        this.notice = Some(ctext::REWIND_FAILED.get().to_owned());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.chat.request_tasks.insert(key, task);
+        cx.notify();
+    }
 }
 
 pub(super) fn checked_options(rows: &[Vec<Cell>], labels: &[String]) -> Option<BTreeSet<usize>> {

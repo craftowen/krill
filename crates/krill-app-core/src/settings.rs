@@ -336,10 +336,22 @@ pub struct Settings {
     /// 아바타 생성에 마지막으로 고른 로컬 에이전트(`codex`, `grok`, `agy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_generation_agent: Option<String>,
+    /// 채팅 입력창에 프롬프트 캐시 만료 카운트다운 표시(기본 false, Orca parity).
+    #[serde(default)]
+    pub prompt_cache_timer_enabled: bool,
+    /// 프롬프트 캐시 TTL(밀리초, 기본 `300_000` = 5분, Orca parity).
+    #[serde(default = "default_prompt_cache_ttl_ms")]
+    pub prompt_cache_ttl_ms: u64,
     /// 가져온 사용자 터미널 테마(Ghostty·Warp, OWE-956).
     /// TOML 테이블 배열(`[[terminal_custom_themes]]`)은 스칼라 키 뒤에 와야 하므로 구조체 맨 끝에 둔다.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_custom_themes: Vec<crate::ui::CustomTerminalTheme>,
+}
+
+pub const DEFAULT_PROMPT_CACHE_TTL_MS: u64 = 300_000;
+
+const fn default_prompt_cache_ttl_ms() -> u64 {
+    DEFAULT_PROMPT_CACHE_TTL_MS
 }
 
 pub const DEFAULT_TERMINAL_FONT_SIZE: u8 = 14;
@@ -538,6 +550,8 @@ impl Default for Settings {
             hide_bot_workspaces: true,
             bot_import_nudge_dismissed: false,
             avatar_generation_agent: None,
+            prompt_cache_timer_enabled: false,
+            prompt_cache_ttl_ms: DEFAULT_PROMPT_CACHE_TTL_MS,
             terminal_custom_themes: Vec::new(),
         }
     }
@@ -1990,6 +2004,20 @@ pub fn chat_auto_continue_after_rate_limit(cx: &App) -> bool {
 pub fn resume_work_on_restart(cx: &App) -> bool {
     cx.try_global::<Config>()
         .is_some_and(|c| c.settings.resume_work_on_restart)
+}
+
+/// 채팅 입력창에 프롬프트 캐시 카운트다운 배지를 표시할지. `init` 전이면 기본값 false.
+pub fn prompt_cache_timer_enabled(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_some_and(|c| c.settings.prompt_cache_timer_enabled)
+}
+
+/// 프롬프트 캐시 TTL(밀리초). `init` 전이면 기본값 `300_000`(5분).
+pub fn prompt_cache_ttl_ms(cx: &App) -> u64 {
+    cx.try_global::<Config>()
+        .map_or(DEFAULT_PROMPT_CACHE_TTL_MS, |c| {
+            c.settings.prompt_cache_ttl_ms
+        })
 }
 
 /// 사이드바 봇 섹션의 "봇 옵션". `init` 전이면 기본값.
@@ -9751,6 +9779,27 @@ impl SettingsView {
                 ),
             );
 
+        let prompt_cache_timer_row = crate::ui::group_row()
+            .child(self.search_focus.label(
+                p,
+                text::PROMPT_CACHE_TIMER_TITLE.get(),
+                Some(text::PROMPT_CACHE_TIMER_DESC.get()),
+            ))
+            .child(
+                layout::controls().child(
+                    layout::switch(
+                        p,
+                        "admin-prompt-cache-timer",
+                        s.prompt_cache_timer_enabled,
+                        false,
+                        |next, _, cx| {
+                            edit(cx, move |s| s.prompt_cache_timer_enabled = next);
+                        },
+                    )
+                    .aria_label(text::PROMPT_CACHE_TIMER_TITLE.get()),
+                ),
+            );
+
         // YOLO 토글은 `settings.toml` 저장과 함께 셸이 데몬에 적용할 권한 요청을 남긴다(Orca AgentPermissionsSetting 세그먼트).
         let yolo_seg = layout::segment(
             p,
@@ -9959,6 +10008,7 @@ impl SettingsView {
                     default_view_mode_row,
                     chat_auto_continue_row,
                     resume_work_on_restart_row,
+                    prompt_cache_timer_row,
                     hooks_row,
                     auto_setup_row,
                     quick_commands_row,

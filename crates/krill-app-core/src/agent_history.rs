@@ -308,7 +308,13 @@ fn exchange(features: u64, sock: &mut (impl Read + Write), req: &Request) -> io:
         Request::AgentHistory(Action::Search(_) | Action::ResumeVault(_))
     );
     let chat_poll = matches!(req, Request::AgentHistory(Action::ChatPoll { .. }));
-    let need = if vault {
+    let chat_fork_rewind = matches!(
+        req,
+        Request::ForkChatSession { .. } | Request::RewindChatSession { .. }
+    );
+    let need = if chat_fork_rewind {
+        FEAT_CONTROL
+    } else if vault {
         FEAT_CONTROL | FEAT_AGENT_HISTORY | FEAT_AI_VAULT
     } else if chat_poll {
         FEAT_CONTROL | FEAT_AGENT_HISTORY | FEAT_CHAT_POLL

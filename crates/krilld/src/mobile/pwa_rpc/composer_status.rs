@@ -27,7 +27,7 @@ fn status_cache() -> &'static StatusCache {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(super) fn invalidate_all() {
+pub(crate) fn invalidate_all() {
     crate::session::lock(status_cache()).clear();
 }
 

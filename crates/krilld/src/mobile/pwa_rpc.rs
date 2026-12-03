@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 mod command_catalog;
 pub(super) mod composer;
-mod composer_status;
+pub(crate) mod composer_status;
 mod drops;
 pub(super) mod feed;
 mod mention_files;
@@ -10527,6 +10527,7 @@ value = "{}"
                 reset: false,
                 bound: true,
                 items: many_items,
+                context_usage: None,
             },
             0,
         )
@@ -10556,6 +10557,7 @@ value = "{}"
                 reset: false,
                 bound: true,
                 items: vec![make_item("z".repeat(1_500_000))],
+                context_usage: None,
             },
             0,
         )

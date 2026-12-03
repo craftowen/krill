@@ -1674,6 +1674,16 @@ impl Registry {
                     Err(Failure::Denied)
                 }
             }
+            Request::ForkChatSession {
+                session,
+                turn_index,
+                message_id,
+            } => self.fork_chat_session(peer, session, turn_index, message_id.as_deref()),
+            Request::RewindChatSession {
+                session,
+                turn_index,
+                message_id,
+            } => self.rewind_chat_session(peer, session, turn_index, message_id.as_deref()),
         };
         r.unwrap_or_else(Reply::Failed)
     }
@@ -2094,6 +2104,326 @@ impl Registry {
             c.rows,
         )?;
         Ok(Reply::Created { session, pid })
+    }
+
+    /// Forks a chat session from a specific turn/message boundary into a new session.
+    /// Never destroys or modifies the original session's PTY.
+    fn fork_chat_session(
+        &self,
+        peer: &Peer,
+        old: SessionId,
+        turn_index: u32,
+        message_id: Option<&str>,
+    ) -> Result<Reply, Failure> {
+        if !peer.authorize("fork-chat", old, &self.audit) {
+            return Err(Failure::Denied);
+        }
+        let stored = self.agents.stored(old).map_err(|e| os(&e))?;
+        let state = self.state_dir();
+        let has_old = lock(&self.state).sessions.contains_key(&old);
+        let resolved = self.resolve_chat_transcript(old);
+        if !has_old && stored.is_none() && !resolved.bound {
+            return Err(Failure::NoSession);
+        }
+
+        let mut cwd = stored
+            .as_ref()
+            .filter(|s| !s.cwd.is_empty())
+            .map(|s| s.cwd.clone())
+            .or_else(|| {
+                use krill_proto::os::ffi::OsStrExt as _;
+                self.session_cwd(old)
+                    .map(|p| p.as_os_str().as_bytes().to_vec())
+            })
+            .unwrap_or_default();
+        sanitize_spawn_cwd(&mut cwd);
+
+        let is_claude_jsonl = resolved.agent.eq_ignore_ascii_case("claude")
+            && !resolved.transcript_path.is_empty()
+            && Path::new(&resolved.transcript_path).is_file();
+
+        let (forked_conversation_id, forked_claude_path) = if is_claude_jsonl {
+            let result = crate::agent_history::fork_rewind::fork_claude_jsonl(
+                Path::new(&resolved.transcript_path),
+                turn_index,
+                message_id,
+                None,
+            )
+            .map_err(|e| os(&e))?;
+            (result.forked_conversation_id, Some(result.forked_path))
+        } else {
+            let full = self.chat_poll(old, 0);
+            let agent_label = if !resolved.agent.is_empty() {
+                resolved.agent.as_str()
+            } else if let Some(s) = &stored {
+                s.profile.as_str()
+            } else {
+                "chat"
+            };
+            let result = crate::agent_history::fork_rewind::build_generic_fork_handoff(
+                agent_label,
+                &full.items,
+                turn_index,
+                message_id,
+                state.as_deref(),
+            )
+            .map_err(|e| os(&e))?;
+            (result.forked_conversation_id, None)
+        };
+
+        let Some(holder) = self.holder.as_ref() else {
+            return Err(Failure::NoHolder);
+        };
+        let agents = self.agents.agents().map_err(|_| Failure::UnknownAgent)?;
+        let status_agent = self.status.get(old).agent;
+        let profile_id = stored
+            .as_ref()
+            .map(|s| s.profile.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!resolved.agent.is_empty()).then_some(resolved.agent.as_str()))
+            .or_else(|| (!status_agent.is_empty()).then_some(status_agent.as_str()))
+            .unwrap_or("claude");
+        let (canonical, profile) = agents.resolve(profile_id).ok_or(Failure::UnknownAgent)?;
+        let permission = stored.as_ref().map_or(agents.permission, |s| s.permission);
+        let recorded_account = stored.as_ref().and_then(|s| s.account.as_ref());
+        let account = crate::agent::resume_target(
+            profile,
+            state.as_deref(),
+            None,
+            recorded_account,
+            Some(&forked_conversation_id),
+        )
+        .map_err(|e| os(&e))?;
+
+        let new_session = self
+            .reserve_session_id(Some(old))
+            .map_err(|error| os(&error))?;
+        crate::agent::pre_trust_workspace_with_state(
+            profile,
+            &cwd,
+            account.as_ref(),
+            state.as_deref(),
+            false,
+        );
+
+        let (launch, remembered_sid, account) = if forked_claude_path.is_some() {
+            crate::agent::resume_in(
+                profile,
+                permission,
+                new_session,
+                state.as_deref(),
+                Some(&forked_conversation_id),
+                account.as_ref(),
+            )
+            .map_err(|e| {
+                self.discard_settings(new_session);
+                os(&e)
+            })?
+        } else {
+            crate::agent::launch_selected_in(
+                profile,
+                permission,
+                new_session,
+                state.as_deref(),
+                account
+                    .as_ref()
+                    .filter(|a| !a.id.is_empty())
+                    .map(|a| a.id.as_str()),
+            )
+            .map_err(|e| {
+                self.discard_settings(new_session);
+                os(&e)
+            })?
+        };
+        let metadata = control::AgentLaunch {
+            profile: canonical.to_owned(),
+            permission,
+        };
+        let stored_sid = remembered_sid.or_else(|| {
+            forked_claude_path
+                .is_some()
+                .then(|| forked_conversation_id.clone())
+        });
+        self.agents
+            .remember_session(new_session, &metadata, stored_sid, cwd.clone(), account)
+            .map_err(|e| {
+                self.discard_settings(new_session);
+                os(&e)
+            })?;
+        if let Some(path) = &forked_claude_path {
+            self.agents
+                .bind_discovered_session(new_session, &forked_conversation_id, Some(path));
+        }
+        let (spawned, _) =
+            self.spawn_holder(holder, new_session, launch.argv, launch.env, cwd, 80, 24)?;
+        Ok(Reply::ChatSessionForked {
+            session: spawned,
+            forked_conversation_id,
+        })
+    }
+
+    /// Rewinds a chat session back to a chosen turn/message boundary.
+    /// Safely backs up and truncates Claude JSONL (or bot chat logs) and records rewind metadata,
+    /// cleanly resuming/relaunching the provider handle without unsafely destroying holder PTYs.
+    fn rewind_chat_session(
+        &self,
+        peer: &Peer,
+        old: SessionId,
+        turn_index: u32,
+        message_id: Option<&str>,
+    ) -> Result<Reply, Failure> {
+        if !peer.authorize("rewind-chat", old, &self.audit) {
+            return Err(Failure::Denied);
+        }
+        let stored = self.agents.stored(old).map_err(|e| os(&e))?;
+        let state = self.state_dir();
+        let has_old = lock(&self.state).sessions.contains_key(&old);
+        let resolved = self.resolve_chat_transcript(old);
+        if !has_old && stored.is_none() && !resolved.bound {
+            return Err(Failure::NoSession);
+        }
+
+        let sid_label = if resolved.session_id.is_empty() {
+            format!("session-{}", old.0)
+        } else {
+            resolved.session_id.clone()
+        };
+        let is_claude_jsonl = resolved.agent.eq_ignore_ascii_case("claude")
+            && !resolved.transcript_path.is_empty()
+            && Path::new(&resolved.transcript_path).is_file();
+        let is_bot_log = crate::bots::chat_log::is_bot_chat_log_session_id(&resolved.session_id)
+            && !resolved.transcript_path.is_empty()
+            && Path::new(&resolved.transcript_path).is_file();
+
+        let rewind = if is_claude_jsonl {
+            crate::agent_history::fork_rewind::rewind_claude_jsonl(
+                Path::new(&resolved.transcript_path),
+                state.as_deref(),
+                &sid_label,
+                turn_index,
+                message_id,
+            )
+            .map_err(|e| os(&e))?
+        } else if is_bot_log {
+            crate::agent_history::fork_rewind::rewind_bot_chat_log(
+                Path::new(&resolved.transcript_path),
+                state.as_deref(),
+                &sid_label,
+                turn_index,
+                message_id,
+            )
+            .map_err(|e| os(&e))?
+        } else {
+            let full = self.chat_poll(old, 0);
+            let agent_label = if !resolved.agent.is_empty() {
+                resolved.agent.as_str()
+            } else if let Some(s) = &stored {
+                s.profile.as_str()
+            } else {
+                "chat"
+            };
+            crate::agent_history::fork_rewind::rewind_generic_transcript(
+                agent_label,
+                &resolved.transcript_path,
+                &full.items,
+                state.as_deref(),
+                &sid_label,
+                turn_index,
+                message_id,
+            )
+            .map_err(|e| os(&e))?
+        };
+
+        // For Claude JSONL with a connected holder, cleanly spawn a fresh resumed handle at the
+        // rewound conversation state without force-destroying the existing holder PTY.
+        let mut target_session = old;
+        if is_claude_jsonl
+            && let Some(holder) = self.holder.as_ref()
+            && !resolved.session_id.is_empty()
+            && let Ok(agents) = self.agents.agents()
+            && let Some((canonical, profile)) = agents.resolve("claude")
+        {
+            let permission = stored.as_ref().map_or(agents.permission, |s| s.permission);
+            let mut cwd = stored
+                .as_ref()
+                .filter(|s| !s.cwd.is_empty())
+                .map(|s| s.cwd.clone())
+                .or_else(|| {
+                    use krill_proto::os::ffi::OsStrExt as _;
+                    self.session_cwd(old)
+                        .map(|p| p.as_os_str().as_bytes().to_vec())
+                })
+                .unwrap_or_default();
+            sanitize_spawn_cwd(&mut cwd);
+            let recorded_account = stored.as_ref().and_then(|s| s.account.as_ref());
+            if let Ok(account) = crate::agent::resume_target(
+                profile,
+                state.as_deref(),
+                None,
+                recorded_account,
+                Some(&resolved.session_id),
+            ) && let Ok(new_session) = self.reserve_session_id(Some(old))
+            {
+                crate::agent::pre_trust_workspace_with_state(
+                    profile,
+                    &cwd,
+                    account.as_ref(),
+                    state.as_deref(),
+                    false,
+                );
+                if let Ok((launch, remembered_sid, account)) = crate::agent::resume_in(
+                    profile,
+                    permission,
+                    new_session,
+                    state.as_deref(),
+                    Some(&resolved.session_id),
+                    account.as_ref(),
+                ) {
+                    let metadata = control::AgentLaunch {
+                        profile: canonical.to_owned(),
+                        permission,
+                    };
+                    if self
+                        .agents
+                        .remember_session(
+                            new_session,
+                            &metadata,
+                            remembered_sid.or_else(|| Some(resolved.session_id.clone())),
+                            cwd.clone(),
+                            account,
+                        )
+                        .is_ok()
+                    {
+                        self.agents.bind_discovered_session(
+                            new_session,
+                            &resolved.session_id,
+                            Some(Path::new(&resolved.transcript_path)),
+                        );
+                        if let Ok((spawned, _)) = self.spawn_holder(
+                            holder,
+                            new_session,
+                            launch.argv,
+                            launch.env,
+                            cwd,
+                            80,
+                            24,
+                        ) {
+                            target_session = spawned;
+                        }
+                    } else {
+                        self.discard_settings(new_session);
+                    }
+                } else {
+                    self.discard_settings(new_session);
+                }
+            }
+        }
+
+        crate::mobile::pwa_rpc::composer_status::invalidate_all();
+        Ok(Reply::ChatSessionRewound {
+            session: target_session,
+            retained_turns: rewind.retained_turns,
+        })
     }
 }
 
@@ -4436,6 +4766,7 @@ impl Registry {
                     reset: !resolve_only && offset > 0,
                     bound: false,
                     items: Vec::new(),
+                    context_usage: None,
                 };
             }
         }

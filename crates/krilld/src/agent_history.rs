@@ -12,6 +12,7 @@ use krill_proto::agent_history::{
 use serde_json::Value;
 
 pub(crate) mod chat;
+pub(crate) mod fork_rewind;
 pub(crate) mod opencode_sqlite;
 pub(crate) mod vault;
 
