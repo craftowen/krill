@@ -192,6 +192,12 @@ fn single_instance_and_stale_publish() {
         fs::metadata(dir.0.join("k.sock.lock")).unwrap().mode() & 0o777,
         0o600
     );
+    assert_eq!(
+        fs::read_to_string(dir.0.join("k.sock.lock"))
+            .unwrap()
+            .trim(),
+        std::process::id().to_string()
+    );
 }
 
 /// 클라이언트가 Hello를 보내자마자 닫아도 협상은 성공한다. macOS는 피어가 닫힌 소켓의 `setsockopt`를 EINVAL로

@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, Seek as _, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -227,7 +227,7 @@ fn probe_live_socket(path: &Path) -> io::Result<()> {
 
 /// `<path>.lock`을 0600으로 열어 flock을 잡는다. 이미 잡혀 있으면 `AddrInUse`.
 fn lock(path: &Path) -> io::Result<File> {
-    let lock = OpenOptions::new()
+    let mut lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -235,12 +235,24 @@ fn lock(path: &Path) -> io::Result<File> {
         .mode(0o600)
         .open(with_suffix(path, ".lock"))?;
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => {
+            record_lock_pid(&mut lock);
+            Ok(lock)
+        }
         Err(TryLockError::WouldBlock) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "another krilld holds the socket lock",
         )),
         Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// 락을 잡은 `krilld`의 PID를 `<path>.lock`에 기록한다(무응답 데몬 자동 회수용).
+/// 파일을 삭제하지 않고 덮어써 같은 flock inode를 유지한다.
+fn record_lock_pid(lock: &mut File) {
+    if lock.set_len(0).is_ok() && lock.seek(SeekFrom::Start(0)).is_ok() {
+        writeln!(lock, "{}", std::process::id()).ok();
+        lock.flush().ok();
     }
 }
 
