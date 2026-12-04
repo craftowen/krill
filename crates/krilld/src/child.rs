@@ -155,11 +155,22 @@ pub(crate) fn wait_readable(_pipes: &[Option<&dyn AsFd>], timeout: Duration) {
 
 pub(crate) fn kill_and_reap(child: &mut Child) {
     #[cfg(unix)]
-    if let Some(pid) = rustix::process::Pid::from_raw(child.id().cast_signed()) {
+    let pgid = rustix::process::Pid::from_raw(child.id().cast_signed());
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
         rustix::process::kill_process_group(pid, rustix::process::Signal::KILL).ok();
     }
     child.kill().ok();
     child.wait().ok();
+    // `kill_process_group(SIGKILL)` returns before the kernel finishes tearing down
+    // reparented grandchildren in the process group; wait briefly for the group to drain.
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while rustix::process::test_kill_process_group(pid).is_ok() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// 그룹 SIGTERM으로 lockfile 정리 유예를 준 뒤, 남은 그룹을 SIGKILL하고 회수한다. Windows는 바로 죽인다.

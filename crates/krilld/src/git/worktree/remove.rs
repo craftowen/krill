@@ -1192,14 +1192,25 @@ exec git "$@"
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let started = Instant::now();
-        let err = run_bounded_command(&mut cmd, Duration::from_millis(120)).unwrap_err();
+        let err = run_bounded_command(&mut cmd, Duration::from_millis(250)).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(2));
-        if let Ok(pid_text) = fs::read_to_string(&pid_file)
-            && let Ok(pid) = pid_text.trim().parse::<i32>()
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .expect("lingering descendant pid file should be written before timeout")
+            .trim()
+            .parse()
+            .expect("lingering descendant pid should parse");
+        // SIGKILL delivery and init/launchd reaping of a reparented grandchild are asynchronous;
+        // wait briefly for the OS process table entry to clear instead of a racy single poll.
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while crate::sys::process_name(pid.unsigned_abs()).is_ok() && Instant::now() < reap_deadline
         {
-            assert!(crate::sys::process_name(pid.unsigned_abs()).is_err());
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            crate::sys::process_name(pid.unsigned_abs()).is_err(),
+            "lingering descendant pid {pid} still alive after timeout kill"
+        );
         fs::remove_dir_all(dir).ok();
     }
 

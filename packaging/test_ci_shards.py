@@ -41,40 +41,39 @@ class ShardTests(unittest.TestCase):
 
     def test_commands_build_only_required_helpers_in_test_profile(self):
         for shard in SHARDS:
-            cmds = build_commands(shard, timings=(shard == "gui"))
+            cmds = build_commands(shard, timings=(shard == "gui"), platform="darwin")
             self.assertEqual(len(cmds), 2)
             build_cmd, nextest_cmd = cmds
             if shard == "gui":
                 self.assertEqual(
                     build_cmd,
-                    [
-                        "cargo",
-                        "nextest",
-                        "run",
-                        "--profile",
-                        "ci",
-                        "--locked",
-                        "--no-tests=pass",
-                        "--cargo-profile",
-                        "test",
-                        "--no-run",
-                        "--workspace",
-                        "--tests",
-                    ],
+                    ["cargo", "build", "--profile", "test", "--locked", "--workspace", "--bins"],
                 )
             else:
-                self.assertEqual(build_cmd[:5], ["cargo", "build", "--profile", "test", "--locked"])
+                self.assertEqual(
+                    build_cmd[:6], ["cargo", "build", "--profile", "test", "--locked", "--bins"]
+                )
                 self.assertNotIn("krill-app", build_cmd)
+                self.assertNotIn("--workspace", build_cmd)
                 for helper in HELPER_BINS[shard]:
                     self.assertIn(helper, build_cmd)
             self.assertIn("--cargo-profile", nextest_cmd)
             self.assertEqual(nextest_cmd[nextest_cmd.index("--cargo-profile") + 1], "test")
+            for target_flag in ("--lib", "--tests", "--bins"):
+                self.assertIn(target_flag, nextest_cmd)
             if shard == "gui":
                 self.assertIn("--timings", nextest_cmd)
+                self.assertNotIn("krilld", nextest_cmd)
             else:
                 self.assertNotIn("--timings", nextest_cmd)
             for pkg in SHARDS[shard]:
                 self.assertIn(pkg, nextest_cmd)
+
+        # Windows gui shard skips non-GUI helper prebuild because helper-spawning tests are unix-only/ignored.
+        win_gui_cmds = build_commands("gui", timings=False, platform="win32")
+        self.assertEqual(len(win_gui_cmds), 1)
+        self.assertEqual(win_gui_cmds[0][:3], ["cargo", "nextest", "run"])
+        self.assertNotIn("krilld", win_gui_cmds[0])
 
 
 if __name__ == "__main__":

@@ -92,6 +92,27 @@ def verify_stage(directory):
     return record
 
 
+def runner_image_key(platform_name=None, env=None):
+    """Return a stable OS/toolchain image key without weekly GitHub ImageVersion churn.
+
+    macOS already hashes `xcrun --show-sdk-version` in `sdk=...` and `Swatinem/rust-cache`
+    hashes `rustc -vV`, OS/arch, and `Cargo.lock`. Including the weekly `ImageVersion`
+    (e.g. `20261123.321.1` -> `20261129.326.1`) caused full cold rebuilds (+20m) across
+    PRs and release branches whenever GitHub rolled a minor runner image patch.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    environ = os.environ if env is None else env
+    if plat == "darwin":
+        return environ.get("ImageOS") or "macos"
+    image_os = environ.get("ImageOS") or plat
+    vc_tools = (environ.get("VCToolsVersion") or "").strip()
+    if vc_tools:
+        parts = vc_tools.split(".")
+        major_minor = ".".join(parts[:2]) if len(parts) >= 2 else vc_tools
+        return f"{image_os}-vc{major_minor}"
+    return image_os
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("stage", "verify"))
@@ -109,11 +130,12 @@ def main():
         record = stage(Path.cwd(), cargo_home, args.vendor_root, args.directory, args.case)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as output:
             output.write(f"vendor-hash={record['vendor_hash']}\nvendor-directory={record['vendor_directory']}\n")
+            image = runner_image_key()
             if sys.platform == "darwin":
                 sdk = subprocess.check_output(["xcrun", "--show-sdk-version"], text=True, timeout=30).strip()
-                output.write(f"sdk={sdk}\nimage={os.environ.get('ImageOS', 'macos')}-{os.environ.get('ImageVersion', 'local')}\n")
+                output.write(f"sdk={sdk}\nimage={image}\n")
             else:
-                output.write(f"sdk=none\nimage={os.environ.get('ImageOS', sys.platform)}-{os.environ.get('ImageVersion', 'local')}\n")
+                output.write(f"sdk=none\nimage={image}\n")
     else:
         verify_stage(args.directory)
 

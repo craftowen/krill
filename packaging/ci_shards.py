@@ -39,18 +39,23 @@ SHARDS = {
 
 # Sibling binaries looked up in target/debug/ by integration tests outside the
 # binary's own package.
-# - `gui` uses a single `--workspace --tests --no-run` pre-build so all 5 binaries
-#   (krill, krilld, krill-holder, krill-link, krill-app) compile under the exact
-#   same unified feature graph as `nextest` without compiling `krilld` unit tests
-#   or double-compiling 150+ shared crates.
+# - Unix `gui` builds `--workspace --bins` so helper binaries (`krilld`, `krill`,
+#   `krill-holder`, `krill-link`) and `krill-app` share one unified Cargo feature
+#   graph with `nextest -p krill-app ...` (avoiding compiling shared deps twice)
+#   without compiling `krilld`'s opt-level=2 unit/integration tests or `core` tests.
+# - Windows `gui` skips helper-bin prebuild because all helper-spawning integration
+#   tests are `#[cfg(unix)]` or `#[ignore]` (`crash_e2e` uses `CARGO_BIN_EXE_krill-app`,
+#   which `nextest --bins -p krill-app` builds directly).
 # - `daemon` and `core` never compile GPUI; they build only their needed non-GUI
 #   helper binaries in `--profile test`.
 HELPER_BINS = {
-    "gui": (),
+    "gui": ("krilld", "krill", "krill-holder", "krill-link"),
     "daemon": ("krill-holder", "krill"),
     "core": ("krilld", "krill", "krill-holder", "krill-link"),
 }
-WORKSPACE_TESTS_PREBUILD_SHARDS = frozenset({"gui"})
+
+UNIFIED_WORKSPACE_BIN_SHARDS = frozenset({"gui"})
+SKIP_WINDOWS_HELPER_PREBUILD_SHARDS = frozenset({"gui"})
 
 NAME_RE = re.compile(r'(?ms)^\[package\]\n(?:[^\[]*\n)*?^name\s*=\s*"([^"]+)"')
 
@@ -99,32 +104,25 @@ def verify(root=ROOT, shards=SHARDS, helper_bins=HELPER_BINS):
     return workspace
 
 
-def build_commands(shard, timings=False):
+def build_commands(shard, timings=False, platform=None):
     """Return the helper-binary build and nextest commands for `shard`."""
     if shard not in SHARDS:
         raise ValueError(f"unknown CI shard: {shard!r}")
+    target_platform = sys.platform if platform is None else platform
     commands = []
-    if shard in WORKSPACE_TESTS_PREBUILD_SHARDS:
-        commands.append([
-            "cargo",
-            "nextest",
-            "run",
-            "--profile",
-            "ci",
-            "--locked",
-            "--no-tests=pass",
-            "--cargo-profile",
-            "test",
-            "--no-run",
-            "--workspace",
-            "--tests",
-        ])
     helpers = HELPER_BINS.get(shard, ())
-    if helpers:
-        build = ["cargo", "build", "--profile", "test", "--locked", "--bins"]
-        for pkg in helpers:
-            build.extend(("-p", pkg))
-        commands.append(build)
+    if helpers and not (
+        target_platform == "win32" and shard in SKIP_WINDOWS_HELPER_PREBUILD_SHARDS
+    ):
+        if shard in UNIFIED_WORKSPACE_BIN_SHARDS:
+            commands.append(
+                ["cargo", "build", "--profile", "test", "--locked", "--workspace", "--bins"]
+            )
+        else:
+            build = ["cargo", "build", "--profile", "test", "--locked", "--bins"]
+            for pkg in helpers:
+                build.extend(("-p", pkg))
+            commands.append(build)
     nextest = [
         "cargo",
         "nextest",
@@ -135,6 +133,9 @@ def build_commands(shard, timings=False):
         "--no-tests=pass",
         "--cargo-profile",
         "test",
+        "--lib",
+        "--tests",
+        "--bins",
     ]
     if timings:
         nextest.append("--timings")

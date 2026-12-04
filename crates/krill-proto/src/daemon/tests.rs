@@ -1491,3 +1491,64 @@ fn recover_wedged_lock_terminates_via_term_and_kill_fallback_but_refuses_unverif
 
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn recover_wedged_lock_succeeds_when_successor_immediately_reacquires_lock() {
+    let d = dir("recover-wedged-respawn");
+    std::fs::create_dir_all(&d).unwrap();
+    let sock = d.join("krilld.sock");
+    let lock = d.join("krilld.sock.lock");
+
+    let mut stuck = spawn_flock_holder(&lock, true);
+    let stuck_pid = stuck.id();
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !socket_lock_held(&sock) {
+        assert!(Instant::now() < wait_deadline, "stuck holder did not lock");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Live krill-holder reaps the killed krilld and immediately respawns a successor that
+    // re-acquires <socket>.lock before the caller's next poll tick.
+    let lock_for_supervisor = lock.clone();
+    let supervisor = thread::spawn(move || {
+        stuck.wait().ok();
+        let successor = spawn_flock_holder(&lock_for_supervisor, false);
+        let successor_pid = successor.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&lock_for_supervisor)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                == Some(successor_pid)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        successor
+    });
+
+    let recovered = recover_wedged_lock_with(
+        &sock,
+        &lock,
+        std::process::id(),
+        |pid| pid == stuck_pid,
+        |_, _| Vec::new(),
+        Duration::from_millis(100),
+        Duration::from_secs(2),
+    );
+    assert!(
+        recovered,
+        "recovery must succeed once the wedged PID exits even if a successor re-locks immediately"
+    );
+
+    let mut successor = supervisor.join().unwrap();
+    assert!(
+        successor.try_wait().unwrap().is_none(),
+        "recovery must not terminate the newly spawned successor"
+    );
+    successor.kill().ok();
+    successor.wait().ok();
+    std::fs::remove_dir_all(&d).ok();
+}

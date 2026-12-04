@@ -13,15 +13,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from macos import ed25519_manifest as ed
+from macos import identity_paths
+import verify_mobile_js as mobile_verify
 
 ROOT = Path(__file__).resolve().parents[1]
 VOLUME = Path("/Volumes/krill-build")
 TARGETS = VOLUME / "targets"
 BINARIES = ("krill-app", "krill", "krill-holder", "krilld", "krill-link")
-SCOPE = ("scripts/check.sh", "windows-clippy", "release-gui-kill9-replay", "release-gui-update-krilld-crash",
-         "release-daemon-memory-60mib", "release-holder-survival", "mobile-real-browser")
+SCOPE = ("scripts/check.sh", "windows-clippy", "release-cold-boot-smoke", "release-gui-kill9-replay",
+         "release-gui-update-krilld-crash", "release-daemon-memory-60mib", "release-holder-survival",
+         "mobile-real-browser")
 SCHEMA = 1
 
 
@@ -260,6 +264,10 @@ def validate(head, directory, key_file, target_dir=None):
             raise
         windows_future.result()
     before = {name: sha256(target / "release" / name) for name in BINARIES}
+    # P0 cold-boot smoke on the exact release binaries (post-reboot active worker + stale socket).
+    run([sys.executable, ROOT / "scripts/cold-boot-smoke.py", "--bin-dir", target / "release"], timeout=120)
+    if before != {name: sha256(target / "release" / name) for name in BINARIES}:
+        raise ValueError("release binaries changed while validation was running")
     gates = ([pane, "release_survival::release_app_kill9_survives_and_replays_hash_three_times", "--exact", "--ignored", "--nocapture", "--test-threads=1"],
              [fault, "release_gui_survival_e2e_2_and_3_three_rounds", "--exact", "--ignored", "--nocapture", "--test-threads=1"],
              # AGENTS rule 2 daemon budget (10 terminals, phys_footprint <= 60MiB) on the shipped profile, no GUI needed.
@@ -295,9 +303,116 @@ def validate(head, directory, key_file, target_dir=None):
     return receipt
 
 
+def preflight(
+    key_file=None,
+    origin=None,
+    volume=VOLUME,
+    root=ROOT,
+    skip_mobile=False,
+    gh_auth_fn=None,
+    verify_origin_fn=None,
+):
+    """Run all 4 release prerequisites in one fast (<10s) non-destructive check.
+
+    Checks signing key, external build volume, GitHub CLI auth, and live Cloudflare Pages
+    mobile PWA origin, reporting every missing prerequisite with an exact remediation command.
+    """
+    started = time.monotonic()
+    resolved_key = Path(
+        key_file
+        or os.environ.get("KRILL_UPDATE_KEY_FILE")
+        or (str(identity_paths.keychain_path(Path.home())) + ".ed25519.key")
+    )
+    resolved_origin = origin or os.environ.get("KRILL_MOBILE_ORIGIN") or "https://krill-mobile.pages.dev"
+    results = []
+
+    # 1. Ed25519 release update signing key
+    try:
+        if not resolved_key.is_file():
+            raise ValueError(f"missing signing key: {resolved_key}")
+        seed = ed.load_or_create_seed(resolved_key, create_if_missing=False)
+        pub = ed.public_key_from_seed(seed).hex()
+        results.append(("signing-key", True, f"{resolved_key} (pubkey {pub[:12]}...)", None))
+    except Exception as error:
+        results.append((
+            "signing-key",
+            False,
+            str(error),
+            f"Restore {resolved_key} or export KRILL_UPDATE_KEY_FILE=/path/to/krill-codesign.keychain-db.ed25519.key",
+        ))
+
+    # 2. External build volume (/Volumes/krill-build)
+    try:
+        target = target_directory(volume=Path(volume))
+        targets_root = Path(volume) / "targets"
+        targets_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=targets_root) as probe:
+            probe.write(b"ok")
+        results.append(("build-volume", True, f"{volume} writable (publish target {target})", None))
+    except Exception as error:
+        results.append((
+            "build-volume",
+            False,
+            str(error),
+            f"Mount the external SSD at {volume}: diskutil list && diskutil mount krill-build",
+        ))
+
+    # 3. GitHub CLI authentication
+    try:
+        if gh_auth_fn is not None:
+            gh_auth_fn()
+        else:
+            if not shutil.which("gh"):
+                raise ValueError("gh CLI is not installed")
+            auth = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=8)
+            if auth.returncode != 0:
+                detail = (auth.stderr or auth.stdout).strip().splitlines()
+                raise ValueError(detail[0] if detail else "gh auth status failed")
+        results.append(("gh-auth", True, "gh CLI authenticated", None))
+    except Exception as error:
+        results.append(("gh-auth", False, str(error), "gh auth login"))
+
+    # 4. Cloudflare Pages mobile PWA deployed state & live origin verification
+    if skip_mobile:
+        results.append(("mobile-origin", True, "skipped (--skip-mobile)", None))
+    else:
+        try:
+            expected_hash = mobile_hash(Path(root))
+            checker = verify_origin_fn or (
+                lambda orig, digest: mobile_verify.verify_origin(orig, digest, browser="off")
+            )
+            checked = checker(resolved_origin, expected_hash)
+            count = len(checked.get("checked_js", [])) if isinstance(checked, dict) else 0
+            results.append((
+                "mobile-origin",
+                True,
+                f"{resolved_origin} hash={expected_hash} ({count} JS assets + ESM redirect + SW cache OK)",
+                None,
+            ))
+        except Exception as error:
+            cloud_dir = os.environ.get("KRILL_MOBILE_CLOUD_DIR", "cloud/mobile")
+            results.append((
+                "mobile-origin",
+                False,
+                str(error),
+                f"python3 packaging/verify_mobile_js.py cloud {cloud_dir} && {cloud_dir}/deploy.sh --repo \"$PWD\"",
+            ))
+
+    elapsed = round(time.monotonic() - started, 2)
+    failed = [item for item in results if not item[1]]
+    return {
+        "ok": not failed,
+        "elapsed_s": elapsed,
+        "checks": [
+            {"name": name, "ok": ok, "detail": detail, "fix": fix}
+            for name, ok, detail, fix in results
+        ],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("target-dir", "validate", "verify", "mobile-hash"))
+    parser.add_argument("action", choices=("target-dir", "validate", "verify", "mobile-hash", "preflight"))
     parser.add_argument("--head")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--receipt", type=Path)
@@ -305,11 +420,29 @@ def main():
     parser.add_argument("--base")
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--target-dir", type=Path)
+    parser.add_argument("--origin")
+    parser.add_argument("--volume", type=Path, default=VOLUME)
+    parser.add_argument("--skip-mobile", action="store_true")
     args = parser.parse_args()
     if args.action == "target-dir":
         print(target_directory(args.base))
     elif args.action == "mobile-hash":
         print(mobile_hash())
+    elif args.action == "preflight":
+        summary = preflight(
+            key_file=args.key_file,
+            origin=args.origin,
+            volume=args.volume,
+            skip_mobile=args.skip_mobile,
+        )
+        for item in summary["checks"]:
+            status = "OK  " if item["ok"] else "FAIL"
+            print(f"[{status}] {item['name']}: {item['detail']}")
+            if item["fix"]:
+                print(f"       fix: {item['fix']}", file=sys.stderr)
+        print(f"release preflight: {'PASS' if summary['ok'] else 'FAIL'} ({summary['elapsed_s']}s)")
+        if not summary["ok"]:
+            raise SystemExit(1)
     elif args.action == "verify":
         if args.bundle:
             verify_bundle(args.receipt, args.head, args.key_file, args.bundle)

@@ -55,6 +55,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("name: nextest (macos-15, ${{ matrix.shard }})", macos)
         self.assertIn("shard: [gui, daemon, core]", macos)
         self.assertIn("python3 packaging/ci_shards.py run ${{ matrix.shard }} --timings", macos)
+        self.assertIn("python3 scripts/cold-boot-smoke.py --bin-dir target/debug", macos)
         self.assertIn("python3 packaging/ci_evidence.py flaky", macos)
         self.assertIn("matrix.shard == 'gui'", macos)
         self.assertIn("python3 packaging/ci_cache_prune.py", macos)

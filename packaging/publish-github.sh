@@ -201,7 +201,14 @@ command -v gh >/dev/null 2>&1 && HAVE_GH=1
 if CARGO_TARGET_DIR=$(python3 packaging/release_check.py target-dir --base "${CARGO_TARGET_DIR:-}"); then
   export CARGO_TARGET_DIR
 else
-  hard_fail "external build target validation failed; internal target fallback is forbidden"
+  hard_fail "external build target validation failed; mount /Volumes/krill-build (diskutil list && diskutil mount krill-build) — internal target fallback is forbidden"
+fi
+if [[ "$DRY_RUN" -eq 0 && -z "$BUMP" ]]; then
+  if [[ ! -f "$UPDATE_KEY_FILE" ]]; then
+    hard_fail "update signing key missing: ${UPDATE_KEY_FILE} (restore key or set KRILL_UPDATE_KEY_FILE=/path/to/key)"
+  elif [[ -f packaging/macos/ed25519_manifest.py ]] && ! python3 packaging/macos/ed25519_manifest.py keygen --key-file "$UPDATE_KEY_FILE" >/dev/null 2>&1; then
+    hard_fail "update signing key is invalid: ${UPDATE_KEY_FILE}"
+  fi
 fi
 if [[ -n "$VERIFIED_RELEASE" ]]; then
   if ! BIN_DIR=$(python3 packaging/release_check.py verify --receipt "$VERIFIED_RELEASE" --head "$HEAD_SHA" --key-file "$UPDATE_KEY_FILE"); then

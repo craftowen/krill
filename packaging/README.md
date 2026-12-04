@@ -45,7 +45,8 @@ python3 "$HOME/Library/Application Support/dev.krill.nightly/nightly.py" run
 ## 수동 게시
 
 ```sh
-bash packaging/publish-github.sh --preflight      # 가드만 확인(빌드·업로드 없음, 실패 시 1)
+python3 packaging/release_check.py preflight        # 10초 선점검: 서명키·/Volumes/krill-build·gh 인증·Cloudflare Pages(krill-mobile) 일괄 확인 + 해결 명령 출력
+bash packaging/publish-github.sh --preflight        # 위 선점검 + origin/main·CI 증거·태그·공개 표면 게시 가드 확인(빌드·업로드 없음, 실패 시 1)
 bash packaging/publish-github.sh --bump patch     # 가드 통과 후 버전·Cargo.lock·THIRD_PARTY_NOTICES.md를 한 커밋으로 만들고 멈춤
 #   → 메인테이너 또는 사용자 지시를 받은 에이전트가 그 커밋을 main에 올리고 CI 통과를 기다린다
 bash packaging/publish-github.sh --dry-run        # 조립만(가드 실패는 경고). --bin-dir은 여기서만 허용
@@ -85,6 +86,41 @@ Claude Code에서는 원격 명령의 첫 줄에 `# KRILL_ALLOW_REMOTE: <사용�
 - `KRILL_PUBLISH_FORCE=<사유>`는 사람 전용이다. 대화형 터미널에서 태그를 직접 입력해 확인해야 하고 사유를 출력한다.
 - 회귀 테스트: `python3 packaging/test_publish.py`(임시 git 저장소·로컬 bare origin·가짜 `gh`, 네트워크·빌드 없음).
 - 승인·push 훅 회귀 테스트: `python3 scripts/test_hooks.py`(로컬 bare origin에 실제 push, Claude 훅 호출, 네트워크·빌드 없음).
+
+## 모바일 PWA 배포 및 `macmini` `cloud/mobile` 점검·패치 절차
+
+`https://krill-mobile.pages.dev` 정적 사이트를 빌드·배포하는 `cloud/mobile` 저장소(예: `macmini` 로컬 체크아웃)는 이 공개 저장소 밖에 있다. v0.4.15에서 `cloud/mobile/build.mjs`가 `ui-release-manifest.js`의 상수를 `launcher.js`에 인라인하면서 기존 `import { LATEST_UI, KNOWN_HOST_UI } from './ui-release-manifest.js'` 줄을 제거하지 않아, 브라우저에서 `SyntaxError: Identifier 'LATEST_UI' has already been declared`가 발생하고 루트(`/`)가 빈 화면으로 멈추는 장애가 발생했다.
+
+배포 전·후와 `macmini` 로컬 점검·패치 시 반드시 아래 표준 절차를 따른다.
+
+1. **저장소 내 모바일 자산 무결성 확인** (공개 저장소 루트):
+   ```sh
+   HASH="$(python3 packaging/release_check.py mobile-hash)"
+   python3 packaging/verify_mobile_js.py repo
+   ```
+2. **`macmini` 로컬 `cloud/mobile/build.mjs`·`sw.js` 안전 점검 및 백업**:
+   ```sh
+   # 자동 정적·캐시 정책 점검(중복 import 인라이닝·SW 캐시 무효화 누락 즉시 차단)
+   python3 /path/to/krill/packaging/verify_mobile_js.py cloud /path/to/cloud/mobile
+   # 추가 읽기 전용 확인
+   cd /path/to/cloud/mobile
+   git status --short
+   rg -n "ui-release-manifest|LATEST_UI|KNOWN_HOST_UI|CURRENT" build.mjs src/launcher.js
+   rg -n "CACHE|SHELL|skipWaiting|clients\\.claim" sw.js
+   ```
+   - `build.mjs`를 수정해야 하면 먼저 `git status`로 깨끗한 기준 상태를 확인하고(비Git 경로면 `cp -p build.mjs build.mjs.bak.<YYYYMMDD>`·`cp -p sw.js sw.js.bak.<YYYYMMDD>`로 백업), `ui-release-manifest.js` 상수를 인라인할 때 대응하는 `import ... from './ui-release-manifest.js'` 및 `import ... from './ui-release.js'` 선언이 중복 남지 않도록 제거한다.
+   - `sw.js`를 수정할 때는 구 런처(`/launcher.js`)가 캐시에 고착되지 않도록 캐시 버전 키를 갱신하고, 루트 `/`·`/launcher.js`는 network-first(또는 no-store) 정책을 유지한다.
+3. **배포 전 `dist/` 실동작 게이트 (필수 — 통과 전 `wrangler pages deploy` 금지)**:
+   ```sh
+   node build.mjs
+   python3 /path/to/krill/packaging/verify_mobile_js.py dist ./dist --expected-hash "$HASH" --browser auto
+   ```
+   - `verify_mobile_js.py dist`는 모든 ESM/classic JS의 V8 구문 검사뿐 아니라, Node ESM+DOM 런타임 실행(콘솔 에러 0건·`/` → `/m/<HASH>/` 리다이렉트)과 가용 시 헤드리스 Chromium 실렌더·리다이렉트까지 검증한다.
+4. **배포 후 라이브 origin 게이트 (필수 — `publish-github.sh`도 동일 명령을 자동 실행)**:
+   ```sh
+   python3 packaging/verify_mobile_js.py origin --origin https://krill-mobile.pages.dev --hash "$HASH" --browser auto
+   ```
+   - 헤드리스 Chromium 검증을 강제하려면 `--browser require`를 지정한다.
 
 # 로컬 릴리스와 개인 Homebrew tap (MK-072)
 

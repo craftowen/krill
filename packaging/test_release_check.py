@@ -169,6 +169,15 @@ class ValidationTests(unittest.TestCase):
                 with patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}, clear=True):
                     receipt_explicit = rc.validate(HEAD, root / "stage2b", key, target_dir=target)
                 self.assertEqual(rc.verify(receipt_explicit, HEAD, key, allowed_root=root), root / "stage2b/bin")
+                # P0 cold-boot smoke runs directly against the frozen release binaries.
+                self.assertIn("release-cold-boot-smoke", rc.SCOPE)
+                self.assertTrue(any(
+                    len(call) >= 4
+                    and call[1].endswith("scripts/cold-boot-smoke.py")
+                    and call[2] == "--bin-dir"
+                    and call[3] == str(target / "release")
+                    for call in calls
+                ))
                 # B-08: GUI update (vN->vN+1) and krilld kill -9 survival run on the release binaries.
                 self.assertTrue(any(call[0].endswith("fault_ci") and "release_gui_survival_e2e_2_and_3_three_rounds" in call
                                     and "--ignored" in call for call in calls))
@@ -234,6 +243,52 @@ class MobileBrowserGateTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 rc.mobile_browser_gate(release)
         self.assertNotIn("KRILLD_BIN", os.environ)
+
+
+class PreflightTests(unittest.TestCase):
+    def test_preflight_checks_all_four_prerequisites_and_reports_fix_commands(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            key = root / "krill-codesign.keychain-db.ed25519.key"
+            key.write_text(os.urandom(32).hex(), encoding="utf-8")
+            (root / "targets").mkdir()
+
+            with patch.object(rc.os.path, "ismount", return_value=True), \
+                    patch.object(rc, "mobile_hash", return_value="0123456789abcdef"):
+                ok_summary = rc.preflight(
+                    key_file=key,
+                    origin="https://krill-mobile.pages.dev",
+                    volume=root,
+                    gh_auth_fn=lambda: None,
+                    verify_origin_fn=lambda orig, digest: {"checked_js": ["/launcher.js", "/sw.js"]},
+                )
+            self.assertTrue(ok_summary["ok"], ok_summary)
+            self.assertEqual(
+                [c["name"] for c in ok_summary["checks"]],
+                ["signing-key", "build-volume", "gh-auth", "mobile-origin"],
+            )
+            self.assertTrue(all(c["ok"] and c["fix"] is None for c in ok_summary["checks"]))
+
+            # When all 4 fail simultaneously, preflight reports every failure and remediation command in one shot.
+            with patch.object(rc.os.path, "ismount", return_value=False), \
+                    patch.object(rc, "mobile_hash", return_value="0123456789abcdef"):
+                fail_summary = rc.preflight(
+                    key_file=root / "missing.ed25519.key",
+                    origin="https://krill-mobile.pages.dev",
+                    volume=root,
+                    gh_auth_fn=lambda: (_ for _ in ()).throw(ValueError("not logged in")),
+                    verify_origin_fn=lambda orig, digest: (_ for _ in ()).throw(ValueError("origin 404")),
+                )
+            self.assertFalse(fail_summary["ok"])
+            by_name = {c["name"]: c for c in fail_summary["checks"]}
+            self.assertFalse(by_name["signing-key"]["ok"])
+            self.assertIn("KRILL_UPDATE_KEY_FILE", by_name["signing-key"]["fix"])
+            self.assertFalse(by_name["build-volume"]["ok"])
+            self.assertIn("diskutil mount", by_name["build-volume"]["fix"])
+            self.assertFalse(by_name["gh-auth"]["ok"])
+            self.assertIn("gh auth login", by_name["gh-auth"]["fix"])
+            self.assertFalse(by_name["mobile-origin"]["ok"])
+            self.assertIn("deploy.sh", by_name["mobile-origin"]["fix"])
 
 
 if __name__ == "__main__":
