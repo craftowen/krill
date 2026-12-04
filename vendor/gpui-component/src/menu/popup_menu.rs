@@ -370,6 +370,10 @@ pub struct PopupMenu {
     /// reaches it, while the scroll offset is still baked into its anchor.
     priority: usize,
 
+    /// Optional predicate that keeps this submenu open against sibling hover in
+    /// its parent menu while active (e.g. a search input inside the submenu).
+    hover_lock_predicate: Option<Rc<dyn Fn(&Window, &App) -> bool>>,
+
     _subscriptions: Vec<Subscription>,
 }
 
@@ -395,6 +399,7 @@ impl PopupMenu {
             size: Size::default(),
             submenu_anchor: (Anchor::TopLeft, Pixels::ZERO),
             priority: gpui_base::POPUP_PRIORITY,
+            hover_lock_predicate: None,
             _subscriptions: vec![],
         }
     }
@@ -819,6 +824,40 @@ impl PopupMenu {
     /// Return whether a child submenu is currently active.
     pub fn has_active_submenu(&self) -> bool {
         self.active_submenu().is_some()
+    }
+
+    /// Return whether `submenu` is currently the active child submenu of this menu.
+    pub fn is_submenu_active(&self, submenu: &Entity<PopupMenu>) -> bool {
+        self.active_submenu()
+            .is_some_and(|active| active == *submenu)
+    }
+
+    /// Keep this submenu open against sibling hover in its parent menu while
+    /// `predicate` returns true. Explicit left clicks on sibling items still
+    /// switch or close the submenu.
+    pub fn hover_lock(mut self, predicate: impl Fn(&Window, &App) -> bool + 'static) -> Self {
+        self.hover_lock_predicate = Some(Rc::new(predicate));
+        self
+    }
+
+    /// Programmatically dismiss this menu and its parent chain.
+    pub fn dismiss_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(&Cancel, window, cx);
+    }
+
+    fn active_submenu_has_hover_lock(&self, cx: &App) -> bool {
+        self.active_submenu()
+            .is_some_and(|submenu| submenu.read(cx).hover_lock_predicate.is_some())
+    }
+
+    fn active_submenu_locks_hover(&self, window: &Window, cx: &App) -> bool {
+        self.active_submenu().is_some_and(|submenu| {
+            submenu
+                .read(cx)
+                .hover_lock_predicate
+                .as_ref()
+                .is_some_and(|predicate| predicate(window, cx))
+        })
     }
 
     fn add_menu_item(
@@ -1290,6 +1329,7 @@ impl PopupMenu {
         const INNER_PADDING: Pixels = px(8.);
 
         let is_submenu = matches!(item, PopupMenuItem::Submenu { .. });
+        let is_clickable = item.is_clickable();
 
         let (item_height, radius) = match self.size {
             Size::Small => (px(20.), options.radius.half()),
@@ -1304,16 +1344,32 @@ impl PopupMenu {
             .rounded(radius)
             .items_center()
             .selected(selected)
+            .capture_mouse_down(cx.listener(move |this, _, window, cx| {
+                if this.selected_index != Some(ix) && this.active_submenu_has_hover_lock(cx) {
+                    if this.active_submenu().is_some_and(|submenu| {
+                        submenu.focus_handle(cx).contains_focused(window, cx)
+                    }) {
+                        this.focus_handle.focus(window, cx);
+                    }
+                    this.selected_index = Some(ix);
+                    cx.notify();
+                }
+            }))
             .on_hover(cx.listener(move |this, hovered, window, cx| {
                 if *hovered {
-                    // Pointing elsewhere closes the open submenu; take back
-                    // the focus the keyboard may have moved into it.
-                    if this.selected_index != Some(ix)
-                        && this.active_submenu().is_some_and(|submenu| {
+                    if this.selected_index != Some(ix) {
+                        if this.active_submenu_locks_hover(window, cx)
+                            || (!is_clickable && this.active_submenu_has_hover_lock(cx))
+                        {
+                            return;
+                        }
+                        // Pointing elsewhere closes the open submenu; take back
+                        // the focus the keyboard may have moved into it.
+                        if this.active_submenu().is_some_and(|submenu| {
                             submenu.focus_handle(cx).contains_focused(window, cx)
-                        })
-                    {
-                        this.focus_handle.focus(window, cx);
+                        }) {
+                            this.focus_handle.focus(window, cx);
+                        }
                     }
                     this.selected_index = Some(ix);
                 } else if !is_submenu

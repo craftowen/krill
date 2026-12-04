@@ -3694,6 +3694,43 @@ async function v0334MobileFixesRegressions(){
   f.abort.abort();
  }
 
+ // 6b) Workspace Project Search parity: Korean NFC/NFD, case-insensitive English, hidden selection preservation, clear × vs Clear, reset on close
+ {
+  const nfdKorean='4\u110c\u116e PT';
+  const f=fixture('workspaces',{state:{snapshot:{host:{display_name:'Mac'},repositories:[{key:'r1',label:'owen',path:'/owen'},{key:'r2',label:nfdKorean,path:'/4wk'},{key:'r3',label:'haesol-tax-system',path:'/tax1'},{key:'r4',label:'krill',path:'/krill'}],sessions:[],orchestration:{gates:[],questions:[],runs:[],tasks:[]}}}});
+  f.byText('Workspace Options').action();
+  f.find('.project-picker').action();
+  const pSearch=f.find('.project-filter-search'),pSearchClear=f.find('.project-filter-search-clear');
+  assert.equal(pSearchClear.hidden,true,'search clear × hidden when query is empty');
+  // Select r3 while filtered by uppercase TAX
+  pSearch.value='TAX';emit(pSearch,'input');
+  assert.equal(pSearchClear.hidden,false,'search clear × shown when query is non-empty');
+  assert.deepEqual(f.find('#workspace-project-choices').children.map(n=>n.children[0].textContent),['haesol-tax-system']);
+  const savedRepos=()=>[...(f.state.preferences.workspaceViews['workspace-view'].repos||[])];
+  const taxBox=f.find('#workspace-project-choices').children[0].children[1];taxBox.checked=true;emit(taxBox,'change');await f.flush();
+  assert.deepEqual(savedRepos(),['r3']);
+  // Clear search × only clears query and preserves selected repo filter
+  await pSearchClear.action();await f.flush();
+  assert.equal(pSearch.value,'');assert.equal(pSearchClear.hidden,true);
+  assert.deepEqual(savedRepos(),['r3'],'clearing search keeps selected repos');
+  // Filter by NFC Korean query matching NFD repo label, toggle it, verify hidden r3 stays selected
+  pSearch.value='4주';emit(pSearch,'input');
+  assert.deepEqual(f.find('#workspace-project-choices').children.map(n=>n.children[0].textContent),[nfdKorean]);
+  const koBox=f.find('#workspace-project-choices').children[0].children[1];koBox.checked=true;emit(koBox,'change');await f.flush();
+  assert.deepEqual(savedRepos(),['r2','r3'],'toggling while filtered preserves hidden selections');
+  // Empty state
+  pSearch.value='no-such-project';emit(pSearch,'input');
+  assert.equal(f.find('#workspace-project-choices').textContent,'No projects match');
+  // Closing Workspace Options resets search query on reopen
+  const optsBtn=f.all().find(n=>n.getAttribute('aria-controls')==='workspace-filters');
+  optsBtn.action();
+  optsBtn.action();
+  f.find('.project-picker').action();
+  assert.equal(f.find('.project-filter-search').value,'','reopening resets project search query');
+  assert.equal(f.find('.project-filter-search-clear').hidden,true);
+  f.abort.abort();
+ }
+
  // 7) LIVE-07: Bot slug resolution & unknown bot ID renders clean Bot not found state without phantom composer
  {
   const host={id:'h1',name:'Mac',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:[]}};

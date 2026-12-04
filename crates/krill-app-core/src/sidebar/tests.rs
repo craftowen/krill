@@ -4234,6 +4234,213 @@ fn orca_workspace_options_menu_segments_submenus_switches_badge_and_persistence(
     fs::remove_dir_all(dir).ok();
 }
 
+/// 사이드바 '워크스페이스 옵션 → 프로젝트' 필터 서브메뉴 실시간 검색·키보드·호버 안정성·선택 상태 보존·재오픈 리셋 검증.
+#[gpui::test]
+fn workspace_options_project_filter_search_keyboard_hover_and_selection_preservation(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{ParentElement as _, Styled as _};
+    struct MenuHost(gpui::Entity<Sidebar>);
+    impl gpui::Render for MenuHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+                .size_full()
+                .child(gpui::div().w(gpui::px(420.)).h_full().child(self.0.clone()))
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let (host, vcx) = cx.add_window_view(|_, cx| MenuHost(cx.new(|_| Sidebar::new_loaded(None))));
+    let view = vcx.update(|_, cx| host.read(cx).0.clone());
+    vcx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(900.)));
+
+    let repo_owen = PathBuf::from("/work/owen");
+    let repo_ko = PathBuf::from("/work/4주 PT");
+    let repo_tax1 = PathBuf::from("/work/haesol-tax-system");
+    let repo_krill = PathBuf::from("/work/krill");
+    let repo_tax2 = PathBuf::from("/work/prior-tax-system");
+    let repo_tax3 = PathBuf::from("/work/sd-tax-system");
+
+    vcx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.snapshot = Snapshot {
+                sessions: Vec::new(),
+                trees: BTreeMap::from([
+                    (repo_owen.clone(), vec![repo_owen.join("main")]),
+                    (repo_ko.clone(), vec![repo_ko.join("main")]),
+                    (repo_tax1.clone(), vec![repo_tax1.join("main")]),
+                    (repo_krill.clone(), vec![repo_krill.join("main")]),
+                    (repo_tax2.clone(), vec![repo_tax2.join("main")]),
+                    (repo_tax3.clone(), vec![repo_tax3.join("main")]),
+                ]),
+            };
+            s.remote_hosts = vec![RemoteHost {
+                id: "studio".into(),
+                label: "Mac Studio".into(),
+                status: crate::hosts::HostStatus::Connected,
+                snapshot: Snapshot::default(),
+                meta: Meta::new(),
+                source: None,
+                error: None,
+            }];
+            s.rebuild(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+
+    // 1. 워크스페이스 옵션 → 프로젝트 서브메뉴 열기: 검색창 노출, 초기에는 검색 지우기 × 숨김
+    let options_btn = vcx.debug_bounds("sidebar-options").unwrap();
+    vcx.simulate_click(options_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let projects_trigger = vcx.debug_bounds("sidebar-submenu-projects").unwrap();
+    vcx.simulate_click(projects_trigger.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("sidebar-projects-panel").is_some());
+    assert!(vcx.debug_bounds("sidebar-projects-search").is_some());
+    assert!(vcx.debug_bounds("sidebar-projects-search-clear").is_none());
+    assert!(vcx.debug_bounds("sidebar-project-item-owen").is_some());
+    assert!(vcx.debug_bounds("sidebar-project-item-4주 PT").is_some());
+    assert!(vcx.debug_bounds("sidebar-project-item-krill").is_some());
+
+    // 2. 자동 포커스 상태로 클릭 없이 바로 영문 대소문자 무시 부분 일치 입력("TAX")
+    vcx.simulate_input("TAX");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-search-clear").is_some());
+    assert!(
+        vcx.debug_bounds("sidebar-project-item-haesol-tax-system")
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds("sidebar-project-item-prior-tax-system")
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds("sidebar-project-item-sd-tax-system")
+            .is_some()
+    );
+    assert!(vcx.debug_bounds("sidebar-project-item-owen").is_none());
+    assert!(vcx.debug_bounds("sidebar-project-item-4주 PT").is_none());
+    assert!(vcx.debug_bounds("sidebar-project-item-krill").is_none());
+
+    // 3. 검색 중 부모 메뉴 다른 항목 위로 마우스를 옮겨도 서브메뉴가 예기치 않게 닫히지 않는다
+    let hosts_trigger = vcx.debug_bounds("sidebar-submenu-hosts").unwrap();
+    vcx.simulate_mouse_move(hosts_trigger.center(), None, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let sort_trigger = vcx.debug_bounds("sidebar-submenu-sort").unwrap();
+    vcx.simulate_mouse_move(sort_trigger.center(), None, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("sidebar-projects-panel").is_some(),
+        "hovering parent items while searching must not close projects submenu"
+    );
+    assert!(vcx.debug_bounds("sidebar-hosts-panel").is_none());
+    assert!(vcx.debug_bounds("sidebar-sort-panel").is_none());
+
+    // 4. 키보드 ↓/↑/Enter로 필터된 프로젝트 이동 및 체크/해제 토글
+    // 초기 하이라이트 0번(haesol-tax-system) Enter -> 체크
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| view.read(cx).options().filters.is_repo_selected(&repo_tax1)));
+    // ↓ -> 1번(prior-tax-system) Enter -> 체크
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| view.read(cx).options().filters.is_repo_selected(&repo_tax2)));
+    // ↓ -> 2번(sd-tax-system), ↑ -> 1번(prior-tax-system) Enter -> 해제
+    vcx.simulate_keystrokes("down up enter");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| {
+        let f = &view.read(cx).options().filters;
+        f.is_repo_selected(&repo_tax1)
+            && !f.is_repo_selected(&repo_tax2)
+            && !f.is_repo_selected(&repo_tax3)
+    }));
+
+    // 5. 검색어 초기화 × 버튼은 검색어만 비우고 선택된 프로젝트 필터는 그대로 유지한다
+    let clear_search_btn = vcx.debug_bounds("sidebar-projects-search-clear").unwrap();
+    vcx.simulate_click(clear_search_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-search-clear").is_none());
+    assert!(vcx.debug_bounds("sidebar-project-item-owen").is_some());
+    assert!(vcx.debug_bounds("sidebar-project-item-krill").is_some());
+    assert!(
+        vcx.update(|_, cx| view.read(cx).options().filters.is_repo_selected(&repo_tax1)),
+        "clearing search query must preserve selected project filters"
+    );
+
+    // 6. 한글 부분 일치("4주") 검색 후 체크 토글 시 검색 결과에 숨겨진 haesol-tax-system 선택 상태 보존
+    vcx.simulate_input("4주");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-project-item-4주 PT").is_some());
+    assert!(
+        vcx.debug_bounds("sidebar-project-item-haesol-tax-system")
+            .is_none()
+    );
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| {
+            let f = &view.read(cx).options().filters;
+            f.is_repo_selected(&repo_tax1) && f.is_repo_selected(&repo_ko) && f.repos.len() == 2
+        }),
+        "toggling a filtered project must preserve hidden selected projects"
+    );
+
+    // 7. 헤더 '지우기' 버튼은 선택된 프로젝트 필터만 초기화하고 검색어는 유지한다
+    let clear_filter_btn = vcx.debug_bounds("sidebar-projects-clear").unwrap();
+    vcx.simulate_click(clear_filter_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| view.read(cx).options().filters.repos.is_empty()));
+    assert!(
+        vcx.debug_bounds("sidebar-projects-search-clear").is_some(),
+        "clearing project selection must keep active search query"
+    );
+    assert!(vcx.debug_bounds("sidebar-project-item-4주 PT").is_some());
+    assert!(vcx.debug_bounds("sidebar-project-item-krill").is_none());
+
+    // 8. Esc 1회: 검색어가 있으면 검색어만 비우고 서브메뉴는 열린 상태 유지
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-panel").is_some());
+    assert!(vcx.debug_bounds("sidebar-projects-search-clear").is_none());
+    assert!(vcx.debug_bounds("sidebar-project-item-krill").is_some());
+
+    // 9. 빈 결과 상태("일치하는 프로젝트 없음") 표시
+    vcx.simulate_input("zzz-nonexistent");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-empty").is_some());
+    assert!(vcx.debug_bounds("sidebar-project-item-krill").is_none());
+
+    // 10. 다른 서브메뉴를 명시 클릭해 닫았다가 다시 열면 검색어가 깔끔히 초기화된다
+    let hosts_trigger = vcx.debug_bounds("sidebar-submenu-hosts").unwrap();
+    vcx.simulate_click(hosts_trigger.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-panel").is_none());
+    assert!(vcx.debug_bounds("sidebar-hosts-panel").is_some());
+
+    let projects_trigger = vcx.debug_bounds("sidebar-submenu-projects").unwrap();
+    vcx.simulate_click(projects_trigger.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-panel").is_some());
+    assert!(
+        vcx.debug_bounds("sidebar-projects-search-clear").is_none(),
+        "reopening projects submenu must reset search query"
+    );
+    assert!(vcx.debug_bounds("sidebar-projects-empty").is_none());
+    assert!(vcx.debug_bounds("sidebar-project-item-krill").is_some());
+
+    // 11. Esc(검색어 비어 있음) -> 서브메뉴와 팝오버 모두 닫힌다
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-panel").is_none());
+    assert!(vcx.debug_bounds("sidebar-options-menu").is_none());
+}
+
 /// OWE-900: Orca 이관 직후(16개 프로젝트·122개 이상 워크트리·세션 없음)에도 워크트리 행이
 /// 평문 1줄이 아니라 카드(상태·브랜치·들여쓰기)로 렌더되고, 16개 프로젝트가 모두 보인다.
 ///

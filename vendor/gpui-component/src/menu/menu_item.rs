@@ -16,6 +16,8 @@ pub(crate) struct MenuItemElement {
     selected: bool,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_hover: Option<Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>>,
+    capture_mouse_down:
+        Option<Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static>>,
     children: SmallVec<[AnyElement; 2]>,
 }
 
@@ -31,6 +33,7 @@ impl MenuItemElement {
             selected: false,
             on_click: None,
             on_hover: None,
+            capture_mouse_down: None,
             children: SmallVec::new(),
         }
     }
@@ -66,6 +69,15 @@ impl MenuItemElement {
     #[allow(unused)]
     pub fn on_hover(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_hover = Some(Box::new(handler));
+        self
+    }
+
+    /// Capture left mouse-down events before child controls handle them.
+    pub(crate) fn capture_mouse_down(
+        mut self,
+        handler: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.capture_mouse_down = Some(Box::new(handler));
         self
     }
 }
@@ -108,6 +120,13 @@ impl RenderOnce for MenuItemElement {
             .refine_style(&self.style)
             .when_some(self.on_hover, |this, on_hover| {
                 this.on_hover(move |hovered, window, cx| (on_hover)(hovered, window, cx))
+            })
+            .when_some(self.capture_mouse_down, |this, on_down| {
+                this.capture_any_mouse_down(move |event, window, cx| {
+                    if event.button == MouseButton::Left {
+                        (on_down)(event, window, cx);
+                    }
+                })
             })
             .when(!self.disabled, |this| {
                 // Not `group_hover` on the item's own group: GPUI styles an

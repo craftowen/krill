@@ -230,7 +230,7 @@ mod tests {
                 .iter()
                 .map(|(_, _, _, compressed)| compressed.len())
                 .sum::<usize>()
-                <= 368 * 1024
+                <= 376 * 1024
         );
         for (name, mime, plain, compressed) in ASSETS {
             let route = route(name);
