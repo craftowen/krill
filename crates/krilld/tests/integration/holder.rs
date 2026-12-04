@@ -675,9 +675,9 @@ fn reboot_with_active_resumable_worker_and_stale_socket_recovers_without_deadloc
         Dispatch, DispatchReleaseState, DispatchSessionOrigin, DispatchStatus, ORCH_FILE,
         OrchestrationStore,
     };
+    use std::os::unix::fs::PermissionsExt as _;
 
     let dir = tmp("reboot-worker-recovery");
-    use std::os::unix::fs::PermissionsExt as _;
     let run_dir = dir.join("run");
     fs::create_dir_all(&run_dir).unwrap();
     fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();

@@ -517,8 +517,8 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
 
-    fn connected_pair() -> (Holder, Link, Link) {
-        let (holder_end, daemon_end) = UnixStream::pair().unwrap();
+    fn connected_pair() -> io::Result<(Holder, Link, Link)> {
+        let (holder_end, daemon_end) = UnixStream::pair()?;
         let holder_link = Link::new(OwnedFd::from(holder_end));
         for msg in [
             FromHolder::Hello {
@@ -528,15 +528,18 @@ mod tests {
             },
             FromHolder::Ready,
         ] {
-            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+            let encoded = msg
+                .encode()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            holder_link.send(&encoded, &[])?;
         }
-        let (holder, daemon_link, _, _) = Holder::connect(OwnedFd::from(daemon_end)).unwrap();
-        (holder, daemon_link, holder_link)
+        let (holder, daemon_link, _, _) = Holder::connect(OwnedFd::from(daemon_end))?;
+        Ok((holder, daemon_link, holder_link))
     }
 
     #[test]
     fn request_without_started_reader_fails_fast_instead_of_deadlocking() {
-        let (holder, _daemon_link, _holder_link) = connected_pair();
+        let (holder, _daemon_link, _holder_link) = connected_pair().unwrap();
         let started = Instant::now();
         let err = holder
             .wait_reader_ready(Duration::from_millis(40))
@@ -561,7 +564,7 @@ mod tests {
     fn request_waits_for_concurrent_reader_startup_and_succeeds() {
         use std::sync::Arc;
 
-        let (holder, daemon_link, mut holder_link) = connected_pair();
+        let (holder, daemon_link, mut holder_link) = connected_pair().unwrap();
         let holder = Arc::new(holder);
 
         let responder = std::thread::spawn(move || {
