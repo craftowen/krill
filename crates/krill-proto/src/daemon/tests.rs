@@ -1301,3 +1301,193 @@ fn await_live_holder_returns_none_once_holder_lock_releases() {
     releaser.join().unwrap();
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn ready_probe_timeout_caps_macos_hello_during_update_ready_window() {
+    assert_eq!(
+        ready_probe_timeout_for(ClientRole::App, true, true),
+        HELLO_TIMEOUT
+    );
+    assert_eq!(
+        ready_probe_timeout_for(ClientRole::App, true, false),
+        SIGNED_HELLO_TIMEOUT
+    );
+    assert_eq!(
+        ready_probe_timeout_for(ClientRole::Cli, false, false),
+        HELLO_TIMEOUT
+    );
+}
+
+#[test]
+fn parse_lock_pid_and_lsof_pids_filter_invalid_and_self() {
+    assert_eq!(parse_lock_pid("12345\n", 999), Some(12345));
+    assert_eq!(parse_lock_pid("  42  ", 999), Some(42));
+    assert_eq!(parse_lock_pid("", 999), None);
+    assert_eq!(parse_lock_pid("0\n", 999), None);
+    assert_eq!(parse_lock_pid("1\n", 999), None);
+    assert_eq!(parse_lock_pid("999\n", 999), None);
+    assert_eq!(parse_lock_pid("not-a-pid\n", 999), None);
+
+    assert_eq!(
+        parse_lsof_pids("1\n999\n1040\n1040\n2080\nbogus\n0\n", 999),
+        vec![1040, 2080]
+    );
+}
+
+#[test]
+fn is_owned_krilld_ps_output_matches_only_same_uid_krilld() {
+    assert!(is_owned_krilld_ps_output(
+        "  501 /Applications/Krill.app/Contents/Helpers/krilld\n",
+        501
+    ));
+    assert!(is_owned_krilld_ps_output(
+        "501 /Users/owen/My Apps/Krill.app/Contents/Helpers/krilld\n",
+        501
+    ));
+    assert!(is_owned_krilld_ps_output("1000 krilld\n", 1000));
+    assert!(!is_owned_krilld_ps_output(
+        "502 /Applications/Krill.app/Contents/Helpers/krilld\n",
+        501
+    ));
+    assert!(!is_owned_krilld_ps_output(
+        "501 /Applications/Krill.app/Contents/Helpers/krill-holder\n",
+        501
+    ));
+    assert!(!is_owned_krilld_ps_output(
+        "501 /Applications/Krill.app/Contents/MacOS/krill-app\n",
+        501
+    ));
+    assert!(!is_owned_krilld_ps_output(
+        "501 /Applications/Krill.app/Contents/MacOS/krill\n",
+        501
+    ));
+    assert!(!is_owned_krilld_ps_output("", 501));
+}
+
+#[cfg(unix)]
+#[test]
+fn collect_verified_krilld_pids_falls_back_to_lsof_on_empty_or_stale_lock() {
+    let d = dir("collect-pids");
+    std::fs::create_dir_all(&d).unwrap();
+    let lock = d.join("krilld.sock.lock");
+
+    // 1) Recorded valid PID skips lsof fallback.
+    std::fs::write(&lock, "4444\n").unwrap();
+    let mut lsof_called = false;
+    let pids = collect_verified_krilld_pids(&lock, 999, &|pid| pid == 4444, |_, _| {
+        lsof_called = true;
+        vec![5555]
+    });
+    assert_eq!(pids, vec![4444]);
+    assert!(!lsof_called);
+
+    // 2) Empty 0-byte lock file (0.4.15/0.4.16 daemon) falls back to lsof.
+    std::fs::write(&lock, "").unwrap();
+    let pids =
+        collect_verified_krilld_pids(&lock, 999, &|pid| pid == 1040, |_, _| vec![1040, 2040]);
+    assert_eq!(pids, vec![1040]);
+
+    // 3) Stale unverified PID in lock file falls back to lsof.
+    std::fs::write(&lock, "3333\n").unwrap();
+    let pids = collect_verified_krilld_pids(&lock, 999, &|pid| pid == 5555, |_, _| vec![5555]);
+    assert_eq!(pids, vec![5555]);
+
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[cfg(unix)]
+fn spawn_flock_holder(lock_path: &Path, ignore_term: bool) -> std::process::Child {
+    let script = if ignore_term {
+        "import fcntl,os,signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); f=open(sys.argv[1],'a+'); fcntl.flock(f, fcntl.LOCK_EX); f.seek(0); f.truncate(0); f.write(f'{os.getpid()}\\n'); f.flush(); time.sleep(30)"
+    } else {
+        "import fcntl,os,sys,time; f=open(sys.argv[1],'a+'); fcntl.flock(f, fcntl.LOCK_EX); f.seek(0); f.truncate(0); f.write(f'{os.getpid()}\\n'); f.flush(); time.sleep(30)"
+    };
+    Command::new("python3")
+        .args(["-c", script])
+        .arg(lock_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn recover_wedged_lock_terminates_via_term_and_kill_fallback_but_refuses_unverified() {
+    let d = dir("recover-wedged");
+    std::fs::create_dir_all(&d).unwrap();
+    let sock = d.join("krilld.sock");
+    let lock = d.join("krilld.sock.lock");
+
+    // 1) Refuses to kill unverified process (e.g. krill-holder or non-krilld).
+    let mut unverified = spawn_flock_holder(&lock, false);
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !socket_lock_held(&sock) {
+        assert!(Instant::now() < wait_deadline, "flock holder did not lock");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let recovered = recover_wedged_lock_with(
+        &sock,
+        &lock,
+        std::process::id(),
+        |_| false,
+        |_, _| Vec::new(),
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
+    assert!(!recovered, "unverified process must never be signaled");
+    assert!(socket_lock_held(&sock));
+    unverified.kill().ok();
+    unverified.wait().ok();
+
+    // 2) Recovers via SIGTERM when verified.
+    let mut termable = spawn_flock_holder(&lock, false);
+    let term_pid = termable.id();
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !socket_lock_held(&sock) {
+        assert!(Instant::now() < wait_deadline, "term holder did not lock");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let recovered = recover_wedged_lock_with(
+        &sock,
+        &lock,
+        std::process::id(),
+        |pid| pid == term_pid,
+        |_, _| Vec::new(),
+        Duration::from_secs(2),
+        Duration::from_secs(1),
+    );
+    assert!(
+        recovered,
+        "verified wedged daemon should release on SIGTERM"
+    );
+    assert!(!socket_lock_held(&sock));
+    termable.wait().ok();
+
+    // 3) Escalates to SIGKILL when SIGTERM is ignored (deadlocked/unresponsive process).
+    let mut stuck = spawn_flock_holder(&lock, true);
+    let stuck_pid = stuck.id();
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !socket_lock_held(&sock) {
+        assert!(Instant::now() < wait_deadline, "stuck holder did not lock");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let recovered = recover_wedged_lock_with(
+        &sock,
+        &lock,
+        std::process::id(),
+        |pid| pid == stuck_pid,
+        |_, _| Vec::new(),
+        Duration::from_millis(150),
+        Duration::from_secs(2),
+    );
+    assert!(
+        recovered,
+        "verified wedged daemon ignoring SIGTERM must be cleared via SIGKILL"
+    );
+    assert!(!socket_lock_held(&sock));
+    stuck.wait().ok();
+
+    std::fs::remove_dir_all(&d).ok();
+}

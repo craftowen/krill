@@ -329,6 +329,23 @@ const RETRY_CAP: Duration = Duration::from_millis(500);
 /// `<소켓>.launch` 락을 기다리는 최대 시간. 락을 쥔 쪽은 [`UNDER_LOCK_BUDGET`]과 종료 대기 안에 놓으므로
 /// 그보다 길게 잡는다. 넘으면 락을 쥔 채 멈춘 프로세스가 있는 것이다.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
+/// 업데이터가 새 앱에 전달하는 준비 신호 파일 환경 변수(`crates/krill-app-core/src/updater.rs`와 동일).
+const UPDATE_READY_ENV: &str = "KRILL_UPDATE_READY_FILE";
+/// `<소켓>.lock`이 잡혀 있는데 소켓이 거절/부재일 때 기동 직후 경합과 구별하기 위한 재확인 대기.
+#[cfg(unix)]
+const WEDGED_RECHECK_DELAY: Duration = Duration::from_secs(1);
+/// 멈춘 `krilld` 재확인 핸드셰이크 타임아웃.
+#[cfg(unix)]
+const WEDGED_RECHECK_TIMEOUT: Duration = Duration::from_secs(2);
+/// 살아 있는 holder가 있을 때 멈춘 `krilld`를 회수하기 전 먼저 기다리는 상한.
+#[cfg(unix)]
+const LIVE_HOLDER_RECOVERY_WAIT: Duration = Duration::from_secs(6);
+/// 멈춘 `krilld`에 `SIGTERM`을 보낸 뒤 락 해제를 기다리는 시간(넘으면 `SIGKILL`).
+#[cfg(unix)]
+const WEDGED_TERM_GRACE: Duration = Duration::from_millis(500);
+/// 멈춘 `krilld`에 `SIGKILL`을 보낸 뒤 락 해제를 기다리는 시간.
+#[cfg(unix)]
+const WEDGED_KILL_WAIT: Duration = Duration::from_secs(1);
 
 /// `HOME` 기준 상태 디렉터리(`~/Library/Application Support/<번들 id>`).
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -1007,7 +1024,7 @@ fn connect_or_launch(paths: &Paths, hello: &ClientHello) -> Result<Connection, E
             return Ok(c);
         }
         Ok(None) => {}
-        Err(e) if is_absent(&e) || is_transition(&e) => {}
+        Err(e) if is_absent(&e) || is_transition(&e) || e.kind() == io::ErrorKind::TimedOut => {}
         Err(e) => return Err(Error::Io(e)),
     }
     for exe in [&paths.holder, &paths.krilld] {
@@ -1030,18 +1047,23 @@ fn connect_or_launch(paths: &Paths, hello: &ClientHello) -> Result<Connection, E
                 if e.kind() == io::ErrorKind::ConnectionRefused
                     && holder_owns_socket(&paths.socket) =>
             {
-                match await_live_holder_within(
-                    &paths.socket,
-                    hello,
-                    LAUNCH_TIMEOUT,
-                    UNDER_LOCK_HELLO_TIMEOUT,
-                    lock_deadline,
-                )? {
+                match await_live_holder_or_recover(&paths.socket, hello, lock_deadline)? {
                     Some(c) => Ok(c),
                     None => Err(None),
                 }
             }
-            Err(e) if is_absent(&e) => Err(None),
+            Err(e) if is_absent(&e) => {
+                match confirm_or_recover_wedged_absent(&paths.socket, hello, lock_deadline) {
+                    Some(c) => Ok(c),
+                    None => Err(None),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                match recover_after_probe_timeout(&paths.socket, hello, e, lock_deadline)? {
+                    Some(c) => Ok(c),
+                    None => Err(None),
+                }
+            }
             Err(e) if is_transition(&e) => {
                 match await_successor_within(
                     &paths.socket,
@@ -1242,6 +1264,323 @@ fn holder_owns_socket(_socket: &Path) -> bool {
     false
 }
 
+/// `<socket>.lock`을 다른 프로세스가 쥐고 있는지 확인한다.
+#[cfg(unix)]
+fn socket_lock_held(socket: &Path) -> bool {
+    let mut name = OsString::from(socket);
+    name.push(".lock");
+    let Ok(file) = std::fs::File::open(name) else {
+        return false;
+    };
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+}
+
+/// `<socket>.lock`에 기록된 PID 한 줄을 파싱한다. 자기 자신이나 PID 0/1은 무시한다.
+#[cfg(any(unix, test))]
+fn parse_lock_pid(content: &str, self_pid: u32) -> Option<u32> {
+    let pid = content.trim().parse::<u32>().ok()?;
+    (pid > 1 && pid != self_pid).then_some(pid)
+}
+
+/// `lsof -n -P -t -- <lock>` 출력에서 유효한 PID 목록을 중복 없이 뽑는다.
+#[cfg(any(unix, test))]
+fn parse_lsof_pids(stdout: &str, self_pid: u32) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for line in stdout.lines() {
+        if let Ok(pid) = line.trim().parse::<u32>()
+            && pid > 1
+            && pid != self_pid
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// `ps -ww -p <pid> -o uid= -o comm=` 출력이 현재 UID의 `krilld` 실행 파일인지 판정한다.
+/// `krill-holder`·`krill-app`·기타 프로세스는 절대 일치하지 않는다.
+#[cfg(any(unix, test))]
+fn is_owned_krilld_ps_output(stdout: &str, expected_uid: u32) -> bool {
+    let Some(line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    let Some(uid_str) = line.split_whitespace().next() else {
+        return false;
+    };
+    let Ok(uid) = uid_str.parse::<u32>() else {
+        return false;
+    };
+    if uid != expected_uid {
+        return false;
+    }
+    let Some(comm) = line.strip_prefix(uid_str).map(str::trim) else {
+        return false;
+    };
+    if comm.is_empty() {
+        return false;
+    }
+    Path::new(comm)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name == "krilld")
+}
+
+#[cfg(unix)]
+fn collect_verified_krilld_pids(
+    lock_path: &Path,
+    self_pid: u32,
+    verify_krilld: &impl Fn(u32) -> bool,
+    fallback_lsof: impl FnOnce(&Path, u32) -> Vec<u32>,
+) -> Vec<u32> {
+    if let Ok(content) = std::fs::read_to_string(lock_path)
+        && let Some(pid) = parse_lock_pid(&content, self_pid)
+        && verify_krilld(pid)
+    {
+        return vec![pid];
+    }
+    fallback_lsof(lock_path, self_pid)
+        .into_iter()
+        .filter(|&pid| verify_krilld(pid))
+        .collect()
+}
+
+#[cfg(unix)]
+fn lsof_lock_pids(lock_path: &Path, self_pid: u32) -> Vec<u32> {
+    let lsof = if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let Ok(out) = Command::new(lsof)
+        .args(["-n", "-P", "-t", "--"])
+        .arg(lock_path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_lsof_pids(&String::from_utf8_lossy(&out.stdout), self_pid)
+}
+
+#[cfg(unix)]
+fn is_owned_krilld_process(pid: u32) -> bool {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "uid=", "-o", "comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let expected_uid = rustix::process::getuid().as_raw();
+    is_owned_krilld_ps_output(&String::from_utf8_lossy(&out.stdout), expected_uid)
+}
+
+#[cfg(unix)]
+fn wait_socket_lock_released(socket: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        if !socket_lock_held(socket) {
+            return true;
+        }
+        let Some(remaining) = deadline.map(|d| d.saturating_duration_since(Instant::now())) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(POLL.min(remaining));
+    }
+}
+
+/// 소켓에 응답하지 않는 채 `<socket>.lock`만 쥔 멈춘 `krilld`를 회수한다.
+/// `krill-holder`는 절대 건드리지 않으며(세션 보존, AGENTS 규칙 1), 현재 UID의 `krilld` 프로세스로
+/// 확인된 PID에만 `SIGTERM` → `SIGKILL`을 보낸다. 락이 풀렸으면 `true`.
+#[cfg(unix)]
+fn recover_wedged_daemon(socket: &Path) -> bool {
+    let mut lock_name = OsString::from(socket);
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
+    recover_wedged_lock_with(
+        socket,
+        &lock_path,
+        std::process::id(),
+        is_owned_krilld_process,
+        lsof_lock_pids,
+        WEDGED_TERM_GRACE,
+        WEDGED_KILL_WAIT,
+    )
+}
+
+#[cfg(unix)]
+fn recover_wedged_lock_with(
+    socket: &Path,
+    lock_path: &Path,
+    self_pid: u32,
+    verify_krilld: impl Fn(u32) -> bool,
+    fallback_lsof: impl FnOnce(&Path, u32) -> Vec<u32>,
+    term_grace: Duration,
+    kill_wait: Duration,
+) -> bool {
+    use rustix::process::{Pid, Signal, kill_process};
+    if !socket_lock_held(socket) {
+        return true;
+    }
+    let targets: Vec<Pid> =
+        collect_verified_krilld_pids(lock_path, self_pid, &verify_krilld, fallback_lsof)
+            .into_iter()
+            .filter_map(|pid| i32::try_from(pid).ok().and_then(Pid::from_raw))
+            .collect();
+    if targets.is_empty() {
+        return false;
+    }
+    for &pid in &targets {
+        kill_process(pid, Signal::TERM).ok();
+    }
+    if wait_socket_lock_released(socket, term_grace) {
+        return true;
+    }
+    for &pid in &targets {
+        kill_process(pid, Signal::KILL).ok();
+    }
+    wait_socket_lock_released(socket, kill_wait)
+}
+
+#[cfg(unix)]
+fn await_live_holder_or_recover(
+    socket: &Path,
+    hello: &ClientHello,
+    lock_deadline: Instant,
+) -> Result<Option<Connection>, Error> {
+    match await_live_holder_within(
+        socket,
+        hello,
+        LIVE_HOLDER_RECOVERY_WAIT,
+        UNDER_LOCK_HELLO_TIMEOUT,
+        lock_deadline,
+    ) {
+        Ok(res) => Ok(res),
+        Err(Error::Timeout) if socket_lock_held(socket) && recover_wedged_daemon(socket) => {
+            await_live_holder_within(
+                socket,
+                hello,
+                LAUNCH_TIMEOUT,
+                UNDER_LOCK_HELLO_TIMEOUT,
+                lock_deadline,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn await_live_holder_or_recover(
+    socket: &Path,
+    hello: &ClientHello,
+    lock_deadline: Instant,
+) -> Result<Option<Connection>, Error> {
+    await_live_holder_within(
+        socket,
+        hello,
+        LAUNCH_TIMEOUT,
+        UNDER_LOCK_HELLO_TIMEOUT,
+        lock_deadline,
+    )
+}
+
+#[cfg(unix)]
+fn confirm_or_recover_wedged_absent(
+    socket: &Path,
+    hello: &ClientHello,
+    lock_deadline: Instant,
+) -> Option<Connection> {
+    if !socket_lock_held(socket) {
+        return None;
+    }
+    let remaining = lock_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    thread::sleep(WEDGED_RECHECK_DELAY.min(remaining));
+    if !socket_lock_held(socket) {
+        return None;
+    }
+    let probe_timeout = lock_deadline
+        .saturating_duration_since(Instant::now())
+        .min(WEDGED_RECHECK_TIMEOUT);
+    if probe_timeout < Duration::from_micros(1) {
+        return None;
+    }
+    match probe_watch(socket, hello, probe_timeout) {
+        Ok(Some(c)) => Some(c),
+        Ok(None) => None,
+        Err(e) if is_absent(&e) || e.kind() == io::ErrorKind::TimedOut => {
+            if socket_lock_held(socket) && !holder_owns_socket(socket) {
+                recover_wedged_daemon(socket);
+            }
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn confirm_or_recover_wedged_absent(
+    _socket: &Path,
+    _hello: &ClientHello,
+    _lock_deadline: Instant,
+) -> Option<Connection> {
+    None
+}
+
+#[cfg(unix)]
+fn recover_after_probe_timeout(
+    socket: &Path,
+    hello: &ClientHello,
+    err: io::Error,
+    lock_deadline: Instant,
+) -> Result<Option<Connection>, Error> {
+    if !socket_lock_held(socket) {
+        return if holder_owns_socket(socket) {
+            Err(Error::Io(err))
+        } else {
+            Ok(None)
+        };
+    }
+    if !recover_wedged_daemon(socket) {
+        return Err(Error::Io(err));
+    }
+    if holder_owns_socket(socket) {
+        await_live_holder_within(
+            socket,
+            hello,
+            LAUNCH_TIMEOUT,
+            UNDER_LOCK_HELLO_TIMEOUT,
+            lock_deadline,
+        )
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(unix))]
+fn recover_after_probe_timeout(
+    _socket: &Path,
+    _hello: &ClientHello,
+    err: io::Error,
+    _lock_deadline: Instant,
+) -> Result<Option<Connection>, Error> {
+    Err(Error::Io(err))
+}
+
 /// Live `krill-holder` still owns `<socket>.holder.lock` while `connect()` returned
 /// `ConnectionRefused` (e.g. momentary listen backlog saturation during daemon restart/boot).
 /// Waits for that holder's `krilld` instead of issuing `launchctl bootout` (which would SIGTERM
@@ -1373,11 +1712,29 @@ fn finish_handshake(
 }
 
 fn ready_handshake(socket: &Path, hello: &ClientHello) -> io::Result<Option<Connection>> {
-    let first_hello = default_hello_timeout(hello.role);
+    let first_hello = ready_probe_timeout(hello.role);
     let Some(c) = probe_watch(socket, hello, first_hello)? else {
         return Ok(None);
     };
     finish_handshake(socket, hello, c).map(Some)
+}
+
+/// `ready_handshake`의 첫 탐침 타임아웃. 앱 자체 업데이트 준비 창(`KRILL_UPDATE_READY_FILE`)
+/// 안에서는 멈춘 구 데몬에 30초를 다 써 롤백되지 않도록 [`HELLO_TIMEOUT`]으로 제한한다.
+fn ready_probe_timeout(role: ClientRole) -> Duration {
+    ready_probe_timeout_for(
+        role,
+        cfg!(target_os = "macos"),
+        std::env::var_os(UPDATE_READY_ENV).is_some_and(|v| !v.is_empty()),
+    )
+}
+
+fn ready_probe_timeout_for(role: ClientRole, macos: bool, updating: bool) -> Duration {
+    if updating {
+        HELLO_TIMEOUT
+    } else {
+        default_hello_timeout_for(role, macos)
+    }
 }
 
 /// 기본 앱·CLI 연결이 락 밖에서 `ServerHello`를 기다리는 상한. macOS에서는 피어 코드서명 검증 IO가
