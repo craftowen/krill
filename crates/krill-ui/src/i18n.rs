@@ -331,6 +331,8 @@ catalog! {
         NEXT_RUN_ON_EVENT => ("이벤트 대기", "On event"),
         NEXT_RUN_ONCE_DEADLINE => ("마감 · {time}", "By {time}"),
         TRIGGERS_NONE => ("없음", "None"),
+        ERR_SCHEDULE_ID_EXISTS => ("이미 존재하는 자동화 ID입니다", "schedule ID already exists"),
+        ERR_SCHEDULE_NOT_FOUND => ("자동화가 더 이상 존재하지 않습니다", "schedule no longer exists"),
     }
     bots {
         TITLE => ("봇", "Bots"),

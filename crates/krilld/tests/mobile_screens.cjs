@@ -5230,6 +5230,47 @@ async function mobBotAuditSweepRegressions(){
   assert.equal(taB.value,'','MOB-BOT-10: host-B must not inherit host-A bot-reply draft for same botId');
   fb.abort.abort();
  }
+
+ // AUDIT-1: showConnection() uses status.route to offer the alternate route (Tailscale when Relay fails, Relay when Tailscale fails).
+ {
+  const f=fixture('home'),E=f.root.constructor;
+  const banner=new E('div'),notice=new E('div');
+  const switched=[];
+  const routes=[
+   {kind:'relay',url:'wss://phone.test/r/aaa'},
+   {kind:'tailscale',url:'wss://desk.tail1.ts.net:18449/ws'},
+  ];
+  const box=vm.createContext({
+   Date,Math,String,Object,JSON,Error,
+   el:(t,tx,c)=>new E(t,tx,c),
+   button:(l,a,c)=>{const b=new E('button',l,c);b.action=a;return b;},
+   t:s=>s,
+   banner,notice,
+   hideNotice(){},update(){},scanQr(){},
+   transport:{
+    availableRoutes:()=>routes,
+    switchRoute:k=>switched.push(k),
+    reconnect(){},
+   },
+   endpoint:{profiles:()=>[{name:'Desk',active:true}]},
+   state:{connection:{phase:'idle',message:''},logs:[],cached:false},
+   activeRouteScreen:'session',pendingHostAction:null,
+  });
+  const showLine=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8').split('\n').find(l=>l.includes('function showConnection('));
+  vm.runInContext(showLine+'\nglobalThis.showConnection=showConnection;',box);
+  box.showConnection({phase:'disconnected',message:'Disconnected',route:'relay'});
+  const relayActions=banner.descendants().filter(n=>n.tagName==='BUTTON');
+  assert.equal(relayActions[0].textContent,'Switch to Tailscale','AUDIT-1: relay failure must offer Switch to Tailscale');
+  relayActions[0].action();
+  assert.equal(switched.at(-1),'tailscale');
+
+  box.showConnection({phase:'disconnected',message:'Tailscale unreachable',route:'tailscale'});
+  const tsActions=banner.descendants().filter(n=>n.tagName==='BUTTON');
+  assert.equal(tsActions[0].textContent,'Switch to Relay','AUDIT-1: tailscale failure must offer Switch to Relay');
+  tsActions[0].action();
+  assert.equal(switched.at(-1),'relay');
+  f.abort.abort();
+ }
  console.log('PASS MOB-BOT-6, MOB-BOT-7, MOB-BOT-9, MOB-BOT-10 bots.js regressions');
 }
 async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}

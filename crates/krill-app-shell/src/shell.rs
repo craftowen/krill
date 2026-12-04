@@ -3557,7 +3557,7 @@ impl Shell {
                     this.sync_bots_modal_hosts(cx);
                     this.sync(cx);
                     this.sync_diff_workspace(cx);
-                    this.refresh_bots_badge(cx);
+                    this.refresh_bot_hosts_after_sync(&repoll_hosts, cx);
                     if !repoll_hosts.is_empty() {
                         this.poll_visible_chats(cx);
                         this.repoll_visible_group_rooms_for_hosts(&repoll_hosts, cx);

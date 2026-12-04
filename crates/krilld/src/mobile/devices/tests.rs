@@ -175,3 +175,29 @@ fn install_ticket_does_not_overwrite_open_desktop_qr_ticket() {
         desktop.secret
     );
 }
+
+#[test]
+fn revoking_last_device_individually_clears_qr_and_install_tickets() {
+    let mut d = Devices::open(None).unwrap();
+    let t1 = d.mint(100, true).unwrap();
+    let (dev1, _) = d.pair(&t1.token, "phone-1", 101).unwrap();
+    let t2 = d.mint(102, true).unwrap();
+    let (dev2, _) = d.pair(&t2.token, "phone-2", 103).unwrap();
+
+    let qr = d.mint(104, true).unwrap();
+    let install = d.mint_install(105, true).unwrap();
+
+    // Revoking one of two devices preserves both open tickets.
+    assert_eq!(d.revoke(Some(&dev1.device_id), false, 106).unwrap(), 1);
+    assert_eq!(d.active_count(), 1);
+    assert_eq!(d.ticket(107).map(|t| t.token), Some(qr.token));
+    assert_eq!(d.install_ticket(107).map(|t| t.token), Some(install.token));
+
+    // Revoking the last remaining device individually must clear both tickets.
+    assert_eq!(d.revoke(Some(&dev2.device_id), false, 108).unwrap(), 1);
+    assert_eq!(d.active_count(), 0);
+    assert!(d.ticket(109).is_none());
+    assert!(d.install_ticket(109).is_none());
+    assert!(d.pairing_secret(&qr.token, 109).is_err());
+    assert!(d.pairing_secret(&install.token, 109).is_err());
+}

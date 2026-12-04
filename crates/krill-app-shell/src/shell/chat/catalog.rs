@@ -1050,18 +1050,18 @@ pub(super) fn scan_slash_catalog_with_context(
         .and_then(|a| a.resolve_by_id_or_name(agent))
         .map(|(_, p)| p);
     let family = krill_proto::agent::resolve_provider(agent, profile).unwrap_or("claude");
-    let effective_config = config_dir.map(Path::to_path_buf).or_else(|| {
-        let env_key = provider_config_env_key(family)?;
-        let raw = profile
-            .and_then(|p| p.env.get(env_key))
-            .filter(|v| !v.is_empty())?;
-        let path = PathBuf::from(raw);
-        if path.is_absolute() {
-            Some(path)
-        } else {
-            cwd.map(|dir| dir.join(path))
-        }
-    });
+    let effective_config = provider_config_env_key(family)
+        .and_then(|env_key| profile.and_then(|p| p.env.get(env_key)))
+        .filter(|v| !v.is_empty())
+        .and_then(|raw| {
+            let path = PathBuf::from(raw);
+            if path.is_absolute() {
+                Some(path)
+            } else {
+                cwd.map(|dir| dir.join(path))
+            }
+        })
+        .or_else(|| config_dir.map(Path::to_path_buf));
     let mut raw: Vec<(String, String, AutocompleteSource)> = builtin_slash_commands(family)
         .into_iter()
         .map(|(slug, desc)| {
@@ -2298,5 +2298,83 @@ mod tests {
         assert_eq!(calls, 5);
         assert!(refreshed.iter().any(|c| c.label == "/boost"));
         clear_remote_slash_cache();
+    }
+
+    #[test]
+    fn profile_config_dir_env_overrides_inherited_config_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "krill-slash-profile-env-precedence-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&root).ok();
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let inherited_dir = root.join("inherited-claude");
+        let profile_dir = root.join("profile-claude");
+
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(inherited_dir.join("commands")).unwrap();
+        fs::create_dir_all(inherited_dir.join("skills/inherited-skill")).unwrap();
+        fs::create_dir_all(profile_dir.join("commands")).unwrap();
+        fs::create_dir_all(profile_dir.join("skills/profile-skill")).unwrap();
+
+        fs::write(
+            inherited_dir.join("commands/from-inherited.md"),
+            "---\ndescription: Inherited command\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            inherited_dir.join("skills/inherited-skill/SKILL.md"),
+            "---\ndescription: Inherited skill\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            profile_dir.join("commands/from-profile.md"),
+            "---\ndescription: Profile command\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            profile_dir.join("skills/profile-skill/SKILL.md"),
+            "---\ndescription: Profile skill\n---\n",
+        )
+        .unwrap();
+
+        let escaped_profile_dir = profile_dir
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let agents = krill_proto::agent::Agents::load(Some(&format!(
+            "[agent.work-claude]\nname = 'Work Claude'\nlaunch = ['claude']\n[agent.work-claude.env]\nCLAUDE_CONFIG_DIR = \"{escaped_profile_dir}\"\n"
+        )))
+        .unwrap();
+
+        let hits = scan_slash_catalog_with_context(
+            Some(&home),
+            Some(&repo),
+            "work-claude",
+            Some(&agents),
+            Some(&inherited_dir),
+            true,
+            "",
+        );
+        assert!(
+            hits.iter().any(|c| c.label == "/from-profile"),
+            "profile env CLAUDE_CONFIG_DIR command must be discovered: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|c| c.label == "/profile-skill"),
+            "profile env CLAUDE_CONFIG_DIR skill must be discovered: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|c| c.label == "/from-inherited"),
+            "inherited config_dir command must not override profile env: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|c| c.label == "/inherited-skill"),
+            "inherited config_dir skill must not override profile env: {hits:?}"
+        );
+
+        fs::remove_dir_all(&root).ok();
     }
 }

@@ -281,8 +281,8 @@ impl Devices {
                     .any(|d| &d.device_id == id && d.revoked_at_ms.is_none())
             })
         });
-        // 전체 회수는 대기 QR과 홈 화면 넘김 티켓도 폐기해야 즉시 노출이 끝난다.
-        if all {
+        // 전체 회수 또는 마지막 활성 기기 회수 시 대기 QR과 홈 화면 넘김 티켓도 폐기해야 즉시 노출이 끝난다.
+        if all || self.active_count() == 0 {
             self.clear_all_tickets();
         }
         Ok(count)

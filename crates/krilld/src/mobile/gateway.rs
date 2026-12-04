@@ -157,8 +157,6 @@ impl Waker {
 }
 #[derive(Debug)]
 pub(super) struct State {
-    /// Reoffering installation keeps an already delivered, unexpired fragment usable.
-    install_offer: Option<krill_proto::mobile::PairingTicket>,
     pub(super) devices: Devices,
     mode: ConnectMode,
     custom: Option<String>,
@@ -414,7 +412,6 @@ impl Gateway {
         let waker = Arc::new(Waker::new()?);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                install_offer: None,
                 devices: Devices::open(dir)?,
                 mode: intent.mode,
                 custom: intent.custom,
@@ -545,7 +542,6 @@ impl Gateway {
             else {
                 return Err(invalid());
             };
-            state.install_offer = Some(ticket);
             let (_, fragment) = url.split_once('#').ok_or_else(invalid)?;
             Ok(fragment.to_owned())
         })();
@@ -718,7 +714,7 @@ impl Gateway {
                 status(&state, now)
             }
             MobileRequest::CancelPairingTicket => {
-                state.devices.clear_ticket();
+                state.devices.clear_all_tickets();
                 reconcile(&mut state, now)?;
                 MobileReply::Revoked { count: 0 }
             }
@@ -1230,9 +1226,11 @@ fn accept(shared: &Arc<Shared>, registry: &Weak<Registry>, hello: &ServerHello) 
             None
         };
         let Some(socket) = incoming else {
+            let now_ts = now_ms();
             let idle = state.listeners.is_empty()
                 && state.devices.active_count() == 0
-                && state.devices.ticket(now_ms()).is_none();
+                && state.devices.ticket(now_ts).is_none()
+                && state.devices.install_ticket(now_ts).is_none();
             // 수락 오류(EMFILE 등)는 리스너가 계속 읽기 가능이라 50ms 뒤 다시 시도한다.
             let timeout = if idle {
                 None
@@ -1725,15 +1723,10 @@ mod handoff_regression_tests {
                 .token,
             first.token
         );
-        let nearly_expired = {
-            let mut state = lock(&gateway.shared.state);
-            let ticket = state
-                .devices
-                .mint_install(now_ms() - 299_000, true)
-                .unwrap();
-            state.install_offer = Some(ticket.clone());
-            ticket
-        };
+        let nearly_expired = lock(&gateway.shared.state)
+            .devices
+            .mint_install(now_ms() - 299_000, true)
+            .unwrap();
         assert_eq!(gateway.install_handoff()["ok"], true);
         let state = lock(&gateway.shared.state);
         let renewed = state.devices.install_ticket(now_ms()).unwrap();

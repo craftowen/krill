@@ -829,6 +829,7 @@ pub struct Palette {
     quick_commands: Vec<crate::commands::QuickCommand>,
     quick_chars: Vec<Vec<char>>,
     quick_matches: Vec<usize>,
+    base_vault_hits: Vec<VaultHit>,
     vault_hits: Vec<VaultHit>,
     vault_matches: Vec<usize>,
     session_search_hits: Vec<SessionSearchHit>,
@@ -915,6 +916,7 @@ impl Palette {
             item_generation: 0,
             pending_item_selection: None,
             selection_epoch: 0,
+            base_vault_hits: Vec::new(),
             vault_hits: Vec::new(),
             vault_matches: Vec::new(),
             session_search_hits: Vec::new(),
@@ -956,9 +958,8 @@ impl Palette {
         self.history_context = Some(initial_context.clone());
         self.set_session_search_enabled(initial_context.0.is_local());
         if !initial_hits.is_empty() {
-            self.vault_hits = initial_hits;
-            self.rebuild_projects();
-            self.recompute_all_matches(cx);
+            self.base_vault_hits = initial_hits;
+            self.refresh_merged_vault_hits(cx);
         }
         let sub = cx.observe(history, |this, history, cx| {
             let hits = history.read(cx).loaded_hits();
@@ -995,7 +996,7 @@ impl Palette {
             self.session_search_task = None;
             let had_session_hits = !self.session_search_hits.is_empty();
             self.session_search_hits.clear();
-            if had_session_hits || self.vault_hits != hits {
+            if had_session_hits || self.base_vault_hits != hits {
                 self.set_vault_hits(hits, cx);
             }
             if host_is_local && self.mode == Mode::Jump {
@@ -1008,7 +1009,7 @@ impl Palette {
             self.set_vault_hits(hits, cx);
             return;
         }
-        if self.vault_hits != hits {
+        if self.base_vault_hits != hits {
             self.set_vault_hits(hits, cx);
         }
     }
@@ -1063,20 +1064,26 @@ impl Palette {
         self.selected
     }
 
-    pub fn set_vault_hits(&mut self, hits: Vec<VaultHit>, cx: &mut Context<Self>) {
+    fn refresh_merged_vault_hits(&mut self, cx: &mut Context<Self>) {
         let allow_local_session_hits = self.session_search_enabled
             && self
                 .history_context
                 .as_ref()
                 .is_none_or(|(host, _)| host.is_local());
-        self.vault_hits = if !allow_local_session_hits || self.session_search_hits.is_empty() {
-            hits
+        if !allow_local_session_hits || self.session_search_hits.is_empty() {
+            self.vault_hits.clone_from(&self.base_vault_hits);
         } else {
-            merge_session_search_into_vault(&hits, &self.session_search_hits)
-        };
+            self.vault_hits =
+                merge_session_search_into_vault(&self.base_vault_hits, &self.session_search_hits);
+        }
         self.rebuild_projects();
         self.recompute_all_matches(cx);
         cx.notify();
+    }
+
+    pub fn set_vault_hits(&mut self, hits: Vec<VaultHit>, cx: &mut Context<Self>) {
+        self.base_vault_hits = hits;
+        self.refresh_merged_vault_hits(cx);
     }
 
     /// Enables or disables non-blocking daemon full-text session search (`Request::SearchSessions`)
@@ -1087,6 +1094,22 @@ impl Palette {
             self.session_search_generation = self.session_search_generation.wrapping_add(1);
             self.session_search_task = None;
             self.session_search_hits.clear();
+            self.vault_hits.clone_from(&self.base_vault_hits);
+            self.rebuild_projects();
+            if self.vault_hits.is_empty() {
+                self.vault_matches.clear();
+            } else {
+                self.vault_matches = filter_vault(
+                    &self.vault_hits,
+                    &self.query,
+                    self.scope,
+                    self.agent_filter,
+                    self.project_filter.as_deref(),
+                    self.workspace_path.as_deref(),
+                    &self.project_paths,
+                );
+            }
+            self.clamp_selected();
         }
     }
 
@@ -1104,15 +1127,14 @@ impl Palette {
                 .as_ref()
                 .is_some_and(|(host, _)| host.is_remote())
         {
-            self.session_search_hits.clear();
+            if !self.session_search_hits.is_empty() {
+                self.session_search_hits.clear();
+                self.refresh_merged_vault_hits(cx);
+            }
             return;
         }
         self.session_search_hits = hits;
-        self.vault_hits =
-            merge_session_search_into_vault(&self.vault_hits, &self.session_search_hits);
-        self.rebuild_projects();
-        self.recompute_all_matches(cx);
-        cx.notify();
+        self.refresh_merged_vault_hits(cx);
     }
 
     fn schedule_session_search(&mut self, cx: &mut Context<Self>) {
@@ -1125,11 +1147,18 @@ impl Palette {
                 .as_ref()
                 .is_some_and(|(host, _)| host.is_remote())
         {
+            if !self.session_search_hits.is_empty() {
+                self.session_search_hits.clear();
+                self.refresh_merged_vault_hits(cx);
+            }
             return;
         }
         let query = self.query.trim().to_owned();
         if query.chars().count() < 2 {
-            self.session_search_hits.clear();
+            if !self.session_search_hits.is_empty() {
+                self.session_search_hits.clear();
+                self.refresh_merged_vault_hits(cx);
+            }
             return;
         }
         let generation = self.session_search_generation;
@@ -1137,15 +1166,33 @@ impl Palette {
         let cwd = match self.scope {
             VaultScope::All => None,
             VaultScope::Workspace => self.workspace_path.clone(),
-            VaultScope::Project => self
-                .project_paths
-                .first()
-                .cloned()
-                .or_else(|| self.workspace_path.clone()),
+            VaultScope::Project => match self.project_paths.as_slice() {
+                [] => self.workspace_path.clone(),
+                [single] => Some(single.clone()),
+                _ => None,
+            },
         };
+        let project_paths_filter =
+            if self.scope == VaultScope::Project && self.project_paths.len() > 1 {
+                Some(self.project_paths.clone())
+            } else {
+                None
+            };
         #[cfg(test)]
         let search_call = self.session_search_call.clone();
         self.session_search_task = Some(cx.spawn(async move |this, cx| {
+            #[cfg(not(test))]
+            {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let still_current = this
+                    .update(cx, |this, _| this.session_search_generation == generation)
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+            }
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1156,7 +1203,14 @@ impl Palette {
                     query_daemon_session_search(&query, agent, cwd, Some(20))
                 })
                 .await;
-            if let Ok(hits) = result {
+            if let Ok(mut hits) = result {
+                if let Some(paths) = project_paths_filter {
+                    hits.retain(|hit| {
+                        paths
+                            .iter()
+                            .any(|p| krill_proto::agent_history::path_inside_or_equal(&hit.cwd, p))
+                    });
+                }
                 this.update(cx, |this, cx| {
                     if this.session_search_generation == generation {
                         this.set_session_search_hits(hits, cx);
@@ -1214,6 +1268,7 @@ impl Palette {
                     }
                 });
             }
+            self.schedule_session_search(cx);
             cx.notify();
         }
     }
@@ -1230,6 +1285,7 @@ impl Palette {
                     }
                 });
             }
+            self.schedule_session_search(cx);
             cx.notify();
         }
     }
@@ -1264,6 +1320,9 @@ impl Palette {
         self.workspace_path = workspace;
         self.project_paths = project;
         self.recompute_all_matches(cx);
+        if self.scope != VaultScope::All {
+            self.schedule_session_search(cx);
+        }
         cx.notify();
     }
 
@@ -3319,5 +3378,201 @@ mod session_search_merge_tests {
         assert_eq!(merged[0].score, 95);
         assert_eq!(merged[1].agent, VaultAgent::Codex);
         assert_eq!(merged[1].id, "sess-2");
+    }
+
+    #[gpui::test]
+    fn clearing_query_removes_daemon_session_search_hits_from_vault_and_projects(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|window, cx| Palette::new(Vec::new(), window, cx));
+        cx.update(|window, cx| view.update(cx, |p, cx| p.focus(window, cx)));
+        cx.run_until_parked();
+
+        let base_hit = VaultHit {
+            agent: VaultAgent::Claude,
+            id: "base-1".into(),
+            cwd: "/tmp/base-repo".into(),
+            modified: 100,
+            title: "Base session".into(),
+            summary: String::new(),
+            snippet: String::new(),
+            role: String::new(),
+            score: 10,
+        };
+        let mock_search: SessionSearchCall = Arc::new(|query, _, _, _| {
+            Ok(vec![SessionSearchHit {
+                agent: "claude".into(),
+                session_id: "fts-only-1".into(),
+                cwd: "/tmp/ephemeral-fts-repo".into(),
+                title: format!("FTS {query}"),
+                snippet: "oauth token refresh".into(),
+                role: "assistant".into(),
+                match_ranges: Vec::new(),
+                updated_at_ms: 200_000,
+                score: 90,
+                resume_command: "claude --resume fts-only-1".into(),
+            }])
+        });
+
+        cx.update(|_, cx| {
+            view.update(cx, |p, cx| {
+                p.set_session_search_enabled(true);
+                p.session_search_call = Some(mock_search);
+                p.set_vault_hits(vec![base_hit.clone()], cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.simulate_input("oauth");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let p = view.read(cx);
+            assert!(p.vault_hits.iter().any(|h| h.id == "fts-only-1"));
+            assert!(p.projects.iter().any(|proj| proj == "ephemeral-fts-repo"));
+        });
+
+        // Clear the query back to empty: daemon hits and their project chip must vanish.
+        let input = cx.update(|_, cx| view.read(cx).input().clone());
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let p = view.read(cx);
+            assert!(p.session_search_hits().is_empty());
+            assert_eq!(p.vault_hits, vec![base_hit]);
+            assert!(
+                !p.projects.iter().any(|proj| proj == "ephemeral-fts-repo"),
+                "clearing query must purge daemon-only project chips"
+            );
+            assert!(
+                p.vault_matches().all(|h| h.id != "fts-only-1"),
+                "clearing query must remove daemon-only hits from vault_matches"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn project_scope_multi_worktree_and_filter_changes_rerun_session_search(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+        type RecordedSearchCalls = Vec<(String, Option<String>, Option<String>)>;
+
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|window, cx| Palette::new(Vec::new(), window, cx));
+        cx.update(|window, cx| view.update(cx, |p, cx| p.focus(window, cx)));
+        cx.run_until_parked();
+
+        let recorded: Arc<Mutex<RecordedSearchCalls>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let mock_search: SessionSearchCall = Arc::new(move |query, agent, cwd, _| {
+            recorded_bg
+                .lock()
+                .unwrap()
+                .push((query.to_owned(), agent, cwd));
+            Ok(vec![
+                SessionSearchHit {
+                    agent: "claude".into(),
+                    session_id: "wt1-hit".into(),
+                    cwd: "/work/repo-wt1".into(),
+                    title: "WT1 oauth fix".into(),
+                    snippet: "oauth in wt1".into(),
+                    role: "assistant".into(),
+                    match_ranges: Vec::new(),
+                    updated_at_ms: 100_000,
+                    score: 80,
+                    resume_command: "claude --resume wt1-hit".into(),
+                },
+                SessionSearchHit {
+                    agent: "codex".into(),
+                    session_id: "wt2-hit".into(),
+                    cwd: "/work/repo-wt2".into(),
+                    title: "WT2 oauth fix".into(),
+                    snippet: "oauth in wt2".into(),
+                    role: "assistant".into(),
+                    match_ranges: Vec::new(),
+                    updated_at_ms: 200_000,
+                    score: 95,
+                    resume_command: "codex resume wt2-hit".into(),
+                },
+                SessionSearchHit {
+                    agent: "claude".into(),
+                    session_id: "unrelated-hit".into(),
+                    cwd: "/work/other-project".into(),
+                    title: "Unrelated oauth".into(),
+                    snippet: "oauth elsewhere".into(),
+                    role: "assistant".into(),
+                    match_ranges: Vec::new(),
+                    updated_at_ms: 300_000,
+                    score: 99,
+                    resume_command: "claude --resume unrelated-hit".into(),
+                },
+            ])
+        });
+
+        cx.update(|_, cx| {
+            view.update(cx, |p, cx| {
+                p.set_session_search_enabled(true);
+                p.session_search_call = Some(mock_search);
+                p.set_scope_paths(
+                    Some("/work/repo-wt1".into()),
+                    vec!["/work/repo-wt1".into(), "/work/repo-wt2".into()],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        // Start in All scope, type query, then switch scope to Project and agent filter to Codex.
+        cx.simulate_input("oauth");
+        cx.run_until_parked();
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+
+        cx.update(|_, cx| {
+            view.update(cx, |p, cx| p.set_scope(VaultScope::Project, cx));
+        });
+        cx.run_until_parked();
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                2,
+                "set_scope must immediately re-run daemon session search"
+            );
+            assert_eq!(
+                calls[1].2, None,
+                "Project scope with multiple worktrees must omit single-cwd RPC filter"
+            );
+        }
+        cx.update(|_, cx| {
+            let p = view.read(cx);
+            let matched_ids: Vec<&str> = p.vault_matches().map(|h| h.id.as_str()).collect();
+            assert!(
+                matched_ids.contains(&"wt1-hit") && matched_ids.contains(&"wt2-hit"),
+                "Project scope with multiple worktrees must include hits from the second worktree: {matched_ids:?}"
+            );
+            assert!(
+                !matched_ids.contains(&"unrelated-hit"),
+                "Project scope must exclude hits outside project_paths: {matched_ids:?}"
+            );
+        });
+
+        cx.update(|_, cx| {
+            view.update(cx, |p, cx| p.set_agent_filter(Some(VaultAgent::Codex), cx));
+        });
+        cx.run_until_parked();
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                3,
+                "set_agent_filter must immediately re-run daemon session search"
+            );
+            assert_eq!(calls[2].1.as_deref(), Some("codex"));
+        }
     }
 }

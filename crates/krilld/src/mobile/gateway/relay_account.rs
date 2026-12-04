@@ -29,7 +29,7 @@ impl Gateway {
                     state.relay = None;
                     state.publication.session = None;
                     if state.mode == ConnectMode::Tunnel {
-                        state.devices.clear_ticket();
+                        state.devices.clear_all_tickets();
                     }
                     (state.publication.origin.clone(), session)
                 };
@@ -176,7 +176,7 @@ impl Gateway {
             return Err(error);
         }
         if changed_owner {
-            state.devices.clear_ticket();
+            state.devices.clear_all_tickets();
         }
         let email = session.email.clone();
         state.publication.session = Some(session.clone());
@@ -243,6 +243,8 @@ mod tests {
             let mut state = lock(&gateway.shared.state);
             state.publication.origin = origin.clone();
             state.relay_owner = Some("previous-owner".into());
+            state.devices.mint(now_ms(), true).unwrap();
+            state.devices.mint_install(now_ms(), true).unwrap();
             state.publication.rid.clone()
         };
         let server = thread::spawn(move || {
@@ -292,16 +294,35 @@ mod tests {
             let state = lock(&gateway.shared.state);
             assert_ne!(state.publication.rid, previous_rid);
             assert_eq!(state.relay_owner.as_deref(), Some("test-owner"));
+            assert!(
+                state.devices.ticket(now_ms()).is_none(),
+                "changed_owner must clear desktop QR ticket"
+            );
+            assert!(
+                state.devices.install_ticket(now_ms()).is_none(),
+                "changed_owner must clear install handoff ticket"
+            );
         }
         assert_eq!(poll["email"], "test@example.test");
         assert!(!poll.to_string().contains("private-account"));
         let status = gateway.relay_account("relay_auth_status").unwrap();
         assert!(!status.to_string().contains("private-account"));
+        {
+            let mut state = lock(&gateway.shared.state);
+            state.mode = ConnectMode::Tunnel;
+            state.devices.mint(now_ms(), true).unwrap();
+            state.devices.mint_install(now_ms(), true).unwrap();
+        }
         assert_eq!(
             gateway.relay_account("relay_auth_logout").unwrap()["revoked"],
             true
         );
-        assert!(lock(&gateway.shared.state).account.session.is_none());
+        {
+            let state = lock(&gateway.shared.state);
+            assert!(state.account.session.is_none());
+            assert!(state.devices.ticket(now_ms()).is_none());
+            assert!(state.devices.install_ticket(now_ms()).is_none());
+        }
         server.join().unwrap();
     }
 }

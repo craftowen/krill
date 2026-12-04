@@ -1379,6 +1379,7 @@
         generation,
         retryAt: 0,
         blocked: !1,
+        route: null,
       };
       const status = (phase, message) => {
         ((state = {
@@ -1388,6 +1389,7 @@
           retryAt: Math.max(retryNotBefore, nextRetryAt),
           retryCount,
           blocked: authBlocked,
+          route: timing?.route || null,
           timings: timings(),
         }),
           options.onStatus?.(state));

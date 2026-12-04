@@ -2568,20 +2568,19 @@ fn paired_mobile_ws_denies_desktop_admin_mobile_requests() {
 #[test]
 fn install_handoff_validates_preconditions_before_minting_or_rotating_ticket() {
     let (_registry, gateway) = start();
-    // Case 1: unready Tunnel mode (relay = None) with no prior ticket must not mint or store install_offer.
+    // Case 1: unready Tunnel mode (relay = None) with no prior ticket must not mint an install ticket.
     {
         let mut s = lock(&gateway.shared.state);
         s.mode = ConnectMode::Tunnel;
         s.relay = None;
-        s.devices.clear_ticket();
-        s.install_offer = None;
+        s.devices.clear_all_tickets();
     }
     let reply = gateway.install_handoff();
     assert_eq!(reply["ok"], false, "expected error: {reply}");
     {
         let s = lock(&gateway.shared.state);
         assert!(s.devices.ticket(now_ms()).is_none());
-        assert!(s.install_offer.is_none());
+        assert!(s.devices.install_ticket(now_ms()).is_none());
     }
     // Case 2: an existing desktop QR ticket must not be rotated/invalidated when handoff fails.
     let existing_token = {
@@ -2596,6 +2595,103 @@ fn install_handoff_validates_preconditions_before_minting_or_rotating_ticket() {
             s.devices.ticket(now_ms()).map(|t| t.token),
             Some(existing_token)
         );
-        assert!(s.install_offer.is_none());
+        assert!(s.devices.install_ticket(now_ms()).is_none());
     }
+}
+
+#[test]
+fn cancel_pairing_ticket_clears_install_ticket_and_closes_listeners() {
+    let (_registry, gateway) = start();
+    let (_, ticket) = offer(&gateway);
+    let install = lock(&gateway.shared.state)
+        .devices
+        .mint_install(now_ms(), true)
+        .unwrap();
+    assert!(!lock(&gateway.shared.state).listeners.is_empty());
+
+    assert_eq!(
+        gateway.request(MobileRequest::CancelPairingTicket),
+        MobileReply::Revoked { count: 0 }
+    );
+    let state = lock(&gateway.shared.state);
+    assert!(state.devices.ticket(now_ms()).is_none());
+    assert!(state.devices.install_ticket(now_ms()).is_none());
+    assert!(
+        state
+            .devices
+            .pairing_secret(&ticket.token, now_ms())
+            .is_err()
+    );
+    assert!(
+        state
+            .devices
+            .pairing_secret(&install.token, now_ms())
+            .is_err()
+    );
+    assert!(state.listeners.is_empty());
+}
+
+#[test]
+fn relay_auth_logout_clears_install_ticket_and_closes_listeners() {
+    let (_registry, gateway) = start();
+    let _ = offer(&gateway);
+    let install = {
+        let mut state = lock(&gateway.shared.state);
+        state.mode = ConnectMode::Tunnel;
+        state.devices.mint_install(now_ms(), true).unwrap()
+    };
+    assert!(!lock(&gateway.shared.state).listeners.is_empty());
+
+    let MobileReply::Workflow(reply) = gateway.request_local(MobileRequest::Workflow(
+        "{\"action\":\"relay_auth_logout\"}".into(),
+    )) else {
+        panic!("logout reply")
+    };
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["data"]["signed_in"], false);
+
+    until(|| lock(&gateway.shared.state).listeners.is_empty());
+    let state = lock(&gateway.shared.state);
+    assert!(state.devices.ticket(now_ms()).is_none());
+    assert!(state.devices.install_ticket(now_ms()).is_none());
+    assert!(
+        state
+            .devices
+            .pairing_secret(&install.token, now_ms())
+            .is_err()
+    );
+}
+
+#[test]
+fn revoking_last_device_individually_clears_install_ticket_and_closes_listeners() {
+    let (_registry, gateway) = start();
+    let (port, ticket) = offer(&gateway);
+    let mut phone = Client::pair(port, &ticket);
+    phone.ipc();
+    let install = lock(&gateway.shared.state)
+        .devices
+        .mint_install(now_ms(), true)
+        .unwrap();
+    assert_eq!(lock(&gateway.shared.state).devices.active_count(), 1);
+    assert!(!lock(&gateway.shared.state).listeners.is_empty());
+
+    let reply = gateway.request(MobileRequest::RevokeDevice {
+        device_id: Some(phone.device.clone()),
+        all: false,
+    });
+    assert_eq!(reply, MobileReply::Revoked { count: 1 });
+    assert!(receive(&mut phone.socket).is_err());
+
+    let state = lock(&gateway.shared.state);
+    assert_eq!(state.devices.active_count(), 0);
+    assert!(state.devices.ticket(now_ms()).is_none());
+    assert!(state.devices.install_ticket(now_ms()).is_none());
+    assert!(
+        state
+            .devices
+            .pairing_secret(&install.token, now_ms())
+            .is_err()
+    );
+    assert!(state.listeners.is_empty());
 }
