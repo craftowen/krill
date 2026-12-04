@@ -84,14 +84,24 @@ const UNSUPPORTED_ERRNO: i32 = libc::EOPNOTSUPP;
 /// `WSAEOPNOTSUPP` (translated to/from POSIX `EOPNOTSUPP` by `control::wire_errno`).
 #[cfg(windows)]
 const UNSUPPORTED_ERRNO: i32 = 10_045;
+/// Operation-timed-out errno translated identically across macOS/Linux/Windows by `control::wire_errno`.
+#[cfg(unix)]
+const TIMED_OUT_ERRNO: i32 = libc::ETIMEDOUT;
+/// `WSAETIMEDOUT` (translated to/from POSIX `ETIMEDOUT` by `control::wire_errno`).
+#[cfg(windows)]
+const TIMED_OUT_ERRNO: i32 = 10_060;
 #[cfg(not(test))]
 const FORK_HANDOFF_READY_WAIT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const FORK_HANDOFF_READY_WAIT: Duration = Duration::from_secs(2);
 #[cfg(not(test))]
-const REWIND_TERMINATE_WAIT: Duration = Duration::from_millis(500);
+const REWIND_TERMINATE_WAIT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const REWIND_TERMINATE_WAIT: Duration = Duration::from_millis(150);
+/// Maximum `chat_poll` pages read when assembling a generic fork handoff (64 * 512 KiB = 32 MiB).
+const MAX_FORK_POLL_PAGES: usize = 64;
+/// Maximum normalized `ChatItem`s accumulated across paginated `chat_poll` calls for generic fork.
+const MAX_FORK_POLL_ITEMS: usize = 8_192;
 /// 감시 스레드에서 보존 기간·전역 디스크 상한을 확인하는 간격.
 const GC_INTERVAL: Duration = Duration::from_secs(60);
 /// holder가 `Session`에 크기를 싣지 않아 PTY에서 읽지 못했을 때.
@@ -2284,7 +2294,7 @@ impl Registry {
                 None,
             )
         } else {
-            let full = self.chat_poll(old, 0);
+            let items = collect_paginated_chat_items(|offset| self.chat_poll(old, offset));
             let agent_label = if !resolved.agent.is_empty() {
                 resolved.agent.as_str()
             } else if let Some(s) = &stored {
@@ -2294,7 +2304,7 @@ impl Registry {
             };
             let result = crate::agent_history::fork_rewind::build_generic_fork_handoff(
                 agent_label,
-                &full.items,
+                &items,
                 turn_index,
                 message_id,
                 state.as_deref(),
@@ -2601,14 +2611,70 @@ impl Registry {
                     Some(&resolved.session_id),
                 )
                 .map_err(|e| os(&e))?;
-                Some((
-                    canonical.to_owned(),
-                    profile.clone(),
+                let new_session = self
+                    .reserve_session_id(Some(old))
+                    .map_err(|error| os(&error))?;
+                let cwd_path = {
+                    use krill_proto::os::ffi::OsStrExt as _;
+                    PathBuf::from(std::ffi::OsStr::from_bytes(&cwd))
+                };
+                // Prepare bot launch inputs BEFORE terminating `old` so bot MCP config,
+                // instructions, model/effort overrides, and bindings are preserved across rewind.
+                let bots_mgr = if let Some(existing) = self.bots_if_initialized() {
+                    Some(Arc::clone(existing))
+                } else if stored
+                    .as_ref()
+                    .is_some_and(|s| s.bot_instructions.is_some())
+                    || state
+                        .as_deref()
+                        .is_some_and(|d| d.join("bots").join("runtime-bindings.json").is_file())
+                {
+                    self.bots().ok().cloned()
+                } else {
+                    None
+                };
+                let bot_launch = if let Some(ref bots) = bots_mgr {
+                    bots.ensure_runtime_rehydrated(self);
+                    match bots.prepare_resume_launch(
+                        old,
+                        new_session,
+                        &cwd_path,
+                        stored.as_ref().and_then(|s| s.bot_instructions.as_deref()),
+                        stored
+                            .as_ref()
+                            .and_then(|s| s.launched_at)
+                            .unwrap_or(0)
+                            .saturating_mul(1000),
+                    ) {
+                        Ok(bl) => bl,
+                        Err(err) => {
+                            tracing::warn!(
+                                session = old.0,
+                                error = %err,
+                                "bot rewind launch preparation failed"
+                            );
+                            if bots.is_bot_session(old) {
+                                return Err(Failure::Os(libc::EIO));
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                Some(RewindRespawnPlan {
+                    new_session,
+                    canonical: canonical.to_owned(),
+                    profile: profile.clone(),
                     permission,
                     cwd,
                     size,
                     account,
-                ))
+                    bot_guard: RewindBotGrantGuard {
+                        bots: bots_mgr,
+                        launch: bot_launch,
+                    },
+                })
             } else {
                 None
             }
@@ -2623,19 +2689,11 @@ impl Registry {
         };
 
         // Phase 2: terminate the live PTY BEFORE rewriting `<sid>.jsonl` so the old agent process
-        // cannot append stale turns on top of the truncated transcript.
+        // cannot append stale turns on top of the truncated transcript. Do NOT remove `old` yet so
+        // any bot binding stays intact until Phase 4 rebinds `old -> new`.
         if pty_alive {
             let holder = self.holder.as_ref().ok_or(Failure::NoHolder)?;
             self.terminate_session_before_rewind(holder, old)?;
-        } else if has_old
-            && exited_old
-            && let Some(holder) = self.holder.as_ref()
-        {
-            holder
-                .request(|req| ToHolder::Release { req, id: old })
-                .ok();
-            self.mark_closed(old);
-            self.remove(old);
         }
 
         // Phase 3: atomically back up and truncate the transcript on disk.
@@ -2659,63 +2717,184 @@ impl Registry {
             .map_err(|e| rewind_io_err(&e))?
         };
 
-        // Phase 4: spawn the resumed Claude session on the rewound `<sid>`.
+        // Phase 4: spawn the resumed Claude session on the rewound `<sid>` (preserving bot MCP,
+        // instructions, overrides, chat log, and runtime binding when `old` is a bot session).
         let mut target_session = old;
-        if let Some((canonical, profile, permission, cwd, size, account)) = respawn_plan
+        if let Some(mut plan) = respawn_plan
             && let Some(holder) = self.holder.as_ref()
         {
-            let new_session = self
-                .reserve_session_id(Some(old))
-                .map_err(|error| os(&error))?;
+            let cwd_path = {
+                use krill_proto::os::ffi::OsStrExt as _;
+                PathBuf::from(std::ffi::OsStr::from_bytes(&plan.cwd))
+            };
+            let mut effective_profile = plan.profile;
+            if let Some(ref bl) = plan.bot_guard.launch {
+                let overrides = krill_proto::agent::LaunchOverrides {
+                    model: bl.model.clone(),
+                    effort: bl.effort.clone(),
+                };
+                if !overrides.is_empty()
+                    && let Err(err) = krill_proto::agent::apply_launch_overrides(
+                        &plan.canonical,
+                        &mut effective_profile,
+                        &overrides,
+                    )
+                {
+                    tracing::warn!(
+                        session = old.0,
+                        error = %err,
+                        "ignoring invalid bot launch override during rewind"
+                    );
+                }
+            }
+            let is_bot_home = plan
+                .bot_guard
+                .launch
+                .as_ref()
+                .and_then(|bl| bl.mcp_cfg.bot_home.as_deref())
+                .is_some_and(|h| crate::agent::same_workspace_dir(&cwd_path, h));
             crate::agent::pre_trust_workspace_with_state(
-                &profile,
-                &cwd,
-                account.as_ref(),
+                &effective_profile,
+                &plan.cwd,
+                plan.account.as_ref(),
                 state.as_deref(),
-                false,
+                is_bot_home,
             );
-            let (launch, remembered_sid, account) = crate::agent::resume_in(
-                &profile,
-                permission,
-                new_session,
+            if let Some(bot_home) = plan
+                .bot_guard
+                .launch
+                .as_ref()
+                .and_then(|bl| bl.mcp_cfg.bot_home.as_deref())
+                && !is_bot_home
+            {
+                use krill_proto::os::ffi::OsStrExt as _;
+                crate::agent::pre_trust_workspace_with_state(
+                    &effective_profile,
+                    bot_home.as_os_str().as_bytes(),
+                    plan.account.as_ref(),
+                    state.as_deref(),
+                    true,
+                );
+            }
+            let instructions = plan
+                .bot_guard
+                .launch
+                .as_ref()
+                .map(|bl| bl.instructions.as_str())
+                .or_else(|| stored.as_ref().and_then(|s| s.bot_instructions.as_deref()));
+            let effective_permission = plan
+                .bot_guard
+                .launch
+                .as_ref()
+                .map_or(plan.permission, |bl| bl.permission_mode);
+            let (mut launch, remembered_sid, account) = crate::agent::resume_in_with_bot_mcp(
+                &effective_profile,
+                effective_permission,
+                plan.new_session,
                 state.as_deref(),
                 Some(&resolved.session_id),
-                account.as_ref(),
+                plan.account.as_ref(),
+                plan.bot_guard.launch.as_ref().map(|_| cwd_path.as_path()),
+                plan.bot_guard.launch.as_ref().map(|bl| &bl.mcp_cfg),
+                instructions,
             )
             .map_err(|e| {
-                self.discard_settings(new_session);
+                self.discard_settings(plan.new_session);
                 os(&e)
             })?;
+            if let Some(ref bl) = plan.bot_guard.launch {
+                launch.env.extend(bl.extra_env.clone());
+            }
             let metadata = control::AgentLaunch {
-                profile: canonical,
-                permission,
+                profile: plan.canonical,
+                permission: effective_permission,
             };
-            self.agents
-                .remember_session(
-                    new_session,
+            if let Err(e) = self
+                .agents
+                .remember_resumed_session(
+                    plan.new_session,
+                    old,
                     &metadata,
                     remembered_sid.or_else(|| Some(resolved.session_id.clone())),
-                    cwd.clone(),
+                    Some(resolved.transcript_path.clone()),
+                    plan.cwd.clone(),
                     account,
+                    stored.as_ref().and_then(|s| s.launched_at),
                 )
-                .map_err(|e| {
-                    self.discard_settings(new_session);
-                    os(&e)
-                })?;
+                .and_then(|()| match instructions {
+                    Some(text) => self
+                        .agents
+                        .remember_bot_instructions(plan.new_session, text),
+                    None => Ok(()),
+                })
+            {
+                self.discard_settings(plan.new_session);
+                self.agents.forget(plan.new_session);
+                return Err(os(&e));
+            }
             self.agents.bind_discovered_session(
-                new_session,
+                plan.new_session,
                 &resolved.session_id,
                 Some(Path::new(&resolved.transcript_path)),
             );
-            let (spawned, _) = self.spawn_holder(
+            if let Some(store) = &self.store
+                && let Err(e) = store.inherit_history(plan.new_session, old)
+            {
+                self.discard_settings(plan.new_session);
+                self.agents.forget(plan.new_session);
+                return Err(os(&e));
+            }
+            let (spawned, pid) = match self.spawn_holder(
                 holder,
-                new_session,
+                plan.new_session,
                 launch.argv,
                 launch.env,
-                cwd,
-                size.cols,
-                size.rows,
-            )?;
+                plan.cwd,
+                plan.size.cols,
+                plan.size.rows,
+            ) {
+                Ok(spawned) => spawned,
+                Err(e) => {
+                    if let Some(store) = &self.store {
+                        store.discard_inherited_history(plan.new_session);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(dir) = state.as_deref() {
+                crate::bots::chat_log::inherit_log(dir, old, spawned).ok();
+            }
+            // Rebind bot ownership BEFORE removing `old` so `self.remove(old)` never drops the
+            // bot binding, external links, group chat routing, or launch token.
+            if let (Some(bots), Some(bl)) =
+                (plan.bot_guard.bots.as_ref(), plan.bot_guard.launch.take())
+            {
+                if let Some(rebound) =
+                    bots.rebind_session(self, old, spawned, pid, bl.grant_token.clone(), true)
+                {
+                    bots.revoke_launch_token(rebound.previous_token.as_ref());
+                } else {
+                    bots.adopt_resumed_session_with_prompt(
+                        self,
+                        &bl.bot_id,
+                        spawned,
+                        pid,
+                        bl.grant_token,
+                        bl.created_at_ms,
+                        None,
+                    );
+                }
+            }
+            let still_has_old = {
+                let mut st = lock(&self.state);
+                st.resumed.insert(old);
+                st.sessions.contains_key(&old)
+            };
+            if still_has_old {
+                holder.notify(|req| ToHolder::Release { req, id: old }).ok();
+                self.mark_closed(old);
+                self.remove(old);
+            }
             target_session = spawned;
         }
 
@@ -2726,21 +2905,25 @@ impl Registry {
         })
     }
 
-    /// Cleanly terminates `old` via the holder and waits briefly for process exit/PTY close
+    /// Cleanly terminates `old` via the holder and waits for process exit/PTY close
     /// before rewriting its transcript on disk.
+    ///
+    /// Leaves `old` out of `closing`/`removed` so bot bindings survive until Phase 4 rebinds
+    /// `old -> new`, and returns `TIMED_OUT_ERRNO` (`ETIMEDOUT`/`WSAETIMEDOUT`) if `old` has not
+    /// exited before `REWIND_TERMINATE_WAIT` instead of corrupting `<sid>.jsonl` while the old
+    /// process runs.
     fn terminate_session_before_rewind(
         &self,
         holder: &Holder,
         old: SessionId,
     ) -> Result<(), Failure> {
         let tap = self.session_tap(old);
-        let first = {
-            let mut st = lock(&self.state);
+        {
+            let st = lock(&self.state);
             if !st.sessions.contains_key(&old) || st.exited.contains_key(&old) {
                 return Ok(());
             }
-            st.closing.insert(old)
-        };
+        }
         self.cancel_queued_account_switch(old);
         let end = |req| {
             if holder.version() >= TERMINATE_SINCE {
@@ -2755,22 +2938,17 @@ impl Registry {
         };
         match holder.request(end) {
             Ok((FromHolder::Done { .. }, _)) => {}
-            Ok((FromHolder::Failed { errno, .. }, _)) if errno == libc::ESRCH => {}
-            other => {
-                let mut st = lock(&self.state);
-                if st.sessions.contains_key(&old) && !st.exited.contains_key(&old) && first {
-                    st.closing.remove(&old);
-                }
-                return Err(match other {
-                    Ok((FromHolder::Failed { errno, .. }, _)) => Failure::Os(errno),
-                    Ok(_) => Failure::Os(libc::EIO),
-                    Err(_) => Failure::NoHolder,
-                });
+            Ok((FromHolder::Failed { errno, .. }, _)) if errno == libc::ESRCH => {
+                return Ok(());
             }
+            Ok((FromHolder::Failed { errno, .. }, _)) => return Err(Failure::Os(errno)),
+            Ok(_) => return Err(Failure::Os(libc::EIO)),
+            Err(_) => return Err(Failure::NoHolder),
         }
         let deadline = Instant::now() + REWIND_TERMINATE_WAIT;
+        let mut stopped = false;
         while Instant::now() < deadline {
-            let stopped = {
+            stopped = {
                 let st = lock(&self.state);
                 !st.sessions.contains_key(&old) || st.exited.contains_key(&old)
             } || tap.as_ref().is_some_and(|t| t.pulse().closed);
@@ -2779,10 +2957,68 @@ impl Registry {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        lock(&self.state).resumed.insert(old);
-        self.mark_closed(old);
+        if !stopped {
+            tracing::warn!(
+                session = old.0,
+                "timed out waiting for session to exit before transcript rewind"
+            );
+            return Err(Failure::Os(TIMED_OUT_ERRNO));
+        }
         Ok(())
     }
+}
+
+/// Paginates `chat_poll` from offset 0 until EOF (`next_offset <= offset`) or safe page/item caps.
+fn collect_paginated_chat_items(
+    mut poll_page: impl FnMut(u64) -> krill_proto::agent_history::ChatPollSnapshot,
+) -> Vec<krill_proto::agent_history::ChatItem> {
+    let mut items = Vec::new();
+    let mut offset = 0u64;
+    for _ in 0..MAX_FORK_POLL_PAGES {
+        let page = poll_page(offset);
+        if page.reset && offset > 0 {
+            items.clear();
+            offset = 0;
+        }
+        let remaining = MAX_FORK_POLL_ITEMS.saturating_sub(items.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = page.items.len().min(remaining);
+        items.extend(page.items.into_iter().take(take));
+        if items.len() >= MAX_FORK_POLL_ITEMS {
+            break;
+        }
+        if page.next_offset <= offset {
+            break;
+        }
+        offset = page.next_offset;
+    }
+    items
+}
+
+struct RewindBotGrantGuard {
+    bots: Option<Arc<crate::bots::BotsManager>>,
+    launch: Option<crate::bots::runtime::BotAccountSwitchLaunch>,
+}
+
+impl Drop for RewindBotGrantGuard {
+    fn drop(&mut self) {
+        if let (Some(bots), Some(bl)) = (self.bots.as_ref(), self.launch.take()) {
+            bots.revoke_launch_token(bl.grant_token.as_ref());
+        }
+    }
+}
+
+struct RewindRespawnPlan {
+    new_session: SessionId,
+    canonical: String,
+    profile: krill_proto::agent::Profile,
+    permission: krill_proto::agent::Permission,
+    cwd: Vec<u8>,
+    size: WinSize,
+    account: Option<crate::agent::control::LaunchAccount>,
+    bot_guard: RewindBotGrantGuard,
 }
 
 /// 진행 중인 `Resume` 표시. 살아 있는 동안 같은 `old`의 `resume`은 거부된다.
@@ -9652,7 +9888,7 @@ mod orchestration_delivery_tests {
         reg.agents
             .bind_discovered_session(claude_sid, conv_id, Some(&transcript));
 
-        let (master1, _peer1) = UnixStream::pair()?;
+        let (master1, peer1) = UnixStream::pair()?;
         let session1 = Session::start(
             claude_sid,
             OwnedFd::from(master1),
@@ -9729,6 +9965,9 @@ mod orchestration_delivery_tests {
             holder_link
                 .send(&FromHolder::Done { req: term_req }.encode().unwrap(), &[])
                 .unwrap();
+            // Simulate the terminated child closing its slave PTY so `terminate_session_before_rewind`
+            // observes process exit before rewriting `<sid>.jsonl`.
+            drop(peer1);
 
             // 2. Spawn new resumed session AFTER transcript has been rewritten!
             let pkt2 = holder_link.recv().unwrap().unwrap();
@@ -9937,6 +10176,403 @@ mod orchestration_delivery_tests {
 
         drop(reg);
         std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn rewind_claude_session_fails_with_timeout_when_old_process_does_not_exit() -> io::Result<()> {
+        use crate::holder::link::Link;
+        use crate::os::OwnedFd;
+        use krill_proto::agent::Permission;
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use krill_proto::os::net::UnixStream;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("krill-rewind-timeout-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let fake_bin = dir.join("claude");
+        std::fs::write(&fake_bin, "#!/bin/sh\nprintf '2.1.299\\n'\n")?;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(
+            dir.join(krill_proto::agent::FILE_NAME),
+            format!(
+                "permission = \"manual\"\n[agent.claude]\nname = \"Claude\"\nlaunch = [{:?}]\n",
+                fake_bin.to_str().unwrap(),
+            ),
+        )?;
+
+        let (daemon_end, holder_end) = UnixStream::pair()?;
+        holder_end.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for m in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: std::process::id(),
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&m.encode().unwrap(), &[])?;
+        }
+        let (holder, link, _, _) = Holder::connect(OwnedFd::from(daemon_end))?;
+        let reg = Arc::new(Registry::new(Some((holder, Vec::new())), Some(&dir)));
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+
+        let claude_sid = SessionId(75);
+        let conv_id = "11111111-2222-4333-8444-555555555575";
+        let transcript = dir.join(format!("{conv_id}.jsonl"));
+        let original_jsonl = concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"11111111-2222-4333-8444-555555555575\",\"message\":{\"role\":\"user\",\"content\":\"Turn 0\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"11111111-2222-4333-8444-555555555575\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Reply 0\"}]}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"parentUuid\":\"a1\",\"sessionId\":\"11111111-2222-4333-8444-555555555575\",\"message\":{\"role\":\"user\",\"content\":\"Turn 1\"}}\n"
+        );
+        std::fs::write(&transcript, original_jsonl)?;
+        reg.agents.remember_session(
+            claude_sid,
+            &control::AgentLaunch {
+                profile: "claude".into(),
+                permission: Permission::Manual,
+            },
+            Some(conv_id.into()),
+            dir.as_os_str().as_encoded_bytes().to_vec(),
+            None,
+        )?;
+        reg.agents
+            .bind_discovered_session(claude_sid, conv_id, Some(&transcript));
+
+        // Keep `_peer_stuck` open so the PTY never closes after Terminate -> must return TIMED_OUT_ERRNO
+        // and leave the transcript completely untouched.
+        let (master, _peer_stuck) = UnixStream::pair()?;
+        let session = Session::start(
+            claude_sid,
+            OwnedFd::from(master),
+            WinSize { cols: 80, rows: 24 },
+            Arc::clone(&reg.look),
+            None,
+        )?;
+        lock(&reg.state).sessions.insert(
+            claude_sid,
+            Entry {
+                session,
+                pid: std::process::id(),
+                cwd: dir.clone(),
+                wrapped: false,
+            },
+        );
+        reg.status
+            .set_state_for_test(claude_sid, control::AgentState::Done);
+
+        let holder_thread = std::thread::spawn(move || {
+            let pkt = holder_link.recv().unwrap().unwrap();
+            let ToHolder::Terminate { req, id } = ToHolder::decode(pkt.frame()).unwrap() else {
+                panic!("expected Terminate");
+            };
+            assert_eq!(id, claude_sid);
+            holder_link
+                .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                .unwrap();
+            holder_link
+        });
+
+        let result = std::thread::scope(|scope| {
+            let holder = reg.holder.as_ref().unwrap();
+            let pump = scope.spawn(move || holder.run(link, |_, _| {}));
+            let res = reg.rewind_chat_session(&peer, claude_sid, 0, None);
+            let holder_link = holder_thread.join().unwrap();
+            drop(holder_link);
+            pump.join().unwrap();
+            res
+        });
+
+        assert_eq!(result, Err(Failure::Os(TIMED_OUT_ERRNO)));
+        assert_eq!(
+            std::fs::read_to_string(&transcript)?,
+            original_jsonl,
+            "transcript must not be rewritten when the old process fails to exit before timeout"
+        );
+
+        drop(reg);
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn rewind_claude_bot_session_preserves_bot_binding_and_mcp_instructions() -> io::Result<()> {
+        use crate::bots::runtime::{BotChatLabelSource, BotSessionBinding};
+        use crate::holder::link::Link;
+        use crate::os::OwnedFd;
+        use krill_proto::agent::Permission;
+        use krill_proto::bots::{
+            BotRpcRequest, BotRpcResponse, BotSessionKind, CreateBotParams, MemorySnapshot,
+        };
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use krill_proto::os::net::UnixStream;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-rewind-bot-preserve-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let fake_bin = dir.join("claude");
+        std::fs::write(&fake_bin, "#!/bin/sh\nprintf '2.1.299\\n'\n")?;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(
+            dir.join(krill_proto::agent::FILE_NAME),
+            format!(
+                "permission = \"manual\"\n[agent.claude]\nname = \"Claude\"\nlaunch = [{:?}]\n",
+                fake_bin.to_str().unwrap(),
+            ),
+        )?;
+
+        let (daemon_end, holder_end) = UnixStream::pair()?;
+        holder_end.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for m in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: std::process::id(),
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&m.encode().unwrap(), &[])?;
+        }
+        let (holder, link, _, _) = Holder::connect(OwnedFd::from(daemon_end))?;
+        let reg = Arc::new(Registry::new(Some((holder, Vec::new())), Some(&dir)));
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+
+        let bots = reg.bots().expect("init bots manager");
+        let BotRpcResponse::Bot(bot) = bots.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Rewind Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Bot rewind preservation test".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: Some(Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: Some("# Rewind Bot\nPreserve binding across rewind.".to_owned()),
+            })),
+        ) else {
+            panic!("expected Bot from CreateBot");
+        };
+
+        let claude_sid = SessionId(76);
+        let conv_id = "11111111-2222-4333-8444-555555555576";
+        let transcript = dir.join(format!("{conv_id}.jsonl"));
+        let original_jsonl = concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"11111111-2222-4333-8444-555555555576\",\"message\":{\"role\":\"user\",\"content\":\"Bot turn 0\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"11111111-2222-4333-8444-555555555576\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Bot reply 0\"}]}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"parentUuid\":\"a1\",\"sessionId\":\"11111111-2222-4333-8444-555555555576\",\"message\":{\"role\":\"user\",\"content\":\"Bot turn 1\"}}\n"
+        );
+        std::fs::write(&transcript, original_jsonl)?;
+        reg.agents.remember_session(
+            claude_sid,
+            &control::AgentLaunch {
+                profile: "claude".into(),
+                permission: Permission::Yolo,
+            },
+            Some(conv_id.into()),
+            dir.as_os_str().as_encoded_bytes().to_vec(),
+            None,
+        )?;
+        reg.agents
+            .bind_discovered_session(claude_sid, conv_id, Some(&transcript));
+
+        let (master1, peer1) = UnixStream::pair()?;
+        let session1 = Session::start(
+            claude_sid,
+            OwnedFd::from(master1),
+            WinSize { cols: 80, rows: 24 },
+            Arc::clone(&reg.look),
+            None,
+        )?;
+        lock(&reg.state).sessions.insert(
+            claude_sid,
+            Entry {
+                session: session1,
+                pid: std::process::id(),
+                cwd: dir.clone(),
+                wrapped: false,
+            },
+        );
+        reg.status
+            .set_state_for_test(claude_sid, control::AgentState::Done);
+
+        lock(bots.runtime_for_test().sessions_for_test()).insert(
+            claude_sid,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Chat,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: std::process::id(),
+                label: "Preserved Bot Chat".to_owned(),
+                label_source: BotChatLabelSource::User,
+                first_prompt: Some("Bot turn 0".to_owned()),
+                created_at_ms: bot.created_at_ms,
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+
+        let holder_thread = std::thread::spawn(move || {
+            let pkt1 = holder_link.recv().unwrap().unwrap();
+            let ToHolder::Terminate { req: term_req, id } = ToHolder::decode(pkt1.frame()).unwrap()
+            else {
+                panic!("expected Terminate first");
+            };
+            assert_eq!(id, claude_sid);
+            holder_link
+                .send(&FromHolder::Done { req: term_req }.encode().unwrap(), &[])
+                .unwrap();
+            drop(peer1);
+
+            let pkt2 = holder_link.recv().unwrap().unwrap();
+            let ToHolder::Spawn {
+                req: spawn_req,
+                id: new_id,
+                env,
+                ..
+            } = ToHolder::decode(pkt2.frame()).unwrap()
+            else {
+                panic!("expected Spawn second");
+            };
+            let (new_master, new_peer) = UnixStream::pair().unwrap();
+            holder_link
+                .send(
+                    &FromHolder::Spawned {
+                        req: spawn_req,
+                        id: new_id,
+                        pid: 905,
+                    }
+                    .encode()
+                    .unwrap(),
+                    &[new_master.as_fd()],
+                )
+                .unwrap();
+            (holder_link, new_id, env, new_peer)
+        });
+
+        let (reply, new_id, spawned_env) = std::thread::scope(|scope| {
+            let holder = reg.holder.as_ref().unwrap();
+            let pump = scope.spawn(move || holder.run(link, |_, _| {}));
+            let reply = reg.rewind_chat_session(&peer, claude_sid, 0, None).unwrap();
+            let (holder_link, new_id, env, _new_peer) = holder_thread.join().unwrap();
+            drop(holder_link);
+            pump.join().unwrap();
+            (reply, new_id, env)
+        });
+
+        assert_eq!(
+            reply,
+            Reply::ChatSessionRewound {
+                session: new_id,
+                retained_turns: 1,
+            }
+        );
+        // Spawned replacement must carry bot identity + tool relay credentials.
+        assert!(
+            spawned_env
+                .iter()
+                .any(|(k, v)| k == b"KRILL_BOT_ID" && v == bot.id.as_str().as_bytes()),
+            "rewound bot session must preserve KRILL_BOT_ID env"
+        );
+        assert!(
+            spawned_env
+                .iter()
+                .any(|(k, _)| k == b"KRILL_BOT_TOOLS_TOKEN"),
+            "rewound bot session must receive bot MCP tool relay token"
+        );
+        // Bot runtime binding must be rebound from `claude_sid` to `new_id`, preserving label & kind.
+        assert!(
+            bots.is_bot_session(new_id),
+            "rewound session must remain bound to bot runtime"
+        );
+        assert!(
+            !bots.is_bot_session(claude_sid),
+            "old session binding must be moved to new_id"
+        );
+        assert_eq!(
+            bots.runtime_for_test().bot_for_session(new_id).as_ref(),
+            Some(&bot.id)
+        );
+        assert!(
+            reg.agents
+                .stored(new_id)
+                .unwrap()
+                .and_then(|s| s.bot_instructions)
+                .is_some(),
+            "rewound bot session must persist bot_instructions"
+        );
+
+        if let Some(b) = reg.bots_if_initialized() {
+            b.shutdown();
+        }
+        drop(reg);
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fork_pagination_tests {
+    use super::*;
+
+    #[test]
+    fn collect_paginated_chat_items_fetches_all_pages_beyond_single_page_limit() {
+        use krill_proto::agent_history::{ChatItem, ChatItemKind, ChatPollSnapshot};
+
+        let all_items: Vec<ChatItem> = (0..300usize)
+            .map(|idx| ChatItem {
+                kind: if idx % 2 == 0 {
+                    ChatItemKind::User
+                } else {
+                    ChatItemKind::Assistant
+                },
+                text: format!("msg-{idx}"),
+                ..ChatItem::default()
+            })
+            .collect();
+
+        let collected = collect_paginated_chat_items(|offset| {
+            let start = usize::try_from(offset).unwrap_or(all_items.len());
+            let end = start.saturating_add(128).min(all_items.len());
+            let slice = all_items.get(start..end).unwrap_or(&[]);
+            ChatPollSnapshot {
+                agent: "codex".to_owned(),
+                session_id: "codex-long".to_owned(),
+                transcript_path: String::new(),
+                next_offset: u64::try_from(end).unwrap_or(u64::MAX),
+                reset: false,
+                bound: true,
+                items: slice.to_vec(),
+                context_usage: None,
+            }
+        });
+        assert_eq!(collected.len(), 300);
+        assert_eq!(
+            collected.last().map(|i| i.text.as_str()),
+            Some("msg-299"),
+            "generic fork pagination must reach turns past the first 128-item page"
+        );
     }
 }
 

@@ -514,12 +514,13 @@ impl Registry {
 
     /// `true` when `id` is still a bound bot session with no in-flight or queued turn.
     ///
-    /// Called while holding the session `clients -> live` guard: only touches the bot runtime's
-    /// own in-memory maps (never session locks) and never lazily initializes the bots manager.
+    /// Called while holding the session `clients -> live` guard: uses non-blocking `try_lock`
+    /// probes on the bot runtime so lock contention defers safely to the next sweep tick instead
+    /// of forming an AB-BC-CA deadlock cycle, and never lazily initializes the bots manager.
     fn bot_session_quiescent(&self, id: SessionId) -> bool {
-        self.bots.get().is_some_and(|bots| {
-            bots.is_bot_session(id) && !bots.has_pending_turn(id) && !bots.has_queued_turns(id)
-        })
+        self.bots
+            .get()
+            .is_some_and(|bots| bots.try_session_quiescent(id) == Some(true))
     }
 
     fn write_sleep_marker(&self, id: SessionId) -> io::Result<PathBuf> {

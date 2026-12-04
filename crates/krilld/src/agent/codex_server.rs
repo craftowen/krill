@@ -24,8 +24,8 @@ use std::io::{self, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use krill_proto::SessionId;
@@ -57,6 +57,7 @@ const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_millis(150);
 const MAX_PROBE_BYTES: u64 = 256 * 1024;
+const MAX_STARTUP_STDERR_BYTES: usize = 8192;
 const MAX_CONSECUTIVE_FAILURES_BEFORE_UNSUPPORTED: u32 = 3;
 
 type BinaryEpoch = (PathBuf, Option<(SystemTime, u64)>);
@@ -157,6 +158,10 @@ struct FailureState {
 #[derive(Default)]
 struct Inner {
     servers: BTreeMap<PathBuf, ManagedServer>,
+    /// Live shared servers inherited across daemon upgrade handover (`prune_dead_persisted_pids`).
+    /// Preserved across subsequent `pids.json` writes, pruned when dead in `reap_idle`, and
+    /// terminated + token-cleaned on normal `shutdown()` (left untouched on `detach_for_handover`).
+    handed_over: Vec<PersistedServerPid>,
     session_accounts: BTreeMap<SessionId, PathBuf>,
     failures: BTreeMap<PathBuf, FailureState>,
     /// Cached support outcome per `(binary_path, file_stamp)`.
@@ -166,10 +171,17 @@ struct Inner {
 
 impl Inner {
     fn persisted_pids(&self) -> Vec<PersistedServerPid> {
-        self.servers
+        let mut out: Vec<PersistedServerPid> = self
+            .servers
             .iter()
             .map(|(home, server)| server.to_persisted(home))
-            .collect()
+            .collect();
+        for entry in &self.handed_over {
+            if !out.iter().any(|existing| existing.pid == entry.pid) {
+                out.push(entry.clone());
+            }
+        }
+        out
     }
 }
 
@@ -601,7 +613,17 @@ impl SharedCodexServerManager {
             let cfg = lock(&self.config);
             (cfg.idle_reap_after, cfg.state_dir.clone())
         };
-        let (removed_homes, removed_servers, pids) = {
+        // Check liveness of handed-over PIDs strictly outside `self.inner`.
+        let handed_over_snapshot = lock(&self.inner).handed_over.clone();
+        let dead_handed_over_pids: BTreeSet<u32> = handed_over_snapshot
+            .iter()
+            .filter(|entry| {
+                !is_live_persisted_codex_server_pid(entry.pid, entry.token_path.as_deref())
+            })
+            .map(|entry| entry.pid)
+            .collect();
+
+        let (removed_homes, removed_servers, dead_handed_over, pids) = {
             let mut inner = lock(&self.inner);
             let mut homes = Vec::new();
             for (home, server) in &mut inner.servers {
@@ -618,11 +640,31 @@ impl SharedCodexServerManager {
                     servers.push(server);
                 }
             }
-            let pids = (!servers.is_empty()).then(|| inner.persisted_pids());
-            (homes, servers, pids)
+            let mut dead_entries = Vec::new();
+            if !dead_handed_over_pids.is_empty() {
+                let prev = std::mem::take(&mut inner.handed_over);
+                for entry in prev {
+                    if dead_handed_over_pids.contains(&entry.pid) {
+                        dead_entries.push(entry);
+                    } else {
+                        inner.handed_over.push(entry);
+                    }
+                }
+            }
+            let changed = !servers.is_empty() || !dead_entries.is_empty();
+            let pids = changed.then(|| inner.persisted_pids());
+            (homes, servers, dead_entries, pids)
         };
         for server in removed_servers {
             cleanup_server(server);
+        }
+        if let Some(dir) = state_dir.as_deref() {
+            let servers_dir = dir.join(SERVERS_SUBDIR);
+            for entry in dead_handed_over {
+                if let Some(tp) = entry.token_path.as_deref() {
+                    remove_token_if_inside(&servers_dir, Path::new(tp));
+                }
+            }
         }
         if let Some(pids) = pids {
             persist_pids_best_effort(state_dir.as_deref(), &pids);
@@ -678,24 +720,37 @@ impl SharedCodexServerManager {
         }
     }
 
-    /// Gracefully terminates all running shared `codex app-server` child processes, deletes their
-    /// capability token files, and clears `pids.json`.
+    /// Gracefully terminates all running shared `codex app-server` child processes (including
+    /// live servers inherited across upgrade handover), deletes their capability token files, and
+    /// clears `pids.json`.
     pub fn shutdown(&self) {
         let state_dir = lock(&self.config).state_dir.clone();
-        let drained: Vec<_> = {
+        let (drained, handed_over): (Vec<_>, Vec<_>) = {
             let mut inner = lock(&self.inner);
             let drained = std::mem::take(&mut inner.servers).into_values().collect();
+            let handed_over = std::mem::take(&mut inner.handed_over);
             inner.session_accounts.clear();
-            drained
+            (drained, handed_over)
         };
         for server in drained {
             cleanup_server(server);
+        }
+        let servers_dir = state_dir.as_deref().map(|d| d.join(SERVERS_SUBDIR));
+        for entry in handed_over {
+            let token_path = entry.token_path.as_deref();
+            if is_managed_codex_app_server_pid(entry.pid, token_path) {
+                terminate_orphan_pid(entry.pid);
+            }
+            if let (Some(dir), Some(tp)) = (servers_dir.as_deref(), token_path) {
+                remove_token_if_inside(dir, Path::new(tp));
+            }
         }
         persist_pids_best_effort(state_dir.as_deref(), &[]);
     }
 
     /// Detaches live shared `codex app-server` child processes for daemon upgrade handover so
-    /// neither this call nor `Drop` terminates them or removes their capability token files.
+    /// neither this call nor `Drop` terminates them (or handed-over servers) or removes their
+    /// capability token files.
     pub fn detach_for_handover(&self) {
         self.handover_detach.store(true, Ordering::SeqCst);
         let drained: Vec<_> = {
@@ -704,7 +759,8 @@ impl SharedCodexServerManager {
             inner.session_accounts.clear();
             drained
         };
-        // `std::process::Child::drop` leaves the child process running.
+        // `std::process::Child::drop` leaves the child process running, and `inner.handed_over`
+        // plus on-disk `pids.json` / `.token` files stay intact for the next daemon.
         drop(drained);
     }
 
@@ -745,7 +801,9 @@ impl SharedCodexServerManager {
     }
 
     /// Prunes dead PIDs from `<state_dir>/codex-servers/pids.json` without killing live shared
-    /// servers (used when a new daemon inherits live sessions during upgrade handover).
+    /// servers (used when a new daemon inherits live sessions during upgrade handover), and
+    /// retains surviving handed-over entries in memory so subsequent `pids.json` writes merge
+    /// them and normal `shutdown()` cleans them up.
     pub fn prune_dead_persisted_pids(&self) {
         let Some(state_dir) = lock(&self.config).state_dir.clone() else {
             return;
@@ -758,13 +816,23 @@ impl SharedCodexServerManager {
         }
         let mut alive = Vec::new();
         for entry in entries {
-            if is_managed_codex_app_server_pid(entry.pid, entry.token_path.as_deref()) {
+            if is_live_persisted_codex_server_pid(entry.pid, entry.token_path.as_deref()) {
                 alive.push(entry);
             } else if let Some(tp) = entry.token_path.as_deref() {
                 remove_token_if_inside(&servers_dir, Path::new(tp));
             }
         }
-        persist_pids_best_effort(Some(&state_dir), &alive);
+        let merged = {
+            let mut inner = lock(&self.inner);
+            let active_pids: BTreeSet<u32> =
+                inner.servers.values().map(ManagedServer::pid).collect();
+            inner.handed_over = alive
+                .into_iter()
+                .filter(|entry| !active_pids.contains(&entry.pid))
+                .collect();
+            inner.persisted_pids()
+        };
+        persist_pids_best_effort(Some(&state_dir), &merged);
     }
 
     fn resolve_binary(cfg: &SharedCodexServerConfig, program: Option<&str>) -> Option<PathBuf> {
@@ -1015,6 +1083,23 @@ fn is_managed_codex_app_server_pid(pid: u32, token_path: Option<&str>) -> bool {
     false
 }
 
+/// Checks whether a persisted `codex app-server` PID is still alive for handover retention.
+///
+/// On Unix this strictly verifies argv via [`is_managed_codex_app_server_pid`]. On Windows
+/// `sys::process_args` returns `Unsupported`, so liveness falls back to `sys::process_name(pid)`
+/// so handover never mistakes live servers for dead ones and deletes their `.token` files.
+fn is_live_persisted_codex_server_pid(pid: u32, token_path: Option<&str>) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = token_path;
+        pid != 0 && pid != std::process::id() && crate::sys::process_name(pid).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        is_managed_codex_app_server_pid(pid, token_path)
+    }
+}
+
 fn terminate_orphan_pid(pid: u32) {
     #[cfg(unix)]
     if let Some(rpid) = rustix::process::Pid::from_raw(pid.cast_signed()) {
@@ -1108,7 +1193,44 @@ fn spawn_and_healthcheck(
         fs::remove_file(&token_path).ok();
         return Err(SpawnFailure::Transient("spawn failed"));
     };
-    let stderr = child.stderr.take();
+    // Drain stderr continuously in a lightweight background thread so the child never hits
+    // SIGPIPE/EPIPE after healthcheck or deadlocks on a full pipe buffer during startup.
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (stderr_eof_tx, stderr_eof_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    if let Some(mut pipe) = child.stderr.take() {
+        let captured = Arc::clone(&stderr_buf);
+        let eof_tx = stderr_eof_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("codex-srv-stderr".to_owned())
+            .spawn(move || {
+                let mut chunk = [0u8; 4096];
+                let mut captured_len = 0usize;
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if captured_len < MAX_STARTUP_STDERR_BYTES {
+                                let remaining =
+                                    MAX_STARTUP_STDERR_BYTES.saturating_sub(captured_len);
+                                let take = remaining.min(n);
+                                if let Some(slice) = chunk.get(..take) {
+                                    lock(&captured).extend_from_slice(slice);
+                                    captured_len = captured_len.saturating_add(take);
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                eof_tx.send(()).ok();
+            });
+        if spawned.is_err() {
+            stderr_eof_tx.send(()).ok();
+        }
+    } else {
+        stderr_eof_tx.send(()).ok();
+    }
     let deadline = Instant::now() + startup_timeout;
 
     loop {
@@ -1121,10 +1243,8 @@ fn spawn_and_healthcheck(
         match child.try_wait() {
             Ok(Some(_status)) => {
                 fs::remove_file(&token_path).ok();
-                let mut err_buf = Vec::new();
-                if let Some(pipe) = stderr {
-                    pipe.take(8192).read_to_end(&mut err_buf).ok();
-                }
+                stderr_eof_rx.recv_timeout(Duration::from_millis(200)).ok();
+                let err_buf = lock(&stderr_buf).clone();
                 let stderr_text = String::from_utf8_lossy(&err_buf).to_ascii_lowercase();
                 if stderr_text.contains("unrecognized")
                     || stderr_text.contains("unexpected argument")
@@ -1584,6 +1704,204 @@ exit 1
             );
             bystander.kill().ok();
             bystander.wait().ok();
+
+            fs::remove_dir_all(&root).ok();
+        }
+
+        #[test]
+        fn shared_codex_server_drains_stderr_after_startup_without_sigpipe() {
+            let root = std::env::temp_dir().join(format!(
+                "krill-codex-srv-stderr-drain-{}",
+                std::process::id()
+            ));
+            fs::remove_dir_all(&root).ok();
+            fs::create_dir_all(&root).unwrap();
+            let mock_bin = root.join("noisy-stderr-codex");
+            // Restores default SIGPIPE handling and writes to stderr after binding TCP and on
+            // every accepted connection (including >8 KiB) so dropping stderr's read end would
+            // immediately kill the server with SIGPIPE/BrokenPipeError.
+            write_exec(
+                &mock_bin,
+                r#"#!/usr/bin/env python3
+import signal, socket, sys, time
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+args = sys.argv[1:]
+if args == ["app-server", "--help"]:
+    print("Usage: codex app-server --listen <URL> --ws-auth <MODE> --ws-token-file <PATH>")
+    sys.exit(0)
+
+listen_url = None
+i = 1
+while i + 1 < len(args):
+    if args[i] == "--listen":
+        listen_url = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+host, port = listen_url.replace("ws://", "").split(":")
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind((host, int(port)))
+sock.listen(16)
+sock.settimeout(0.05)
+
+stop = False
+def handle(_signum, _frame):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, handle)
+
+wrote_post_start = False
+started = time.monotonic()
+while not stop:
+    if not wrote_post_start and time.monotonic() - started >= 0.05:
+        sys.stderr.write(("post-startup stderr log line\n") * 400)
+        sys.stderr.flush()
+        wrote_post_start = True
+    try:
+        conn, _ = sock.accept()
+        conn.close()
+        sys.stderr.write("accepted connection\n")
+        sys.stderr.flush()
+    except socket.timeout:
+        continue
+sock.close()
+sys.exit(0)
+"#,
+            );
+            let state_dir = root.join("state");
+            let home = root.join("home");
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::create_dir_all(&home).unwrap();
+
+            let mgr = SharedCodexServerManager::new(SharedCodexServerConfig {
+                experimental_shared_codex_servers: true,
+                state_dir: Some(state_dir),
+                startup_timeout: Duration::from_secs(5),
+                binary_override: Some(mock_bin),
+                ..SharedCodexServerConfig::default()
+            });
+
+            let url = mgr
+                .ensure_endpoint_for_account(&home, None, Instant::now())
+                .expect("noisy stderr server should start");
+            let addr: SocketAddr = url.strip_prefix("ws://").unwrap().parse().unwrap();
+
+            // Wait past the 50ms post-startup stderr burst and trigger extra connection writes.
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(
+                probe_tcp(addr, Duration::from_millis(200)),
+                "server must survive post-startup stderr writes without SIGPIPE/EPIPE"
+            );
+            assert!(
+                probe_tcp(addr, Duration::from_millis(200)),
+                "server must stay alive after repeated connection stderr writes"
+            );
+            let probe = mgr.probe_status(None);
+            assert_eq!(probe.servers.len(), 1);
+            assert!(probe.servers.first().unwrap().healthy);
+
+            mgr.shutdown();
+            fs::remove_dir_all(&root).ok();
+        }
+
+        #[test]
+        fn handover_prune_preserves_handed_over_pid_across_new_spawns_and_shutdown_cleans_up() {
+            let root = std::env::temp_dir().join(format!(
+                "krill-codex-srv-handover-merge-{}",
+                std::process::id()
+            ));
+            fs::remove_dir_all(&root).ok();
+            fs::create_dir_all(&root).unwrap();
+            let mock_bin = root.join("mock-codex");
+            write_exec(&mock_bin, mock_codex_server_script());
+            let state_dir = root.join("state");
+            let home_a = root.join("home-a");
+            let home_b = root.join("home-b");
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::create_dir_all(&home_a).unwrap();
+            fs::create_dir_all(&home_b).unwrap();
+
+            // Old daemon starts server A, then detaches for upgrade handover.
+            let mgr1 = SharedCodexServerManager::new(SharedCodexServerConfig {
+                experimental_shared_codex_servers: true,
+                state_dir: Some(state_dir.clone()),
+                startup_timeout: Duration::from_secs(5),
+                binary_override: Some(mock_bin.clone()),
+                ..SharedCodexServerConfig::default()
+            });
+            let env_a = mgr1.endpoint_env_for_account(&home_a, None).unwrap();
+            let url_a = env_a
+                .iter()
+                .find(|(k, _)| k == ENV_CODEX_APP_SERVER_URL)
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            let addr_a: SocketAddr = url_a.strip_prefix("ws://").unwrap().parse().unwrap();
+            let token_a = PathBuf::from(
+                env_a
+                    .iter()
+                    .find(|(k, _)| k == ENV_CODEX_APP_SERVER_TOKEN_FILE)
+                    .map(|(_, v)| v.clone())
+                    .unwrap(),
+            );
+            let pid_a = mgr1.probe_status(None).servers.first().unwrap().pid;
+            mgr1.detach_for_handover();
+            drop(mgr1);
+
+            // New daemon inherits live sessions -> prunes dead PIDs while retaining live A.
+            let mgr2 = SharedCodexServerManager::new(SharedCodexServerConfig {
+                experimental_shared_codex_servers: true,
+                state_dir: Some(state_dir.clone()),
+                startup_timeout: Duration::from_secs(5),
+                binary_override: Some(mock_bin),
+                ..SharedCodexServerConfig::default()
+            });
+            mgr2.prune_dead_persisted_pids();
+
+            // Starting server B must merge with handed-over server A in pids.json instead of erasing it.
+            let env_b = mgr2.endpoint_env_for_account(&home_b, None).unwrap();
+            let url_b = env_b
+                .iter()
+                .find(|(k, _)| k == ENV_CODEX_APP_SERVER_URL)
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            let addr_b: SocketAddr = url_b.strip_prefix("ws://").unwrap().parse().unwrap();
+            let token_b = PathBuf::from(
+                env_b
+                    .iter()
+                    .find(|(k, _)| k == ENV_CODEX_APP_SERVER_TOKEN_FILE)
+                    .map(|(_, v)| v.clone())
+                    .unwrap(),
+            );
+            let pid_b = mgr2.probe_status(None).servers.first().unwrap().pid;
+
+            let pids_path = state_dir.join(SERVERS_SUBDIR).join(PIDS_FILE_NAME);
+            let persisted = read_persisted_pids(&pids_path);
+            let persisted_pids: BTreeSet<u32> = persisted.iter().map(|e| e.pid).collect();
+            assert!(
+                persisted_pids.contains(&pid_a) && persisted_pids.contains(&pid_b),
+                "pids.json must preserve handed-over pid {pid_a} alongside new pid {pid_b}: {persisted:?}"
+            );
+            assert!(probe_tcp(addr_a, Duration::from_millis(200)));
+            assert!(token_a.is_file());
+
+            // Normal shutdown on mgr2 must terminate BOTH server B and handed-over server A,
+            // and clean up both tokens and pids.json.
+            mgr2.shutdown();
+            assert!(
+                !probe_tcp(addr_a, Duration::from_millis(100)),
+                "shutdown must terminate handed-over server A"
+            );
+            assert!(
+                !probe_tcp(addr_b, Duration::from_millis(100)),
+                "shutdown must terminate newly spawned server B"
+            );
+            assert!(!token_a.exists(), "handed-over token A must be removed");
+            assert!(!token_b.exists(), "new token B must be removed");
+            assert!(!pids_path.exists(), "pids.json must be removed on shutdown");
 
             fs::remove_dir_all(&root).ok();
         }

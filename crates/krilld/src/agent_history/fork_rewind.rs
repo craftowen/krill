@@ -268,25 +268,71 @@ pub(crate) fn write_file_atomic_0600(target: &Path, bytes: &[u8]) -> io::Result<
 }
 
 /// Returns `true` when a Claude JSONL record opens a user-visible conversation turn
-/// (excluding meta records, sidechains, compact summaries, and pure `tool_result` replies).
+/// (matching [`super::chat::is_claude_user_turn_record`]: excluding meta records, sidechains,
+/// compact summaries, pure `tool_result` replies, injected runtime context blocks, and empty text).
 fn is_claude_user_turn_opener(v: &Value) -> bool {
-    if v.get("type").and_then(Value::as_str) != Some("user") {
+    super::chat::is_claude_user_turn_record(v)
+}
+
+/// Collects every `tool_use_id` referenced by a `tool_result` block inside `records`.
+fn collect_matched_tool_result_ids(records: &[(Value, Option<u32>)]) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for (val, _) in records {
+        let msg = val.get("message").unwrap_or(val);
+        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("tool_result"))
+                && let Some(id) = block
+                    .get("tool_use_id")
+                    .or_else(|| block.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
+/// Strips `tool_use` blocks from an assistant record whose `id` has no matching `tool_result` in
+/// `matched_tool_results`. Returns `true` when stripping leaves the record's `content` empty so
+/// the caller should drop the record altogether.
+fn strip_unmatched_tool_use_blocks(
+    record: &mut Value,
+    matched_tool_results: &BTreeSet<String>,
+) -> bool {
+    let msg = if record.get("message").and_then(Value::as_object).is_some() {
+        record.get_mut("message")
+    } else {
+        Some(record)
+    };
+    let Some(blocks) = msg
+        .and_then(|m| m.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    else {
         return false;
-    }
-    if ["isMeta", "isSidechain", "isCompactSummary"]
-        .iter()
-        .any(|k| v.get(*k).and_then(Value::as_bool) == Some(true))
-    {
-        return false;
-    }
-    let msg = v.get("message").unwrap_or(v);
-    match msg.get("content") {
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .any(|b| b.get("type").and_then(Value::as_str) != Some("tool_result")),
-        _ => false,
-    }
+    };
+    let orig_len = blocks.len();
+    blocks.retain(|block| {
+        if !block
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("tool_use"))
+        {
+            return true;
+        }
+        block
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty() && matched_tool_results.contains(id))
+    });
+    blocks.len() != orig_len && blocks.is_empty()
 }
 
 fn claude_record_matches_id(v: &Value, message_id: &str) -> bool {
@@ -394,6 +440,43 @@ fn truncate_claude_jsonl_bytes(
     };
 
     let kept_slice = parsed.get(..cut_len).unwrap_or(&[]);
+    let matched_tool_results = collect_matched_tool_result_ids(kept_slice);
+    let mut kept_records: Vec<Value> = kept_slice.iter().map(|(v, _)| v.clone()).collect();
+    let mut keep_flags = vec![true; kept_records.len()];
+    // Strip trailing dangling assistant `tool_use` blocks that have no matching `tool_result`
+    // in `kept_slice` so `claude --resume` never fails with an API HTTP 400.
+    for idx in (0..kept_records.len()).rev() {
+        let Some(rec) = kept_records.get_mut(idx) else {
+            continue;
+        };
+        let rec_type = rec
+            .get("type")
+            .or_else(|| rec.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if rec_type == "user" {
+            break;
+        }
+        if rec_type == "assistant"
+            && strip_unmatched_tool_use_blocks(rec, &matched_tool_results)
+            && let Some(flag) = keep_flags.get_mut(idx)
+        {
+            *flag = false;
+        }
+    }
+    let filtered_records: Vec<Value> = kept_records
+        .into_iter()
+        .zip(keep_flags)
+        .filter_map(|(rec, keep)| keep.then_some(rec))
+        .collect();
+    if filtered_records.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Claude transcript truncation left no valid records",
+        ));
+    }
+
+    let kept_count = filtered_records.len();
     let mut kept_uuids: BTreeSet<String> = BTreeSet::new();
     let mut last_uuid: Option<String> = None;
     let mut retained_turns: u32 = 0;
@@ -402,11 +485,10 @@ fn truncate_claude_jsonl_bytes(
             .min(usize::try_from(MAX_TRANSCRIPT_BYTES).unwrap_or(usize::MAX)),
     );
 
-    for (val, _) in kept_slice {
-        if is_claude_user_turn_opener(val) {
+    for mut record in filtered_records {
+        if is_claude_user_turn_opener(&record) {
             retained_turns = retained_turns.saturating_add(1);
         }
-        let mut record = val.clone();
         if let Some(obj) = record.as_object_mut() {
             if let Some(sid) = new_session_id
                 && (obj.contains_key("sessionId")
@@ -445,7 +527,7 @@ fn truncate_claude_jsonl_bytes(
     Ok(TruncatedClaude {
         jsonl_bytes: out,
         retained_turns,
-        kept_records: kept_slice.len(),
+        kept_records: kept_count,
         through_uuid: last_uuid,
     })
 }
@@ -1263,5 +1345,196 @@ mod tests {
         let bot_err = rewind_bot_chat_log(&bot_log, None, "krill-bot-log-1", 0, Some("missing-id"))
             .unwrap_err();
         assert_eq!(bot_err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn claude_fork_and_rewind_ignore_injected_user_context_for_turn_index() {
+        let dir = TestDir::new("fork-injected");
+        let src = dir.path().join("orig-sid.jsonl");
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": "inj-1",
+                "parentUuid": null,
+                "sessionId": "orig-sid",
+                "message": {"role": "user", "content": "<local-command-caveat>Caveat: local command</local-command-caveat>"}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "inj-2",
+                "parentUuid": "inj-1",
+                "sessionId": "orig-sid",
+                "message": {"role": "user", "content": "<command-name>/status</command-name>"}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "inj-3",
+                "parentUuid": "inj-2",
+                "sessionId": "orig-sid",
+                "message": {"role": "user", "content": "<local-command-stdout>OK</local-command-stdout>"}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "inj-4",
+                "parentUuid": "inj-3",
+                "sessionId": "orig-sid",
+                "message": {"role": "user", "content": "<system-reminder>internal policy</system-reminder>"}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-1",
+                "parentUuid": "inj-4",
+                "sessionId": "orig-sid",
+                "message": {"role": "user", "content": "Real turn 0 question"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-1",
+                "parentUuid": "u-1",
+                "sessionId": "orig-sid",
+                "message": {"id": "msg-a1", "role": "assistant", "content": [{"type": "text", "text": "Real turn 0 answer"}]}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "inj-5",
+                "parentUuid": "a-1",
+                "sessionId": "orig-sid",
+                "message": {"role": "user", "content": [{"type": "text", "text": "<system-reminder>only injected</system-reminder>"}]}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-2",
+                "parentUuid": "inj-5",
+                "sessionId": "orig-sid",
+                "message": {"role": "user", "content": "Real turn 1 question"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-2",
+                "parentUuid": "u-2",
+                "sessionId": "orig-sid",
+                "message": {"id": "msg-a2", "role": "assistant", "content": [{"type": "text", "text": "Real turn 1 answer"}]}
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&src, body).unwrap();
+
+        // Turn 0 must land on real user turn u-1 (through a-1 + mid-turn inj-5), NOT inj-1.
+        let fork0 = fork_claude_jsonl(&src, 0, None, None).unwrap();
+        assert_eq!(fork0.retained_turns, 1);
+        let text0 = fs::read_to_string(&fork0.forked_path).unwrap();
+        assert!(text0.contains("Real turn 0 question"));
+        assert!(text0.contains("Real turn 0 answer"));
+        assert!(!text0.contains("Real turn 1 question"));
+
+        // Turn 1 includes both real turns.
+        let fork1 = fork_claude_jsonl(&src, 1, None, None).unwrap();
+        assert_eq!(fork1.retained_turns, 2);
+        assert_eq!(fork1.through_uuid.as_deref(), Some("a-2"));
+
+        // Turn 2 is out of range (only 2 real user turns exist).
+        let err = validate_claude_rewind(&src, 2, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn claude_truncate_strips_trailing_unmatched_tool_use_blocks() {
+        let dir = TestDir::new("fork-tool-use");
+
+        // Case 1: truncating at message_id `a-2a` whose content is ONLY an unmatched `tool_use`
+        // drops `a-2a` completely and updates `through_uuid` to `u-2`.
+        let src1 = dir.path().join("only-tool.jsonl");
+        fs::write(&src1, sample_claude_jsonl()).unwrap();
+        let res1 = fork_claude_jsonl(&src1, 1, Some("a-2a"), None).unwrap();
+        assert_eq!(res1.through_uuid.as_deref(), Some("u-2"));
+        assert_eq!(res1.retained_turns, 2);
+        let recs1: Vec<Value> = fs::read_to_string(&res1.forked_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(recs1.len(), res1.kept_records);
+        assert_eq!(
+            recs1
+                .last()
+                .and_then(|v| v.get("uuid"))
+                .and_then(Value::as_str),
+            Some("u-2")
+        );
+        assert!(
+            !fs::read_to_string(&res1.forked_path)
+                .unwrap()
+                .contains("\"tool_use\""),
+            "unmatched trailing tool_use must be stripped"
+        );
+
+        // Case 2: assistant record has BOTH text and an unmatched `tool_use` at the end of a turn;
+        // the `tool_use` block is stripped while the text block and `a-1` UUID are preserved.
+        let src2 = dir.path().join("mixed-tool.jsonl");
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": "u-1",
+                "parentUuid": null,
+                "sessionId": "orig-sid",
+                "message": {"role": "user", "content": "Inspect Cargo.toml"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-1",
+                "parentUuid": "u-1",
+                "sessionId": "orig-sid",
+                "message": {
+                    "id": "msg-a1",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Checking Cargo.toml now."},
+                        {"type": "tool_use", "id": "tu-dangling", "name": "Read", "input": {"path": "Cargo.toml"}}
+                    ]
+                }
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&src2, body).unwrap();
+
+        let res2 = fork_claude_jsonl(&src2, 0, None, None).unwrap();
+        assert_eq!(res2.kept_records, 2);
+        assert_eq!(res2.through_uuid.as_deref(), Some("a-1"));
+        let recs2: Vec<Value> = fs::read_to_string(&res2.forked_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let last_blocks = recs2
+            .last()
+            .and_then(|v| v.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(last_blocks.len(), 1);
+        assert_eq!(
+            last_blocks
+                .first()
+                .and_then(|b| b.get("type"))
+                .and_then(Value::as_str),
+            Some("text")
+        );
+        assert_eq!(
+            last_blocks
+                .first()
+                .and_then(|b| b.get("text"))
+                .and_then(Value::as_str),
+            Some("Checking Cargo.toml now.")
+        );
     }
 }
