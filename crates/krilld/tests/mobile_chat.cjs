@@ -8632,6 +8632,46 @@ async function unboundEmptyAndVisibilityTransitions() {
 
       console.log("PASS MOB-BOT-1, MOB-BOT-3, MOB-BOT-4, MOB-BOT-5, MOB-BOT-8 mobile_chat regressions");
     }
+
+    // Empty / unsupported command_catalog responses must never be cached; next slash trigger retries.
+    {
+      let catCalls = 0;
+      const fCat = fixture({
+        capabilities: { chat_tail: true, command_catalog: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return { generation: "g-cat", agent: "agy", bound: true, page_start: 0, next_offset: 10, items: [] };
+          }
+          if (req.action === "command_catalog") {
+            catCalls++;
+            if (catCalls === 1) return { agent: "bash", supported: false, items: [] };
+            if (catCalls === 2) return { agent: "agy", supported: true, items: [] };
+            return {
+              agent: "agy",
+              supported: true,
+              items: [
+                { name: "clear", text: "/clear", description: "Clear the conversation and start fresh", kind: "Command", scope: "Built-in" },
+                { name: "run-workflow", text: "/run-workflow", description: "Run workflow", kind: "Skill", scope: "Global" },
+              ],
+            };
+          }
+          return {};
+        },
+      });
+      await flush();
+      const inp = fCat.find("chat-input");
+      for (const value of ["/", "/c", "/cl", "/cle"]) {
+        inp.value = value;
+        inp.selectionStart = inp.selectionEnd = value.length;
+        inp.dispatchEvent(new Event("input"));
+        await flush();
+      }
+      assert.equal(catCalls, 3, "empty/unsupported command_catalog must retry, then cache non-empty catalog");
+      const text = fCat.find("chat-composer-suggestions").textContent;
+      assert(text.includes("/clear"), "recovered catalog must show /clear: " + text);
+      fCat.dispose();
+      console.log("PASS command_catalog does not cache empty or unsupported responses");
+    }
   }
 }
 main().catch((error) => {

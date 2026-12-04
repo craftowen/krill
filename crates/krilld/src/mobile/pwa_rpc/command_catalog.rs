@@ -24,6 +24,80 @@ struct Scan {
     truncated: bool,
 }
 
+fn insert_builtins(scan: &mut Scan, provider: &str) {
+    let mut commands: Vec<(&'static str, &'static str)> = vec![
+        ("clear", "Clear the conversation and start fresh"),
+        ("compact", "Compact conversation context"),
+        ("model", "Choose the model for this chat session"),
+    ];
+    match provider {
+        "codex" => {
+            commands.extend([
+                (
+                    "init",
+                    "Create an AGENTS.md file with instructions for Codex",
+                ),
+                ("status", "Show current session configuration"),
+                ("permissions", "Choose what Codex is allowed to do"),
+                ("review", "Review changes and find issues"),
+                ("diff", "Show git diff for the current workspace"),
+            ]);
+        }
+        "agy" => {
+            commands.extend([
+                ("review", "Review changes and find issues"),
+                ("plan", "Plan step-by-step before execution"),
+                ("boost", "Deep multi-perspective verification"),
+                ("goal", "Run an autonomous goal-driven loop"),
+            ]);
+        }
+        "opencode" => {
+            commands.extend([
+                ("review", "Review changes and find issues"),
+                ("init", "Create an AGENTS.md file"),
+                ("undo", "Undo the last change"),
+                ("redo", "Redo the last undone change"),
+                ("share", "Share the current session"),
+            ]);
+        }
+        "pi" | "omp" => {
+            commands.extend([
+                ("thinking", "Switch thinking level"),
+                ("new", "Start a new conversation"),
+                ("tree", "Navigate session branch tree"),
+                ("fork", "Fork a new session from here"),
+                ("session", "Show session info and usage"),
+                ("settings", "Open settings"),
+                ("reload", "Reload extensions, skills, and prompts"),
+            ]);
+        }
+        "cursor" => {
+            commands.push(("review", "Review changes and find issues"));
+        }
+        _ => {
+            commands.extend([
+                ("review", "Review changes and find issues"),
+                ("init", "Create a CLAUDE.md file with instructions"),
+                ("cost", "Show session token usage and cost"),
+                ("doctor", "Check CLI environment diagnostics"),
+            ]);
+        }
+    }
+    for (name, description) in commands {
+        let text = format!("/{name}");
+        scan.items.insert(
+            text.clone(),
+            Item {
+                name: name.into(),
+                text,
+                description: description.into(),
+                kind: "Command",
+                scope: "Built-in",
+            },
+        );
+    }
+}
+
 /// 앞쪽(프로젝트)의 같은 호출명이 전역 항목보다 우선한다.
 pub(super) fn load(
     home: &Path,
@@ -31,84 +105,28 @@ pub(super) fn load(
     agent: &str,
     config: Option<&Path>,
 ) -> serde_json::Value {
-    let (directory, skill_prefix) = match agent {
+    let Some(provider) = krill_proto::agent::infer_provider(agent) else {
+        return serde_json::json!({"agent":agent,"items":[],"supported":false,"truncated":false});
+    };
+    let (directory, skill_prefix) = match provider {
         "claude" => (".claude", "/"),
         "codex" => (".codex", "$"),
-        "agy" | "antigravity" => (".agent", "/"),
-        "cursor" | "cursor-agent" => (".cursor", "/"),
-        "opencode" | "opencode2" => (".opencode", "/"),
-        "pi" => (".pi", "/skill:"),
+        "agy" => (".agent", "/"),
+        "cursor" => (".cursor", "/"),
+        "opencode" => (".opencode", "/"),
+        "pi" | "omp" => (".pi", "/skill:"),
         _ => {
             return serde_json::json!({"agent":agent,"items":[],"supported":false,"truncated":false});
         }
     };
-    let shared_skills = matches!(agent, "codex" | "opencode" | "opencode2" | "pi");
+    let shared_skills = matches!(provider, "codex" | "agy" | "opencode" | "pi" | "omp");
     let mut scan = Scan {
         items: BTreeMap::new(),
         visited: HashSet::new(),
         remaining: MAX_VISITS,
         truncated: false,
     };
-    scan.items.insert(
-        "/clear".into(),
-        Item {
-            name: "clear".into(),
-            text: "/clear".into(),
-            description: "Clear the conversation and start fresh".into(),
-            kind: "Command",
-            scope: "Built-in",
-        },
-    );
-    // Codex 0.164's native empty-session welcome screen lists these local commands.
-    // /model is consumed by the mobile composer chooser, which verifies the running CLI.
-    if agent == "codex" {
-        for (name, description) in [
-            (
-                "init",
-                "Create an AGENTS.md file with instructions for Codex",
-            ),
-            ("status", "Show current session configuration"),
-            ("permissions", "Choose what Codex is allowed to do"),
-            ("model", "Choose the model for this chat session"),
-            ("review", "Review changes and find issues"),
-        ] {
-            let text = format!("/{name}");
-            scan.items.insert(
-                text.clone(),
-                Item {
-                    name: name.into(),
-                    text,
-                    description: description.into(),
-                    kind: "Command",
-                    scope: "Built-in",
-                },
-            );
-        }
-    }
-    if agent == "pi" {
-        for (name, description) in [
-            ("model", "Choose the model for this chat session"),
-            ("thinking", "Switch thinking level"),
-            ("new", "Start a new conversation"),
-            ("compact", "Compact conversation context"),
-            ("tree", "Navigate session branch tree"),
-            ("fork", "Fork a new session from here"),
-            ("session", "Show session info and usage"),
-            ("reload", "Reload extensions, skills, and prompts"),
-        ] {
-            let text = format!("/{name}");
-            scan.items.insert(
-                text.clone(),
-                Item {
-                    name: name.into(),
-                    text,
-                    description: description.into(),
-                    kind: "Command",
-                    scope: "Built-in",
-                },
-            );
-        }
-    }
+    insert_builtins(&mut scan, provider);
     // CLI가 부모 프로젝트의 지시도 읽으므로 가까운 작업 폴더부터 위로 찾는다.
     for parent in cwd.ancestors().take(32) {
         if parent == home {
@@ -134,8 +152,21 @@ pub(super) fn load(
             "/",
             "Project",
         );
-        if matches!(agent, "agy" | "antigravity") {
+        if provider == "agy" {
             scan.root(&parent.join(".agent/workflows"), false, "/", "Project");
+            scan.root(&parent.join(".agents/workflows"), false, "/", "Project");
+            scan.root(
+                &parent.join(".gemini/skills"),
+                true,
+                skill_prefix,
+                "Project",
+            );
+            scan.root(
+                &parent.join(".gemini/antigravity-cli/skills"),
+                true,
+                skill_prefix,
+                "Project",
+            );
         }
         if parent.join(".git").exists() {
             break;
@@ -146,34 +177,39 @@ pub(super) fn load(
     if shared_skills {
         scan.root(&home.join(".agents/skills"), true, skill_prefix, "Global");
     }
-    if agent == "codex" {
+    if provider == "codex" {
         scan.root(&global.join("prompts"), false, "/prompts:", "Global");
     } else {
         scan.root(&global.join("commands"), false, "/", "Global");
     }
-    if agent == "pi" {
+    if matches!(provider, "pi" | "omp") {
         scan.root(&global.join("agent/skills"), true, skill_prefix, "Global");
         scan.root(&global.join("agent/prompts"), false, "/", "Global");
     }
-    if agent == "opencode" {
+    if provider == "opencode" {
         let global = config.map_or_else(|| home.join(".config/opencode"), Path::to_path_buf);
         scan.root(&global.join("skills"), true, skill_prefix, "Global");
         scan.root(&global.join("commands"), false, "/", "Global");
+        scan.root(&global.join("command"), false, "/", "Global");
     }
-    if matches!(agent, "agy" | "antigravity") {
+    if provider == "agy" {
         if let Some(config) = config {
             for rel in [
                 ".gemini/antigravity-cli/skills",
+                ".gemini/antigravity-cli/builtin/skills",
                 ".gemini/config/skills",
                 ".gemini/antigravity/skills",
+                ".gemini/skills",
             ] {
                 scan.root(&config.join(rel), true, skill_prefix, "Global");
             }
         }
         for rel in [
             ".gemini/antigravity-cli/skills",
+            ".gemini/antigravity-cli/builtin/skills",
             ".gemini/config/skills",
             ".gemini/antigravity/skills",
+            ".gemini/skills",
             ".agents/skills",
         ] {
             scan.root(&home.join(rel), true, skill_prefix, "Global");
@@ -185,7 +221,7 @@ pub(super) fn load(
             "Global",
         );
     }
-    serde_json::json!({"agent":agent,"items":scan.items.into_values().collect::<Vec<_>>(),"supported":true,"truncated":scan.truncated})
+    serde_json::json!({"agent":provider,"items":scan.items.into_values().collect::<Vec<_>>(),"supported":true,"truncated":scan.truncated})
 }
 
 impl Scan {
@@ -317,6 +353,7 @@ impl Scan {
 }
 
 fn field(content: &str, key: &str) -> Option<String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut lines = content.lines();
     if lines.next()?.trim() != "---" {
         return None;
@@ -329,7 +366,7 @@ fn field(content: &str, key: &str) -> Option<String> {
         let Some((name, raw)) = line.split_once(':') else {
             continue;
         };
-        if name != key {
+        if name.trim() != key {
             continue;
         }
         let raw = raw.trim();

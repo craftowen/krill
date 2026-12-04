@@ -490,6 +490,7 @@
             cache.set(key, pending);
           }
           const data = await pending;
+          if (!(data?.supported !== false && data?.items?.length) && cache.get(key) === pending) cache.delete(key);
           if (request !== serial || !same()) {
             if (valid() && request === serial) render();
             return;

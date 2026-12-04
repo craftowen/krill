@@ -390,6 +390,88 @@ pub fn executable_id(program: &str) -> &str {
     canonical_id(name)
 }
 
+fn exact_provider_id(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for candidate in [canonical_id(trimmed), executable_id(trimmed)] {
+        match candidate {
+            "claude" | "openclaude" => return Some("claude"),
+            "codex" => return Some("codex"),
+            "agy" | "antigravity" => return Some("agy"),
+            "cursor" | "cursor-agent" => return Some("cursor"),
+            "opencode" | "opencode2" => return Some("opencode"),
+            "pi" => return Some("pi"),
+            "omp" => return Some("omp"),
+            other if other.eq_ignore_ascii_case("gemini") => return Some("agy"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Recognizes a known agent provider family (`"claude"`, `"codex"`, `"agy"`, `"cursor"`,
+/// `"opencode"`, `"pi"`, `"omp"`) from a canonical ID, alias, executable path, or custom display
+/// name (such as `"내 agy"` or `"my-codex"`). Returns `None` for generic shells or unrelated names.
+#[must_use]
+pub fn infer_provider(raw: &str) -> Option<&'static str> {
+    if let Some(exact) = exact_provider_id(raw) {
+        return Some(exact);
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("codex") {
+        Some("codex")
+    } else if lower.contains("opencode") || lower.contains("open-code") {
+        Some("opencode")
+    } else if lower.contains("antigravity") || lower.contains("gemini") {
+        Some("agy")
+    } else if lower.contains("cursor") {
+        Some("cursor")
+    } else if lower.contains("claude") {
+        Some("claude")
+    } else {
+        let mut tokens = lower.split(|c: char| !c.is_ascii_alphanumeric());
+        tokens.find_map(|tok| match tok {
+            "agy" => Some("agy"),
+            "omp" => Some("omp"),
+            "pi" => Some("pi"),
+            _ => None,
+        })
+    }
+}
+
+/// Resolves the underlying known provider family for `agent` given an optional [`Profile`]
+/// (inspecting canonical ID, launch program / wrapper argv, custom display name, and profile name).
+#[must_use]
+pub fn resolve_provider(agent: &str, profile: Option<&Profile>) -> Option<&'static str> {
+    if let Some(exact) = exact_provider_id(agent) {
+        return Some(exact);
+    }
+    if let Some(profile) = profile {
+        if let Some(program) = profile.program()
+            && let Some(found) = exact_provider_id(program)
+        {
+            return Some(found);
+        }
+        for arg in profile.launch.iter().skip(1) {
+            if arg.starts_with('-') || arg.contains('=') {
+                continue;
+            }
+            if let Some(found) = exact_provider_id(arg) {
+                return Some(found);
+            }
+        }
+        if let Some(found) = infer_provider(&profile.name) {
+            return Some(found);
+        }
+    }
+    infer_provider(agent)
+}
+
 /// UI·단축키(`⌥⌘1~4`) 및 설정 목록에서 내장·프리셋 에이전트의 표준 표시 순서.
 #[must_use]
 pub fn profile_rank(id: &str) -> u8 {
@@ -626,6 +708,29 @@ impl Agents {
             return Some((k.as_str(), p));
         }
         presets.get_key_value(canon).map(|(k, p)| (k.as_str(), p))
+    }
+
+    /// `resolve`에 더해 사람이 읽는 프로필 표시 이름(`Profile::name`, 대소문자 무시)으로도 프로필을 찾는다.
+    #[must_use]
+    pub fn resolve_by_id_or_name<'a>(&'a self, query: &str) -> Option<(&'a str, &'a Profile)> {
+        if let Some(found) = self.resolve(query) {
+            return Some(found);
+        }
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((k, p)) = self
+            .profiles
+            .iter()
+            .find(|(_, p)| p.name.trim().eq_ignore_ascii_case(trimmed))
+        {
+            return Some((k.as_str(), p));
+        }
+        preset_profiles()
+            .iter()
+            .find(|(_, p)| p.name.trim().eq_ignore_ascii_case(trimmed))
+            .map(|(k, p)| (k.as_str(), p))
     }
 
     /// 내장·사용자 프로필과 [`preset_profiles`]를 합친 전체 프로필 맵(사용자·내장 우선).

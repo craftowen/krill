@@ -208,3 +208,76 @@ proptest::proptest! {
         let _ = field(&content, "description");
     }
 }
+
+#[test]
+fn custom_agent_name_discovers_builtins_agy_builtin_skills_and_workspace_shared_skills() {
+    let f = Fixture::new();
+    f.file(
+        "home/.gemini/antigravity-cli/skills/user-skill/SKILL.md",
+        "---\nname: user-skill\ndescription: Global user skill\n---",
+    );
+    f.file(
+        "home/.gemini/antigravity-cli/builtin/skills/run-workflow/SKILL.md",
+        "\u{feff}---\nname: run-workflow\ndescription: >-\n  Run a workflow script\n---",
+    );
+    f.file(
+        "home/.agents/skills/global-shared/SKILL.md",
+        "---\nname: global-shared\ndescription: Shared global skill\n---",
+    );
+    f.file(
+        "repo/.agents/skills/repo-shared/SKILL.md",
+        "---\nname: repo-shared\ndescription: Workspace shared skill\n---",
+    );
+    f.file(
+        "repo/.agent/skills/repo-local/SKILL.md",
+        "---\nname: repo-local\ndescription: Workspace local agy skill\n---",
+    );
+
+    let loaded = f.load("내 agy");
+    assert_eq!(loaded["supported"], true);
+    assert_eq!(loaded["agent"], "agy");
+    let items = loaded["items"].as_array().unwrap();
+    for expected in [
+        "/clear",
+        "/compact",
+        "/model",
+        "/review",
+        "/plan",
+        "/boost",
+        "/goal",
+        "/user-skill",
+        "/run-workflow",
+        "/global-shared",
+        "/repo-shared",
+        "/repo-local",
+    ] {
+        assert!(
+            items.iter().any(|i| i["text"] == expected),
+            "expected {expected} for custom '내 agy': {items:?}"
+        );
+    }
+    let wf = items
+        .iter()
+        .find(|i| i["text"] == "/run-workflow")
+        .expect("run-workflow builtin skill");
+    assert_eq!(wf["description"], "Run a workflow script");
+
+    // Multi-agent built-in coverage: claude, codex, opencode2, omp all resolve cleanly.
+    for (agent, expected_cmd) in [
+        ("내 claude", "/cost"),
+        ("my-codex", "/permissions"),
+        ("opencode2", "/undo"),
+        ("omp", "/thinking"),
+    ] {
+        let res = f.load(agent);
+        assert_eq!(res["supported"], true, "{agent}");
+        assert!(
+            res["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["text"] == expected_cmd),
+            "{agent} must include {expected_cmd}"
+        );
+    }
+}

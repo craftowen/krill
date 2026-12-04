@@ -2312,7 +2312,7 @@ data = await request;
 } finally {
 if (discovering.get(key) === request) discovering.delete(key);
 }
-if (active() && scope() === context && action !== "composer_models") {
+if (active() && scope() === context && action !== "composer_models" && (action !== "command_catalog" || (data?.supported !== false && data?.items?.length))) {
 discovery.set(key, { at: Date.now(), data });
 while (discovery.size > 20)
 discovery.delete(discovery.keys().next().value);
