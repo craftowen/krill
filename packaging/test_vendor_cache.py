@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from vendor_cache import digest_tree, stage, verify_stage
+from vendor_cache import digest_tree, runner_image_key, stage, verify_stage
 
 
 class StagingTests(unittest.TestCase):
@@ -76,6 +76,28 @@ class StagingTests(unittest.TestCase):
         (self.root / "home/config.toml").write_text("different config\n")
         with self.assertRaisesRegex(ValueError, "configuration changed"):
             verify_stage(self.root / "evidence")
+
+    def test_runner_image_key_ignores_weekly_patch_version_churn(self):
+        mac_a = runner_image_key("darwin", {"ImageOS": "macos15", "ImageVersion": "20261123.0558.1"})
+        mac_b = runner_image_key("darwin", {"ImageOS": "macos15", "ImageVersion": "20261130.0572.1"})
+        self.assertEqual(mac_a, "macos15")
+        self.assertEqual(mac_a, mac_b)
+
+        win_a = runner_image_key(
+            "win32",
+            {"ImageOS": "win25-vs2026", "ImageVersion": "20261123.321.1", "VCToolsVersion": "14.44.35207"},
+        )
+        win_b = runner_image_key(
+            "win32",
+            {"ImageOS": "win25-vs2026", "ImageVersion": "20261129.326.1", "VCToolsVersion": "14.44.35209"},
+        )
+        win_upgrade = runner_image_key(
+            "win32",
+            {"ImageOS": "win25-vs2026", "ImageVersion": "20261129.326.1", "VCToolsVersion": "14.45.00001"},
+        )
+        self.assertEqual(win_a, "win25-vs2026-vc14.44")
+        self.assertEqual(win_a, win_b)
+        self.assertNotEqual(win_a, win_upgrade)
 
 
 if __name__ == "__main__":

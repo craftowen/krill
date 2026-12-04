@@ -44,33 +44,18 @@ class ShardTests(unittest.TestCase):
             cmds = build_commands(shard, timings=(shard == "gui"))
             self.assertEqual(len(cmds), 2)
             build_cmd, nextest_cmd = cmds
-            if shard == "gui":
-                self.assertEqual(
-                    build_cmd,
-                    [
-                        "cargo",
-                        "nextest",
-                        "run",
-                        "--profile",
-                        "ci",
-                        "--locked",
-                        "--no-tests=pass",
-                        "--cargo-profile",
-                        "test",
-                        "--no-run",
-                        "--workspace",
-                        "--tests",
-                    ],
-                )
-            else:
-                self.assertEqual(build_cmd[:5], ["cargo", "build", "--profile", "test", "--locked"])
-                self.assertNotIn("krill-app", build_cmd)
-                for helper in HELPER_BINS[shard]:
-                    self.assertIn(helper, build_cmd)
+            self.assertEqual(build_cmd[:6], ["cargo", "build", "--profile", "test", "--locked", "--bins"])
+            self.assertNotIn("krill-app", build_cmd)
+            self.assertNotIn("--workspace", build_cmd)
+            for helper in HELPER_BINS[shard]:
+                self.assertIn(helper, build_cmd)
             self.assertIn("--cargo-profile", nextest_cmd)
             self.assertEqual(nextest_cmd[nextest_cmd.index("--cargo-profile") + 1], "test")
+            for target_flag in ("--lib", "--tests", "--bins"):
+                self.assertIn(target_flag, nextest_cmd)
             if shard == "gui":
                 self.assertIn("--timings", nextest_cmd)
+                self.assertNotIn("krilld", nextest_cmd)
             else:
                 self.assertNotIn("--timings", nextest_cmd)
             for pkg in SHARDS[shard]:
