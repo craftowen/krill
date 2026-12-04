@@ -45,7 +45,8 @@ impl Serve {
             .stack_size(256 * 1024)
             .spawn(move || {
                 if let Err(error) = serve(port, &origin, dir.as_deref(), &state, &stop) {
-                    tracing::warn!(%error, port, "mobile tailscale HTTPS serve failed");
+                    let reason = classify_serve_failure_reason(&error);
+                    tracing::warn!(reason, port, "mobile tailscale HTTPS serve failed");
                     *lock(&state) = Progress::Failed(
                         format!(
                             "Tailscale HTTPS setup failed: {error}. Check that Tailscale is running and HTTPS certificates are enabled for your tailnet, then create a new QR code."
@@ -438,6 +439,35 @@ fn classify_guard_output(raw: &str) -> Option<String> {
         ));
     }
     None
+}
+
+fn classify_serve_failure_reason(error: &io::Error) -> &'static str {
+    let lower = error.to_string().to_ascii_lowercase();
+    if lower.contains("not installed") {
+        "cli_not_installed"
+    } else if lower.contains("not connected") {
+        "not_connected"
+    } else if lower.contains("serve is not enabled") {
+        "serve_not_enabled"
+    } else if lower.contains("permission denied") || lower.contains("access denied") {
+        "permission_denied"
+    } else if lower.contains("certificate")
+        || lower.contains("https") && lower.contains("not enabled")
+    {
+        "https_not_enabled"
+    } else if lower.contains("dns resolution") {
+        "dns_failed"
+    } else if lower.contains("tls") {
+        "tls_failed"
+    } else if lower.contains("tcp connect") {
+        "tcp_failed"
+    } else if lower.contains("websocket") || lower.contains("probe") || lower.contains("status") {
+        "ws_probe_failed"
+    } else if lower.contains("exited") {
+        "serve_exited"
+    } else {
+        "serve_failed"
+    }
 }
 
 fn serve(
