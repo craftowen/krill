@@ -1906,6 +1906,9 @@ catalog! {
         HOSTS_SELECTED_COUNT => ("호스트 {n}개", "{n} hosts"),
         ALL_PROJECTS => ("모든 프로젝트", "All projects"),
         PROJECTS_SELECTED_COUNT => ("프로젝트 {n}개", "{n} projects"),
+        PROJECT_SEARCH_PLACEHOLDER => ("프로젝트 검색…", "Search projects…"),
+        PROJECT_SEARCH_CLEAR => ("검색어 지우기", "Clear search"),
+        NO_MATCHING_PROJECTS => ("일치하는 프로젝트 없음", "No matching projects"),
         SELECT_ALL => ("모두 선택", "Select all"),
         CLEAR_SELECTION => ("지우기", "Clear"),
         GROUP_BY => ("그룹화 기준", "Group by"),
@@ -6224,5 +6227,47 @@ mod platform_shortcut_tests {
             catalog::bots::SB_SECTION_TITLE.in_language(Language::En),
             "Bots"
         );
+    }
+
+    #[test]
+    fn project_filter_search_i18n_keys_complete_ko_en() {
+        use catalog::sidebar;
+
+        assert_eq!(
+            sidebar::NO_MATCHING_PROJECTS.in_language(Language::Ko),
+            "일치하는 프로젝트 없음"
+        );
+        assert_eq!(
+            sidebar::NO_MATCHING_PROJECTS.in_language(Language::En),
+            "No matching projects"
+        );
+        for message in [
+            sidebar::PROJECT_SEARCH_PLACEHOLDER,
+            sidebar::PROJECT_SEARCH_CLEAR,
+            sidebar::NO_MATCHING_PROJECTS,
+        ] {
+            assert!(
+                !message.in_language(Language::Ko).trim().is_empty(),
+                "missing Korean translation for {}",
+                message.id
+            );
+            assert!(
+                !message.in_language(Language::En).trim().is_empty(),
+                "missing English translation for {}",
+                message.id
+            );
+        }
+        for message in ALL {
+            assert!(
+                !message.in_language(Language::Ko).trim().is_empty(),
+                "missing Korean translation for {}",
+                message.id
+            );
+            assert!(
+                !message.in_language(Language::En).trim().is_empty(),
+                "missing English translation for {}",
+                message.id
+            );
+        }
     }
 }

@@ -8,9 +8,14 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{
+    App, Context, Entity, Focusable as _, FontWeight, MouseButton, ScrollHandle, SharedString,
+    Subscription, Window, div, prelude::*, px,
+};
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName, Sizable as _};
 use krill_proto::SessionId;
 use krill_proto::control::AgentState;
@@ -2000,21 +2005,57 @@ fn add_options_submenu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let sb = sidebar.clone();
-    let submenu = PopupMenu::build(window, cx, move |menu, window, cx| {
-        if let Some(sidebar) = sb.upgrade() {
-            cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
-        }
-        let mn = cx.weak_entity();
-        let sb = sb.clone();
-        menu.min_w(px(260.))
-            .max_w(px(296.))
-            .scrollable(true)
-            .max_h(px(360.).min((window.viewport_size().height - ui::SPACE_4 * 2.).max(px(0.))))
-            .item(
-                PopupMenuItem::element(move |_, cx| render_options_submenu(target, &sb, &mn, cx))
+    let parent_menu = cx.weak_entity();
+    let submenu = if target == OptionsSubmenu::Projects {
+        let parent_entity = cx.entity();
+        PopupMenu::build(window, cx, move |menu, window, cx| {
+            if let Some(sidebar) = sb.upgrade() {
+                cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
+            }
+            let submenu_weak = cx.weak_entity();
+            let panel = cx.new(|cx| {
+                ProjectFilterPanel::new(sb.clone(), parent_menu.clone(), submenu_weak, window, cx)
+            });
+            let panel_for_open = panel.downgrade();
+            let submenu_entity = cx.entity();
+            cx.observe_in(&parent_entity, window, move |_, parent, window, cx| {
+                let open = parent.read(cx).is_submenu_active(&submenu_entity);
+                panel_for_open
+                    .update(cx, |panel, cx| panel.sync_open(open, window, cx))
+                    .ok();
+            })
+            .detach();
+            let panel_for_lock = panel.downgrade();
+            let panel_for_render = panel.clone();
+            menu.min_w(px(260.))
+                .max_w(px(296.))
+                .scrollable(false)
+                .hover_lock(move |_, cx| {
+                    panel_for_lock
+                        .upgrade()
+                        .is_some_and(|panel| panel.read(cx).locks_hover(cx))
+                })
+                .item(PopupMenuItem::element(move |_, _| panel_for_render.clone()).disabled(true))
+        })
+    } else {
+        PopupMenu::build(window, cx, move |menu, window, cx| {
+            if let Some(sidebar) = sb.upgrade() {
+                cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
+            }
+            let mn = cx.weak_entity();
+            let sb = sb.clone();
+            menu.min_w(px(260.))
+                .max_w(px(296.))
+                .scrollable(true)
+                .max_h(px(360.).min((window.viewport_size().height - ui::SPACE_4 * 2.).max(px(0.))))
+                .item(
+                    PopupMenuItem::element(move |_, cx| {
+                        render_options_submenu(target, &sb, &mn, cx)
+                    })
                     .disabled(true),
-            )
-    });
+                )
+        })
+    };
     let sb = sidebar.clone();
     menu.item(
         PopupMenuItem::submenu(target.label(), submenu).submenu_label(move |_, cx| {
@@ -2109,10 +2150,7 @@ fn render_options_submenu(
             .collect::<Vec<_>>();
             render_hosts_panel(sidebar, menu, s, &hosts, p)
         }
-        OptionsSubmenu::Projects => {
-            let repos = s.filterable_project_repos();
-            render_projects_panel(sidebar, menu, s, &repos, p)
-        }
+        OptionsSubmenu::Projects => div().id("sidebar-projects-panel-unused"),
         OptionsSubmenu::SortBy => render_sort_panel(sidebar, menu, s.options.sort_by, p),
         OptionsSubmenu::CardLayout => {
             render_card_layout_panel(sidebar, menu, s.options.card_layout, p)
@@ -2228,102 +2266,467 @@ fn render_hosts_panel(
     panel
 }
 
-fn render_projects_panel(
-    sidebar_weak: &gpui::WeakEntity<Sidebar>,
-    menu_weak: &gpui::WeakEntity<PopupMenu>,
-    sidebar: &Sidebar,
-    repos: &[PathBuf],
-    p: &'static ui::Palette,
-) -> gpui::Stateful<gpui::Div> {
-    let filters = &sidebar.options.filters;
-    let has_selection = !filters.repos.is_empty();
-    let clear_sb = sidebar_weak.clone();
-    let clear_mn = menu_weak.clone();
-    let mut panel = submenu_panel_frame("sidebar-projects-panel", p)
-        .child(
-            div()
-                .px_2()
-                .py_0p5()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
+#[must_use]
+pub(super) fn project_matches_query(display_name: &str, repo: &Path, query: &str) -> bool {
+    let needle = crate::jump::normalize_search_str(query.trim());
+    if needle.is_empty() {
+        return true;
+    }
+    if crate::jump::normalize_search_str(display_name).contains(&needle) {
+        return true;
+    }
+    let base = basename(repo);
+    !base.is_empty() && crate::jump::normalize_search_str(&base).contains(&needle)
+}
+
+#[must_use]
+pub(super) fn filter_project_repos(sidebar: &Sidebar, query: &str) -> Vec<(PathBuf, String)> {
+    sidebar
+        .filterable_project_repos()
+        .into_iter()
+        .filter_map(|repo| {
+            let display_name = sidebar.project_header_name(&repo);
+            project_matches_query(&display_name, &repo, query).then_some((repo, display_name))
+        })
+        .collect()
+}
+
+#[must_use]
+pub(super) fn next_project_highlight(
+    current: Option<usize>,
+    count: usize,
+    down: bool,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    Some(match (current, down) {
+        (None, true) => 0,
+        (None, false) => count - 1,
+        (Some(idx), true) => (idx.min(count - 1) + 1) % count,
+        (Some(idx), false) => {
+            let cur = idx.min(count - 1);
+            if cur == 0 { count - 1 } else { cur - 1 }
+        }
+    })
+}
+
+struct ProjectFilterPanel {
+    sidebar: gpui::WeakEntity<Sidebar>,
+    parent_menu: gpui::WeakEntity<PopupMenu>,
+    submenu: gpui::WeakEntity<PopupMenu>,
+    search_input: Entity<InputState>,
+    scroll_handle: ScrollHandle,
+    highlighted: Option<usize>,
+    is_open: bool,
+    engaged: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ProjectFilterPanel {
+    fn new(
+        sidebar: gpui::WeakEntity<Sidebar>,
+        parent_menu: gpui::WeakEntity<PopupMenu>,
+        submenu: gpui::WeakEntity<PopupMenu>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(text::PROJECT_SEARCH_PLACEHOLDER.get())
+        });
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.engaged = true;
+                    let count = this.filtered_repos(cx).len();
+                    this.highlighted = (count > 0).then_some(0);
+                    this.scroll_handle.scroll_to_item(0);
+                    cx.notify();
+                }
+            },
+        ));
+        if let Some(sb) = sidebar.upgrade() {
+            subscriptions.push(cx.observe(&sb, |this, _, cx| {
+                this.clamp_highlight(cx);
+                cx.notify();
+            }));
+        }
+        Self {
+            sidebar,
+            parent_menu,
+            submenu,
+            search_input,
+            scroll_handle: ScrollHandle::default(),
+            highlighted: None,
+            is_open: false,
+            engaged: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn locks_hover(&self, cx: &App) -> bool {
+        self.is_open && (self.engaged || !self.search_input.read(cx).value().is_empty())
+    }
+
+    fn sync_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open == self.is_open {
+            return;
+        }
+        self.is_open = open;
+        self.engaged = false;
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if open {
+            let count = self.filtered_repos(cx).len();
+            self.highlighted = (count > 0).then_some(0);
+            self.scroll_handle.scroll_to_item(0);
+            cx.defer_in(window, |this, window, cx| {
+                if this.is_open {
+                    this.search_input
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }
+            });
+        } else {
+            self.highlighted = None;
+        }
+        cx.notify();
+    }
+
+    fn filtered_repos(&self, cx: &App) -> Vec<(PathBuf, String)> {
+        let Some(sidebar_entity) = self.sidebar.upgrade() else {
+            return Vec::new();
+        };
+        let sidebar = sidebar_entity.read(cx);
+        let query = self.search_input.read(cx).value();
+        filter_project_repos(sidebar, query.as_ref())
+    }
+
+    fn clamp_highlight(&mut self, cx: &App) {
+        let count = self.filtered_repos(cx).len();
+        self.highlighted = if count == 0 {
+            None
+        } else {
+            self.highlighted.map(|idx| idx.min(count - 1))
+        };
+    }
+
+    fn is_composing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.search_input.update(cx, |input, cx| {
+            input.focus_handle(cx).is_focused(window)
+                && gpui::EntityInputHandler::marked_text_range(input, window, cx).is_some()
+        })
+    }
+
+    fn move_highlight(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.engaged = true;
+        let count = self.filtered_repos(cx).len();
+        self.highlighted = next_project_highlight(self.highlighted, count, down);
+        if let Some(idx) = self.highlighted {
+            self.scroll_handle.scroll_to_item(idx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.engaged = true;
+        let filtered = self.filtered_repos(cx);
+        if filtered.is_empty() {
+            return;
+        }
+        let idx = self.highlighted.unwrap_or(0).min(filtered.len() - 1);
+        self.highlighted = Some(idx);
+        let target = filtered[idx].0.clone();
+        self.toggle_repo(target, window, cx);
+    }
+
+    fn toggle_repo(&mut self, target: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.engaged = true;
+        self.sidebar
+            .update(cx, |s, cx| s.toggle_repo_filter(target, cx))
+            .ok();
+        self.submenu.update(cx, |_, cx| cx.notify()).ok();
+        self.parent_menu.update(cx, |_, cx| cx.notify()).ok();
+        self.search_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn clear_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.engaged = true;
+        self.search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        let count = self.filtered_repos(cx).len();
+        self.highlighted = (count > 0).then_some(0);
+        self.scroll_handle.scroll_to_item(0);
+        cx.notify();
+    }
+
+    fn clear_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.engaged = true;
+        self.sidebar.update(cx, Sidebar::clear_repo_filters).ok();
+        self.submenu.update(cx, |_, cx| cx.notify()).ok();
+        self.parent_menu.update(cx, |_, cx| cx.notify()).ok();
+        self.search_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_input.read(cx).value().is_empty() {
+            self.clear_query(window, cx);
+            return;
+        }
+        self.sync_open(false, window, cx);
+        self.submenu
+            .update(cx, |menu, cx| menu.dismiss_menu(window, cx))
+            .ok();
+    }
+}
+
+impl gpui::Render for ProjectFilterPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::i18n::sync_input_placeholder(
+            &self.search_input,
+            text::PROJECT_SEARCH_PLACEHOLDER.get(),
+            window,
+            cx,
+        );
+        let p = ui::palette(cx);
+        let Some(sidebar_entity) = self.sidebar.upgrade() else {
+            return div().id("sidebar-projects-panel-unavailable");
+        };
+        let query = self.search_input.read(cx).value();
+        let has_query = !query.is_empty();
+        let (has_selection, rows_data) = {
+            let sidebar = sidebar_entity.read(cx);
+            let filters = &sidebar.options.filters;
+            let filtered = filter_project_repos(sidebar, query.as_ref());
+            let rows = filtered
+                .into_iter()
+                .map(|(repo, display_name)| {
+                    let checked = filters.is_repo_selected(&repo);
+                    let icon = sidebar.project_icon(&repo).cloned();
+                    let badge_color = sidebar.project_badge_color(&repo).map(str::to_owned);
+                    (repo, display_name, checked, icon, badge_color)
+                })
+                .collect::<Vec<_>>();
+            (!filters.repos.is_empty(), rows)
+        };
+        let highlighted = if rows_data.is_empty() {
+            None
+        } else {
+            self.highlighted.map(|idx| idx.min(rows_data.len() - 1))
+        };
+
+        let mut search_field = Input::new(&self.search_input).xsmall().prefix(
+            Icon::new(IconName::Search)
+                .xsmall()
+                .text_color(p.muted_foreground),
+        );
+        if has_query {
+            search_field = search_field.suffix(
+                Button::new("sidebar-projects-search-clear")
+                    .debug_selector(|| "sidebar-projects-search-clear".into())
+                    .icon(Icon::new(IconName::Close))
+                    .text()
+                    .xsmall()
+                    .tab_stop(false)
+                    .accessibility_label(text::PROJECT_SEARCH_CLEAR.get())
+                    .tooltip(text::PROJECT_SEARCH_CLEAR.get())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_query(window, cx);
+                    })),
+            );
+        }
+
+        let total_max_h =
+            px(360.).min((window.viewport_size().height - ui::SPACE_4 * 2.).max(px(120.)));
+        let list_max_h = (total_max_h - px(76.)).max(px(80.));
+
+        let mut list = div()
+            .id("sidebar-projects-list")
+            .debug_selector(|| "sidebar-projects-list".into())
+            .w_full()
+            .max_h(list_max_h)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        if rows_data.is_empty() {
+            list = list.child(
+                div()
+                    .id("sidebar-projects-empty")
+                    .debug_selector(|| "sidebar-projects-empty".into())
+                    .px_2()
+                    .py_3()
+                    .text_center()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .child(text::NO_MATCHING_PROJECTS.get()),
+            );
+        } else {
+            for (idx, (repo, display_name, checked, icon, badge_color)) in
+                rows_data.into_iter().enumerate()
+            {
+                let name = basename(&repo);
+                let row_id = format!("sidebar-project-item-{idx}");
+                let debug_id = format!("sidebar-project-item-{name}");
+                let is_highlighted = highlighted == Some(idx);
+                let target = repo;
+                list = list.child(
                     div()
-                        .text_size(ui::TEXT_XS)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.muted_foreground)
-                        .child(text::PROJECTS.get()),
-                )
-                .child(
-                    div()
-                        .id("sidebar-projects-clear")
-                        .debug_selector(|| "sidebar-projects-clear".into())
-                        .px_1()
-                        .py_0p5()
+                        .id(SharedString::from(row_id))
+                        .debug_selector(move || debug_id.clone())
+                        .px_2()
+                        .py_1()
                         .rounded(ui::RADIUS_XS)
                         .cursor_pointer()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(p.muted_foreground)
-                        .hover(move |s| s.bg(p.accent).text_color(p.accent_foreground))
-                        .on_click(move |_, _, cx| {
-                            clear_sb.update(cx, Sidebar::clear_repo_filters).ok();
-                            clear_mn.update(cx, |_, cx| cx.notify()).ok();
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(is_highlighted, move |d| {
+                            d.bg(p.accent).text_color(p.accent_foreground)
                         })
-                        .child(if has_selection {
-                            text::CLEAR_SELECTION.get()
-                        } else {
-                            text::SELECT_ALL.get()
-                        }),
-                ),
-        )
-        .child(menu_separator(p));
+                        .hover(move |s| s.bg(p.accent).text_color(p.accent_foreground))
+                        .on_hover(cx.listener(move |this, hovered, window, cx| {
+                            if *hovered && !window.last_input_was_keyboard() {
+                                this.engaged = true;
+                                if this.highlighted != Some(idx) {
+                                    this.highlighted = Some(idx);
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.highlighted = Some(idx);
+                            this.toggle_repo(target.clone(), window, cx);
+                        }))
+                        .child(check_slot(checked, p))
+                        .child(ui::icons::project_header_icon(
+                            icon.as_ref(),
+                            badge_color.as_deref(),
+                            ui::ICON_XS,
+                            p.muted_foreground,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(p.popover_foreground)
+                                .child(display_name),
+                        ),
+                );
+            }
+        }
 
-    for (idx, repo) in repos.iter().enumerate() {
-        let checked = filters.is_repo_selected(repo);
-        let name = basename(repo);
-        let display_name = sidebar.project_header_name(repo);
-        let row_id = format!("sidebar-project-item-{idx}");
-        let debug_id = format!("sidebar-project-item-{name}");
-        let target = repo.clone();
-        let sb = sidebar_weak.clone();
-        let mn = menu_weak.clone();
-        panel = panel.child(
-            div()
-                .id(SharedString::from(row_id))
-                .debug_selector(move || debug_id.clone())
-                .px_2()
-                .py_1()
-                .rounded(ui::RADIUS_XS)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .hover(move |s| s.bg(p.accent).text_color(p.accent_foreground))
-                .on_click(move |_, _, cx| {
-                    sb.update(cx, |s, cx| s.toggle_repo_filter(target.clone(), cx))
-                        .ok();
-                    mn.update(cx, |_, cx| cx.notify()).ok();
-                })
-                .child(check_slot(checked, p))
-                .child(ui::icons::project_header_icon(
-                    sidebar.project_icon(repo),
-                    sidebar.project_badge_color(repo),
-                    ui::ICON_XS,
-                    p.muted_foreground,
-                ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(p.popover_foreground)
-                        .child(display_name),
-                ),
-        );
+        submenu_panel_frame("sidebar-projects-panel", p)
+            .on_hover(cx.listener(|this, hovered, _, _| {
+                if *hovered {
+                    this.engaged = true;
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.engaged = true;
+                }),
+            )
+            .capture_action(
+                cx.listener(|this, _: &gpui_component::input::MoveDown, window, cx| {
+                    if !this.is_composing(window, cx) {
+                        this.move_highlight(true, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_action(
+                cx.listener(|this, _: &gpui_component::input::MoveUp, window, cx| {
+                    if !this.is_composing(window, cx) {
+                        this.move_highlight(false, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_action(
+                cx.listener(|this, _: &gpui_component::input::Enter, window, cx| {
+                    if !this.is_composing(window, cx) {
+                        this.toggle_highlighted(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_action(
+                cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+                    if this.is_composing(window, cx) {
+                        return;
+                    }
+                    this.handle_escape(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(ui::TEXT_XS)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.muted_foreground)
+                            .child(text::PROJECTS.get()),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-projects-clear")
+                            .debug_selector(|| "sidebar-projects-clear".into())
+                            .px_1()
+                            .py_0p5()
+                            .rounded(ui::RADIUS_XS)
+                            .cursor_pointer()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(p.muted_foreground)
+                            .hover(move |s| s.bg(p.accent).text_color(p.accent_foreground))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_selection(window, cx);
+                            }))
+                            .child(if has_selection {
+                                text::CLEAR_SELECTION.get()
+                            } else {
+                                text::SELECT_ALL.get()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-projects-search")
+                    .debug_selector(|| "sidebar-projects-search".into())
+                    .px_1p5()
+                    .pt_0p5()
+                    .pb_0p5()
+                    .child(search_field),
+            )
+            .child(menu_separator(p))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(list)
+                    .vertical_scrollbar(&self.scroll_handle),
+            )
     }
-    panel
 }
 
 fn render_group_by_section(
@@ -2874,5 +3277,60 @@ mod projection_tests {
             "/work/my-automations/job-1"
         )));
         assert!(!is_automation_worktree_path(Path::new("/work/automations")));
+    }
+
+    #[test]
+    fn project_search_matches_english_korean_case_insensitive_nfd_and_empty() {
+        let tax = PathBuf::from("/work/haesol-tax-system");
+        let nfd_korean = PathBuf::from("/work/4\u{110c}\u{116e} PT");
+        let krill = PathBuf::from("/work/krill");
+
+        // Case-insensitive English partial match
+        assert!(project_matches_query("haesol-tax-system", &tax, "tax"));
+        assert!(project_matches_query("haesol-tax-system", &tax, "  TAX  "));
+        assert!(project_matches_query("haesol-tax-system", &tax, "System"));
+        assert!(!project_matches_query("krill", &krill, "tax"));
+
+        // Korean partial match including macOS NFD path vs NFC query
+        assert!(project_matches_query(
+            "4\u{110c}\u{116e} PT",
+            &nfd_korean,
+            "4주"
+        ));
+        assert!(project_matches_query(
+            "4\u{110c}\u{116e} PT",
+            &nfd_korean,
+            "pt"
+        ));
+        assert!(project_matches_query(
+            "4주 PT",
+            &nfd_korean,
+            "4\u{110c}\u{116e}"
+        ));
+        assert!(!project_matches_query("4주 PT", &nfd_korean, "5주"));
+
+        // Custom display name and basename both match
+        assert!(project_matches_query("세무 자동화", &tax, "세무"));
+        assert!(project_matches_query("세무 자동화", &tax, "haesol"));
+
+        // Empty or whitespace-only query matches everything
+        assert!(project_matches_query("krill", &krill, ""));
+        assert!(project_matches_query("krill", &krill, "   "));
+    }
+
+    #[test]
+    fn next_project_highlight_wraps_and_handles_empty() {
+        assert_eq!(next_project_highlight(None, 0, true), None);
+        assert_eq!(next_project_highlight(Some(0), 0, false), None);
+
+        assert_eq!(next_project_highlight(None, 3, true), Some(0));
+        assert_eq!(next_project_highlight(None, 3, false), Some(2));
+        assert_eq!(next_project_highlight(Some(0), 3, true), Some(1));
+        assert_eq!(next_project_highlight(Some(2), 3, true), Some(0));
+        assert_eq!(next_project_highlight(Some(0), 3, false), Some(2));
+        assert_eq!(next_project_highlight(Some(2), 3, false), Some(1));
+        // Stale out-of-range highlight index clamps safely
+        assert_eq!(next_project_highlight(Some(9), 3, true), Some(0));
+        assert_eq!(next_project_highlight(Some(9), 3, false), Some(1));
     }
 }
