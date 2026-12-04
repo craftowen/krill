@@ -5574,3 +5574,162 @@ fn resume_bot_session_replaces_live_pty_when_agent_exited_and_refuses_when_agent
     reader_worker.join().ok();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn exit_with_does_not_deadlock_before_holder_reader_and_start_boot_recovery_resumes_worker() {
+    use krill_proto::holder::{FromHolder, ToHolder};
+    use krill_proto::orchestration::{
+        Dispatch, DispatchReleaseState, DispatchSessionOrigin, DispatchStatus, ORCH_FILE,
+        OrchestrationStore,
+    };
+    use std::os::fd::{AsFd as _, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    let dir = std::env::temp_dir().join(format!("krill-reboot-worker-boot-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("agent-launches")).unwrap();
+    std::fs::write(
+        dir.join("history.toml"),
+        b"recording = true\nencryption = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("settings.toml"),
+        b"resume_work_on_restart = true\n",
+    )
+    .unwrap();
+
+    let lost_sid = SessionId(9001);
+    std::fs::create_dir_all(dir.join(format!("sessions/{}.noindex", lost_sid.0))).unwrap();
+    std::fs::write(
+        dir.join(format!("agent-launches/{}.json", lost_sid.0)),
+        serde_json::json!({
+            "profile": "claude",
+            "permission": "yolo",
+            "session_id": "conv-lost-worker-9001",
+            "cwd": dir.to_string_lossy().as_bytes(),
+            "hibernation_blocked": false,
+            "launched_at": 1_700_000_000_u64
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = OrchestrationStore {
+        dispatches: vec![Dispatch {
+            id: "disp-reboot-1".into(),
+            run_id: "run-reboot-1".into(),
+            task_id: None,
+            worker_name: "worker-reboot".into(),
+            agent: "claude".into(),
+            session_id: Some(lost_sid.0),
+            depth: 0,
+            cwd: dir.to_string_lossy().into_owned(),
+            prompt: "reboot test".into(),
+            status: DispatchStatus::Active,
+            summary: None,
+            archived_output: None,
+            started_at_ms: 1_000,
+            ended_at_ms: None,
+            release_state: DispatchReleaseState::Active,
+            session_origin: DispatchSessionOrigin::default(),
+            model: None,
+            effort: None,
+            retry_of: None,
+            request_id: None,
+        }],
+        ..OrchestrationStore::default()
+    };
+    std::fs::write(dir.join(ORCH_FILE), serde_json::to_vec(&store).unwrap()).unwrap();
+
+    let (holder_end, daemon_end) = UnixStream::pair().unwrap();
+    holder_end
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut holder_link = crate::holder::link::Link::new(OwnedFd::from(holder_end));
+    for m in [
+        FromHolder::Hello {
+            version: krill_proto::holder::VERSION,
+            holder_pid: std::process::id(),
+            inbox: false,
+        },
+        FromHolder::Ready,
+    ] {
+        holder_link.send(&m.encode().unwrap(), &[]).unwrap();
+    }
+    let (holder, link_for_reader, kept, _) =
+        crate::holder::Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+    let reg = std::sync::Arc::new(Registry::new(Some((holder, kept)), Some(&dir)));
+
+    // 1) Calling `exit_with` BEFORE spawning the `holder` reader thread must return immediately
+    //    without issuing `ToHolder::Spawn` or mutating `restart-recovery.json`.
+    let (done_tx, _done_rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    reg.exit_with(done_tx);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "exit_with must not block before holder reader starts"
+    );
+    assert!(
+        !dir.join("restart-recovery.json").exists(),
+        "exit_with must not trigger worker boot recovery before holder reader starts"
+    );
+
+    // 2) Start the `holder` reader thread + mock holder responder, then run `start_boot_recovery`.
+    let holder_worker = std::thread::spawn(move || {
+        let pkt = holder_link.recv().unwrap().unwrap();
+        let ToHolder::Spawn { req, id, .. } = ToHolder::decode(pkt.frame()).unwrap() else {
+            panic!("expected ToHolder::Spawn for resumed worker");
+        };
+        let (master, _peer) = UnixStream::pair().unwrap();
+        holder_link
+            .send(
+                &FromHolder::Spawned {
+                    req,
+                    id,
+                    pid: u32::MAX - 3,
+                }
+                .encode()
+                .unwrap(),
+                &[master.as_fd()],
+            )
+            .unwrap();
+        drop(holder_link);
+        id
+    });
+
+    let reg_reader = std::sync::Arc::clone(&reg);
+    let reader_worker = std::thread::spawn(move || {
+        reg_reader.run_holder(link_for_reader);
+    });
+
+    reg.start_boot_recovery();
+    let resumed_sid = holder_worker.join().unwrap();
+    assert_ne!(resumed_sid, lost_sid);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reloaded = OrchestrationStore::load(&dir).unwrap();
+        if reloaded.dispatches.first().and_then(|d| d.session_id) == Some(resumed_sid.0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "orchestration dispatch was not rebound to resumed session {resumed_sid:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let ledger = crate::rejoin::recovery::RestartRecoveryLedger::load(&dir);
+    let offer = ledger
+        .find_by_dispatch("disp-reboot-1")
+        .expect("restart-recovery offer recorded");
+    assert_eq!(
+        offer.stage,
+        crate::rejoin::recovery::RestartOfferStage::Resumed
+    );
+    assert_eq!(offer.resumed_session_id, Some(resumed_sid));
+
+    drop(reg);
+    reader_worker.join().ok();
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -1184,3 +1184,120 @@ fn sibling_exe_from_strips_windows_verbatim_prefix_and_finds_siblings() {
     );
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn connection_refused_with_live_holder_lock_waits_without_launching_duplicate() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let d = dir("live-holder-lock");
+    std::fs::create_dir_all(&d).unwrap();
+    let sock = d.join("krilld.sock");
+    let launched_marker = d.join("duplicate-holder-launched");
+
+    // Create a stale refusing socket file (simulating full backlog / restarting krilld).
+    {
+        let _stale = crate::os::net::UnixListener::bind(&sock).unwrap();
+    }
+    // Hold `<socket>.holder.lock` as a live `krill-holder` does.
+    let holder_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(d.join("krilld.sock.holder.lock"))
+        .unwrap();
+    holder_lock.try_lock().unwrap();
+
+    // Canary holder binary that marks if `connect()` mistakenly tries to launch a duplicate.
+    let holder_bin = d.join("fake-holder.sh");
+    std::fs::write(
+        &holder_bin,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", launched_marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&holder_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let krilld_bin = d.join("fake-krilld");
+    std::fs::write(&krilld_bin, b"").unwrap();
+    let p = Paths {
+        holder: holder_bin,
+        krilld: krilld_bin,
+        socket: sock.clone(),
+    };
+
+    // After 120ms, the existing holder's krilld comes up and serves ServerHello + HolderStatus::Linked.
+    let srv_sock = sock.clone();
+    let srv = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        std::fs::remove_file(&srv_sock).ok();
+        let lis = crate::os::net::UnixListener::bind(&srv_sock).unwrap();
+        let (mut stream, _) = lis.accept().unwrap();
+        let server = ServerHello {
+            proto_min: ipc::PROTO_MIN,
+            proto_max: ipc::PROTO_MAX,
+            features: ipc::FEATURES,
+            build: "test-build".into(),
+            instance_id: 777,
+        };
+        stream.write_all(&server.encode().unwrap()).unwrap();
+        let _ = ipc::read_frame(&mut stream).unwrap().unwrap();
+        stream
+            .write_all(&HolderStatus::Linked.encode().unwrap())
+            .unwrap();
+    });
+
+    let conn = connect(&p, &watch_hello(ClientRole::Cli, "live-holder-wait")).unwrap();
+    assert_eq!(conn.server.instance_id, 777);
+    assert!(
+        !conn.launched,
+        "must attach to existing holder without launching"
+    );
+    assert!(
+        !launched_marker.exists(),
+        "must not invoke duplicate holder while .holder.lock is held"
+    );
+
+    srv.join().unwrap();
+    drop(holder_lock);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn await_live_holder_returns_none_once_holder_lock_releases() {
+    let d = dir("holder-lock-release");
+    std::fs::create_dir_all(&d).unwrap();
+    let sock = d.join("krilld.sock");
+    {
+        let _stale = crate::os::net::UnixListener::bind(&sock).unwrap();
+    }
+    let holder_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(d.join("krilld.sock.holder.lock"))
+        .unwrap();
+    holder_lock.try_lock().unwrap();
+
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        drop(holder_lock);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let res = await_live_holder_within(
+        &sock,
+        &watch_hello(ClientRole::Cli, "release-test"),
+        Duration::from_secs(2),
+        Duration::from_millis(200),
+        deadline,
+    )
+    .unwrap();
+    assert!(
+        res.is_none(),
+        "once .holder.lock drops, await_live_holder_within must return Ok(None) so caller can launch"
+    );
+    releaser.join().unwrap();
+    std::fs::remove_dir_all(&d).ok();
+}

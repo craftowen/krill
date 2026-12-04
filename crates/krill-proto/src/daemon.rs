@@ -1026,6 +1026,21 @@ fn connect_or_launch(paths: &Paths, hello: &ClientHello) -> Result<Connection, E
         match probe_watch(&paths.socket, hello, probe_timeout) {
             Ok(Some(c)) => Ok(c),
             Ok(None) => Err(None),
+            Err(e)
+                if e.kind() == io::ErrorKind::ConnectionRefused
+                    && holder_owns_socket(&paths.socket) =>
+            {
+                match await_live_holder_within(
+                    &paths.socket,
+                    hello,
+                    LAUNCH_TIMEOUT,
+                    UNDER_LOCK_HELLO_TIMEOUT,
+                    lock_deadline,
+                )? {
+                    Some(c) => Ok(c),
+                    None => Err(None),
+                }
+            }
             Err(e) if is_absent(&e) => Err(None),
             Err(e) if is_transition(&e) => {
                 match await_successor_within(
@@ -1208,6 +1223,73 @@ fn is_transition(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
     )
+}
+
+/// `true` if a live `krill-holder` currently holds `<socket>.holder.lock` (meaning it owns the
+/// listen socket and is actively keeping `krilld` running or restarting it).
+#[cfg(unix)]
+fn holder_owns_socket(socket: &Path) -> bool {
+    let mut name = OsString::from(socket);
+    name.push(".holder.lock");
+    let Ok(file) = std::fs::File::open(name) else {
+        return false;
+    };
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+}
+
+#[cfg(not(unix))]
+fn holder_owns_socket(_socket: &Path) -> bool {
+    false
+}
+
+/// Live `krill-holder` still owns `<socket>.holder.lock` while `connect()` returned
+/// `ConnectionRefused` (e.g. momentary listen backlog saturation during daemon restart/boot).
+/// Waits for that holder's `krilld` instead of issuing `launchctl bootout` (which would SIGTERM
+/// the live holder) or spawning a duplicate holder.
+///
+/// Returns `Ok(Some(c))` once `krilld` answers, `Ok(None)` if the holder exits or `krilld`
+/// becomes an orphan (so the caller can launch a new holder), or `Err(Error::Timeout)` if the
+/// deadline expires while the holder lock remains held.
+fn await_live_holder_within(
+    socket: &Path,
+    hello: &ClientHello,
+    launch_timeout: Duration,
+    hello_timeout: Duration,
+    lock_deadline: Instant,
+) -> Result<Option<Connection>, Error> {
+    let deadline = Instant::now()
+        .checked_add(launch_timeout)
+        .ok_or(Error::Timeout)?
+        .min(lock_deadline);
+    let mut attempt = 0u32;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Timeout);
+        }
+        thread::sleep(retry_delay(attempt).min(remaining));
+        attempt = attempt.saturating_add(1);
+        let probe_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(hello_timeout);
+        if probe_timeout < Duration::from_micros(1) {
+            return Err(Error::Timeout);
+        }
+        match probe_watch(socket, hello, probe_timeout) {
+            Ok(Some(c)) => return Ok(Some(c)),
+            Ok(None) => return Ok(None),
+            Err(e) if is_absent(&e) && !holder_owns_socket(socket) => return Ok(None),
+            Err(e) if is_absent(&e) || is_transition(&e) => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::TimedOut
+                    && probe_timeout < hello_timeout
+                    && Instant::now() >= deadline =>
+            {
+                return Err(Error::Timeout);
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
 }
 
 /// 기동 락 아래에서도 전환 중이면 holder를 띄우지 않고 다음 krilld를 `launch_timeout`과 `lock_deadline`

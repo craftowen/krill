@@ -662,3 +662,183 @@ install = "fixture-install"
     drop(daemon);
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Regression test for post-reboot `krilld` boot deadlock when `orchestration.json` holds an
+/// active terminal-worker dispatch whose PTY died on reboot and stale socket/lock files remain.
+///
+/// Before the fix, `main.rs` called `registry.exit_with()` -> `recover_lost_terminal_workers_on_boot()`
+/// synchronously BEFORE spawning the `"holder"` reader thread, causing `ToHolder::Spawn` to
+/// deadlock permanently and every client to fail with `krilld did not publish its socket within 12s`.
+#[test]
+fn reboot_with_active_resumable_worker_and_stale_socket_recovers_without_deadlock() {
+    use krill_proto::orchestration::{
+        Dispatch, DispatchReleaseState, DispatchSessionOrigin, DispatchStatus, ORCH_FILE,
+        OrchestrationStore,
+    };
+
+    let dir = tmp("reboot-worker-recovery");
+    use std::os::unix::fs::PermissionsExt as _;
+    let run_dir = dir.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(dir.join("agent-launches")).unwrap();
+    fs::write(
+        dir.join("history.toml"),
+        b"recording = true\nencryption = false\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("settings.toml"),
+        b"resume_work_on_restart = true\n",
+    )
+    .unwrap();
+
+    // Override `claude` profile with a fast, hermetic local shell command so the test does not
+    // depend on external binaries or network access.
+    fs::write(
+        dir.join("agents.toml"),
+        r#"
+permission = "yolo"
+[agent.claude]
+name = "Claude Fixture"
+launch = ["/bin/sh", "-c", "sleep 30", "claude"]
+"#,
+    )
+    .unwrap();
+
+    let lost_sid = SessionId(9001);
+    fs::create_dir_all(dir.join(format!("sessions/{}.noindex", lost_sid.0))).unwrap();
+    fs::write(
+        dir.join(format!("agent-launches/{}.json", lost_sid.0)),
+        serde_json::json!({
+            "profile": "claude",
+            "permission": "yolo",
+            "session_id": "conv-reboot-9001",
+            "cwd": dir.to_string_lossy().as_bytes(),
+            "hibernation_blocked": false,
+            "launched_at": 1_700_000_000_u64
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let store = OrchestrationStore {
+        dispatches: vec![Dispatch {
+            id: "disp-reboot-e2e".into(),
+            run_id: "run-reboot-e2e".into(),
+            task_id: None,
+            worker_name: "reboot-worker".into(),
+            agent: "claude".into(),
+            session_id: Some(lost_sid.0),
+            depth: 0,
+            cwd: dir.to_string_lossy().into_owned(),
+            prompt: "reboot e2e test".into(),
+            status: DispatchStatus::Active,
+            summary: None,
+            archived_output: None,
+            started_at_ms: 1_000,
+            ended_at_ms: None,
+            release_state: DispatchReleaseState::Active,
+            session_origin: DispatchSessionOrigin::default(),
+            model: None,
+            effort: None,
+            retry_of: None,
+            request_id: None,
+        }],
+        ..OrchestrationStore::default()
+    };
+    fs::write(dir.join(ORCH_FILE), serde_json::to_vec(&store).unwrap()).unwrap();
+
+    // Simulate stale socket/lock/handover files left on disk after an OS reboot.
+    let sock = run_dir.join("k.sock");
+    {
+        let _stale_sock = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let _stale_hnd =
+            std::os::unix::net::UnixListener::bind(run_dir.join("k.sock.hnd")).unwrap();
+    }
+    fs::write(run_dir.join("k.sock.lock"), b"").unwrap();
+    fs::write(run_dir.join("k.sock.holder.lock"), b"").unwrap();
+
+    let holder = Command::new(Path::new(KRILLD).parent().unwrap().join("krill-holder"))
+        .arg(KRILLD)
+        .arg(&sock)
+        .env("KRILL_STATE_DIR", &dir)
+        .env("KRILL_DAEMON_SKIP_AUTOSTART", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon {
+        holder,
+        krilld: Vec::new(),
+    };
+
+    // 1) Daemon must accept clients promptly instead of deadlocking in boot recovery.
+    let (mut c, hello) = wait_daemon(&sock, 0);
+    daemon
+        .krilld
+        .push(u32::try_from(hello.instance_id).unwrap());
+
+    // 2) Creating a brand-new terminal session must succeed right away.
+    let Reply::Created { session: fresh, .. } = request(
+        &mut c,
+        &Request::Create(Create {
+            account: None,
+            program: Program::Custom {
+                program: b"/bin/sh".to_vec(),
+                args: vec![b"-c".to_vec(), b"echo REBOOT_OK; sleep 30".to_vec()],
+            },
+            cwd: dir.to_string_lossy().as_bytes().to_vec(),
+            cols: 80,
+            rows: 24,
+        }),
+    ) else {
+        panic!("expected fresh session create to succeed after reboot recovery");
+    };
+    let output = raw_until(&sock, fresh, Seq(0), |s| s.contains("REBOOT_OK"));
+    assert!(output.contains("REBOOT_OK"), "{output}");
+
+    // 3) Background worker boot recovery must resume the lost worker and rebind orchestration.json.
+    wait_until("lost worker rebound after reboot", || {
+        OrchestrationStore::load(&dir)
+            .ok()
+            .and_then(|s| s.dispatches.into_iter().find(|d| d.id == "disp-reboot-e2e"))
+            .and_then(|d| d.session_id)
+            .is_some_and(|sid| sid != lost_sid.0)
+    });
+    let reloaded = OrchestrationStore::load(&dir).unwrap();
+    let resumed_sid = SessionId(
+        reloaded
+            .dispatches
+            .into_iter()
+            .find(|d| d.id == "disp-reboot-e2e")
+            .and_then(|d| d.session_id)
+            .unwrap(),
+    );
+    assert_ne!(resumed_sid, lost_sid);
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("restart-recovery.json")).unwrap()).unwrap();
+    assert_eq!(
+        ledger["offers"][0]["resumed_session_id"].as_u64(),
+        Some(resumed_sid.0),
+        "restart-recovery.json should record completed resumed_session_id: {ledger}"
+    );
+
+    assert_eq!(
+        request(&mut c, &Request::Close { session: fresh }),
+        Reply::Closed
+    );
+    assert_eq!(
+        request(
+            &mut c,
+            &Request::Close {
+                session: resumed_sid
+            }
+        ),
+        Reply::Closed
+    );
+    wait_until("all sessions closed", || list(&mut c).is_empty());
+    drop(daemon);
+    fs::remove_dir_all(dir).ok();
+}

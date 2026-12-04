@@ -319,6 +319,7 @@ pub struct Registry {
     self_ref: OnceLock<std::sync::Weak<Self>>,
     bots: OnceLock<Arc<crate::bots::BotsManager>>,
     bots_boot_started: OnceLock<()>,
+    worker_boot_started: OnceLock<()>,
     voice: OnceLock<Arc<crate::voice::VoiceService>>,
     orch_signal: (Mutex<u64>, std::sync::Condvar),
     orch_cache: Mutex<orch_cache::Cache>,
@@ -421,6 +422,7 @@ impl Registry {
             self_ref: OnceLock::new(),
             bots: OnceLock::new(),
             bots_boot_started: OnceLock::new(),
+            worker_boot_started: OnceLock::new(),
             voice: OnceLock::new(),
             orch_signal: (Mutex::new(0), std::sync::Condvar::new()),
             orch_cache: Mutex::default(),
@@ -687,22 +689,76 @@ impl Registry {
     }
 
     /// 업그레이드 답을 보낸 뒤 `done`으로 main에 종료를 알린다(MK-062). 한 번만 설정된다.
+    ///
+    /// Pure wiring only: does not launch boot recovery or touch the holder link so it is safe to
+    /// call before the `holder` reader thread and client `accept` loop start.
     pub fn exit_with(self: &Arc<Self>, done: Sender<()>) {
-        self.bind_self_arc();
+        self.bind_weak_ref();
         self.exit.set(done).ok();
     }
 
-    /// Binds a weak self-reference so lazy background subsystems (e.g., Bots connectors) can
-    /// upgrade back to this [`Registry`], and triggers automatic startup recovery for bots and
-    /// lost orchestration terminal workers if state exists on disk.
-    pub fn bind_self_arc(self: &Arc<Self>) {
+    /// Binds the weak self-reference so lazy background subsystems (e.g., Bots connectors and
+    /// mobile gateway) can upgrade back to this [`Registry`] without triggering side-effectful
+    /// boot recovery.
+    pub fn bind_weak_ref(self: &Arc<Self>) {
         self.self_ref.set(Arc::downgrade(self)).ok();
         // DAEMON-8: Patch live Weak<Registry> if BotsManager was eagerly initialized in `new`.
         if let Some(bots) = self.bots.get() {
             bots.bind_registry(Arc::downgrade(self));
         }
+    }
+
+    /// Starts background startup recovery (bots + lost orchestration terminal workers) once the
+    /// daemon's `holder` reader thread, handover adoption, and client `accept` loop are active.
+    pub fn start_boot_recovery(self: &Arc<Self>) {
+        self.bind_weak_ref();
         self.maybe_spawn_bot_boot();
-        crate::rejoin::recovery::recover_lost_terminal_workers_on_boot(self);
+        self.maybe_spawn_worker_boot_recovery();
+    }
+
+    /// Binds a weak self-reference so lazy background subsystems (e.g., Bots connectors) can
+    /// upgrade back to this [`Registry`], and triggers automatic background startup recovery for
+    /// bots and lost orchestration terminal workers if state exists on disk.
+    pub fn bind_self_arc(self: &Arc<Self>) {
+        self.start_boot_recovery();
+    }
+
+    /// Spawns background startup recovery for lost orchestration terminal workers once if
+    /// `orchestration.json` exists and a holder link is available.
+    ///
+    /// Must never run synchronously before the `holder` reader thread and `accept` loop are live:
+    /// resuming a lost worker calls `holder.request(ToHolder::Spawn)`, which waits for the
+    /// `holder` reader thread to deliver `FromHolder::Spawned`.
+    pub(crate) fn maybe_spawn_worker_boot_recovery(self: &Arc<Self>) {
+        let Some(dir) = self.state_dir() else {
+            return;
+        };
+        if !dir.join(krill_proto::orchestration::ORCH_FILE).exists() || self.holder().is_none() {
+            return;
+        }
+        if self.worker_boot_started.set(()).is_err() {
+            return;
+        }
+        let reg = Arc::clone(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("worker-boot".to_owned())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                crate::alloc::mobile_thread().ok();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::rejoin::recovery::recover_lost_terminal_workers_on_boot(&reg);
+                }))
+                .is_err()
+                {
+                    tracing::warn!("terminal-worker startup recovery panicked");
+                }
+            })
+        {
+            tracing::warn!(
+                kind = ?error.kind(),
+                "could not spawn terminal-worker startup recovery thread"
+            );
+        }
     }
 
     /// Spawns background Bot startup recovery once if `bots.json` already exists in `state_dir()`.
@@ -807,7 +863,7 @@ impl Registry {
     }
 
     pub fn start_mobile(self: &Arc<Self>, hello: ServerHello) -> io::Result<()> {
-        self.bind_self_arc();
+        self.bind_weak_ref();
         if self.mobile.get().is_some() {
             return Ok(());
         }

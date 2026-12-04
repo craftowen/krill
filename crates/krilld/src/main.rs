@@ -83,6 +83,7 @@ fn main() -> ExitCode {
         .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Socket);
     #[cfg(windows)]
     let linked = std::env::var_os("KRILL_HOLDER_LINK").is_some();
+    let startup_started = std::time::Instant::now();
     if should_init_log(linked, &path) {
         krill_log::init(krill_log::Component::Daemon).ok();
         tracing::info!("daemon starting");
@@ -186,8 +187,6 @@ fn main() -> ExitCode {
         (Registry::new(None, standalone_dir.as_deref()), None)
     };
     let registry = Arc::new(registry);
-    // Recover interrupted speculative checkouts even if no creation dialog is opened again.
-    krilld::git::worktree::recover_preparation();
     // 세션을 다음 krilld에 넘기면 holder 스레드가 알린다. 그 전에는 끝나지 않는다(`done`을 여기서도 쥔다).
     let (done, handed) = mpsc::channel();
     registry.exit_with(done.clone()); // 업그레이드(MK-062)
@@ -407,7 +406,12 @@ fn main() -> ExitCode {
             .ok();
     }
     krilld::ipc::initialize_machine_identity(&path);
-    tracing::info!(linked, reused, "daemon accepting clients");
+    tracing::info!(
+        linked,
+        reused,
+        startup_ms = startup_started.elapsed().as_millis(),
+        "daemon accepting clients"
+    );
     let hello = ServerHello {
         proto_min: PROTO_MIN,
         proto_max: PROTO_MAX,
@@ -485,6 +489,20 @@ fn main() -> ExitCode {
         registry.flush_persistence(std::time::Duration::from_secs(2));
         return ExitCode::FAILURE;
     }
+    // Start background boot recovery only after the `holder` reader thread, handover adoption,
+    // and client `accept` loop are all live so worker/bot resumes never deadlock or block clients.
+    registry.start_boot_recovery();
+    // Recover interrupted speculative checkouts off the critical accept-startup path.
+    thread::Builder::new()
+        .name("worktree-boot".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            krilld::alloc::mobile_thread().ok();
+            if std::panic::catch_unwind(krilld::git::worktree::recover_preparation).is_err() {
+                tracing::warn!("speculative worktree startup recovery panicked");
+            }
+        })
+        .ok();
     handed.recv().ok();
     bot_scheduler_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(bots) = registry.bots_if_initialized() {

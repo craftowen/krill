@@ -327,7 +327,7 @@ pub fn recover_lost_terminal_workers_on_boot(registry: &Registry) {
     let Some(dir) = registry.state_dir() else {
         return;
     };
-    if !dir.join(ORCH_FILE).exists() || registry.holder().is_none() {
+    if !dir.join(ORCH_FILE).exists() || registry.holder().is_none_or(|h| !h.is_connected()) {
         return;
     }
     let resume_enabled = read_resume_work_on_restart_setting(&dir);
