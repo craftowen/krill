@@ -1651,6 +1651,7 @@ syncWorkingControls();
 input.addEventListener("change", syncDraft);
 input.addEventListener("blur", syncDraft);
 input.addEventListener("focus", () => {
+globalThis.MkKeyboard?.sync?.();
 if (!entry.live && following) {
 pinLatestSoon();
 }
@@ -2490,6 +2491,7 @@ input.setAttribute("aria-haspopup", "listbox");
 input.setAttribute("aria-autocomplete", "list");
 input.setAttribute("aria-expanded", "false");
 input.addEventListener("click", () => {
+globalThis.MkKeyboard?.sync?.();
 if (picker?.kind !== "models") suggest();
 });
 input.addEventListener("keydown", (event) => {

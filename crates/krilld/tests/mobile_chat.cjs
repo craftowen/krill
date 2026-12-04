@@ -8672,6 +8672,33 @@ async function unboundEmptyAndVisibilityTransitions() {
       fCat.dispose();
       console.log("PASS command_catalog does not cache empty or unsupported responses");
     }
+    // Focusing or re-tapping the chat composer textarea triggers MkKeyboard.sync().
+    {
+      let syncCalls = 0;
+      const fKb = fixture({
+        capabilities: { chat_tail: true },
+        MkKeyboard: {
+          subscribe: () => () => {},
+          keepFocus: () => {},
+          sync: () => {
+            syncCalls++;
+          },
+        },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return { generation: "g-kb", agent: "agy", bound: true, page_start: 0, next_offset: 0, items: [] };
+          }
+          return {};
+        },
+      });
+      await flush();
+      const inp = fKb.find("chat-input");
+      inp.dispatchEvent(new Event("focus"));
+      inp.dispatchEvent(new Event("click"));
+      assert.equal(syncCalls, 2, "chat input focus and click must both trigger MkKeyboard.sync()");
+      fKb.dispose();
+      console.log("PASS chat composer focus and click sync MkKeyboard");
+    }
   }
 }
 main().catch((error) => {

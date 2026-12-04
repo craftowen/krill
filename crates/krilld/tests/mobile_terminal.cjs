@@ -1566,11 +1566,97 @@ async function testFailurePaths(){
   assert.equal(root.dataset.contextBlocked,undefined,'ST-18: unmount deletes dataset.contextBlocked');
   console.log('PASS ST-9..ST-18 terminal mobile UI/UX regressions');
  }
+ {
+  // iOS Safari / standalone PWA chat composer keyboard tracking: direct #mobile-app pinning,
+  // innerHeight/ICB mismatch, delayed settle after focusin without vv.resize, async scrollTo(0,0), and re-tap sync.
+  const html=context.document.documentElement;
+  const app=new Element('div');
+  app.id='mobile-app';
+  app.offsetHeight=844;
+  const origQuerySelector=context.document.querySelector;
+  context.document.querySelector=sel=>sel==='#mobile-app'?app:null;
+  const origInnerHeight=context.innerHeight;
+  const origInnerWidth=context.innerWidth;
+  context.innerWidth=390;
+  viewport.width=390;
+  viewport.height=844;
+  viewport.offsetTop=0;
+  event(viewport,'resize');await advance(16);
+  assert.equal(app.style.height,undefined,'closed keyboard leaves #mobile-app unpinned');
+
+  // 1) iOS standalone PWA: innerHeight shrinks alongside vv.height while fixed #mobile-app box stays 844px.
+  context.innerHeight=512;
+  viewport.height=512;
+  event(viewport,'resize');await advance(16);
+  assert.equal(html.style['--keyboard-inset'],'332px','ICB/offsetHeight keeps keyboard inset when innerHeight shrinks');
+  assert.equal(app.style.height,'512px','#mobile-app pins height directly to visualViewport.height');
+  assert.equal(app.style.bottom,'auto','#mobile-app clears bottom:0 while pinned');
+  assert.equal(app.style.paddingBottom,'0px','#mobile-app avoids double keyboard padding while pinned');
+  // Subsequent scroll/resize tick while pinned must not oscillate back to 0 even when app.offsetHeight reflects pinned height.
+  app.offsetHeight=512;
+  event(viewport,'scroll');await advance(16);
+  assert.equal(html.style['--keyboard-inset'],'332px','pinned #mobile-app does not oscillate inset to 0');
+  assert.equal(app.style.height,'512px','#mobile-app stays pinned at 512px');
+
+  // Dismiss keyboard: restores #mobile-app inline styles cleanly.
+  context.innerHeight=844;
+  app.offsetHeight=844;
+  viewport.height=844;
+  event(viewport,'resize');await advance(16);
+  assert.equal(html.style['--keyboard-inset'],'0px','dismiss resets keyboard inset');
+  assert.equal(app.style.height,'','#mobile-app clears inline height on dismiss');
+  assert.equal(app.style.bottom,'','#mobile-app restores CSS bottom:0 on dismiss');
+
+  // 2) Missed visualViewport.resize after focusin on chat textarea: settle timers catch late shrink.
+  const textarea={matches:s=>s.includes('textarea'),closest:s=>s.includes('.chat-composer')?{}:null};
+  context.document.activeElement=textarea;
+  const focusEv=new Event('focusin');
+  Object.defineProperty(focusEv,'target',{value:textarea});
+  context.document.dispatchEvent(focusEv);
+  await advance(16);
+  assert.equal(html.style['--keyboard-inset'],'0px','before animation settles, inset is still 0');
+  viewport.height=504; // Keyboard opens at ~180ms without firing vv.resize
+  await advance(200);
+  assert.equal(html.style['--keyboard-inset'],'340px','focusin settle timer catches missed vv.resize');
+  assert.equal(app.style.height,'504px','#mobile-app follows late keyboard shrink');
+
+  // 3) Async scrollTo(0,0): offsetTop resets asynchronously after scrollTo without firing vv.scroll.
+  const origScrollTo=context.scrollTo;
+  let scrollCalls=0;
+  context.scrollTo=()=>{scrollCalls++;context.setTimeout(()=>{viewport.offsetTop=0;},20);};
+  viewport.offsetTop=340;
+  event(viewport,'scroll');await advance(16);
+  assert.equal(scrollCalls,1,'scrollTo(0,0) called once for panned chat composer');
+  assert.equal(app.style.top,'340px','while panned, #mobile-app follows visualViewport.offsetTop');
+  await advance(100);
+  assert.equal(html.style['--viewport-top'],'0px','reset settle catches async vv.offsetTop -> 0');
+  assert.equal(html.style['--keyboard-inset'],'340px','reset settle restores --keyboard-inset');
+  assert.equal(app.style.top,'0px','#mobile-app snaps top back to 0px');
+  assert.equal(app.style.height,'504px','#mobile-app remains pinned to visualViewport height');
+
+  // 4) Re-tapping an already-focused input (click -> sync) catches viewport changes without focusin.
+  viewport.height=480;
+  context.MkKeyboard.sync();
+  await advance(16);
+  assert.equal(app.style.height,'480px','MkKeyboard.sync updates #mobile-app immediately on re-tap');
+  assert.equal(html.style['--keyboard-inset'],'364px','MkKeyboard.sync updates --keyboard-inset');
+
+  // Restore clean state.
+  context.scrollTo=origScrollTo;
+  context.document.activeElement=null;
+  viewport.height=844;
+  viewport.offsetTop=0;
+  context.innerHeight=origInnerHeight;
+  context.innerWidth=origInnerWidth;
+  event(viewport,'resize');await advance(600);
+  context.document.querySelector=origQuerySelector;
+  console.log('PASS iOS chat composer keyboard tracking (#mobile-app pinning, ICB mismatch, focusin settle, async scrollTo, sync)');
+ }
 }
 // These layout rules complement the real-browser port geometry probe.
 function stableStatusLayout(){const css=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.css'),'utf8');
  for(const selector of ['.terminal-status','.terminal-frame>.ghost.small','#connection-banner'])assert(css.split(selector+'{').slice(1).some(rule=>rule.split('}')[0].includes('position:absolute')),selector+' overlays without taking port space');
- assert(!/\[data-keyboard-open=true\] \.command-dock\{padding-bottom:0/.test(css),'keyboard safe area changes continuously');assert(css.includes('calc(env(safe-area-inset-bottom) - var(--keyboard-inset,0px))'));assert(css.includes('.is-split>.terminal-pane[data-active=false] .command-dock{visibility:hidden;pointer-events:none}'));
+ assert(!/\[data-keyboard-open=true\] \.command-dock\{padding-bottom:0/.test(css),'keyboard safe area changes continuously');assert(css.includes('calc(env(safe-area-inset-bottom) - var(--keyboard-inset,0px))'));assert(css.includes('.is-split>.terminal-pane[data-active=false] .command-dock{visibility:hidden;pointer-events:none}'));assert(css.includes('html.keyboard-open #mobile-app .chat-composer{padding-bottom:10px}'));
  console.log('PASS CLS terminal overlays, continuous safe-area inset and reserved inactive split docks');}
 if(process.argv.includes('--harness')){
  const directory=process.env.MOBILE_TERMINAL_HARNESS_DIR||'/tmp/mk-mobile/term';fs.mkdirSync(directory,{recursive:true});fs.writeFileSync(path.join(directory,'fixture.js'),`(${fixture})();\n${source}\n globalThis.handle=mountFixture(document.querySelector('main'));setTimeout(()=>{sockets[0].handshake();sockets[0].screen('~/krill  git: mobile-orca-ui');sockets[0].autoAck=true;},0);`);
