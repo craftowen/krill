@@ -7992,11 +7992,15 @@ impl Shell {
         }
     }
 
-    fn render_sidebar_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar_header(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = krill_app_core::ui::palette(cx);
         let can_back = self.can_navigate_back(cx);
         let can_forward = self.can_navigate_forward(cx);
-        div()
+        let header = div()
             .id("sidebar-titlebar")
             .debug_selector(|| "sidebar-titlebar".into())
             .h(krill_app_core::ui::TITLEBAR_HEIGHT)
@@ -8030,16 +8034,20 @@ impl Shell {
                     )
                     .child(div().truncate().child(text::APP_TITLE.get())),
             )
-            .child(krill_app_core::ui::button_with_tooltip(
-                Button::new("toggle-sidebar")
-                    .icon(IconName::PanelLeft)
-                    .ghost()
-                    .xsmall()
-                    .debug_selector(|| "toggle-sidebar".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                "toggle-sidebar",
-                text::TOGGLE_SIDEBAR.get(),
-            ))
+            .child(
+                div().flex_none().block_mouse_except_scroll().child(
+                    krill_app_core::ui::button_with_tooltip(
+                        Button::new("toggle-sidebar")
+                            .icon(IconName::PanelLeft)
+                            .ghost()
+                            .xsmall()
+                            .debug_selector(|| "toggle-sidebar".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                        "toggle-sidebar",
+                        text::TOGGLE_SIDEBAR.get(),
+                    ),
+                ),
+            )
             .child(
                 div()
                     .id("sidebar-titlebar-drag")
@@ -8056,6 +8064,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_0p5()
+                    .block_mouse_except_scroll()
                     .child(krill_app_core::ui::button_with_tooltip(
                         Button::new("sidebar-history-prev")
                             .icon(
@@ -8088,7 +8097,8 @@ impl Shell {
                         "sidebar-history-next",
                         krill_app_core::i18n::catalog::settings::SC_NAV_FORWARD.get(),
                     )),
-            )
+            );
+        krill_app_core::ui::titlebar_chrome(header, "sidebar-titlebar-chrome", window, cx)
     }
 
     fn render_tree(

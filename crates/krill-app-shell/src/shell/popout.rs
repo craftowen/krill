@@ -218,6 +218,7 @@ fn options(title: &str, dimensions: gpui::Size<gpui::Pixels>, cx: &App) -> Windo
             None, dimensions, cx,
         ))),
         titlebar: Some(ui::titlebar(title.to_owned())),
+        app_owns_titlebar_drag: ui::APP_OWNS_TITLEBAR_DRAG,
         ..Default::default()
     }
 }

@@ -1463,6 +1463,7 @@ impl Panel {
             .aria_selected(active)
             .tab_index(0)
             .tab_stop(active)
+            .block_mouse_except_scroll()
             .focus_visible(|d| d.border_1().border_color(p.ring))
             .relative()
             .h(px(24.))
@@ -1510,7 +1511,11 @@ impl Panel {
             })
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_top_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let p = crate::ui::palette(cx);
         let file_count = self.changes.files.len();
         let show_badge = self.repo_error.is_none();
@@ -1520,7 +1525,9 @@ impl Panel {
         let checks_active = self.tab == PanelTab::Checks;
         let checks_badge = self.checks_badge_count();
         let checks_dot = self.checks_status_color(p);
-        div()
+        let top_bar = div()
+            .id("diff-panel-top-bar")
+            .debug_selector(|| "diff-panel-top-bar".into())
             .h(crate::ui::TAB_BAR_HEIGHT)
             .px_1p5()
             .flex_none()
@@ -1530,6 +1537,7 @@ impl Panel {
             .bg(p.sidebar)
             .border_b_1()
             .border_color(p.sidebar_border)
+            .window_control_area(gpui::WindowControlArea::Drag)
             .child(
                 div()
                     .flex()
@@ -1655,6 +1663,7 @@ impl Panel {
                     .items_center()
                     .gap_0p5()
                     .flex_shrink_0()
+                    .block_mouse_except_scroll()
                     .child(
                         div().debug_selector(|| "diff-refresh".into()).child(
                             Button::new("diff-refresh")
@@ -1689,7 +1698,8 @@ impl Panel {
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleCollapse))),
                         ),
                     ),
-            )
+            );
+        crate::ui::titlebar_chrome(top_bar, "diff-panel-titlebar-chrome", window, cx)
     }
 
     fn render_comparison_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2386,7 +2396,7 @@ impl Render for Panel {
             window.focus(&focus, cx);
         }
         let p = crate::ui::palette(cx);
-        let top_bar = self.render_top_bar(cx);
+        let top_bar = self.render_top_bar(window, cx);
 
         if self.tab == PanelTab::Files && self.embedded {
             return div()

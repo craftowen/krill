@@ -51,7 +51,7 @@ impl Shell {
         &mut self,
         summary: &SidebarGroup,
         width: f32,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let _ = width;
@@ -124,7 +124,7 @@ impl Shell {
             .text_color(p.sidebar_foreground)
             .flex()
             .flex_col()
-            .child(Self::render_bot_group_panel_top_bar(p, cx))
+            .child(Self::render_bot_group_panel_top_bar(p, window, cx))
             .when(!item_open, |d| {
                 d.child(self.render_bot_group_panel_header(summary, view.as_ref(), p, cx))
             })
@@ -132,8 +132,14 @@ impl Shell {
             .into_any_element()
     }
 
-    fn render_bot_group_panel_top_bar(p: &ui::Palette, cx: &mut Context<Self>) -> gpui::Div {
-        div()
+    fn render_bot_group_panel_top_bar(
+        p: &ui::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let top_bar = div()
+            .id("bot-group-panel-top-bar")
+            .debug_selector(|| "bot-group-panel-top-bar".into())
             .h(ui::TAB_BAR_HEIGHT)
             .px_2()
             .flex_none()
@@ -142,6 +148,7 @@ impl Shell {
             .justify_between()
             .border_b_1()
             .border_color(p.sidebar_border)
+            .window_control_area(gpui::WindowControlArea::Drag)
             .child(
                 div()
                     .flex()
@@ -158,15 +165,18 @@ impl Shell {
                     .child(text::GRP_PANEL_TITLE.get()),
             )
             .child(
-                Button::new("bot-group-panel-collapse")
-                    .debug_selector(|| "bot-group-panel-collapse".into())
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::PanelRightClose)
-                    .tooltip(krill_app_core::i18n::catalog::diff::COLLAPSE.get())
-                    .accessibility_label(krill_app_core::i18n::catalog::diff::COLLAPSE.get())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(cx))),
-            )
+                div().flex_none().block_mouse_except_scroll().child(
+                    Button::new("bot-group-panel-collapse")
+                        .debug_selector(|| "bot-group-panel-collapse".into())
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::PanelRightClose)
+                        .tooltip(krill_app_core::i18n::catalog::diff::COLLAPSE.get())
+                        .accessibility_label(krill_app_core::i18n::catalog::diff::COLLAPSE.get())
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(cx))),
+                ),
+            );
+        ui::titlebar_chrome(top_bar, "bot-group-panel-titlebar-chrome", window, cx)
     }
 
     fn render_bot_group_panel_header(

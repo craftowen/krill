@@ -198,7 +198,7 @@ impl Shell {
 
     pub(super) fn render_tab_bar(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ui::palette(cx);
@@ -683,6 +683,7 @@ impl Shell {
                                     ),
                             ),
                     )
+                    .block_mouse_except_scroll()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
@@ -731,7 +732,7 @@ impl Shell {
             })
             .collect::<Vec<_>>();
         let trailing = self.render_tab_bar_trailing(is_bot_workspace, cx);
-        div()
+        let titlebar = div()
             .id("titlebar")
             .debug_selector(|| "titlebar".into())
             .flex()
@@ -755,17 +756,23 @@ impl Shell {
                         .gap_1()
                         .border_r_1()
                         .border_color(p.sidebar_border)
-                        .child(ui::button_with_tooltip(
-                            Button::new("toggle-sidebar")
-                                .icon(IconName::PanelLeft)
-                                .ghost()
-                                .xsmall()
-                                .toggled(false)
-                                .debug_selector(|| "toggle-sidebar".into())
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                            "toggle-sidebar",
-                            text::TOGGLE_SIDEBAR.get(),
-                        )),
+                        .child(
+                            div().flex_none().block_mouse_except_scroll().child(
+                                ui::button_with_tooltip(
+                                    Button::new("toggle-sidebar")
+                                        .icon(IconName::PanelLeft)
+                                        .ghost()
+                                        .xsmall()
+                                        .toggled(false)
+                                        .debug_selector(|| "toggle-sidebar".into())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
+                                        ),
+                                    "toggle-sidebar",
+                                    text::TOGGLE_SIDEBAR.get(),
+                                ),
+                            ),
+                        ),
                 )
             })
             .child(
@@ -793,7 +800,8 @@ impl Shell {
                         }
                     })),
             )
-            .child(trailing)
+            .child(trailing);
+        ui::titlebar_chrome(titlebar, "main-titlebar-chrome", window, cx)
     }
 
     #[inline(never)]
@@ -815,6 +823,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .pl_1()
+                        .block_mouse_except_scroll()
                         .child(ui::button_with_tooltip(
                             Button::new("new-tab")
                                 .debug_selector(|| "new-tab".into())
@@ -839,8 +848,13 @@ impl Shell {
                 )
                 .when(self.panel_collapsed, |d| {
                     d.child(
-                        div().flex_none().flex().items_center().pr_2().child(
-                            ui::button_with_tooltip(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .pr_2()
+                            .block_mouse_except_scroll()
+                            .child(ui::button_with_tooltip(
                                 Button::new("toggle-panel")
                                     .icon(IconName::PanelRight)
                                     .ghost()
@@ -850,8 +864,7 @@ impl Shell {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(cx))),
                                 "toggle-panel",
                                 text::TOGGLE_PANEL.get(),
-                            ),
-                        ),
+                            )),
                     )
                 })
                 .into_any_element();
@@ -887,6 +900,7 @@ impl Shell {
                     .items_center()
                     .gap_0p5()
                     .pr_2()
+                    .block_mouse_except_scroll()
                     .child(ui::button_with_tooltip(
                         Button::new("new-tab")
                             .debug_selector(|| "new-tab".into())
