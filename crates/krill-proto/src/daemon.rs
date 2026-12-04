@@ -1043,10 +1043,7 @@ fn connect_or_launch(paths: &Paths, hello: &ClientHello) -> Result<Connection, E
         match probe_watch(&paths.socket, hello, probe_timeout) {
             Ok(Some(c)) => Ok(c),
             Ok(None) => Err(None),
-            Err(e)
-                if e.kind() == io::ErrorKind::ConnectionRefused
-                    && holder_owns_socket(&paths.socket) =>
-            {
+            Err(e) if is_absent(&e) && holder_owns_socket(&paths.socket) => {
                 match await_live_holder_or_recover(&paths.socket, hello, lock_deadline)? {
                     Some(c) => Ok(c),
                     None => Err(None),
@@ -1468,27 +1465,42 @@ fn recover_wedged_lock_with(
 }
 
 #[cfg(unix)]
+fn is_live_holder_timeout(err: &Error) -> bool {
+    matches!(err, Error::Timeout)
+        || matches!(err, Error::Io(e) if e.kind() == io::ErrorKind::TimedOut)
+}
+
+#[cfg(unix)]
 fn await_live_holder_or_recover(
     socket: &Path,
     hello: &ClientHello,
     lock_deadline: Instant,
 ) -> Result<Option<Connection>, Error> {
-    match await_live_holder_within(
+    await_live_holder_or_recover_with(
         socket,
         hello,
         LIVE_HOLDER_RECOVERY_WAIT,
         UNDER_LOCK_HELLO_TIMEOUT,
+        LAUNCH_TIMEOUT,
         lock_deadline,
-    ) {
+        recover_wedged_daemon,
+    )
+}
+
+#[cfg(unix)]
+fn await_live_holder_or_recover_with(
+    socket: &Path,
+    hello: &ClientHello,
+    initial_wait: Duration,
+    hello_timeout: Duration,
+    retry_wait: Duration,
+    lock_deadline: Instant,
+    mut recover: impl FnMut(&Path) -> bool,
+) -> Result<Option<Connection>, Error> {
+    match await_live_holder_within(socket, hello, initial_wait, hello_timeout, lock_deadline) {
         Ok(res) => Ok(res),
-        Err(Error::Timeout) if socket_lock_held(socket) && recover_wedged_daemon(socket) => {
-            await_live_holder_within(
-                socket,
-                hello,
-                LAUNCH_TIMEOUT,
-                UNDER_LOCK_HELLO_TIMEOUT,
-                lock_deadline,
-            )
+        Err(err) if is_live_holder_timeout(&err) && socket_lock_held(socket) && recover(socket) => {
+            await_live_holder_within(socket, hello, retry_wait, hello_timeout, lock_deadline)
         }
         Err(err) => Err(err),
     }
@@ -1594,13 +1606,14 @@ fn recover_after_probe_timeout(
 }
 
 /// Live `krill-holder` still owns `<socket>.holder.lock` while `connect()` returned
-/// `ConnectionRefused` (e.g. momentary listen backlog saturation during daemon restart/boot).
-/// Waits for that holder's `krilld` instead of issuing `launchctl bootout` (which would SIGTERM
-/// the live holder) or spawning a duplicate holder.
+/// `NotFound` or `ConnectionRefused` (e.g. cold boot before bind or momentary listen backlog
+/// saturation during daemon restart). Waits for that holder's `krilld` instead of issuing
+/// `launchctl bootout` (which would SIGTERM the live holder) or spawning a duplicate holder.
 ///
 /// Returns `Ok(Some(c))` once `krilld` answers, `Ok(None)` if the holder exits or `krilld`
-/// becomes an orphan (so the caller can launch a new holder), or `Err(Error::Timeout)` if the
-/// deadline expires while the holder lock remains held.
+/// becomes an orphan (so the caller can launch a new holder), or `Err(Error::Timeout)` /
+/// `Err(Error::Io(TimedOut))` if the deadline or per-probe hello timeout expires while the
+/// holder lock remains held.
 fn await_live_holder_within(
     socket: &Path,
     hello: &ClientHello,
@@ -1945,3 +1958,176 @@ fn escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod audit_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn audit_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mk-audit-{}-{name}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        d
+    }
+
+    #[test]
+    fn socket_not_found_with_live_holder_lock_waits_without_launching_duplicate() {
+        let d = audit_dir("live-holder-not-found");
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("krilld.sock");
+        let launched_marker = d.join("duplicate-holder-launched");
+
+        // Do NOT create `sock` so the initial probe observes `io::ErrorKind::NotFound`
+        // while `<socket>.holder.lock` is held by a live holder still starting `krilld`.
+        let holder_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(d.join("krilld.sock.holder.lock"))
+            .unwrap();
+        holder_lock.try_lock().unwrap();
+
+        let holder_bin = d.join("fake-holder.sh");
+        std::fs::write(
+            &holder_bin,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", launched_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&holder_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let krilld_bin = d.join("fake-krilld");
+        std::fs::write(&krilld_bin, b"").unwrap();
+        let p = Paths {
+            holder: holder_bin,
+            krilld: krilld_bin,
+            socket: sock.clone(),
+        };
+
+        let srv_sock = sock.clone();
+        let srv = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            let lis = crate::os::net::UnixListener::bind(&srv_sock).unwrap();
+            let (mut stream, _) = lis.accept().unwrap();
+            let server = ServerHello {
+                proto_min: ipc::PROTO_MIN,
+                proto_max: ipc::PROTO_MAX,
+                features: ipc::FEATURES,
+                build: "test-build".into(),
+                instance_id: 778,
+            };
+            stream.write_all(&server.encode().unwrap()).unwrap();
+            let _ = ipc::read_frame(&mut stream).unwrap().unwrap();
+            stream
+                .write_all(&HolderStatus::Linked.encode().unwrap())
+                .unwrap();
+        });
+
+        let conn = connect(&p, &watch_hello(ClientRole::Cli, "live-holder-not-found")).unwrap();
+        assert_eq!(conn.server.instance_id, 778);
+        assert!(
+            !conn.launched,
+            "must wait for existing holder on NotFound without launching duplicate"
+        );
+        assert!(
+            !launched_marker.exists(),
+            "must not invoke duplicate holder while .holder.lock is held and socket is NotFound"
+        );
+
+        srv.join().unwrap();
+        drop(holder_lock);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn await_live_holder_recovers_wedged_daemon_after_hello_timeout() {
+        let d = audit_dir("d02-rec");
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("krilld.sock");
+
+        // Hold both `.holder.lock` (live holder) and `.lock` (wedged krilld).
+        let holder_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(d.join("krilld.sock.holder.lock"))
+            .unwrap();
+        holder_lock.try_lock().unwrap();
+        let daemon_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(d.join("krilld.sock.lock"))
+            .unwrap();
+        daemon_lock.try_lock().unwrap();
+
+        // Bind a wedged listener that accepts connections and never sends ServerHello.
+        let wedged_lis = crate::os::net::UnixListener::bind(&sock).unwrap();
+        let held_conns: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let held_for_wedged = Arc::clone(&held_conns);
+        let wedged_thread = thread::spawn(move || {
+            if let Ok((stream, _)) = wedged_lis.accept() {
+                held_for_wedged.lock().unwrap().push(stream);
+            }
+        });
+
+        let recovered = AtomicBool::new(false);
+        let healthy_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let healthy_for_recover = Arc::clone(&healthy_handle);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // `hello_timeout` (120ms) < `initial_wait` (1s) mirrors production
+        // `UNDER_LOCK_HELLO_TIMEOUT` (5s) < `LIVE_HOLDER_RECOVERY_WAIT` (6s), where
+        // `await_live_holder_within` returns `Err(Error::Io(TimedOut))` rather than `Error::Timeout`.
+        let conn = await_live_holder_or_recover_with(
+            &sock,
+            &watch_hello(ClientRole::Cli, "hello-timeout-recover"),
+            Duration::from_secs(1),
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+            deadline,
+            |path| {
+                recovered.store(true, Ordering::SeqCst);
+                std::fs::remove_file(path).ok();
+                let healthy_lis = crate::os::net::UnixListener::bind(path).unwrap();
+                let handle = thread::spawn(move || {
+                    let (mut stream, _) = healthy_lis.accept().unwrap();
+                    let server = ServerHello {
+                        proto_min: ipc::PROTO_MIN,
+                        proto_max: ipc::PROTO_MAX,
+                        features: ipc::FEATURES,
+                        build: "recovered-build".into(),
+                        instance_id: 779,
+                    };
+                    stream.write_all(&server.encode().unwrap()).unwrap();
+                    let _ = ipc::read_frame(&mut stream).unwrap().unwrap();
+                    stream
+                        .write_all(&HolderStatus::Linked.encode().unwrap())
+                        .unwrap();
+                });
+                *healthy_for_recover.lock().unwrap() = Some(handle);
+                true
+            },
+        )
+        .unwrap()
+        .expect("should connect to recovered daemon");
+
+        assert!(
+            recovered.load(Ordering::SeqCst),
+            "TimedOut after hello_timeout under live holder must trigger wedged daemon recovery"
+        );
+        assert_eq!(conn.server.instance_id, 779);
+
+        if let Some(handle) = healthy_handle.lock().unwrap().take() {
+            handle.join().unwrap();
+        }
+        held_conns.lock().unwrap().clear();
+        wedged_thread.join().unwrap();
+        drop(daemon_lock);
+        drop(holder_lock);
+        std::fs::remove_dir_all(&d).ok();
+    }
+}
