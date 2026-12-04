@@ -13,9 +13,10 @@
 use std::collections::HashMap;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 pub use krill_holder::link;
 use krill_proto::SessionId;
@@ -48,6 +49,15 @@ pub type Answer = (FromHolder, Option<Master>);
 /// 답을 기다리는 요청들. `None`이면 링크가 끊겼다.
 type Pending = Option<HashMap<u32, Sender<Answer>>>;
 
+const READER_NOT_STARTED: u8 = 0;
+const READER_RUNNING: u8 = 1;
+const READER_STOPPED: u8 = 2;
+
+/// Maximum wait for [`Holder::run`] to enter its reader loop if a request races with daemon
+/// startup. Prevents an infinite deadlock if a caller sends a request before the reader thread
+/// has been spawned.
+const READER_READY_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// krilld 쪽 holder 링크. 보내기는 여러 스레드가 나눠 쓰고 받기는 [`Holder::run`] 하나가 한다.
 #[derive(Debug)]
 pub struct Holder {
@@ -58,6 +68,8 @@ pub struct Holder {
     out: Mutex<Link>,
     pending: Mutex<Pending>,
     next: AtomicU32,
+    reader_state: AtomicU8,
+    reader_gate: (Mutex<u8>, Condvar),
 }
 
 impl Holder {
@@ -77,6 +89,8 @@ impl Holder {
             out: Mutex::new(out),
             pending: Mutex::new(Some(HashMap::new())),
             next: AtomicU32::new(1),
+            reader_state: AtomicU8::new(READER_NOT_STARTED),
+            reader_gate: (Mutex::new(READER_NOT_STARTED), Condvar::new()),
         };
         Ok((holder, link, kept, listener))
     }
@@ -94,6 +108,8 @@ impl Holder {
                 out: Mutex::new(out),
                 pending: Mutex::new(Some(HashMap::new())),
                 next: AtomicU32::new(1),
+                reader_state: AtomicU8::new(READER_NOT_STARTED),
+                reader_gate: (Mutex::new(READER_NOT_STARTED), Condvar::new()),
             },
             link,
             kept,
@@ -150,15 +166,76 @@ impl Holder {
         self.request_with(make, &[])
     }
 
+    fn set_reader_state(&self, next: u8) {
+        let mut state = lock(&self.reader_gate.0);
+        *state = next;
+        self.reader_state.store(next, Ordering::Release);
+        self.reader_gate.1.notify_all();
+    }
+
+    /// Waits up to `timeout` for [`Holder::run`] to begin reading replies.
+    ///
+    /// Fast-paths via a single atomic load once the reader loop is active. If no reader thread
+    /// ever starts within `timeout`, fails with `NotConnected` instead of deadlocking forever.
+    ///
+    /// # Errors
+    /// Returns `NotConnected` if the reader thread stops or has not started within `timeout`.
+    pub fn wait_reader_ready(&self, timeout: Duration) -> io::Result<()> {
+        match self.reader_state.load(Ordering::Acquire) {
+            READER_RUNNING => return Ok(()),
+            READER_STOPPED => return Err(io::ErrorKind::NotConnected.into()),
+            _ => {}
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = lock(&self.reader_gate.0);
+        loop {
+            match *state {
+                READER_RUNNING => return Ok(()),
+                READER_STOPPED => return Err(io::ErrorKind::NotConnected.into()),
+                _ => {}
+            }
+            let remaining = deadline.map_or(Duration::ZERO, |d| {
+                d.saturating_duration_since(Instant::now())
+            });
+            if remaining.is_zero() {
+                tracing::error!(
+                    wait_ms = timeout.as_millis(),
+                    "holder request aborted: holder reader thread not started"
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "holder reader thread not started",
+                ));
+            }
+            let (guard, result) = self
+                .reader_gate
+                .1
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = guard;
+            if result.timed_out() && *state == READER_NOT_STARTED {
+                tracing::error!(
+                    wait_ms = timeout.as_millis(),
+                    "holder request aborted: holder reader thread not started"
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "holder reader thread not started",
+                ));
+            }
+        }
+    }
+
     /// [`Holder::request`]와 같고 요청에 `fds`를 붙인다(`Adopt`의 master).
     ///
     /// # Errors
-    /// 링크가 끊겼으면 `NotConnected`.
+    /// 링크가 끊겼거나 리더 스레드가 시작되지 않았으면 `NotConnected`.
     pub fn request_with(
         &self,
         make: impl FnOnce(u32) -> ToHolder,
         fds: &[BorrowedFd<'_>],
     ) -> io::Result<Answer> {
+        self.wait_reader_ready(READER_READY_TIMEOUT)?;
         let (req, rx) = self.register()?;
         if let Err(e) = self.send(&make(req), fds) {
             self.unregister(req);
@@ -171,8 +248,9 @@ impl Holder {
     /// 못하게 송신 잠금을 쥔 채 기다린다. 답은 새 holder 이미지가 보낸다.
     ///
     /// # Errors
-    /// 링크가 끊겼으면 `NotConnected`.
+    /// 링크가 끊겼거나 리더 스레드가 시작되지 않았으면 `NotConnected`.
     pub fn upgrade_holder(&self, path: Vec<u8>) -> io::Result<Answer> {
+        self.wait_reader_ready(READER_READY_TIMEOUT)?;
         let out = lock(&self.out);
         let (req, rx) = self.register()?;
         let sent = ToHolder::UpgradeHolder { req, path }
@@ -245,6 +323,7 @@ impl Holder {
         master: &Master,
     ) -> io::Result<Answer> {
         use std::os::windows::io::AsHandle as _;
+        self.wait_reader_ready(READER_READY_TIMEOUT)?;
         let (req, rx) = self.register()?;
         let sent = (|| {
             let target = link::duplicate_target(self.pid.load(Ordering::Acquire))?;
@@ -267,6 +346,7 @@ impl Holder {
     /// 살아 있는 holder가 바로 krilld를 다시 띄우게 한다. 고아 선언 여부는 호출자가 holder 생존으로 정한다
     /// ([`crate::rejoin::link_lost`], A-01).
     pub fn run(&self, mut link: Link, mut exited: impl FnMut(SessionId, i32) + Send) {
+        self.set_reader_state(READER_RUNNING);
         let mut closed = false;
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
@@ -301,6 +381,7 @@ impl Holder {
                 rustix::net::shutdown(&link, rustix::net::Shutdown::Both).ok();
             }
             *lock(&self.pending) = None;
+            self.set_reader_state(READER_STOPPED);
             drop(tx);
         });
     }
@@ -428,5 +509,99 @@ pub(crate) fn decode(mut p: Packet) -> io::Result<Option<Answer>> {
         }
         Err(WireError::UnknownKind(_)) => Ok(None),
         Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    fn connected_pair() -> io::Result<(Holder, Link, Link)> {
+        let (holder_end, daemon_end) = UnixStream::pair()?;
+        let holder_link = Link::new(OwnedFd::from(holder_end));
+        for msg in [
+            FromHolder::Hello {
+                version: krill_proto::holder::VERSION,
+                holder_pid: std::process::id(),
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            let encoded = msg
+                .encode()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            holder_link.send(&encoded, &[])?;
+        }
+        let (holder, daemon_link, _, _) = Holder::connect(OwnedFd::from(daemon_end))?;
+        Ok((holder, daemon_link, holder_link))
+    }
+
+    #[test]
+    fn request_without_started_reader_fails_fast_instead_of_deadlocking() {
+        let (holder, _daemon_link, _holder_link) = connected_pair().unwrap();
+        let started = Instant::now();
+        let err = holder
+            .wait_reader_ready(Duration::from_millis(40))
+            .expect_err("unstarted holder reader must fail instead of hanging");
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected bounded wait, took {:?}",
+            started.elapsed()
+        );
+
+        let err = holder
+            .request(|req| ToHolder::Release {
+                req,
+                id: SessionId(1),
+            })
+            .expect_err("request without running reader must abort with NotConnected");
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn request_waits_for_concurrent_reader_startup_and_succeeds() {
+        use std::sync::Arc;
+
+        let (holder, daemon_link, mut holder_link) = connected_pair().unwrap();
+        let holder = Arc::new(holder);
+
+        let responder = std::thread::spawn(move || {
+            let pkt = holder_link.recv().unwrap().unwrap();
+            let ToHolder::Release { req, id } = ToHolder::decode(pkt.frame()).unwrap() else {
+                panic!("expected Release request");
+            };
+            assert_eq!(id, SessionId(42));
+            holder_link
+                .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                .unwrap();
+            drop(holder_link);
+        });
+
+        let reader_holder = Arc::clone(&holder);
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            reader_holder.run(daemon_link, |_, _| {});
+        });
+
+        let (reply, _) = holder
+            .request(|req| ToHolder::Release {
+                req,
+                id: SessionId(42),
+            })
+            .expect("request must succeed once reader thread enters Holder::run");
+        assert!(matches!(reply, FromHolder::Done { .. }));
+
+        responder.join().unwrap();
+        reader.join().unwrap();
+
+        let after_stop = holder
+            .request(|req| ToHolder::Release {
+                req,
+                id: SessionId(43),
+            })
+            .expect_err("request after reader exits must fail immediately");
+        assert_eq!(after_stop.kind(), io::ErrorKind::NotConnected);
     }
 }
