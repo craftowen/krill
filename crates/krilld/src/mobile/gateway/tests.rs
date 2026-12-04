@@ -1206,9 +1206,9 @@ fn do_relay_multiplexes_pipelined_pair_reconnect_concurrent_sessions_and_1008_is
     assert_eq!(
         url,
         format!(
-            "http://127.0.0.1:{relay_port}/m/{}/#pair={}&key={}&r={rid}",
+            "http://127.0.0.1:{relay_port}/m/{}/#p={}&key={}&r={rid}",
             super::super::pwa::asset_hash(),
-            hex(&ticket.token),
+            ws::base64(&ticket.token, true),
             ws::base64(&ticket.secret, true)
         )
     );

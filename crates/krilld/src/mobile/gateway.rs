@@ -540,15 +540,7 @@ impl Gateway {
             else {
                 return Err(invalid());
             };
-            let reusable = state
-                .devices
-                .ticket(now)
-                .zip(state.install_offer.as_ref())
-                .is_some_and(|(current, offered)| {
-                    current.token == offered.token
-                        && current.expires_at_ms.saturating_sub(now) >= 30_000
-                });
-            let ticket = state.devices.mint(now, !reusable)?;
+            let ticket = state.devices.mint_install(now, false)?;
             let MobileReply::PairingOffer { url, .. } = pairing_offer_with_ticket(&state, &ticket)?
             else {
                 return Err(invalid());
@@ -588,17 +580,32 @@ impl Gateway {
                 }
                 configure(&mut state, mode, custom_address, now)?;
                 if mode == ConnectMode::Tailscale {
-                    request_tailscale(&mut state, true)?;
+                    let retry_serve = rotate || !state.tailscale_enabled;
+                    request_tailscale(&mut state, retry_serve)?;
                 }
+                let had_ticket_before = state.devices.ticket(now).is_some();
                 let ticket = state.devices.mint(now, rotate)?;
                 reconcile(&mut state, now)?;
                 if matches!(mode, ConnectMode::Tunnel | ConnectMode::Tailscale) {
                     // 릴레이 연결·Tailscale HTTPS 준비를 락 밖에서 기다린다.
                     drop(state);
                     self.shared.wake();
-                    let deadline = Instant::now() + MINT_WAIT;
+                    let started = Instant::now();
+                    let deadline = started + MINT_WAIT;
+                    let relay_reconnect_grace = Duration::from_secs(3);
+                    let mut disconnected_wait_start: Option<Instant> = None;
+                    let clear_on_err = |state: &mut State| {
+                        if (!had_ticket_before || rotate)
+                            && state
+                                .devices
+                                .ticket(now_ms())
+                                .is_some_and(|current| current.token == ticket.token)
+                        {
+                            state.devices.clear_ticket();
+                        }
+                    };
                     loop {
-                        let state = lock(&self.shared.state);
+                        let mut state = lock(&self.shared.state);
                         if state.stopped || state.mode != mode {
                             return Err(io::Error::other("Mobile connection mode changed"));
                         }
@@ -625,9 +632,11 @@ impl Gateway {
                                 .as_ref()
                                 .and_then(super::tailscale_serve::Serve::error)
                             {
+                                clear_on_err(&mut state);
                                 return Err(io::Error::other(error));
                             }
                             if Instant::now() >= deadline {
+                                clear_on_err(&mut state);
                                 return Err(io::Error::new(
                                     io::ErrorKind::TimedOut,
                                     "Tailscale HTTPS is still preparing. Check Tailscale, then create a new QR code.",
@@ -644,14 +653,33 @@ impl Gateway {
                         if relay_pairing(&state) {
                             return pairing_offer(&state, now_ms());
                         }
-                        // 릴레이 첫 시도가 실패했거나 고정 출처에 이 버전 PWA가 없으면 바로 알린다.
-                        // 릴레이는 뒤에서 계속 재시도한다.
+                        // 첫 시도부터 연결에 실패했거나 고정 출처에 이 버전 PWA가 404면 즉시 알린다.
+                        // 이미 정상 연결된 적이 있는 릴레이가 순간 200ms 재연결 중일 때만 최대 3초 복구를 기다린다.
+                        let confirmed_assets_missing = state
+                            .relay
+                            .as_ref()
+                            .is_some_and(|r| r.connected() && r.assets_missing());
+                        let initial_connect_failed = state
+                            .relay
+                            .as_ref()
+                            .is_some_and(|r| r.settled() && !r.ever_connected() && !r.connected());
+                        let reconnecting = state
+                            .relay
+                            .as_ref()
+                            .is_some_and(|r| r.settled() && r.ever_connected() && !r.connected());
+                        if reconnecting {
+                            disconnected_wait_start.get_or_insert_with(Instant::now);
+                        } else {
+                            disconnected_wait_start = None;
+                        }
+                        let disconnect_timed_out = disconnected_wait_start
+                            .is_some_and(|at| at.elapsed() >= relay_reconnect_grace);
                         if Instant::now() >= deadline
-                            || state
-                                .relay
-                                .as_ref()
-                                .is_some_and(|r| r.settled() && !r.pairing())
+                            || confirmed_assets_missing
+                            || initial_connect_failed
+                            || disconnect_timed_out
                         {
+                            // 티켓을 유지해야 reconcile이 릴레이 백그라운드 재시도를 종료하지 않는다.
                             return Err(relay_unavailable(&state));
                         }
                         // 상태 변경은 바로, 백그라운드 준비 표시는 50ms 안에 본다.
@@ -662,9 +690,8 @@ impl Gateway {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner),
                         );
                     }
-                } else {
-                    pairing_offer(&state, now)?
                 }
+                pairing_offer(&state, now)?
             }
             MobileRequest::SetConnectMode {
                 mode,
@@ -739,6 +766,8 @@ impl Drop for Gateway {
             && state.mode != ConnectMode::Lan
             && (state.devices.active_count() > 0 || state.devices.ticket(now).is_some());
         if keep_gateway {
+            // 핸드오버 직후 새 데몬이 같은 Tailscale HTTPS 포트를 바로 이어받도록 Serve guard는 즉시 해제한다.
+            state.tailscale_serve = None;
             state.relay = None;
             state.listeners.clear();
             state.waker.quiesce();
@@ -834,7 +863,18 @@ fn pairing_offer_with_ticket(
         address.ip().to_string()
     };
     let port = address.port();
+    let has_tailscale_serve = state
+        .tailscale_serve
+        .as_ref()
+        .and_then(super::tailscale_serve::Serve::ready)
+        .is_some();
+    let has_loopback = state.listeners.iter().any(|listener| {
+        listener
+            .local_addr()
+            .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() == port)
+    });
     if state.mode == ConnectMode::Tailscale
+        && (!has_tailscale_serve || !has_loopback)
         && (!net::tailscale(*address.ip())
             || !state
                 .listeners
@@ -872,7 +912,9 @@ fn pairing_url(
     ticket: &krill_proto::mobile::PairingTicket,
     base: &str,
 ) -> io::Result<String> {
-    let pairing = if state.mode == ConnectMode::Tailscale {
+    // Tunnel과 Tailscale 모두 43바이트 base64url 토큰(`p=`)을 써서 QR 버전을 V10→V8/V9로 낮춘다.
+    // 루프백 QA(ConnectMode::Lan)만 기존 테스트 호환을 위해 `pair=`를 유지한다.
+    let pairing = if matches!(state.mode, ConnectMode::Tailscale | ConnectMode::Tunnel) {
         format!("p={}", ws::base64(&ticket.token, true))
     } else {
         format!("pair={}", hex(&ticket.token))
@@ -898,10 +940,13 @@ fn pairing_url(
     if state.mode != ConnectMode::Tailscale && state.host_id != state.publication.rid {
         write!(url, "&h={}", state.host_id).map_err(io::Error::other)?;
     }
-    if state.mode == ConnectMode::Tailscale && url.len() > 271 {
-        return Err(io::Error::other(
-            "The Tailscale HTTPS name is too long for this QR code. Use a shorter machine name in Tailscale, then create a new QR code.",
-        ));
+    if url.len() > krill_proto::mobile::qr::MAX_PAYLOAD_BYTES {
+        let message = if state.mode == ConnectMode::Tailscale {
+            "The Tailscale HTTPS name is too long for this QR code. Use a shorter machine name in Tailscale, then create a new QR code."
+        } else {
+            "pairing URL exceeds QR capacity"
+        };
+        return Err(io::Error::other(message));
     }
     Ok(url)
 }
@@ -966,7 +1011,10 @@ fn reconcile(s: &mut State, now: u64) -> io::Result<()> {
     if s.stopped {
         return Ok(());
     }
-    if s.devices.active_count() == 0 && s.devices.ticket(now).is_none() {
+    if s.devices.active_count() == 0
+        && s.devices.ticket(now).is_none()
+        && s.devices.install_ticket(now).is_none()
+    {
         close(s);
         s.selected = None;
         return Ok(());
@@ -1058,26 +1106,26 @@ fn request_tailscale(s: &mut State, explicit: bool) -> io::Result<()> {
     }
     Ok(())
 }
-/// Keep the tailnet endpoint warm even while relay is preferred. Bind failure
-/// only removes the backup; relay remains usable and the next reconcile retries.
+/// Tailscale 백업이 활성화된 경우에만 tailnet 평문 리스너를 바인딩한다.
+/// 고정해 둔 `tailscale_address`가 IP 변경으로 사라졌으면 자동 탐지된 tailnet 인터페이스로 폴백한다.
 fn sync_direct_listener(s: &mut State) {
     let Some(port) = s.selected.map(|address| address.port()) else {
         return;
     };
-    let target = (s.mode != ConnectMode::Lan)
+    let want_tailscale = s.mode == ConnectMode::Tailscale || s.tailscale_enabled;
+    let target = want_tailscale
         .then(|| {
-            net::select(
-                &s.interfaces,
-                ConnectMode::Tailscale,
-                s.tailscale_address.as_deref(),
-            )
-            .ok()
-            .filter(|address| {
-                s.interfaces.iter().any(|interface| {
-                    interface.address.parse::<Ipv4Addr>().ok() == Some(*address.ip())
-                })
-            })
-            .map(|address| SocketAddrV4::new(*address.ip(), port))
+            let pick = |custom: Option<&str>| {
+                net::select(&s.interfaces, ConnectMode::Tailscale, custom)
+                    .ok()
+                    .filter(|address| {
+                        s.interfaces.iter().any(|interface| {
+                            interface.address.parse::<Ipv4Addr>().ok() == Some(*address.ip())
+                        })
+                    })
+                    .map(|address| SocketAddrV4::new(*address.ip(), port))
+            };
+            pick(s.tailscale_address.as_deref()).or_else(|| pick(None))
         })
         .flatten();
     let previous_count = s.listeners.len();
@@ -1314,11 +1362,20 @@ fn serve(
     socket.set_read_timeout(Some(AUTH_TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
     socket.set_nodelay(true)?;
-    let origin = {
+    let allowed_origins = {
         let state = lock(&shared.state);
-        Some(state.publication.origin.clone())
+        let mut origins = vec![state.publication.origin.clone()];
+        if let Some(ts_origin) = state
+            .tailscale_serve
+            .as_ref()
+            .and_then(super::tailscale_serve::Serve::ready)
+        {
+            origins.push(ts_origin);
+        }
+        origins
     };
-    if !ws::upgrade(&mut socket, origin.as_deref())? {
+    let origin_refs: Vec<&str> = allowed_origins.iter().map(String::as_str).collect();
+    if !ws::upgrade_with_origins(&mut socket, &origin_refs)? {
         return Ok(());
     }
     let channel = match authenticate(&mut socket, shared, id) {
@@ -1639,30 +1696,47 @@ mod handoff_regression_tests {
     #[test]
     fn repeated_install_handoff_preserves_a_valid_offer_then_renews_near_expiry() {
         let (_registry, gateway) = gateway_with_loopback_route();
+        // Open desktop QR ticket must survive install_handoff untouched.
+        let desktop_ticket = lock(&gateway.shared.state)
+            .devices
+            .mint(now_ms(), true)
+            .unwrap();
         assert_eq!(gateway.install_handoff()["ok"], true);
         let first = lock(&gateway.shared.state)
             .devices
-            .ticket(now_ms())
+            .install_ticket(now_ms())
             .unwrap()
             .clone();
-        assert_eq!(gateway.install_handoff()["ok"], true);
         assert_eq!(
             lock(&gateway.shared.state)
                 .devices
                 .ticket(now_ms())
                 .unwrap()
                 .token,
+            desktop_ticket.token,
+            "install_handoff must not clobber an open desktop QR ticket"
+        );
+        assert_eq!(gateway.install_handoff()["ok"], true);
+        assert_eq!(
+            lock(&gateway.shared.state)
+                .devices
+                .install_ticket(now_ms())
+                .unwrap()
+                .token,
             first.token
         );
         let nearly_expired = {
             let mut state = lock(&gateway.shared.state);
-            let ticket = state.devices.mint(now_ms() - 299_000, true).unwrap();
+            let ticket = state
+                .devices
+                .mint_install(now_ms() - 299_000, true)
+                .unwrap();
             state.install_offer = Some(ticket.clone());
             ticket
         };
         assert_eq!(gateway.install_handoff()["ok"], true);
         let state = lock(&gateway.shared.state);
-        let renewed = state.devices.ticket(now_ms()).unwrap();
+        let renewed = state.devices.install_ticket(now_ms()).unwrap();
         assert_ne!(renewed.token, nearly_expired.token);
         assert!(renewed.expires_at_ms > nearly_expired.expires_at_ms + 298_000);
     }
@@ -1672,11 +1746,11 @@ mod handoff_regression_tests {
         let (_registry, gateway) = gateway_with_loopback_route();
         let old = lock(&gateway.shared.state)
             .devices
-            .mint(now_ms() - 299_000, true)
+            .mint_install(now_ms() - 299_000, true)
             .unwrap();
         assert_eq!(gateway.install_handoff()["ok"], true);
         let state = lock(&gateway.shared.state);
-        let ticket = state.devices.ticket(now_ms()).unwrap();
+        let ticket = state.devices.install_ticket(now_ms()).unwrap();
         assert_ne!(ticket.token, old.token);
         assert!(ticket.expires_at_ms > old.expires_at_ms + 298_000);
     }

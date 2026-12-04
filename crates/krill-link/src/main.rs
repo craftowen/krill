@@ -284,7 +284,11 @@ async fn cmd_invite(state_dir: &Path, args: &[String]) -> Result<(), Error> {
         )
         .ok();
         if !parsed.no_qr {
-            writeln!(io::stdout(), "\n{}", out.qr_unicode).ok();
+            let mut stdout = io::stdout();
+            writeln!(stdout).ok();
+            for line in out.qr_unicode.lines() {
+                writeln!(stdout, "\x1b[38;2;0;0;0;48;2;255;255;255m{line}\x1b[0m").ok();
+            }
         }
     }
     Ok(())

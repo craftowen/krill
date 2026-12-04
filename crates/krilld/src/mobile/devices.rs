@@ -33,7 +33,9 @@ pub struct Devices {
     path: Option<PathBuf>,
     entries: Vec<PairedMobileDevice>,
     ticket: Option<PairingTicket>,
-    /// 인증 실패 예산. 활성 기기는 기기별, 페어링·모르는·회수된 기기는 `None` 하나를 같이 쓴다.
+    /// 홈 화면 PWA 넘김용 별도 일회용 티켓(열려 있는 데스크톱 QR 티켓을 덮어쓰지 않는다).
+    install_ticket: Option<PairingTicket>,
+    /// 인증 실패 예산. 기기별(회수된 기기 포함, 상한 64개)과 새 QR 페어링(`None`)을 분리한다.
     budgets: HashMap<Option<String>, Budget>,
     /// 마지막으로 성공한 저장 시각(ms). 0이면 이 프로세스에서 아직 저장하지 않았다.
     saved_at: u64,
@@ -73,6 +75,7 @@ impl Devices {
             path,
             entries: devices,
             ticket: None,
+            install_ticket: None,
             budgets: HashMap::new(),
             saved_at: 0,
         })
@@ -97,8 +100,17 @@ impl Devices {
     pub fn ticket(&self, now: u64) -> Option<&PairingTicket> {
         self.ticket.as_ref().filter(|t| now < t.expires_at_ms)
     }
+    pub fn install_ticket(&self, now: u64) -> Option<&PairingTicket> {
+        self.install_ticket
+            .as_ref()
+            .filter(|t| now < t.expires_at_ms)
+    }
     pub fn clear_ticket(&mut self) {
         self.ticket = None;
+    }
+    pub fn clear_all_tickets(&mut self) {
+        self.ticket = None;
+        self.install_ticket = None;
     }
     pub fn mint(&mut self, now: u64, rotate: bool) -> io::Result<PairingTicket> {
         if !rotate && let Some(t) = self.ticket(now) {
@@ -110,6 +122,23 @@ impl Devices {
             expires_at_ms: now.saturating_add(TICKET_TTL_MS),
         };
         self.ticket = Some(ticket.clone());
+        Ok(ticket)
+    }
+    /// 홈 화면 PWA 설치 넘김 전용 티켓 발급: 기존 데스크톱 QR 티켓을 건드리지 않는다.
+    pub fn mint_install(&mut self, now: u64, force_rotate: bool) -> io::Result<PairingTicket> {
+        if !force_rotate
+            && let Some(t) = self
+                .install_ticket(now)
+                .filter(|t| t.expires_at_ms.saturating_sub(now) >= 30_000)
+        {
+            return Ok(t.clone());
+        }
+        let ticket = PairingTicket {
+            token: random()?,
+            secret: random()?,
+            expires_at_ms: now.saturating_add(TICKET_TTL_MS),
+        };
+        self.install_ticket = Some(ticket.clone());
         Ok(ticket)
     }
     /// 실패 예산은 ticket 회전으로 초기화하지 않는다. 주소가 아니라 주장한 인증 주체별로 세어 주소 우회를 막고,
@@ -138,21 +167,25 @@ impl Devices {
         Ok(())
     }
     fn budget(&mut self, device_id: Option<&str>) -> &mut Budget {
+        // 등록된 기기(활성 + 회수된 기기)는 기기별 예산을 써서 회수된 폰의 재접속이 새 QR(`None`)을 막지 않게 한다.
+        // 알 수 없는 임의 device_id는 보안 계약대로 `None` 미인증 예산을 공유한다.
         let key = device_id
-            .filter(|id| {
-                self.entries
-                    .iter()
-                    .any(|d| d.device_id == *id && d.revoked_at_ms.is_none())
-            })
+            .filter(|id| self.entries.iter().any(|d| d.device_id == *id))
             .map(str::to_owned);
         self.budgets.entry(key).or_default()
     }
     pub fn pairing_secret(&self, token: &[u8; 32], now: u64) -> io::Result<[u8; 32]> {
-        let ticket = self.ticket(now).ok_or_else(invalid)?;
-        if !equal(&ticket.token, token) {
-            return Err(invalid());
+        if let Some(ticket) = self.ticket(now)
+            && equal(&ticket.token, token)
+        {
+            return Ok(ticket.secret);
         }
-        Ok(ticket.secret)
+        if let Some(ticket) = self.install_ticket(now)
+            && equal(&ticket.token, token)
+        {
+            return Ok(ticket.secret);
+        }
+        Err(invalid())
     }
     pub fn device_secret(&self, id: &str) -> io::Result<[u8; 32]> {
         let d = self
@@ -193,10 +226,15 @@ impl Devices {
         let mut next = self.entries.clone();
         next.retain(|d| d.revoked_at_ms.is_none());
         next.push(device.clone());
+        let consumed_primary = self.ticket(now).is_some_and(|t| equal(&t.token, token));
         self.save(&next)?;
         self.saved_at = now;
         self.entries = next;
-        self.ticket = None;
+        if consumed_primary {
+            self.ticket = None;
+        } else {
+            self.install_ticket = None;
+        }
         self.budgets.remove(&None);
         let mut public = device;
         public.shared_secret_hash.clear();
@@ -243,9 +281,9 @@ impl Devices {
                     .any(|d| &d.device_id == id && d.revoked_at_ms.is_none())
             })
         });
-        // 전체 회수는 대기 QR도 폐기해야 즉시 노출이 끝난다.
+        // 전체 회수는 대기 QR과 홈 화면 넘김 티켓도 폐기해야 즉시 노출이 끝난다.
         if all {
-            self.clear_ticket();
+            self.clear_all_tickets();
         }
         Ok(count)
     }

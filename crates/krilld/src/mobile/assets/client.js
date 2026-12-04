@@ -129,17 +129,31 @@
     return new Promise((resolve, reject) => {
       const socket = new WebSocket(url);
       socket.binaryType = "arraybuffer";
-      let channel, finished = false;
+      let channel, finished = false, errorTimer = null;
       const finish = (error, reply) => {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
+        clearTimeout(errorTimer);
         socket.close();
         error ? reject(error) : resolve(reply);
       };
       const timer = setTimeout(() => finish(Error("Desktop route authentication timed out.")), 10000);
-      socket.addEventListener("error", () => finish(Error("Could not connect to desktop backup.")));
-      socket.addEventListener("close", (event) => finish(Object.assign(Error("Desktop rejected backup authentication. Keep the current connection and scan a fresh QR code."), { authenticationRejected: event.code === 1008 })));
+      // Let a trailing `close` event deliver its RFC 6455 close code (e.g. 1008) before falling back to generic error.
+      socket.addEventListener("error", () => {
+        if (!finished && !errorTimer) {
+          errorTimer = setTimeout(() => finish(Error("Could not connect to desktop backup.")), 50);
+        }
+      });
+      socket.addEventListener("close", (event) => {
+        if (event.code === 1008) {
+          finish(Object.assign(Error("Desktop rejected backup authentication. Keep the current connection and scan a fresh QR code."), { authenticationRejected: true }));
+        } else if (event.code === 1013) {
+          finish(Error("Connection temporarily limited. Wait before reconnecting."));
+        } else {
+          finish(Error("Could not connect to desktop backup."));
+        }
+      });
       socket.addEventListener("message", (event) => {
         try {
           if (!channel) {
@@ -149,7 +163,10 @@
             socket.send(JSON.stringify({ token: null, device_id: credential.device_id, client_nonce: C.hex(nonce) }));
             socket.send(channel.seal(C.enc.encode('{"label":"Backup route"}')));
           } else finish(null, JSON.parse(decode.decode(channel.open(event.data))));
-        } catch (error) { finish(error); }
+        } catch (error) {
+          if (error?.message === "Authentication failed") error.authenticationRejected = true;
+          finish(error);
+        }
       });
     });
   }
@@ -245,7 +262,7 @@
         (parameters.size ? "?" + parameters : "") +
         (consumed ? "" : location.hash),
     );
-    const initialRouteLink = ticket && secret && hinted && !invalidDirect ? location.origin + location.pathname + "#" + fragment : null;
+    const initialRouteLink = ticket && secret && hinted && !invalidDirect && !fragment.has("install") ? location.origin + location.pathname + "#" + fragment : null;
     let credentials = pair ? null : saved,
       directOrigin = location.origin,
       destinationFixed = fixed,
@@ -403,12 +420,16 @@
               return auth2;
             },
             socketUrl() {
-              const choices = routeUrls(current() || source, hash);
+              const host = current() || source,
+                choices = routeUrls(host, hash);
               const selected = choices.find((r) => r.url === selectedRoute) ||
-                choices.find((r) => r.kind === source.preferred_route) || choices[0];
+                choices.find((r) => r.kind === host.preferred_route) || choices[0];
               if (!selected) throw Error("Desktop address is unavailable.");
               selectedRoute = selected.url;
               return selectedRoute;
+            },
+            availableRoutes() {
+              return routeUrls(current() || source, hash);
             },
             socketUrls() {
               const primary = this.socketUrl(),
@@ -697,6 +718,9 @@
             return [primary, ...choices.filter((u) => u !== primary)];
           }
           return [primary];
+        },
+        availableRoutes() {
+          return !pairingPending && credentials ? routeUrls(credentials, hash) : [];
         },
         selectRoute(url) {
           if (pairingPending || !credentials?.routes) return false;
@@ -1067,7 +1091,7 @@
                 (found.url === "" || found.relay)
               ) {
                 useRelay = !0;
-                if (found.hash !== hash && updateHandler)
+                if (found.hash !== hash && updateHandler && !pairingPending && credentials)
                   return ((updatePending = !0), updateHandler(), !1);
                 if (
                   (credentials &&
@@ -1853,7 +1877,15 @@
             connected && current === generation && options.onError?.(e);
           });
       }
-      globalThis.navigator?.connection?.addEventListener?.("change", probe);
+      function onConnectionChange() {
+        if (stopped || globalThis.document?.hidden) return;
+        if (connecting || !connected || pendingRpc > 0) {
+          resume("network");
+          return;
+        }
+        probe();
+      }
+      globalThis.navigator?.connection?.addEventListener?.("change", onConnectionChange);
       // 숨은 탭은 갱신하지 않고(복귀 시 resume이 즉시 갱신), 라이브 터미널이 열려 있으면 화면 스트림이 주가 되므로 간격을 늘린다.
       // 피드가 켜져 있으면 타이머는 로컬 확인만 한다: 간격이 바뀌었으면(터미널 전환) 묻고,
       // 5초 동안 아무 프레임도 없으면 작은 snapshot(since)으로 살아 있는지 묻는다. 5초 안에 답이 없으면 끊고 다시 붙는다.
@@ -2044,6 +2076,7 @@
                   if (denied && !pair && !capacity) {
                     rejectedRoutes.add(attempted);
                     routeAlternative =
+                      !allRoutesTried &&
                       !!options.endpoint?.fallback?.(attempted) &&
                       !rejectedRoutes.has(socketUrl());
                   }
@@ -2055,6 +2088,8 @@
                       options.endpoint?.setAuthBlocked?.(true);
                   }
                   if (cooldown) retryNotBefore = Date.now() + 65000;
+                  const tailscaleUnreachable =
+                    !denied && !cooldown && !capacity && timing.route === "tailscale" && stage === 0;
                   const error = Error(
                     capacity
                       ? "Desktop device limit reached. Revoke an unused device in desktop Settings → Mobile, then scan a new QR code."
@@ -2064,7 +2099,9 @@
                           ? pair
                             ? "This QR code expired or was already used. Tap New QR code on desktop and scan again."
                             : "Desktop rejected authentication. Access may have been revoked; scan a fresh QR code."
-                          : "Disconnected. Pending actions were not resent. If desktop access was revoked, scan a fresh QR code.",
+                          : tailscaleUnreachable
+                            ? "Could not connect to desktop over Tailscale. Check that Tailscale is connected on both devices."
+                            : "Disconnected. Pending actions were not resent. If desktop access was revoked, scan a fresh QR code.",
                   );
                   error.diagnosticReason = diagnosticReason;
                   error.diagnosticReported = true;
@@ -2574,6 +2611,7 @@
           last = null;
           options.endpoint?.setAuthBlocked?.(false);
         }
+        rejectedRoutes.clear();
         (acknowledge && (uncertainMutation = !1),
           connectController?.abort(),
           disconnect(
@@ -2586,12 +2624,26 @@
           (retryDelay = 1e3),
           connect());
       }
+      function switchRoute(kind) {
+        const routes = options.endpoint?.availableRoutes?.() || [];
+        const target = routes.find((r) => r.kind === kind);
+        if (!target || !options.endpoint?.selectRoute?.(target.url)) return false;
+        retryNotBefore = nextRetryAt = 0;
+        rejectedRoutes.clear();
+        authInterruptedRoutes.clear();
+        reconnect(false);
+        return true;
+      }
       return {
         connect,
         rpc,
         rpcLatest,
         refresh,
         reconnect,
+        switchRoute,
+        availableRoutes() {
+          return options.endpoint?.availableRoutes?.() || [];
+        },
         recoverRoute(url) {
           if (stopped || connected) return false;
           if (!options.endpoint?.selectRoute?.(url))
@@ -2611,6 +2663,7 @@
             retryAt: Math.max(retryNotBefore, nextRetryAt),
             retryCount,
             blocked: authBlocked,
+            route: timing?.route || null,
             timings: timings(),
           };
         },

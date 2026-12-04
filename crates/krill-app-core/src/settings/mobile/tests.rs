@@ -432,8 +432,11 @@ fn mobile_qr_cards_fit_without_clipping_at_supported_widths(cx: &mut gpui::TestA
                 let new_qr = vcx.debug_bounds("mobile-page-new-qr").expect("page new qr");
                 let phone = vcx.debug_bounds("mobile-page-phone").expect("phone");
                 // QR 상자는 p_2 흰 여백 안에 캔버스를 둔다.
+                let qr_modules = f32::from(
+                    u16::try_from(Qr::encode(FIXTURE_TICKET).unwrap().total_modules()).unwrap(),
+                );
                 let canvas = (f32::from(qr.left()) + 8., f32::from(qr.right()) - 8.);
-                let module = (canvas.1 - canvas.0) * scale / 65.;
+                let module = (canvas.1 - canvas.0) * scale / qr_modules;
                 eprintln!(
                     "page w={width} @{scale}x card={:?} qr_box={:?} canvas={canvas:?} module={module} copy={:?} new_qr={:?} phone_top={} card_top={}",
                     span(card),
@@ -473,8 +476,9 @@ fn mobile_qr_cards_fit_without_clipping_at_supported_widths(cx: &mut gpui::TestA
                 let panel = vcx
                     .debug_bounds("admin-mobile-pair-section")
                     .expect("pair panel");
-                // QR 상자는 캔버스 폭 그대로다. 패널의 안쪽 여백은 12이고, 배율에 따라 테두리 픽셀이 반올림된다.
-                let side = f32::from(qr_side(px(148.), scale));
+                // QR 상자는 흰 테두리(p_2 = 양쪽 16pt) 안에 캔버스를 둔다. 패널의 안쪽 여백은 12.
+                let qr_modules = Qr::encode(FIXTURE_TICKET).unwrap().total_modules();
+                let side = f32::from(qr_side_for(px(208.), scale, qr_modules)) + 16.;
                 let qr = span(qr_box);
                 let content = (
                     f32::from(panel.left()) + 12.,
@@ -599,7 +603,8 @@ fn mobile_qr_fits_small_windows_at_maximum_ui_zoom(cx: &mut gpui::TestAppContext
             );
         } else {
             let card = vcx.debug_bounds("mobile-qr-card").unwrap();
-            let side = qr_side(px(220.), 1.);
+            let qr_modules = Qr::encode(FIXTURE_TICKET).unwrap().total_modules();
+            let side = qr_side_for(px(208.), 1., qr_modules);
             let qr = (
                 f32::from(card.center().x - side / 2.),
                 f32::from(card.center().x + side / 2.),
@@ -954,4 +959,150 @@ fn hidden_standalone_mobile_page_stops_auto_minting_and_polling_after_offer_expi
         after_clear.is_empty(),
         "hidden standalone mobile page must stop polling once offer clears, got: {after_clear:?}"
     );
+}
+
+#[gpui::test]
+fn standalone_auto_mint_failure_surfaces_error_and_stops_1hz_retry_storm(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mint_calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&mint_calls);
+    let call: Call = Arc::new(move |req| {
+        match req {
+        MobileRequest::Status => Ok(MobileReply::GatewayStatus {
+            listening: true,
+            bind_addrs: Vec::new(),
+            mode: ConnectMode::Tailscale,
+            tunnel_url: None,
+            active_offer: false,
+            devices: Vec::new(),
+        }),
+        MobileRequest::ConnectedDevices => Ok(MobileReply::ConnectedDevices(Vec::new())),
+        MobileRequest::CurrentPairingOffer => Err("invalid data".into()),
+        MobileRequest::MintPairingTicket { .. } => {
+            count.fetch_add(1, Ordering::Relaxed);
+            Err("Tailscale HTTPS setup failed: Tailscale Serve is not enabled".into())
+        }
+        MobileRequest::Workflow(_) => Ok(MobileReply::Workflow(
+            serde_json::json!({"ok": true, "data": {"requires_sign_in": false, "signed_in": false}})
+                .to_string(),
+        )),
+        other => Err(format!("unexpected: {other:?}")),
+    }
+    });
+
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|_, cx| {
+        let mut view = SettingsView::new(cx);
+        view.mobile = Panel::new(call);
+        view.mobile.mode = ConnectMode::Tailscale;
+        view.set_mobile_page(true, cx);
+        view
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let m = &view.read(cx).mobile;
+        assert!(m.offer.is_none());
+        assert!(
+            m.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Tailscale Serve is not enabled")),
+            "auto-mint error must be surfaced to UI, got {:?}",
+            m.error
+        );
+    });
+    assert_eq!(mint_calls.load(Ordering::Relaxed), 1);
+
+    // Advance 5 seconds of 1Hz polling: must NOT trigger a MintPairingTicket storm.
+    for _ in 0..5 {
+        vcx.executor().advance_clock(Duration::from_secs(1));
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        mint_calls.load(Ordering::Relaxed),
+        1,
+        "1Hz poll must not re-run failed auto-mint until user explicitly retries"
+    );
+}
+
+#[gpui::test]
+fn stale_qr_clears_on_failed_current_offer_and_signed_out_relay_switch_resists_snapback(
+    cx: &mut gpui::TestAppContext,
+) {
+    let call: Call = Arc::new(move |req| {
+        match req {
+        MobileRequest::Status => Ok(MobileReply::GatewayStatus {
+            listening: true,
+            bind_addrs: Vec::new(),
+            mode: ConnectMode::Tailscale,
+            tunnel_url: None,
+            active_offer: false,
+            devices: vec![device(1, 1)],
+        }),
+        MobileRequest::ConnectedDevices => Ok(MobileReply::ConnectedDevices(Vec::new())),
+        MobileRequest::CurrentPairingOffer => Ok(MobileReply::Failed("invalid data".into())),
+        MobileRequest::Workflow(json) if json.contains("relay_auth_start") => {
+            Ok(MobileReply::Workflow(
+                serde_json::json!({"ok": true, "data": {"requires_sign_in": true, "signed_in": false, "pending": true}})
+                    .to_string(),
+            ))
+        }
+        MobileRequest::Workflow(_) => Ok(MobileReply::Workflow(
+            serde_json::json!({"ok": true, "data": {"requires_sign_in": true, "signed_in": false, "pending": true}})
+                .to_string(),
+        )),
+        other => Err(format!("unexpected: {other:?}")),
+    }
+    });
+
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|_, cx| {
+        let mut view = SettingsView::new(cx);
+        view.tab = super::super::AdminTab::Mobile;
+        view.mobile_page = false;
+        view.mobile = Panel::new(call);
+        view.mobile.mode = ConnectMode::Tailscale;
+        view.mobile
+            .accept(pairing_offer("https://example.test/#stale", u64::MAX));
+        view.mobile_poll(cx);
+        view
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let m = &view.read(cx).mobile;
+        assert!(
+            m.offer.is_none(),
+            "Ok(MobileReply::Failed) from CurrentPairingOffer must clear stale QR"
+        );
+        assert!(
+            m.error.is_none(),
+            "missing CurrentPairingOffer must not show raw 'invalid data' error banner"
+        );
+    });
+
+    // Switch to Relay while signed out: must clear stale Tailscale offer and resist Status snapback.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.mobile
+                .accept(pairing_offer("https://example.test/#ts-stale", u64::MAX));
+            v.mobile_pair(ConnectMode::Tunnel, None, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.executor().advance_clock(Duration::from_secs(2));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let m = &view.read(cx).mobile;
+        assert!(
+            m.offer.is_none(),
+            "stale Tailscale QR must clear on Relay click"
+        );
+        assert_eq!(
+            m.mode,
+            ConnectMode::Tunnel,
+            "GatewayStatus poll must not snap mode back to Tailscale while Google login is pending"
+        );
+    });
 }

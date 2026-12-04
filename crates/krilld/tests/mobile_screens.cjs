@@ -1826,8 +1826,13 @@ async function mobileAuditWave2Regressions(){
   vm.runInContext(showLine+'\nglobalThis.showConnection=showConnection;',box);
   box.showConnection({phase:'disconnected',message:'Disconnected'});
   assert.equal(banner.hidden,true,'M-13: main tab hides banner on ordinary disconnect');
+  box.showConnection({phase:'disconnected',message:'Desktop rejected authentication',blocked:true});
+  assert.equal(banner.hidden,false,'SWARM: main tab shows banner when auth is blocked');
   box.showConnection({phase:'auth_required',message:'Sign in again'});
   assert.equal(banner.hidden,false,'M-13: main tab shows banner on auth_required');
+  box.landing=true;
+  box.showConnection({phase:'disconnected',message:'Tailscale unreachable'});
+  assert.equal(banner.hidden,false,'SWARM: main tab shows banner when initial QR pairing fails');
   f.abort.abort();
  }
 

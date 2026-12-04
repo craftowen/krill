@@ -2,7 +2,7 @@
 (()=>{
  // Reuse this static asset as a hash worker; HTTP deployments need no SubtleCrypto.
  if(typeof document==='undefined'&&typeof importScripts==='function'){importScripts('crypto.js');globalThis.onmessage=event=>{try{const bytes=new Uint8Array(event.data);if(bytes.length>8*1024*1024+16384)throw Error('Update too large');postMessage({hash:MkCrypto.hex(MkCrypto.sha256(bytes)).slice(0,16)});}catch{postMessage({error:true});}};return;}
- const M=globalThis.KrillMobile||={},C=MkCrypto,KEY='krill-mobile-update-v1',CACHE='krill-mobile-v1';
+ const M=globalThis.KrillMobile||={},C=MkCrypto,KEY='krill-mobile-update-v1',CACHE='krill-mobile-v2',LEGACY_CACHES=['krill-mobile-v2','krill-mobile-v1'];
  const validHash=h=>typeof h==='string'&&/^[0-9a-f]{16}$/.test(h);
  const manifest=html=>{
   const match=/<meta name="krill-update" content="1 ([a-z0-9_./ -]+)">/.exec(html);
@@ -37,7 +37,7 @@
   }catch(error){
    controller.abort();
    // The deployed worker is cache-first. Evict this failed candidate so a repaired deploy can recover.
-   try{const cache=await caches.open(CACHE);for(const request of await cache.keys()){const url=new URL(request.url);if(url.origin===location.origin&&url.pathname.startsWith(base))await cache.delete(request);}}catch{}
+   for(const name of LEGACY_CACHES){try{const cache=await caches.open(name);for(const request of await cache.keys()){const url=new URL(request.url);if(url.origin===location.origin&&url.pathname.startsWith(base))await cache.delete(request);}}catch{}}
    throw error;
   }finally{signal?.removeEventListener('abort',abort);}
  }
@@ -76,19 +76,24 @@
     location.replace(`/m/${candidate.hash}/`+location.search+location.hash);
    }catch{retry();}
   }
+  const clearPendingIfBlocked=()=>{if(endpoint.updatePending){endpoint.clearUpdatePending();options.resume?.();}};
   async function run(){
    const key=identity();controller?.abort();controller=new AbortController();const signal=controller.signal,timeout=setTimeout(()=>controller.abort(),15000);
    try{
     const found=await endpoint.probeUpdate({signal});
-    if(!enabled()||signal.aborted||identity()!==key)return;
+    if(!enabled()||signal.aborted||identity()!==key){if(!enabled())clearPendingIfBlocked();return;}
     if(!found||found.hash===current){pending=null;if(found&&endpoint.updatePending){endpoint.clearUpdatePending();options.resume?.();}return;}
+    if(!navigator.serviceWorker?.controller){clearPendingIfBlocked();return;}
     if(pending?.hash===found.hash&&pending.identity===key){retry();return;}
     pending=null;await prepare(found.hash,signal);
-    if(!enabled()||signal.aborted||identity()!==key)return;
+    if(!enabled()||signal.aborted||identity()!==key){if(!enabled())clearPendingIfBlocked();return;}
     pending=found;retry();
-   }catch{}finally{clearTimeout(timeout);}
+   }catch{
+    // Unpublished desktop asset hashes (404) or cache failures must never leave reconnect deadlocked.
+    clearPendingIfBlocked();
+   }finally{clearTimeout(timeout);}
   }
-  function check(){clearInitial();if(!enabled()||document.hidden)return Promise.resolve();if(work)return work;lastCheck=Date.now();work=run().finally(()=>work=null);return work;}
+  function check(){clearInitial();if(!enabled()){clearPendingIfBlocked();return Promise.resolve();}if(document.hidden)return Promise.resolve();if(work)return work;lastCheck=Date.now();work=run().finally(()=>work=null);return work;}
   function invalidate(){controller?.abort();pending=null;clearTimeout(applyTimer);}
   function restore(){
    try{const raw=sessionStorage.getItem(KEY);if(!raw)return;const record=JSON.parse(raw);

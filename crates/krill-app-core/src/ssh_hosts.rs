@@ -732,6 +732,7 @@ pub fn discover_tailscale_peers() -> Vec<TailscalePeer> {
     for bin in candidates {
         let Ok(out) = crate::settings::child::output(
             crate::platform::background_command(&bin)
+                .env("TAILSCALE_BE_CLI", "1")
                 .args(["status", "--json"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

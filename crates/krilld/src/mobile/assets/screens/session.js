@@ -1162,9 +1162,13 @@
       const activeMessage =
         activePane === 1 && splitSession ? secondaryMessage : terminalMessage;
       const connected = isConnected(),
+        chatStatus =
+          state.connection.phase === "disconnected" || state.connection.blocked
+            ? state.connection.message || "Disconnected"
+            : "Connecting…",
         text = connected
           ? ""
-          : t(viewMode === "chat" ? "Connecting…" : activeMessage);
+          : t(viewMode === "chat" ? chatStatus : activeMessage);
       liveDot.dataset.live = String(connected);
       if (connected) {
         delete summary.dataset.reconnectable;
@@ -2481,11 +2485,12 @@
       } else if (add) add.hidden = true;
       chatHandle?.update?.();
       if (
-        connectionPhase !== "ready" &&
         state.connection.phase === "ready" &&
-        ["disconnected", "error"].includes(terminalPhase)
-      )
-        attach();
+        ["disconnected", "error"].includes(terminalPhase) &&
+        (connectionPhase !== "ready" || !document.hidden)
+      ) {
+        if (connectionPhase !== "ready") attach();
+      }
       if (state.connection.phase !== "ready") cancelRetry();
       else if (terminalPhase === "disconnected") retry();
       if (

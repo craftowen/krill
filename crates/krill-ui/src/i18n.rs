@@ -4668,6 +4668,31 @@ pub fn translate_daemon_notice_in(value: &str, lang: Language) -> Option<String>
             catalog::daemon_notice::USAGE_LAST_VALUE.in_language(lang),
         ));
     }
+    if let Some(rest) = trimmed
+        .strip_prefix("Tailscale HTTPS setup failed: ")
+        .or_else(|| trimmed.strip_prefix("tailscale https setup failed: "))
+    {
+        let raw_detail = rest
+            .split_once(". Check that Tailscale is running")
+            .map_or(rest, |(head, _)| head)
+            .trim();
+        let prefix = catalog::daemon_notice::TAILSCALE_HTTPS_FAILED.in_language(lang);
+        if raw_detail.is_empty() {
+            return Some(prefix.to_owned());
+        }
+        let localized_detail =
+            translate_daemon_notice_atom(raw_detail, lang).unwrap_or_else(|| raw_detail.to_owned());
+        return Some(format!("{prefix}: {localized_detail}"));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("Tailscale Serve exited")
+        .or_else(|| trimmed.strip_prefix("tailscale serve exited"))
+        && let Some((_, detail)) = rest.split_once(": ")
+        && !detail.trim().is_empty()
+    {
+        let prefix = catalog::daemon_notice::TAILSCALE_SERVE_STOPPED.in_language(lang);
+        return Some(format!("{prefix}: {}", detail.trim()));
+    }
     translate_daemon_notice_atom(trimmed, lang)
 }
 

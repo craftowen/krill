@@ -188,8 +188,8 @@ fn execute(command: Command) -> io::Result<()> {
             };
             let qr = mobile::qr::Qr::encode(&url).map_err(io::Error::other)?;
             println!(
-                "\x1b[30;47m{}\x1b[0m\n{url}\nWaiting for pairing (5 minutes)…",
-                qr.terminal()
+                "{}{url}\nWaiting for pairing (5 minutes)…",
+                qr.terminal_ansi()
             );
             loop {
                 if mobile::client::now_ms() >= expires_at_ms {
@@ -389,9 +389,22 @@ fn account(action: &str, json: bool) -> io::Result<()> {
             .status()
             .ok();
         let deadline = std::time::Instant::now() + Duration::from_secs(600);
+        let mut consecutive_errors = 0_u32;
         while std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_secs(5));
-            let data = account_request("relay_auth_poll")?;
+            let data = match account_request("relay_auth_poll") {
+                Ok(data) => {
+                    consecutive_errors = 0;
+                    data
+                }
+                Err(error) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= 6 || std::time::Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
             if data.get("signed_in").and_then(serde_json::Value::as_bool) == Some(true) {
                 if json {
                     println!("{data}");

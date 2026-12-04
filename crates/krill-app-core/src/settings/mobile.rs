@@ -47,6 +47,8 @@ pub struct Panel {
     timer: Option<Task<()>>,
     generation: u64,
     account: AccountView,
+    /// 자동 QR 발급이 실패한 `(mode, address)` 키. 사용자가 직접 누르거나 경로를 바꾸기 전까지 1초 폴링 재폭주를 막는다.
+    auto_mint_failed: Option<(ConnectMode, Option<String>)>,
     /// 새 기기 연결을 펼쳤는지. 살아 있는 QR이 있거나 기기가 없으면 이 값과 상관없이 펼친다.
     pair_open: bool,
     /// 폴링이 마지막으로 그리게 한 값.
@@ -136,6 +138,7 @@ impl Panel {
             timer: None,
             generation: 0,
             account: AccountView::default(),
+            auto_mint_failed: None,
             pair_open: false,
             last_shown: None,
         }
@@ -221,6 +224,8 @@ impl Panel {
                     Ok(q) => {
                         self.offer = Some((url, expires_at_ms, q));
                         self.copied = false;
+                        self.error = None;
+                        self.auto_mint_failed = None;
                     }
                     Err(e) => self.error = Some(e.into()),
                 }
@@ -230,13 +235,24 @@ impl Panel {
                 mode,
                 devices,
                 bind_addrs,
+                active_offer,
                 ..
             } => {
-                self.mode = if mode == ConnectMode::Lan {
-                    ConnectMode::Tunnel
-                } else {
-                    mode
-                };
+                // Google 로그인 진행 중이거나 직후 릴레이 전환 대기 중이면 기존 데몬 모드로 되돌리지 않는다.
+                if self.account.connect_after_login.is_none()
+                    && !self.account.pending
+                    && !self.account.busy
+                {
+                    self.mode = if mode == ConnectMode::Lan {
+                        ConnectMode::Tunnel
+                    } else {
+                        mode
+                    };
+                }
+                if !active_offer {
+                    self.offer = None;
+                    self.copied_url = None;
+                }
                 self.devices = devices;
                 self.backup_address = bind_addrs.into_iter().find(|value| {
                     value
@@ -271,6 +287,14 @@ impl SettingsView {
             self.mobile.copied_url = None;
             self.mobile.copied = false;
         }
+        let revoked_id = match &request {
+            MobileRequest::RevokeDevice {
+                device_id: Some(id),
+                all: false,
+            } => Some(id.clone()),
+            _ => None,
+        };
+        let revoked_all = matches!(request, MobileRequest::RevokeDevice { all: true, .. });
         self.mobile.generation = self.mobile.generation.wrapping_add(1);
         let generation = self.mobile.generation;
         self.mobile.pairing = if matches!(request, MobileRequest::MintPairingTicket { .. }) {
@@ -303,6 +327,25 @@ impl SettingsView {
                 if !this.mobile.complete(generation, got) {
                     return;
                 }
+                // 기기 회수 직후 다음 1초 폴링(또는 45초 대기)을 기다리지 않고 즉시 목록에 반영한다.
+                if this.mobile.error.is_none() {
+                    let now = krill_proto::mobile::client::now_ms();
+                    if revoked_all {
+                        for d in &mut this.mobile.devices {
+                            if d.revoked_at_ms.is_none() {
+                                d.revoked_at_ms = Some(now);
+                            }
+                        }
+                        this.mobile.connected.clear();
+                    } else if let Some(id) = revoked_id.as_deref() {
+                        for d in &mut this.mobile.devices {
+                            if d.device_id == id && d.revoked_at_ms.is_none() {
+                                d.revoked_at_ms = Some(now);
+                            }
+                        }
+                        this.mobile.connected.remove(id);
+                    }
+                }
                 this.mobile_poll(cx);
                 cx.notify();
             })
@@ -321,8 +364,8 @@ impl SettingsView {
         self.mobile.generation = self.mobile.generation.wrapping_add(1);
         let generation = self.mobile.generation;
         self.mobile.pending = true;
-        self.mobile.error = None;
-        let relay_signed_in = !self.mobile.account.required || self.mobile.account.email.is_some();
+        let initial_relay_signed_in =
+            !self.mobile.account.required || self.mobile.account.email.is_some();
         let auto_mint = self.mobile_page;
         let custom_address = self.mobile.address.clone();
         let call = Arc::clone(&self.mobile.call);
@@ -331,30 +374,56 @@ impl SettingsView {
                 .background_executor()
                 .spawn(async move {
                     let status = call(MobileRequest::Status);
-                    let offer = match &status {
+                    // 첫 진입 때 계정 상태가 아직 폴링 전이어도 로그인 여부를 정확히 확인한다.
+                    let account_data = if initial_relay_signed_in {
+                        None
+                    } else {
+                        account::fetch_status(&call).ok()
+                    };
+                    let relay_signed_in =
+                        account_data.as_ref().map_or(initial_relay_signed_in, |d| {
+                            let required = d
+                                .get("requires_sign_in")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(true);
+                            let signed_in = d
+                                .get("signed_in")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                            !required || signed_in
+                        });
+                    let (minted, offer) = match &status {
                         Ok(MobileReply::GatewayStatus {
                             active_offer,
                             mode,
                             devices,
                             ..
                         }) => {
-                            if *active_offer {
-                                Some(call(MobileRequest::CurrentPairingOffer))
-                            } else if (auto_mint || devices.is_empty())
-                                && (*mode != ConnectMode::Tunnel || relay_signed_in)
-                            {
-                                Some(call(MobileRequest::MintPairingTicket {
-                                    mode: *mode,
-                                    custom_address,
-                                    rotate: false,
-                                }))
+                            let effective_mode = if *mode == ConnectMode::Lan {
+                                ConnectMode::Tunnel
                             } else {
-                                None
+                                *mode
+                            };
+                            if *active_offer {
+                                (false, Some(call(MobileRequest::CurrentPairingOffer)))
+                            } else if (auto_mint || devices.is_empty())
+                                && (effective_mode != ConnectMode::Tunnel || relay_signed_in)
+                            {
+                                (
+                                    true,
+                                    Some(call(MobileRequest::MintPairingTicket {
+                                        mode: effective_mode,
+                                        custom_address: custom_address.clone(),
+                                        rotate: false,
+                                    })),
+                                )
+                            } else {
+                                (false, None)
                             }
                         }
-                        _ => None,
+                        _ => (false, None),
                     };
-                    (status, offer)
+                    (status, account_data, minted, offer)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -362,13 +431,34 @@ impl SettingsView {
                     return;
                 }
                 this.mobile.pending = false;
+                if let Some(data) = &got.1 {
+                    this.mobile.accept_account(data);
+                }
                 match got.0 {
-                    Ok(reply) => this.mobile.accept(reply),
+                    Ok(reply) => {
+                        this.mobile.accept(reply);
+                        if !got.2 {
+                            // 단순 복원 진입이 성공했고 새 민트 오류가 없으면 기존 오류는 유지하되,
+                            // 오퍼가 정상 복원되면 아래에서 오류를 비운다.
+                        }
+                    }
                     Err(e) => this.mobile.error = Some(e),
                 }
-                // 오퍼 복원 실패(만료 등)는 조용히 무시한다.
-                if let Some(Ok(reply)) = got.1 {
-                    this.mobile.accept(reply);
+                let was_mint = got.2;
+                match got.3 {
+                    Some(Ok(MobileReply::Failed(e)) | Err(e)) => {
+                        this.mobile.offer = None;
+                        this.mobile.copied_url = None;
+                        if was_mint {
+                            this.mobile.error = Some(e);
+                            this.mobile.auto_mint_failed =
+                                Some((this.mobile.mode, this.mobile.address.clone()));
+                        }
+                    }
+                    Some(Ok(reply)) => {
+                        this.mobile.accept(reply);
+                    }
+                    None => {}
                 }
                 this.mobile_poll(cx);
                 cx.notify();
@@ -390,6 +480,8 @@ impl SettingsView {
                     .read_with(cx, |this, _| {
                         let on_screen = this.visible
                             && (this.mobile_page || this.tab == super::AdminTab::Mobile);
+                        let key = (this.mobile.mode, this.mobile.address.clone());
+                        let blocked_by_error = this.mobile.auto_mint_failed.as_ref() == Some(&key);
                         (
                             this.mobile.generation,
                             on_screen
@@ -398,6 +490,7 @@ impl SettingsView {
                             this.mobile.offer.is_some(),
                             this.visible
                                 && this.mobile_page
+                                && !blocked_by_error
                                 && (this.mobile.mode != ConnectMode::Tunnel
                                     || !this.mobile.account.required
                                     || this.mobile.account.email.is_some()),
@@ -418,7 +511,7 @@ impl SettingsView {
                     .spawn(async move {
                         let status = call(MobileRequest::Status);
                         let connected = call(MobileRequest::ConnectedDevices);
-                        let offer = (had_offer || auto_mint).then(|| {
+                        let (minted, offer) = if had_offer || auto_mint {
                             let offer = call(MobileRequest::CurrentPairingOffer);
                             if auto_mint
                                 && !matches!(
@@ -427,16 +520,21 @@ impl SettingsView {
                                         if *expires_at_ms > krill_proto::mobile::client::now_ms()
                                 )
                             {
-                                call(MobileRequest::MintPairingTicket {
-                                    mode,
-                                    custom_address,
-                                    rotate: false,
-                                })
+                                (
+                                    true,
+                                    Some(call(MobileRequest::MintPairingTicket {
+                                        mode,
+                                        custom_address: custom_address.clone(),
+                                        rotate: false,
+                                    })),
+                                )
                             } else {
-                                offer
+                                (false, Some(offer))
                             }
-                        });
-                        (status, connected, offer)
+                        } else {
+                            (false, None)
+                        };
+                        (status, connected, minted, offer, mode, custom_address)
                     })
                     .await;
                 if this
@@ -453,13 +551,20 @@ impl SettingsView {
                         if let Ok(reply) = data.1 {
                             this.mobile.accept(reply);
                         }
-                        if let Some(offer) = data.2 {
-                            if let Ok(reply) = offer {
-                                this.mobile.accept(reply);
-                            } else {
+                        let was_mint = data.2;
+                        match data.3 {
+                            Some(Ok(MobileReply::Failed(e)) | Err(e)) => {
                                 this.mobile.offer = None;
                                 this.mobile.copied_url = None;
+                                if was_mint {
+                                    this.mobile.error = Some(e);
+                                    this.mobile.auto_mint_failed = Some((data.4, data.5));
+                                }
                             }
+                            Some(Ok(reply)) => {
+                                this.mobile.accept(reply);
+                            }
+                            None => {}
                         }
                         if this.mobile.offer.as_ref().is_some_and(|(_, expires, _)| {
                             *expires <= krill_proto::mobile::client::now_ms()
@@ -488,12 +593,16 @@ impl SettingsView {
         address: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.mobile.auto_mint_failed = None;
         if mode == ConnectMode::Tunnel
             && self.mobile.account.required
             && self.mobile.account.email.is_none()
         {
             self.mobile.mode = mode;
             self.mobile.address = address;
+            self.mobile.offer = None;
+            self.mobile.copied_url = None;
+            self.mobile.copied = false;
             self.mobile.account.connect_after_login = Some(mode);
             if !self.mobile.account.pending {
                 self.mobile_account_action(false, cx);
@@ -579,7 +688,12 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let p = crate::ui::palette(cx);
-        let side = qr_side(px(148.), window.scale_factor());
+        let qr_modules = self
+            .mobile
+            .offer
+            .as_ref()
+            .map_or(SIZE + 8, |(_, _, qr)| qr.total_modules());
+        let side = qr_side_for(px(208.), window.scale_factor(), qr_modules);
         let qr_box = if let Some((_, expires, qr)) = &self.mobile.offer {
             let seconds = expires.saturating_sub(krill_proto::mobile::client::now_ms()) / 1000;
             div()
@@ -590,7 +704,15 @@ impl SettingsView {
                 .flex_col()
                 .items_center()
                 .gap_1p5()
-                .child(qr_canvas(qr.clone()).size(side))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(side + px(16.))
+                        .p(crate::ui::SPACE_2)
+                        .rounded(crate::ui::RADIUS_MD)
+                        .bg(crate::ui::theme::QR_LIGHT)
+                        .child(qr_canvas(qr.clone()).size(side)),
+                )
                 .child(
                     div()
                         .text_size(crate::ui::TEXT_XS)
@@ -1062,17 +1184,24 @@ fn qr_placeholder(p: &crate::ui::Palette, side: gpui::Pixels, label: &'static st
 
 /// QR 칸 하나의 최소 기기 픽셀. 1배율 화면에서 칸이 2~3px로 번갈아 그려지면 카메라가 잘 읽지 못한다.
 const QR_MIN_MODULE: f32 = 4.;
-/// 조용한 영역 4칸씩을 포함한 한 변 칸 수(`SIZE + 8`, 테스트가 확인한다).
+/// 최대 V10 기준 조용한 영역 4칸씩을 포함한 한 변 칸 수(`SIZE + 8`).
+#[cfg(test)]
 const QR_MODULES: f32 = 65.;
-/// `target`에 가장 가까운 QR 한 변. 칸을 정수 기기 픽셀(최소 [`QR_MIN_MODULE`])로 맞춘다.
+/// `target`에 가장 가까운 QR 한 변(최대 V10 기준, 테스트·고정 호출용).
+#[cfg(test)]
 fn qr_side(target: gpui::Pixels, scale: f32) -> gpui::Pixels {
+    qr_side_for(target, scale, SIZE + 8)
+}
+/// 실제 QR 모듈 수(`qr.total_modules()`)에 맞춰 정수 기기 픽셀(최소 [`QR_MIN_MODULE`]) 한 변을 계산한다.
+fn qr_side_for(target: gpui::Pixels, scale: f32, total_modules: usize) -> gpui::Pixels {
     let scale = if scale > 0. { scale } else { 1. };
-    let module = (f32::from(target) * scale / QR_MODULES)
+    let modules = f32::from(u16::try_from(total_modules.max(1)).unwrap_or(65));
+    let module = (f32::from(target) * scale / modules)
         .round()
         .max(QR_MIN_MODULE);
-    px(module * QR_MODULES / scale)
+    px(module * modules / scale)
 }
-/// QR 행렬을 흰 바탕(조용한 영역 4칸 포함)에 그린다. 칸은 정수 기기 픽셀로 그려 폭이 번갈아 바뀌지 않게 한다.
+/// QR 행렬을 흰 바탕(조용한 영역 4칸 포함)에 가운데 정렬로 그린다. 칸은 정수 기기 픽셀로 그려 폭이 번갈아 바뀌지 않게 한다.
 fn qr_canvas(matrix: Qr) -> gpui::Canvas<()> {
     gpui::canvas(
         |_, _, _| (),
@@ -1080,23 +1209,29 @@ fn qr_canvas(matrix: Qr) -> gpui::Canvas<()> {
             window.paint_quad(gpui::fill(bounds, crate::ui::theme::QR_LIGHT));
             let scale = window.scale_factor();
             let scale = if scale > 0. { scale } else { 1. };
-            let module = (f32::from(bounds.size.width) * scale / QR_MODULES)
+            let qr_size = matrix.size();
+            let total_modules = f32::from(u16::try_from(matrix.total_modules()).unwrap_or(65));
+            let width_px = f32::from(bounds.size.width) * scale;
+            let height_px = f32::from(bounds.size.height) * scale;
+            // f32 레이아웃 뺄셈의 1 ULP 손실로 4.0→3.9999995가 되어 floor가 3px로 떨어지는 현상을 막는다.
+            let module = ((width_px.min(height_px) + 0.01) / total_modules)
                 .floor()
                 .max(1.);
-            let left = (f32::from(bounds.origin.x) * scale).round();
-            let top = (f32::from(bounds.origin.y) * scale).round();
+            let drawn = module * total_modules;
+            let left = (f32::from(bounds.origin.x) * scale + (width_px - drawn) * 0.5).round();
+            let top = (f32::from(bounds.origin.y) * scale + (height_px - drawn) * 0.5).round();
             let cell = px(module / scale);
             // 이어진 칸은 사각형 하나로 칠해 다시 그릴 때의 일을 줄인다.
-            for y in 0..SIZE {
+            for y in 0..qr_size {
                 let row = f32::from(u16::try_from(y).unwrap_or(0)) + 4.;
                 let mut x = 0;
-                while x < SIZE {
+                while x < qr_size {
                     if !matrix.dark(x, y) {
                         x += 1;
                         continue;
                     }
                     let start = x;
-                    while x < SIZE && matrix.dark(x, y) {
+                    while x < qr_size && matrix.dark(x, y) {
                         x += 1;
                     }
                     let column = f32::from(u16::try_from(start).unwrap_or(0)) + 4.;
@@ -1131,7 +1266,12 @@ impl SettingsView {
         let modes = self.mobile_mode_switch(["mobile-page-tailscale", "mobile-page-tunnel"], cx);
         let mode_desc = self.mobile_mode_desc();
 
-        let qr_size = qr_side(px(168.), window.scale_factor());
+        let qr_modules = self
+            .mobile
+            .offer
+            .as_ref()
+            .map_or(SIZE + 8, |(_, _, qr)| qr.total_modules());
+        let qr_size = qr_side_for(px(212.), window.scale_factor(), qr_modules);
         let qr_box = if let Some((_, _, qr)) = &self.mobile.offer {
             div()
                 .id("mobile-page-qr")
@@ -1187,6 +1327,16 @@ impl SettingsView {
                             seconds % 60
                         )),
                 );
+        }
+        if self.mobile.pairing_pending() {
+            actions = actions.child(
+                layout::ghost("mobile-page-cancel-qr", text::CANCEL_QR.get())
+                    .disabled(self.mobile.pending)
+                    .debug_selector(|| "mobile-page-cancel-qr".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mobile_action(MobileRequest::CancelPairingTicket, cx);
+                    })),
+            );
         }
         actions = actions.child(div().flex_1()).child(
             layout::primary("mobile-page-new-qr", text::NEW_QR.get())
@@ -1262,6 +1412,19 @@ impl SettingsView {
                     .child(qr_box),
             )
             .child(self.mobile_account_line(cx))
+            .children(self.mobile.offer.as_ref().map(|(url, _, _)| {
+                div()
+                    .id("mobile-page-ticket-url")
+                    .debug_selector(|| "mobile-page-ticket-url".into())
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .font_family(crate::ui::FONT_MONO)
+                    .text_size(crate::ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .child(url.clone())
+            }))
             .child(home_guide(p))
             .child(actions)
             .children(self.mobile.error.clone().map(|error| {
