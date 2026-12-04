@@ -1,6 +1,6 @@
 //! OWE-1350 (REQ-2): 데스크톱 컴포저 `@` 워크스페이스 파일 및 `/` 슬래시 명령/스킬 자동완성 카탈로그.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -10,10 +10,14 @@ use std::time::{Duration, Instant};
 
 pub(super) const MAX_AUTOCOMPLETE_ITEMS: usize = 80;
 const MAX_WALK_VISITS: usize = 6_000;
+const MAX_SKILL_VISITS: usize = 4_096;
+const MAX_SKILL_DEPTH: usize = 4;
 const MAX_ANCESTOR_DEPTH: usize = 8;
-const MAX_MD_HEAD_BYTES: usize = 4_096;
+const MAX_MD_HEAD_BYTES: usize = 8_192;
 const WORKSPACE_CACHE_TTL: Duration = Duration::from_secs(10);
 const WORKSPACE_CACHE_CAP: usize = 8;
+const REMOTE_SLASH_CACHE_TTL: Duration = Duration::from_secs(20);
+const REMOTE_SLASH_CACHE_CAP: usize = 16;
 
 #[derive(Clone)]
 struct CachedWorkspaceFiles {
@@ -477,20 +481,7 @@ pub(super) fn scan_workspace_files(cwd: &Path, query: &str) -> Vec<AutocompleteC
 }
 
 fn normalize_agent_family(agent: &str) -> &'static str {
-    let lower = agent.trim().to_ascii_lowercase();
-    if lower.contains("codex") {
-        "codex"
-    } else if lower.contains("omp") {
-        "omp"
-    } else if lower == "pi" {
-        "pi"
-    } else if lower.contains("agy") || lower.contains("antigravity") || lower.contains("gemini") {
-        "agy"
-    } else if lower.contains("opencode") {
-        "opencode"
-    } else {
-        "claude"
-    }
+    krill_proto::agent::infer_provider(agent).unwrap_or("claude")
 }
 
 /// Returns true when the payload is a bare `/clear` command (ignoring surrounding whitespace and case).
@@ -507,12 +498,10 @@ pub(super) fn is_clear_slash_command_for_agent(agent: &str, payload: &str) -> bo
         return true;
     }
     if trimmed.eq_ignore_ascii_case("/new") {
-        let agent_trimmed = agent.trim();
-        return agent_trimmed.eq_ignore_ascii_case("pi")
-            || matches!(
-                normalize_agent_family(agent_trimmed),
-                "codex" | "opencode" | "omp"
-            );
+        return matches!(
+            normalize_agent_family(agent),
+            "codex" | "opencode" | "omp" | "pi"
+        );
     }
     false
 }
@@ -521,12 +510,8 @@ pub(super) fn is_clear_slash_command_for_agent(agent: &str, payload: &str) -> bo
 /// Claude Code, Antigravity (`agy`), and Codex use `/clear` (Codex `/new` opens a git worktree modal);
 /// `OpenCode`, omp, and Pi use `/new`.
 pub(super) fn provider_clear_command(agent: &str) -> &'static str {
-    let trimmed = agent.trim();
-    if trimmed.eq_ignore_ascii_case("pi") {
-        return "/new";
-    }
-    match normalize_agent_family(trimmed) {
-        "opencode" | "omp" => "/new",
+    match normalize_agent_family(agent) {
+        "opencode" | "omp" | "pi" => "/new",
         _ => "/clear",
     }
 }
@@ -728,6 +713,7 @@ fn builtin_slash_commands(family: &str) -> Vec<(&'static str, &'static str)> {
                 ("reload", ctext::SLASH_RELOAD_DESC.get()),
             ]);
         }
+        "cursor" => {}
         _ => {
             base.extend([
                 ("init", ctext::SLASH_INIT_CLAUDE_DESC.get()),
@@ -739,16 +725,25 @@ fn builtin_slash_commands(family: &str) -> Vec<(&'static str, &'static str)> {
     base
 }
 
-fn read_markdown_description(path: &Path) -> String {
+struct MarkdownMeta {
+    description: String,
+    user_invocable: bool,
+}
+
+fn read_markdown_meta(path: &Path) -> MarkdownMeta {
     use std::io::Read as _;
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return String::new();
+    let default_meta = || MarkdownMeta {
+        description: String::new(),
+        user_invocable: true,
+    };
+    let Ok(meta) = fs::metadata(path) else {
+        return default_meta();
     };
     if !meta.is_file() {
-        return String::new();
+        return default_meta();
     }
     let Ok(file) = fs::File::open(path) else {
-        return String::new();
+        return default_meta();
     };
     let mut buf = Vec::new();
     if file
@@ -756,45 +751,97 @@ fn read_markdown_description(path: &Path) -> String {
         .read_to_end(&mut buf)
         .is_err()
     {
-        return String::new();
+        return default_meta();
     }
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text.lines();
+    let raw_text = String::from_utf8_lossy(&buf);
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
+    let mut lines = text.lines().peekable();
     let mut had_frontmatter = false;
-    if let Some(first) = lines.next()
+    let mut description = String::new();
+    let mut user_invocable = true;
+
+    if let Some(first) = lines.peek()
         && first.trim() == "---"
     {
+        lines.next();
         had_frontmatter = true;
-        for line in lines.by_ref() {
+        while let Some(line) = lines.next() {
             let trimmed = line.trim();
             if trimmed == "---" {
                 break;
             }
-            if let Some(rest) = trimmed.strip_prefix("description:") {
-                let unquoted = rest.trim().trim_matches('"').trim_matches('\'');
-                let cleaned = strip_control_chars(unquoted);
+            if line.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let key = key.trim();
+            let raw_val = rest.trim();
+            if key == "user-invocable" {
+                if raw_val
+                    .trim_matches(['\'', '"'])
+                    .eq_ignore_ascii_case("false")
+                {
+                    user_invocable = false;
+                }
+            } else if key == "description" && description.is_empty() {
+                let value = if matches!(raw_val, ">" | "|" | ">-" | "|-") {
+                    let mut block = String::new();
+                    while lines
+                        .peek()
+                        .is_some_and(|next| next.starts_with(char::is_whitespace))
+                    {
+                        if let Some(next) = lines.next() {
+                            let part = next.trim();
+                            if !part.is_empty() {
+                                if !block.is_empty() {
+                                    block.push(' ');
+                                }
+                                block.push_str(part);
+                            }
+                        }
+                    }
+                    block
+                } else {
+                    raw_val.trim_matches(['\'', '"']).to_owned()
+                };
+                let cleaned = strip_control_chars(&value);
                 if !cleaned.is_empty() {
-                    return cleaned.chars().take(100).collect();
+                    description = cleaned.chars().take(100).collect();
                 }
             }
         }
     }
-    let body_lines: Box<dyn Iterator<Item = &str>> = if had_frontmatter {
-        Box::new(lines)
-    } else {
-        Box::new(text.lines())
-    };
-    for line in body_lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "---" || trimmed.starts_with('#') {
-            continue;
-        }
-        let cleaned = strip_control_chars(trimmed);
-        if !cleaned.is_empty() {
-            return cleaned.chars().take(100).collect();
+
+    if description.is_empty() {
+        let body_lines: Box<dyn Iterator<Item = &str>> = if had_frontmatter {
+            Box::new(lines)
+        } else {
+            Box::new(text.lines())
+        };
+        for line in body_lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed == "---" || trimmed.starts_with('#') {
+                continue;
+            }
+            let cleaned = strip_control_chars(trimmed);
+            if !cleaned.is_empty() {
+                description = cleaned.chars().take(100).collect();
+                break;
+            }
         }
     }
-    String::new()
+
+    MarkdownMeta {
+        description,
+        user_invocable,
+    }
+}
+
+#[cfg(test)]
+fn read_markdown_description(path: &Path) -> String {
+    read_markdown_meta(path).description
 }
 
 fn valid_slash_slug(slug: &str) -> Option<String> {
@@ -808,51 +855,155 @@ fn valid_slash_slug(slug: &str) -> Option<String> {
     Some(cleaned)
 }
 
-fn collect_command_md_dir(dir: &Path, out: &mut Vec<(String, String, AutocompleteSource)>) {
+struct SkillScanBudget {
+    visited: HashSet<PathBuf>,
+    remaining: usize,
+}
+
+impl SkillScanBudget {
+    fn new() -> Self {
+        Self {
+            visited: HashSet::new(),
+            remaining: MAX_SKILL_VISITS,
+        }
+    }
+
+    fn enter(&mut self, path: &Path) -> bool {
+        if self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        let Ok(canonical) = fs::canonicalize(path) else {
+            return false;
+        };
+        self.visited.insert(canonical)
+    }
+}
+
+fn walk_command_md_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    budget: &mut SkillScanBudget,
+    found: &mut Vec<(String, String, AutocompleteSource)>,
+) {
+    if !budget.enter(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if budget.remaining == 0 {
+            break;
+        }
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name == ".git" || name == "node_modules")
+        {
             continue;
         }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(slug) = valid_slash_slug(stem) else {
-            continue;
-        };
-        let desc = read_markdown_description(&path);
-        found.push((slug, desc, AutocompleteSource::Command));
+        if path.extension().and_then(|e| e.to_str()) == Some("md") && path.is_file() {
+            let rel_slug = path.strip_prefix(root).ok().map(|p| {
+                p.with_extension("")
+                    .iter()
+                    .map(|s| s.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(":")
+            });
+            let Some(slug) = rel_slug.as_deref().and_then(valid_slash_slug) else {
+                continue;
+            };
+            let meta = read_markdown_meta(&path);
+            found.push((slug, meta.description, AutocompleteSource::Command));
+        } else if depth < MAX_SKILL_DEPTH && path.is_dir() {
+            walk_command_md_dir(root, &path, depth + 1, budget, found);
+        }
     }
+}
+
+fn collect_command_md_dir(
+    dir: &Path,
+    budget: &mut SkillScanBudget,
+    out: &mut Vec<(String, String, AutocompleteSource)>,
+) {
+    let mut found = Vec::new();
+    walk_command_md_dir(dir, dir, 0, budget, &mut found);
     found.sort_by(|a, b| a.0.cmp(&b.0));
     out.extend(found);
 }
 
-fn collect_skill_dir(dir: &Path, out: &mut Vec<(String, String, AutocompleteSource)>) {
+fn walk_skill_dir(
+    dir: &Path,
+    depth: usize,
+    budget: &mut SkillScanBudget,
+    found: &mut Vec<(String, String, AutocompleteSource)>,
+) {
+    if !budget.enter(dir) {
+        return;
+    }
+    let skill_md = dir.join("SKILL.md");
+    if depth > 0 && skill_md.is_file() {
+        let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let Some(slug) = valid_slash_slug(name) else {
+            return;
+        };
+        let meta = read_markdown_meta(&skill_md);
+        if meta.user_invocable {
+            found.push((slug, meta.description, AutocompleteSource::Skill));
+        }
+        return;
+    }
+    if depth >= MAX_SKILL_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let skill_md = path.join("SKILL.md");
-        if !skill_md.is_file() {
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if budget.remaining == 0 {
+            break;
+        }
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name == ".git" || name == "node_modules")
+        {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(slug) = valid_slash_slug(name) else {
-            continue;
-        };
-        let desc = read_markdown_description(&skill_md);
-        found.push((slug, desc, AutocompleteSource::Skill));
+        if path.is_dir() {
+            walk_skill_dir(&path, depth + 1, budget, found);
+        }
     }
+}
+
+fn collect_skill_dir(
+    dir: &Path,
+    budget: &mut SkillScanBudget,
+    out: &mut Vec<(String, String, AutocompleteSource)>,
+) {
+    let mut found = Vec::new();
+    walk_skill_dir(dir, 0, budget, &mut found);
     found.sort_by(|a, b| a.0.cmp(&b.0));
     out.extend(found);
+}
+
+fn provider_config_env_key(family: &str) -> Option<&'static str> {
+    match family {
+        "claude" => Some("CLAUDE_CONFIG_DIR"),
+        "codex" => Some("CODEX_HOME"),
+        "agy" => Some("ANTIGRAVITY_CLI_HOME"),
+        "opencode" => Some("OPENCODE_CONFIG_DIR"),
+        "pi" | "omp" => Some("PI_CODING_AGENT_DIR"),
+        _ => None,
+    }
 }
 
 fn workspace_ancestors(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
@@ -872,7 +1023,7 @@ fn workspace_ancestors(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-/// 에이전트 프로필(`claude`, `codex`, `agy`, `opencode`)별 슬래시 명령/스킬 카탈로그를 최대 80개까지 반환한다.
+/// 에이전트 프로필(`claude`, `codex`, `agy`, `cursor`, `opencode`, `pi`, `omp`)별 슬래시 명령/스킬 카탈로그를 최대 80개까지 반환한다.
 /// `local == false`(원격 세션 등)일 때는 로컬 파일시스템에 접근하지 않고 기본 명령만 반환한다.
 pub(super) fn scan_slash_catalog(
     home: Option<&Path>,
@@ -881,7 +1032,36 @@ pub(super) fn scan_slash_catalog(
     local: bool,
     query: &str,
 ) -> Vec<AutocompleteCandidate> {
-    let family = normalize_agent_family(agent);
+    scan_slash_catalog_with_context(home, cwd, agent, None, None, local, query)
+}
+
+/// 사용자 정의 프로필(`agents.toml`) 및 프로바이더 설정 디렉터리(`config_dir`)를 포함해
+/// 로컬/원격 폴백 슬래시 명령·스킬 카탈로그를 스캔한다.
+pub(super) fn scan_slash_catalog_with_context(
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+    agent: &str,
+    agents: Option<&krill_proto::agent::Agents>,
+    config_dir: Option<&Path>,
+    local: bool,
+    query: &str,
+) -> Vec<AutocompleteCandidate> {
+    let profile = agents
+        .and_then(|a| a.resolve_by_id_or_name(agent))
+        .map(|(_, p)| p);
+    let family = krill_proto::agent::resolve_provider(agent, profile).unwrap_or("claude");
+    let effective_config = config_dir.map(Path::to_path_buf).or_else(|| {
+        let env_key = provider_config_env_key(family)?;
+        let raw = profile
+            .and_then(|p| p.env.get(env_key))
+            .filter(|v| !v.is_empty())?;
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            cwd.map(|dir| dir.join(path))
+        }
+    });
     let mut raw: Vec<(String, String, AutocompleteSource)> = builtin_slash_commands(family)
         .into_iter()
         .map(|(slug, desc)| {
@@ -894,69 +1074,184 @@ pub(super) fn scan_slash_catalog(
         .collect();
 
     if local {
+        let mut budget = SkillScanBudget::new();
         if let Some(cwd) = cwd {
             for anc in workspace_ancestors(cwd, home) {
                 match family {
                     "codex" => {
-                        collect_skill_dir(&anc.join(".codex/skills"), &mut raw);
-                        collect_skill_dir(&anc.join(".agents/skills"), &mut raw);
+                        collect_skill_dir(&anc.join(".codex/skills"), &mut budget, &mut raw);
+                        collect_skill_dir(&anc.join(".agents/skills"), &mut budget, &mut raw);
                     }
                     "agy" => {
-                        collect_command_md_dir(&anc.join(".agent/workflows"), &mut raw);
-                        collect_command_md_dir(&anc.join(".agents/workflows"), &mut raw);
-                        collect_skill_dir(&anc.join(".agent/skills"), &mut raw);
-                        collect_skill_dir(&anc.join(".agents/skills"), &mut raw);
+                        collect_command_md_dir(
+                            &anc.join(".agent/workflows"),
+                            &mut budget,
+                            &mut raw,
+                        );
+                        collect_command_md_dir(
+                            &anc.join(".agents/workflows"),
+                            &mut budget,
+                            &mut raw,
+                        );
+                        collect_command_md_dir(&anc.join(".agent/commands"), &mut budget, &mut raw);
+                        collect_skill_dir(&anc.join(".agent/skills"), &mut budget, &mut raw);
+                        collect_skill_dir(&anc.join(".agents/skills"), &mut budget, &mut raw);
+                        collect_skill_dir(&anc.join(".gemini/skills"), &mut budget, &mut raw);
+                        collect_skill_dir(
+                            &anc.join(".gemini/antigravity-cli/skills"),
+                            &mut budget,
+                            &mut raw,
+                        );
+                    }
+                    "cursor" => {
+                        collect_command_md_dir(
+                            &anc.join(".cursor/commands"),
+                            &mut budget,
+                            &mut raw,
+                        );
+                        collect_skill_dir(&anc.join(".cursor/skills"), &mut budget, &mut raw);
+                        collect_skill_dir(&anc.join(".agents/skills"), &mut budget, &mut raw);
                     }
                     "opencode" => {
-                        collect_command_md_dir(&anc.join(".opencode/commands"), &mut raw);
-                        collect_command_md_dir(&anc.join(".opencode/command"), &mut raw);
-                        collect_skill_dir(&anc.join(".opencode/skills"), &mut raw);
-                        collect_skill_dir(&anc.join(".agents/skills"), &mut raw);
+                        collect_command_md_dir(
+                            &anc.join(".opencode/commands"),
+                            &mut budget,
+                            &mut raw,
+                        );
+                        collect_command_md_dir(
+                            &anc.join(".opencode/command"),
+                            &mut budget,
+                            &mut raw,
+                        );
+                        collect_skill_dir(&anc.join(".opencode/skills"), &mut budget, &mut raw);
+                        collect_skill_dir(&anc.join(".agents/skills"), &mut budget, &mut raw);
                     }
                     "pi" | "omp" => {
-                        collect_command_md_dir(&anc.join(".pi/prompts"), &mut raw);
-                        collect_skill_dir(&anc.join(".pi/skills"), &mut raw);
-                        collect_skill_dir(&anc.join(".agents/skills"), &mut raw);
+                        collect_command_md_dir(&anc.join(".pi/prompts"), &mut budget, &mut raw);
+                        collect_skill_dir(&anc.join(".pi/skills"), &mut budget, &mut raw);
+                        collect_skill_dir(&anc.join(".agents/skills"), &mut budget, &mut raw);
                     }
                     _ => {
-                        collect_command_md_dir(&anc.join(".claude/commands"), &mut raw);
-                        collect_skill_dir(&anc.join(".claude/skills"), &mut raw);
-                        collect_skill_dir(&anc.join(".agents/skills"), &mut raw);
+                        collect_command_md_dir(
+                            &anc.join(".claude/commands"),
+                            &mut budget,
+                            &mut raw,
+                        );
+                        collect_skill_dir(&anc.join(".claude/skills"), &mut budget, &mut raw);
+                        collect_skill_dir(&anc.join(".agents/skills"), &mut budget, &mut raw);
                     }
+                }
+            }
+        }
+        if let Some(cfg) = effective_config.as_deref() {
+            match family {
+                "codex" => {
+                    collect_command_md_dir(&cfg.join("prompts"), &mut budget, &mut raw);
+                    collect_skill_dir(&cfg.join("skills"), &mut budget, &mut raw);
+                }
+                "agy" => {
+                    collect_skill_dir(
+                        &cfg.join(".gemini/antigravity-cli/skills"),
+                        &mut budget,
+                        &mut raw,
+                    );
+                    collect_skill_dir(
+                        &cfg.join(".gemini/antigravity-cli/builtin/skills"),
+                        &mut budget,
+                        &mut raw,
+                    );
+                    collect_skill_dir(&cfg.join(".gemini/config/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(
+                        &cfg.join(".gemini/antigravity/skills"),
+                        &mut budget,
+                        &mut raw,
+                    );
+                    collect_skill_dir(&cfg.join(".gemini/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(&cfg.join("skills"), &mut budget, &mut raw);
+                }
+                "opencode" => {
+                    collect_command_md_dir(&cfg.join("commands"), &mut budget, &mut raw);
+                    collect_command_md_dir(&cfg.join("command"), &mut budget, &mut raw);
+                    collect_skill_dir(&cfg.join("skills"), &mut budget, &mut raw);
+                }
+                "pi" | "omp" => {
+                    collect_command_md_dir(&cfg.join("agent/prompts"), &mut budget, &mut raw);
+                    collect_skill_dir(&cfg.join("agent/skills"), &mut budget, &mut raw);
+                    collect_command_md_dir(&cfg.join("prompts"), &mut budget, &mut raw);
+                    collect_skill_dir(&cfg.join("skills"), &mut budget, &mut raw);
+                }
+                _ => {
+                    collect_command_md_dir(&cfg.join("commands"), &mut budget, &mut raw);
+                    collect_skill_dir(&cfg.join("skills"), &mut budget, &mut raw);
                 }
             }
         }
         if let Some(home) = home {
             match family {
                 "codex" => {
-                    collect_command_md_dir(&home.join(".codex/prompts"), &mut raw);
-                    collect_skill_dir(&home.join(".codex/skills"), &mut raw);
-                    collect_skill_dir(&home.join(".agents/skills"), &mut raw);
+                    collect_command_md_dir(&home.join(".codex/prompts"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".codex/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".agents/skills"), &mut budget, &mut raw);
                 }
                 "agy" => {
                     collect_command_md_dir(
                         &home.join(".gemini/antigravity/global_workflows"),
+                        &mut budget,
                         &mut raw,
                     );
-                    collect_skill_dir(&home.join(".gemini/antigravity-cli/skills"), &mut raw);
-                    collect_skill_dir(&home.join(".gemini/skills"), &mut raw);
-                    collect_skill_dir(&home.join(".agents/skills"), &mut raw);
+                    collect_command_md_dir(&home.join(".agent/commands"), &mut budget, &mut raw);
+                    collect_skill_dir(
+                        &home.join(".gemini/antigravity-cli/skills"),
+                        &mut budget,
+                        &mut raw,
+                    );
+                    collect_skill_dir(
+                        &home.join(".gemini/antigravity-cli/builtin/skills"),
+                        &mut budget,
+                        &mut raw,
+                    );
+                    collect_skill_dir(&home.join(".gemini/config/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(
+                        &home.join(".gemini/antigravity/skills"),
+                        &mut budget,
+                        &mut raw,
+                    );
+                    collect_skill_dir(&home.join(".gemini/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".agent/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".agents/skills"), &mut budget, &mut raw);
+                }
+                "cursor" => {
+                    collect_command_md_dir(&home.join(".cursor/commands"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".cursor/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".agents/skills"), &mut budget, &mut raw);
                 }
                 "opencode" => {
-                    collect_command_md_dir(&home.join(".config/opencode/commands"), &mut raw);
-                    collect_command_md_dir(&home.join(".config/opencode/command"), &mut raw);
-                    collect_skill_dir(&home.join(".config/opencode/skills"), &mut raw);
-                    collect_skill_dir(&home.join(".agents/skills"), &mut raw);
+                    collect_command_md_dir(
+                        &home.join(".config/opencode/commands"),
+                        &mut budget,
+                        &mut raw,
+                    );
+                    collect_command_md_dir(
+                        &home.join(".config/opencode/command"),
+                        &mut budget,
+                        &mut raw,
+                    );
+                    collect_skill_dir(&home.join(".config/opencode/skills"), &mut budget, &mut raw);
+                    collect_command_md_dir(&home.join(".opencode/commands"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".opencode/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".agents/skills"), &mut budget, &mut raw);
                 }
                 "pi" | "omp" => {
-                    collect_command_md_dir(&home.join(".pi/agent/prompts"), &mut raw);
-                    collect_skill_dir(&home.join(".pi/agent/skills"), &mut raw);
-                    collect_skill_dir(&home.join(".agents/skills"), &mut raw);
+                    collect_command_md_dir(&home.join(".pi/agent/prompts"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".pi/agent/skills"), &mut budget, &mut raw);
+                    collect_command_md_dir(&home.join(".pi/prompts"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".pi/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".agents/skills"), &mut budget, &mut raw);
                 }
                 _ => {
-                    collect_command_md_dir(&home.join(".claude/commands"), &mut raw);
-                    collect_skill_dir(&home.join(".claude/skills"), &mut raw);
-                    collect_skill_dir(&home.join(".agents/skills"), &mut raw);
+                    collect_command_md_dir(&home.join(".claude/commands"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".claude/skills"), &mut budget, &mut raw);
+                    collect_skill_dir(&home.join(".agents/skills"), &mut budget, &mut raw);
                 }
             }
         }
@@ -1016,6 +1311,32 @@ pub(super) fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+pub(super) fn load_local_agents_config() -> Option<krill_proto::agent::Agents> {
+    if cfg!(test) || krill_proto::daemon::state_dir_isolated() {
+        return None;
+    }
+    let path = krill_proto::daemon::state_dir()?.join(krill_proto::agent::FILE_NAME);
+    let body = fs::read_to_string(path).ok();
+    krill_proto::agent::Agents::load(body.as_deref()).ok()
+}
+
+pub(super) fn inherited_provider_config_dir(
+    agent: &str,
+    agents: Option<&krill_proto::agent::Agents>,
+) -> Option<PathBuf> {
+    if cfg!(test) || krill_proto::daemon::state_dir_isolated() {
+        return None;
+    }
+    let profile = agents
+        .and_then(|a| a.resolve_by_id_or_name(agent))
+        .map(|(_, p)| p);
+    let family = krill_proto::agent::resolve_provider(agent, profile).unwrap_or("claude");
+    let key = provider_config_env_key(family)?;
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 fn localized_remote_builtin_desc(slug: &str, raw_desc: &str) -> String {
     use krill_app_core::i18n::catalog::chat as ctext;
     let key = match slug.trim_start_matches('/').to_ascii_lowercase().as_str() {
@@ -1053,19 +1374,113 @@ fn localized_remote_builtin_desc(slug: &str, raw_desc: &str) -> String {
     key.map_or_else(|| raw_desc.to_owned(), |m| m.get().to_owned())
 }
 
-/// Parses a daemon `command_catalog` JSON workflow response into filtered `AutocompleteCandidate` items.
-pub(super) fn parse_remote_slash_items(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RemoteSlashCacheKey {
+    pub host: krill_app_core::hosts::HostId,
+    pub session: krill_proto::SessionId,
+    pub agent: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RemoteSlashEntry {
+    pub label: String,
+    pub detail: String,
+    pub raw_desc: String,
+    pub source: AutocompleteSource,
+}
+
+#[derive(Clone)]
+struct CachedRemoteSlashCatalog {
+    key: RemoteSlashCacheKey,
+    cached_at: Instant,
+    remote_agent: Option<String>,
+    entries: Vec<RemoteSlashEntry>,
+}
+
+fn remote_slash_cache() -> &'static Mutex<Vec<CachedRemoteSlashCatalog>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedRemoteSlashCatalog>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn get_cached_remote_slash_catalog(
+    key: &RemoteSlashCacheKey,
+) -> Option<(Option<String>, Vec<RemoteSlashEntry>)> {
+    let now = Instant::now();
+    let mut guard = remote_slash_cache().lock().ok()?;
+    guard.retain(|entry| now.duration_since(entry.cached_at) < REMOTE_SLASH_CACHE_TTL);
+    guard
+        .iter()
+        .find(|entry| &entry.key == key)
+        .map(|entry| (entry.remote_agent.clone(), entry.entries.clone()))
+}
+
+fn store_remote_slash_catalog(
+    key: RemoteSlashCacheKey,
+    remote_agent: Option<String>,
+    entries: Vec<RemoteSlashEntry>,
+) {
+    // Never cache an empty catalog so transient failures or booting sessions always retry.
+    if entries.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    if let Ok(mut guard) = remote_slash_cache().lock() {
+        guard.retain(|entry| {
+            entry.key != key && now.duration_since(entry.cached_at) < REMOTE_SLASH_CACHE_TTL
+        });
+        guard.push(CachedRemoteSlashCatalog {
+            key,
+            cached_at: now,
+            remote_agent,
+            entries,
+        });
+        while guard.len() > REMOTE_SLASH_CACHE_CAP {
+            guard.remove(0);
+        }
+    }
+}
+
+pub(super) fn invalidate_remote_slash_cache(
+    host: &krill_app_core::hosts::HostId,
+    session: krill_proto::SessionId,
+) {
+    if let Ok(mut guard) = remote_slash_cache().lock() {
+        guard.retain(|entry| !(&entry.key.host == host && entry.key.session == session));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn clear_remote_slash_cache() {
+    if let Ok(mut guard) = remote_slash_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Parses a daemon `command_catalog` JSON workflow response into raw unfiltered entries.
+/// Returns `None` when `ok != true`, `supported == false`, or `items` is missing.
+pub(super) fn parse_remote_slash_catalog(
     raw: &str,
-    query: &str,
-) -> Option<Vec<AutocompleteCandidate>> {
+) -> Option<(Option<String>, Vec<RemoteSlashEntry>)> {
     let root: serde_json::Value = serde_json::from_str(raw).ok()?;
     if root.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         return None;
     }
+    if root
+        .pointer("/data/supported")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        return None;
+    }
     let items = root.pointer("/data/items")?.as_array()?;
-    let query_lower = strip_control_chars(query).to_lowercase();
-    let mut ranked: Vec<(u8, usize, AutocompleteCandidate)> = Vec::new();
-    for (idx, entry) in items.iter().enumerate() {
+    let remote_agent = root
+        .pointer("/data/agent")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut entries = Vec::with_capacity(items.len());
+    for entry in items {
         let raw_name = entry
             .get("text")
             .or_else(|| entry.get("name"))
@@ -1087,7 +1502,7 @@ pub(super) fn parse_remote_slash_items(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(""),
         );
-        let desc = if is_builtin {
+        let detail = if is_builtin {
             localized_remote_builtin_desc(&label, &raw_desc)
         } else {
             raw_desc.clone()
@@ -1103,46 +1518,133 @@ pub(super) fn parse_remote_slash_items(
             "command" if is_builtin => AutocompleteSource::Builtin,
             _ => AutocompleteSource::Command,
         };
-        let slug_lower = label.trim_start_matches(['/', '$']).to_lowercase();
-        let rank = if query_lower.is_empty() {
-            match source {
-                AutocompleteSource::Builtin => 0,
-                AutocompleteSource::Command => 1,
-                AutocompleteSource::Skill => 2,
-                AutocompleteSource::File => 3,
-            }
-        } else if slug_lower == query_lower || label.to_lowercase() == query_lower {
-            0
-        } else if slug_lower.starts_with(&query_lower) {
-            1
-        } else if slug_lower.contains(&query_lower) {
-            2
-        } else if desc.to_lowercase().contains(&query_lower)
-            || raw_desc.to_lowercase().contains(&query_lower)
-        {
-            3
-        } else {
-            continue;
-        };
-        ranked.push((
-            rank,
-            idx,
-            AutocompleteCandidate {
-                insert_text: format!("{label} "),
-                label,
-                detail: desc,
-                source,
-            },
-        ));
+        entries.push(RemoteSlashEntry {
+            label,
+            detail,
+            raw_desc,
+            source,
+        });
     }
+    Some((remote_agent, entries))
+}
+
+fn filter_and_rank_slash_entries(
+    entries: &[RemoteSlashEntry],
+    extra_builtins: &[(&'static str, &'static str)],
+    query: &str,
+) -> Vec<AutocompleteCandidate> {
+    let query_norm = krill_app_core::jump::normalize_search_str(&strip_control_chars(query));
+    let mut seen = BTreeSet::new();
+    let mut ranked: Vec<(u8, usize, AutocompleteCandidate)> = Vec::new();
+    let mut seq = 0usize;
+
+    let mut consider =
+        |label: String, detail: String, raw_desc: String, source: AutocompleteSource| {
+            let idx = seq;
+            seq += 1;
+            let slug_norm =
+                krill_app_core::jump::normalize_search_str(label.trim_start_matches(['/', '$']));
+            if slug_norm.is_empty() || !seen.insert(slug_norm.clone()) {
+                return;
+            }
+            let label_norm = krill_app_core::jump::normalize_search_str(&label);
+            let detail_norm = krill_app_core::jump::normalize_search_str(&detail);
+            let raw_norm = krill_app_core::jump::normalize_search_str(&raw_desc);
+            let rank = if query_norm.is_empty() {
+                match source {
+                    AutocompleteSource::Builtin => 0,
+                    AutocompleteSource::Command => 1,
+                    AutocompleteSource::Skill => 2,
+                    AutocompleteSource::File => 3,
+                }
+            } else if slug_norm == query_norm || label_norm == query_norm {
+                0
+            } else if slug_norm.starts_with(&query_norm) {
+                1
+            } else if slug_norm.contains(&query_norm) {
+                2
+            } else if detail_norm.contains(&query_norm) || raw_norm.contains(&query_norm) {
+                3
+            } else {
+                return;
+            };
+            ranked.push((
+                rank,
+                idx,
+                AutocompleteCandidate {
+                    insert_text: format!("{label} "),
+                    label,
+                    detail,
+                    source,
+                },
+            ));
+        };
+
+    for entry in entries {
+        consider(
+            entry.label.clone(),
+            entry.detail.clone(),
+            entry.raw_desc.clone(),
+            entry.source,
+        );
+    }
+    for &(slug, desc) in extra_builtins {
+        consider(
+            format!("/{slug}"),
+            desc.to_owned(),
+            desc.to_owned(),
+            AutocompleteSource::Builtin,
+        );
+    }
+
     ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
-    Some(
-        ranked
-            .into_iter()
-            .take(MAX_AUTOCOMPLETE_ITEMS)
-            .map(|(_, _, c)| c)
-            .collect(),
-    )
+    ranked
+        .into_iter()
+        .take(MAX_AUTOCOMPLETE_ITEMS)
+        .map(|(_, _, c)| c)
+        .collect()
+}
+
+/// Fetches (with short-TTL cache that never caches failures/unsupported/empty catalogs) a remote
+/// daemon's `command_catalog`, merges provider built-in commands so older/minimal remote daemons
+/// never hide `/clear`, `/compact`, `/model`, etc., and filters by `query`.
+pub(super) fn resolve_remote_slash_catalog(
+    cache_key: &RemoteSlashCacheKey,
+    fallback_agent: &str,
+    query: &str,
+    fetch: impl FnOnce() -> Option<String>,
+) -> Vec<AutocompleteCandidate> {
+    let cached = get_cached_remote_slash_catalog(cache_key);
+    let parsed = if let Some(hit) = cached {
+        Some(hit)
+    } else {
+        let fetched = fetch().and_then(|raw| parse_remote_slash_catalog(&raw));
+        if let Some((ref remote_agent, ref entries)) = fetched {
+            store_remote_slash_catalog(cache_key.clone(), remote_agent.clone(), entries.clone());
+        }
+        fetched
+    };
+    if let Some((remote_agent, entries)) = parsed {
+        let family = remote_agent
+            .as_deref()
+            .and_then(krill_proto::agent::infer_provider)
+            .or_else(|| krill_proto::agent::infer_provider(fallback_agent))
+            .unwrap_or("claude");
+        let builtins = builtin_slash_commands(family);
+        filter_and_rank_slash_entries(&entries, &builtins, query)
+    } else {
+        scan_slash_catalog(None, None, fallback_agent, false, query)
+    }
+}
+
+/// Parses a daemon `command_catalog` JSON workflow response into filtered `AutocompleteCandidate` items.
+#[cfg(test)]
+pub(super) fn parse_remote_slash_items(
+    raw: &str,
+    query: &str,
+) -> Option<Vec<AutocompleteCandidate>> {
+    let (_, entries) = parse_remote_slash_catalog(raw)?;
+    Some(filter_and_rank_slash_entries(&entries, &[], query))
 }
 
 /// Parses a daemon `mention_files` JSON workflow response into safe relative `AutocompleteCandidate` items.
@@ -1561,5 +2063,240 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn custom_agent_name_and_profile_discover_builtins_global_builtin_and_nested_skills() {
+        let root = temp_test_dir("custom-agy-skills");
+        let home = root.join("home");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli/skills/my-skill")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli/builtin/skills/run-workflow"))
+            .unwrap();
+        fs::create_dir_all(home.join(".gemini/config/skills/cfg-skill")).unwrap();
+        fs::create_dir_all(repo.join(".agent/skills/work-wiki-helper")).unwrap();
+        fs::create_dir_all(home.join(".codex/skills/.system/skill-creator")).unwrap();
+        fs::create_dir_all(repo.join(".claude/commands/review")).unwrap();
+        fs::create_dir_all(repo.join(".agents/skills/hidden-skill")).unwrap();
+
+        fs::write(
+            home.join(".gemini/antigravity-cli/skills/my-skill/SKILL.md"),
+            "---\nname: my-skill\ndescription: Global user skill\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".gemini/antigravity-cli/builtin/skills/run-workflow/SKILL.md"),
+            "---\nname: run-workflow\ndescription: >-\n  Run a Python workflow\n  orchestrator\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".gemini/config/skills/cfg-skill/SKILL.md"),
+            "---\ndescription: Shared config skill\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".agent/skills/work-wiki-helper/SKILL.md"),
+            "---\ndescription: Workspace wiki skill\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex/skills/.system/skill-creator/SKILL.md"),
+            "---\ndescription: Create codex skills\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".claude/commands/review/security.md"),
+            "---\ndescription: Security audit\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".agents/skills/hidden-skill/SKILL.md"),
+            "---\nuser-invocable: false\ndescription: Internal only\n---\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let real_dir = root.join("real-linked");
+            fs::create_dir_all(&real_dir).unwrap();
+            let real_md = real_dir.join("real.md");
+            fs::write(&real_md, "---\ndescription: Symlinked skill doc\n---\n").unwrap();
+            let linked_skill = home.join(".agents/skills/linked-skill");
+            fs::create_dir_all(&linked_skill).unwrap();
+            std::os::unix::fs::symlink(&real_md, linked_skill.join("SKILL.md")).unwrap();
+            // Symlink cycle must terminate cleanly.
+            std::os::unix::fs::symlink(
+                home.join(".agents/skills"),
+                home.join(".agents/skills/loop"),
+            )
+            .unwrap();
+        }
+
+        // Custom display name `내 agy` resolves to `agy` provider.
+        let agy_clear = scan_slash_catalog(Some(&home), Some(&repo), "내 agy", true, "clear");
+        assert!(
+            agy_clear.iter().any(|c| c.label == "/clear"),
+            "custom '내 agy' must include /clear: {agy_clear:?}"
+        );
+        let agy_all = scan_slash_catalog(Some(&home), Some(&repo), "내 agy", true, "");
+        for expected in [
+            "/clear",
+            "/compact",
+            "/plan",
+            "/boost",
+            "/goal",
+            "/my-skill",
+            "/run-workflow",
+            "/cfg-skill",
+            "/work-wiki-helper",
+        ] {
+            assert!(
+                agy_all.iter().any(|c| c.label == expected),
+                "expected {expected} for '내 agy': {agy_all:?}"
+            );
+        }
+        assert!(
+            !agy_all.iter().any(|c| c.label == "/hidden-skill"),
+            "user-invocable: false skills must be excluded"
+        );
+        let wf = agy_all.iter().find(|c| c.label == "/run-workflow").unwrap();
+        assert_eq!(wf.detail, "Run a Python workflow orchestrator");
+        #[cfg(unix)]
+        {
+            let linked = agy_all.iter().find(|c| c.label == "/linked-skill").unwrap();
+            assert_eq!(linked.detail, "Symlinked skill doc");
+        }
+
+        // Custom agents.toml profile whose ID/name don't mention `agy` still resolves via `launch`.
+        let custom_agents = krill_proto::agent::Agents::load(Some(
+            "[agent.work-bot]\nname = '업무 분신'\nlaunch = ['/usr/local/bin/antigravity-cli']\n",
+        ))
+        .unwrap();
+        let custom_hits = scan_slash_catalog_with_context(
+            Some(&home),
+            Some(&repo),
+            "업무 분신",
+            Some(&custom_agents),
+            None,
+            true,
+            "run-work",
+        );
+        assert!(
+            custom_hits.iter().any(|c| c.label == "/run-workflow"),
+            "custom agents.toml profile must resolve provider via launch command: {custom_hits:?}"
+        );
+
+        // Codex discovers nested `.system/skill-creator` and partial-matches.
+        let codex_hits = scan_slash_catalog(Some(&home), Some(&repo), "codex", true, "creator");
+        assert!(
+            codex_hits.iter().any(|c| c.label == "/skill-creator"),
+            "codex must discover nested .system skills: {codex_hits:?}"
+        );
+
+        // Claude discovers nested command `review/security.md` as `/review:security`.
+        let claude_hits = scan_slash_catalog(Some(&home), Some(&repo), "claude", true, "security");
+        assert!(
+            claude_hits.iter().any(|c| c.label == "/review:security"),
+            "claude must discover nested commands: {claude_hits:?}"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn remote_slash_catalog_merges_builtins_and_never_caches_failures_or_empty_responses() {
+        clear_remote_slash_cache();
+        let key = RemoteSlashCacheKey {
+            host: krill_app_core::hosts::HostId::Remote("oci-arm-test".into()),
+            session: krill_proto::SessionId(20),
+            agent: "내 agy".into(),
+        };
+
+        // 1. Transient RPC failure returns built-in fallback (including `/clear`) and is NOT cached.
+        let mut calls = 0usize;
+        let failed = resolve_remote_slash_catalog(&key, "내 agy", "clear", || {
+            calls += 1;
+            None
+        });
+        assert_eq!(calls, 1);
+        assert!(
+            failed.iter().any(|c| c.label == "/clear"),
+            "RPC failure must fall back to built-in /clear: {failed:?}"
+        );
+
+        // 2. `supported: false` with empty items is NOT cached and still exposes built-ins.
+        let unsupported = resolve_remote_slash_catalog(&key, "내 agy", "plan", || {
+            calls += 1;
+            Some(
+                serde_json::json!({
+                    "ok": true,
+                    "data": { "agent": "bash", "supported": false, "items": [] }
+                })
+                .to_string(),
+            )
+        });
+        assert_eq!(calls, 2, "previous failure must not have been cached");
+        assert!(
+            unsupported.iter().any(|c| c.label == "/plan"),
+            "unsupported response must fall back to agy built-in /plan: {unsupported:?}"
+        );
+
+        // 3. Empty `supported: true, items: []` is NOT cached and still merges built-ins.
+        let empty_ok = resolve_remote_slash_catalog(&key, "내 agy", "clear", || {
+            calls += 1;
+            Some(
+                serde_json::json!({
+                    "ok": true,
+                    "data": { "agent": "agy", "supported": true, "items": [] }
+                })
+                .to_string(),
+            )
+        });
+        assert_eq!(calls, 3, "supported:false must not have been cached");
+        assert!(empty_ok.iter().any(|c| c.label == "/clear"));
+
+        // 4. Legacy remote daemon (e.g. v0.3.25) returning only skills WITHOUT `/clear`
+        //    merges desktop built-ins AND caches the non-empty remote catalog for subsequent queries.
+        let legacy_payload = serde_json::json!({
+            "ok": true,
+            "data": {
+                "agent": "agy",
+                "supported": true,
+                "items": [
+                    {"name": "wiki-search", "text": "/wiki-search", "description": "Search work wiki", "kind": "Skill", "scope": "Project"}
+                ]
+            }
+        })
+        .to_string();
+        let clear_hits = resolve_remote_slash_catalog(&key, "내 agy", "clear", || {
+            calls += 1;
+            Some(legacy_payload.clone())
+        });
+        assert_eq!(calls, 4, "empty response must not have been cached");
+        assert!(
+            clear_hits.iter().any(|c| c.label == "/clear"),
+            "legacy remote without /clear must still show /clear: {clear_hits:?}"
+        );
+
+        // 5. Subsequent prefix query hits cache (no extra RPC) and returns remote skill!
+        let skill_hits = resolve_remote_slash_catalog(&key, "내 agy", "wiki", || {
+            calls += 1;
+            unreachable!("non-empty remote catalog must be served from cache")
+        });
+        assert_eq!(calls, 4);
+        assert_eq!(skill_hits.len(), 1);
+        assert_eq!(skill_hits[0].label, "/wiki-search");
+        assert_eq!(skill_hits[0].source, AutocompleteSource::Skill);
+
+        // 6. Invalidating the session cache triggers a fresh remote fetch.
+        invalidate_remote_slash_cache(&key.host, key.session);
+        let refreshed = resolve_remote_slash_catalog(&key, "내 agy", "boost", || {
+            calls += 1;
+            Some(legacy_payload)
+        });
+        assert_eq!(calls, 5);
+        assert!(refreshed.iter().any(|c| c.label == "/boost"));
+        clear_remote_slash_cache();
     }
 }

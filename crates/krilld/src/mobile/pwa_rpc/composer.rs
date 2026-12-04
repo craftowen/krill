@@ -3,7 +3,7 @@ use super::{Backend, SessionId, Value, invalid, json};
 use crate::agent::control::{LaunchAccount, StoredLaunch};
 use crate::registry::Registry;
 use crate::session::{Tap, lock};
-use krill_proto::agent::{Agents, Profile, canonical_id};
+use krill_proto::agent::{Agents, Profile};
 use krill_proto::agent_history::ChatPollSnapshot;
 use krill_proto::bots::{BotAgentModel, BotAgentModels};
 use krill_proto::screen::Screen;
@@ -782,7 +782,9 @@ pub(super) fn command_context(
     observed: &str,
 ) -> String {
     let profile = stored.map_or(observed, |s| s.profile.as_str());
-    let configured = agents.resolve(profile).map(|(_, profile)| profile);
+    let configured = agents
+        .resolve_by_id_or_name(profile)
+        .map(|(_, profile)| profile);
     let bytes = serde_json::to_vec(&(profile, stored.and_then(|s| s.account.as_ref()), configured))
         .unwrap_or_default();
     super::hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref())
@@ -841,24 +843,19 @@ fn validate_effort(catalog: &Value, model: &str, effort: Option<&str>) -> io::Re
     Ok(())
 }
 
+fn is_known_provider(agent: &str) -> bool {
+    matches!(
+        agent,
+        "codex" | "claude" | "agy" | "cursor" | "opencode" | "pi" | "omp"
+    )
+}
+
 fn provider(agent: &str, profile: Option<&Profile>) -> String {
-    let canon = canonical_id(agent);
-    if canon == "opencode2" {
-        return "opencode".to_owned();
-    }
-    if matches!(
-        canon,
-        "codex" | "claude" | "agy" | "cursor" | "opencode" | "pi"
-    ) {
-        return canon.to_owned();
+    if let Some(found) = krill_proto::agent::resolve_provider(agent, profile) {
+        return found.to_owned();
     }
     let program = profile.and_then(Profile::program).unwrap_or(agent);
-    let resolved = canonical_id(
-        Path::new(program)
-            .file_stem()
-            .and_then(|p| p.to_str())
-            .unwrap_or(program),
-    );
+    let resolved = krill_proto::agent::executable_id(program);
     if resolved == "opencode2" {
         "opencode".to_owned()
     } else {
@@ -875,20 +872,25 @@ fn resolve(
     inherited: impl Fn(&str) -> Option<String>,
 ) -> Context {
     let stored_profile = stored
-        .and_then(|s| agents.resolve(&s.profile))
+        .and_then(|s| agents.resolve_by_id_or_name(&s.profile))
         .map(|(_, p)| p);
-    let observed_profile = agents.resolve(observed).map(|(_, p)| p);
+    let observed_profile = agents.resolve_by_id_or_name(observed).map(|(_, p)| p);
     let observed_provider = provider(observed, observed_profile);
+    let stored_provider = stored.map(|s| provider(&s.profile, stored_profile));
     // Hooks report canonical provider names; retain the actual custom launch profile's env.
-    let profile = if stored.is_some_and(|s| {
-        observed.is_empty() || provider(&s.profile, stored_profile) == observed_provider
-    }) {
+    // Also keep the stored launch profile when `observed` is a generic wrapper/shell (e.g. `bash`/`node`).
+    let use_stored = stored.is_some()
+        && (observed.is_empty()
+            || stored_provider.as_deref() == Some(observed_provider.as_str())
+            || (!is_known_provider(&observed_provider)
+                && stored_provider.as_deref().is_some_and(is_known_provider)));
+    let profile = if use_stored {
         stored_profile
     } else {
         observed_profile
     };
-    let agent = if observed.is_empty() {
-        provider(stored.map_or("", |s| s.profile.as_str()), profile)
+    let agent = if use_stored {
+        stored_provider.unwrap_or(observed_provider)
     } else {
         provider(observed, profile)
     };
@@ -897,7 +899,7 @@ fn resolve(
         "codex" => "CODEX_HOME",
         "agy" => "ANTIGRAVITY_CLI_HOME",
         "opencode" => "OPENCODE_CONFIG_DIR",
-        "pi" => "PI_CODING_AGENT_DIR",
+        "pi" | "omp" => "PI_CODING_AGENT_DIR",
         _ => "",
     };
     let account = stored

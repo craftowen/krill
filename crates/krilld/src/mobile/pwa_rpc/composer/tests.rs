@@ -351,3 +351,47 @@ fn pending_worker_slot_panic_drop_cleans_up_pending_model_and_worker() {
         "unwinding worker must clear orphaned pending model state"
     );
 }
+
+#[test]
+fn resolve_preserves_stored_agent_when_foreground_is_shell_and_supports_custom_display_names() {
+    let agents = Agents::load(Some(
+        "[agent.my-agy]\nname = '내 agy'\nlaunch = ['/usr/local/bin/antigravity-cli']\n[agent.my-agy.env]\nANTIGRAVITY_CLI_HOME = '/custom/agy'\n",
+    ))
+    .unwrap();
+
+    // Wrapper shell foreground (`bash`) must not override a known stored agent launch.
+    let launch = stored("my-agy", None);
+    let wrapped = resolve(
+        Path::new("/home"),
+        Path::new("/repo"),
+        "bash",
+        Some(&launch),
+        &agents,
+        |_| None,
+    );
+    assert_eq!(wrapped.agent, "agy");
+    assert_eq!(wrapped.config, Some(PathBuf::from("/custom/agy")));
+
+    // Custom display name (`내 agy`) resolves to the underlying `agy` provider and retains env.
+    let by_name = resolve(
+        Path::new("/home"),
+        Path::new("/repo"),
+        "내 agy",
+        Some(&launch),
+        &agents,
+        |_| None,
+    );
+    assert_eq!(by_name.agent, "agy");
+    assert_eq!(by_name.config, Some(PathBuf::from("/custom/agy")));
+
+    // Unregistered custom display name (`내 agy`) still resolves to `agy`.
+    let unregistered = resolve(
+        Path::new("/home"),
+        Path::new("/repo"),
+        "내 agy",
+        None,
+        &Agents::load(None).unwrap(),
+        |_| None,
+    );
+    assert_eq!(unregistered.agent, "agy");
+}

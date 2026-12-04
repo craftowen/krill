@@ -4960,29 +4960,44 @@ impl Shell {
     }
 
     pub(super) fn chat_agent_id(&self, key: &ChatKey, cx: &gpui::App) -> String {
+        let resolve_name = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            if let Some(settings) = self.agents.as_ref()
+                && let Some(profile) = settings
+                    .profiles
+                    .iter()
+                    .find(|p| p.name.trim().eq_ignore_ascii_case(trimmed))
+                && (krill_proto::agent::infer_provider(&profile.id).is_some()
+                    || krill_proto::agent::infer_provider(trimmed).is_none())
+            {
+                return profile.id.clone();
+            }
+            trimmed.to_owned()
+        };
         if let Some(agent) = self
             .chat
             .logs
             .get(key)
             .map(|l| l.agent.as_str())
-            .filter(|a| !a.is_empty())
+            .filter(|a| !a.trim().is_empty())
         {
-            return agent.to_owned();
+            return resolve_name(agent);
         }
         if let Some(bot) = self.chat_bot(key) {
             let canon = krill_proto::agent::canonical_id(&bot.agent_id);
             if !canon.is_empty() {
-                return canon.to_owned();
+                return resolve_name(canon);
             }
         }
-        if let Some(agent) = self
-            .sidebar
-            .read(cx)
-            .session_on(&key.0, key.1)
-            .map(|s| s.status.agent.as_str())
-            .filter(|a| !a.is_empty())
-        {
-            return agent.to_owned();
+        if let Some(session) = self.sidebar.read(cx).session_on(&key.0, key.1) {
+            if !session.status.agent.trim().is_empty() {
+                return resolve_name(&session.status.agent);
+            }
+            if let Some(fg) = session.status.foreground.as_deref()
+                && krill_proto::agent::infer_provider(fg).is_some()
+            {
+                return resolve_name(fg);
+            }
         }
         String::new()
     }
@@ -7432,22 +7447,7 @@ impl Shell {
     }
 
     pub(super) fn chat_is_agy(&self, key: &ChatKey, cx: &gpui::App) -> bool {
-        if let Some(agent) = self
-            .chat
-            .logs
-            .get(key)
-            .map(|l| l.agent.as_str())
-            .filter(|a| !a.is_empty())
-        {
-            return krill_proto::agent::canonical_id(agent) == "agy";
-        }
-        if let Some(bot) = self.chat_bot(key) {
-            return krill_proto::agent::canonical_id(&bot.agent_id) == "agy";
-        }
-        self.sidebar
-            .read(cx)
-            .session_on(&key.0, key.1)
-            .is_some_and(|s| krill_proto::agent::canonical_id(&s.status.agent) == "agy")
+        krill_proto::agent::infer_provider(&self.chat_agent_id(key, cx)) == Some("agy")
     }
 
     fn will_use_bot_chat_prompt_rpc(
@@ -8949,6 +8949,11 @@ impl Shell {
             None
         };
         let task_key = key.clone();
+        let remote_cache_key = (!is_local).then(|| catalog::RemoteSlashCacheKey {
+            host: key.0.clone(),
+            session: key.1,
+            agent: agent.clone(),
+        });
         let task = cx.spawn(async move |this, cx| {
             if let Some(delay) = debounce {
                 cx.background_executor().timer(delay).await;
@@ -8972,23 +8977,31 @@ impl Shell {
                                 .unwrap_or_default(),
                         },
                         catalog::AutocompleteKind::Slash => {
-                            if let Some(call) = remote_call {
-                                let req = serde_json::json!({
-                                    "action": "command_catalog",
-                                    "session": session_u64,
-                                })
-                                .to_string();
-                                if let Some(remote_items) = call(&req)
-                                    .ok()
-                                    .and_then(|raw| catalog::parse_remote_slash_items(&raw, &query))
-                                {
-                                    return remote_items;
-                                }
+                            if let Some(cache_key) = remote_cache_key.as_ref() {
+                                return catalog::resolve_remote_slash_catalog(
+                                    cache_key,
+                                    &agent,
+                                    &query,
+                                    || {
+                                        let call = remote_call?;
+                                        let req = serde_json::json!({
+                                            "action": "command_catalog",
+                                            "session": session_u64,
+                                        })
+                                        .to_string();
+                                        call(&req).ok()
+                                    },
+                                );
                             }
-                            catalog::scan_slash_catalog(
+                            let agents_cfg = catalog::load_local_agents_config();
+                            let config_dir =
+                                catalog::inherited_provider_config_dir(&agent, agents_cfg.as_ref());
+                            catalog::scan_slash_catalog_with_context(
                                 home.as_deref(),
                                 cwd.as_deref(),
                                 &agent,
+                                agents_cfg.as_ref(),
+                                config_dir.as_deref(),
                                 is_local,
                                 &query,
                             )
@@ -9035,6 +9048,7 @@ impl Shell {
             return;
         }
         let session = key.1;
+        catalog::invalidate_remote_slash_cache(&key.0, session);
         let agent = self.chat_agent_id(key, cx);
         let clear_cmd = catalog::provider_clear_command(&agent).to_owned();
         let modes = self

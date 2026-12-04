@@ -798,6 +798,60 @@ fn canonical_id_normalizes_mixed_case_builtins_and_presets() {
     );
 }
 
+#[test]
+fn infer_and_resolve_provider_handle_custom_names_wrappers_and_reject_shells() {
+    for (input, expected) in [
+        ("agy", Some("agy")),
+        ("내 agy", Some("agy")),
+        ("my-agy-work", Some("agy")),
+        ("Antigravity", Some("agy")),
+        ("/opt/homebrew/bin/antigravity-cli", Some("agy")),
+        ("내 claude", Some("claude")),
+        ("claude-code", Some("claude")),
+        ("work-codex", Some("codex")),
+        ("내 opencode", Some("opencode")),
+        ("opencode2", Some("opencode")),
+        ("내 cursor", Some("cursor")),
+        ("내 pi", Some("pi")),
+        ("my-omp", Some("omp")),
+        ("shell", None),
+        ("bash", None),
+        ("zsh", None),
+        ("node", None),
+        ("api", None),
+        ("copilot", None),
+        ("strategy", None),
+        ("", None),
+    ] {
+        assert_eq!(infer_provider(input), expected, "infer_provider({input:?})");
+    }
+
+    let custom_toml = r#"
+[agent.my-helper]
+name = "내 업무 도우미"
+launch = ["env", "FOO=1", "/usr/local/bin/antigravity-cli", "--effort", "medium"]
+
+[agent.my-agy]
+name = "내 agy"
+launch = ["agy"]
+"#;
+    let agents = Agents::load(Some(custom_toml)).unwrap();
+    let (id, helper) = agents
+        .resolve_by_id_or_name("내 업무 도우미")
+        .expect("resolve by display name");
+    assert_eq!(id, "my-helper");
+    assert_eq!(resolve_provider("my-helper", Some(helper)), Some("agy"));
+    assert_eq!(
+        resolve_provider("내 업무 도우미", Some(helper)),
+        Some("agy")
+    );
+    let (agy_id, agy_prof) = agents
+        .resolve_by_id_or_name("내 agy")
+        .expect("resolve custom agy by display name");
+    assert_eq!(agy_id, "my-agy");
+    assert_eq!(resolve_provider("내 agy", Some(agy_prof)), Some("agy"));
+}
+
 #[cfg(unix)]
 #[test]
 fn capture_rejects_nonzero_exit_bounds_stdout_and_times_out_cleanly() {
