@@ -1,0 +1,143 @@
+// Exhaustive syntax and integrity gate for embedded mobile PWA JS assets and Pages launcher ESM scripts.
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+const zlib = require('node:zlib');
+const { spawnSync } = require('node:child_process');
+
+const repoRoot = path.resolve(__dirname, '../../..');
+const mobileDir = path.join(repoRoot, 'crates/krilld/src/mobile');
+const assetsDir = path.join(mobileDir, 'assets');
+const pwaRs = fs.readFileSync(path.join(mobileDir, 'pwa.rs'), 'utf8');
+
+function walkJs(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkJs(full));
+    else if (entry.name.endsWith('.js')) {
+      out.push(path.relative(assetsDir, full).split(path.sep).join('/'));
+    }
+  }
+  return out.sort();
+}
+
+function checkEsmSource(source, label) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krill-mobile-esm-'));
+  try {
+    const mjs = path.join(tmpDir, 'check.mjs');
+    fs.writeFileSync(mjs, source, 'utf8');
+    const res = spawnSync(process.execPath, ['--check', mjs], { encoding: 'utf8' });
+    return {
+      ok: res.status === 0,
+      output: (res.stderr || res.stdout || '').replaceAll(mjs, label),
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+test('all embedded mobile JS assets pass classic V8 parse, node --check, and .gz parity', () => {
+  const embedded = [
+    ...new Set(
+      [...pwaRs.matchAll(/include_bytes!\("assets\/([^"]+)"\)/g)]
+        .map((m) => m[1])
+        .filter((name) => !name.endsWith('.gz')),
+    ),
+  ].sort();
+
+  const html = fs.readFileSync(path.join(assetsDir, 'index.html'), 'utf8');
+  const metaMatch = /<meta\s+name="krill-update"\s+content="1 ([^"]+)">/.exec(html);
+  assert(metaMatch, 'index.html missing <meta name="krill-update">');
+  const inventory = metaMatch[1].split(' ').sort();
+  assert.deepEqual(inventory, embedded, 'index.html krill-update inventory must match pwa.rs');
+
+  const jsFiles = walkJs(assetsDir);
+  assert(jsFiles.length >= 15, `expected >= 15 mobile JS assets, found ${jsFiles.length}`);
+  assert.deepEqual(
+    jsFiles,
+    embedded.filter((name) => name.endsWith('.js')),
+    'all .js files under mobile/assets must be embedded in pwa.rs',
+  );
+
+  for (const rel of jsFiles) {
+    const fullPath = path.join(assetsDir, rel);
+    const plain = fs.readFileSync(fullPath);
+    const gzPath = `${fullPath}.gz`;
+    assert(fs.existsSync(gzPath), `missing gzipped asset ${rel}.gz`);
+    assert(
+      zlib.gunzipSync(fs.readFileSync(gzPath)).equals(plain),
+      `stale gzipped asset ${rel}.gz does not match ${rel}`,
+    );
+
+    // Classic browser script grammar: rejects SyntaxError, top-level import/export, and top-level return.
+    new vm.Script(plain.toString('utf8'), { filename: `assets/${rel}` });
+
+    // Real Node CLI syntax check as well.
+    const check = spawnSync(process.execPath, ['--check', fullPath], { encoding: 'utf8' });
+    assert.equal(check.status, 0, `node --check failed for assets/${rel}:\n${check.stderr}`);
+  }
+
+  for (const match of html.matchAll(/<script\b([^>]*)>/gi)) {
+    const attrs = match[1];
+    assert(!/\btype\s*=\s*["']?module["']?/i.test(attrs), `unexpected module script in index.html: ${match[0]}`);
+    const src = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
+    if (src) assert(embedded.includes(src), `index.html references non-embedded script ${src}`);
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(assetsDir, 'manifest.json'), 'utf8'));
+  assert.equal(typeof manifest.start_url, 'string');
+  assert.equal(typeof manifest.scope, 'string');
+
+  const sw = fs.readFileSync(path.join(assetsDir, 'sw.js'), 'utf8');
+  const shellMatch = /const\s+SHELL\s*=\s*\[([^\]]+)\]/.exec(sw);
+  assert(shellMatch, 'sw.js missing SHELL array');
+  for (const raw of shellMatch[1].split(',')) {
+    const entry = raw.trim().replace(/^['"]|['"]$/g, '');
+    if (entry === '/') continue;
+    assert(embedded.includes(entry.replace(/^\//, '')), `sw.js SHELL entry ${entry} missing from pwa.rs`);
+  }
+});
+
+test('ESM parser catches duplicate LATEST_UI declaration from broken launcher.js inlining', () => {
+  const hash = '0123456789abcdef';
+  const good = [
+    `const LATEST_UI = "${hash}";`,
+    `const KNOWN_HOST_UI = ["${hash}"];`,
+    `export const CURRENT = "${hash}";`,
+    `export const pick = (h) => (KNOWN_HOST_UI.includes(h) ? LATEST_UI : CURRENT);`,
+  ].join('\n');
+  const goodRes = checkEsmSource(good, 'launcher.js');
+  assert.equal(goodRes.ok, true, goodRes.output);
+
+  // Exact regression from v0.4.15 krill-mobile.pages.dev/launcher.js outage.
+  const broken = [
+    `const LATEST_UI = "${hash}";`,
+    `const KNOWN_HOST_UI = ["${hash}"];`,
+    `import { LATEST_UI, KNOWN_HOST_UI } from './ui-release-manifest.js';`,
+    `export const CURRENT = "${hash}";`,
+  ].join('\n');
+  const brokenRes = checkEsmSource(broken, 'launcher.js');
+  assert.equal(brokenRes.ok, false, 'duplicate LATEST_UI import must fail ES module parsing');
+  assert.match(brokenRes.output, /SyntaxError: Identifier 'LATEST_UI' has already been declared/);
+});
+
+test('local cloud/mobile/dist launcher and root scripts parse cleanly when present', () => {
+  const distDir = path.join(repoRoot, 'cloud/mobile/dist');
+  if (!fs.existsSync(distDir)) return;
+  for (const name of ['launcher.js', 'ui-release.js', 'ui-release-manifest.js']) {
+    const file = path.join(distDir, name);
+    if (!fs.existsSync(file)) continue;
+    const res = checkEsmSource(fs.readFileSync(file, 'utf8'), `cloud/mobile/dist/${name}`);
+    assert.equal(res.ok, true, `cloud/mobile/dist/${name} failed ES module parse:\n${res.output}`);
+  }
+  const swFile = path.join(distDir, 'sw.js');
+  if (fs.existsSync(swFile)) {
+    new vm.Script(fs.readFileSync(swFile, 'utf8'), { filename: 'cloud/mobile/dist/sw.js' });
+  }
+});

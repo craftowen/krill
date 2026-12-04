@@ -24,7 +24,7 @@ ACTIVE_LOCK = threading.Lock()
 STOPPING = threading.Event()
 # Explicit inventory of every *.cjs/*.py program in crates/krilld/tests: a standalone Node check (MOBILE),
 # a real-Chromium release gate (packaging/release_check.py MOBILE_BROWSER_TESTS), or an entry below saying who runs it.
-MOBILE = ("transport", "storage", "terminal", "updates", "quick_commands", "session", "chat", "screens", "diagnostics", "feed")
+MOBILE = ("assets", "transport", "storage", "terminal", "updates", "quick_commands", "session", "chat", "screens", "diagnostics", "feed")
 MOBILE_INTEGRATION = {
     "mobile_pwa.cjs": "compiled holder/daemon; invoked by Rust mobile_pwa integration tests",
     "mobile_install.cjs": "Chrome/real daemon fixture invoked by mobile_pwa.cjs",

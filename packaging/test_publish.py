@@ -3,11 +3,13 @@
 
 import json
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 import zipfile
 
@@ -41,6 +43,7 @@ class PublishGuardTests(unittest.TestCase):
         git(root, "init", "-q", "-b", "main", str(self.work))
         (self.work / "packaging").mkdir()
         shutil.copy2(HERE / "publish-github.sh", self.work / "packaging/publish-github.sh")
+        shutil.copy2(HERE / "verify_mobile_js.py", self.work / "packaging/verify_mobile_js.py")
         # 실제 CI API·볼륨 대신 경계만 스텁한다. 판정기 자체는 test_ci_evidence/test_release_check에서 검증한다.
         (self.work / "packaging/ci_evidence.py").write_text(
             "import os,sys\ndef gh_json(*args,**kwargs): return {}\n"
@@ -68,12 +71,39 @@ class PublishGuardTests(unittest.TestCase):
         bin_dir.mkdir()
         (bin_dir / "gh").write_text(FAKE_GH)
         (bin_dir / "gh").chmod(0o755)
-        # 모바일 PWA 고정 출처 확인만 스텁한다(manifest HTTP 상태).
+        # 모바일 PWA 고정 출처 확인(manifest HTTP + 실제 verify_mobile_js.py /launcher.js·/sw.js·/m/<hash>/*.js).
         (bin_dir / "curl").write_text('#!/bin/bash\nprintf %s "${FAKE_MOBILE:-200}"\n')
         (bin_dir / "curl").chmod(0o755)
+        self.mobile_routes = {
+            "/": (200, b'<!doctype html><script type="module" src="/launcher.js"></script>'),
+            "/launcher.js": (200, b'const LATEST_UI = "0123456789abcdef";\nexport const CURRENT = LATEST_UI;\n'),
+            "/sw.js": (200, b"self.addEventListener('fetch',()=>{});"),
+            "/manifest.json": (200, b'{"start_url":"/","scope":"/"}'),
+            "/m/0123456789abcdef/": (200, b'<!doctype html><script src="app.js" defer></script>'),
+            "/m/0123456789abcdef/manifest.json": (200, b'{"start_url":"/","scope":"/"}'),
+            "/m/0123456789abcdef/app.js": (200, b"(() => {})();"),
+        }
+        routes = self.mobile_routes
+
+        class MobileHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                status, body = routes.get(self.path, (404, b"Not found"))
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), MobileHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=5)))
         # 실제 게시 락(/tmp/krill-publish.lock)은 건드리지 않는다.
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", KRILL_PUBLISH_LOCKED="1",
-                        KRILL_MOBILE_CLOUD_DIR=str(root / "cloud-mobile"))
+                        KRILL_MOBILE_CLOUD_DIR=str(root / "cloud-mobile"),
+                        KRILL_MOBILE_ORIGIN=f"http://127.0.0.1:{server.server_address[1]}")
         self.env.pop("KRILL_PUBLISH_FORCE", None)
 
     def commit(self, message):
@@ -111,6 +141,29 @@ class PublishGuardTests(unittest.TestCase):
     def test_undeployed_mobile_pwa_blocks(self):
         self.assert_blocked(self.publish("--preflight", FAKE_MOBILE="404"),
                             "mobile PWA 0123456789abcdef is not deployed")
+
+    def test_broken_live_launcher_js_blocks_publish(self):
+        # Exact v0.4.15 krill-mobile.pages.dev/launcher.js duplicate-identifier regression.
+        self.mobile_routes["/launcher.js"] = (
+            200,
+            b'const LATEST_UI = "0123456789abcdef";\n'
+            b"import { LATEST_UI } from './ui-release-manifest.js';\n"
+            b'export const CURRENT = "0123456789abcdef";\n',
+        )
+        result = self.publish("--preflight")
+        self.assert_blocked(result, "failed live JS verification")
+        self.assertIn("Identifier 'LATEST_UI' has already been declared", result.stderr)
+
+    def test_broken_live_sw_or_versioned_js_blocks_publish(self):
+        self.mobile_routes["/sw.js"] = (200, b"function broken( {")
+        result = self.publish("--preflight")
+        self.assert_blocked(result, "failed live JS verification")
+        self.assertIn("SyntaxError", result.stderr)
+        self.mobile_routes["/sw.js"] = (200, b"self.addEventListener('fetch',()=>{});")
+        self.mobile_routes["/m/0123456789abcdef/app.js"] = (200, b"import { x } from './esm.js';")
+        result = self.publish("--preflight")
+        self.assert_blocked(result, "failed live JS verification")
+        self.assertIn("SyntaxError", result.stderr)
 
     def test_existing_release_blocks(self):
         self.assert_blocked(self.publish("--preflight", FAKE_RELEASE="1"),
