@@ -559,3 +559,115 @@ fn update_cli_reports_failure_when_relaunched_update_rolls_back() {
         Stage::RolledBack { .. }
     ));
 }
+
+#[test]
+fn wedged_krilld_recovers_via_daemon_connect_during_self_update_ready_window() {
+    let bin = Path::new(APP).parent().unwrap();
+    let paths_holder = bin.join("krill-holder");
+    let paths_krilld = bin.join("krilld");
+    let paths_cli = bin.join("krill");
+    for b in [&paths_holder, &paths_krilld, &paths_cli] {
+        assert!(b.is_file(), "helper missing: {}", b.display());
+    }
+
+    let dir = std::env::temp_dir().join(format!("krill-upd-wedged-e2e-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(dir.join("run")).unwrap();
+    fs::set_permissions(dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let paths = Paths {
+        socket: dir.join("run/krilld.sock"),
+        holder: paths_holder,
+        krilld: paths_krilld,
+    };
+    let holder = Command::new(&paths.holder)
+        .arg(&paths.krilld)
+        .arg(&paths.socket)
+        .env("KRILL_STATE_DIR", &dir)
+        .env("KRILL_DAEMON_SKIP_AUTOSTART", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let holder_pid = holder.id();
+    let mut guard = DaemonGuard {
+        holder,
+        krilld: None,
+        session: None,
+        dir: dir.clone(),
+    };
+
+    wait_for("daemon socket", || {
+        fs::symlink_metadata(&paths.socket)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false)
+    });
+    let first_hello = connect(&paths).server;
+    let first_krilld = u32::try_from(first_hello.instance_id).unwrap();
+    guard.krilld = Some(first_krilld);
+
+    let Reply::Created { session, pid } = request(
+        &paths,
+        &Request::Create(Create {
+            account: None,
+            program: Program::Custom {
+                program: b"/bin/sh".to_vec(),
+                args: vec![
+                    b"-c".to_vec(),
+                    b"echo WEDGED_SESSION_ALIVE; sleep 60".to_vec(),
+                ],
+            },
+            cwd: dir.as_os_str().as_encoded_bytes().to_vec(),
+            cols: 80,
+            rows: 24,
+        }),
+    ) else {
+        panic!("expected Created reply");
+    };
+    guard.session = Some(pid);
+
+    // Freeze `krilld` with SIGSTOP to simulate a wedged daemon holding `<socket>.lock`
+    // while `krill-holder` remains healthy and owns the live PTY master fd.
+    let stopped = Command::new("/bin/kill")
+        .args(["-STOP", &first_krilld.to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success(), "failed to SIGSTOP krilld");
+
+    // Exercise PR #338's bounded self-update ready-window recovery (`KRILL_UPDATE_READY_FILE`)
+    // through the real `krill` CLI (`krill_proto::daemon::connect`).
+    let started = Instant::now();
+    let ls = Command::new(&paths_cli)
+        .arg("ls")
+        .env("KRILL_STATE_DIR", &dir)
+        .env("KRILL_DAEMON_SKIP_AUTOSTART", "1")
+        .env(READY_ENV, dir.join("update.ready"))
+        .output()
+        .unwrap();
+    assert!(
+        ls.status.success(),
+        "krill ls failed to auto-recover wedged krilld: {}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "wedged daemon recovery exceeded self-update ready budget: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        guard.holder.try_wait().unwrap().is_none(),
+        "wedged daemon recovery must never kill krill-holder (pid {holder_pid})"
+    );
+    let after_hello = connect(&paths).server;
+    assert_ne!(
+        after_hello.instance_id, first_hello.instance_id,
+        "wedged krilld must be replaced by a fresh daemon instance"
+    );
+    guard.krilld = Some(u32::try_from(after_hello.instance_id).unwrap());
+    assert_eq!(
+        session_info(&paths, session).pid,
+        pid,
+        "live PTY session must survive wedged krilld auto-recovery"
+    );
+}

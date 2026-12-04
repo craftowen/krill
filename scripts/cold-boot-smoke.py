@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Fast real-binary P0 cold-boot smoke gate for post-reboot daemon recovery.
+"""Fast real-binary P0 cold-boot and wedged-daemon recovery smoke gate.
 
-Reproduces the v0.4.15 post-reboot deadlock conditions in an isolated temp HOME/state dir:
+Reproduces the v0.4.15–v0.4.17 critical incidents in an isolated temp HOME/state dir:
 - `resume_work_on_restart = true` in `settings.toml`
 - An active resumable terminal worker dispatch in `orchestration.json` + launch metadata
 - Stale `krilld.sock`, `krilld.sock.hnd`, `krilld.sock.lock`, and `krilld.sock.holder.lock`
 
-Verifies that real `krill-holder` + `krilld` publish the socket promptly, `krill ls` and
-`krill new` respond without deadlocking, and background worker recovery rebinds the lost
-worker session cleanly.
+Verifies:
+1. Real `krill-holder` + `krilld` publish the socket promptly and `krill ls`/`krill new` succeed.
+2. Background worker boot recovery rebinds the lost worker session cleanly.
+3. A wedged `krilld` (frozen with `SIGSTOP` while holding `<socket>.lock` and a live PTY session)
+   is automatically recovered via `krill_proto::daemon::connect` under `KRILL_UPDATE_READY_FILE`
+   without killing `krill-holder` or losing the live session (PR #338 contract).
 """
 
 import argparse
@@ -153,6 +156,17 @@ def run_cli(krill_bin, args, env, timeout=5.0):
         raise SmokeError(f"krill {' '.join(args)} timed out after {timeout:.1f}s") from error
 
 
+def read_lock_pid(sock_path):
+    lock_path = Path(str(sock_path) + ".lock")
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise SmokeError(f"cannot read socket lock pid from {lock_path}: {error}") from error
+    if not raw.isdigit():
+        raise SmokeError(f"socket lock {lock_path} does not contain a numeric krilld pid: {raw!r}")
+    return int(raw)
+
+
 def wait_for_rebound_dispatch(state_dir, timeout=5.0):
     orch_path = Path(state_dir) / "orchestration.json"
     deadline = time.monotonic() + timeout
@@ -268,14 +282,44 @@ def run_smoke(bin_dir, publish_budget_s=5.0):
         resumed_sid = wait_for_rebound_dispatch(state_dir, timeout=publish_budget_s)
         created_sessions.append(resumed_sid)
 
+        # 5. PR #338 wedged-daemon auto-recovery during self-update ready window:
+        #    Freeze ONLY `krilld` with SIGSTOP while it holds `<socket>.lock` and owns live
+        #    sessions, then invoke `krill ls` with `KRILL_UPDATE_READY_FILE` set. `krill-proto`
+        #    must clear only the wedged `krilld` so `krill-holder` stays alive, respawns a fresh
+        #    `krilld`, and preserves `fresh_sid`.
+        wedged_krilld_pid = read_lock_pid(sock_path)
+        if wedged_krilld_pid == holder_proc.pid:
+            raise SmokeError(f"socket lock pid unexpectedly equals holder pid ({holder_proc.pid})")
+        os.kill(wedged_krilld_pid, signal.SIGSTOP)
+        recovery_env = dict(env, KRILL_UPDATE_READY_FILE=str(root / "update.ready"))
+        recover_started = time.monotonic()
+        ls_recovered = run_cli(bins["krill"], ["ls"], recovery_env, timeout=25.0)
+        recovery_ms = (time.monotonic() - recover_started) * 1000.0
+        if ls_recovered.returncode != 0 or str(fresh_sid) not in ls_recovered.stdout:
+            raise SmokeError(
+                f"wedged krilld auto-recovery failed (rc={ls_recovered.returncode}): "
+                f"out={ls_recovered.stdout!r} err={ls_recovered.stderr!r}"
+            )
+        if holder_proc.poll() is not None:
+            raise SmokeError(
+                f"wedged krilld recovery must not kill krill-holder (exited {holder_proc.returncode})"
+            )
+        recovered_krilld_pid = read_lock_pid(sock_path)
+        if recovered_krilld_pid == wedged_krilld_pid:
+            raise SmokeError(
+                f"wedged krilld pid {wedged_krilld_pid} was not replaced after auto-recovery"
+            )
+
         # Cleanly close sessions before terminating holder/krilld process group.
         for sid in created_sessions:
             run_cli(bins["krill"], ["close", str(sid)], env, timeout=5.0)
 
         return {
             "publish_ms": round(publish_ms, 1),
+            "recovery_ms": round(recovery_ms, 1),
             "fresh_session": fresh_sid,
             "resumed_session": resumed_sid,
+            "krilld_pids": [wedged_krilld_pid, recovered_krilld_pid],
         }
     finally:
         cleanup_process_group(holder_proc)
@@ -301,6 +345,7 @@ def main(argv=None):
         result = run_smoke(args.bin_dir, publish_budget_s=args.budget_seconds)
         print(
             f"cold-boot-smoke OK: publish={result['publish_ms']}ms "
+            f"wedged_recovery={result['recovery_ms']}ms "
             f"fresh_session={result['fresh_session']} resumed_session={result['resumed_session']}"
         )
         return 0

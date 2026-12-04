@@ -68,6 +68,18 @@ class ColdBootSmokeTests(unittest.TestCase):
             else:
                 os.environ["CLAUDE_CONFIG_DIR"] = old_val
 
+    def test_read_lock_pid_parses_numeric_pid_and_rejects_empty_or_non_numeric(self):
+        with tempfile.TemporaryDirectory(prefix="kr-cbs-pid-") as tmp:
+            sock = Path(tmp) / "krilld.sock"
+            lock = Path(str(sock) + ".lock")
+            with self.assertRaisesRegex(cbs.SmokeError, "cannot read"):
+                cbs.read_lock_pid(sock)
+            lock.write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(cbs.SmokeError, "numeric"):
+                cbs.read_lock_pid(sock)
+            lock.write_text("42424\n", encoding="utf-8")
+            self.assertEqual(cbs.read_lock_pid(sock), 42424)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1385,10 +1385,23 @@ fn is_owned_krilld_process(pid: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn wait_socket_lock_released(socket: &Path, timeout: Duration) -> bool {
+fn wait_wedged_targets_cleared(
+    socket: &Path,
+    targets: &[rustix::process::Pid],
+    timeout: Duration,
+) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::test_kill_process;
+    let poll = Duration::from_millis(10);
     let deadline = Instant::now().checked_add(timeout);
     loop {
-        if !socket_lock_held(socket) {
+        // 락이 풀렸거나, 살아 있는 krill-holder가 죽은 krilld를 즉시 거두고 새 krilld로
+        // 교체해 락을 다시 잡았으면(모든 대상 PID가 ESRCH) 멈춘 대상 회수가 끝난 것이다.
+        if !socket_lock_held(socket)
+            || targets
+                .iter()
+                .all(|&pid| matches!(test_kill_process(pid), Err(Errno::SRCH)))
+        {
             return true;
         }
         let Some(remaining) = deadline.map(|d| d.saturating_duration_since(Instant::now())) else {
@@ -1397,7 +1410,7 @@ fn wait_socket_lock_released(socket: &Path, timeout: Duration) -> bool {
         if remaining.is_zero() {
             return false;
         }
-        thread::sleep(POLL.min(remaining));
+        thread::sleep(poll.min(remaining));
     }
 }
 
@@ -1445,13 +1458,13 @@ fn recover_wedged_lock_with(
     for &pid in &targets {
         kill_process(pid, Signal::TERM).ok();
     }
-    if wait_socket_lock_released(socket, term_grace) {
+    if wait_wedged_targets_cleared(socket, &targets, term_grace) {
         return true;
     }
     for &pid in &targets {
         kill_process(pid, Signal::KILL).ok();
     }
-    wait_socket_lock_released(socket, kill_wait)
+    wait_wedged_targets_cleared(socket, &targets, kill_wait)
 }
 
 #[cfg(unix)]
