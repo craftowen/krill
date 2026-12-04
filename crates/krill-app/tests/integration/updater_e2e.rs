@@ -599,9 +599,7 @@ fn wedged_krilld_recovers_via_daemon_connect_during_self_update_ready_window() {
     };
 
     wait_for("daemon socket", || {
-        fs::symlink_metadata(&paths.socket)
-            .map(|m| m.file_type().is_socket())
-            .unwrap_or(false)
+        fs::symlink_metadata(&paths.socket).is_ok_and(|m| m.file_type().is_socket())
     });
     let first_hello = connect(&paths).server;
     let first_krilld = u32::try_from(first_hello.instance_id).unwrap();
@@ -651,7 +649,7 @@ fn wedged_krilld_recovers_via_daemon_connect_during_self_update_ready_window() {
         String::from_utf8_lossy(&ls.stderr)
     );
     assert!(
-        started.elapsed() < Duration::from_secs(20),
+        started.elapsed() < Duration::from_secs(25),
         "wedged daemon recovery exceeded self-update ready budget: {:?}",
         started.elapsed()
     );

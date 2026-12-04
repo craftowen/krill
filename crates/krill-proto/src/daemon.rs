@@ -1534,14 +1534,13 @@ fn confirm_or_recover_wedged_absent(
     }
     match probe_watch(socket, hello, probe_timeout) {
         Ok(Some(c)) => Some(c),
-        Ok(None) => None,
         Err(e) if is_absent(&e) || e.kind() == io::ErrorKind::TimedOut => {
             if socket_lock_held(socket) && !holder_owns_socket(socket) {
                 recover_wedged_daemon(socket);
             }
             None
         }
-        Err(_) => None,
+        Ok(None) | Err(_) => None,
     }
 }
 
