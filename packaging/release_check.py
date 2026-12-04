@@ -20,8 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 VOLUME = Path("/Volumes/krill-build")
 TARGETS = VOLUME / "targets"
 BINARIES = ("krill-app", "krill", "krill-holder", "krilld", "krill-link")
-SCOPE = ("scripts/check.sh", "windows-clippy", "release-gui-kill9-replay", "release-gui-update-krilld-crash",
-         "release-daemon-memory-60mib", "release-holder-survival", "mobile-real-browser")
+SCOPE = ("scripts/check.sh", "windows-clippy", "release-cold-boot-smoke", "release-gui-kill9-replay",
+         "release-gui-update-krilld-crash", "release-daemon-memory-60mib", "release-holder-survival",
+         "mobile-real-browser")
 SCHEMA = 1
 
 
@@ -260,6 +261,10 @@ def validate(head, directory, key_file, target_dir=None):
             raise
         windows_future.result()
     before = {name: sha256(target / "release" / name) for name in BINARIES}
+    # P0 cold-boot smoke on the exact release binaries (post-reboot active worker + stale socket).
+    run([sys.executable, ROOT / "scripts/cold-boot-smoke.py", "--bin-dir", target / "release"], timeout=120)
+    if before != {name: sha256(target / "release" / name) for name in BINARIES}:
+        raise ValueError("release binaries changed while validation was running")
     gates = ([pane, "release_survival::release_app_kill9_survives_and_replays_hash_three_times", "--exact", "--ignored", "--nocapture", "--test-threads=1"],
              [fault, "release_gui_survival_e2e_2_and_3_three_rounds", "--exact", "--ignored", "--nocapture", "--test-threads=1"],
              # AGENTS rule 2 daemon budget (10 terminals, phys_footprint <= 60MiB) on the shipped profile, no GUI needed.

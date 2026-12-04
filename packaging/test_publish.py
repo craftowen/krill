@@ -76,7 +76,12 @@ class PublishGuardTests(unittest.TestCase):
         (bin_dir / "curl").chmod(0o755)
         self.mobile_routes = {
             "/": (200, b'<!doctype html><script type="module" src="/launcher.js"></script>'),
-            "/launcher.js": (200, b'const LATEST_UI = "0123456789abcdef";\nexport const CURRENT = LATEST_UI;\n'),
+            "/launcher.js": (
+                200,
+                b'const LATEST_UI = "0123456789abcdef";\n'
+                b'export const CURRENT = LATEST_UI;\n'
+                b"if (typeof document !== 'undefined') location.replace(`/m/${CURRENT}/`);\n",
+            ),
             "/sw.js": (200, b"self.addEventListener('fetch',()=>{});"),
             "/manifest.json": (200, b'{"start_url":"/","scope":"/"}'),
             "/m/0123456789abcdef/": (200, b'<!doctype html><script src="app.js" defer></script>'),
@@ -103,6 +108,7 @@ class PublishGuardTests(unittest.TestCase):
         # 실제 게시 락(/tmp/krill-publish.lock)은 건드리지 않는다.
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", KRILL_PUBLISH_LOCKED="1",
                         KRILL_MOBILE_CLOUD_DIR=str(root / "cloud-mobile"),
+                        KRILL_MOBILE_VERIFY_BROWSER="off",
                         KRILL_MOBILE_ORIGIN=f"http://127.0.0.1:{server.server_address[1]}")
         self.env.pop("KRILL_PUBLISH_FORCE", None)
 

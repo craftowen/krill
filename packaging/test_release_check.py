@@ -169,6 +169,15 @@ class ValidationTests(unittest.TestCase):
                 with patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}, clear=True):
                     receipt_explicit = rc.validate(HEAD, root / "stage2b", key, target_dir=target)
                 self.assertEqual(rc.verify(receipt_explicit, HEAD, key, allowed_root=root), root / "stage2b/bin")
+                # P0 cold-boot smoke runs directly against the frozen release binaries.
+                self.assertIn("release-cold-boot-smoke", rc.SCOPE)
+                self.assertTrue(any(
+                    len(call) >= 4
+                    and call[1].endswith("scripts/cold-boot-smoke.py")
+                    and call[2] == "--bin-dir"
+                    and call[3] == str(target / "release")
+                    for call in calls
+                ))
                 # B-08: GUI update (vN->vN+1) and krilld kill -9 survival run on the release binaries.
                 self.assertTrue(any(call[0].endswith("fault_ci") and "release_gui_survival_e2e_2_and_3_three_rounds" in call
                                     and "--ignored" in call for call in calls))

@@ -26,6 +26,10 @@ const compatibleUiHash = (hash, latest = LATEST_UI, known = KNOWN_HOST_UI) =>
 export const STORE = 'krill-mobile-v2';
 export const CURRENT = '{HASH}';
 export function savedTarget(c) {{ return `/m/${{compatibleUiHash(c?.hash) || CURRENT}}/`; }}
+if (typeof document !== 'undefined') {{
+  const target = savedTarget(null);
+  if (target) location.replace(target);
+}}
 """
 
 # Exact regression from v0.4.15 krill-mobile.pages.dev outage: build.mjs inlined
@@ -155,6 +159,31 @@ class VerifyMobileJsTests(unittest.TestCase):
             with self.assertRaises(vmj.VerificationError) as ctx:
                 vmj.verify_dist(dist)
             self.assertIn("CURRENT", str(ctx.exception))
+
+    def test_dist_rejects_launcher_runtime_error_console_error_and_missing_redirect(self):
+        cases = [
+            (
+                f"export const CURRENT = '{HASH}';\n"
+                "if (typeof document !== 'undefined') { nonexistentFn(); }\n",
+                "nonexistentFn",
+            ),
+            (
+                f"export const CURRENT = '{HASH}';\n"
+                f"if (typeof document !== 'undefined') {{ console.error('boom'); location.replace('/m/{HASH}/'); }}\n",
+                "console.error",
+            ),
+            (
+                f"export const CURRENT = '{HASH}';\n"
+                "if (typeof document !== 'undefined') { /* forgot location.replace */ }\n",
+                "did not redirect",
+            ),
+        ]
+        for bad_launcher, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory(prefix="krill-mobile-rt-") as tmp:
+                dist = build_temp_dist(tmp, launcher=bad_launcher)
+                with self.assertRaises(vmj.VerificationError) as ctx:
+                    vmj.verify_dist(dist, expected_hash=HASH)
+                self.assertIn(expected, str(ctx.exception))
 
     def test_origin_validates_live_http_and_blocks_broken_launcher(self):
         routes = {

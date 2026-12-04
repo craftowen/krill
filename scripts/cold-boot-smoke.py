@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Fast real-binary P0 cold-boot smoke gate for post-reboot daemon recovery.
+
+Reproduces the v0.4.15 post-reboot deadlock conditions in an isolated temp HOME/state dir:
+- `resume_work_on_restart = true` in `settings.toml`
+- An active resumable terminal worker dispatch in `orchestration.json` + launch metadata
+- Stale `krilld.sock`, `krilld.sock.hnd`, `krilld.sock.lock`, and `krilld.sock.holder.lock`
+
+Verifies that real `krill-holder` + `krilld` publish the socket promptly, `krill ls` and
+`krill new` respond without deadlocking, and background worker recovery rebinds the lost
+worker session cleanly.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+LOST_SESSION_ID = 9001
+DISPATCH_ID = "disp-cold-boot-smoke"
+
+
+class SmokeError(RuntimeError):
+    """Raised when the cold-boot smoke gate fails."""
+
+
+def required_binaries(bin_dir):
+    bin_dir = Path(bin_dir).resolve()
+    paths = {name: bin_dir / name for name in ("krill-holder", "krilld", "krill")}
+    missing = [str(p) for p in paths.values() if not p.is_file()]
+    if missing:
+        raise SmokeError(f"missing required binary(ies): {', '.join(missing)}")
+    return paths
+
+
+def prepare_cold_boot_state(state_dir):
+    """Populate isolated state_dir with v0.4.15-style post-reboot active worker & stale socket."""
+    state_dir = Path(state_dir)
+    run_dir = state_dir / "run"
+    run_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(run_dir, 0o700)
+    (state_dir / "sessions" / f"{LOST_SESSION_ID}.noindex").mkdir(parents=True, exist_ok=True)
+    (state_dir / "agent-launches").mkdir(parents=True, exist_ok=True)
+
+    (state_dir / "history.toml").write_text(
+        "recording = true\nencryption = false\n",
+        encoding="utf-8",
+    )
+    (state_dir / "settings.toml").write_text(
+        "resume_work_on_restart = true\n",
+        encoding="utf-8",
+    )
+    (state_dir / "agents.toml").write_text(
+        'permission = "yolo"\n'
+        "[agent.claude]\n"
+        'name = "Claude Smoke Fixture"\n'
+        'launch = ["/bin/sh", "-c", "sleep 30", "claude"]\n',
+        encoding="utf-8",
+    )
+    (state_dir / "agent-launches" / f"{LOST_SESSION_ID}.json").write_text(
+        json.dumps(
+            {
+                "profile": "claude",
+                "permission": "yolo",
+                "session_id": "conv-cold-boot-smoke-9001",
+                "cwd": list(os.fsencode(str(state_dir))),
+                "hibernation_blocked": False,
+                "launched_at": 1_700_000_000,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (state_dir / "orchestration.json").write_text(
+        json.dumps(
+            {
+                "runs": [],
+                "tasks": [],
+                "dispatches": [
+                    {
+                        "id": DISPATCH_ID,
+                        "run_id": "run-cold-boot-smoke",
+                        "task_id": None,
+                        "worker_name": "smoke-worker",
+                        "agent": "claude",
+                        "session_id": LOST_SESSION_ID,
+                        "depth": 0,
+                        "cwd": str(state_dir),
+                        "prompt": "cold boot smoke",
+                        "status": "active",
+                        "summary": None,
+                        "archived_output": None,
+                        "started_at_ms": 1_000,
+                        "ended_at_ms": None,
+                        "release_state": "active",
+                        "session_origin": "created",
+                        "model": None,
+                        "effort": None,
+                        "retry_of": None,
+                        "request_id": None,
+                    }
+                ],
+                "messages": [],
+                "questions": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sock_path = run_dir / "krilld.sock"
+    for stale_sock in (sock_path, run_dir / "krilld.sock.hnd"):
+        if stale_sock.exists():
+            stale_sock.unlink()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.bind(str(stale_sock))
+        finally:
+            s.close()
+    (run_dir / "krilld.sock.lock").write_bytes(b"")
+    (run_dir / "krilld.sock.holder.lock").write_bytes(b"")
+    return sock_path
+
+
+def isolated_env(home_dir, state_dir):
+    env = {}
+    for keep in ("PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "TMPDIR"):
+        if keep in os.environ:
+            env[keep] = os.environ[keep]
+    env["HOME"] = str(home_dir)
+    env["KRILL_STATE_DIR"] = str(state_dir)
+    env["KRILL_DAEMON_SKIP_AUTOSTART"] = "1"
+    env["KRILL_TELEMETRY_DISABLED"] = "1"
+    env["KRILL_ERROR_REPORTING_DISABLED"] = "1"
+    return env
+
+
+def run_cli(krill_bin, args, env, timeout=5.0):
+    try:
+        return subprocess.run(
+            [str(krill_bin), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise SmokeError(f"krill {' '.join(args)} timed out after {timeout:.1f}s") from error
+
+
+def wait_for_rebound_dispatch(state_dir, timeout=5.0):
+    orch_path = Path(state_dir) / "orchestration.json"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            data = json.loads(orch_path.read_text(encoding="utf-8"))
+            for dispatch in data.get("dispatches", []):
+                if dispatch.get("id") == DISPATCH_ID:
+                    sid = dispatch.get("session_id")
+                    if isinstance(sid, int) and sid != LOST_SESSION_ID:
+                        return sid
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.05)
+    raise SmokeError(f"orchestration dispatch {DISPATCH_ID} did not rebind within {timeout:.1f}s")
+
+
+def cleanup_process_group(proc):
+    if proc is None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_smoke(bin_dir, publish_budget_s=5.0):
+    if os.name != "posix":
+        raise SmokeError("cold-boot-smoke.py requires a POSIX environment")
+
+    bins = required_binaries(bin_dir)
+    # Keep path short (< 100 bytes for UDS sun_path limit on macOS).
+    root = Path(tempfile.mkdtemp(prefix="kr-cb-", dir="/tmp"))
+    holder_proc = None
+    created_sessions = []
+    try:
+        home_dir = root / "home"
+        state_dir = root / "st"
+        home_dir.mkdir(mode=0o700)
+        state_dir.mkdir(mode=0o700)
+        sock_path = prepare_cold_boot_state(state_dir)
+        env = isolated_env(home_dir, state_dir)
+
+        started = time.monotonic()
+        holder_proc = subprocess.Popen(
+            [str(bins["krill-holder"]), str(bins["krilld"]), str(sock_path)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+        # 1. `krill ls` must succeed promptly without hitting a startup deadlock.
+        deadline = started + publish_budget_s
+        last_err = ""
+        ls_ok = False
+        while time.monotonic() < deadline:
+            if holder_proc.poll() is not None:
+                raise SmokeError(f"krill-holder exited early with code {holder_proc.returncode}")
+            remaining = max(0.5, deadline - time.monotonic())
+            res = run_cli(bins["krill"], ["ls"], env, timeout=min(2.0, remaining))
+            if res.returncode == 0:
+                ls_ok = True
+                break
+            last_err = (res.stderr or res.stdout).strip()
+            time.sleep(0.05)
+        publish_ms = (time.monotonic() - started) * 1000.0
+        if not ls_ok:
+            raise SmokeError(
+                f"krill ls did not succeed within {publish_budget_s:.1f}s "
+                f"(last error: {last_err or 'none'})"
+            )
+
+        # 2. `krill new` must create a fresh session promptly.
+        new_res = run_cli(
+            bins["krill"],
+            ["new", "--cwd", str(root), "--", "/bin/sh", "-c", "echo COLD_BOOT_OK; sleep 30"],
+            env,
+            timeout=publish_budget_s,
+        )
+        if new_res.returncode != 0:
+            raise SmokeError(
+                f"krill new failed (rc={new_res.returncode}): {(new_res.stderr or new_res.stdout).strip()}"
+            )
+        raw_sid = new_res.stdout.strip().splitlines()[-1].strip() if new_res.stdout.strip() else ""
+        if not raw_sid.isdigit():
+            raise SmokeError(f"krill new did not output a numeric session id: {new_res.stdout!r}")
+        fresh_sid = int(raw_sid)
+        created_sessions.append(fresh_sid)
+
+        # 3. `krill ls` must report the freshly created session.
+        ls_after = run_cli(bins["krill"], ["ls"], env, timeout=publish_budget_s)
+        if ls_after.returncode != 0 or str(fresh_sid) not in ls_after.stdout:
+            raise SmokeError(
+                f"krill ls after create failed or omitted session {fresh_sid}: "
+                f"rc={ls_after.returncode} out={ls_after.stdout!r} err={ls_after.stderr!r}"
+            )
+
+        # 4. Background worker boot recovery must resume the lost active worker.
+        resumed_sid = wait_for_rebound_dispatch(state_dir, timeout=publish_budget_s)
+        created_sessions.append(resumed_sid)
+
+        # Cleanly close sessions before terminating holder/krilld process group.
+        for sid in created_sessions:
+            run_cli(bins["krill"], ["close", str(sid)], env, timeout=5.0)
+
+        return {
+            "publish_ms": round(publish_ms, 1),
+            "fresh_session": fresh_sid,
+            "resumed_session": resumed_sid,
+        }
+    finally:
+        cleanup_process_group(holder_proc)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--bin-dir",
+        type=Path,
+        required=True,
+        help="Directory containing compiled krill-holder, krilld, and krill binaries",
+    )
+    parser.add_argument(
+        "--budget-seconds",
+        type=float,
+        default=5.0,
+        help="Maximum seconds allowed for socket publish and CLI responsiveness (default: 5.0)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        result = run_smoke(args.bin_dir, publish_budget_s=args.budget_seconds)
+        print(
+            f"cold-boot-smoke OK: publish={result['publish_ms']}ms "
+            f"fresh_session={result['fresh_session']} resumed_session={result['resumed_session']}"
+        )
+        return 0
+    except SmokeError as error:
+        print(f"cold-boot-smoke FAILED: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -81,6 +81,13 @@ slot(){ local n=${KRILL_TEST_SLOTS:-$(( cores / 4 > 0 ? cores / 4 : 1 ))} k rc; 
 # 아래 필터는 .config/nextest.toml
 # latency override와 같은 집합이어야 한다(어긋나면 저지연 테스트가 고속 페이즈에서 부하를 맞아 flake 가능).
 step "test build";   run cargo nextest run "${cargo_target_args[@]}" --workspace --locked --no-tests=pass --no-run
+smoke_bin_dir=$(python3 -c 'import json, os, subprocess, sys
+cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked", "--offline"]
+out = json.loads(subprocess.check_output(cmd, text=True))
+base = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else out["target_directory"]
+print(os.path.join(base, "debug"))
+' "$target_dir")
+step "cold-boot smoke"; run python3 scripts/cold-boot-smoke.py --bin-dir "$smoke_bin_dir"
 step "test fast";    slot cargo nextest run "${cargo_target_args[@]}" --workspace --locked --no-tests=pass --no-fail-fast -E 'not (binary(survive) | (package(krill) & binary(integration) & test(/^(reconnect|wait)::/)) | (package(krilld) & binary(integration) & test(/^(attach|holder)::/)) | test(survive) | test(/_ms$/) | test(within_budget) | test(krilld_kill) | test(exec_handoff))'
 step "test latency"; slot cargo nextest run "${cargo_target_args[@]}" --workspace --locked --no-tests=pass --no-fail-fast -E 'binary(survive) | (package(krill) & binary(integration) & test(/^(reconnect|wait)::/)) | (package(krilld) & binary(integration) & test(/^(attach|holder)::/)) | test(survive) | test(/_ms$/) | test(within_budget) | test(krilld_kill) | test(exec_handoff)'
 # --memory: MK-066 메모리 게이트까지(nightly·선택). 병렬 부하에서 흔들려 기본 경로에는 넣지 않는다.
