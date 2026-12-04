@@ -45,7 +45,8 @@ python3 "$HOME/Library/Application Support/dev.krill.nightly/nightly.py" run
 ## 수동 게시
 
 ```sh
-bash packaging/publish-github.sh --preflight      # 가드만 확인(빌드·업로드 없음, 실패 시 1)
+python3 packaging/release_check.py preflight        # 10초 선점검: 서명키·/Volumes/krill-build·gh 인증·Cloudflare Pages(krill-mobile) 일괄 확인 + 해결 명령 출력
+bash packaging/publish-github.sh --preflight        # 위 선점검 + origin/main·CI 증거·태그·공개 표면 게시 가드 확인(빌드·업로드 없음, 실패 시 1)
 bash packaging/publish-github.sh --bump patch     # 가드 통과 후 버전·Cargo.lock·THIRD_PARTY_NOTICES.md를 한 커밋으로 만들고 멈춤
 #   → 메인테이너 또는 사용자 지시를 받은 에이전트가 그 커밋을 main에 올리고 CI 통과를 기다린다
 bash packaging/publish-github.sh --dry-run        # 조립만(가드 실패는 경고). --bin-dir은 여기서만 허용
@@ -99,7 +100,9 @@ Claude Code에서는 원격 명령의 첫 줄에 `# KRILL_ALLOW_REMOTE: <사용�
    ```
 2. **`macmini` 로컬 `cloud/mobile/build.mjs`·`sw.js` 안전 점검 및 백업**:
    ```sh
-   # 읽기 전용 점검: 인라인 처리가 import 줄을 제거하는지, sw.js 캐시 버전/SHELL이 최신인지 확인
+   # 자동 정적·캐시 정책 점검(중복 import 인라이닝·SW 캐시 무효화 누락 즉시 차단)
+   python3 /path/to/krill/packaging/verify_mobile_js.py cloud /path/to/cloud/mobile
+   # 추가 읽기 전용 확인
    cd /path/to/cloud/mobile
    git status --short
    rg -n "ui-release-manifest|LATEST_UI|KNOWN_HOST_UI|CURRENT" build.mjs src/launcher.js

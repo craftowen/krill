@@ -105,6 +105,80 @@ def check_js_syntax(source, label, module=False, node="node"):
         raise VerificationError(f"{label}: classic JS syntax check failed:\n{detail}")
 
 
+def verify_sw_cache_invalidation(sw_source, label):
+    """Verify root Pages sw.js invalidates stale caches and never traps /launcher.js in cacheFirst."""
+    if isinstance(sw_source, bytes):
+        sw_source = sw_source.decode("utf-8")
+    missing = []
+    if "skipWaiting" not in sw_source:
+        missing.append("self.skipWaiting()")
+    if "caches.delete" not in sw_source:
+        missing.append("caches.delete(...) on activate")
+    if "clients.claim" not in sw_source:
+        missing.append("self.clients.claim()")
+    if missing:
+        raise VerificationError(
+            f"{label}: service worker cache invalidation missing required guard(s): {', '.join(missing)}"
+        )
+    if re.search(r"launcher[^;\n]{0,120}cacheFirst\s*\(", sw_source):
+        raise VerificationError(
+            f"{label}: /launcher.* must use network-first or stale-while-revalidate (no-store), not cacheFirst"
+        )
+    if re.search(r"fetch\s*\([^)]*\)", sw_source) and "no-store" not in sw_source and "no-cache" not in sw_source:
+        raise VerificationError(
+            f"{label}: service worker revalidation must bypass HTTP cache (cache: 'no-store' or 'no-cache')"
+        )
+
+
+def verify_cloud_dir(cloud_dir, node="node"):
+    """Inspect external cloud/mobile source (e.g. on macmini) before running build.mjs/deploy.sh.
+
+    Prevents recurrence of the v0.4.15 outage where build.mjs inlined ui-release-manifest.js
+    constants into launcher.js without stripping the matching `import` statement.
+    """
+    cloud = Path(cloud_dir)
+    if not cloud.is_dir():
+        raise VerificationError(f"cloud/mobile directory not found: {cloud}")
+    build_mjs = cloud / "build.mjs"
+    if not build_mjs.is_file():
+        raise VerificationError(f"missing {build_mjs}")
+    build_text = build_mjs.read_text(encoding="utf-8")
+    check_js_syntax(build_text, str(build_mjs), module=True, node=node)
+
+    # Check if build.mjs inlines ui-release* into launcher.js without stripping import declarations.
+    inlines_manifest = (
+        "ui-release-manifest" in build_text
+        and ("LATEST_UI" in build_text or "KNOWN_HOST_UI" in build_text or "ui-release.js" in build_text)
+    )
+    if inlines_manifest:
+        strips_import = bool(
+            re.search(r"import\s*\\?\{[^}]*LATEST_UI|ui-release-manifest\.js['\"\\)].*replace|replace\([^)]*import", build_text, re.DOTALL)
+            or re.search(r"replace\([^)]*ui-release(?:-manifest)?\.js", build_text)
+        )
+        launcher_candidates = [cloud / "launcher.js", cloud / "src/launcher.js", cloud / "public/launcher.js"]
+        launcher_src = next((p for p in launcher_candidates if p.is_file()), None)
+        launcher_has_import = bool(
+            launcher_src
+            and re.search(r"import\s+\{[^}]*\bLATEST_UI\b[^}]*\}\s+from\s+['\"][^'\"]*ui-release", launcher_src.read_text(encoding="utf-8"))
+        )
+        if launcher_has_import and not strips_import:
+            raise VerificationError(
+                f"{build_mjs}: inlines ui-release-manifest constants while {launcher_src.name} still imports them; "
+                "strip `import ... from './ui-release-manifest.js'` (and `./ui-release.js`) during inlining "
+                "before running `node build.mjs`"
+            )
+
+    sw_candidates = [cloud / "sw.js", cloud / "src/sw.js", cloud / "public/sw.js"]
+    sw_src = next((p for p in sw_candidates if p.is_file()), None)
+    if sw_src is None:
+        raise VerificationError(f"{cloud}: missing sw.js (checked sw.js, src/sw.js, public/sw.js)")
+    sw_text = sw_src.read_text(encoding="utf-8")
+    check_js_syntax(sw_text, str(sw_src), module=False, node=node)
+    verify_sw_cache_invalidation(sw_text, str(sw_src))
+
+    return {"build_mjs": str(build_mjs), "sw_js": str(sw_src)}
+
+
 LAUNCHER_RUNTIME_HARNESS = r"""
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -465,7 +539,10 @@ def verify_dist(dist_dir, expected_hash=None, node="node", browser="off"):
     for name in CLASSIC_ROOT_FILES:
         path = dist / name
         if path.is_file():
-            check_js_syntax(path.read_bytes(), f"dist/{name}", module=False, node=node)
+            raw = path.read_bytes()
+            check_js_syntax(raw, f"dist/{name}", module=False, node=node)
+            if name == "sw.js":
+                verify_sw_cache_invalidation(raw, f"dist/{name}")
             checked.append(name)
 
     launcher_text = launcher_path.read_text(encoding="utf-8")
@@ -517,7 +594,7 @@ def verify_dist(dist_dir, expected_hash=None, node="node", browser="off"):
     }
 
 
-def default_fetch(url, timeout=15):
+def default_fetch_with_headers(url, timeout=15):
     request = urllib.request.Request(
         url,
         headers={
@@ -527,12 +604,19 @@ def default_fetch(url, timeout=15):
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.read()
+            headers = {k.lower(): v for k, v in response.headers.items()}
+            return response.status, response.read(), headers
     except urllib.error.HTTPError as error:
         try:
-            return error.code, error.read()
+            headers = {k.lower(): v for k, v in error.headers.items()} if error.headers else {}
+            return error.code, error.read(), headers
         finally:
             error.close()
+
+
+def default_fetch(url, timeout=15):
+    status, body, _ = default_fetch_with_headers(url, timeout=timeout)
+    return status, body
 
 
 def verify_origin(origin, asset_hash, fetch=default_fetch, node="node", browser="off"):
@@ -541,31 +625,43 @@ def verify_origin(origin, asset_hash, fetch=default_fetch, node="node", browser=
         raise VerificationError(f"invalid mobile asset hash: {asset_hash}")
     base = origin.rstrip("/")
 
-    def get_required(path):
+    def fetch_one(path):
+        if fetch is default_fetch:
+            return default_fetch_with_headers(base + path)
         status, body = fetch(base + path)
+        return status, body, {}
+
+    def get_required(path, forbid_immutable=False):
+        status, body, headers = fetch_one(path)
         if status != 200:
             raise VerificationError(f"{base}{path}: expected HTTP 200, got {status}")
+        cache_control = headers.get("cache-control", "").lower()
+        if forbid_immutable and "immutable" in cache_control:
+            raise VerificationError(
+                f"{base}{path}: mutable launcher/SW asset must not set Cache-Control: immutable ({cache_control!r})"
+            )
         return body
 
-    root_html = get_required("/").decode("utf-8")
+    root_html = get_required("/", forbid_immutable=True).decode("utf-8")
     root_scripts = extract_html_scripts(root_html)
     if not any(src.lstrip("/") == "launcher.js" and is_mod for src, is_mod in root_scripts):
         raise VerificationError(f"{base}/: index.html must load /launcher.js as type=\"module\"")
 
     checked = []
     extra_modules = {}
-    launcher_bytes = get_required("/launcher.js")
+    launcher_bytes = get_required("/launcher.js", forbid_immutable=True)
     check_js_syntax(launcher_bytes, f"{base}/launcher.js", module=True, node=node)
     checked.append("/launcher.js")
 
-    sw_bytes = get_required("/sw.js")
+    sw_bytes = get_required("/sw.js", forbid_immutable=True)
     check_js_syntax(sw_bytes, f"{base}/sw.js", module=False, node=node)
+    verify_sw_cache_invalidation(sw_bytes, f"{base}/sw.js")
     checked.append("/sw.js")
 
     json.loads(get_required("/manifest.json").decode("utf-8"))
 
     for optional_esm in ("/ui-release.js", "/ui-release-manifest.js"):
-        status, body = fetch(base + optional_esm)
+        status, body, _ = fetch_one(optional_esm)
         if status == 200:
             check_js_syntax(body, base + optional_esm, module=True, node=node)
             checked.append(optional_esm)
@@ -611,6 +707,9 @@ def main(argv=None):
     repo_p = sub.add_parser("repo", help="Verify crates/krilld/src/mobile/assets in this repository")
     repo_p.add_argument("--root", type=Path, default=ROOT)
 
+    cloud_p = sub.add_parser("cloud", help="Inspect external cloud/mobile build.mjs and sw.js before building")
+    cloud_p.add_argument("cloud_dir", type=Path)
+
     default_browser = os.environ.get("KRILL_MOBILE_VERIFY_BROWSER", "auto")
     if default_browser not in ("auto", "require", "off"):
         default_browser = "auto"
@@ -640,6 +739,9 @@ def main(argv=None):
         if args.mode == "repo":
             result = verify_repo(args.root)
             print(f"mobile-js-verify repo OK: {len(result['checked_js'])} JS assets verified")
+        elif args.mode == "cloud":
+            result = verify_cloud_dir(args.cloud_dir)
+            print(f"mobile-js-verify cloud OK: {result['build_mjs']} + {result['sw_js']} verified")
         elif args.mode == "dist":
             result = verify_dist(args.dist_dir, expected_hash=args.expected_hash, browser=args.browser)
             print(

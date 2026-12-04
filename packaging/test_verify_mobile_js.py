@@ -54,7 +54,15 @@ VALID_PWA_HTML = (
     f'</head><body></body></html>'
 )
 VALID_MANIFEST = json.dumps({"start_url": "/", "scope": "/", "name": "Krill Mobile"})
-VALID_SW = "const SHELL=['/','/app.js','/manifest.json'];self.addEventListener('fetch',()=>{});"
+VALID_SW = (
+    "const CACHE='krill-mobile-v2';"
+    "const SHELL=['/','/app.js','/manifest.json'];"
+    "self.addEventListener('install',()=>self.skipWaiting());"
+    "self.addEventListener('activate',e=>e.waitUntil("
+    "caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k))))"
+    ".then(()=>self.clients.claim())));"
+    "self.addEventListener('fetch',e=>fetch(e.request,{cache:'no-store'}));"
+)
 
 
 def build_temp_dist(root, launcher=VALID_LAUNCHER_INLINED, app_js="(() => {})();"):
@@ -238,6 +246,44 @@ class VerifyMobileJsTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+    def test_sw_cache_invalidation_and_cloud_dir_block_v0415_regressions(self):
+        with self.assertRaisesRegex(vmj.VerificationError, "skipWaiting"):
+            vmj.verify_sw_cache_invalidation("self.addEventListener('fetch',()=>{});", "sw.js")
+        with self.assertRaisesRegex(vmj.VerificationError, "cacheFirst"):
+            vmj.verify_sw_cache_invalidation(
+                "self.skipWaiting();caches.delete('x');self.clients.claim();"
+                "if (url.pathname.startsWith('/launcher.')) event.respondWith(cacheFirst(key));"
+                "fetch(k,{cache:'no-store'});",
+                "sw.js",
+            )
+
+        with tempfile.TemporaryDirectory(prefix="krill-mobile-cloud-") as tmp:
+            cloud = Path(tmp)
+            (cloud / "launcher.js").write_text(
+                "import { LATEST_UI, KNOWN_HOST_UI } from './ui-release-manifest.js';\n"
+                "export const CURRENT = LATEST_UI;\n",
+                encoding="utf-8",
+            )
+            (cloud / "sw.js").write_text(VALID_SW, encoding="utf-8")
+            # Buggy build.mjs that prepends inlined constants without stripping the import.
+            (cloud / "build.mjs").write_text(
+                "const manifest = 'const LATEST_UI = \"0123456789abcdef\"; const KNOWN_HOST_UI = [];';\n"
+                "const out = manifest + launcherSrc; // ui-release-manifest.js\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(vmj.VerificationError, "strip `import"):
+                vmj.verify_cloud_dir(cloud)
+
+            # Fixed build.mjs that strips the ui-release-manifest.js import during inlining.
+            (cloud / "build.mjs").write_text(
+                "const manifest = 'const LATEST_UI = \"0123456789abcdef\"; const KNOWN_HOST_UI = [];';\n"
+                "const cleaned = launcherSrc.replace(/import\\s+\\{[^}]*LATEST_UI[^}]*\\}\\s+from\\s+['\"][^'\"]*ui-release-manifest\\.js['\"];?/, '');\n"
+                "const out = manifest + cleaned;\n",
+                encoding="utf-8",
+            )
+            checked = vmj.verify_cloud_dir(cloud)
+            self.assertTrue(checked["build_mjs"].endswith("build.mjs"))
 
 
 if __name__ == "__main__":

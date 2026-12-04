@@ -82,7 +82,15 @@ class PublishGuardTests(unittest.TestCase):
                 b'export const CURRENT = LATEST_UI;\n'
                 b"if (typeof document !== 'undefined') location.replace(`/m/${CURRENT}/`);\n",
             ),
-            "/sw.js": (200, b"self.addEventListener('fetch',()=>{});"),
+            "/sw.js": (
+                200,
+                b"const CACHE='krill-mobile-v2';"
+                b"self.addEventListener('install',()=>self.skipWaiting());"
+                b"self.addEventListener('activate',e=>e.waitUntil("
+                b"caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k))))"
+                b".then(()=>self.clients.claim())));"
+                b"self.addEventListener('fetch',e=>fetch(e.request,{cache:'no-store'}));",
+            ),
             "/manifest.json": (200, b'{"start_url":"/","scope":"/"}'),
             "/m/0123456789abcdef/": (200, b'<!doctype html><script src="app.js" defer></script>'),
             "/m/0123456789abcdef/manifest.json": (200, b'{"start_url":"/","scope":"/"}'),
@@ -106,7 +114,10 @@ class PublishGuardTests(unittest.TestCase):
         thread.start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=5)))
         # 실제 게시 락(/tmp/krill-publish.lock)은 건드리지 않는다.
+        self.key_file = root / "test-update.ed25519.key"
+        self.key_file.write_text(os.urandom(32).hex(), encoding="utf-8")
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", KRILL_PUBLISH_LOCKED="1",
+                        KRILL_UPDATE_KEY_FILE=str(self.key_file),
                         KRILL_MOBILE_CLOUD_DIR=str(root / "cloud-mobile"),
                         KRILL_MOBILE_VERIFY_BROWSER="off",
                         KRILL_MOBILE_ORIGIN=f"http://127.0.0.1:{server.server_address[1]}")
@@ -131,6 +142,12 @@ class PublishGuardTests(unittest.TestCase):
         result = self.publish("--preflight")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("All publish guards passed", result.stdout)
+
+    def test_missing_signing_key_blocks_preflight_immediately(self):
+        self.assert_blocked(
+            self.publish("--preflight", KRILL_UPDATE_KEY_FILE=str(self.work / "nonexistent.ed25519.key")),
+            "update signing key missing",
+        )
 
     def test_remote_tag_blocks(self):
         git(self.work, "tag", "v0.1.0")
@@ -161,11 +178,12 @@ class PublishGuardTests(unittest.TestCase):
         self.assertIn("Identifier 'LATEST_UI' has already been declared", result.stderr)
 
     def test_broken_live_sw_or_versioned_js_blocks_publish(self):
+        valid_sw = self.mobile_routes["/sw.js"]
         self.mobile_routes["/sw.js"] = (200, b"function broken( {")
         result = self.publish("--preflight")
         self.assert_blocked(result, "failed live JS verification")
         self.assertIn("SyntaxError", result.stderr)
-        self.mobile_routes["/sw.js"] = (200, b"self.addEventListener('fetch',()=>{});")
+        self.mobile_routes["/sw.js"] = valid_sw
         self.mobile_routes["/m/0123456789abcdef/app.js"] = (200, b"import { x } from './esm.js';")
         result = self.publish("--preflight")
         self.assert_blocked(result, "failed live JS verification")
