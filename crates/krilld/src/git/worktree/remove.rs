@@ -43,11 +43,30 @@ pub fn remove(q: &GitQueue, req: &RemoveWorktree) -> Result<RemovedWorktree, Str
     remove_with_state(q, req, krill_proto::daemon::state_dir().as_deref())
 }
 
+/// Options controlling internal policy-driven worktree removal without weakening
+/// archive-hook trust/error checks or uncommitted/untracked dirty-file protection.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RemoveOptions {
+    /// Permit removing a worktree whose only remaining files are git-ignored (no tracked
+    /// modifications, no untracked files), while still requiring archive hooks to be trusted
+    /// and succeed cleanly.
+    pub allow_ignored: bool,
+}
+
 /// 상태 디렉터리의 워크트리 심링크·훅 설정을 함께 반영해 링크된 워크트리를 삭제한다(MK-174).
 pub fn remove_with_state(
     q: &GitQueue,
     req: &RemoveWorktree,
     state_dir: Option<&Path>,
+) -> Result<RemovedWorktree, String> {
+    remove_with_state_options(q, req, state_dir, RemoveOptions::default())
+}
+
+pub(super) fn remove_with_state_options(
+    q: &GitQueue,
+    req: &RemoveWorktree,
+    state_dir: Option<&Path>,
+    options: RemoveOptions,
 ) -> Result<RemovedWorktree, String> {
     let given = Path::new(OsStr::from_bytes(&req.repo));
     let top = output_path(
@@ -61,11 +80,13 @@ pub fn remove_with_state(
         .ok_or("repository has no worktrees")?;
     let path = krill_proto::os::canonicalize(Path::new(OsStr::from_bytes(&req.path)))
         .map_err(|e| format!("cannot resolve worktree: {e}"))?;
-    if path == main.path {
+    if krill_proto::path::equivalent(&path, &main.path) {
         return Err("cannot remove the main worktree".to_owned());
     }
     reject_nested_worktrees(&initial_entries, &path)?;
-    let target = initial_entries.iter().find(|e| e.path == path);
+    let target = initial_entries
+        .iter()
+        .find(|e| krill_proto::path::equivalent(&e.path, &path));
     if target.is_some_and(|e| e.locked) {
         return Err("worktree is locked; unlock it explicitly before removal".to_owned());
     }
@@ -77,7 +98,13 @@ pub fn remove_with_state(
     let config = super::compat::read_config_with_state(repo, state_dir)?;
     // Missing metadata makes status unknowable. Only explicit --force can discard
     // files in an ownership-verified orphan; a normal removal stays fail-closed.
-    match is_dirty(q, repo, &path, &config.worktree.symlinks) {
+    match is_dirty_with_options(
+        q,
+        repo,
+        &path,
+        &config.worktree.symlinks,
+        options.allow_ignored,
+    ) {
         Err(e) if !req.force || target.is_some() => {
             return Err(format!(
                 "cannot check worktree status: {e}; use --force only to discard an orphan's files"
@@ -106,7 +133,15 @@ pub fn remove_with_state(
             } else {
                 return Err(e);
             }
-        } else if !req.force && is_dirty(q, repo, &path, &config.worktree.symlinks) != Ok(false) {
+        } else if !req.force
+            && is_dirty_with_options(
+                q,
+                repo,
+                &path,
+                &config.worktree.symlinks,
+                options.allow_ignored,
+            ) != Ok(false)
+        {
             return Err(
                 "archive hook left files in the worktree; use --force to discard them".to_owned(),
             );
@@ -128,10 +163,18 @@ pub fn remove_with_state(
                 git(q, repo, args).and_then(|out| text(out, "git worktree remove failed"))
             {
                 if registered(q, repo, &path)? {
-                    // A clean tree with initialized submodules needs a single --force.
-                    // Files created after the dirty check (e.g. by the archive hook) must
-                    // not be discarded by the retry, so look again before forcing.
-                    if req.force || is_dirty(q, repo, &path, &config.worktree.symlinks) != Ok(false)
+                    // A clean tree with initialized submodules (or ignored-only files when
+                    // `options.allow_ignored` is set) needs a single --force. Files created
+                    // after the dirty check (e.g. by the archive hook) must not be discarded
+                    // by the retry, so look again before forcing.
+                    if req.force
+                        || is_dirty_with_options(
+                            q,
+                            repo,
+                            &path,
+                            &config.worktree.symlinks,
+                            options.allow_ignored,
+                        ) != Ok(false)
                     {
                         return Err(first_err);
                     }
@@ -205,17 +248,18 @@ fn directory_absent(path: &Path) -> Result<bool, String> {
 }
 
 fn reject_nested_worktrees(entries: &[Entry], path: &Path) -> Result<(), String> {
-    if entries
-        .iter()
-        .any(|e| e.path != path && e.path.starts_with(path))
-    {
+    if entries.iter().any(|e| {
+        !krill_proto::path::equivalent(&e.path, path) && krill_proto::path::within(&e.path, path)
+    }) {
         return Err("worktree contains another registered worktree; remove it first".to_owned());
     }
     Ok(())
 }
 
 fn registered(q: &GitQueue, repo: &Path, path: &Path) -> Result<bool, String> {
-    Ok(entries(q, repo)?.iter().any(|e| e.path == path))
+    Ok(entries(q, repo)?
+        .iter()
+        .any(|e| krill_proto::path::equivalent(&e.path, path)))
 }
 
 /// A stale .git *file* is the only evidence permitting deletion outside Git's list.
@@ -254,21 +298,23 @@ fn verify_git_link(q: &GitQueue, repo: &Path, path: &Path) -> Result<(), String>
         )?,
         "cannot resolve repository common directory",
     )?;
-    let common = fs::canonicalize(common).map_err(|_| invalid())?;
+    let common = krill_proto::os::canonicalize(&common).map_err(|_| invalid())?;
     let parent = gitdir.parent().ok_or_else(invalid)?;
     // `worktrees` can also have been pruned away. Canonicalize CommonDir and
     // reject symlinks in either remaining component rather than following them.
-    let resolved_parent = match fs::canonicalize(parent) {
+    let resolved_parent = match krill_proto::os::canonicalize(parent) {
         Ok(real) => real,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let ancestor = parent.parent().ok_or_else(invalid)?;
-            fs::canonicalize(ancestor)
+            krill_proto::os::canonicalize(ancestor)
                 .map_err(|_| invalid())?
                 .join(parent.file_name().ok_or_else(invalid)?)
         }
         Err(_) => return Err(invalid()),
     };
-    if resolved_parent != common.join("worktrees") || gitdir.file_name().is_none() {
+    if !krill_proto::path::equivalent(&resolved_parent, &common.join("worktrees"))
+        || gitdir.file_name().is_none()
+    {
         return Err(invalid());
     }
     for dir in [parent, gitdir.as_path()] {
@@ -282,9 +328,11 @@ fn verify_git_link(q: &GitQueue, repo: &Path, path: &Path) -> Result<(), String>
         Ok(backlink) => {
             let backlink = backlink.strip_suffix(b"\n").unwrap_or(&backlink);
             let backlink = backlink.strip_suffix(b"\r").unwrap_or(backlink);
-            if fs::canonicalize(Path::new(OsStr::from_bytes(backlink))).map_err(|_| invalid())?
-                != fs::canonicalize(&link).map_err(|_| invalid())?
-            {
+            let backlink_canon =
+                krill_proto::os::canonicalize(Path::new(OsStr::from_bytes(backlink)))
+                    .map_err(|_| invalid())?;
+            let link_canon = krill_proto::os::canonicalize(&link).map_err(|_| invalid())?;
+            if !krill_proto::path::equivalent(&backlink_canon, &link_canon) {
                 return Err(invalid());
             }
         }
@@ -300,7 +348,10 @@ fn verify_git_link(q: &GitQueue, repo: &Path, path: &Path) -> Result<(), String>
 
 fn remove_orphan(q: &GitQueue, repo: &Path, path: &Path) -> Result<(), String> {
     let current = entries(q, repo)?;
-    if current.iter().any(|e| e.path == path) {
+    if current
+        .iter()
+        .any(|e| krill_proto::path::equivalent(&e.path, path))
+    {
         return Err("worktree is still registered; refusing filesystem recovery".to_owned());
     }
     reject_nested_worktrees(&current, path)?;
@@ -445,28 +496,42 @@ fn dir_contains_only_active_symlinks(
     has_entry
 }
 
-fn is_dirty_ignoring_symlinks(stdout: &[u8], wt_real: &Path, symlinks: &[String]) -> bool {
+fn is_dirty_ignoring_symlinks(
+    stdout: &[u8],
+    wt_real: &Path,
+    symlinks: &[String],
+    allow_ignored: bool,
+) -> bool {
     if stdout.is_empty() {
         return false;
-    }
-    if symlinks.is_empty() {
-        return true;
     }
     let active_symlinks: Vec<&str> = symlinks
         .iter()
         .map(|s| s.trim().trim_end_matches('/'))
         .filter(|s| is_valid_worktree_symlink(wt_real, s))
         .collect();
-    if active_symlinks.is_empty() {
+    if !allow_ignored && active_symlinks.is_empty() {
         return true;
     }
     for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        if entry.len() >= 3
+            && (matches!(entry.first(), Some(b'R' | b'C'))
+                || matches!(entry.get(1), Some(b'R' | b'C')))
+        {
+            return true;
+        }
+        if allow_ignored && entry.starts_with(b"!! ") {
+            continue;
+        }
         let Some(rel_bytes) = entry
             .strip_prefix(b"?? ")
             .or_else(|| entry.strip_prefix(b"!! "))
         else {
             return true;
         };
+        if active_symlinks.is_empty() {
+            return true;
+        }
         let Ok(rel_str) = std::str::from_utf8(rel_bytes) else {
             return true;
         };
@@ -501,7 +566,7 @@ fn unlink_symlinks(
         return Vec::new();
     }
     let mut args: Vec<OsString> = vec!["--literal-pathspecs".into(), "-C".into()];
-    args.push(wt_real.as_os_str().to_owned());
+    args.push(krill_proto::os::shell_path(wt_real).into_os_string());
     args.extend(["ls-files", "-z", "--"].map(OsString::from));
     args.extend(links.iter().map(OsString::from));
     let Ok(tracked) = git(q, repo, args).and_then(|out| text(out, "cannot list tracked symlinks"))
@@ -583,9 +648,18 @@ fn restore_symlinks(wt_real: &Path, removed: &[(PathBuf, PathBuf)]) {
 
 /// 삭제하면 사라질 파일이 있는지. Krill이 만든 심링크는 세지 않는다. `.gitmodules`의 `ignore`
 /// 설정을 따르지 않고, 상위 status가 보지 않는 하위 모듈 안의 무시된 파일까지 센다.
-fn is_dirty(q: &GitQueue, repo: &Path, wt: &Path, symlinks: &[String]) -> Result<bool, String> {
+fn is_dirty_with_options(
+    q: &GitQueue,
+    repo: &Path,
+    wt: &Path,
+    symlinks: &[String],
+    allow_ignored: bool,
+) -> Result<bool, String> {
     let git_in = |command: &[&str]| {
-        let mut args = vec![OsString::from("-C"), wt.as_os_str().to_owned()];
+        let mut args = vec![
+            OsString::from("-C"),
+            krill_proto::os::shell_path(wt).into_os_string(),
+        ];
         args.extend(command.iter().map(OsString::from));
         git(q, repo, args)
     };
@@ -601,6 +675,7 @@ fn is_dirty(q: &GitQueue, repo: &Path, wt: &Path, symlinks: &[String]) -> Result
         &stdout(status, "cannot check worktree status")?,
         wt,
         symlinks,
+        allow_ignored,
     ) {
         return Ok(true);
     }
@@ -626,7 +701,7 @@ fn is_dirty(q: &GitQueue, repo: &Path, wt: &Path, symlinks: &[String]) -> Result
             .all(|c| matches!(c, std::path::Component::Normal(_)))
             && super::safe_parent(wt, rel, false).is_ok()
             && wt.join(rel).join(".git").exists()
-            && is_dirty(q, repo, &wt.join(rel), &[])?
+            && is_dirty_with_options(q, repo, &wt.join(rel), &[], allow_ignored)?
         {
             return Ok(true);
         }
@@ -650,7 +725,7 @@ fn run_archive_hook(q: &GitQueue, wt: &Path, script: &str) -> Result<(), String>
     crate::child::own_group(&mut cmd)
         .arg("-c")
         .arg(script)
-        .current_dir(wt)
+        .current_dir(krill_proto::os::shell_path(wt))
         .env("PATH", OsStr::from_bytes(crate::shell::login_path()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1250,5 +1325,123 @@ exec git "$@"
         assert!(fs::symlink_metadata(&link).is_err());
         assert!(target.join("keep.txt").is_file());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reject_nested_worktrees_handles_windows_verbatim_and_case() {
+        let entries = vec![
+            Entry {
+                path: PathBuf::from(r"\\?\C:\Users\Dev\Worktrees\parent"),
+                branch: Some("parent".into()),
+                locked: false,
+            },
+            Entry {
+                path: PathBuf::from("c:/users/dev/worktrees/parent/nested"),
+                branch: Some("nested".into()),
+                locked: false,
+            },
+            Entry {
+                path: PathBuf::from(r"C:\Users\Dev\Worktrees\parent-sibling"),
+                branch: Some("sibling".into()),
+                locked: false,
+            },
+        ];
+        assert!(
+            reject_nested_worktrees(&entries, Path::new(r"C:\Users\Dev\Worktrees\parent")).is_err()
+        );
+        assert!(
+            reject_nested_worktrees(
+                &entries,
+                Path::new(r"\\?\C:\Users\Dev\Worktrees\parent-sibling")
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_ignored_removes_ignored_only_tree_without_bypassing_archive_or_dirty_guards() {
+        let (f, wt, mut req) = fixture_worktree("allow-ignored-guards");
+        req.force = false;
+        let state = f.dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        // Commit .gitignore so ignored-only files can be created in wt.
+        fs::write(f.repo.join(".gitignore"), "*.log\n").unwrap();
+        f.git(&["add", ".gitignore"]);
+        f.git(&["commit", "-m", "ignore logs"]);
+        let merge_out = std::process::Command::new("git")
+            .current_dir(&wt)
+            .args(["merge", "--ff-only", "main"])
+            .output()
+            .unwrap();
+        assert!(merge_out.status.success());
+
+        fs::write(wt.join("debug.log"), b"ignored").unwrap();
+
+        // 1. Untrusted archive hook is NOT bypassed by allow_ignored.
+        fs::write(
+            f.repo.join("krill.toml"),
+            "[worktree]\narchive = \"exit 1\"\n",
+        )
+        .unwrap();
+        let err = remove_with_state_options(
+            &f.queue,
+            &req,
+            Some(&state),
+            RemoveOptions {
+                allow_ignored: true,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("archive hook is not trusted"), "{err}");
+        assert!(wt.exists());
+
+        // 2. Trusted but failing archive hook is NOT bypassed by allow_ignored.
+        let repo_canon = krill_proto::os::canonicalize(&f.repo).unwrap();
+        super::super::remember(
+            &state.join(super::super::TRUST_FILE),
+            &super::super::digest(&repo_canon, "exit 1"),
+        )
+        .unwrap();
+        let err = remove_with_state_options(
+            &f.queue,
+            &req,
+            Some(&state),
+            RemoveOptions {
+                allow_ignored: true,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("archive hook"), "{err}");
+        assert!(wt.exists());
+
+        // 3. Untracked non-ignored file is STILL rejected even with allow_ignored.
+        fs::write(f.repo.join("krill.toml"), "[worktree]\narchive = \"\"\n").unwrap();
+        fs::write(wt.join("untracked.txt"), b"keep").unwrap();
+        let err = remove_with_state_options(
+            &f.queue,
+            &req,
+            Some(&state),
+            RemoveOptions {
+                allow_ignored: true,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("dirty"), "{err}");
+        assert!(wt.exists());
+
+        // 4. Removing the untracked file leaves only the ignored file -> allow_ignored succeeds.
+        fs::remove_file(wt.join("untracked.txt")).unwrap();
+        remove_with_state_options(
+            &f.queue,
+            &req,
+            Some(&state),
+            RemoveOptions {
+                allow_ignored: true,
+            },
+        )
+        .unwrap();
+        assert!(!wt.exists());
     }
 }

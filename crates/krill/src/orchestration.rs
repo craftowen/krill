@@ -21,7 +21,7 @@ use krill_proto::orchestration::{
     NESTED_WORKER_DEPTH_EXCEEDED_CODE, OrchAction, OrchMessage, OrchResponse, OrchestrationStore,
     Run, RunStatus, SendParams, TaskStatus, WorkerOperation, WorkerStartSpec,
     canonical_sender_name, is_background_wake_sender, load_auto_release_enabled,
-    load_nested_worker_max_depth, worker_preamble,
+    load_configured_nested_worker_max_depth, worker_preamble,
 };
 use krill_proto::screen::Msg;
 
@@ -1201,7 +1201,9 @@ fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
         },
-        (!ctx.is_remote()).then(|| load_nested_worker_max_depth(ctx.state_dir)),
+        (!ctx.is_remote())
+            .then(|| load_configured_nested_worker_max_depth(ctx.state_dir))
+            .flatten(),
     );
 
     let mut work_cwd = resolve_worker_cwd(spec.cwd.as_deref(), ctx.is_remote())?;
@@ -1717,10 +1719,23 @@ fn cmd_send_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         // Background-task wake mail never re-parents dispatches or counts as new coordinator work.
         task_id = None;
         dispatch_id = None;
-    } else if run_id.is_none()
+    }
+    if run_id.is_none()
         && let Some(sid) = ctx.caller_session()
     {
-        run_id = ctx.load_store()?.session_runs.get(&sid).cloned();
+        let store = ctx.load_store()?;
+        run_id = store.session_runs.get(&sid).cloned().or_else(|| {
+            store
+                .dispatches
+                .iter()
+                .rev()
+                .find(|d| {
+                    d.session_id == Some(u64::from(sid))
+                        && d.release_state
+                            != krill_proto::orchestration::DispatchReleaseState::Released
+                })
+                .map(|d| d.run_id.clone())
+        });
     }
     let params = SendParams {
         from,
@@ -5197,10 +5212,11 @@ fn resolve_worker_depth(explicit: Option<u32>, env: Option<u32>, inferred: Optio
 }
 
 /// Returns `(effective, wire)`: `effective` is the limit validated locally, `wire` is what goes
-/// into [`WorkerStartSpec::max_depth`]. An explicit `--max-depth`/spec value is always sent.
-/// Inherited env or settings values are sent only when they differ from the daemon default, so
-/// the common case sends `None` and N-1 or remote daemons (whose maximum may be lower) accept the
-/// start and apply their own default.
+/// into [`WorkerStartSpec::max_depth`]. An explicit `--max-depth`/spec value always wins and is
+/// always sent. Otherwise live `settings.toml` takes precedence over the spawn-time
+/// `KRILL_ORCH_MAX_DEPTH` env var so raising/lowering Settings → Orchestration takes effect for
+/// already-running sessions without restarting them. Non-explicit values equal to the default send
+/// `None` so N-1 or remote daemons apply their own default.
 fn resolve_worker_max_depth(
     explicit: Option<u32>,
     env: Option<u32>,
@@ -5209,7 +5225,7 @@ fn resolve_worker_max_depth(
     if let Some(v) = explicit {
         return (v, Some(v));
     }
-    let effective = env.or(settings).unwrap_or(DEFAULT_MAX_WORKER_DEPTH);
+    let effective = settings.or(env).unwrap_or(DEFAULT_MAX_WORKER_DEPTH);
     let wire = (effective != DEFAULT_MAX_WORKER_DEPTH).then_some(effective);
     (effective, wire)
 }
@@ -5562,11 +5578,17 @@ mod snapshot_fallback_tests {
             resolve_worker_max_depth(Some(2), Some(3), Some(1)),
             (2, Some(2))
         );
-        // A non-default env (`KRILL_ORCH_MAX_DEPTH`) or settings value is honored and sent.
+        // Live `settings.toml` takes precedence over spawn-time env (`KRILL_ORCH_MAX_DEPTH`);
+        // env still applies when `settings.toml` has not configured `nested_worker_max_depth`.
         assert_eq!(
             resolve_worker_max_depth(None, Some(2), Some(3)),
-            (2, Some(2))
+            (3, Some(3))
         );
+        assert_eq!(
+            resolve_worker_max_depth(None, Some(4), Some(8)),
+            (8, Some(8))
+        );
+        assert_eq!(resolve_worker_max_depth(None, Some(2), None), (2, Some(2)));
         assert_eq!(resolve_worker_max_depth(None, None, Some(3)), (3, Some(3)));
     }
 
@@ -5746,6 +5768,61 @@ mod snapshot_fallback_tests {
             .collect();
         assert_eq!(names, ["done-idle", "done-parent"]);
         assert!(auto_release_completed_targets(&store, &observed, false).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_bg_wake_resolves_caller_session_run_in_multi_run_store() -> io::Result<()> {
+        let args = |raw: &[&str]| -> Vec<String> { raw.iter().map(|s| (*s).to_owned()).collect() };
+        let dir =
+            std::env::temp_dir().join(format!("mk-orch-bg-wake-multirun-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let run_a = OrchestrationStore::mutate(&dir, |s| s.create_run("run-a", Some(1)))?;
+        let _disp_a = OrchestrationStore::mutate(&dir, |s| {
+            s.start_worker_with_depth(
+                &run_a.id,
+                None,
+                "worker-a",
+                "claude",
+                Some(10),
+                &dir.to_string_lossy(),
+                "task a",
+                1,
+                krill_proto::orchestration::NESTED_WORKER_MAX_DEPTH_DEFAULT,
+            )
+        })?;
+        // A second run becomes current_run_id.
+        let run_b = OrchestrationStore::mutate(&dir, |s| s.create_run("run-b", Some(2)))?;
+        assert_ne!(run_a.id, run_b.id);
+
+        // Sending a bg-wake from caller session 10 (bound to run_a) without --run must still
+        // resolve run_a instead of leaking into current_run_id (run_b).
+        let ctx = OrchCtx::local(&dir).with_caller(Some(10), false);
+        cmd_send_ctx(
+            &ctx,
+            &args(&[
+                "--from",
+                "krill:background-tasks",
+                "--to",
+                "coordinator",
+                "--summary",
+                "bg task done",
+            ]),
+        )?;
+
+        let store = OrchestrationStore::load(&dir)?;
+        let wake = store
+            .messages
+            .iter()
+            .find(|m| m.summary == "bg task done")
+            .expect("bg wake message stored");
+        assert_eq!(wake.run_id.as_deref(), Some(run_a.id.as_str()));
+        assert!(wake.task_id.is_none());
+        assert!(wake.dispatch_id.is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
 }

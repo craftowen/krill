@@ -332,9 +332,17 @@ fn select_candidates(
         let wanted: Vec<PathBuf> = parsed
             .worktrees
             .iter()
-            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .map(|p| krill_proto::os::canonicalize(p).unwrap_or_else(|_| p.clone()))
             .collect();
-        matched.retain(|c| wanted.contains(&c.path) || parsed.worktrees.contains(&c.path));
+        matched.retain(|c| {
+            wanted
+                .iter()
+                .any(|w| krill_proto::path::equivalent(w, &c.path))
+                || parsed
+                    .worktrees
+                    .iter()
+                    .any(|w| krill_proto::path::equivalent(w, &c.path))
+        });
     }
     matched
 }
@@ -369,10 +377,10 @@ fn split_active_session_cwds(
     cwds: &[PathBuf],
 ) -> (Vec<WorktreeCleanupCandidate>, Vec<WorktreeCleanupCandidate>) {
     matched.iter().cloned().partition(|c| {
-        let wt = std::fs::canonicalize(&c.path).unwrap_or_else(|_| c.path.clone());
+        let wt = krill_proto::os::canonicalize(&c.path).unwrap_or_else(|_| c.path.clone());
         !cwds.iter().any(|cwd| {
-            let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
-            cwd.starts_with(&wt)
+            let cwd = krill_proto::os::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
+            krill_proto::path::within(&cwd, &wt)
         })
     })
 }
@@ -384,8 +392,8 @@ fn resolve_repos(
     if !explicit.is_empty() {
         let mut resolved = Vec::new();
         for p in explicit {
-            let canon =
-                std::fs::canonicalize(p).map_err(|e| format!("cannot resolve repository: {e}"))?;
+            let canon = krill_proto::os::canonicalize(p)
+                .map_err(|e| format!("cannot resolve repository: {e}"))?;
             resolved.push(canon);
         }
         return Ok(normalize_repo_roots(&resolved));
@@ -791,9 +799,9 @@ fn run_policy_cleanup_with_inputs(
             |s| s.to_string_lossy().into_owned(),
         );
         let symlinks = effective_worktree_symlinks(&main_path, state_dir);
-        let archive_script_configured =
-            krill_proto::orchestration::offline_archive_configured(&main_path, state_dir)
-                .unwrap_or(true);
+        let archive_trust =
+            krill_proto::orchestration::inspect_archive_script_trust(&main_path, state_dir)
+                .unwrap_or(krill_proto::orchestration::ArchiveScriptTrust::Untrusted);
 
         for (idx, entry) in entries.iter().enumerate() {
             if report.rows.len() >= WORKSPACE_CLEANUP_REPORT_ROW_LIMIT {
@@ -812,10 +820,11 @@ fn run_policy_cleanup_with_inputs(
             {
                 continue;
             }
-            let is_main = idx == 0 || entry.path == main_path;
-            let has_nested = entries
-                .iter()
-                .any(|o| o.path != entry.path && o.path.starts_with(&entry.path));
+            let is_main = idx == 0 || krill_proto::path::equivalent(&entry.path, &main_path);
+            let has_nested = entries.iter().any(|o| {
+                !krill_proto::path::equivalent(&o.path, &entry.path)
+                    && krill_proto::path::within(&o.path, &entry.path)
+            });
             let name = entry.path.file_name().map_or_else(
                 || entry.path.display().to_string(),
                 |s| s.to_string_lossy().into_owned(),
@@ -887,8 +896,11 @@ fn run_policy_cleanup_with_inputs(
                     }
                     Err(_) => facts.git_status_unknown = true,
                 }
-                facts.has_untrusted_archive_script =
-                    archive_script_configured && !daemon_socket_ready;
+                facts.has_untrusted_archive_script = match archive_trust {
+                    krill_proto::orchestration::ArchiveScriptTrust::None => false,
+                    krill_proto::orchestration::ArchiveScriptTrust::Trusted => !daemon_socket_ready,
+                    krill_proto::orchestration::ArchiveScriptTrust::Untrusted => true,
+                };
             }
 
             let verdict = evaluate_worktree_policy(&facts, &policy, false);
@@ -923,13 +935,15 @@ fn run_policy_cleanup_with_inputs(
                     });
                 }
                 CleanupAction::Delete => {
-                    let (recheck_verdict, has_only_ignored) = cli_recheck_before_action(
-                        &verdict,
-                        &symlinks,
-                        live_session_cwds,
-                        &policy,
-                        state_dir,
-                    );
+                    let (recheck_verdict, has_only_ignored, recheck_archive_trust) =
+                        cli_recheck_before_action(
+                            &verdict,
+                            &symlinks,
+                            live_session_cwds,
+                            &policy,
+                            daemon_socket_ready,
+                            state_dir,
+                        );
                     if recheck_verdict.action == CleanupAction::Keep {
                         report.counts.kept = report.counts.kept.saturating_add(1);
                         report.rows.push(WorkspaceCleanupRow {
@@ -943,8 +957,12 @@ fn run_policy_cleanup_with_inputs(
                         });
                         continue;
                     }
-                    let allow_ignored_force =
-                        policy.keep_when == CleanupKeepWhen::Uncommitted && has_only_ignored;
+                    // Never pass `force: true` when an archive hook is configured, because
+                    // `RemoveWorktree::force` bypasses archive-hook error handling in `krilld`.
+                    let allow_ignored_force = policy.keep_when == CleanupKeepWhen::Uncommitted
+                        && has_only_ignored
+                        && recheck_archive_trust
+                            == krill_proto::orchestration::ArchiveScriptTrust::None;
                     let req = RemoveWorktree {
                         repo: verdict.repo.as_os_str().as_bytes().to_vec(),
                         path: verdict.path.as_os_str().as_bytes().to_vec(),
@@ -988,11 +1006,12 @@ fn run_policy_cleanup_with_inputs(
                     }
                 }
                 CleanupAction::Archive => {
-                    let (recheck_verdict, _) = cli_recheck_before_action(
+                    let (recheck_verdict, _, _) = cli_recheck_before_action(
                         &verdict,
                         &symlinks,
                         live_session_cwds,
                         &policy,
+                        daemon_socket_ready,
                         state_dir,
                     );
                     if recheck_verdict.action == CleanupAction::Keep {
@@ -1053,9 +1072,9 @@ fn run_policy_cleanup_with_inputs(
 }
 
 fn cli_has_live_session_in(wt_canon: &Path, canonical_live_cwds: &[PathBuf]) -> bool {
-    canonical_live_cwds.iter().any(|cwd| {
-        cwd == wt_canon || cwd.starts_with(wt_canon) || krill_proto::path::equivalent(cwd, wt_canon)
-    })
+    canonical_live_cwds
+        .iter()
+        .any(|cwd| krill_proto::path::within(cwd, wt_canon))
 }
 
 fn cli_recheck_before_action(
@@ -1063,8 +1082,13 @@ fn cli_recheck_before_action(
     symlinks: &[String],
     live_session_cwds: &mut dyn FnMut() -> Option<Vec<PathBuf>>,
     policy: &WorkspaceCleanupPolicy,
+    daemon_socket_ready: bool,
     state_dir: Option<&Path>,
-) -> (WorkspaceCleanupVerdict, bool) {
+) -> (
+    WorkspaceCleanupVerdict,
+    bool,
+    krill_proto::orchestration::ArchiveScriptTrust,
+) {
     let wt_canon =
         krill_proto::os::canonicalize(&original.path).unwrap_or_else(|_| original.path.clone());
     let (has_live_session, session_state_unknown) = match live_session_cwds() {
@@ -1077,7 +1101,7 @@ fn cli_recheck_before_action(
         }
         None => (false, true),
     };
-    let is_main = original.path == original.repo;
+    let is_main = krill_proto::path::equivalent(&original.path, &original.repo);
     let still_released_worker = original.reason == Some(CleanupRuleReason::OrchestrationWorker)
         && {
             let wt_store = state_dir
@@ -1127,6 +1151,14 @@ fn cli_recheck_before_action(
         Ok((_, _, has_unpushed)) => facts.has_unpushed_commits = has_unpushed,
         Err(_) => facts.git_status_unknown = true,
     }
+    let archive_trust =
+        krill_proto::orchestration::inspect_archive_script_trust(&original.repo, state_dir)
+            .unwrap_or(krill_proto::orchestration::ArchiveScriptTrust::Untrusted);
+    facts.has_untrusted_archive_script = match archive_trust {
+        krill_proto::orchestration::ArchiveScriptTrust::None => false,
+        krill_proto::orchestration::ArchiveScriptTrust::Trusted => !daemon_socket_ready,
+        krill_proto::orchestration::ArchiveScriptTrust::Untrusted => true,
+    };
 
     let has_only_ignored = !facts.has_uncommitted_changes
         && !facts.has_active_git_operation
@@ -1134,7 +1166,7 @@ fn cli_recheck_before_action(
         && !facts.has_unpushed_commits
         && !facts.ignored_files.is_empty();
     let verdict = evaluate_worktree_policy(&facts, policy, false);
-    (verdict, has_only_ignored)
+    (verdict, has_only_ignored, archive_trust)
 }
 
 fn cli_has_active_git_operation(repo: &Path, wt: &Path) -> bool {
@@ -1142,7 +1174,7 @@ fn cli_has_active_git_operation(repo: &Path, wt: &Path) -> bool {
         repo,
         [
             OsString::from("-C"),
-            wt.as_os_str().to_owned(),
+            krill_proto::os::shell_path(wt).into_os_string(),
             OsString::from("rev-parse"),
             OsString::from("--path-format=absolute"),
             OsString::from("--git-dir"),
@@ -1169,7 +1201,7 @@ fn cli_inspect_status(
         repo,
         [
             OsString::from("-C"),
-            wt.as_os_str().to_owned(),
+            krill_proto::os::shell_path(wt).into_os_string(),
             OsString::from("status"),
             OsString::from("--porcelain"),
             OsString::from("-z"),
@@ -1223,11 +1255,12 @@ fn cli_inspect_status(
 }
 
 fn cli_inspect_commit_relation(repo: &Path, wt: &Path) -> Result<(bool, bool, bool), String> {
+    let wt_arg = krill_proto::os::shell_path(wt).into_os_string();
     let wt_out = run_git(
         repo,
         [
             OsString::from("-C"),
-            wt.as_os_str().to_owned(),
+            wt_arg.clone(),
             OsString::from("rev-parse"),
             OsString::from("HEAD"),
         ],
@@ -1262,7 +1295,7 @@ fn cli_inspect_commit_relation(repo: &Path, wt: &Path) -> Result<(bool, bool, bo
             repo,
             [
                 OsString::from("-C"),
-                wt.as_os_str().to_owned(),
+                wt_arg.clone(),
                 OsString::from("rev-parse"),
                 OsString::from("--abbrev-ref"),
                 OsString::from("--symbolic-full-name"),
@@ -1274,7 +1307,7 @@ fn cli_inspect_commit_relation(repo: &Path, wt: &Path) -> Result<(bool, bool, bo
                 repo,
                 [
                     OsString::from("-C"),
-                    wt.as_os_str().to_owned(),
+                    wt_arg,
                     OsString::from("rev-list"),
                     OsString::from("--count"),
                     OsString::from("@{u}..HEAD"),
@@ -2283,6 +2316,130 @@ mod tests {
             recheck_row.verdict.keep_cause,
             Some(CleanupKeepCause::TerminalRunning)
         );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cli_live_session_containment_handles_windows_verbatim_and_case() {
+        let wt = Path::new(r"\\?\C:\Users\Dev\Worktrees\wt-main");
+        let cwds = vec![PathBuf::from("c:/users/dev/worktrees/wt-main/sub/dir")];
+        let sibling = vec![PathBuf::from(r"C:\Users\Dev\Worktrees\wt-main-2\sub")];
+        assert!(cli_has_live_session_in(wt, &cwds));
+        assert!(!cli_has_live_session_in(wt, &sibling));
+
+        let candidate = WorktreeCleanupCandidate {
+            repo: PathBuf::from(r"C:\Users\Dev\Repo"),
+            repo_name: "Repo".into(),
+            path: wt.to_path_buf(),
+            name: "wt-main".into(),
+            branch: Some("feat".into()),
+            is_main: false,
+            locked: false,
+            dirty: false,
+            dirty_count: 0,
+            merged_into_main: true,
+            pr_state: CleanupPrState::Merged,
+            pr_number: None,
+            last_active_secs: 0,
+            idle_days: 10,
+            disk_bytes: 0,
+            artifact_bytes: 0,
+        };
+        let (idle, busy) = split_active_session_cwds(&[candidate], &cwds);
+        assert!(idle.is_empty());
+        assert_eq!(busy.len(), 1);
+    }
+
+    #[test]
+    fn policy_cleanup_keeps_untrusted_repo_archive_script_even_with_daemon_and_ignored_files() {
+        use krill_proto::workspace_cleanup::CleanupKeepCause;
+
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let root = std::env::temp_dir().join(format!(
+            "mk-cli-policy-untrusted-archive-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let wt = root.join("wt-merged");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "feat-u", wt.to_str().unwrap()],
+        );
+        fs::write(wt.join("u.txt"), "u\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "feat-u"]);
+        git(&repo, &["merge", "--no-ff", "-m", "merge feat-u", "feat-u"]);
+        fs::write(wt.join("ignored.log"), "ignored\n").unwrap();
+
+        // Untrusted repo-defined archive script (not in setup-trust and not in WorktreeStore).
+        fs::write(
+            repo.join("krill.toml"),
+            "[worktree]\narchive = \"echo untrusted\"\n",
+        )
+        .unwrap();
+
+        let fake_sock = root.join("fake-krilld.sock");
+        fs::write(&fake_sock, b"").unwrap();
+        let fake_paths = Paths {
+            socket: fake_sock,
+            holder: root.join("holder"),
+            krilld: root.join("krilld"),
+        };
+        let policy = WorkspaceCleanupPolicy {
+            merged: CleanupRule::toggle(true),
+            keep_when: CleanupKeepWhen::Uncommitted,
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let mut no_live = || Some(Vec::new());
+        let wt_key = krill_proto::orchestration::worktree_key(&wt);
+
+        for dry_run in [true, false] {
+            let report = run_policy_cleanup_with_inputs(
+                std::slice::from_ref(&repo),
+                &[],
+                &policy,
+                Some(&[]),
+                &mut no_live,
+                now_unix_secs(),
+                dry_run,
+                Some(&fake_paths),
+                Some(&state),
+            );
+            assert_eq!(report.counts.removed, 0);
+            let row = report
+                .rows
+                .iter()
+                .find(|r| krill_proto::orchestration::worktree_key(&r.verdict.path) == wt_key)
+                .unwrap();
+            assert_eq!(row.verdict.action, CleanupAction::Keep);
+            assert_eq!(
+                row.verdict.keep_cause,
+                Some(CleanupKeepCause::ArchiveScript),
+                "untrusted archive script must be kept in both dry-run and apply modes"
+            );
+            assert!(wt.exists());
+        }
 
         fs::remove_dir_all(&root).ok();
     }

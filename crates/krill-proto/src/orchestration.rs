@@ -100,7 +100,9 @@ pub const ROOT_DISPATCH_DEPTH: u32 = 0;
 /// Depth of a worker started by a root coordinator (no parent dispatch). With `max_depth = N`,
 /// workers may occupy depths `1..=N`, i.e. exactly `N` generations.
 pub const FIRST_WORKER_DEPTH: u32 = ROOT_DISPATCH_DEPTH + 1;
-pub const MAX_WORKER_DEPTH: u32 = NESTED_WORKER_MAX_DEPTH_DEFAULT;
+/// Hard daemon upper bound for configured or explicit `max_depth` so Settings → Orchestration
+/// can raise the limit above [`NESTED_WORKER_MAX_DEPTH_DEFAULT`] without disabling the backstop.
+pub const MAX_WORKER_DEPTH: u32 = 16;
 pub const DEFAULT_MAX_WORKER_DEPTH: u32 = NESTED_WORKER_MAX_DEPTH_DEFAULT;
 pub const NESTED_WORKER_DEPTH_EXCEEDED_CODE: &str = "nested_worker_depth_exceeded";
 pub const NESTED_WORKER_DEPTH_EXCEEDED_NEXT_STEPS: [&str; 2] = [
@@ -205,14 +207,23 @@ struct OrchestrationSettingsSubset {
     orchestration_worker_auto_release_enabled: Option<bool>,
 }
 
+/// Reads `nested_worker_max_depth` from `<state_dir>/settings.toml` only when explicitly
+/// configured (valid `>= 1`, clamped to [`MAX_WORKER_DEPTH`]). Returns `None` when the file
+/// or setting is absent or invalid.
+#[must_use]
+pub fn load_configured_nested_worker_max_depth(state_dir: &Path) -> Option<u32> {
+    fs::read_to_string(state_dir.join("settings.toml"))
+        .ok()
+        .and_then(|s| toml::from_str::<OrchestrationSettingsSubset>(&s).ok())
+        .and_then(|s| s.nested_worker_max_depth)
+        .filter(|v| *v >= 1)
+        .map(|v| v.min(MAX_WORKER_DEPTH))
+}
+
 /// Reads `nested_worker_max_depth` from `<state_dir>/settings.toml`, defaulting to [`NESTED_WORKER_MAX_DEPTH_DEFAULT`].
 #[must_use]
 pub fn load_nested_worker_max_depth(state_dir: &Path) -> u32 {
-    let raw = fs::read_to_string(state_dir.join("settings.toml"))
-        .ok()
-        .and_then(|s| toml::from_str::<OrchestrationSettingsSubset>(&s).ok())
-        .and_then(|s| s.nested_worker_max_depth);
-    resolve_nested_worker_max_depth(raw).min(MAX_WORKER_DEPTH)
+    load_configured_nested_worker_max_depth(state_dir).unwrap_or(NESTED_WORKER_MAX_DEPTH_DEFAULT)
 }
 
 /// Reads `orchestration_worker_auto_release_enabled` from `<state_dir>/settings.toml` (default `true`).
@@ -2500,7 +2511,29 @@ impl OrchestrationStore {
 
         if resolved_run_id.is_none() {
             resolved_run_id = if is_bg_wake {
-                self.current_run_id.clone()
+                let recipient = to.trim();
+                self.dispatches
+                    .iter()
+                    .rev()
+                    .find(|d| {
+                        d.worker_name == recipient
+                            && d.status == DispatchStatus::Active
+                            && d.release_state != DispatchReleaseState::Released
+                    })
+                    .or_else(|| {
+                        self.dispatches.iter().rev().find(|d| {
+                            d.worker_name == recipient
+                                && d.release_state != DispatchReleaseState::Released
+                                && !matches!(
+                                    d.status,
+                                    DispatchStatus::Abandoned
+                                        | DispatchStatus::Failed
+                                        | DispatchStatus::Released
+                                )
+                        })
+                    })
+                    .map(|d| d.run_id.clone())
+                    .or_else(|| self.current_run_id.clone())
             } else {
                 self.dispatches
                     .iter()
@@ -4097,6 +4130,164 @@ fn normalize_symlink_list(items: impl IntoIterator<Item = String>) -> Vec<String
         }
     }
     out
+}
+
+/// Trust state of a repository's effective worktree archive script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveScriptTrust {
+    /// No archive script is configured (or explicitly disabled via empty native config).
+    None,
+    /// An archive script is configured and approved via `setup-trust` or `WorktreeStore`.
+    Trusted,
+    /// An archive script is configured and has not been approved.
+    Untrusted,
+}
+
+fn read_strict_config(path: &Path) -> io::Result<Option<String>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut body = String::new();
+    file.take(MAX_COMMENTS_BYTES.saturating_add(1))
+        .read_to_string(&mut body)?;
+    if u64::try_from(body.len()).unwrap_or(u64::MAX) > MAX_COMMENTS_BYTES {
+        return Err(io::Error::other("archive configuration exceeds size limit"));
+    }
+    Ok(Some(body))
+}
+
+fn archive_trust_path_aliases(top: &Path) -> Vec<PathBuf> {
+    let mut aliases: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !aliases
+            .iter()
+            .any(|existing| existing.as_os_str() == p.as_os_str())
+        {
+            aliases.push(p);
+        }
+    };
+    let add_variants = |push: &mut dyn FnMut(PathBuf), path: &Path| {
+        push(path.to_path_buf());
+        push(crate::os::shell_path(path));
+        if let Some(s) = path.to_str() {
+            let stripped =
+                if let Some(after) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+                    if let Some((unc, rest)) = after.split_at_checked(4)
+                        && (unc.eq_ignore_ascii_case(r"unc\") || unc.eq_ignore_ascii_case("unc/"))
+                    {
+                        format!(r"\\{rest}")
+                    } else {
+                        after.to_owned()
+                    }
+                } else {
+                    s.to_owned()
+                };
+            push(PathBuf::from(&stripped));
+            let is_win = cfg!(windows)
+                || matches!(stripped.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+                || stripped.starts_with(r"\\");
+            if is_win {
+                let backslash = stripped.replace('/', r"\");
+                push(PathBuf::from(&backslash));
+                if stripped.contains('\\') {
+                    push(PathBuf::from(stripped.replace('\\', "/")));
+                }
+                if let Some(unc_rest) = backslash.strip_prefix(r"\\") {
+                    push(PathBuf::from(format!(r"\\?\UNC\{unc_rest}")));
+                } else {
+                    push(PathBuf::from(format!(r"\\?\{backslash}")));
+                }
+            }
+        }
+        if let Ok(rest) = path.strip_prefix("/private") {
+            push(Path::new("/").join(rest));
+        } else if let Ok(rest) = path.strip_prefix("/") {
+            push(Path::new("/private").join(rest));
+        }
+    };
+    add_variants(&mut push, top);
+    if let Ok(canon) = fs::canonicalize(top) {
+        add_variants(&mut push, &canon);
+    }
+    if let Ok(canon) = crate::os::canonicalize(top) {
+        add_variants(&mut push, &canon);
+    }
+    aliases
+}
+
+fn archive_script_digest_hex(top: &Path, script: &str) -> String {
+    use crate::os::ffi::OsStrExt as _;
+    use std::fmt::Write as _;
+
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(top.as_os_str().as_bytes());
+    ctx.update(&[0]);
+    ctx.update(script.as_bytes());
+    let digest = ctx.finish();
+    let mut out = String::with_capacity(64);
+    for &byte in digest.as_ref() {
+        write!(out, "{byte:02x}").ok();
+    }
+    out
+}
+
+/// Strictly inspects a repository's effective worktree archive script and checks whether it is
+/// trusted in `state_dir/setup-trust` or explicitly configured in `WorktreeStore`.
+///
+/// Mirrors `krilld`'s archive-script precedence and trust evaluation so CLI dry-run and apply
+/// decisions never treat untrusted repository hooks as trusted.
+pub fn inspect_archive_script_trust(
+    repo: &Path,
+    state_dir: Option<&Path>,
+) -> io::Result<ArchiveScriptTrust> {
+    let key = worktree_key(repo);
+    let root = Path::new(&key);
+    let native: NativeTomlDoc = read_strict_config(&crate::user_dirs::repo_config(root))?
+        .map(|body| toml::from_str(&body).map_err(io::Error::other))
+        .transpose()?
+        .unwrap_or_default();
+    let orca: OrcaYamlDoc = read_strict_config(&root.join("orca.yaml"))?
+        .map(|body| serde_saphyr::from_str(&body).map_err(io::Error::other))
+        .transpose()?
+        .unwrap_or_default();
+    let store = state_dir
+        .map(WorktreeStore::load)
+        .transpose()?
+        .unwrap_or_default();
+    // Explicit empty native value disables inherited archive hooks, matching krilld.
+    let archive = native
+        .worktree
+        .archive
+        .or_else(|| store.archive_script_for(&key))
+        .or(orca.scripts.archive);
+    let Some(script) = archive.filter(|s| !s.trim().is_empty()) else {
+        return Ok(ArchiveScriptTrust::None);
+    };
+    let Some(dir) = state_dir else {
+        return Ok(ArchiveScriptTrust::Untrusted);
+    };
+    let aliases = archive_trust_path_aliases(repo);
+    for alias in &aliases {
+        let alias_key = alias.to_string_lossy();
+        if store.archive_script_for(&alias_key).as_deref() == Some(script.as_str()) {
+            return Ok(ArchiveScriptTrust::Trusted);
+        }
+    }
+    let trust_file = dir.join("setup-trust");
+    let trust_contents = match fs::read_to_string(&trust_file) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ArchiveScriptTrust::Untrusted),
+        Err(e) => return Err(e),
+    };
+    for alias in &aliases {
+        let hash = archive_script_digest_hex(alias, &script);
+        if trust_contents.lines().any(|line| line.trim() == hash) {
+            return Ok(ArchiveScriptTrust::Trusted);
+        }
+    }
+    Ok(ArchiveScriptTrust::Untrusted)
 }
 
 /// Inspects a repository's `krill.toml`, `orca.yaml`, `package.json`, and `WorktreeStore`
@@ -7853,6 +8044,187 @@ mod frame_bound_tests {
         );
         let _ = store.check_messages(Some("parent"), &[], true, true);
         assert_eq!(store.evaluate_auto_release(&parent_settled, true), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn bg_wake_without_run_id_routes_to_recipient_active_run_over_current_run() -> io::Result<()> {
+        let mut store = OrchestrationStore::default();
+        let run_a = store.create_run("run-a", None)?;
+        let _disp_a = store.start_worker(
+            &run_a.id,
+            None,
+            "worker-alpha",
+            "claude",
+            Some(101),
+            "/tmp",
+            "work a",
+        )?;
+        let disp_settled = store.start_worker(
+            &run_a.id,
+            None,
+            "worker-settled",
+            "claude",
+            Some(102),
+            "/tmp",
+            "work settled",
+        )?;
+        store.send_message(&SendParams {
+            from: "worker-settled".to_owned(),
+            to: "coordinator".to_owned(),
+            msg_type: MessageType::WorkerDone,
+            summary: "done".to_owned(),
+            body: String::new(),
+            run_id: Some(run_a.id.clone()),
+            task_id: None,
+            dispatch_id: Some(disp_settled.id),
+            outcome: Some("succeeded".to_owned()),
+            reply_to: None,
+        })?;
+        // Creating run_b updates current_run_id to run_b.
+        let run_b = store.create_run("run-b", None)?;
+        assert_eq!(store.current_run_id.as_deref(), Some(run_b.id.as_str()));
+
+        let created = store.send_message(&SendParams {
+            from: BACKGROUND_WAKE_SENDER.to_owned(),
+            to: "worker-alpha".to_owned(),
+            msg_type: MessageType::Status,
+            summary: "bg task finished".to_owned(),
+            body: String::new(),
+            run_id: None,
+            task_id: None,
+            dispatch_id: None,
+            outcome: None,
+            reply_to: None,
+        })?;
+        assert_eq!(created.len(), 1);
+        assert_eq!(
+            created.first().and_then(|m| m.run_id.as_deref()),
+            Some(run_a.id.as_str()),
+            "bg wake must route to recipient worker's active run instead of newer current_run_id"
+        );
+
+        // Non-terminal unreleased dispatch also resolves over newer current_run_id.
+        let created_settled = store.send_message(&SendParams {
+            from: BACKGROUND_WAKE_SENDER.to_owned(),
+            to: "worker-settled".to_owned(),
+            msg_type: MessageType::Status,
+            summary: "bg task finished settled".to_owned(),
+            body: String::new(),
+            run_id: None,
+            task_id: None,
+            dispatch_id: None,
+            outcome: None,
+            reply_to: None,
+        })?;
+        assert_eq!(created_settled.len(), 1);
+        assert_eq!(
+            created_settled.first().and_then(|m| m.run_id.as_deref()),
+            Some(run_a.id.as_str()),
+            "bg wake must route to recipient worker's non-terminal unreleased run"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_nested_worker_max_depth_can_exceed_default_up_to_daemon_cap() -> io::Result<()> {
+        const { assert!(MAX_WORKER_DEPTH > NESTED_WORKER_MAX_DEPTH_DEFAULT) };
+        let dir =
+            std::env::temp_dir().join(format!("krill-orch-depth-cap-test-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir)?;
+
+        // Missing settings.toml -> None configured, default 4.
+        assert_eq!(load_configured_nested_worker_max_depth(&dir), None);
+        assert_eq!(
+            load_nested_worker_max_depth(&dir),
+            NESTED_WORKER_MAX_DEPTH_DEFAULT
+        );
+
+        // Raised above default (e.g. 8) -> honored and accepted by validator.
+        fs::write(dir.join("settings.toml"), "nested_worker_max_depth = 8\n")?;
+        assert_eq!(load_configured_nested_worker_max_depth(&dir), Some(8));
+        assert_eq!(load_nested_worker_max_depth(&dir), 8);
+
+        let mut store = OrchestrationStore::default();
+        let run = store.create_run("deep-run", None)?;
+        store.validate_worker_start_with_depth(&run.id, None, "w8", 8, 8)?;
+        assert!(
+            store
+                .validate_worker_start_with_depth(&run.id, None, "w9", 9, 8)
+                .is_err()
+        );
+
+        // Above daemon hard cap -> clamped when loaded, rejected when passed directly.
+        fs::write(dir.join("settings.toml"), "nested_worker_max_depth = 99\n")?;
+        assert_eq!(
+            load_configured_nested_worker_max_depth(&dir),
+            Some(MAX_WORKER_DEPTH)
+        );
+        assert!(
+            store
+                .validate_worker_start_with_depth(
+                    &run.id,
+                    None,
+                    "w-over",
+                    1,
+                    MAX_WORKER_DEPTH.saturating_add(1),
+                )
+                .is_err()
+        );
+
+        fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_archive_script_trust_mirrors_krilld_rules() -> io::Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("krill-archive-trust-test-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let repo = root.join("repo");
+        let state = root.join("state");
+        fs::create_dir_all(&repo)?;
+        fs::create_dir_all(&state)?;
+
+        assert_eq!(
+            inspect_archive_script_trust(&repo, Some(&state))?,
+            ArchiveScriptTrust::None
+        );
+
+        // Repo-defined archive hook without setup-trust entry is Untrusted.
+        let script = "echo archive-hook";
+        fs::write(
+            repo.join("krill.toml"),
+            format!("[worktree]\narchive = \"{script}\"\n"),
+        )?;
+        assert_eq!(
+            inspect_archive_script_trust(&repo, Some(&state))?,
+            ArchiveScriptTrust::Untrusted
+        );
+        assert_eq!(
+            inspect_archive_script_trust(&repo, None)?,
+            ArchiveScriptTrust::Untrusted
+        );
+
+        // Approving its digest in setup-trust marks it Trusted.
+        let canon = crate::os::canonicalize(&repo)?;
+        let digest = archive_script_digest_hex(&canon, script);
+        fs::write(state.join("setup-trust"), format!("{digest}\n"))?;
+        assert_eq!(
+            inspect_archive_script_trust(&repo, Some(&state))?,
+            ArchiveScriptTrust::Trusted
+        );
+
+        // Empty native value disables inherited orca.yaml archive hook.
+        fs::write(repo.join("orca.yaml"), "scripts:\n  archive: echo orca\n")?;
+        fs::write(repo.join("krill.toml"), "[worktree]\narchive = \"\"\n")?;
+        assert_eq!(
+            inspect_archive_script_trust(&repo, Some(&state))?,
+            ArchiveScriptTrust::None
+        );
+
+        fs::remove_dir_all(&root).ok();
         Ok(())
     }
 }

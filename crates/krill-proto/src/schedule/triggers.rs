@@ -131,11 +131,35 @@ pub fn run_claims_once(run: &ScheduleRun) -> bool {
     run.trigger.as_deref() != Some("manual") && !is_skipped_phase(&run.phase)
 }
 
+/// Returns `true` when a run recorded at `run_minute` could belong to a schedule incarnation
+/// created at `created_at_ms`. Runs recorded in earlier epoch minutes (`run_minute < created_at_ms / 60_000`)
+/// belong to a previous incarnation of the same schedule ID and are ignored, while same-minute runs
+/// are preserved.
+#[must_use]
+pub const fn run_at_or_after_creation(run_minute: u64, created_at_ms: Option<u64>) -> bool {
+    match created_at_ms {
+        Some(created_ms) => run_minute >= created_ms.wrapping_div(60_000),
+        None => true,
+    }
+}
+
 /// Whether this one-shot automation's single run has already been claimed (started/spawned/finished/failed).
 /// Coalesces raw journal records first so a `started` -> `skipped` / `skipped_*` run never burns the one-shot.
 #[must_use]
 pub fn once_claimed(runs: &[ScheduleRun]) -> bool {
     coalesce_runs(runs).iter().any(run_claims_once)
+}
+
+/// Whether a one-shot automation created at `created_at_ms` has already had its run claimed,
+/// ignoring historical runs from earlier incarnations of the same schedule ID.
+#[must_use]
+pub fn once_claimed_since(runs: &[ScheduleRun], created_at_ms: Option<u64>) -> bool {
+    let relevant: Vec<ScheduleRun> = runs
+        .iter()
+        .filter(|run| run_at_or_after_creation(run.minute, created_at_ms))
+        .cloned()
+        .collect();
+    once_claimed(&relevant)
 }
 
 /// Whether this one-shot automation's claimed run has reached a final state and may be auto-cleaned.
@@ -147,6 +171,18 @@ pub fn once_run_finished(runs: &[ScheduleRun]) -> bool {
         .filter(|run| run_claims_once(run))
         .peekable();
     claimed.peek().is_some() && claimed.all(|run| is_final_run_phase(&run.phase))
+}
+
+/// Whether a one-shot automation created at `created_at_ms` has reached a final state and may be
+/// auto-cleaned, ignoring historical runs from earlier incarnations of the same schedule ID.
+#[must_use]
+pub fn once_run_finished_since(runs: &[ScheduleRun], created_at_ms: Option<u64>) -> bool {
+    let relevant: Vec<ScheduleRun> = runs
+        .iter()
+        .filter(|run| run_at_or_after_creation(run.minute, created_at_ms))
+        .cloned()
+        .collect();
+    once_run_finished(&relevant)
 }
 
 /// Whether the given event delivery key already reached this run (directly or folded).
@@ -898,5 +934,50 @@ pub fn matches_event(trigger: &AutomationEventTrigger, event: &AutomationIncomin
             }
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod once_recreation_tests {
+    use super::*;
+
+    #[test]
+    fn once_helpers_ignore_runs_predating_recreated_schedule_creation_and_keep_same_minute() {
+        let old_finished = vec![
+            ScheduleRun {
+                id: "wait-deploy".into(),
+                minute: 100,
+                phase: "started".into(),
+                trigger: Some("event".into()),
+                ..Default::default()
+            },
+            ScheduleRun {
+                id: "wait-deploy".into(),
+                minute: 100,
+                phase: "finished".into(),
+                trigger: Some("event".into()),
+                status: Some(0),
+                ..Default::default()
+            },
+        ];
+
+        // Recreated in a later minute: historical runs must not claim or finish the new schedule.
+        let recreated_at_ms = Some(105_u64.saturating_mul(60_000).saturating_add(12_345));
+        assert!(!run_at_or_after_creation(100, recreated_at_ms));
+        assert!(!once_claimed_since(&old_finished, recreated_at_ms));
+        assert!(!once_run_finished_since(&old_finished, recreated_at_ms));
+
+        // Same-minute run (created mid-minute 100, ran in minute 100) must still be counted.
+        let same_minute_created_ms = Some(100_u64.saturating_mul(60_000).saturating_add(45_000));
+        assert!(run_at_or_after_creation(100, same_minute_created_ms));
+        assert!(once_claimed_since(&old_finished, same_minute_created_ms));
+        assert!(once_run_finished_since(
+            &old_finished,
+            same_minute_created_ms
+        ));
+
+        // Legacy entries without created_at_ms preserve previous behavior.
+        assert!(once_claimed_since(&old_finished, None));
+        assert!(once_run_finished_since(&old_finished, None));
     }
 }
