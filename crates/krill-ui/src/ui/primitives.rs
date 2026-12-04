@@ -965,6 +965,13 @@ fn start_titlebar_window_move(window: &mut gpui::Window, cx: &mut gpui::App) {
 ///
 /// `window.use_keyed_state` 대신 `App` 전역 상태를 써서 렌더 패스 밖에서 호출되는 단위 테스트
 /// 헬퍼(예: `render_bot_panel` 직접 호출)에서도 안전하게 동작한다.
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        clippy::needless_pass_by_value,
+        reason = "macOS consumes key into ElementId for titlebar drag state"
+    )
+)]
 pub fn titlebar_chrome(
     el: Stateful<Div>,
     key: impl Into<ElementId>,
