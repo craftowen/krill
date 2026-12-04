@@ -119,10 +119,11 @@ pub fn evaluate_repo(
     let mut verdicts = Vec::with_capacity(entries.len());
 
     for (idx, entry) in entries.iter().enumerate() {
-        let is_main = idx == 0 || entry.path == main_path;
-        let has_nested = entries
-            .iter()
-            .any(|other| other.path != entry.path && other.path.starts_with(&entry.path));
+        let is_main = idx == 0 || krill_proto::path::equivalent(&entry.path, &main_path);
+        let has_nested = entries.iter().any(|other| {
+            !krill_proto::path::equivalent(&other.path, &entry.path)
+                && krill_proto::path::within(&other.path, &entry.path)
+        });
         let facts = collect_facts(
             q,
             &main_path,
@@ -235,6 +236,7 @@ pub fn run_repo_cleanup(
                     q,
                     &verdict,
                     &config.worktree.symlinks,
+                    config.worktree.archive.as_deref(),
                     live_session_cwds,
                     ctx,
                     &policy,
@@ -253,19 +255,23 @@ pub fn run_repo_cleanup(
                     continue;
                 }
 
-                // `remove_with_state(force: false)` treats ignored files as dirty. Only pass
-                // `force: true` when policy explicitly allows discarding ignored files
-                // (`CleanupKeepWhen::Uncommitted`) AND re-check verified zero uncommitted,
-                // untracked, active-git-op, or unpushed work.
-                let allow_ignored_force =
+                // Permit removing ignored-only worktrees under `CleanupKeepWhen::Uncommitted`
+                // via `RemoveOptions::allow_ignored` while keeping `req.force = false` so archive
+                // trust, archive hook errors, and dirty-file protection remain strictly enforced.
+                let allow_ignored =
                     policy.keep_when == CleanupKeepWhen::Uncommitted && has_only_ignored;
                 let req = RemoveWorktree {
                     repo: verdict.repo.as_os_str().as_bytes().to_vec(),
                     path: verdict.path.as_os_str().as_bytes().to_vec(),
-                    force: allow_ignored_force,
+                    force: false,
                 };
                 let lineage_key = krill_proto::orchestration::worktree_key(&verdict.path);
-                match super::remove_with_state(q, &req, ctx.state_dir.as_deref()) {
+                match super::remove::remove_with_state_options(
+                    q,
+                    &req,
+                    ctx.state_dir.as_deref(),
+                    super::remove::RemoveOptions { allow_ignored },
+                ) {
                     Ok(removed) => {
                         if let Some(dir) = ctx.state_dir.as_deref() {
                             WorktreeStore::mutate(dir, |store| {
@@ -306,6 +312,7 @@ pub fn run_repo_cleanup(
                     q,
                     &verdict,
                     &config.worktree.symlinks,
+                    config.worktree.archive.as_deref(),
                     live_session_cwds,
                     ctx,
                     &policy,
@@ -474,6 +481,7 @@ fn recheck_before_action(
     q: &GitQueue,
     original: &WorkspaceCleanupVerdict,
     symlinks: &[String],
+    archive_script: Option<&str>,
     live_session_cwds: &mut dyn FnMut() -> Option<Vec<PathBuf>>,
     ctx: &CleanupContext,
     policy: &WorkspaceCleanupPolicy,
@@ -486,7 +494,7 @@ fn recheck_before_action(
         ),
         None => (false, true),
     };
-    let is_main = original.path == original.repo;
+    let is_main = krill_proto::path::equivalent(&original.path, &original.repo);
     // A worker's worktree may have been re-used by a new dispatch since evaluation.
     let still_released_worker = original.reason == Some(CleanupRuleReason::OrchestrationWorker)
         && {
@@ -547,6 +555,12 @@ fn recheck_before_action(
         }
     }
 
+    if let Some(script) = archive_script {
+        let trusted = super::is_setup_trusted(ctx.state_dir.as_deref(), &original.repo, script)
+            .unwrap_or(false);
+        facts.has_untrusted_archive_script = !trusted;
+    }
+
     let has_only_ignored = !facts.has_uncommitted_changes
         && !facts.has_active_git_operation
         && !facts.git_status_unknown
@@ -570,7 +584,7 @@ fn inspect_status(
 ) -> Result<WorktreeGitStatus, String> {
     let mut args: Vec<OsString> = vec![
         OsString::from("-C"),
-        wt.as_os_str().to_owned(),
+        krill_proto::os::shell_path(wt).into_os_string(),
         OsString::from("status"),
         OsString::from("--porcelain"),
         OsString::from("-z"),
@@ -639,7 +653,7 @@ fn is_symlink_path(wt: &Path, rel: &str) -> bool {
 fn has_active_git_operation(q: &GitQueue, repo: &Path, wt: &Path) -> bool {
     let args: Vec<OsString> = vec![
         OsString::from("-C"),
-        wt.as_os_str().to_owned(),
+        krill_proto::os::shell_path(wt).into_os_string(),
         OsString::from("rev-parse"),
         OsString::from("--path-format=absolute"),
         OsString::from("--git-dir"),
@@ -667,13 +681,14 @@ fn inspect_commit_relation(
     main_path: &Path,
     wt: &Path,
 ) -> Result<CommitRelation, String> {
+    let wt_arg = krill_proto::os::shell_path(wt).into_os_string();
     let wt_head = text(
         git(
             q,
             main_path,
             [
                 OsString::from("-C"),
-                wt.as_os_str().to_owned(),
+                wt_arg.clone(),
                 OsString::from("rev-parse"),
                 OsString::from("HEAD"),
             ],
@@ -717,7 +732,7 @@ fn inspect_commit_relation(
             main_path,
             [
                 OsString::from("-C"),
-                wt.as_os_str().to_owned(),
+                wt_arg.clone(),
                 OsString::from("rev-parse"),
                 OsString::from("--abbrev-ref"),
                 OsString::from("--symbolic-full-name"),
@@ -731,7 +746,7 @@ fn inspect_commit_relation(
                     main_path,
                     [
                         OsString::from("-C"),
-                        wt.as_os_str().to_owned(),
+                        wt_arg,
                         OsString::from("rev-list"),
                         OsString::from("--count"),
                         OsString::from("@{u}..HEAD"),
@@ -845,11 +860,9 @@ fn canonicalize_set(paths: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
 
 fn has_live_session_in(wt: &Path, live_cwds: &[PathBuf]) -> bool {
     let wt_canon = krill_proto::os::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
-    live_cwds.iter().any(|cwd| {
-        cwd == &wt_canon
-            || cwd.starts_with(&wt_canon)
-            || krill_proto::path::equivalent(cwd, &wt_canon)
-    })
+    live_cwds
+        .iter()
+        .any(|cwd| krill_proto::path::within(cwd, &wt_canon))
 }
 
 fn set_contains_path(set: &BTreeSet<PathBuf>, path: &Path) -> bool {
@@ -1432,6 +1445,82 @@ mod tests {
                 .iter()
                 .filter(|r| r.verdict.path == wt_busy_later || r.verdict.path == wt_unknown)
                 .all(|r| r.kept_on_recheck)
+        );
+    }
+
+    #[test]
+    fn has_live_session_in_uses_windows_safe_within_containment() {
+        let wt = Path::new(r"\\?\C:\Users\Dev\Worktrees\wt-a");
+        let child_mixed = vec![PathBuf::from("c:/users/dev/worktrees/wt-a/packages/app")];
+        let sibling = vec![PathBuf::from(r"C:\Users\Dev\Worktrees\wt-a-2\src")];
+        assert!(has_live_session_in(wt, &child_mixed));
+        assert!(!has_live_session_in(wt, &sibling));
+    }
+
+    #[test]
+    fn ignored_only_uncommitted_cleanup_does_not_bypass_failing_archive_hook() {
+        let run_in = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let f = fixture("cleanup-allow-ignored-archive");
+        fs::create_dir_all(&f.root).unwrap();
+        let state = f.dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        fs::write(f.repo.join(".gitignore"), "*.log\n").unwrap();
+        f.git(&["add", ".gitignore"]);
+        f.git(&["commit", "-m", "add gitignore"]);
+
+        let wt = f.root.join("wt-ignored");
+        f.git(&["worktree", "add", "-b", "feat-ig", wt.to_str().unwrap()]);
+        let wt = krill_proto::os::canonicalize(&wt).unwrap();
+        fs::write(wt.join("f.txt"), "feature\n").unwrap();
+        run_in(&wt, &["add", "."]);
+        run_in(&wt, &["commit", "-m", "feat"]);
+        f.git(&["merge", "--no-ff", "-m", "merge feat-ig", "feat-ig"]);
+
+        // Add ignored-only artifact in wt.
+        fs::write(wt.join("build.log"), "ignored\n").unwrap();
+
+        // Configure a trusted but failing archive hook.
+        fs::write(
+            f.repo.join("krill.toml"),
+            "[worktree]\narchive = \"exit 1\"\n",
+        )
+        .unwrap();
+        let repo_canon = krill_proto::os::canonicalize(&f.repo).unwrap();
+        super::super::remember(
+            &state.join(super::super::TRUST_FILE),
+            &super::super::digest(&repo_canon, "exit 1"),
+        )
+        .unwrap();
+
+        let policy = WorkspaceCleanupPolicy {
+            merged: CleanupRule::toggle(true),
+            keep_when: CleanupKeepWhen::Uncommitted,
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let ctx = CleanupContext {
+            policy,
+            state_dir: Some(state),
+            ..CleanupContext::default()
+        };
+        let mut no_live = || Some(Vec::new());
+        let report = run_repo_cleanup(&f.queue, &f.repo, &ctx, false, &mut no_live).unwrap();
+        assert_eq!(report.counts.removed, 0);
+        assert_eq!(report.counts.failed, 1);
+        assert!(
+            wt.exists(),
+            "failing archive hook must block removal even when worktree only has ignored files"
         );
     }
 }

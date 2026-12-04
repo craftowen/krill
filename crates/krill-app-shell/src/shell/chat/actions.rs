@@ -802,6 +802,9 @@ impl Shell {
         };
         let host = self.layout.host(pane).clone();
         let key = (host.clone(), session);
+        if self.chat.fork_rewind_tasks.contains_key(&key) {
+            return;
+        }
         let Some(turn_index) = self
             .chat
             .logs
@@ -819,6 +822,11 @@ impl Shell {
             .position(|t| t.root.contains(pane))
             .unwrap_or_else(|| self.layout.active());
         let target = self.target_for_host(&host);
+        if host.is_remote() && target.is_none() {
+            self.notice = Some(ctext::FORK_FAILED.get().to_owned());
+            cx.notify();
+            return;
+        }
         let call = krill_app_core::agent_history::daemon_call_for(target);
         #[cfg(test)]
         let call = self.chat.poll_call.clone().unwrap_or(call);
@@ -873,6 +881,9 @@ impl Shell {
         };
         let host = self.layout.host(pane).clone();
         let key = (host.clone(), session);
+        if self.chat.fork_rewind_tasks.contains_key(&key) {
+            return;
+        }
         let Some(turn_index) = self
             .chat
             .logs
@@ -884,6 +895,11 @@ impl Shell {
             return;
         };
         let target = self.target_for_host(&host);
+        if host.is_remote() && target.is_none() {
+            self.notice = Some(ctext::REWIND_FAILED.get().to_owned());
+            cx.notify();
+            return;
+        }
         let call = krill_app_core::agent_history::daemon_call_for(target);
         #[cfg(test)]
         let call = self.chat.poll_call.clone().unwrap_or(call);
@@ -905,12 +921,47 @@ impl Shell {
                         session: target_session,
                         retained_turns,
                     }) => {
-                        if target_session != session {
-                            this.change(true, cx, |l| {
-                                l.rebind_session(&host, session, target_session);
-                            });
-                        }
                         let target_key = (host.clone(), target_session);
+                        if target_session != session {
+                            let bot_sidebar_rebound = this.sidebar.update(cx, |sidebar, cx| {
+                                sidebar.rebind_bot_session(&host, session, target_session, cx)
+                            });
+                            let bot_ui_rebound =
+                                this.rebind_bot_session_ui(&host, session, target_session);
+                            this.change_with_policy_and_hook(
+                                true,
+                                super::super::close::Policy::Preserve,
+                                cx,
+                                |l| l.rebind_session(&host, session, target_session),
+                                |this, rebound_panes| {
+                                    this.rebind_chat_session(
+                                        &host,
+                                        session,
+                                        target_session,
+                                        &rebound_panes,
+                                    );
+                                },
+                            );
+                            this.on_chat_session_rebound(&host, session, target_session, cx);
+                            if bot_sidebar_rebound || bot_ui_rebound {
+                                this.refresh_bots_for_host(&host, true, cx);
+                            }
+                        }
+                        // Cancel any in-flight poll and advance poll_generations so a stale
+                        // pre-rewind poll cannot overwrite the rewound conversation.
+                        this.chat.poll_tasks.remove(&done_key);
+                        this.chat.poll_tasks.remove(&target_key);
+                        this.chat.next_poll_generation =
+                            this.chat.next_poll_generation.wrapping_add(1);
+                        let rewind_generation = this.chat.next_poll_generation;
+                        if target_key != done_key {
+                            this.chat
+                                .poll_generations
+                                .insert(target_key.clone(), rewind_generation);
+                        }
+                        this.chat
+                            .poll_generations
+                            .insert(done_key, rewind_generation);
                         let log = this.chat.logs.entry(target_key).or_default();
                         log.offset = 0;
                         log.reset_transcript();
@@ -920,7 +971,10 @@ impl Shell {
                                 .get()
                                 .replace("{n}", &retained_turns.to_string()),
                         );
-                        if this.layout.pane_exists(pane) {
+                        if this.layout.pane_exists(pane)
+                            && this.layout.host(pane) == &host
+                            && this.layout.session(pane) == Some(target_session)
+                        {
                             this.poll_session_chat(pane, target_session, cx);
                         }
                     }
@@ -1047,5 +1101,319 @@ mod fork_rewind_guard_tests {
             assert!(s.chat.request_tasks.contains_key(&key));
             assert!(!s.chat.fork_rewind_tasks.contains_key(&key));
         });
+    }
+
+    #[gpui::test]
+    fn fork_and_rewind_refuse_disconnected_remote_host_without_falling_back_to_local(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const SESSION: SessionId = SessionId(892);
+        let remote_host = HostId::Remote("offline-remote-host".into());
+        let (shell, cx) = open(cx, state_path("fork-rewind-disconnected-remote"));
+        let calls: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+
+        let pane = shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_host(pane, remote_host.clone());
+            s.layout.set_session(pane, SESSION);
+            s.layout.set_chat_view(pane, true);
+            // Remote host intentionally has no entry in `host_targets` (disconnected).
+            assert!(s.target_for_host(&remote_host).is_none());
+            s.chat.poll_call = Some(Arc::new(move |req: &Request| {
+                calls_ref.lock().unwrap().push(req.clone());
+                Ok(Reply::ChatSessionForked {
+                    session: SessionId(999),
+                    forked_conversation_id: "44444444-4444-4333-8444-555555555555".into(),
+                })
+            }));
+            s.apply_chat_poll(
+                SESSION,
+                ChatPollSnapshot {
+                    agent: "claude".into(),
+                    bound: true,
+                    items: vec![
+                        ChatItem {
+                            kind: ChatItemKind::User,
+                            text: "remote user".into(),
+                            ..Default::default()
+                        },
+                        ChatItem {
+                            kind: ChatItemKind::Assistant,
+                            text: "remote reply".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    session_id: "remote-sess".into(),
+                    transcript_path: "/remote/sess.jsonl".into(),
+                    ..Default::default()
+                },
+            );
+            cx.notify();
+            pane
+        });
+        cx.run_until_parked();
+
+        let key = (remote_host, SESSION);
+        shell.update(cx, |s, cx| {
+            s.fork_chat_from_turn(pane, 1, cx);
+            assert_eq!(s.notice.as_deref(), Some(ctext::FORK_FAILED.get()));
+            assert!(!s.chat.fork_rewind_tasks.contains_key(&key));
+
+            s.notice = None;
+            s.rewind_chat_to_turn(pane, 0, cx);
+            assert_eq!(s.notice.as_deref(), Some(ctext::REWIND_FAILED.get()));
+            assert!(!s.chat.fork_rewind_tasks.contains_key(&key));
+        });
+        cx.run_until_parked();
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "disconnected remote host must fail fast without invoking local krilld"
+        );
+    }
+
+    #[gpui::test]
+    fn fork_and_rewind_ignore_duplicate_requests_while_in_flight(cx: &mut gpui::TestAppContext) {
+        const SESSION: SessionId = SessionId(893);
+        let (shell, cx) = open(cx, state_path("fork-rewind-inflight-guard"));
+        let calls: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+
+        let pane = shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_session(pane, SESSION);
+            s.layout.set_chat_view(pane, true);
+            s.chat.poll_call = Some(Arc::new(move |req: &Request| {
+                calls_ref.lock().unwrap().push(req.clone());
+                Ok(Reply::ChatSessionForked {
+                    session: SessionId(894),
+                    forked_conversation_id: "33333333-3333-4333-8444-555555555555".into(),
+                })
+            }));
+            s.apply_chat_poll(
+                SESSION,
+                ChatPollSnapshot {
+                    agent: "claude".into(),
+                    bound: true,
+                    items: vec![
+                        ChatItem {
+                            kind: ChatItemKind::User,
+                            text: "first user".into(),
+                            ..Default::default()
+                        },
+                        ChatItem {
+                            kind: ChatItemKind::Assistant,
+                            text: "first reply".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    session_id: "inflight-guard".into(),
+                    transcript_path: "/fake/inflight-guard.jsonl".into(),
+                    ..Default::default()
+                },
+            );
+            let key = super::super::local_key(SESSION);
+            // Simulate an already in-flight fork/rewind task for this session.
+            let pending = cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+            });
+            s.chat.fork_rewind_tasks.insert(key, pending);
+            cx.notify();
+            pane
+        });
+        cx.run_until_parked();
+
+        shell.update(cx, |s, cx| {
+            s.fork_chat_from_turn(pane, 1, cx);
+            s.rewind_chat_to_turn(pane, 0, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "duplicate fork/rewind calls while a task is in flight must return early without sending RPCs"
+        );
+        let key = super::super::local_key(SESSION);
+        shell.read_with(cx, |s, _| {
+            assert!(
+                s.chat.fork_rewind_tasks.contains_key(&key),
+                "in-flight fork/rewind task must remain intact"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn rewind_rebinds_chat_state_bumps_poll_generation_and_skips_poll_if_navigated(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::agent_history::{Action, Response};
+
+        const OLD_SESSION: SessionId = SessionId(895);
+        const NEW_SESSION: SessionId = SessionId(896);
+        const OTHER_SESSION: SessionId = SessionId(897);
+
+        let (shell, cx) = open(cx, state_path("rewind-rebind-and-poll-guard"));
+        let calls: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+
+        let pane = shell.update(cx, |s, cx| {
+            s.paths = Some(krill_proto::daemon::Paths {
+                socket: "/unused".into(),
+                holder: "/unused".into(),
+                krilld: "/unused".into(),
+            });
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_session(pane, OLD_SESSION);
+            s.layout.set_chat_view(pane, true);
+            s.chat.poll_call = Some(Arc::new(move |req: &Request| {
+                calls_ref.lock().unwrap().push(req.clone());
+                match req {
+                    Request::RewindChatSession { .. } => Ok(Reply::ChatSessionRewound {
+                        session: NEW_SESSION,
+                        retained_turns: 1,
+                    }),
+                    Request::AgentHistory(Action::ChatPoll { .. }) => Ok(Reply::AgentHistory(
+                        Response::ChatPolled(ChatPollSnapshot {
+                            agent: "claude".into(),
+                            bound: true,
+                            items: vec![ChatItem {
+                                kind: ChatItemKind::User,
+                                text: "rewound user".into(),
+                                ..Default::default()
+                            }],
+                            session_id: "rewound-session".into(),
+                            transcript_path: "/fake/rewound.jsonl".into(),
+                            ..Default::default()
+                        }),
+                    )),
+                    _ => Err(std::io::ErrorKind::InvalidInput.into()),
+                }
+            }));
+            s.apply_chat_poll(
+                OLD_SESSION,
+                ChatPollSnapshot {
+                    agent: "claude".into(),
+                    bound: true,
+                    items: vec![
+                        ChatItem {
+                            kind: ChatItemKind::User,
+                            text: "turn 0".into(),
+                            ..Default::default()
+                        },
+                        ChatItem {
+                            kind: ChatItemKind::Assistant,
+                            text: "reply 0".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    session_id: "old-session".into(),
+                    transcript_path: "/fake/old.jsonl".into(),
+                    ..Default::default()
+                },
+            );
+            let old_key = super::super::local_key(OLD_SESSION);
+            s.chat
+                .sent_history
+                .insert(old_key.clone(), vec!["remembered prompt".into()]);
+            s.chat
+                .history_saved_draft
+                .insert(old_key.clone(), "in-progress draft".into());
+            let stale_poll = cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+            });
+            s.chat.poll_tasks.insert(old_key.clone(), stale_poll);
+            s.chat.poll_generations.insert(old_key, 1);
+            s.chat.next_poll_generation = 1;
+            cx.notify();
+            pane
+        });
+        cx.run_until_parked();
+
+        shell.update(cx, |s, cx| {
+            s.rewind_chat_to_turn(pane, 0, cx);
+        });
+        cx.run_until_parked();
+
+        let old_key = super::super::local_key(OLD_SESSION);
+        let new_key = super::super::local_key(NEW_SESSION);
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.layout.session(pane), Some(NEW_SESSION));
+            assert!(
+                !s.chat.sent_history.contains_key(&old_key),
+                "retired session must not retain orphaned sent_history"
+            );
+            assert_eq!(
+                s.chat.sent_history.get(&new_key),
+                Some(&vec!["remembered prompt".to_owned()])
+            );
+            assert_eq!(
+                s.chat.history_saved_draft.get(&new_key).map(String::as_str),
+                Some("in-progress draft")
+            );
+            assert!(
+                s.chat.poll_generations.get(&old_key).copied().unwrap_or(0) > 1,
+                "rewind must bump poll_generations for retired key"
+            );
+            assert!(
+                s.chat.poll_generations.get(&new_key).copied().unwrap_or(0) > 1,
+                "rewind must bump poll_generations for target key"
+            );
+        });
+        let sent = calls.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|r| matches!(
+                r,
+                Request::AgentHistory(Action::ChatPoll {
+                    session,
+                    ..
+                }) if *session == NEW_SESSION
+            )),
+            "rewind must poll the rebound target session when pane still shows it"
+        );
+
+        // If the pane navigates elsewhere while rewind is in flight, completion must NOT poll
+        // the rewound target session into the navigated pane.
+        calls.lock().unwrap().clear();
+        let calls_nav = Arc::clone(&calls);
+        shell.update(cx, |s, cx| {
+            s.chat.poll_call = Some(Arc::new(move |req: &Request| {
+                calls_nav.lock().unwrap().push(req.clone());
+                if matches!(req, Request::RewindChatSession { .. }) {
+                    return Ok(Reply::ChatSessionRewound {
+                        session: NEW_SESSION,
+                        retained_turns: 1,
+                    });
+                }
+                Ok(Reply::AgentHistory(Response::ChatPolled(
+                    ChatPollSnapshot::default(),
+                )))
+            }));
+            s.rewind_chat_to_turn(pane, 0, cx);
+            // Navigate the pane away before the queued rewind RPC task finishes.
+            s.layout.set_session(pane, OTHER_SESSION);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.layout.session(pane), Some(OTHER_SESSION));
+        });
+        let nav_sent = calls.lock().unwrap().clone();
+        assert!(
+            nav_sent
+                .iter()
+                .any(|r| matches!(r, Request::RewindChatSession { .. })),
+            "rewind RPC must have executed"
+        );
+        assert!(
+            !nav_sent
+                .iter()
+                .any(|r| matches!(r, Request::AgentHistory(Action::ChatPoll { .. }))),
+            "rewind completion must not poll a pane that navigated to a different session"
+        );
     }
 }

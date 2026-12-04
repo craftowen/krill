@@ -42,7 +42,7 @@ fn apply_schedule_edit(
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            "schedule ID already exists",
+            text::ERR_SCHEDULE_ID_EXISTS.get(),
         ));
     }
     let existing = if let Some(id) = editing_id {
@@ -51,7 +51,10 @@ fn apply_schedule_edit(
             .iter()
             .position(|s| s.id == id)
             .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "schedule no longer exists")
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    text::ERR_SCHEDULE_NOT_FOUND.get(),
+                )
             })?;
         schedules.schedule.remove(index)
     } else {
@@ -5127,5 +5130,58 @@ mod tests {
         });
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn apply_schedule_edit_errors_use_localized_i18n_messages() {
+        use crate::i18n::Language;
+
+        assert_eq!(
+            text::ERR_SCHEDULE_ID_EXISTS.in_language(Language::En),
+            "schedule ID already exists"
+        );
+        assert_eq!(
+            text::ERR_SCHEDULE_NOT_FOUND.in_language(Language::En),
+            "schedule no longer exists"
+        );
+        assert_ne!(
+            text::ERR_SCHEDULE_ID_EXISTS.in_language(Language::Ko),
+            text::ERR_SCHEDULE_ID_EXISTS.in_language(Language::En)
+        );
+        assert_ne!(
+            text::ERR_SCHEDULE_NOT_FOUND.in_language(Language::Ko),
+            text::ERR_SCHEDULE_NOT_FOUND.in_language(Language::En)
+        );
+
+        let mut schedules = Schedules {
+            schedule: vec![Schedule {
+                id: "existing".into(),
+                ..Schedule::default()
+            }],
+        };
+
+        let dup_err = apply_schedule_edit(
+            &mut schedules,
+            None,
+            Schedule {
+                id: "existing".into(),
+                ..Schedule::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(dup_err.to_string(), text::ERR_SCHEDULE_ID_EXISTS.get());
+
+        let missing_err = apply_schedule_edit(
+            &mut schedules,
+            Some("deleted-elsewhere"),
+            Schedule {
+                id: "deleted-elsewhere".into(),
+                ..Schedule::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(missing_err.to_string(), text::ERR_SCHEDULE_NOT_FOUND.get());
     }
 }

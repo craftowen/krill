@@ -826,6 +826,22 @@ impl Shell {
     }
 
     pub(super) fn refresh_all_bot_hosts(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.refresh_bot_hosts_with_force(cx, |_| force);
+    }
+
+    pub(super) fn refresh_bot_hosts_after_sync(
+        &mut self,
+        reconnected_hosts: &[krill_app_core::hosts::HostId],
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_bot_hosts_with_force(cx, |host| reconnected_hosts.contains(host));
+    }
+
+    fn refresh_bot_hosts_with_force(
+        &mut self,
+        cx: &mut Context<Self>,
+        should_force: impl Fn(&krill_app_core::hosts::HostId) -> bool,
+    ) {
         let active = self.active_bot_hosts(cx);
         self.prune_inactive_bot_hosts(&active, cx);
         if active.is_empty() {
@@ -848,6 +864,7 @@ impl Shell {
             }));
         }
         for host in active {
+            let force = should_force(&host);
             self.refresh_bots_for_host(&host, force, cx);
         }
     }
@@ -948,6 +965,7 @@ impl Shell {
 
         state.in_flight = true;
         state.dirty = false;
+        state.retry_task = None;
         state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
         let host_owned = host.clone();
@@ -1112,4 +1130,123 @@ fn bot_retry_backoff(consecutive_failures: u32) -> std::time::Duration {
         _ => 60,
     };
     std::time::Duration::from_secs(secs)
+}
+
+#[cfg(all(test, unix))]
+mod retry_backoff_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::shell::Link;
+    use crate::shell::tests::{open, state_path};
+    use krill_app_core::hosts::{HostId, HostStatus, RemoteHostSpec};
+    use krill_proto::bots::{BotRpcRequest, BotRpcResponse};
+
+    #[gpui::test]
+    fn starting_fetch_clears_retry_task_and_sync_without_reconnect_respects_backoff(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, cx) = open(cx, state_path("bot-retry-backoff-guard"));
+        let remote_host = HostId::Remote("ssh-retry-host".into());
+        let remote_spec = RemoteHostSpec {
+            id: "ssh-retry-host".into(),
+            label: "SSH Retry".into(),
+            address: "ubuntu@ssh-retry-host".into(),
+            port: None,
+            identity_file: None,
+            remote_socket: None,
+        };
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let fail_rpc = Arc::new(AtomicBool::new(true));
+        let list_calls_bg = Arc::clone(&list_calls);
+        let fail_rpc_bg = Arc::clone(&fail_rpc);
+        let remote_rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+            if matches!(req, BotRpcRequest::ListBots) {
+                list_calls_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            if fail_rpc_bg.load(Ordering::SeqCst) {
+                return Err("transient ssh timeout".to_owned());
+            }
+            match req {
+                BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(Vec::new())),
+                BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(Vec::new())),
+                BotRpcRequest::ListAccessRequests { .. } => {
+                    Ok(BotRpcResponse::AccessRequests(Vec::new()))
+                }
+                BotRpcRequest::ListBotSessions { .. } => {
+                    Ok(BotRpcResponse::BotSessions(Vec::new()))
+                }
+                BotRpcRequest::ListGroupSummaries => Ok(BotRpcResponse::GroupSummaries(Vec::new())),
+                BotRpcRequest::ListSuggestions { .. } => {
+                    Ok(BotRpcResponse::Suggestions(Vec::new()))
+                }
+                BotRpcRequest::GetBotUpcoming { .. } => Ok(BotRpcResponse::Upcoming(
+                    krill_proto::bots::BotUpcoming::default(),
+                )),
+                _ => Ok(BotRpcResponse::Ok),
+            }
+        });
+
+        let remote_host_setup = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            s.link = Link::Up;
+            s.host_statuses = vec![(remote_spec, HostStatus::Connected)];
+            s.bot_rpc_overrides
+                .insert(remote_host_setup.clone(), remote_rpc);
+            s.refresh_bots_for_host(&remote_host_setup, true, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+        // Host is now in backoff (`next_retry_at` in the future). A host-sync refresh with no
+        // reconnected/invalidated hosts must NOT bypass backoff or fire another RPC.
+        let remote_host_check = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            let state = s.bot_ui.hosts.get_mut(&remote_host_check).unwrap();
+            assert!(state.next_retry_at.is_some());
+            // Arm a dummy pending retry_task to verify starting a real fetch clears it.
+            state.retry_task = Some(cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+            }));
+            s.refresh_bot_hosts_after_sync(&[], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            1,
+            "sync with no reconnected hosts must respect per-host retry backoff"
+        );
+        shell.read_with(cx, |s, _| {
+            assert!(
+                s.bot_ui
+                    .hosts
+                    .get(&remote_host)
+                    .is_some_and(|st| st.retry_task.is_some()),
+                "skipped backoff refresh should leave pending retry_task untouched"
+            );
+        });
+
+        // Once the host actually reconnects (`reconnected_hosts` contains it), the forced fetch
+        // starts immediately and clears the previously armed retry_task before completion.
+        fail_rpc.store(false, Ordering::SeqCst);
+        let remote_host_reconnect = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            s.refresh_bot_hosts_after_sync(std::slice::from_ref(&remote_host_reconnect), cx);
+            let state = s.bot_ui.hosts.get(&remote_host_reconnect).unwrap();
+            assert!(state.in_flight);
+            assert!(
+                state.retry_task.is_none(),
+                "starting a new fetch must cancel any prior scheduled retry_task"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            2,
+            "reconnected host must be force-refreshed once without a mid-flight duplicate"
+        );
+    }
 }

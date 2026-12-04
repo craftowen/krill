@@ -538,6 +538,11 @@ impl BotsManager {
         self.runtime.has_queued_turns(session_id)
     }
 
+    /// Non-blocking quiescence check for idle hibernation re-validation under session locks.
+    pub(crate) fn try_session_quiescent(&self, session_id: SessionId) -> Option<bool> {
+        self.runtime.try_session_quiescent(session_id)
+    }
+
     /// Routes an owner prompt through [`BotRuntime::deliver_owner_prompt`] after ensuring runtime
     /// bindings are rehydrated (`DAEMON-2`).
     pub(crate) fn deliver_owner_prompt_in(
@@ -1228,11 +1233,19 @@ impl BotsManager {
                 .map(|bot_id| (bot_id, sid))
         });
 
-        if let Some((ref caller_bot_id, _)) = caller_bot
-            && let Err(reason) =
-                authorize_bot_session_rpc(&self.store, &self.items, caller_bot_id, &req)
-        {
-            return BotRpcResponse::Error(reason);
+        if let Some((ref caller_bot_id, caller_sid)) = caller_bot {
+            let caller_is_owner_private = self
+                .runtime
+                .is_owner_private_session(caller_bot_id, caller_sid);
+            if let Err(reason) = authorize_bot_session_rpc(
+                &self.store,
+                &self.items,
+                caller_bot_id,
+                caller_is_owner_private,
+                &req,
+            ) {
+                return BotRpcResponse::Error(reason);
+            }
         }
 
         let default_actor = match &caller_bot {
@@ -3449,12 +3462,13 @@ fn authorize_bot_session_rpc(
     store: &BotStore,
     items: &BotItemsStore,
     caller_bot: &BotId,
+    caller_is_owner_private: bool,
     req: &BotRpcRequest,
 ) -> Result<(), String> {
     let deny = |why: &str| Err(format!("permission denied for bot session: {why}"));
     match req {
         BotRpcRequest::WithCapabilities { request, .. } => {
-            authorize_bot_session_rpc(store, items, caller_bot, request)
+            authorize_bot_session_rpc(store, items, caller_bot, caller_is_owner_private, request)
         }
         // Safe reads:
         BotRpcRequest::ListBots
@@ -3527,12 +3541,15 @@ fn authorize_bot_session_rpc(
             }
         }
 
-        // Self-scoped read: a bot may only inspect its own recent chats.
+        // Self-scoped read: only a bot's owner-private non-group session (`Home`/`Chat`,
+        // unlinked, no `group_key`) may inspect its own recent owner-private chats.
         BotRpcRequest::ListBotRecentChats { bot_id, .. } => {
-            if bot_id == caller_bot {
-                Ok(())
-            } else {
+            if bot_id != caller_bot {
                 deny("cannot read another bot's recent chats")
+            } else if !caller_is_owner_private {
+                deny("only owner-private bot sessions can read recent chats")
+            } else {
+                Ok(())
             }
         }
 
@@ -8632,10 +8649,19 @@ mod tests {
         let chat_a = SessionId(831);
         let ext_a = SessionId(832);
         let group_a = SessionId(833);
+        let group_keyed_chat_a = SessionId(836);
         let home_b = SessionId(834);
         let chat_b = SessionId(835);
         let mut peers = Vec::new();
-        for sid in [home_a, chat_a, ext_a, group_a, home_b, chat_b] {
+        for sid in [
+            home_a,
+            chat_a,
+            ext_a,
+            group_a,
+            group_keyed_chat_a,
+            home_b,
+            chat_b,
+        ] {
             peers.push(
                 reg.insert_mock_live_session_for_test(sid, state.clone())
                     .unwrap(),
@@ -8694,11 +8720,20 @@ mod tests {
                 BotSessionKind::Group,
                 None,
             );
+            mk(
+                group_keyed_chat_a,
+                &bot_a.id,
+                "Alpha Group-Keyed Chat",
+                BotSessionKind::Chat,
+                None,
+            );
             mk(home_b, &bot_b.id, "Beta Home", BotSessionKind::Home, None);
             mk(chat_b, &bot_b.id, "Beta Secret", BotSessionKind::Chat, None);
         }
+        mgr.runtime
+            .set_group_key_for_test(group_keyed_chat_a, "grp-1", "thr-1");
 
-        // Bot A reading its own recent chats succeeds and excludes External/Group sessions.
+        // Bot A's Home session reading its own recent chats succeeds and excludes External/Group sessions.
         let own_resp = mgr.handle_rpc_for_peer(
             &reg,
             Some(home_a),
@@ -8709,10 +8744,52 @@ mod tests {
             },
         );
         let BotRpcResponse::BotRecentChats(own_chats) = own_resp else {
-            panic!("expected BotRecentChats for own bot, got {own_resp:?}");
+            panic!("expected BotRecentChats for own Home session, got {own_resp:?}");
         };
         assert_eq!(own_chats.len(), 1);
         assert_eq!(own_chats[0].session_id, chat_a);
+
+        // Bot A's owner-private Chat session reading its own recent chats also succeeds.
+        let chat_resp = mgr.handle_rpc_for_peer(
+            &reg,
+            Some(chat_a),
+            false,
+            BotRpcRequest::ListBotRecentChats {
+                bot_id: bot_a.id.clone(),
+                exclude_session_id: Some(chat_a),
+            },
+        );
+        let BotRpcResponse::BotRecentChats(chat_recent) = chat_resp else {
+            panic!("expected BotRecentChats for own Chat session, got {chat_resp:?}");
+        };
+        assert_eq!(chat_recent.len(), 1);
+        assert_eq!(chat_recent[0].session_id, home_a);
+
+        // External, Group, and group-keyed sessions of Bot A MUST NOT read Bot A's recent chats.
+        for non_private_sid in [ext_a, group_a, group_keyed_chat_a] {
+            let denied = mgr.handle_rpc_for_peer(
+                &reg,
+                Some(non_private_sid),
+                false,
+                BotRpcRequest::ListBotRecentChats {
+                    bot_id: bot_a.id.clone(),
+                    exclude_session_id: None,
+                },
+            );
+            match denied {
+                BotRpcResponse::Error(msg) => {
+                    assert!(
+                        msg.contains("permission denied"),
+                        "expected permission denied for non-owner-private session, got: {msg}"
+                    );
+                }
+                other => {
+                    panic!(
+                        "expected permission denied for external/group ListBotRecentChats, got {other:?}"
+                    )
+                }
+            }
+        }
 
         // Bot A attempting to read Bot B's recent chats MUST be denied.
         let cross_resp = mgr.handle_rpc_for_peer(

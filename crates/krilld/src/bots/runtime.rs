@@ -476,6 +476,14 @@ impl BotRuntime {
     }
 
     #[cfg(all(test, unix))]
+    pub(crate) fn set_group_key_for_test(&self, sid: SessionId, group_id: &str, thread_id: &str) {
+        lock(&self.inner.turn_meta)
+            .entry(sid)
+            .or_default()
+            .group_key = Some((group_id.to_owned(), thread_id.to_owned()));
+    }
+
+    #[cfg(all(test, unix))]
     pub(crate) fn set_title_cli_override_for_test(&self, cli: Option<PathBuf>) {
         *lock(&self.inner.title_cli_override) = cli;
     }
@@ -2785,6 +2793,55 @@ impl BotRuntime {
         turn_meta
             .get(&sid)
             .is_some_and(|m| !m.pending_turns.is_empty())
+    }
+
+    /// Non-blocking quiescence check for idle hibernation re-validation under session locks.
+    ///
+    /// Returns:
+    /// - `Some(true)` when `id` is a bound bot session with no in-flight (`owner_turn_pending`)
+    ///   and no queued (`pending_turns`) turn,
+    /// - `Some(false)` when `id` is unbound or has an active or queued turn,
+    /// - `None` when either `sessions` or `turn_meta` is contended so callers holding session
+    ///   locks defer safely instead of forming an AB-BC-CA lock cycle.
+    #[must_use]
+    pub(crate) fn try_session_quiescent(&self, id: SessionId) -> Option<bool> {
+        let sessions = match self.inner.sessions.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let Some(binding) = sessions.get(&id) else {
+            return Some(false);
+        };
+        if binding.owner_turn_pending {
+            return Some(false);
+        }
+        let turn_meta = match self.inner.turn_meta.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let has_queued = turn_meta
+            .get(&id)
+            .is_some_and(|m| !m.pending_turns.is_empty());
+        Some(!has_queued)
+    }
+
+    /// Returns `true` when `sid` is bound to `bot_id` as an owner-private, non-group session
+    /// (`Home` or `Chat`, with no external `link_id` and no `group_key` in `turn_meta`).
+    #[must_use]
+    pub(crate) fn is_owner_private_session(&self, bot_id: &BotId, sid: SessionId) -> bool {
+        // Canonical lock order: `sessions` -> `turn_meta`.
+        let sessions = lock(&self.inner.sessions);
+        let meta_map = lock(&self.inner.turn_meta);
+        sessions.get(&sid).is_some_and(|b| {
+            &b.bot_id == bot_id
+                && is_owner_private_chat_session(b.kind, b.link_id.as_deref())
+                && meta_map
+                    .get(&sid)
+                    .and_then(|m| m.group_key.as_ref())
+                    .is_none()
+        })
     }
 
     /// Refreshes the in-memory `MEMORY.md` baseline snapshot for all live sessions of `bot_id`
@@ -5542,17 +5599,29 @@ impl RuntimeInner {
         }
 
         // Cache extracted fallback replies into `turn_meta` so subsequent turns do not re-read disk.
-        if !newly_cached.is_empty() {
-            let mut meta_map = lock(&self.turn_meta);
-            for (sid, reply) in newly_cached {
-                let entry = meta_map.entry(sid).or_default();
-                if entry.last_reply.is_none() {
-                    entry.last_reply = Some(reply);
-                }
-            }
-        }
+        self.cache_recent_chat_replies(newly_cached);
 
         recent_chats::select_recent_chats(candidates, exclude_session_id, now_ms)
+    }
+
+    /// Writes extracted fallback replies into `turn_meta` under canonical `sessions -> turn_meta`
+    /// lock order, skipping any session removed concurrently while polling disk so dead sessions
+    /// are never resurrected in `turn_meta`.
+    fn cache_recent_chat_replies(&self, newly_cached: Vec<(SessionId, String)>) {
+        if newly_cached.is_empty() {
+            return;
+        }
+        let sessions = lock(&self.sessions);
+        let mut meta_map = lock(&self.turn_meta);
+        for (sid, reply) in newly_cached {
+            if !sessions.contains_key(&sid) {
+                continue;
+            }
+            let entry = meta_map.entry(sid).or_default();
+            if entry.last_reply.is_none() {
+                entry.last_reply = Some(reply);
+            }
+        }
     }
 
     /// Computes a recent-chats context block for `session_id` if `session_id` is an owner-private
@@ -11548,5 +11617,136 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn try_session_quiescent_returns_none_when_contended_and_checks_turn_state() {
+        let rt = BotRuntime::new();
+        let sid = SessionId(701);
+
+        // Unbound session is not quiescent.
+        assert_eq!(rt.try_session_quiescent(sid), Some(false));
+
+        // Bind an idle session with no pending or queued turns.
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            sessions.insert(
+                sid,
+                BotSessionBinding {
+                    bot_id: BotId::new("bot-quiescent").unwrap(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Idle chat".to_owned(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        assert_eq!(rt.try_session_quiescent(sid), Some(true));
+
+        // Holding `sessions` must cause non-blocking `None` (no deadlock).
+        {
+            let _guard = lock(&rt.inner.sessions);
+            assert_eq!(rt.try_session_quiescent(sid), None);
+        }
+
+        // Holding `turn_meta` must also return `None` without blocking.
+        {
+            let _guard = lock(&rt.inner.turn_meta);
+            assert_eq!(rt.try_session_quiescent(sid), None);
+        }
+
+        // Active in-flight turn -> `Some(false)`.
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            if let Some(binding) = sessions.get_mut(&sid) {
+                binding.owner_turn_pending = true;
+            }
+        }
+        assert_eq!(rt.try_session_quiescent(sid), Some(false));
+
+        // Clear active turn, enqueue a follow-up turn -> `Some(false)`.
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            if let Some(binding) = sessions.get_mut(&sid) {
+                binding.owner_turn_pending = false;
+            }
+            let mut meta = lock(&rt.inner.turn_meta);
+            meta.entry(sid)
+                .or_default()
+                .pending_turns
+                .push_back(QueuedBotTurn {
+                    prompt: "queued follow-up".to_owned(),
+                    turn_seq: 2,
+                    link_id: None,
+                });
+        }
+        assert_eq!(rt.try_session_quiescent(sid), Some(false));
+
+        // Drain queued turn -> back to `Some(true)`.
+        {
+            let mut meta = lock(&rt.inner.turn_meta);
+            if let Some(entry) = meta.get_mut(&sid) {
+                entry.pending_turns.clear();
+            }
+        }
+        assert_eq!(rt.try_session_quiescent(sid), Some(true));
+    }
+
+    #[test]
+    fn cache_recent_chat_replies_skips_removed_sessions_without_resurrecting_turn_meta() {
+        let rt = BotRuntime::new();
+        let live_sid = SessionId(702);
+        let removed_sid = SessionId(703);
+
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            sessions.insert(
+                live_sid,
+                BotSessionBinding {
+                    bot_id: BotId::new("bot-cache").unwrap(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Live chat".to_owned(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+
+        rt.inner.cache_recent_chat_replies(vec![
+            (live_sid, "Live cached reply".to_owned()),
+            (removed_sid, "Ghost reply for removed session".to_owned()),
+        ]);
+
+        let meta = lock(&rt.inner.turn_meta);
+        assert_eq!(
+            meta.get(&live_sid).and_then(|m| m.last_reply.as_deref()),
+            Some("Live cached reply")
+        );
+        assert!(
+            !meta.contains_key(&removed_sid),
+            "removed session must never be resurrected in turn_meta"
+        );
     }
 }

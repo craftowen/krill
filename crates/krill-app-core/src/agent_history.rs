@@ -229,6 +229,8 @@ fn workflow_call_with_timeouts(
     })
 }
 
+const FORK_REWIND_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn daemon_call_for(target: Option<HostTarget>) -> Call {
     daemon_call_with_timeouts(target, Duration::from_secs(10), Duration::from_secs(2))
 }
@@ -237,7 +239,20 @@ fn is_retryable_request(req: &Request) -> bool {
     !matches!(
         req,
         Request::AgentHistory(Action::Resume(_) | Action::ResumeVault(_))
+            | Request::ForkChatSession { .. }
+            | Request::RewindChatSession { .. }
     )
+}
+
+fn read_timeout_for_request(req: &Request, default_read_timeout: Duration) -> Duration {
+    if matches!(
+        req,
+        Request::ForkChatSession { .. } | Request::RewindChatSession { .. }
+    ) {
+        default_read_timeout.max(FORK_REWIND_READ_TIMEOUT)
+    } else {
+        default_read_timeout
+    }
 }
 
 fn daemon_call_with_timeouts(
@@ -269,9 +284,10 @@ fn daemon_call_with_timeouts(
                     let conn = resolved.connect(&hello).map_err(io::Error::other)?;
                     (conn, epoch, false)
                 };
+            let effective_read_timeout = read_timeout_for_request(req, read_timeout);
             if let Err(err) = conn
                 .stream
-                .set_read_timeout(Some(read_timeout))
+                .set_read_timeout(Some(effective_read_timeout))
                 .and_then(|()| conn.stream.set_write_timeout(Some(write_timeout)))
             {
                 if attempt == 0 && (from_pool || should_reconnect_ipc(&err)) {
@@ -1725,5 +1741,37 @@ mod reconnect_tests {
         done_tx.send(()).ok();
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fork_and_rewind_requests_are_not_retryable_and_use_extended_read_timeout() {
+        let fork = Request::ForkChatSession {
+            session: SessionId(7),
+            turn_index: 1,
+            message_id: None,
+        };
+        let rewind = Request::RewindChatSession {
+            session: SessionId(7),
+            turn_index: 1,
+            message_id: None,
+        };
+        assert!(!is_retryable_request(&fork));
+        assert!(!is_retryable_request(&rewind));
+        assert!(is_retryable_request(&Request::AgentHistory(Action::Scan)));
+        assert_eq!(
+            read_timeout_for_request(&fork, Duration::from_secs(10)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            read_timeout_for_request(&rewind, Duration::from_secs(10)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            read_timeout_for_request(
+                &Request::AgentHistory(Action::Scan),
+                Duration::from_secs(10),
+            ),
+            Duration::from_secs(10)
+        );
     }
 }

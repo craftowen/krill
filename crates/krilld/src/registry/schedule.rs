@@ -16,8 +16,8 @@ use krill_proto::control::CaptureFormat;
 use krill_proto::schedule::{
     Cron, MAX_OUTPUT_BYTES, MAX_PRECHECK_TIMEOUT_SECS, MAX_RUNS, PREVIOUS_RUNS, RUN_NOW, RUNS,
     Schedule, ScheduleRun as Run, Schedules, WorkspaceMode, coalesce_runs, has_automation_schedule,
-    load_runs, once_claimed, once_due_at, once_run_finished, take_run_now, tokenize_command_line,
-    truncate_output,
+    load_runs, once_claimed_since, once_due_at, once_run_finished_since, run_at_or_after_creation,
+    take_run_now, tokenize_command_line, truncate_output,
 };
 
 pub mod triggers;
@@ -395,16 +395,21 @@ impl Registry {
                 .ok();
             }
         }
-        let mut completed_once_ids: Vec<String> = Vec::new();
+        let mut completed_once: Vec<(String, Option<u64>)> = Vec::new();
         for entry in schedules.schedule {
             let forced = forced_ids.iter().any(|id| id == &entry.id);
             let entry_history: Vec<Run> = history
                 .iter()
-                .filter(|r| r.id == entry.id)
+                .filter(|r| {
+                    r.id == entry.id
+                        && (entry.once.is_none()
+                            || run_at_or_after_creation(r.minute, entry.created_at_ms))
+                })
                 .cloned()
                 .collect();
-            if entry.once.is_some() && once_run_finished(&entry_history) {
-                completed_once_ids.push(entry.id.clone());
+            if entry.once.is_some() && once_run_finished_since(&entry_history, entry.created_at_ms)
+            {
+                completed_once.push((entry.id.clone(), entry.created_at_ms));
                 continue;
             }
             if !forced && !entry.enabled {
@@ -413,7 +418,7 @@ impl Registry {
             let target_minute = if forced {
                 Some(minute)
             } else if entry.once.is_some() {
-                if once_claimed(&entry_history) {
+                if once_claimed_since(&entry_history, entry.created_at_ms) {
                     None
                 } else if let Some(due_ms) = once_due_at(&entry, now_ms)
                     && now_ms >= due_ms
@@ -462,6 +467,7 @@ impl Registry {
                 continue;
             };
             let entry_id = entry.id.clone();
+            let entry_created_at_ms = entry.created_at_ms;
             let is_once = entry.once.is_some();
             let outcome = self.execute_schedule_entry(
                 entry,
@@ -482,16 +488,18 @@ impl Registry {
             if is_once && !forced {
                 let updated_history: Vec<Run> = history
                     .iter()
-                    .filter(|r| r.id == entry_id)
+                    .filter(|r| {
+                        r.id == entry_id && run_at_or_after_creation(r.minute, entry_created_at_ms)
+                    })
                     .cloned()
                     .collect();
-                if once_run_finished(&updated_history) {
-                    completed_once_ids.push(entry_id);
+                if once_run_finished_since(&updated_history, entry_created_at_ms) {
+                    completed_once.push((entry_id, entry_created_at_ms));
                 }
             }
         }
-        if !completed_once_ids.is_empty() {
-            triggers::cleanup_finished_once_schedules(dir, &completed_once_ids)?;
+        if !completed_once.is_empty() {
+            triggers::cleanup_finished_once_schedules(dir, &completed_once)?;
         }
         Ok(())
     }

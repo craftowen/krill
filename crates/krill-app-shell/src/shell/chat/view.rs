@@ -1457,6 +1457,7 @@ impl Shell {
                         this.reuse_chat_prompt(&reuse_key, &reuse_text, window, cx);
                     }))
                 });
+                let fork_rewind_busy = self.chat.fork_rewind_tasks.contains_key(&key);
                 let rewind_button = (self.layout.session(pane).is_some()
                     && self.layout.file(pane).is_none()
                     && self
@@ -1475,6 +1476,7 @@ impl Shell {
                     .accessibility_label(ctext::REWIND_TO_HERE.get())
                     .ghost()
                     .small()
+                    .disabled(fork_rewind_busy)
                     .text_color(muted_fg)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.rewind_chat_to_turn(pane, abs_idx, cx);
@@ -1601,6 +1603,7 @@ impl Shell {
                     cx.notify();
                 }));
                 // Orca forks "from this response" through its turn's end on any assistant reply.
+                let fork_rewind_busy = self.chat.fork_rewind_tasks.contains_key(&key);
                 let can_fork_or_rewind = self.layout.session(pane).is_some()
                     && self.layout.file(pane).is_none()
                     && self
@@ -1619,6 +1622,7 @@ impl Shell {
                     .accessibility_label(ctext::FORK_FROM_RESPONSE.get())
                     .ghost()
                     .small()
+                    .disabled(fork_rewind_busy)
                     .text_color(muted_fg)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.fork_chat_from_turn(pane, abs_idx, cx);
@@ -1635,6 +1639,7 @@ impl Shell {
                     .accessibility_label(ctext::REWIND_TO_HERE.get())
                     .ghost()
                     .small()
+                    .disabled(fork_rewind_busy)
                     .text_color(muted_fg)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.rewind_chat_to_turn(pane, abs_idx, cx);

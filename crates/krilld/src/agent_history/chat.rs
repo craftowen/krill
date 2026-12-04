@@ -3139,6 +3139,32 @@ pub(crate) fn extract_context_usage_from_record(
     }
 }
 
+/// Returns `true` when a Claude JSONL record opens a user-visible conversation turn under the
+/// exact filtering rules of [`parse_claude_line`] (excluding `isMeta`, `isSidechain`,
+/// `isCompactSummary`, pure `tool_result` records, injected runtime context such as
+/// `<command-name>` / `<local-command-stdout>` / `<local-command-caveat>` / `<system-reminder>`,
+/// and records whose cleaned user text and image paths are empty).
+pub(crate) fn is_claude_user_turn_record(v: &Value) -> bool {
+    if ["isMeta", "isSidechain", "isCompactSummary"]
+        .iter()
+        .any(|k| v.get(*k).and_then(Value::as_bool) == Some(true))
+    {
+        return false;
+    }
+    let rec_type = v
+        .get("type")
+        .or_else(|| v.get("role"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if rec_type != "user" {
+        return false;
+    }
+    let msg = v.get("message").unwrap_or(v);
+    let mut items = Vec::new();
+    parse_content_blocks(ChatItemKind::User, msg, &mut items);
+    items.iter().any(|item| item.kind == ChatItemKind::User)
+}
+
 fn parse_claude_line(v: &Value, out: &mut Vec<ChatItem>) {
     // 압축 요약(`isCompactSummary`)은 모델용 컨텍스트라 Claude Code 화면에도 나오지 않는다.
     if ["isSidechain", "isCompactSummary"]

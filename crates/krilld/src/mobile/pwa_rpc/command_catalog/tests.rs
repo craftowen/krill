@@ -281,3 +281,65 @@ fn custom_agent_name_discovers_builtins_agy_builtin_skills_and_workspace_shared_
         );
     }
 }
+
+#[test]
+fn discovers_pi_omp_prompts_and_opencode_workspace_command_dir() {
+    let f = Fixture::new();
+    f.file(
+        "pi-custom/prompts/global-prompt.md",
+        "---\ndescription: Global custom PI_CODING_AGENT_DIR prompt\n---",
+    );
+    f.file(
+        "pi-custom/prompts/override.md",
+        "---\ndescription: Global override prompt\n---",
+    );
+    f.file(
+        "repo/.pi/prompts/project-prompt.md",
+        "---\ndescription: Workspace pi prompt\n---",
+    );
+    f.file(
+        "repo/.pi/prompts/override.md",
+        "---\ndescription: Project override prompt\n---",
+    );
+    f.file(
+        "repo/.opencode/command/fix-lint.md",
+        "---\ndescription: Singular workspace command\n---",
+    );
+
+    for agent in ["pi", "omp"] {
+        let loaded = load(
+            &f.0.join("home"),
+            &f.0.join("repo/sub"),
+            agent,
+            Some(&f.0.join("pi-custom")),
+        );
+        let items = loaded["items"].as_array().unwrap();
+        assert!(
+            items.iter().any(|i| i["text"] == "/global-prompt"
+                && i["scope"] == "Global"
+                && i["description"] == "Global custom PI_CODING_AGENT_DIR prompt"),
+            "{agent} must discover PI_CODING_AGENT_DIR/prompts: {items:?}"
+        );
+        assert!(
+            items.iter().any(|i| i["text"] == "/project-prompt"
+                && i["scope"] == "Project"
+                && i["description"] == "Workspace pi prompt"),
+            "{agent} must discover workspace .pi/prompts: {items:?}"
+        );
+        assert!(
+            items.iter().any(|i| i["text"] == "/override"
+                && i["scope"] == "Project"
+                && i["description"] == "Project override prompt"),
+            "{agent} workspace .pi/prompts must take precedence over global prompts: {items:?}"
+        );
+    }
+
+    let opencode = f.load("opencode");
+    let oc_items = opencode["items"].as_array().unwrap();
+    assert!(
+        oc_items.iter().any(|i| i["text"] == "/fix-lint"
+            && i["scope"] == "Project"
+            && i["description"] == "Singular workspace command"),
+        "opencode must discover workspace .opencode/command: {oc_items:?}"
+    );
+}

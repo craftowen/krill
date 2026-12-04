@@ -152,6 +152,12 @@ pub(super) fn load(
             "/",
             "Project",
         );
+        if provider == "opencode" {
+            scan.root(&parent.join(".opencode/command"), false, "/", "Project");
+        }
+        if matches!(provider, "pi" | "omp") {
+            scan.root(&parent.join(".pi/prompts"), false, "/", "Project");
+        }
         if provider == "agy" {
             scan.root(&parent.join(".agent/workflows"), false, "/", "Project");
             scan.root(&parent.join(".agents/workflows"), false, "/", "Project");
@@ -185,6 +191,7 @@ pub(super) fn load(
     if matches!(provider, "pi" | "omp") {
         scan.root(&global.join("agent/skills"), true, skill_prefix, "Global");
         scan.root(&global.join("agent/prompts"), false, "/", "Global");
+        scan.root(&global.join("prompts"), false, "/", "Global");
     }
     if provider == "opencode" {
         let global = config.map_or_else(|| home.join(".config/opencode"), Path::to_path_buf);

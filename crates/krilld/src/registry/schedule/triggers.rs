@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use krill_proto::schedule::{
     AutomationEventTrigger, AutomationIncomingEvent, FireEventRequest, FireEventResponse,
     MAX_AUTOMATION_EVENT_TEXT_LENGTH, MAX_WEBHOOK_BODY_BYTES, ScheduleRun as Run, Schedules,
-    decode_secret_hash, is_valid_hook_id, load_runs, matches_event, once_claimed,
-    once_run_finished, run_has_event,
+    decode_secret_hash, is_valid_hook_id, load_runs, matches_event, once_claimed_since,
+    once_run_finished_since, run_at_or_after_creation, run_has_event,
 };
 pub use krill_proto::schedule::{WEBHOOK_SECRETS_FILE, WebhookSecrets};
 
@@ -266,17 +266,24 @@ pub fn format_event_summary(event: &AutomationIncomingEvent) -> String {
     truncate_utf8(&summary, 256)
 }
 
-/// Auto-removes finished one-shot (`once`) automations from `schedules.toml`.
-pub(super) fn cleanup_finished_once_schedules(dir: &Path, ids: &[String]) -> io::Result<()> {
-    if ids.is_empty() {
+/// Auto-removes finished one-shot (`once`) automations from `schedules.toml`,
+/// matching both `id` and `created_at_ms` so a recreated schedule with the same ID is never deleted.
+pub(super) fn cleanup_finished_once_schedules(
+    dir: &Path,
+    completed: &[(String, Option<u64>)],
+) -> io::Result<()> {
+    if completed.is_empty() {
         return Ok(());
     }
     let _guard = Schedules::exclusive_edit(dir)?;
     let mut schedules = Schedules::load(dir)?;
     let before = schedules.schedule.len();
-    schedules
-        .schedule
-        .retain(|s| !(s.once.is_some() && ids.iter().any(|id| id == &s.id)));
+    schedules.schedule.retain(|s| {
+        !(s.once.is_some()
+            && completed
+                .iter()
+                .any(|(id, created_at_ms)| id == &s.id && s.created_at_ms == *created_at_ms))
+    });
     if schedules.schedule.len() != before {
         schedules.save(dir)?;
     }
@@ -326,7 +333,7 @@ impl Registry {
         let mut journal = Journal::open(dir)?;
         let mut history = load_runs(dir)?;
         let mut response = FireEventResponse::default();
-        let mut completed_once_ids: Vec<String> = Vec::new();
+        let mut completed_once: Vec<(String, Option<u64>)> = Vec::new();
         let raw_body_slice: &[u8] = req
             .raw_body
             .as_deref()
@@ -336,42 +343,63 @@ impl Registry {
             if !entry.enabled || entry.triggers.is_empty() {
                 continue;
             }
-            let Some(matched_trigger) = entry
-                .triggers
-                .iter()
-                .find(|trigger| matches_event(trigger, &req.event))
-            else {
-                continue;
-            };
-            response.matched_ids.push(entry.id.clone());
-
-            if let AutomationEventTrigger::Webhook {
-                hook_id,
-                secret_hash,
-                ..
-            } = matched_trigger
-            {
-                let stored = secrets.get(hook_id);
-                if !verify_webhook_auth(
-                    secret_hash.as_deref(),
-                    stored,
-                    raw_body_slice,
-                    req.signature.as_deref(),
-                    req.bearer_token.as_deref(),
-                ) {
-                    tracing::warn!(
-                        schedule = %entry.id,
-                        hook_id = %hook_id,
-                        "rejected webhook trigger due to invalid credentials"
-                    );
-                    response.rejected_auth_ids.push(entry.id.clone());
-                    continue;
+            let mut matched = false;
+            let mut auth_rejected = false;
+            for trigger in &entry.triggers {
+                if let AutomationEventTrigger::Webhook {
+                    hook_id,
+                    secret_hash,
+                    ..
+                } = trigger
+                {
+                    if !req.event.source.eq_ignore_ascii_case("webhook")
+                        || req.event.hook_id.as_deref() != Some(hook_id.as_str())
+                    {
+                        continue;
+                    }
+                    // Authenticate before evaluating payload filters so untrusted bodies are never
+                    // parsed or exposed as a pre-auth filter oracle.
+                    let stored = secrets.get(hook_id);
+                    if !verify_webhook_auth(
+                        secret_hash.as_deref(),
+                        stored,
+                        raw_body_slice,
+                        req.signature.as_deref(),
+                        req.bearer_token.as_deref(),
+                    ) {
+                        tracing::warn!(
+                            schedule = %entry.id,
+                            hook_id = %hook_id,
+                            "rejected webhook trigger due to invalid credentials"
+                        );
+                        auth_rejected = true;
+                        break;
+                    }
+                    if matches_event(trigger, &req.event) {
+                        matched = true;
+                        break;
+                    }
+                } else if matches_event(trigger, &req.event) {
+                    matched = true;
+                    break;
                 }
             }
+            if auth_rejected {
+                response.rejected_auth_ids.push(entry.id.clone());
+                continue;
+            }
+            if !matched {
+                continue;
+            }
+            response.matched_ids.push(entry.id.clone());
 
             let entry_history: Vec<Run> = history
                 .iter()
-                .filter(|r| r.id == entry.id)
+                .filter(|r| {
+                    r.id == entry.id
+                        && (entry.once.is_none()
+                            || run_at_or_after_creation(r.minute, entry.created_at_ms))
+                })
                 .cloned()
                 .collect();
             if let Some(key) = req.event.key.as_deref().filter(|k| !k.trim().is_empty())
@@ -380,12 +408,13 @@ impl Registry {
                 response.skipped_ids.push(entry.id.clone());
                 continue;
             }
-            if entry.once.is_some() && once_claimed(&entry_history) {
+            if entry.once.is_some() && once_claimed_since(&entry_history, entry.created_at_ms) {
                 response.skipped_ids.push(entry.id.clone());
                 continue;
             }
 
             let entry_id = entry.id.clone();
+            let entry_created_at_ms = entry.created_at_ms;
             let is_once = entry.once.is_some();
             let folded_prompt = format_event_prompt(&entry.prompt, &req.event);
             let event_summary = format_event_summary(&req.event);
@@ -411,11 +440,14 @@ impl Registry {
                     if is_once {
                         let updated_runs: Vec<Run> = history
                             .iter()
-                            .filter(|r| r.id == entry_id)
+                            .filter(|r| {
+                                r.id == entry_id
+                                    && run_at_or_after_creation(r.minute, entry_created_at_ms)
+                            })
                             .cloned()
                             .collect();
-                        if once_run_finished(&updated_runs) {
-                            completed_once_ids.push(entry_id);
+                        if once_run_finished_since(&updated_runs, entry_created_at_ms) {
+                            completed_once.push((entry_id, entry_created_at_ms));
                         }
                     }
                 }
@@ -423,8 +455,8 @@ impl Registry {
             }
         }
 
-        if !completed_once_ids.is_empty() {
-            cleanup_finished_once_schedules(dir, &completed_once_ids)?;
+        if !completed_once.is_empty() {
+            cleanup_finished_once_schedules(dir, &completed_once)?;
         }
         Ok(response)
     }
@@ -508,10 +540,13 @@ pub fn handle_webhook_http(
     };
 
     match registry.fire_event_request(&req) {
-        Ok(resp) => {
-            let status = if !resp.rejected_auth_ids.is_empty() && resp.triggered_ids.is_empty() {
-                401
-            } else if resp.matched_ids.is_empty() {
+        Ok(mut resp) => {
+            if !resp.rejected_auth_ids.is_empty() && resp.triggered_ids.is_empty() {
+                return (401, r#"{"error":"unauthorized"}"#.to_owned());
+            }
+            // Never leak unrelated schedule IDs whose auth failed alongside an authenticated match.
+            resp.rejected_auth_ids.clear();
+            let status = if resp.matched_ids.is_empty() {
                 404
             } else {
                 200
@@ -531,6 +566,21 @@ struct ActiveConnGuard {
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptErrorAction {
+    Immediate,
+    PollBackoff(Duration),
+    TransientBackoff(Duration),
+}
+
+const fn classify_accept_error(kind: io::ErrorKind) -> AcceptErrorAction {
+    match kind {
+        io::ErrorKind::Interrupted => AcceptErrorAction::Immediate,
+        io::ErrorKind::WouldBlock => AcceptErrorAction::PollBackoff(Duration::from_millis(10)),
+        _ => AcceptErrorAction::TransientBackoff(Duration::from_millis(50)),
     }
 }
 
@@ -610,10 +660,23 @@ impl LoopbackWebhookServer {
                             }
                         }
                         Ok(_) => {}
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => break,
+                        Err(e) => match classify_accept_error(e.kind()) {
+                            AcceptErrorAction::Immediate => {}
+                            AcceptErrorAction::PollBackoff(delay) => {
+                                if !stop_flag.load(Ordering::Acquire) {
+                                    thread::sleep(delay);
+                                }
+                            }
+                            AcceptErrorAction::TransientBackoff(delay) => {
+                                tracing::warn!(
+                                    kind = ?e.kind(),
+                                    "transient webhook listener accept error; retrying"
+                                );
+                                if !stop_flag.load(Ordering::Acquire) {
+                                    thread::sleep(delay);
+                                }
+                            }
+                        },
                     }
                 }
             })?;
@@ -719,8 +782,11 @@ fn serve_webhook_connection(
         }
         Err(e) => return Err(e),
     };
-    if !request_line.ends_with('\n') && request_line.len() >= MAX_HTTP_LINE_BYTES {
-        return write_http_response(&mut writer, 431, r#"{"error":"headers too large"}"#);
+    if !request_line.ends_with('\n') {
+        if request_line.len() >= MAX_HTTP_LINE_BYTES {
+            return write_http_response(&mut writer, 431, r#"{"error":"headers too large"}"#);
+        }
+        return write_http_response(&mut writer, 400, r#"{"error":"incomplete request line"}"#);
     }
     let line_len = request_line.len();
     let mut parts = request_line.split_whitespace();
@@ -730,7 +796,8 @@ fn serve_webhook_connection(
 
     let mut headers = Vec::new();
     let mut header_bytes = line_len;
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut saw_header_end = false;
     loop {
         let line = match read_http_line_bounded(&mut reader, MAX_HTTP_LINE_BYTES, deadline) {
             Ok(Some(line)) => line,
@@ -748,10 +815,18 @@ fn serve_webhook_connection(
             }
             Err(e) => return Err(e),
         };
-        if !line.ends_with('\n') && line.len() >= MAX_HTTP_LINE_BYTES {
-            return write_http_response(&mut writer, 431, r#"{"error":"headers too large"}"#);
+        if !line.ends_with('\n') {
+            if line.len() >= MAX_HTTP_LINE_BYTES {
+                return write_http_response(&mut writer, 431, r#"{"error":"headers too large"}"#);
+            }
+            return write_http_response(
+                &mut writer,
+                400,
+                r#"{"error":"incomplete request headers"}"#,
+            );
         }
         if line == "\r\n" || line == "\n" {
+            saw_header_end = true;
             break;
         }
         header_bytes = header_bytes.saturating_add(line.len());
@@ -761,9 +836,34 @@ fn serve_webhook_connection(
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_owned();
             let val = v.trim().to_owned();
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                return write_http_response(
+                    &mut writer,
+                    501,
+                    r#"{"error":"transfer-encoding not supported"}"#,
+                );
+            }
             if key.eq_ignore_ascii_case("content-length") {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return write_http_response(
+                        &mut writer,
+                        400,
+                        r#"{"error":"invalid content-length"}"#,
+                    );
+                }
                 match val.parse::<usize>() {
-                    Ok(len) if len <= MAX_WEBHOOK_BODY_BYTES => content_length = len,
+                    Ok(len) if len <= MAX_WEBHOOK_BODY_BYTES => {
+                        if let Some(prev) = content_length
+                            && prev != len
+                        {
+                            return write_http_response(
+                                &mut writer,
+                                400,
+                                r#"{"error":"conflicting content-length headers"}"#,
+                            );
+                        }
+                        content_length = Some(len);
+                    }
                     Ok(_) => {
                         return write_http_response(
                             &mut writer,
@@ -783,6 +883,14 @@ fn serve_webhook_connection(
             headers.push((key, val));
         }
     }
+    if !saw_header_end {
+        return write_http_response(
+            &mut writer,
+            400,
+            r#"{"error":"incomplete request headers"}"#,
+        );
+    }
+    let content_length = content_length.unwrap_or(0);
 
     let mut body = vec![0_u8; content_length];
     let mut read_total = 0_usize;
@@ -836,6 +944,7 @@ fn write_http_response(writer: &mut TcpStream, status: u16, json: &str) -> io::R
         408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
@@ -845,4 +954,363 @@ fn write_http_response(writer: &mut TcpStream, status: u16, json: &str) -> io::R
         json.len()
     )?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use krill_proto::schedule::{
+        EVENT_ONLY_SCHEDULE, Schedule, ScheduleOnce, WebhookFilter, WebhookFilterOp, WebhookWhere,
+        hash_webhook_secret,
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "krill-triggers-reg-{label}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::remove_dir_all(&path).ok();
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn recreated_once_schedule_with_same_id_is_not_deleted_by_stale_history() {
+        let dir = TempDir::new("once-recreate");
+        let first_created_ms = 60_000 * 300;
+        let first_due_ms = 60_000 * 305;
+        let make_once = |created_ms: u64, by_ms: u64| Schedule {
+            id: "once-same-id".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            command: vec!["/bin/echo".into()],
+            prompt: "run once".into(),
+            created_at_ms: Some(created_ms),
+            once: Some(ScheduleOnce { by_ms: Some(by_ms) }),
+            ..Default::default()
+        };
+
+        // 1. First incarnation runs at minute 305 (no holder -> failed -> final) and auto-removes.
+        Schedules {
+            schedule: vec![make_once(first_created_ms, first_due_ms)],
+        }
+        .save(&dir.0)
+        .unwrap();
+        let registry = Registry::new(None, Some(&dir.0));
+        registry
+            .poll_schedules(UNIX_EPOCH + Duration::from_mins(305))
+            .unwrap();
+        assert!(Schedules::load(&dir.0).unwrap().schedule.is_empty());
+
+        // 2. Recreate a new --once schedule with the exact same ID at minute 310 (due minute 320).
+        let second_created_ms = 60_000 * 310;
+        let second_due_ms = 60_000 * 320;
+        Schedules {
+            schedule: vec![make_once(second_created_ms, second_due_ms)],
+        }
+        .save(&dir.0)
+        .unwrap();
+
+        // Polling at minute 311 must NOT delete the recreated schedule based on minute 305's run.
+        registry
+            .poll_schedules(UNIX_EPOCH + Duration::from_mins(311))
+            .unwrap();
+        let remaining = Schedules::load(&dir.0).unwrap().schedule;
+        assert_eq!(
+            remaining.len(),
+            1,
+            "recreated once schedule must survive stale finished history"
+        );
+        assert_eq!(remaining[0].created_at_ms, Some(second_created_ms));
+
+        // Polling at minute 320 runs the new incarnation and then auto-removes it.
+        registry
+            .poll_schedules(UNIX_EPOCH + Duration::from_mins(320))
+            .unwrap();
+        assert!(Schedules::load(&dir.0).unwrap().schedule.is_empty());
+        let runs = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].minute, 320);
+        assert_eq!(runs[1].minute, 305);
+    }
+
+    #[test]
+    fn webhook_http_framing_rejects_truncated_headers_transfer_encoding_and_conflicting_cl() {
+        let dir = TempDir::new("webhook-framing");
+        let secret = "whsec_framing_secret";
+        let secret_hash = hash_webhook_secret(secret);
+        let mut secrets = WebhookSecrets::default();
+        secrets.insert("frame_hook".into(), secret.into());
+        secrets.save(&dir.0).unwrap();
+
+        Schedules {
+            schedule: vec![Schedule {
+                id: "frame-job".into(),
+                cron: EVENT_ONLY_SCHEDULE.into(),
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                command: vec!["/bin/echo".into()],
+                prompt: "framing".into(),
+                triggers: vec![AutomationEventTrigger::Webhook {
+                    hook_id: "frame_hook".into(),
+                    secret_hash: Some(secret_hash),
+                    filter: None,
+                }],
+                ..Default::default()
+            }],
+        }
+        .save(&dir.0)
+        .unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+        let server = LoopbackWebhookServer::start(Arc::clone(&registry), 0).unwrap();
+        let addr = server.addr();
+
+        let send_and_shutdown_write = |raw: &str| -> String {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            stream.shutdown(std::net::Shutdown::Write).ok();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 1. Truncated request line (no '\n') -> 400 Bad Request.
+        let truncated_req = send_and_shutdown_write("POST /webhooks/frame_hook HTTP/1.1");
+        assert!(
+            truncated_req.starts_with("HTTP/1.1 400"),
+            "truncated request line must be rejected with 400: {truncated_req}"
+        );
+
+        // 2. Truncated headers (EOF before blank line) -> 400 Bad Request, never dispatched.
+        let truncated = send_and_shutdown_write(&format!(
+            "POST /webhooks/frame_hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\n"
+        ));
+        assert!(
+            truncated.starts_with("HTTP/1.1 400"),
+            "truncated headers must be rejected with 400: {truncated}"
+        );
+        assert!(
+            krill_proto::schedule::load_runs(&dir.0).unwrap().is_empty(),
+            "truncated request must not dispatch any run"
+        );
+
+        // 3. Transfer-Encoding: chunked -> 501 Not Implemented.
+        let chunked = send_and_shutdown_write(&format!(
+            "POST /webhooks/frame_hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ));
+        assert!(
+            chunked.starts_with("HTTP/1.1 501"),
+            "chunked Transfer-Encoding must return 501: {chunked}"
+        );
+
+        // 4. Signed / non-ASCII-digit Content-Length -> 400 Bad Request.
+        let signed_cl = send_and_shutdown_write(&format!(
+            "POST /webhooks/frame_hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nContent-Length: +2\r\n\r\n{{}}"
+        ));
+        assert!(
+            signed_cl.starts_with("HTTP/1.1 400"),
+            "non-digit Content-Length must return 400: {signed_cl}"
+        );
+
+        // 5. Conflicting Content-Length headers -> 400 Bad Request.
+        let conflicting_cl = send_and_shutdown_write(&format!(
+            "POST /webhooks/frame_hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{{}}"
+        ));
+        assert!(
+            conflicting_cl.starts_with("HTTP/1.1 400"),
+            "conflicting Content-Length headers must return 400: {conflicting_cl}"
+        );
+    }
+
+    #[test]
+    fn webhook_pre_auth_401_hides_schedule_ids_and_prevents_filter_oracle() {
+        let dir = TempDir::new("webhook-preauth");
+        let secret = "whsec_preauth_secret";
+        let secret_hash = hash_webhook_secret(secret);
+        let sibling_secret_hash = hash_webhook_secret("whsec_different_sibling_secret");
+        let mut secrets = WebhookSecrets::default();
+        secrets.insert("filtered_hook".into(), secret.into());
+        secrets.save(&dir.0).unwrap();
+
+        Schedules {
+            schedule: vec![
+                Schedule {
+                    id: "secret-internal-schedule-id".into(),
+                    cron: EVENT_ONLY_SCHEDULE.into(),
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    command: vec!["/bin/echo".into()],
+                    prompt: "filtered".into(),
+                    triggers: vec![AutomationEventTrigger::Webhook {
+                        hook_id: "filtered_hook".into(),
+                        secret_hash: Some(secret_hash),
+                        filter: Some(WebhookFilter {
+                            contains: None,
+                            clauses: vec![WebhookWhere {
+                                path: "action".into(),
+                                op: WebhookFilterOp::Eq,
+                                value: Some("deploy".into()),
+                                values: Vec::new(),
+                            }],
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                Schedule {
+                    id: "unrelated-sibling-schedule-id".into(),
+                    cron: EVENT_ONLY_SCHEDULE.into(),
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    command: vec!["/bin/echo".into()],
+                    prompt: "sibling".into(),
+                    triggers: vec![AutomationEventTrigger::Webhook {
+                        hook_id: "filtered_hook".into(),
+                        secret_hash: Some(sibling_secret_hash),
+                        filter: None,
+                    }],
+                    ..Default::default()
+                },
+            ],
+        }
+        .save(&dir.0)
+        .unwrap();
+
+        let registry = Registry::new(None, Some(&dir.0));
+        let headers: Vec<(String, String)> = Vec::new();
+
+        // Both matching and non-matching unauthenticated payloads must yield identical 401
+        // without leaking the internal schedule ID or whether the filter matched.
+        let (status_match, body_match) = handle_webhook_http(
+            &registry,
+            "POST",
+            "/webhooks/filtered_hook",
+            &headers,
+            br#"{"action":"deploy"}"#,
+        );
+        let (status_miss, body_miss) = handle_webhook_http(
+            &registry,
+            "POST",
+            "/webhooks/filtered_hook",
+            &headers,
+            br#"{"action":"other"}"#,
+        );
+        let (status_bad_json, body_bad_json) = handle_webhook_http(
+            &registry,
+            "POST",
+            "/webhooks/filtered_hook",
+            &headers,
+            b"not-even-json{{{",
+        );
+
+        assert_eq!(status_match, 401);
+        assert_eq!(status_miss, 401);
+        assert_eq!(status_bad_json, 401);
+        assert_eq!(body_match, r#"{"error":"unauthorized"}"#);
+        assert_eq!(body_miss, body_match);
+        assert_eq!(body_bad_json, body_match);
+        assert!(!body_match.contains("secret-internal-schedule-id"));
+        assert!(!body_match.contains("unrelated-sibling-schedule-id"));
+
+        // Authenticated matching payload succeeds with 200 and clears rejected_auth_ids so
+        // unrelated schedule IDs that failed auth are never exposed.
+        let authed_headers = vec![("Authorization".into(), format!("Bearer {secret}"))];
+        let (status_ok, body_ok) = handle_webhook_http(
+            &registry,
+            "POST",
+            "/webhooks/filtered_hook",
+            &authed_headers,
+            br#"{"action":"deploy"}"#,
+        );
+        assert_eq!(status_ok, 200);
+        assert!(body_ok.contains("secret-internal-schedule-id"), "{body_ok}");
+        assert!(
+            !body_ok.contains("unrelated-sibling-schedule-id"),
+            "non-401 HTTP response must clear rejected_auth_ids: {body_ok}"
+        );
+    }
+
+    #[test]
+    fn webhook_accept_loop_recovers_from_interrupted_and_transient_errors() {
+        assert_eq!(
+            classify_accept_error(io::ErrorKind::Interrupted),
+            AcceptErrorAction::Immediate
+        );
+        assert_eq!(
+            classify_accept_error(io::ErrorKind::WouldBlock),
+            AcceptErrorAction::PollBackoff(Duration::from_millis(10))
+        );
+        for transient in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Other,
+        ] {
+            assert_eq!(
+                classify_accept_error(transient),
+                AcceptErrorAction::TransientBackoff(Duration::from_millis(50))
+            );
+        }
+
+        let dir = TempDir::new("webhook-accept-recover");
+        let secret = "whsec_accept_recover";
+        let secret_hash = hash_webhook_secret(secret);
+        let mut secrets = WebhookSecrets::default();
+        secrets.insert("recover_hook".into(), secret.into());
+        secrets.save(&dir.0).unwrap();
+
+        Schedules {
+            schedule: vec![Schedule {
+                id: "recover-job".into(),
+                cron: EVENT_ONLY_SCHEDULE.into(),
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                command: vec!["/bin/echo".into()],
+                prompt: "recover".into(),
+                triggers: vec![AutomationEventTrigger::Webhook {
+                    hook_id: "recover_hook".into(),
+                    secret_hash: Some(secret_hash),
+                    filter: None,
+                }],
+                ..Default::default()
+            }],
+        }
+        .save(&dir.0)
+        .unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+        let server = LoopbackWebhookServer::start(Arc::clone(&registry), 0).unwrap();
+        let addr = server.addr();
+
+        // Connect and immediately drop without sending bytes; server accept loop must keep serving.
+        drop(TcpStream::connect(addr).unwrap());
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "POST /webhooks/recover_hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).ok();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "webhook server must remain alive after abrupt disconnect: {resp}"
+        );
+    }
 }

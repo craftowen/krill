@@ -90,8 +90,18 @@ fn is_file_write_tool(tool_name: &str) -> bool {
     )
 }
 
+fn is_dev_null(raw: &str) -> bool {
+    raw.split_once('\t')
+        .map_or(raw, |(path, _)| path)
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        == "/dev/null"
+}
+
 fn clean_diff_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let without_ts = raw.split_once('\t').map_or(raw, |(path, _)| path);
+    let trimmed = without_ts.trim().trim_matches('"').trim_matches('\'');
     let trimmed = trimmed
         .strip_prefix("b/")
         .or_else(|| trimmed.strip_prefix("a/"))
@@ -170,6 +180,7 @@ fn parse_unified_diff_into(
         return false;
     }
     let mut current_path: Option<String> = clean_diff_path(fallback_path);
+    let mut pending_old_path: Option<String> = None;
     let mut current_is_new = default_new;
     let mut current_added = 0usize;
     let mut current_deleted = 0usize;
@@ -195,13 +206,43 @@ fn parse_unified_diff_into(
 
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("--- ") {
-            let trimmed = rest.trim();
-            if trimmed == "/dev/null" {
+            if is_dev_null(rest) {
+                flush(
+                    &current_path,
+                    &mut current_added,
+                    &mut current_deleted,
+                    &mut current_is_new,
+                    &mut saw_file_header,
+                    acc,
+                );
+                current_path = None;
+                pending_old_path = None;
                 current_is_new = true;
+            } else {
+                pending_old_path = clean_diff_path(rest);
             }
         } else if let Some(rest) = line.strip_prefix("+++ ") {
-            if let Some(next_path) = clean_diff_path(rest) {
-                if current_path.as_deref() != Some(next_path.as_str()) {
+            if is_dev_null(rest) {
+                if let Some(old_path) = pending_old_path.take() {
+                    if current_path.is_some() && current_path.as_deref() != Some(old_path.as_str())
+                    {
+                        flush(
+                            &current_path,
+                            &mut current_added,
+                            &mut current_deleted,
+                            &mut current_is_new,
+                            &mut saw_file_header,
+                            acc,
+                        );
+                    }
+                    current_path = Some(old_path);
+                    current_is_new = false;
+                    saw_file_header = true;
+                    saw_any = true;
+                }
+            } else if let Some(next_path) = clean_diff_path(rest) {
+                pending_old_path = None;
+                if current_path.is_some() && current_path.as_deref() != Some(next_path.as_str()) {
                     flush(
                         &current_path,
                         &mut current_added,
@@ -225,6 +266,7 @@ fn parse_unified_diff_into(
                 acc,
             );
             current_path = clean_diff_path(rest);
+            pending_old_path = None;
             current_is_new = false;
             saw_file_header = current_path.is_some();
             saw_any |= saw_file_header;
@@ -238,6 +280,7 @@ fn parse_unified_diff_into(
                 acc,
             );
             current_path = clean_diff_path(rest);
+            pending_old_path = None;
             current_is_new = true;
             saw_file_header = current_path.is_some();
             saw_any |= saw_file_header;
@@ -251,6 +294,7 @@ fn parse_unified_diff_into(
                 acc,
             );
             current_path = clean_diff_path(rest);
+            pending_old_path = None;
             current_is_new = false;
             saw_file_header = current_path.is_some();
             saw_any |= saw_file_header;
@@ -1116,5 +1160,184 @@ mod tests {
         assert!(log.is_turn_diff_expanded(103));
         assert!(!log.is_visual_source_mode(5, 1));
         assert!(log.is_visual_source_mode(105, 1));
+    }
+
+    #[test]
+    fn multi_file_unified_diff_modified_then_new_preserves_is_new_flags() {
+        let diff = "\
+--- a/src/existing.rs
++++ b/src/existing.rs
+@@ -1 +1,2 @@
+-old
++new
++extra
+--- /dev/null
++++ b/src/new.rs
+@@ -0,0 +1,2 @@
++pub fn fresh() {}
++pub fn second() {}";
+        let items = vec![
+            user_item("modify existing and add new"),
+            tool_call("apply_patch", "", diff),
+            assistant_item("done"),
+        ];
+        let summary = extract_turn_diff(0, &items, 2).expect("summary should exist");
+        assert_eq!(summary.files.len(), 2);
+        assert_eq!(
+            summary.files[0],
+            TurnDiffFile {
+                path: "src/existing.rs".into(),
+                added: 2,
+                deleted: 1,
+                is_new: false,
+            }
+        );
+        assert_eq!(
+            summary.files[1],
+            TurnDiffFile {
+                path: "src/new.rs".into(),
+                added: 2,
+                deleted: 0,
+                is_new: true,
+            }
+        );
+        assert_eq!(summary.total_added, 4);
+        assert_eq!(summary.total_deleted, 1);
+    }
+
+    #[test]
+    fn multi_file_unified_diff_attributes_deleted_files_first_and_after_other_files() {
+        // Case A: deleted file as the first file, followed by a modified file.
+        let diff_first = "\
+--- a/src/old.rs
++++ /dev/null
+@@ -1,2 +0,0 @@
+-line1
+-line2
+--- a/src/keep.rs
++++ b/src/keep.rs
+@@ -1 +1 @@
+-a
++b";
+        let items_first = vec![
+            user_item("delete old and edit keep"),
+            tool_call("apply_patch", "", diff_first),
+            assistant_item("done"),
+        ];
+        let summary_first = extract_turn_diff(0, &items_first, 2).expect("summary should exist");
+        assert_eq!(summary_first.files.len(), 2);
+        assert_eq!(
+            summary_first.files[0],
+            TurnDiffFile {
+                path: "src/old.rs".into(),
+                added: 0,
+                deleted: 2,
+                is_new: false,
+            }
+        );
+        assert_eq!(
+            summary_first.files[1],
+            TurnDiffFile {
+                path: "src/keep.rs".into(),
+                added: 1,
+                deleted: 1,
+                is_new: false,
+            }
+        );
+
+        // Case B: modified file followed by a deleted file (must not merge deletions into prior file).
+        let diff_second = "\
+--- a/src/keep.rs
++++ b/src/keep.rs
+@@ -1 +1 @@
+-a
++b
+--- a/src/old.rs
++++ /dev/null
+@@ -1,3 +0,0 @@
+-x
+-y
+-z";
+        let items_second = vec![
+            user_item("edit keep then delete old"),
+            tool_call("apply_patch", "", diff_second),
+            assistant_item("done"),
+        ];
+        let summary_second = extract_turn_diff(0, &items_second, 2).expect("summary should exist");
+        assert_eq!(summary_second.files.len(), 2);
+        assert_eq!(
+            summary_second.files[0],
+            TurnDiffFile {
+                path: "src/keep.rs".into(),
+                added: 1,
+                deleted: 1,
+                is_new: false,
+            }
+        );
+        assert_eq!(
+            summary_second.files[1],
+            TurnDiffFile {
+                path: "src/old.rs".into(),
+                added: 0,
+                deleted: 3,
+                is_new: false,
+            }
+        );
+        assert_eq!(summary_second.total_added, 1);
+        assert_eq!(summary_second.total_deleted, 4);
+    }
+
+    #[test]
+    fn unified_diff_strips_tab_timestamp_suffixes_from_paths_and_dev_null() {
+        let diff = "\
+--- a/src/existing.rs\t2026-12-04 10:00:00.000000000 +0900
++++ b/src/existing.rs\t2026-12-04 10:01:00.000000000 +0900
+@@ -1 +1 @@
+-old
++new
+--- /dev/null\t1970-01-01 00:00:00 +0000
++++ b/src/created.rs\t2026-12-04 10:02:00 +0900
+@@ -0,0 +1 @@
++pub fn created() {}
+--- a/src/removed.rs\t2026-12-04 10:00:00 +0900
++++ /dev/null\t1970-01-01 00:00:00 +0000
+@@ -1 +0,0 @@
+-gone";
+        let items = vec![
+            user_item("timestamped diff headers"),
+            tool_call("apply_patch", "", diff),
+            assistant_item("done"),
+        ];
+        let summary = extract_turn_diff(0, &items, 2).expect("summary should exist");
+        assert_eq!(summary.files.len(), 3);
+        assert_eq!(
+            summary.files[0],
+            TurnDiffFile {
+                path: "src/existing.rs".into(),
+                added: 1,
+                deleted: 1,
+                is_new: false,
+            }
+        );
+        assert_eq!(
+            summary.files[1],
+            TurnDiffFile {
+                path: "src/created.rs".into(),
+                added: 1,
+                deleted: 0,
+                is_new: true,
+            }
+        );
+        assert_eq!(
+            summary.files[2],
+            TurnDiffFile {
+                path: "src/removed.rs".into(),
+                added: 0,
+                deleted: 1,
+                is_new: false,
+            }
+        );
+        assert_eq!(summary.total_added, 2);
+        assert_eq!(summary.total_deleted, 2);
     }
 }

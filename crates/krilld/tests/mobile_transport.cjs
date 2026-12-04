@@ -2822,3 +2822,88 @@ test("SWARM: iOS install bookmark suppresses spurious initialRouteLink, error-be
     h.transport.close();
   }
 });
+
+test("AUDIT-1: onStatus includes route matching state.route when relay or tailscale fails or connects", async () => {
+  const rid = "a".repeat(32);
+  // Relay preferred, both legs fail at stage 0 -> onStatus emits route: "relay"
+  {
+    const saved = {
+      device_id: "phone",
+      credential: "11".repeat(32),
+      rid,
+      hash: "0123456789abcdef",
+      preferred_route: "relay",
+      routes: {
+        relay: { origin: "https://phone.test", rid },
+        tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+      },
+    };
+    const h = harness(saved, undefined, true);
+    h.context.fetch = async () => ({ ok: false, status: 503 });
+    const { pending, socket } = await h.start();
+    assert(socket.url.includes("/r/"), "relay leg starts first");
+    socket.emit("close", { code: 1006 });
+    await flush();
+    if (h.sockets.length > 1) {
+      h.sockets.at(-1).emit("close", { code: 1006 });
+    }
+    await pending;
+    const last = h.events.at(-1);
+    assert.equal(last.phase, "disconnected");
+    assert.equal(last.route, "relay", "onStatus must expose failing relay route");
+    assert.equal(last.route, h.transport.state.route);
+    h.transport.close();
+  }
+  // Tailscale preferred, both legs fail at stage 0 -> onStatus emits route: "tailscale"
+  {
+    const saved = {
+      device_id: "phone",
+      credential: "11".repeat(32),
+      rid,
+      hash: "0123456789abcdef",
+      preferred_route: "tailscale",
+      routes: {
+        relay: { origin: "https://phone.test", rid },
+        tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+      },
+    };
+    const h = harness(saved, undefined, true);
+    h.context.fetch = async () => ({ ok: false, status: 503 });
+    const { pending, socket } = await h.start();
+    assert(socket.url.includes("tail123.ts.net"), "tailscale leg starts first");
+    socket.emit("close", { code: 1006 });
+    await flush();
+    if (h.sockets.length > 1) {
+      h.sockets.at(-1).emit("close", { code: 1006 });
+    }
+    await pending;
+    const last = h.events.at(-1);
+    assert.equal(last.phase, "disconnected");
+    assert.equal(last.route, "tailscale", "onStatus must expose failing tailscale route");
+    assert.equal(last.route, h.transport.state.route);
+    h.transport.close();
+  }
+  // Ready transition on dual-route host also emits winning route in onStatus
+  {
+    const saved = {
+      device_id: "phone",
+      credential: "11".repeat(32),
+      rid,
+      hash: "0123456789abcdef",
+      preferred_route: "relay",
+      routes: {
+        relay: { origin: "https://phone.test", rid },
+        tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+      },
+    };
+    const h = harness(saved, undefined, true);
+    const { pending, socket } = await h.start(4);
+    h.response(socket, { sessions: [] });
+    await pending;
+    const last = h.events.at(-1);
+    assert.equal(last.phase, "ready");
+    assert.equal(last.route, "relay", "onStatus ready event must expose active route");
+    assert.equal(last.route, h.transport.state.route);
+    h.transport.close();
+  }
+});
