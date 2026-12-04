@@ -4,6 +4,10 @@ use gpui_component::Disableable as _;
 use krill_proto::mobile::{ConnectMode, MobileReply, MobileRequest};
 use std::{sync::Arc, time::Duration};
 
+pub(super) fn fetch_status(call: &Call) -> Result<serde_json::Value, String> {
+    account_call(call, "relay_auth_status")
+}
+
 fn account_call(call: &Call, action: &str) -> Result<serde_json::Value, String> {
     let reply = call(MobileRequest::Workflow(
         serde_json::json!({"action":action}).to_string(),
@@ -30,7 +34,7 @@ impl Panel {
             self.error.clone(),
         )
     }
-    fn accept_account(&mut self, data: &serde_json::Value) {
+    pub(super) fn accept_account(&mut self, data: &serde_json::Value) {
         if let Some(required) = data
             .get("requires_sign_in")
             .and_then(serde_json::Value::as_bool)
@@ -163,27 +167,36 @@ impl SettingsView {
                     return;
                 }
                 this.mobile.account.busy = false;
-                if let Ok(data) = result {
-                    this.mobile.accept_account(&data);
-                    if let Some(url) = data
-                        .get("verification_uri_complete")
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        if let Some(clean) = crate::terminal::path_link::sanitize_http_url(url) {
-                            this.mobile.account.pending = true;
-                            cx.open_url(&clean);
-                        } else {
-                            this.mobile.account.pending = false;
-                            this.mobile.account.connect_after_login = None;
-                            this.mobile.error = Some(text::ACCOUNT_ERROR.get().to_owned());
+                match result {
+                    Ok(data) => {
+                        this.mobile.accept_account(&data);
+                        if let Some(url) = data
+                            .get("verification_uri_complete")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            if let Some(clean) = crate::terminal::path_link::sanitize_http_url(url)
+                            {
+                                this.mobile.account.pending = true;
+                                cx.open_url(&clean);
+                            } else {
+                                this.mobile.account.pending = false;
+                                this.mobile.account.connect_after_login = None;
+                                this.mobile.error = Some(text::ACCOUNT_ERROR.get().to_owned());
+                            }
+                        }
+                        if data.get("revoked").and_then(serde_json::Value::as_bool) == Some(false) {
+                            this.mobile.error = Some(text::ACCOUNT_REVOKE_FAILED.get().to_owned());
                         }
                     }
-                    if data.get("revoked").and_then(serde_json::Value::as_bool) == Some(false) {
-                        this.mobile.error = Some(text::ACCOUNT_REVOKE_FAILED.get().to_owned());
+                    Err(err) => {
+                        this.mobile.account.connect_after_login = None;
+                        let detail = err.trim();
+                        this.mobile.error = Some(if detail.is_empty() {
+                            text::ACCOUNT_ERROR.get().to_owned()
+                        } else {
+                            detail.to_owned()
+                        });
                     }
-                } else {
-                    this.mobile.account.connect_after_login = None;
-                    this.mobile.error = Some(text::ACCOUNT_ERROR.get().to_owned());
                 }
                 this.mobile_resume_after_login(cx);
                 this.mobile_account_poll(cx);
@@ -226,9 +239,12 @@ impl SettingsView {
                     layout::primary("mobile-relay-login", text::ACCOUNT_LOGIN.get())
                         .disabled(account.busy)
                         .debug_selector(|| "mobile-relay-login".into())
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.mobile_account_action(false, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.mobile.mode == ConnectMode::Tunnel {
+                                this.mobile.account.connect_after_login = Some(ConnectMode::Tunnel);
+                            }
+                            this.mobile_account_action(false, cx);
+                        })),
                 ),
             )
         };

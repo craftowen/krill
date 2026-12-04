@@ -93,8 +93,10 @@ impl Stop {
 
 pub(super) struct RelayClient {
     connected: Arc<AtomicBool>,
+    ever_connected: Arc<AtomicBool>,
     settled: Arc<AtomicBool>,
     assets: Arc<AtomicBool>,
+    assets_missing: Arc<AtomicBool>,
     stop: Arc<Stop>,
     wake_tx: Option<UnixStream>,
 }
@@ -104,6 +106,10 @@ impl std::fmt::Debug for RelayClient {
             .field("connected", &self.connected.load(Ordering::Acquire))
             .field("settled", &self.settled.load(Ordering::Acquire))
             .field("assets", &self.assets.load(Ordering::Acquire))
+            .field(
+                "assets_missing",
+                &self.assets_missing.load(Ordering::Acquire),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -262,7 +268,7 @@ impl Write for Transport {
     }
 }
 
-fn tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
+pub(super) fn tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
     static CONFIG: OnceLock<Option<Arc<rustls::ClientConfig>>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
@@ -280,7 +286,7 @@ fn tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
         .ok_or_else(|| io::Error::other("Failed to initialize rustls ClientConfig"))
 }
 
-fn parse_origin(origin: &str) -> io::Result<(bool, String, String, u16)> {
+pub(super) fn parse_origin(origin: &str) -> io::Result<(bool, String, String, u16)> {
     let (tls, rest, default_port) = if let Some(r) = origin.strip_prefix("https://") {
         (true, r, 443_u16)
     } else if let Some(r) = origin.strip_prefix("http://") {
@@ -336,13 +342,17 @@ impl RelayClient {
         wake_rx.set_nonblocking(true)?;
         let wake_clone = wake_tx.try_clone()?;
         let connected = Arc::new(AtomicBool::new(false));
+        let ever_connected = Arc::new(AtomicBool::new(false));
         let settled = Arc::new(AtomicBool::new(false));
         let assets = Arc::new(AtomicBool::new(false));
+        let assets_missing = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(Stop::default());
-        let (c_flag, set_flag, a_flag, s_flag) = (
+        let (c_flag, ec_flag, set_flag, a_flag, am_flag, s_flag) = (
             Arc::clone(&connected),
+            Arc::clone(&ever_connected),
             Arc::clone(&settled),
             Arc::clone(&assets),
+            Arc::clone(&assets_missing),
             Arc::clone(&stop),
         );
         let (sh, reg, h) = (Arc::clone(shared), registry.clone(), hello.clone());
@@ -363,8 +373,10 @@ impl RelayClient {
                         wake_tx,
                         wake_rx,
                         &c_flag,
+                        &ec_flag,
                         &set_flag,
                         &a_flag,
+                        &am_flag,
                         &s_flag,
                         &sh,
                         &reg,
@@ -378,8 +390,10 @@ impl RelayClient {
             })?;
         Ok(Self {
             connected,
+            ever_connected,
             settled,
             assets,
+            assets_missing,
             stop,
             wake_tx: Some(wake_clone),
         })
@@ -387,8 +401,15 @@ impl RelayClient {
     pub fn connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }
+    pub fn ever_connected(&self) -> bool {
+        self.ever_connected.load(Ordering::Acquire)
+    }
     pub fn settled(&self) -> bool {
         self.settled.load(Ordering::Acquire)
+    }
+    /// 고정 출처가 이 빌드의 manifest.json에 404를 명시적으로 응답했는지(일시적 네트워크 오류와 구별).
+    pub fn assets_missing(&self) -> bool {
+        self.assets_missing.load(Ordering::Acquire)
     }
     /// 릴레이로 새 기기를 짝지을 수 있는지: 연결됐고 고정 출처에 현재 에셋 해시가 배포돼 있다(QR이 404가 아니다).
     pub fn pairing(&self) -> bool {
@@ -396,14 +417,26 @@ impl RelayClient {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CloseSource {
+    WsClose(Option<u16>),
+    CleanEof,
+    Cancelled,
+}
+
+/// 최소 연결 유지 시간. 이보다 짧게 끊긴 경우 백오프를 200ms로 초기화하지 않아 초당 5회 재연결 폭주를 막는다.
+const MIN_HEALTHY_UPTIME: Duration = Duration::from_secs(15);
+
 #[expect(clippy::too_many_arguments, reason = "내부 감시 루프 컨텍스트 전달")]
 fn supervise_loop(
     publication: &Publication,
     wake_tx: UnixStream,
     mut wake_rx: UnixStream,
     connected: &Arc<AtomicBool>,
+    ever_connected: &Arc<AtomicBool>,
     settled: &Arc<AtomicBool>,
     assets: &Arc<AtomicBool>,
+    assets_missing: &Arc<AtomicBool>,
     stop: &Arc<Stop>,
     shared: &Arc<Shared>,
     registry: &Weak<Registry>,
@@ -411,26 +444,37 @@ fn supervise_loop(
 ) {
     // 고정 출처에 이 앱 버전이 없으면 새 QR만 404가 되므로 게이트웨이는 새 페어링을 거절한다. 릴레이는 그래도 붙는다:
     // 이미 짝지은 PWA(이전 해시)는 릴레이로 계속 접속해야 하고, 해시는 UI 식별용이지 프로토콜이 아니다.
-    if publication_available(publication) {
-        assets.store(true, Ordering::Release);
-    } else {
-        watch_assets(
-            publication.clone(),
-            Arc::clone(assets),
-            Arc::clone(stop),
-            Arc::clone(shared),
-        );
+    match publication_status(publication) {
+        Some(200) => {
+            assets.store(true, Ordering::Release);
+            assets_missing.store(false, Ordering::Release);
+        }
+        status => {
+            if status == Some(404) {
+                assets_missing.store(true, Ordering::Release);
+            }
+            watch_assets(
+                publication.clone(),
+                Arc::clone(assets),
+                Arc::clone(assets_missing),
+                Arc::clone(stop),
+                Arc::clone(shared),
+            );
+        }
     }
     let wake_writer = Arc::new(Mutex::new(wake_tx));
     let mut delay = Duration::from_millis(200);
     while !stop.cancelled() {
+        let mut connected_at: Option<Instant> = None;
         let res = if let Ok(res) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_once(
                 publication,
                 &wake_writer,
                 &mut wake_rx,
                 connected,
+                ever_connected,
                 settled,
+                &mut connected_at,
                 stop,
                 shared,
                 registry,
@@ -444,18 +488,30 @@ fn supervise_loop(
         };
         let first_settle = !settled.swap(true, Ordering::AcqRel);
         let was_connected = connected.swap(false, Ordering::AcqRel);
+        let uptime_ms = connected_at.map_or(0, |at| {
+            u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
         if was_connected || first_settle {
             shared.wake();
         }
-        if was_connected {
+        if was_connected && connected_at.is_some_and(|at| at.elapsed() >= MIN_HEALTHY_UPTIME) {
             delay = Duration::from_millis(200);
         }
         if stop.cancelled() {
             return;
         }
-        // 호스트 소켓이 끊기면 DO가 붙어 있던 휴대폰을 모두 1012로 닫으므로, 빈도를 볼 수 있게 남긴다.
+        let (close_source, close_code) = match &res {
+            Ok(CloseSource::WsClose(code)) => ("ws_close", *code),
+            Ok(CloseSource::CleanEof) => ("eof", None),
+            Ok(CloseSource::Cancelled) => ("cancelled", None),
+            Err(_) => ("error", None),
+        };
+        // 호스트 소켓이 끊기면 DO가 붙어 있던 휴대폰을 모두 1012로 닫으므로, 원인과 유지 시간을 남긴다.
         tracing::info!(
             ok = res.is_ok(),
+            source = close_source,
+            close_code,
+            uptime_ms,
             kind = ?res.as_ref().err().map(io::Error::kind),
             errno = res.as_ref().err().and_then(io::Error::raw_os_error),
             was_connected,
@@ -469,10 +525,11 @@ fn supervise_loop(
     }
 }
 
-/// 늦게 배포된 에셋을 알아챈다. 배포를 확인하면 게이트웨이를 깨워 QR을 고정 출처로 바꾸고 끝난다.
+/// 늦게 배포된 에셋이나 기동 시 일시적 네트워크 오류를 짧은 백오프로 다시 확인한다.
 fn watch_assets(
     publication: Publication,
     assets: Arc<AtomicBool>,
+    assets_missing: Arc<AtomicBool>,
     stop: Arc<Stop>,
     shared: Arc<Shared>,
 ) {
@@ -480,24 +537,36 @@ fn watch_assets(
         .name("mobile-assets".into())
         .stack_size(128 * 1024)
         .spawn(move || {
-            while !stop.wait(Duration::from_secs(60)) {
-                if publication_available(&publication) {
-                    assets.store(true, Ordering::Release);
-                    shared.wake();
-                    return;
+            let mut wait = Duration::from_secs(2);
+            while !stop.wait(wait) {
+                match publication_status(&publication) {
+                    Some(200) => {
+                        assets_missing.store(false, Ordering::Release);
+                        assets.store(true, Ordering::Release);
+                        shared.wake();
+                        return;
+                    }
+                    Some(404) => {
+                        assets_missing.store(true, Ordering::Release);
+                        shared.wake();
+                        wait = Duration::from_secs(60);
+                    }
+                    _ => {
+                        wait = (wait * 2).min(Duration::from_secs(60));
+                    }
                 }
             }
         })
         .ok();
 }
 
-/// 현재 에셋 해시가 고정 출처에 배포돼 있는지. 네트워크 IO는 상태 락 밖에서 수행한다.
-fn publication_available(publication: &Publication) -> bool {
+/// 현재 에셋 해시가 고정 출처에 배포돼 있는지 HTTP 상태 코드를 조회한다. 네트워크 IO는 상태 락 밖에서 수행한다.
+fn publication_status(publication: &Publication) -> Option<u16> {
     http_status(&format!(
         "{}/m/{}/manifest.json",
         publication.origin,
         super::pwa::asset_hash()
-    )) == Some(200)
+    ))
 }
 fn http_status(url: &str) -> Option<u16> {
     let mut command = krill_proto::os::background_command("curl");
@@ -528,12 +597,14 @@ fn run_once(
     wake_writer: &Arc<Mutex<UnixStream>>,
     wake_rx: &mut UnixStream,
     connected: &Arc<AtomicBool>,
+    ever_connected: &Arc<AtomicBool>,
     settled: &Arc<AtomicBool>,
+    connected_at: &mut Option<Instant>,
     stop: &Arc<Stop>,
     shared: &Arc<Shared>,
     registry: &Weak<Registry>,
     hello: &ServerHello,
-) -> io::Result<()> {
+) -> io::Result<CloseSource> {
     let (tls, host_header, host, port) = parse_origin(&publication.origin)?;
     let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs()?.collect();
     let tcp = connect_any_addr(&addrs, TIMEOUT)?;
@@ -583,6 +654,8 @@ fn run_once(
         }
         return Err(error);
     }
+    *connected_at = Some(Instant::now());
+    ever_connected.store(true, Ordering::Release);
     connected.store(true, Ordering::Release);
     settled.store(true, Ordering::Release);
     shared.wake();
@@ -599,7 +672,7 @@ fn run_once(
     let mut last_rx = Instant::now();
     let mut last_ping = Instant::now();
 
-    let res = (|| -> io::Result<()> {
+    let res = (|| -> io::Result<CloseSource> {
         while !stop.cancelled() {
             if out_rx.is_closed() {
                 return Err(io::ErrorKind::ConnectionAborted.into());
@@ -621,7 +694,18 @@ fn run_once(
                         transport.write_masked(10, &body)?;
                     }
                     10 => {}
-                    8 => return Ok(()),
+                    8 => {
+                        let code = body
+                            .get(..2)
+                            .and_then(|slice| slice.try_into().ok())
+                            .map(u16::from_be_bytes);
+                        if let Some(code) = code {
+                            transport.write_masked(8, &code.to_be_bytes()).ok();
+                        } else {
+                            transport.write_masked(8, &[]).ok();
+                        }
+                        return Ok(CloseSource::WsClose(code));
+                    }
                     _ => return Err(invalid()),
                 }
             }
@@ -640,7 +724,7 @@ fn run_once(
                     continue;
                 }
                 return if rx_buf.is_empty() {
-                    Ok(())
+                    Ok(CloseSource::CleanEof)
                 } else {
                     Err(invalid())
                 };
@@ -652,12 +736,12 @@ fn run_once(
             let wait_dur = PING.saturating_sub(last_ping.elapsed());
             wait_io(transport.tcp(), wake_rx, wait_dur);
             if stop.cancelled() {
-                return Ok(());
+                return Ok(CloseSource::Cancelled);
             }
             drain_outbox(&mut transport, &out_rx)?;
             (transport_alive, read_pending) = transport.read_available(&mut rx_buf)?;
         }
-        Ok(())
+        Ok(CloseSource::Cancelled)
     })();
     for (_, sess) in sessions.drain() {
         sess.tx.close();

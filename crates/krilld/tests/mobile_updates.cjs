@@ -21,7 +21,7 @@ function fixture(options={}){
  const context=vm.createContext({URL,URLSearchParams,AbortController,TextEncoder,TextDecoder,Uint8Array,Response,Event,Map,Set,MkCrypto:C,document:doc,navigator:{serviceWorker:Object.assign(new EventTarget(),{controller:{},register:async()=>{}})},location,history:{replaceState(_a,_b,url){location.href=new URL(url,location).href;}},Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const key=++id;timers.set(key,{fn,at:now+ms});return key;},clearTimeout:key=>timers.delete(key),addEventListener:events.addEventListener.bind(events),removeEventListener:events.removeEventListener.bind(events),
   localStorage:{getItem:key=>store.get(key)||null,setItem:(key,value)=>{if(failDestination&&key==='krill-mobile-v2')throw Error('quota');store.set(key,value);}},
   sessionStorage:{getItem:key=>session.get(key)||null,setItem:(key,value)=>{if(failState)throw Error('quota');session.set(key,value);},removeItem:key=>session.delete(key)},
-  caches:{open:async()=>({put:async(key,value)=>{if(failCache)throw Error('quota');cache.set(key,value);},keys:async()=>[...cache.keys()].map(url=>({url})),delete:async request=>cache.delete(request.url)})},
+  caches:{open:async name=>{assert.equal(name,'krill-mobile-v2','updates.js must write to krill-mobile-v2 matching live Pages sw.js');return {put:async(key,value)=>{if(failCache)throw Error('quota');cache.set(key,value);},keys:async()=>[...cache.keys()].map(url=>({url})),delete:async request=>cache.delete(request.url)};}},
   fetch:async(url,options)=>{requests.push({url,options});if(url.startsWith('/r/'))return new Response(JSON.stringify(found));const cacheKey=new URL(url,location.origin).href;if(optionsFixture.swCache&&cache.has(cacheKey))return cache.get(cacheKey).clone();const name=url.endsWith('/')?'index.html':url.split(`/m/${next.hash}/`)[1];if(name===failFile)return new Response('Missing',{status:404});return new Response(next.files.get(name)||'wrong bundle');}
  });
  vm.runInContext(client,context);vm.runInContext(updates,context);const endpoint=context.KrillMobile.transport.bootstrap();
@@ -157,12 +157,25 @@ test('view handoff includes Git patch, settings and connection logs',()=>{
  f.context.MutationObserver=class{observe(){}disconnect(){}};const saved=f.context.KrillMobile.updates.captureView(root);assert.equal(saved.length,3);for(const node of nodes)node.scrollTop=node.scrollLeft=0;f.context.KrillMobile.updates.restoreView(root,saved);for(let i=0;i<nodes.length;i++){assert.equal(nodes[i].scrollTop,70+i);assert.equal(nodes[i].scrollLeft,10+i);}
 });
 
-test('initial update probe defers while connection is busy and fires 1s after ready',async()=>{
- const f=fixture();f.busy=true;f.found={hash:oldHash,relay:true,url:''};
- f.api.start();await flush();assert.equal(f.requests.length,0);
- f.events.dispatchEvent(new Event('pageshow'));await flush();assert.equal(f.requests.length,0);
- await f.advance(2000);assert.equal(f.requests.length,0);
- f.busy=false;await f.advance(999);assert.equal(f.requests.length,0);
- await f.advance(1);assert.equal(f.requests.filter(r=>r.url.startsWith('/r/')).length,1);
- f.api.stop();
-});
+ test('initial update probe defers while connection is busy and fires 1s after ready',async()=>{
+  const f=fixture();f.busy=true;f.found={hash:oldHash,relay:true,url:''};
+  f.api.start();await flush();assert.equal(f.requests.length,0);
+  f.events.dispatchEvent(new Event('pageshow'));await flush();assert.equal(f.requests.length,0);
+  await f.advance(2000);assert.equal(f.requests.length,0);
+  f.busy=false;await f.advance(999);assert.equal(f.requests.length,0);
+  await f.advance(1);assert.equal(f.requests.filter(r=>r.url.startsWith('/r/')).length,1);
+  f.api.stop();
+ });
+ test('unpublished 404 update clears updatePending and resumes transport instead of deadlocking',async()=>{
+  const f=fixture();let resumed=0;
+  f.api.stop();
+  const api=f.context.KrillMobile.updates.create({endpoint:f.endpoint,blocked:()=>false,busy:()=>false,capture:()=>f.state,restore:()=>{},resume:()=>{resumed++;}});
+  f.failFile='terminal.js';
+  api.start();
+  // Trigger updatePending via endpoint.locate() returning a newer hash whose Pages bundle 404s.
+  await f.endpoint.locate({isCurrent:()=>true,signal:new AbortController().signal});
+  await flush();
+  assert.equal(f.endpoint.updatePending,false,'404 asset bundle must clear updatePending');
+  assert(resumed>=1,'transport resume must be invoked after failed update prepare');
+  api.stop();
+ });

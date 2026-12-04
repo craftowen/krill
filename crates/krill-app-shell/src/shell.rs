@@ -2473,17 +2473,17 @@ impl Shell {
         }
         let view = if let Some(existing) = self.settings() {
             existing.update(cx, |v, cx| {
-                v.set_tab(tab, cx);
                 v.set_mobile_page(mobile_page, cx);
+                v.set_tab(tab, cx);
             });
             existing.clone()
         } else {
             let created = cx.new(|cx| {
                 let mut v = krill_app_core::settings::SettingsView::new(cx);
-                v.set_tab(tab, cx);
                 if mobile_page {
                     v.set_mobile_page(true, cx);
                 }
+                v.set_tab(tab, cx);
                 krill_app_core::settings::SettingsView::sync_recording_paused(cx);
                 v
             });

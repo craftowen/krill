@@ -2628,8 +2628,8 @@ if (!targets.length) {
 ++loadSeq;
 loading = false;
 clearActiveGroup();
-const hasCachedHost = filteredHosts().some((h) => h.cached && !h.connection?.blocked);
-if (!hasCachedHost || !hydrateHubFromCache()) {
+const hasRecoverableHost = filteredHosts().some((h) => !h.connection?.blocked);
+if (!hasRecoverableHost || !hydrateHubFromCache()) {
 bots = [];
 items = [];
 requests = [];

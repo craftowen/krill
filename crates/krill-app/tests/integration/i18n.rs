@@ -270,7 +270,10 @@ fn ko_en_ko_switch_refreshes_existing_inputs_results_and_saved_settings(cx: &mut
             );
             assert_eq!(
                 i18n::cached_notice("Tailscale HTTPS setup failed: cert denied"),
-                catalog::daemon_notice::TAILSCALE_HTTPS_FAILED.get()
+                format!(
+                    "{}: cert denied",
+                    catalog::daemon_notice::TAILSCALE_HTTPS_FAILED.get()
+                )
             );
             assert_eq!(
                 i18n::cached_notice("Google OAuth callback timed out"),

@@ -16,6 +16,127 @@ fn non_secure_pwa_crypto_and_workflows() {
     );
 }
 
+/// 실제 `Qr::encode`가 생성한 행렬을 데스크톱 GPUI와 동일한 흰 배경/검정 모듈/4모듈 조용한 영역/정수 픽셀로
+/// RGBA 비트맵에 그린 뒤 실제 QR 디코더(`jsQR`)로 100% 원문 HTTPS 페어링 URL 복원을 검증한다.
+#[test]
+fn rendered_mobile_qr_bitmaps_decode_back_to_https_pairing_urls() {
+    use krill_proto::mobile::qr::{QUIET_ZONE, Qr};
+
+    let cases = [
+        // Compact Tunnel URL (179 bytes -> V8 49x49)
+        format!(
+            "https://krill-mobile.pages.dev/m/70d20a8c6424b838/#p={}&key={}&r={}",
+            "0123456789abcdef0123456789abcdef0123456789a",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq",
+            "0123456789abcdef0123456789abcdef"
+        ),
+        // Tailscale Serve URL (217 bytes -> V9 53x53)
+        format!(
+            "https://krill-mobile.pages.dev/m/70d20a8c6424b838/#p={}&key={}&r={}&d=macstudio.tail187d9d.ts.net:18449",
+            "0123456789abcdef0123456789abcdef0123456789a",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq",
+            "0123456789abcdef0123456789abcdef"
+        ),
+        // Long hostname Tailscale URL (269 bytes -> V10 57x57)
+        format!(
+            "https://krill-mobile.pages.dev/m/70d20a8c6424b838/#p={}&key={}&r={}&d={}.tail187d9d.ts.net:18449",
+            "0123456789abcdef0123456789abcdef0123456789a",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq",
+            "0123456789abcdef0123456789abcdef",
+            "a".repeat(63)
+        ),
+    ];
+
+    let mut payload = Vec::new();
+    for url in &cases {
+        let qr = Qr::encode(url).expect("encode QR");
+        assert!(url.starts_with("https://"), "must be an https URL");
+        let size = qr.size();
+        let total = qr.total_modules();
+        assert_eq!(total, size + QUIET_ZONE * 2);
+        // Verify exact desktop GPUI module pixel sizes across 1x (4px) and 2x Retina (7px).
+        for module_px in [4_usize, 7_usize] {
+            let dim = total * module_px;
+            let mut rows = Vec::with_capacity(size);
+            for y in 0..size {
+                let mut row = String::with_capacity(size);
+                for x in 0..size {
+                    row.push(if qr.dark(x, y) { '1' } else { '0' });
+                }
+                rows.push(row);
+            }
+            payload.push(serde_json::json!({
+                "expected": url,
+                "size": size,
+                "quiet": QUIET_ZONE,
+                "modulePx": module_px,
+                "dim": dim,
+                "rows": rows,
+            }));
+        }
+    }
+
+    let script = r"
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const jsQR = require(process.argv[1]);
+const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
+for (const c of cases) {
+  const { expected, size, quiet, modulePx, dim, rows } = c;
+  // Pure white (#ffffff) background + pure black (#000000) dark modules, matching GPUI QR_LIGHT/QR_DARK.
+  const rgba = new Uint8ClampedArray(dim * dim * 4);
+  rgba.fill(255);
+  for (let y = 0; y < size; y++) {
+    const line = rows[y];
+    for (let x = 0; x < size; x++) {
+      if (line[x] !== '1') continue;
+      const py0 = (y + quiet) * modulePx;
+      const px0 = (x + quiet) * modulePx;
+      for (let dy = 0; dy < modulePx; dy++) {
+        for (let dx = 0; dx < modulePx; dx++) {
+          const idx = ((py0 + dy) * dim + (px0 + dx)) * 4;
+          rgba[idx] = 0;
+          rgba[idx + 1] = 0;
+          rgba[idx + 2] = 0;
+          rgba[idx + 3] = 255;
+        }
+      }
+    }
+  }
+  const decoded = jsQR(rgba, dim, dim, { inversionAttempts: 'dontInvert' });
+  assert.ok(decoded, `jsQR failed to decode ${size}x${size} @ ${modulePx}px/module (${expected.length}B)`);
+  assert.equal(decoded.data, expected, `decoded URL mismatch for ${size}x${size}`);
+}
+console.log(`Decoded ${cases.length} rendered QR matrices cleanly with jsQR`);
+";
+
+    let mut child = std::process::Command::new("node")
+        .args([
+            "-e",
+            script,
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/mobile/assets/qr.js"),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(serde_json::to_string(&payload).unwrap().as_bytes())
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// 실제 holder·daemon의 Workflow JSON bridge로 생성·명시 종료·실패를 확인한다.
 #[test]
 fn workflow_terminal_lifecycle_and_snapshot_metadata() -> Result<(), Box<dyn std::error::Error>> {

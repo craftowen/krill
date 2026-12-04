@@ -196,29 +196,56 @@ pub fn matrix_dimensions(matrix: &[Vec<bool>]) -> (usize, usize) {
 pub fn render_qr_matrix(matrix: &[Vec<bool>], module_px: f32) -> Stateful<Div> {
     let matrix = matrix.to_vec();
     let n = matrix.len();
+    let total_modules = index_pixels(n) + 8.;
     let cell = module_px.max(2.0).min(256.0 / index_pixels(n.max(1)));
-    let edge = (index_pixels(n) + 8.) * cell;
+    let edge = total_modules * cell;
     div()
         .id("link-invite-qr")
         .debug_selector(|| "link-invite-qr".into())
+        .flex_none()
         .bg(QR_LIGHT)
         .child(
             gpui::canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
+                    window.paint_quad(gpui::fill(bounds, QR_LIGHT));
+                    let scale = window.scale_factor();
+                    let scale = if scale > 0. { scale } else { 1. };
+                    let width_px = f32::from(bounds.size.width) * scale;
+                    let height_px = f32::from(bounds.size.height) * scale;
+                    let module = ((width_px.min(height_px) + 0.01) / total_modules)
+                        .floor()
+                        .max(1.);
+                    let drawn = module * total_modules;
+                    let left =
+                        (f32::from(bounds.origin.x) * scale + (width_px - drawn) * 0.5).round();
+                    let top =
+                        (f32::from(bounds.origin.y) * scale + (height_px - drawn) * 0.5).round();
+                    let cell_px = px(module / scale);
                     for (row, cells) in matrix.iter().enumerate() {
-                        for (col, dark) in cells.iter().enumerate() {
-                            if *dark {
-                                let origin = bounds.origin
-                                    + gpui::point(
-                                        px((index_pixels(col) + 4.) * cell),
-                                        px((index_pixels(row) + 4.) * cell),
-                                    );
-                                window.paint_quad(gpui::fill(
-                                    gpui::Bounds::new(origin, gpui::size(px(cell), px(cell))),
-                                    QR_DARK,
-                                ));
+                        let y = index_pixels(row) + 4.;
+                        let mut col = 0;
+                        while col < cells.len() {
+                            if !cells.get(col).copied().unwrap_or(false) {
+                                col += 1;
+                                continue;
                             }
+                            let start = col;
+                            while col < cells.len() && cells.get(col).copied().unwrap_or(false) {
+                                col += 1;
+                            }
+                            let x = index_pixels(start) + 4.;
+                            let run = index_pixels(col - start);
+                            window.paint_quad(gpui::fill(
+                                gpui::Bounds::new(
+                                    gpui::point(
+                                        px((left + module * x) / scale),
+                                        px((top + module * y) / scale),
+                                    ),
+                                    gpui::size(cell_px * run, cell_px),
+                                ),
+                                QR_DARK,
+                            ));
                         }
                     }
                 },

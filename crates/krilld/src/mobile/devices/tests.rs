@@ -135,3 +135,43 @@ fn capacity_is_distinct_from_invalid_ticket_and_frees_after_revoke() {
     devices.revoke(first.as_deref(), false, 5).unwrap();
     assert!(devices.pair(&ticket.token, "replacement", 6).is_ok());
 }
+
+#[test]
+fn revoked_device_failures_do_not_impose_cooldown_on_fresh_qr_pairing() {
+    let mut d = Devices::open(None).unwrap();
+    let t = d.mint(100, true).unwrap();
+    let (dev, _) = d.pair(&t.token, "old-phone", 101).unwrap();
+    d.revoke(Some(&dev.device_id), false, 102).unwrap();
+    for _ in 0..5 {
+        d.attempt(110, Some(&dev.device_id)).unwrap();
+    }
+    // Revoked device enters its own isolated cooldown, NOT the fresh QR (`None`) bucket.
+    assert!(d.check_cooldown(111, Some(&dev.device_id)).is_err());
+    assert!(
+        d.check_cooldown(111, None).is_ok(),
+        "fresh QR pairing must not be blocked by revoked-device retries"
+    );
+}
+
+#[test]
+fn install_ticket_does_not_overwrite_open_desktop_qr_ticket() {
+    let mut d = Devices::open(None).unwrap();
+    let desktop = d.mint(100, true).unwrap();
+    let install = d.mint_install(101, false).unwrap();
+    assert_ne!(desktop.token, install.token);
+    assert_eq!(
+        d.pairing_secret(&desktop.token, 102).unwrap(),
+        desktop.secret
+    );
+    assert_eq!(
+        d.pairing_secret(&install.token, 102).unwrap(),
+        install.secret
+    );
+    // Pairing via install ticket leaves the desktop QR ticket intact.
+    d.pair(&install.token, "ios-pwa", 103).unwrap();
+    assert!(d.pairing_secret(&install.token, 104).is_err());
+    assert_eq!(
+        d.pairing_secret(&desktop.token, 104).unwrap(),
+        desktop.secret
+    );
+}

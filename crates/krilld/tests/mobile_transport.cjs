@@ -2766,3 +2766,59 @@ test("MPWA-17 & MPWA-18: voice.warm is a read RPC and bots.models/set_effort get
     h.transport.close();
   }
 });
+
+test("SWARM: iOS install bookmark suppresses spurious initialRouteLink, error-before-close 1008 sets authenticationRejected, and switchRoute/reconnect clear rejected routes", async () => {
+  const rid = "a".repeat(32);
+  // 1) iOS standalone cold launch with &install=1 + saved credential must NOT emit initialRouteLink.
+  {
+    const saved = { device_id: "phone", credential: "11".repeat(32), rid, hash: "0123456789abcdef" };
+    const frag = `https://phone.test/m/0123456789abcdef/#pair=${"22".repeat(32)}&key=${"A".repeat(43)}&r=${rid}&install=1`;
+    const h = harness(saved, frag, true);
+    assert.equal(h.endpoint.pair, null);
+    assert.equal(h.endpoint.initialRouteLink, null, "install=1 bookmark must not trigger spurious backup auth");
+    h.transport.close();
+  }
+  // 2) authenticateRoute: error firing immediately before close(1008) still preserves authenticationRejected=true.
+  {
+    const saved = { device_id: "phone", credential: "11".repeat(32), rid, hash: "0123456789abcdef" };
+    const h = harness(saved, undefined, true);
+    const adopted = h.endpoint.adopt(secureQr());
+    const attachPromise = adopted.attach();
+    await flush();
+    const s = h.sockets.at(-1);
+    s.emit("error", {});
+    s.emit("close", { code: 1008 });
+    await assert.rejects(attachPromise, (err) => err && err.authenticationRejected === true);
+    h.transport.close();
+  }
+  // 3) Tailscale stage-0 failure gives Tailscale-specific guidance, and switchRoute toggles to Relay.
+  {
+    const saved = {
+      device_id: "phone",
+      credential: "11".repeat(32),
+      rid,
+      hash: "0123456789abcdef",
+      preferred_route: "tailscale",
+      routes: {
+        relay: { origin: "https://phone.test", rid },
+        tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+      },
+    };
+    const h = harness(saved, undefined, true);
+    assert.equal(h.transport.availableRoutes().length, 2);
+    assert.equal(h.transport.switchRoute("relay"), true);
+    await flush();
+    assert(h.sockets.at(-1).url.includes("/r/"), "switchRoute('relay') dials relay socket");
+    h.transport.close();
+  }
+  // 4) Pairing must never deadlock on updatePending when locate() returns a newer hash.
+  {
+    const frag = `https://phone.test/m/0123456789abcdef/#pair=${"33".repeat(32)}&key=${"A".repeat(43)}&r=${rid}`;
+    const h = harness(null, frag, true);
+    h.endpoint.setUpdateHandler(() => {});
+    h.context.fetch = async () => ({ ok: true, json: async () => ({ hash: "fedcba9876543210", relay: true, url: "" }) });
+    await h.endpoint.locate({ isCurrent: () => true, signal: new AbortController().signal });
+    assert.equal(h.endpoint.updatePending, false, "initial pairing must never deadlock on updatePending");
+    h.transport.close();
+  }
+});

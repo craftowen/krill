@@ -202,9 +202,9 @@ impl QrMatrix {
             .unwrap_or(false)
     }
 
-    /// 터미널 출력용 유니코드 반블록 문자열(조용한 영역 여백 2모듈 포함)로 렌더링한다.
+    /// 터미널 출력용 유니코드 반블록 문자열(조용한 영역 여백 4모듈 포함)로 렌더링한다.
     pub fn render_unicode(&self) -> String {
-        const QUIET: usize = 2;
+        const QUIET: usize = 4;
         let total = self.size + QUIET * 2;
         let mut out = String::new();
         let mut y = 0;
@@ -638,6 +638,12 @@ fn write_format_bits(modules: &mut [bool], size: usize, mask: u8) {
 }
 
 fn penalty_score(modules: &[bool], size: usize) -> usize {
+    const FINDER_A: [bool; 11] = [
+        true, false, true, true, true, false, true, false, false, false, false,
+    ];
+    const FINDER_B: [bool; 11] = [
+        false, false, false, false, true, false, true, true, true, false, true,
+    ];
     let mut penalty = 0usize;
     let get = |r: usize, c: usize| modules.get(r * size + c).copied().unwrap_or(false);
 
@@ -686,6 +692,36 @@ fn penalty_score(modules: &[bool], size: usize) -> usize {
                 penalty += 3;
             }
         }
+    }
+    // Rule 3: finder-like 1:1:3:1:1 patterns with 4-module light margin
+    if size >= 11 {
+        for r in 0..size {
+            for c in 0..=size - 11 {
+                let match_a = (0..11).all(|k| get(r, c + k) == FINDER_A[k]);
+                let match_b = (0..11).all(|k| get(r, c + k) == FINDER_B[k]);
+                if match_a || match_b {
+                    penalty += 40;
+                }
+            }
+        }
+        for c in 0..size {
+            for r in 0..=size - 11 {
+                let match_a = (0..11).all(|k| get(r + k, c) == FINDER_A[k]);
+                let match_b = (0..11).all(|k| get(r + k, c) == FINDER_B[k]);
+                if match_a || match_b {
+                    penalty += 40;
+                }
+            }
+        }
+    }
+    // Rule 4: dark/light balance vs 50%
+    let dark_count = modules.iter().filter(|&&b| b).count();
+    let total = size * size;
+    if let Some(percent) = (dark_count * 100).checked_div(total) {
+        let prev = (percent / 5) * 5;
+        let next = prev + 5;
+        let diff = prev.abs_diff(50).min(next.abs_diff(50));
+        penalty += (diff / 5) * 10;
     }
     penalty
 }

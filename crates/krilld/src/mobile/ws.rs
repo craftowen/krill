@@ -37,7 +37,14 @@ pub fn base64(bytes: &[u8], url: bool) -> String {
 }
 
 /// 요청 하나만 읽는다. body·pipelining은 처리하지 않는다. 정적 에셋은 MK-125가 이 라우터에 등록한다.
+#[cfg(test)]
 pub fn upgrade(stream: &mut TcpStream, allowed_origin: Option<&str>) -> io::Result<bool> {
+    let origins: Vec<&str> = allowed_origin.into_iter().collect();
+    upgrade_with_origins(stream, &origins)
+}
+
+/// 여러 허용 Origin(예: 고정 Pages 출처 + 활성 Tailscale Serve 출처)을 받아 WebSocket 업그레이드한다.
+pub fn upgrade_with_origins(stream: &mut TcpStream, allowed_origins: &[&str]) -> io::Result<bool> {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
         if bytes.len() >= 8192 {
@@ -51,21 +58,54 @@ pub fn upgrade(stream: &mut TcpStream, allowed_origin: Option<&str>) -> io::Resu
     let mut lines = text.split("\r\n");
     let mut request = lines.next().ok_or_else(invalid)?.split_whitespace();
     if request.next() != Some("GET") {
+        stream
+            .write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .ok();
         return Err(invalid());
     }
     let target = request.next().ok_or_else(invalid)?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if request.next() != Some("HTTP/1.1") || request.next().is_some() {
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .ok();
         return Err(invalid());
     }
-    let mut headers = std::collections::HashMap::new();
+    let mut headers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for line in lines.filter(|s| !s.is_empty()) {
         let (name, value) = line.split_once(':').ok_or_else(invalid)?;
-        if headers
-            .insert(name.to_ascii_lowercase(), value.trim())
-            .is_some()
-        {
-            return Err(invalid());
+        let key = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        let singleton = matches!(
+            key.as_str(),
+            "host"
+                | "origin"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "upgrade"
+                | "content-length"
+                | "transfer-encoding"
+        );
+        if let Some(existing) = headers.get_mut(&key) {
+            if singleton {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .ok();
+                return Err(invalid());
+            }
+            // RFC 9110 §5.3: reverse proxies (including tailscale serve) and browsers may repeat
+            // list-valued headers such as X-Forwarded-For, Via, Connection, Accept-Encoding, Cookie.
+            let sep = if key == "cookie" { "; " } else { ", " };
+            existing.push_str(sep);
+            existing.push_str(val);
+        } else {
+            headers.insert(key, val.to_owned());
         }
     }
     if path != "/ws" {
@@ -100,16 +140,24 @@ pub fn upgrade(stream: &mut TcpStream, allowed_origin: Option<&str>) -> io::Resu
             v.split(',')
                 .any(|s| s.trim().eq_ignore_ascii_case("upgrade"))
         })
-        || headers.get("sec-websocket-version") != Some(&"13")
+        || headers.get("sec-websocket-version").map(String::as_str) != Some("13")
     {
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .ok();
         return Err(invalid());
     }
     let host = headers.get("host").ok_or_else(invalid)?;
     if let Some(origin) = headers.get("origin")
-        && Some(*origin) != allowed_origin
+        && !allowed_origins.iter().any(|allowed| *allowed == origin)
         && *origin != format!("http://{host}")
         && *origin != format!("https://{host}")
     {
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .ok();
         return Err(invalid());
     }
     let key = headers.get("sec-websocket-key").ok_or_else(invalid)?;
@@ -120,6 +168,11 @@ pub fn upgrade(stream: &mut TcpStream, allowed_origin: Option<&str>) -> io::Resu
             .take(22)
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
     {
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .ok();
         return Err(invalid());
     }
     let challenge = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
@@ -310,6 +363,12 @@ pub fn connect_client(
     let mut lines = text.split("\r\n");
     let status = lines.next().ok_or_else(invalid)?;
     if !status.starts_with("HTTP/1.1 101") {
+        let code = status
+            .split_whitespace()
+            .nth(1)
+            .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or("unknown");
+        tracing::warn!(http_status = code, "mobile relay upgrade rejected");
         return Err(io::Error::new(
             // Only 401 means the sign-in is invalid. The relay answers 403 for an origin, account or
             // host-key mismatch, and a proxy can answer 403 for a temporary block.
@@ -318,7 +377,7 @@ pub fn connect_client(
             } else {
                 io::ErrorKind::ConnectionRefused
             },
-            "relay upgrade failed",
+            format!("relay upgrade failed (HTTP {code})"),
         ));
     }
     let mut headers = std::collections::HashMap::new();
@@ -453,6 +512,63 @@ mod tests {
         );
         assert!(result.unwrap());
         assert!(response.starts_with("HTTP/1.1 101"));
+    }
+    #[test]
+    fn duplicate_proxy_headers_are_merged_and_dual_tailscale_origin_is_allowed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        write!(
+            client,
+            "GET /ws HTTP/1.1\r\n\
+             Host: 127.0.0.1:53538\r\n\
+             Origin: https://macstudio.tail187d9d.ts.net:18449\r\n\
+             Upgrade: websocket\r\n\
+             Connection: keep-alive\r\n\
+             Connection: Upgrade\r\n\
+             X-Forwarded-For: 100.67.157.64\r\n\
+             X-Forwarded-For: 100.98.104.78\r\n\
+             Cookie: a=1\r\n\
+             Cookie: b=2\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .unwrap();
+        let result = upgrade_with_origins(
+            &mut server,
+            &[
+                "https://krill-mobile.pages.dev",
+                "https://macstudio.tail187d9d.ts.net:18449",
+            ],
+        );
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(result.unwrap(), "proxied Tailscale upgrade must succeed");
+        assert!(response.starts_with("HTTP/1.1 101"));
+
+        // Duplicate singleton header (Host) returns HTTP 400 instead of abrupt TCP RST.
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        write!(
+            client,
+            "GET /ws HTTP/1.1\r\nHost: a\r\nHost: b\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .unwrap();
+        assert!(upgrade(&mut server, None).is_err());
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 400"));
+
+        // Disallowed origin returns HTTP 403.
+        let (res, resp) = handshake(
+            "https://evil.test",
+            Some("https://krill-mobile.pages.dev"),
+            "",
+        );
+        assert!(res.is_err());
+        assert!(resp.starts_with("HTTP/1.1 403"));
     }
     proptest::proptest! {
         #[test]
