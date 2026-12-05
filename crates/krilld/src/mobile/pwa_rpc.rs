@@ -945,6 +945,10 @@ enum Action {
         #[serde(default)]
         description: Option<String>,
         #[serde(default)]
+        avatar: Option<String>,
+        #[serde(default)]
+        clear_avatar: bool,
+        #[serde(default)]
         agent_id: Option<String>,
         #[serde(default)]
         model: Option<String>,
@@ -967,6 +971,8 @@ enum Action {
         description: String,
         #[serde(default)]
         emoji: Option<String>,
+        #[serde(default)]
+        avatar: Option<String>,
         #[serde(default)]
         slug: Option<String>,
         #[serde(default)]
@@ -2553,6 +2559,8 @@ impl Backend {
                 bot_id,
                 name,
                 description,
+                avatar,
+                clear_avatar,
                 agent_id,
                 model,
                 clear_model,
@@ -2576,6 +2584,14 @@ impl Backend {
                     true,
                     true,
                 )?;
+                let avatar = if clear_avatar {
+                    krill_proto::bots::FieldPatch::Clear
+                } else {
+                    match validate_opt_bot_token(avatar.as_deref(), 64)? {
+                        Some(a) => krill_proto::bots::FieldPatch::Set(a),
+                        None => krill_proto::bots::FieldPatch::Unchanged,
+                    }
+                };
                 let agent_id = validate_opt_bot_token(agent_id.as_deref(), 64)?
                     .map(|a| krill_proto::agent::canonical_id(&a).to_owned());
                 let model = if clear_model {
@@ -2599,7 +2615,7 @@ impl Backend {
                     name,
                     description,
                     emoji: krill_proto::bots::FieldPatch::Unchanged,
-                    avatar: krill_proto::bots::FieldPatch::Unchanged,
+                    avatar,
                     agent_id,
                     model,
                     effort,
@@ -2627,6 +2643,7 @@ impl Backend {
                 agent_id,
                 description,
                 emoji,
+                avatar,
                 slug,
                 avatar_color,
                 model,
@@ -2659,6 +2676,7 @@ impl Backend {
                 };
                 let avatar_color = validate_opt_bot_token(avatar_color.as_deref(), 32)?;
                 let emoji = validate_opt_bot_token(emoji.as_deref(), 32)?;
+                let avatar = validate_opt_bot_token(avatar.as_deref(), 64)?;
                 let model = validate_opt_bot_token(model.as_deref(), 128)?;
                 let effort = validate_opt_bot_token(effort.as_deref(), 64)?;
                 let workspace = validate_opt_bot_token(workspace.as_deref(), 1024)?;
@@ -2682,7 +2700,7 @@ impl Backend {
                         agent_id,
                         description,
                         emoji,
-                        avatar: None,
+                        avatar,
                         model,
                         effort,
                         permission_mode,
@@ -3440,52 +3458,31 @@ impl Backend {
             Action::BotsAvatarRead { bot_id } => {
                 self.ensure_bots_active()?;
                 let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
-                let id_str = bot_id.as_str().to_owned();
-                match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBotAvatar {
+                let bot = match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBot {
                     bot_id: bot_id.clone(),
-                }) {
-                    Ok(krill_proto::bots::BotRpcResponse::BotAvatar(avatar)) => {
-                        if avatar.png_bytes.is_empty() {
-                            return Ok(json!({
-                                "bot_id": avatar.bot_id.as_str(),
-                                "mime": null,
-                                "data_base64": null,
-                            }));
-                        }
-                        let encoded = super::ws::base64(&avatar.png_bytes, false);
-                        let data = json!({
-                            "bot_id": avatar.bot_id.as_str(),
-                            "mime": avatar.mime,
-                            "data_base64": encoded,
-                        });
-                        if wrapped_ok_len(&data)
-                            >= ipc::MAX_FRAME.saturating_sub(MOBILE_FRAME_HEADROOM)
-                        {
-                            return Err(io::Error::other("avatar exceeds mobile frame limit"));
-                        }
-                        Ok(data)
-                    }
-                    Ok(_) => Err(invalid()),
-                    Err(err) => {
-                        let lower = err.to_string().to_ascii_lowercase();
-                        if !lower.contains("bot not found")
-                            && (lower.contains("no such file")
-                                || lower.contains("cannot find the file")
-                                || lower.contains("os error 2"))
-                            && matches!(
-                                self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBot { bot_id }),
-                                Ok(krill_proto::bots::BotRpcResponse::Bot(_))
-                            )
-                        {
-                            return Ok(json!({
-                                "bot_id": id_str,
-                                "mime": null,
-                                "data_base64": null,
-                            }));
-                        }
-                        Err(err)
-                    }
+                })? {
+                    krill_proto::bots::BotRpcResponse::Bot(bot) => *bot,
+                    _ => return Err(invalid()),
+                };
+                let registry = self.registry.upgrade().ok_or_else(invalid)?;
+                let mgr = registry.bots().map_err(io::Error::other)?;
+                let Some((mime, bytes)) = Self::resolve_mobile_bot_avatar(mgr, &bot)? else {
+                    return Ok(json!({
+                        "bot_id": bot.id.as_str(),
+                        "mime": null,
+                        "data_base64": null,
+                    }));
+                };
+                let encoded = super::ws::base64(&bytes, false);
+                let data = json!({
+                    "bot_id": bot.id.as_str(),
+                    "mime": mime,
+                    "data_base64": encoded,
+                });
+                if wrapped_ok_len(&data) >= ipc::MAX_FRAME.saturating_sub(MOBILE_FRAME_HEADROOM) {
+                    return Err(io::Error::other("avatar exceeds mobile frame limit"));
                 }
+                Ok(data)
             }
             Action::BotsAvatarsRead { bot_ids } => self.handle_bots_avatars_read(bot_ids),
             Action::BotsHub {
@@ -3942,6 +3939,44 @@ impl Backend {
         Ok(data)
     }
 
+    fn resolve_mobile_bot_avatar(
+        mgr: &crate::bots::BotsManager,
+        bot: &krill_proto::bots::BotConfig,
+    ) -> io::Result<Option<(String, Vec<u8>)>> {
+        let Some(raw) = bot
+            .avatar
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        else {
+            return Ok(None);
+        };
+        if let Some(svg) = krill_proto::bots::mascots::resolve_bot_mascot_svg(
+            Some(raw),
+            bot.avatar_color.as_deref(),
+        ) {
+            return Ok(Some(("image/svg+xml".to_owned(), svg.into_bytes())));
+        }
+        if !krill_proto::bots::mascots::is_upload_avatar(raw) {
+            return Ok(None);
+        }
+        match mgr.store().get_avatar(&bot.id) {
+            Ok(avatar) if !avatar.png_bytes.is_empty() => Ok(Some((avatar.mime, avatar.png_bytes))),
+            Ok(_) => Ok(None),
+            Err(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("no such file")
+                    || lower.contains("cannot find the file")
+                    || lower.contains("os error 2")
+                {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     fn handle_bots_avatars_read(&self, bot_ids: Vec<String>) -> io::Result<Value> {
         const MAX_AVATAR_BATCH_IDS: usize = 32;
         const MAX_AVATAR_BATCH_BYTES: usize = 256 * 1024;
@@ -3953,6 +3988,12 @@ impl Backend {
         }
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let mgr = registry.bots().map_err(io::Error::other)?;
+        let bots_by_id: HashMap<String, krill_proto::bots::BotConfig> = mgr
+            .store()
+            .list_bots()?
+            .into_iter()
+            .map(|b| (b.id.as_str().to_owned(), b))
+            .collect();
         let mut seen = HashSet::new();
         let mut avatars = serde_json::Map::new();
         let mut remaining = Vec::new();
@@ -3963,9 +4004,13 @@ impl Backend {
             if !seen.insert(id_str.clone()) {
                 continue;
             }
-            match mgr.store().get_avatar(&bot_id) {
-                Ok(avatar) if !avatar.png_bytes.is_empty() => {
-                    let encoded = super::ws::base64(&avatar.png_bytes, false);
+            let Some(bot) = bots_by_id.get(&id_str) else {
+                avatars.insert(id_str, Value::Null);
+                continue;
+            };
+            match Self::resolve_mobile_bot_avatar(mgr, bot)? {
+                Some((mime, bytes)) => {
+                    let encoded = super::ws::base64(&bytes, false);
                     let entry_bytes = encoded
                         .len()
                         .saturating_add(id_str.len())
@@ -3980,26 +4025,14 @@ impl Backend {
                     avatars.insert(
                         id_str,
                         json!({
-                            "bot_id": avatar.bot_id.as_str(),
-                            "mime": avatar.mime,
+                            "bot_id": bot.id.as_str(),
+                            "mime": mime,
                             "data_base64": encoded,
                         }),
                     );
                 }
-                Ok(_) => {
+                None => {
                     avatars.insert(id_str, Value::Null);
-                }
-                Err(err) => {
-                    let lower = err.to_string().to_ascii_lowercase();
-                    if lower.contains("no such file")
-                        || lower.contains("cannot find the file")
-                        || lower.contains("os error 2")
-                        || lower.contains("bot not found")
-                    {
-                        avatars.insert(id_str, Value::Null);
-                    } else {
-                        return Err(err);
-                    }
                 }
             }
         }
@@ -8562,12 +8595,19 @@ mod revision_tests {
         let v2_id = v2_created["data"]["bot"]["id"].as_str().unwrap().to_owned();
         assert_eq!(v2_created["data"]["bot"]["slug"], "release-guard");
 
-        let av_empty: Value = serde_json::from_str(
+        // Newly created bot without emoji receives a default mascot SVG tinted with avatar_color.
+        let av_mascot: Value = serde_json::from_str(
             &backend.request(&json!({"action": "bots.avatar.read", "bot_id": v2_id}).to_string()),
         )
         .unwrap();
-        assert_eq!(av_empty["ok"], true, "{av_empty}");
-        assert_eq!(av_empty["data"]["data_base64"], Value::Null);
+        assert_eq!(av_mascot["ok"], true, "{av_mascot}");
+        assert_eq!(av_mascot["data"]["mime"], "image/svg+xml");
+        assert!(
+            av_mascot["data"]["data_base64"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "default mascot bot should return SVG avatar payload: {av_mascot}"
+        );
         let av_missing_bot: Value = serde_json::from_str(
             &backend.request(r#"{"action":"bots.avatar.read","bot_id":"no_such_bot"}"#),
         )
@@ -8596,6 +8636,46 @@ mod revision_tests {
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
         );
+
+        // Switching back to a mascot overrides any stale avatar.png on disk; clearing returns null.
+        let switch_mascot: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.update", "bot_id": v2_id, "avatar": "mascot:Q1"}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(switch_mascot["ok"], true, "{switch_mascot}");
+        let av_switched: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "bots.avatar.read", "bot_id": v2_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(av_switched["ok"], true, "{av_switched}");
+        assert_eq!(av_switched["data"]["mime"], "image/svg+xml");
+
+        // Clearing avatar on an emoji-less bot falls back to its stable default mascot SVG (never stale PNG).
+        let cleared: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.update", "bot_id": v2_id, "clear_avatar": true}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        let av_cleared: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "bots.avatar.read", "bot_id": v2_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(av_cleared["ok"], true, "{av_cleared}");
+        assert_eq!(av_cleared["data"]["mime"], "image/svg+xml");
+
+        // Setting an emoji avatar returns null image payload (never stale avatar.png on disk).
+        let emoji_av: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.update", "bot_id": v2_id, "avatar": "🦀"}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(emoji_av["ok"], true, "{emoji_av}");
+        let av_emoji: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "bots.avatar.read", "bot_id": v2_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(av_emoji["ok"], true, "{av_emoji}");
+        assert_eq!(av_emoji["data"]["mime"], Value::Null);
+        assert_eq!(av_emoji["data"]["data_base64"], Value::Null);
 
         let item_a: Value = serde_json::from_str(
             &backend.request(
@@ -9981,12 +10061,33 @@ value = "{}"
         .unwrap();
         assert_eq!(todo_304["data"]["unchanged"], true);
 
-        // bots.avatars.read batches existing + missing avatars cleanly.
+        // bots.avatars.read batches uploaded PNG, bundled mascot SVG, and emoji-only (null) cleanly.
+        let b3 = match mgr.handle_rpc(
+            &registry,
+            krill_proto::bots::BotRpcRequest::CreateBot(Box::new(
+                krill_proto::bots::CreateBotParams {
+                    name: "Emoji Helper".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: "emoji only".to_owned(),
+                    emoji: Some("🦀".to_owned()),
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+            )),
+        ) {
+            krill_proto::bots::BotRpcResponse::Bot(b) => *b,
+            other => panic!("expected Bot, got {other:?}"),
+        };
         let avs: Value = serde_json::from_str(
             &backend.request(
                 &json!({
                     "action": "bots.avatars.read",
-                    "bot_ids": [b1.id.as_str(), b2.id.as_str()]
+                    "bot_ids": [b1.id.as_str(), b2.id.as_str(), b3.id.as_str()]
                 })
                 .to_string(),
             ),
@@ -9994,7 +10095,16 @@ value = "{}"
         .unwrap();
         assert_eq!(avs["ok"], true, "{avs}");
         assert_eq!(avs["data"]["avatars"][b1.id.as_str()]["mime"], "image/png");
-        assert!(avs["data"]["avatars"][b2.id.as_str()].is_null());
+        assert_eq!(
+            avs["data"]["avatars"][b2.id.as_str()]["mime"],
+            "image/svg+xml"
+        );
+        assert!(
+            avs["data"]["avatars"][b2.id.as_str()]["data_base64"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(avs["data"]["avatars"][b3.id.as_str()].is_null());
         assert_eq!(avs["data"]["remaining"].as_array().unwrap().len(), 0);
 
         fs::remove_dir_all(&dir).ok();

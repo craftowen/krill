@@ -5,6 +5,7 @@ pub mod ask_advice;
 pub mod catalog;
 pub mod external;
 pub mod home;
+pub mod mascots;
 pub mod package;
 pub mod proposal;
 pub mod refusal;
