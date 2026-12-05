@@ -266,6 +266,14 @@ impl ShellVoiceState {
             stream.cancel();
         }
     }
+
+    /// Detaches any in-flight `open_task` so an already-constructed `AudioRecorder` inside the
+    /// future runs its background cancel path instead of dropping synchronously on the UI thread.
+    pub(super) fn detach_open_task(&mut self) {
+        if let Some(task) = self.open_task.take() {
+            task.detach();
+        }
+    }
     fn caller(&self) -> VoiceCall {
         self.call
             .clone()
@@ -573,7 +581,7 @@ impl Shell {
             return;
         }
         self.voice.flash_task = None;
-        self.voice.open_task = None;
+        self.voice.detach_open_task();
         self.voice.ticker = None;
         self.voice.cancel_stream();
         self.voice.error = None;
@@ -733,7 +741,7 @@ impl Shell {
                 aborted.store(true, Ordering::Release);
                 self.voice.cancel_stream();
                 self.voice.ticker = None;
-                self.voice.open_task = None;
+                self.voice.detach_open_task();
                 self.voice.error = None;
                 if cancel {
                     self.show_voice_flash(
@@ -1350,5 +1358,78 @@ impl Shell {
             disabled,
             cx,
         )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::shell::tests::{open, state_path};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn stop_voice_dictation_during_starting_detaches_open_task_for_background_cleanup(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open(cx, state_path("voice-starting-detach-open-task"));
+        let target = VoiceComposerTarget::Chat((
+            krill_app_core::hosts::HostId::Local,
+            krill_proto::SessionId(42),
+        ));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let background_cleanup_ran = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        cx.update(|window, cx| {
+            view.update(cx, |s, cx| {
+                s.voice.phase = VoicePhase::Starting {
+                    session_id: 1,
+                    target: target.clone(),
+                    started_at: Instant::now(),
+                    level: AudioLevelHandle::new(),
+                    aborted: Arc::clone(&aborted),
+                };
+                let aborted_task = Arc::clone(&aborted);
+                let cleanup_flag = Arc::clone(&background_cleanup_ran);
+                s.voice.open_task = Some(cx.spawn(async move |_, cx| {
+                    release_rx.await.ok();
+                    if aborted_task.load(Ordering::Acquire) {
+                        cx.background_executor()
+                            .spawn(async move {
+                                cleanup_flag.store(true, Ordering::Release);
+                            })
+                            .detach();
+                    }
+                }));
+
+                s.stop_voice_dictation(&target, true, window, cx);
+                assert!(s.voice.open_task.is_none());
+                assert!(aborted.load(Ordering::Acquire));
+                assert!(matches!(
+                    s.voice.phase,
+                    VoicePhase::Finished {
+                        kind: VoiceFinishKind::Cancel,
+                        ..
+                    }
+                ));
+            });
+        });
+
+        release_tx.send(()).ok();
+        cx.run_until_parked();
+
+        assert!(
+            background_cleanup_ran.load(Ordering::Acquire),
+            "detached open_task must complete and run background recorder cleanup instead of dropping synchronously on the UI thread"
+        );
+        view.read_with(cx, |s, _| {
+            assert!(matches!(
+                s.voice.phase,
+                VoicePhase::Finished {
+                    kind: VoiceFinishKind::Cancel,
+                    ..
+                }
+            ));
+        });
     }
 }

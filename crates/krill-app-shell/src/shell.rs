@@ -10947,6 +10947,8 @@ impl Shell {
             || self.confirm_close_tab.is_some()
             || self.pending_running_close.is_some()
             || self.session_switch.is_some()
+            || self.add_project.is_some()
+            || self.continue_session.is_some()
             || self.onboarding.is_some()
     }
 
@@ -10969,6 +10971,12 @@ impl Shell {
         }
         if self.confirm_close_tab.is_some() {
             self.cancel_close_pinned_tab(cx);
+            return true;
+        }
+        if self.continue_session.is_some() {
+            self.continue_session = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
             return true;
         }
         if self.has_chat_image_viewer() {
@@ -11000,6 +11008,12 @@ impl Shell {
             if std::mem::take(&mut self.bot_ui.back_to_templates) {
                 self.request_bot_templates(cx);
             }
+            cx.notify();
+            return true;
+        }
+        if self.add_project.is_some() {
+            self.add_project = None;
+            window.focus(&self.focus, cx);
             cx.notify();
             return true;
         }
@@ -11921,3 +11935,66 @@ mod history_tests;
 
 #[cfg(all(test, unix))]
 mod render_boundary_tests;
+
+#[cfg(all(test, unix))]
+mod overlay_blocking_tests {
+    use super::tests::{open, state_path};
+    use gpui::{AppContext as _, TestAppContext};
+    use krill_proto::SessionId;
+
+    #[gpui::test]
+    fn add_project_and_continue_session_block_shortcuts_dismiss_cleanly_and_clear_on_nav(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open(cx, state_path("overlay-add-project-continue-session"));
+
+        cx.update(|window, cx| {
+            view.update(cx, |s, cx| {
+                assert!(!s.has_dialog_or_viewer_overlay());
+                s.open_add_project(window, cx);
+                assert!(s.has_dialog_or_viewer_overlay());
+                assert!(s.has_blocking_overlay());
+                assert!(s.close_topmost_blocking_overlay(window, cx));
+                assert!(s.add_project.is_none());
+                assert!(!s.has_dialog_or_viewer_overlay());
+                assert!(s.focus.is_focused(window));
+
+                let dialog = cx.new(|cx| {
+                    krill_app_core::continue_session::Dialog::new(
+                        SessionId(1),
+                        Vec::new(),
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+                let sub = cx.subscribe(
+                    &dialog,
+                    |_, _, _: &krill_app_core::continue_session::Event, _| {},
+                );
+                s.continue_session = Some((dialog, sub));
+                assert!(s.has_dialog_or_viewer_overlay());
+                assert!(s.has_blocking_overlay());
+                assert!(s.close_topmost_blocking_overlay(window, cx));
+                assert!(s.continue_session.is_none());
+                assert!(!s.has_dialog_or_viewer_overlay());
+                assert!(s.focus.is_focused(window));
+
+                // Opening full-page modals clears `add_project` alongside `jump` and `continue_session`.
+                s.open_add_project(window, cx);
+                s.open_artifacts(Some(window), cx);
+                assert!(s.add_project.is_none());
+
+                s.close_settings(Some(window), cx);
+                s.open_add_project(window, cx);
+                s.open_automations(Some(window), cx);
+                assert!(s.add_project.is_none());
+
+                s.close_settings(Some(window), cx);
+                s.open_add_project(window, cx);
+                s.open_bots_on(None, Some(window), cx);
+                assert!(s.add_project.is_none());
+            });
+        });
+    }
+}

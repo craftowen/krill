@@ -474,89 +474,103 @@ impl View {
                     return;
                 }
                 this.patch_task = None;
-                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
+                let still_present = this.bots.iter().any(|b| b.id == req_bot);
+                let same_bot = still_present && this.selected_bot_id.as_ref() == Some(&req_bot);
                 match res {
                     Ok(BotRpcResponse::Bot(updated)) => {
                         let confirmed = *updated;
-                        let next_agent =
-                            krill_proto::agent::canonical_id(&confirmed.agent_id).to_owned();
-                        let provider_changed = prev_agent
-                            .as_deref()
-                            .is_some_and(|prev| prev != next_agent.as_str());
-                        if let Some(next_for_bot) = this
-                            .settings
-                            .patch_queue
-                            .iter_mut()
-                            .find(|p| p.req_host() == &req_host && p.bot_id() == &confirmed.id)
-                        {
-                            next_for_bot.set_prev_bot(confirmed.clone());
-                        }
-                        let mut merged = confirmed;
-                        for queued in &this.settings.patch_queue {
-                            if queued.req_host() == &req_host && queued.bot_id() == &merged.id {
-                                queued.apply_to(&mut merged);
+                        if still_present {
+                            let next_agent =
+                                krill_proto::agent::canonical_id(&confirmed.agent_id).to_owned();
+                            let provider_changed = prev_agent
+                                .as_deref()
+                                .is_some_and(|prev| prev != next_agent.as_str());
+                            if let Some(next_for_bot) =
+                                this.settings.patch_queue.iter_mut().find(|p| {
+                                    p.req_host() == &req_host && p.bot_id() == &confirmed.id
+                                })
+                            {
+                                next_for_bot.set_prev_bot(confirmed.clone());
                             }
-                        }
-                        if same_bot {
-                            this.settings.sync_from_bot(&merged);
-                            this.soul_memory.sync_config_from_bot(&merged);
-                        }
-                        if provider_changed {
+                            let mut merged = confirmed;
+                            for queued in &this.settings.patch_queue {
+                                if queued.req_host() == &req_host && queued.bot_id() == &merged.id {
+                                    queued.apply_to(&mut merged);
+                                }
+                            }
                             if same_bot {
-                                this.settings.agent_models = None;
-                                this.settings.models_loading_for = None;
-                                this.settings.models_task = None;
+                                this.settings.sync_from_bot(&merged);
+                                this.soul_memory.sync_config_from_bot(&merged);
                             }
-                            this.bot_sessions.retain(|s| s.bot_id != merged.id);
-                        }
-                        this.upsert_bot_config(merged);
-                        if let Some(up) = upcoming {
-                            this.items
-                                .upcoming_cache
-                                .insert(req_bot.clone(), up.clone());
-                            if same_bot {
-                                this.items.upcoming = Some(up);
+                            if provider_changed {
+                                if same_bot {
+                                    this.settings.agent_models = None;
+                                    this.settings.models_loading_for = None;
+                                    this.settings.models_task = None;
+                                }
+                                this.bot_sessions.retain(|s| s.bot_id != merged.id);
                             }
-                        }
-                        if provider_changed {
-                            if same_bot {
-                                this.ensure_agent_models(&next_agent, cx);
+                            if this.update_existing_bot_config(merged) {
+                                if let Some(up) = upcoming {
+                                    this.items
+                                        .upcoming_cache
+                                        .insert(req_bot.clone(), up.clone());
+                                    if same_bot {
+                                        this.items.upcoming = Some(up);
+                                    }
+                                }
+                                if provider_changed {
+                                    if same_bot {
+                                        this.ensure_agent_models(&next_agent, cx);
+                                    }
+                                    this.emit_sessions_changed(cx);
+                                }
+                                this.emit_badge(cx);
                             }
-                            this.emit_sessions_changed(cx);
+                        } else {
+                            this.settings
+                                .patch_queue
+                                .retain(|p| !(p.req_host() == &req_host && p.bot_id() == &req_bot));
                         }
-                        this.emit_badge(cx);
                     }
                     Ok(_) => {
                         this.settings
                             .patch_queue
                             .retain(|p| !(p.req_host() == &req_host && p.bot_id() == &req_bot));
-                        if let Some(rollback) = prev_bot {
-                            if same_bot {
-                                this.settings.sync_from_bot(&rollback);
-                                this.soul_memory.sync_config_from_bot(&rollback);
+                        if still_present {
+                            if let Some(rollback) = prev_bot
+                                && this.update_existing_bot_config(rollback.clone())
+                            {
+                                if same_bot {
+                                    this.settings.sync_from_bot(&rollback);
+                                    this.soul_memory.sync_config_from_bot(&rollback);
+                                }
+                                this.emit_badge(cx);
                             }
-                            this.upsert_bot_config(rollback);
-                            this.emit_badge(cx);
-                        }
-                        if same_bot {
-                            this.error =
-                                Some(SharedString::from(super::rpc::unexpected_response_error()));
+                            if same_bot {
+                                this.error = Some(SharedString::from(
+                                    super::rpc::unexpected_response_error(),
+                                ));
+                            }
                         }
                     }
                     Err(err) => {
                         this.settings
                             .patch_queue
                             .retain(|p| !(p.req_host() == &req_host && p.bot_id() == &req_bot));
-                        if let Some(rollback) = prev_bot {
-                            if same_bot {
-                                this.settings.sync_from_bot(&rollback);
-                                this.soul_memory.sync_config_from_bot(&rollback);
+                        if still_present {
+                            if let Some(rollback) = prev_bot
+                                && this.update_existing_bot_config(rollback.clone())
+                            {
+                                if same_bot {
+                                    this.settings.sync_from_bot(&rollback);
+                                    this.soul_memory.sync_config_from_bot(&rollback);
+                                }
+                                this.emit_badge(cx);
                             }
-                            this.upsert_bot_config(rollback);
-                            this.emit_badge(cx);
-                        }
-                        if same_bot {
-                            this.error = Some(SharedString::from(err));
+                            if same_bot {
+                                this.error = Some(SharedString::from(err));
+                            }
                         }
                     }
                 }
@@ -573,7 +587,7 @@ impl View {
             return;
         }
         while let Some(next) = self.settings.patch_queue.pop_front() {
-            if next.req_host() != &self.host {
+            if next.req_host() != &self.host || !self.bots.iter().any(|b| &b.id == next.bot_id()) {
                 continue;
             }
             match next {
@@ -713,51 +727,59 @@ impl View {
                 }
                 this.settings.extras_task = None;
                 this.settings.extras_task_is_write = false;
-                let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
-                match res {
-                    Ok(BotRpcResponse::BotSettingsExtras(extras)) => {
-                        this.settings.extras_retry_after.remove(&bot_id);
-                        let mut merged = extras;
-                        for (h, bid, queued) in &this.settings.extras_queue {
-                            if h == &req_host && bid == &bot_id {
-                                if let Some(s) = queued.items_stale {
-                                    merged.items_stale = s;
+                let still_present = this.bots.iter().any(|b| b.id == bot_id);
+                let same_bot = still_present && this.selected_bot_id.as_ref() == Some(&bot_id);
+                if still_present {
+                    match res {
+                        Ok(BotRpcResponse::BotSettingsExtras(extras)) => {
+                            this.settings.extras_retry_after.remove(&bot_id);
+                            let mut merged = extras;
+                            for (h, bid, queued) in &this.settings.extras_queue {
+                                if h == &req_host && bid == &bot_id {
+                                    if let Some(s) = queued.items_stale {
+                                        merged.items_stale = s;
+                                    }
+                                    if let Some(l) = queued.look_around_every {
+                                        merged.look_around_every = l;
+                                    }
+                                    if let Some(t) = queued.tidy_every {
+                                        merged.tidy_every = t;
+                                    }
                                 }
-                                if let Some(l) = queued.look_around_every {
-                                    merged.look_around_every = l;
-                                }
-                                if let Some(t) = queued.tidy_every {
-                                    merged.tidy_every = t;
+                            }
+                            this.settings.extras.insert(bot_id.clone(), merged);
+                            if let Some(up) = upcoming {
+                                this.items.upcoming_cache.insert(bot_id, up.clone());
+                                if same_bot {
+                                    this.items.upcoming = Some(up);
                                 }
                             }
                         }
-                        this.settings.extras.insert(bot_id.clone(), merged);
-                        if let Some(up) = upcoming {
-                            this.items.upcoming_cache.insert(bot_id, up.clone());
+                        Ok(_) | Err(_) if read_only => {
+                            // Back off briefly instead of permanently caching defaults on transient errors.
+                            this.settings
+                                .extras_retry_after
+                                .insert(bot_id, super::now_unix_ms().saturating_add(10_000));
+                        }
+                        Ok(_) => {
+                            this.settings.extras.remove(&bot_id);
                             if same_bot {
-                                this.items.upcoming = Some(up);
+                                this.error = Some(SharedString::from(
+                                    super::rpc::unexpected_response_error(),
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            this.settings.extras.remove(&bot_id);
+                            if same_bot {
+                                this.error = Some(SharedString::from(err));
                             }
                         }
                     }
-                    Ok(_) | Err(_) if read_only => {
-                        // Back off briefly instead of permanently caching defaults on transient errors.
-                        this.settings
-                            .extras_retry_after
-                            .insert(bot_id, super::now_unix_ms().saturating_add(10_000));
-                    }
-                    Ok(_) => {
-                        this.settings.extras.remove(&bot_id);
-                        if same_bot {
-                            this.error =
-                                Some(SharedString::from(super::rpc::unexpected_response_error()));
-                        }
-                    }
-                    Err(err) => {
-                        this.settings.extras.remove(&bot_id);
-                        if same_bot {
-                            this.error = Some(SharedString::from(err));
-                        }
-                    }
+                } else {
+                    this.settings
+                        .extras_queue
+                        .retain(|(h, bid, _)| !(h == &req_host && bid == &bot_id));
                 }
                 this.drain_extras_queue(cx);
                 cx.notify();
@@ -772,7 +794,7 @@ impl View {
             return;
         }
         while let Some((req_host, bot_id, change)) = self.settings.extras_queue.pop_front() {
-            if req_host != self.host {
+            if req_host != self.host || !self.bots.iter().any(|b| b.id == bot_id) {
                 continue;
             }
             self.start_settings_extras(req_host, bot_id, change, cx);
@@ -853,37 +875,47 @@ impl View {
                     return;
                 }
                 this.patch_task = None;
-                let same_bot = this.selected_bot_id.as_ref() == Some(&req_bot);
+                let still_present = this.bots.iter().any(|b| b.id == req_bot);
+                let same_bot = still_present && this.selected_bot_id.as_ref() == Some(&req_bot);
                 match res {
                     (Some(confirmed), Ok(())) => {
-                        if let Some(next_for_bot) = this
-                            .settings
-                            .patch_queue
-                            .iter_mut()
-                            .find(|p| p.req_host() == &req_host && p.bot_id() == &confirmed.id)
-                        {
-                            next_for_bot.set_prev_bot(confirmed.clone());
-                        }
-                        let mut merged = confirmed;
-                        for queued in &this.settings.patch_queue {
-                            if queued.req_host() == &req_host && queued.bot_id() == &merged.id {
-                                queued.apply_to(&mut merged);
+                        if still_present {
+                            if let Some(next_for_bot) =
+                                this.settings.patch_queue.iter_mut().find(|p| {
+                                    p.req_host() == &req_host && p.bot_id() == &confirmed.id
+                                })
+                            {
+                                next_for_bot.set_prev_bot(confirmed.clone());
                             }
+                            let mut merged = confirmed;
+                            for queued in &this.settings.patch_queue {
+                                if queued.req_host() == &req_host && queued.bot_id() == &merged.id {
+                                    queued.apply_to(&mut merged);
+                                }
+                            }
+                            if this.update_existing_bot_config(merged) {
+                                this.emit_badge(cx);
+                            }
+                        } else {
+                            this.settings
+                                .patch_queue
+                                .retain(|p| !(p.req_host() == &req_host && p.bot_id() == &req_bot));
                         }
-                        this.upsert_bot_config(merged);
-                        this.emit_badge(cx);
                     }
                     (None, Ok(())) => {}
                     (last_ok_bot, Err(err)) => {
                         this.settings
                             .patch_queue
                             .retain(|p| !(p.req_host() == &req_host && p.bot_id() == &req_bot));
-                        if let Some(rollback) = last_ok_bot.or(prev_bot) {
-                            this.upsert_bot_config(rollback);
-                            this.emit_badge(cx);
-                        }
-                        if same_bot {
-                            this.error = Some(SharedString::from(err));
+                        if still_present {
+                            if let Some(rollback) = last_ok_bot.or(prev_bot)
+                                && this.update_existing_bot_config(rollback)
+                            {
+                                this.emit_badge(cx);
+                            }
+                            if same_bot {
+                                this.error = Some(SharedString::from(err));
+                            }
                         }
                     }
                 }
@@ -2229,6 +2261,162 @@ mod tests {
                 !v.settings.inline_name_editing,
                 "second Escape after composition ends must cancel inline bot rename"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn patch_and_remove_members_never_resurrect_deleted_bot_on_ok_or_err_rollback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        cx.update(gpui_component::init);
+
+        let bot_id = BotId::new("bot-no-resurrect").unwrap();
+        let member = BotMember {
+            id: "U1".to_owned(),
+            name: "Alice".to_owned(),
+            source: ExternalSource::Slack,
+            workspace_id: None,
+        };
+        let mut initial =
+            BotConfig::new(bot_id.clone(), "GhostBot", "claude", 1_700_000_000_000).unwrap();
+        initial.members.push(member.clone());
+
+        let fail_rpc = Arc::new(AtomicBool::new(false));
+        let server_bot = Arc::new(Mutex::new(initial.clone()));
+        let fail_bg = Arc::clone(&fail_rpc);
+        let bot_bg = Arc::clone(&server_bot);
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => {
+                Ok(BotRpcResponse::Bots(vec![bot_bg.lock().unwrap().clone()]))
+            }
+            BotRpcRequest::UpdateBot(params) => {
+                if fail_bg.load(Ordering::SeqCst) {
+                    return Err("bot already deleted".to_owned());
+                }
+                let mut cur = bot_bg.lock().unwrap().clone();
+                apply_update_bot_params(&mut cur, params);
+                Ok(BotRpcResponse::Bot(Box::new(cur)))
+            }
+            BotRpcRequest::RemoveBotMember { member, .. } => {
+                if fail_bg.load(Ordering::SeqCst) {
+                    return Err("bot already deleted".to_owned());
+                }
+                let mut cur = bot_bg.lock().unwrap().clone();
+                cur.members.retain(|m| m != member);
+                Ok(BotRpcResponse::Bot(Box::new(cur)))
+            }
+            BotRpcRequest::DeleteBot { bot_id, .. } => Ok(BotRpcResponse::Deleted {
+                bot_id: bot_id.clone(),
+            }),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.run_until_parked();
+
+        // 1. In-flight patch completing Ok after bot deletion must NOT re-insert the bot.
+        fail_rpc.store(false, Ordering::SeqCst);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let cur = v.bots[0].clone();
+                v.patch_bot(
+                    UpdateBotParams {
+                        paused: Some(true),
+                        ..patch(&cur)
+                    },
+                    cx,
+                );
+                v.bots.retain(|b| b.id != bot_id);
+            });
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(
+                !v.bots.iter().any(|b| b.id == bot_id),
+                "Ok patch completion must not resurrect deleted bot"
+            );
+        });
+
+        // 2. In-flight patch completing Err (rollback) after bot deletion must NOT re-insert the bot.
+        fail_rpc.store(true, Ordering::SeqCst);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.bots.push(initial.clone());
+                let cur = v.bots[0].clone();
+                v.patch_bot(
+                    UpdateBotParams {
+                        paused: Some(true),
+                        ..patch(&cur)
+                    },
+                    cx,
+                );
+                v.bots.retain(|b| b.id != bot_id);
+            });
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(
+                !v.bots.iter().any(|b| b.id == bot_id),
+                "Err patch rollback must not resurrect deleted bot"
+            );
+        });
+
+        // 3. In-flight remove_bot_members completing Ok after bot deletion must NOT re-insert the bot.
+        fail_rpc.store(false, Ordering::SeqCst);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.bots.push(initial.clone());
+                v.remove_bot_members(bot_id.clone(), vec![member.clone()], cx);
+                v.bots.retain(|b| b.id != bot_id);
+            });
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(
+                !v.bots.iter().any(|b| b.id == bot_id),
+                "Ok remove_bot_members completion must not resurrect deleted bot"
+            );
+        });
+
+        // 4. In-flight remove_bot_members completing Err (rollback) after bot deletion must NOT re-insert.
+        fail_rpc.store(true, Ordering::SeqCst);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.bots.push(initial.clone());
+                v.remove_bot_members(bot_id.clone(), vec![member.clone()], cx);
+                v.bots.retain(|b| b.id != bot_id);
+            });
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(
+                !v.bots.iter().any(|b| b.id == bot_id),
+                "Err remove_bot_members rollback must not resurrect deleted bot"
+            );
+        });
+
+        // 5. delete_bot cleans up extras_retry_after, extras_queue, and patch_queue for deleted bot.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.bots.push(initial.clone());
+                v.settings.extras_retry_after.insert(bot_id.clone(), 99_999);
+                v.settings.extras_queue.push_back((
+                    v.host.clone(),
+                    bot_id.clone(),
+                    Extras::default(),
+                ));
+                v.delete_bot(bot_id.clone(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(!v.bots.iter().any(|b| b.id == bot_id));
+            assert!(!v.settings.extras_retry_after.contains_key(&bot_id));
+            assert!(v.settings.extras_queue.is_empty());
+            assert!(v.settings.patch_queue.is_empty());
         });
     }
 }

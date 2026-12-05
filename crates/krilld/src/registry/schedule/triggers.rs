@@ -541,7 +541,7 @@ pub fn handle_webhook_http(
 
     match registry.fire_event_request(&req) {
         Ok(mut resp) => {
-            if !resp.rejected_auth_ids.is_empty() && resp.triggered_ids.is_empty() {
+            if !resp.rejected_auth_ids.is_empty() && resp.matched_ids.is_empty() {
                 return (401, r#"{"error":"unauthorized"}"#.to_owned());
             }
             // Never leak unrelated schedule IDs whose auth failed alongside an authenticated match.
@@ -1312,5 +1312,69 @@ mod regression_tests {
             resp.starts_with("HTTP/1.1 200"),
             "webhook server must remain alive after abrupt disconnect: {resp}"
         );
+    }
+
+    #[test]
+    fn deduplicated_authenticated_webhook_returns_200_despite_sibling_auth_rejection() {
+        let dir = TempDir::new("webhook-dedup-sibling-auth");
+        let secret_a = "whsec_dedup_a";
+        let secret_b = "whsec_dedup_b";
+        let hash_a = hash_webhook_secret(secret_a);
+        let hash_b = hash_webhook_secret(secret_b);
+
+        Schedules {
+            schedule: vec![
+                Schedule {
+                    id: "schedule-a".into(),
+                    cron: EVENT_ONLY_SCHEDULE.into(),
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    command: vec!["/bin/echo".into()],
+                    prompt: "a".into(),
+                    triggers: vec![AutomationEventTrigger::Webhook {
+                        hook_id: "shared_hook".into(),
+                        secret_hash: Some(hash_a),
+                        filter: None,
+                    }],
+                    ..Default::default()
+                },
+                Schedule {
+                    id: "schedule-b".into(),
+                    cron: EVENT_ONLY_SCHEDULE.into(),
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    command: vec!["/bin/echo".into()],
+                    prompt: "b".into(),
+                    triggers: vec![AutomationEventTrigger::Webhook {
+                        hook_id: "shared_hook".into(),
+                        secret_hash: Some(hash_b),
+                        filter: None,
+                    }],
+                    ..Default::default()
+                },
+            ],
+        }
+        .save(&dir.0)
+        .unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+        let headers = vec![
+            ("authorization".to_owned(), format!("Bearer {secret_a}")),
+            ("x-krill-delivery".to_owned(), "evt-dedup-1".to_owned()),
+        ];
+
+        // First delivery triggers schedule-a (sibling schedule-b fails auth, cleared from response).
+        let (status1, body1) =
+            handle_webhook_http(&registry, "POST", "/webhooks/shared_hook", &headers, b"{}");
+        assert_eq!(status1, 200, "first delivery should return 200: {body1}");
+
+        // Second delivery with same delivery key is authenticated and matched, but deduplicated/skipped;
+        // sibling schedule-b's auth rejection must not turn this into a 401.
+        let (status2, body2) =
+            handle_webhook_http(&registry, "POST", "/webhooks/shared_hook", &headers, b"{}");
+        assert_eq!(
+            status2, 200,
+            "deduplicated authenticated webhook must return 200, not 401: {body2}"
+        );
+        assert!(body2.contains("schedule-a"), "{body2}");
+        assert!(!body2.contains("schedule-b"), "{body2}");
     }
 }

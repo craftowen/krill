@@ -210,14 +210,7 @@ fn probe_live_socket(path: &Path) -> io::Result<()> {
                 format!("another krilld already listens at {}", path.display()),
             ))
         }
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(())
-        }
+        Err(err) if krill_proto::daemon::is_absent(&err) => Ok(()),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("another krilld already owns {}", path.display()),

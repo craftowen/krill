@@ -550,10 +550,8 @@ fn is_windows_drive_absolute(s: &str) -> bool {
 
 fn expand_tilde_path(s: &str) -> Option<PathBuf> {
     let rest = s.strip_prefix("~/")?;
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join(rest))
+    let home = krill_proto::os::home_dir()?;
+    Some(home.join(rest))
 }
 
 fn split_trailing_line_col(raw: &str) -> (&str, Option<u32>, Option<u32>) {
@@ -1484,5 +1482,14 @@ mod windows_path_tests {
             }
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[test]
+    fn expand_tilde_path_uses_proto_home_dir() {
+        assert_eq!(
+            expand_tilde_path("~/notes.md"),
+            krill_proto::os::home_dir().map(|h| h.join("notes.md"))
+        );
+        assert_eq!(expand_tilde_path("notes.md"), None);
     }
 }

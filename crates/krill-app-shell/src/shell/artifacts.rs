@@ -59,6 +59,7 @@ impl Shell {
         }
         self.record_workspace_nav(cx);
         self.jump = None;
+        self.add_project = None;
         self.continue_session = None;
         self.dashboard = None;
         self.sync_sidebar_visibility(cx);
@@ -110,6 +111,7 @@ impl Shell {
         }
         self.record_workspace_nav(cx);
         self.jump = None;
+        self.add_project = None;
         self.continue_session = None;
         self.dashboard = None;
         self.sync_sidebar_visibility(cx);
@@ -166,6 +168,7 @@ impl Shell {
         }
         self.record_workspace_nav(cx);
         self.jump = None;
+        self.add_project = None;
         self.continue_session = None;
         self.dashboard = None;
         self.sync_sidebar_visibility(cx);

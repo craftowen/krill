@@ -1271,6 +1271,15 @@ pub fn local_tz() -> Option<String> {
     }
 }
 
+fn resolve_env_tz_override(env_tz: &str) -> Option<&str> {
+    let trimmed = env_tz.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// Computes `[minute, hour, day, month, weekday]` (`weekday` 0=Sun..6=Sat) in `tz` (default UTC).
 pub fn cron_calendar_for_tz(unix_secs: u64, tz: Option<&str>) -> io::Result<[u32; 5]> {
     let raw = tz.map(str::trim).filter(|s| !s.is_empty());
@@ -1292,10 +1301,9 @@ pub fn cron_calendar_for_tz(unix_secs: u64, tz: Option<&str>) -> io::Result<[u32
                 return calendar_from_offset(unix_secs, offset);
             }
             if let Ok(env_tz) = std::env::var("TZ")
-                && !env_tz.trim().is_empty()
-                && !env_tz.eq_ignore_ascii_case("local")
+                && let Some(tz) = resolve_env_tz_override(&env_tz)
             {
-                return cron_calendar_for_tz(unix_secs, Some(env_tz.trim()));
+                return cron_calendar_for_tz(unix_secs, Some(tz));
             }
             return crate::sys::cron_calendar(unix_secs);
         }
@@ -1318,10 +1326,9 @@ pub fn cron_calendar_for_tz(unix_secs: u64, tz: Option<&str>) -> io::Result<[u32
     {
         if spec.eq_ignore_ascii_case("local") {
             if let Ok(env_tz) = std::env::var("TZ")
-                && !env_tz.trim().is_empty()
-                && !env_tz.eq_ignore_ascii_case("local")
+                && let Some(tz) = resolve_env_tz_override(&env_tz)
             {
-                return cron_calendar_for_tz(unix_secs, Some(env_tz.trim()));
+                return cron_calendar_for_tz(unix_secs, Some(tz));
             }
             if let Some(offset) = windows_local_offset_secs() {
                 return calendar_from_offset(unix_secs, offset);
@@ -2407,5 +2414,17 @@ mod tests {
         assert_eq!(sched.last_runs(&bot_id).look, Some(3_000));
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resolve_env_tz_override_rejects_whitespace_padded_local() {
+        assert_eq!(resolve_env_tz_override(""), None);
+        assert_eq!(resolve_env_tz_override("   \t\n "), None);
+        assert_eq!(resolve_env_tz_override("local"), None);
+        assert_eq!(resolve_env_tz_override("LOCAL"), None);
+        assert_eq!(resolve_env_tz_override(" local "), None);
+        assert_eq!(resolve_env_tz_override("\tLocal\n"), None);
+        assert_eq!(resolve_env_tz_override("Asia/Seoul"), Some("Asia/Seoul"));
+        assert_eq!(resolve_env_tz_override("  UTC+09:00  "), Some("UTC+09:00"));
     }
 }

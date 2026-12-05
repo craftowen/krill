@@ -753,7 +753,9 @@
           if (
             !/^[0-9a-f]+$/.test(ticket2 || "") ||
             !secret2 ||
-            !/^https?:$/.test(u.protocol)
+            !/^https?:$/.test(u.protocol) ||
+            u.username ||
+            u.password
           )
             throw Error(NOT);
           if (!fixed)
@@ -774,11 +776,7 @@
           if (u.protocol === "http:" && location.protocol === "https:")
             throw Error("This desktop code uses an older Tailscale address. Create a new Tailscale QR code in desktop Settings → Mobile.");
           if (
-            (u.protocol === "https:" &&
-              !version &&
-              !f.has("r") &&
-              !u.username &&
-              !u.password) ||
+            (u.protocol === "https:" && !version && !f.has("r")) ||
             (u.origin === location.origin && version && version !== hash)
           )
             return null;
@@ -865,7 +863,16 @@
           const patch = manifestPatch(credentials, auth2, this.socketUrl()),
             daemonId = patch.host_id,
             matching = daemonId && hosts.find((h) => h.host_id === daemonId),
-            id = replacementId || (!pairingPending && active ? active.id : matching?.id) || hostId({ ...credentials, origin: directOrigin }),
+            id =
+              replacementId ||
+              (!pairingPending && active ? active.id : matching?.id) ||
+              (patch.rid
+                ? "relay:" + patch.rid
+                : pairingDirect
+                  ? "direct:" + pairingDirect
+                  : daemonId
+                    ? "host:" + daemonId
+                    : hostId({ ...credentials, origin: directOrigin })),
             existing = hosts.find((h) => h.id === id);
           if (pairingPending && pairingDirect && !patch.routes?.relay) {
             patch.rid = null;
@@ -1106,7 +1113,7 @@
                       (saved = active),
                       persist()),
                     localStorage.setItem(STORE, JSON.stringify(credentials))),
-                  found.hash !== hash)
+                  found.hash !== hash && !pairingPending)
                 )
                   return (
                     location.replace(
@@ -2623,6 +2630,7 @@
           (connecting = !1),
           (refreshing = null),
           (authBlocked = !1),
+          options.endpoint?.clearUpdatePending?.(),
           (retryDelay = 1e3),
           connect());
       }
@@ -2771,7 +2779,7 @@
             "visibilitychange",
             visibility,
           );
-          globalThis.navigator?.connection?.removeEventListener?.("change", probe);
+          globalThis.navigator?.connection?.removeEventListener?.("change", onConnectionChange);
           connectController?.abort();
           clearTimeout(timer);
           clearTimeout(retryTimer);

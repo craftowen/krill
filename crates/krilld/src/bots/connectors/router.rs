@@ -1092,7 +1092,8 @@ impl ConversationRouter {
             Ok(Some(link)) => {
                 let workspace_ok = match (link.workspace_id.as_deref(), workspace_id) {
                     (Some(expected), Some(actual)) => expected == actual,
-                    _ => true,
+                    (Some(_), None) => false,
+                    (None, _) => true,
                 };
                 let thread_ok = match (link.thread_id.as_deref(), thread_id) {
                     (Some(expected), Some(actual)) => expected == actual,
@@ -3810,5 +3811,168 @@ mod tests {
                 .sender_for(&bot_b.id, ExternalSource::GitHub)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn handle_resume_callback_denies_missing_workspace_for_workspace_bound_link() {
+        struct WorkspaceResumeBridge {
+            bot: Mutex<BotConfig>,
+            link: ExternalConversationLink,
+            resume_pending: Mutex<bool>,
+            resumed_calls: Mutex<Vec<u64>>,
+        }
+        impl ConnectorBridge for WorkspaceResumeBridge {
+            fn dispatch_external_message(
+                &self,
+                _msg: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                Err(io::Error::other("unused"))
+            }
+            fn check_or_request_access(
+                &self,
+                _bot_id: &BotId,
+                _source: ExternalSource,
+                _sender_id: &str,
+                _sender_name: &str,
+                _channel_id: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _bot_id: &BotId,
+                _explicit_ref: Option<&str>,
+                _fallback_key: &str,
+            ) -> io::Result<Option<zeroize::Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                _bot_id: &BotId,
+                _source: ExternalSource,
+                _workspace_id: Option<&str>,
+                _channel_id: &str,
+                _thread_id: Option<&str>,
+                _acts_for: ActsFor,
+            ) -> io::Result<ExternalConversationLink> {
+                Ok(self.link.clone())
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _gate_id: &str,
+                _decision: &str,
+                _rationale: Option<String>,
+                _resolved_by: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _status: krill_proto::bots::BotConnectorStatus) {}
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                let b = lock(&self.bot);
+                (&b.id == bot_id).then(|| b.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![lock(&self.bot).clone()]
+            }
+            fn get_link(&self, link_id: &str) -> io::Result<Option<ExternalConversationLink>> {
+                Ok((self.link.id == link_id).then(|| self.link.clone()))
+            }
+            fn resume_failed_external_turn(
+                &self,
+                bot_id: &BotId,
+                link_id: &str,
+                turn_seq: u64,
+                _sender_id: &str,
+                _sender_name: &str,
+            ) -> io::Result<ExternalResumeResult> {
+                let mut pending = lock(&self.resume_pending);
+                if !*pending || &self.link.bot_id != bot_id || self.link.id != link_id {
+                    return Ok(ExternalResumeResult::NotFailed);
+                }
+                *pending = false;
+                lock(&self.resumed_calls).push(turn_seq);
+                Ok(ExternalResumeResult::Resumed {
+                    link: Box::new(self.link.clone()),
+                    session_id: SessionId(77),
+                    turn_seq: turn_seq + 1,
+                    queued_count: 1,
+                })
+            }
+        }
+
+        let bot_id = BotId::new("bot-ws-res").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "WsBot", "claude", 1_000).unwrap();
+        bot.connectors.slack.allowed_channel_ids = vec!["C_WS".to_owned()];
+        bot.connectors.slack.allowed_user_ids = vec!["U_OWNER".to_owned()];
+        let link = ExternalConversationLink {
+            id: "link-ws-1".to_owned(),
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Slack,
+            workspace_id: Some("T_BOUND".to_owned()),
+            channel_id: "C_WS".to_owned(),
+            thread_id: Some("200.1".to_owned()),
+            session_id: Some(SessionId(77)),
+            acts_for: ActsFor::Owner,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let bridge = Arc::new(WorkspaceResumeBridge {
+            bot: Mutex::new(bot),
+            link,
+            resume_pending: Mutex::new(true),
+            resumed_calls: Mutex::new(Vec::new()),
+        });
+        let router = ConversationRouter::new(Arc::clone(&bridge) as Arc<dyn ConnectorBridge>);
+        let payload = "resume:bot-ws-res:link-ws-1:4";
+
+        // Missing workspace_id must fail closed when the link is bound to a workspace.
+        assert_eq!(
+            router.handle_resume_callback_with_context(
+                &bot_id,
+                ExternalSource::Slack,
+                None,
+                "U_OWNER",
+                "Owner",
+                "C_WS",
+                Some("200.1"),
+                payload,
+            ),
+            ResumeCallbackOutcome::Denied
+        );
+        // Mismatched workspace_id must also be denied.
+        assert_eq!(
+            router.handle_resume_callback_with_context(
+                &bot_id,
+                ExternalSource::Slack,
+                Some("T_OTHER"),
+                "U_OWNER",
+                "Owner",
+                "C_WS",
+                Some("200.1"),
+                payload,
+            ),
+            ResumeCallbackOutcome::Denied
+        );
+        assert!(lock(&bridge.resumed_calls).is_empty());
+
+        // Matching workspace_id succeeds.
+        assert_eq!(
+            router.handle_resume_callback_with_context(
+                &bot_id,
+                ExternalSource::Slack,
+                Some("T_BOUND"),
+                "U_OWNER",
+                "Owner",
+                "C_WS",
+                Some("200.1"),
+                payload,
+            ),
+            ResumeCallbackOutcome::Resumed {
+                link_id: "link-ws-1".to_owned(),
+                session_id: SessionId(77),
+                queued_count: 1,
+            }
+        );
+        assert_eq!(*lock(&bridge.resumed_calls), vec![4]);
     }
 }

@@ -1305,10 +1305,7 @@ pub(super) fn scan_slash_catalog_with_context(
 }
 
 pub(super) fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    krill_proto::os::home_dir()
 }
 
 pub(super) fn load_local_agents_config() -> Option<krill_proto::agent::Agents> {
@@ -2376,5 +2373,10 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn user_home_dir_delegates_to_proto_home_dir() {
+        assert_eq!(user_home_dir(), krill_proto::os::home_dir());
     }
 }

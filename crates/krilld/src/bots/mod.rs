@@ -1056,7 +1056,8 @@ impl BotsManager {
                     return;
                 };
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mgr.run_schedule(&reg, &bot_id, &sched, Some(minute)).ok();
+                    mgr.run_schedule_locked(&reg, &bot_id, &sched, Some(minute))
+                        .ok();
                 }))
                 .ok();
             });
@@ -1065,10 +1066,32 @@ impl BotsManager {
         }
     }
 
-    /// Runs one due schedule as its bot. While the schedule's conversation is still on its last
+    /// Runs one due schedule as its bot, acquiring the `in_flight_schedules` guard so concurrent
+    /// cron ticks and manual `RunScheduleNow` calls are mutually excluded.
+    #[cfg(all(test, unix))]
+    fn run_schedule(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        sched: &krill_proto::bots::BotScheduleConfig,
+        minute: Option<u64>,
+    ) -> Result<(), runtime::BotStartError> {
+        let key = (bot_id.clone(), sched.id.clone());
+        if !lock(&self.in_flight_schedules).insert(key.clone()) {
+            return Ok(());
+        }
+        let _guard = InFlightScheduleGuard {
+            in_flight: &self.in_flight_schedules,
+            key,
+        };
+        self.run_schedule_locked(registry, bot_id, sched, minute)
+    }
+
+    /// Runs one due schedule as its bot while the caller holds `(bot_id, sched.id)` in
+    /// `self.in_flight_schedules`. While the schedule's conversation is still on its last
     /// turn this minute is skipped; once idle, the prompt becomes its next turn instead of a new session.
     /// `minute` is the cron minute it fires for; `None` runs it now (Run now), unclaimed.
-    fn run_schedule(
+    fn run_schedule_locked(
         &self,
         registry: &Registry,
         bot_id: &BotId,
@@ -1097,7 +1120,7 @@ impl BotsManager {
                 .ok();
             return Err(err);
         }
-        if self.schedule_running(registry, bot_id, &sched.id)
+        if self.schedule_session_turn_running(registry, bot_id, &sched.id)
             || minute.is_some_and(|minute| {
                 !self
                     .scheduler_state
@@ -1185,12 +1208,23 @@ impl BotsManager {
         }
     }
 
-    /// The schedule's conversation is still on a turn.
-    fn schedule_running(&self, registry: &Registry, bot_id: &BotId, sched_id: &str) -> bool {
+    /// The schedule's bound conversation currently has an active turn.
+    fn schedule_session_turn_running(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        sched_id: &str,
+    ) -> bool {
         lock(&self.active_cron_sessions)
             .get(&(bot_id.clone(), sched_id.to_owned()))
             .copied()
             .is_some_and(|sid| registry.is_bot_session_live(sid) && self.runtime.turn_running(sid))
+    }
+
+    /// The schedule is either launching in-flight or its conversation is still on a turn.
+    fn schedule_running(&self, registry: &Registry, bot_id: &BotId, sched_id: &str) -> bool {
+        lock(&self.in_flight_schedules).contains(&(bot_id.clone(), sched_id.to_owned()))
+            || self.schedule_session_turn_running(registry, bot_id, sched_id)
     }
 
     /// Cleanly shuts down all lazy background components.
@@ -2461,13 +2495,14 @@ impl BotsManager {
                 files,
                 reaction,
             } => {
-                // Validate bot and link BEFORE initializing the lazy ConnectorManager threads.
+                // Validate bot, link, and attachment paths BEFORE initializing the lazy ConnectorManager threads.
                 if let Err(err) = validate_reply_target(
                     &self.store,
                     &self.runtime,
                     peer_session,
                     &bot_id,
                     link_id.as_deref(),
+                    &files,
                 ) {
                     return BotRpcResponse::Error(err);
                 }
@@ -2733,13 +2768,29 @@ impl BotsManager {
                 schedule_id,
             } => match self.store.get_bot(&bot_id) {
                 Ok(Some(bot)) => match bot.schedules.iter().find(|s| s.id == schedule_id) {
-                    Some(sched) if self.schedule_running(registry, &bot_id, &schedule_id) => {
-                        BotRpcResponse::Error(format!("{} is already running", sched.name))
+                    Some(sched) => {
+                        let key = (bot_id.clone(), schedule_id.clone());
+                        if !lock(&self.in_flight_schedules).insert(key.clone()) {
+                            return BotRpcResponse::Error(format!(
+                                "{} is already running",
+                                sched.name
+                            ));
+                        }
+                        let _guard = InFlightScheduleGuard {
+                            in_flight: &self.in_flight_schedules,
+                            key,
+                        };
+                        if self.schedule_session_turn_running(registry, &bot_id, &schedule_id) {
+                            return BotRpcResponse::Error(format!(
+                                "{} is already running",
+                                sched.name
+                            ));
+                        }
+                        match self.run_schedule_locked(registry, &bot_id, sched, None) {
+                            Ok(()) => BotRpcResponse::Ok,
+                            Err(err) => err.into_rpc_response(),
+                        }
                     }
-                    Some(sched) => match self.run_schedule(registry, &bot_id, sched, None) {
-                        Ok(()) => BotRpcResponse::Ok,
-                        Err(err) => err.into_rpc_response(),
-                    },
                     None => BotRpcResponse::Error(format!("schedule not found: {schedule_id}")),
                 },
                 Ok(None) => BotRpcResponse::Error(format!("bot not found: {}", bot_id.as_str())),
@@ -3733,12 +3784,106 @@ fn ensure_bot_owns_item(
     }
 }
 
+struct InFlightScheduleGuard<'a> {
+    in_flight: &'a Mutex<HashSet<(BotId, String)>>,
+    key: (BotId, String),
+}
+
+impl Drop for InFlightScheduleGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.in_flight).remove(&self.key);
+    }
+}
+
+/// Validates outbound reply attachment file paths before any connector touches disk.
+///
+/// Rejects empty paths, symlinks, non-files, and paths outside the bot's allowed roots
+/// (the bot's own home directory, its configured workspace, or `std::env::temp_dir()`).
+/// Any path inside `store.root()` is strictly restricted to this bot's own home directory
+/// so store secrets, databases, and sibling bots can never be exfiltrated even when
+/// `store.root()` itself resides under `temp_dir()`.
+pub(crate) fn validate_reply_files(
+    store: &BotStore,
+    bot_id: &BotId,
+    files: &[String],
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let bot = match store.get_bot(bot_id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Err(format!("bot not found: {}", bot_id.as_str())),
+        Err(err) => return Err(err.to_string()),
+    };
+
+    let canon_store_root = krill_proto::os::canonicalize(store.root())
+        .map_err(|err| format!("bot store root cannot be resolved: {err}"))?;
+    let canon_bot_home = krill_proto::os::canonicalize(&store.bot_home(&bot)).ok();
+    let canon_workspace = bot
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|ws| krill_proto::os::canonicalize(Path::new(ws)).ok());
+    let canon_temp_dir = krill_proto::os::canonicalize(&std::env::temp_dir()).ok();
+
+    for raw in files {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("attachment file path cannot be empty".to_owned());
+        }
+        let path = Path::new(trimmed);
+        let sym_meta = std::fs::symlink_metadata(path)
+            .map_err(|err| format!("attachment file '{trimmed}' is not accessible: {err}"))?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(format!("attachment file '{trimmed}' must not be a symlink"));
+        }
+        if !sym_meta.file_type().is_file() {
+            return Err(format!(
+                "attachment file '{trimmed}' must be a regular file"
+            ));
+        }
+        let canon_path = krill_proto::os::canonicalize(path)
+            .map_err(|err| format!("attachment file '{trimmed}' cannot be resolved: {err}"))?;
+
+        if canon_path.starts_with(&canon_store_root) {
+            let in_own_home = canon_bot_home
+                .as_ref()
+                .is_some_and(|home| canon_path.starts_with(home));
+            if !in_own_home {
+                return Err(format!(
+                    "attachment file '{trimmed}' is outside allowed bot directories"
+                ));
+            }
+            continue;
+        }
+
+        let in_own_home = canon_bot_home
+            .as_ref()
+            .is_some_and(|home| canon_path.starts_with(home));
+        let in_workspace = canon_workspace
+            .as_ref()
+            .is_some_and(|ws| canon_path.starts_with(ws));
+        let in_temp = canon_temp_dir
+            .as_ref()
+            .is_some_and(|tmp| canon_path.starts_with(tmp));
+
+        if !(in_own_home || in_workspace || in_temp) {
+            return Err(format!(
+                "attachment file '{trimmed}' is outside allowed bot directories"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_reply_target(
     store: &BotStore,
     runtime: &BotRuntime,
     caller_session: Option<SessionId>,
     bot_id: &BotId,
     explicit_link_id: Option<&str>,
+    files: &[String],
 ) -> Result<(), String> {
     match store.get_bot(bot_id) {
         Ok(Some(_)) => {}
@@ -3753,24 +3898,29 @@ fn validate_reply_target(
     let resolved_link_id = explicit_link_id.or(session_link_id.as_deref());
     if let Some(lid) = resolved_link_id {
         match store.get_link(lid) {
-            Ok(Some(l)) if l.bot_id == *bot_id => Ok(()),
-            Ok(Some(_)) => Err(format!(
-                "link '{lid}' does not belong to bot {}",
-                bot_id.as_str()
-            )),
-            Ok(None) => Err(format!("link not found: {lid}")),
-            Err(err) => Err(err.to_string()),
+            Ok(Some(l)) if l.bot_id == *bot_id => {}
+            Ok(Some(_)) => {
+                return Err(format!(
+                    "link '{lid}' does not belong to bot {}",
+                    bot_id.as_str()
+                ));
+            }
+            Ok(None) => return Err(format!("link not found: {lid}")),
+            Err(err) => return Err(err.to_string()),
         }
     } else {
         match store.latest_link_for_bot(bot_id) {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(format!(
-                "no external conversation link found for bot {}",
-                bot_id.as_str()
-            )),
-            Err(err) => Err(err.to_string()),
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(format!(
+                    "no external conversation link found for bot {}",
+                    bot_id.as_str()
+                ));
+            }
+            Err(err) => return Err(err.to_string()),
         }
     }
+    validate_reply_files(store, bot_id, files)
 }
 
 /// Concrete [`ConnectorBridge`] implementation wiring channel workers into `BotsManager` + `Registry`.
@@ -4599,13 +4749,14 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
                     .or_else(|| ctx.link.clone());
-                // Validate bot & link ownership BEFORE initializing lazy ConnectorManager (MB-05).
+                // Validate bot, link ownership, and attachment paths BEFORE initializing lazy ConnectorManager (MB-05).
                 validate_reply_target(
                     &mgr.store,
                     &mgr.runtime,
                     ctx.session_id,
                     &ctx.bot_id,
                     link_id.as_deref(),
+                    &files,
                 )?;
                 let ext_ref = mgr.runtime.post_bot_reply_for_session(
                     &mgr.store,
@@ -8826,6 +8977,307 @@ mod tests {
         assert_eq!(b_chats[0].session_id, chat_b);
 
         drop(peers);
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn validate_reply_files_enforces_allowed_roots_and_denies_store_secrets_and_symlinks() {
+        let suffix = format!("{}-{}", std::process::id(), now_ms());
+        let state = std::env::temp_dir().join(format!("krill-reply-files-state-{suffix}"));
+        let workspace = std::env::temp_dir().join(format!("krill-reply-files-ws-{suffix}"));
+        let tmp_outside = std::env::temp_dir().join(format!("krill-reply-files-tmp-{suffix}.txt"));
+        fs::remove_dir_all(&state).ok();
+        fs::remove_dir_all(&workspace).ok();
+        fs::remove_file(&tmp_outside).ok();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(&tmp_outside, b"temp attachment").unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let bot_a = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "ReplyGuardA".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: Some(workspace.to_string_lossy().into_owned()),
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let bot_b = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "ReplyGuardB".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_100,
+            )
+            .unwrap();
+        let link_a = mgr
+            .store()
+            .lookup_or_create_link(
+                &bot_a.id,
+                ExternalSource::Telegram,
+                None,
+                "chat-guard-1",
+                None,
+                ActsFor::Owner,
+                1_200,
+            )
+            .unwrap();
+
+        let own_file = mgr.store().bot_home(&bot_a).join("report.txt");
+        let ws_file = workspace.join("artifact.txt");
+        let sibling_file = mgr.store().bot_home(&bot_b).join("private.txt");
+        let secret_file = mgr.store().root().join("secrets.enc");
+        fs::write(&own_file, b"own").unwrap();
+        fs::write(&ws_file, b"workspace").unwrap();
+        fs::write(&sibling_file, b"sibling").unwrap();
+        fs::write(&secret_file, b"encrypted-secret").unwrap();
+
+        // Allowed: bot's own home, configured workspace, and temp_dir outside store.root().
+        assert!(
+            validate_reply_files(
+                mgr.store(),
+                &bot_a.id,
+                &[
+                    own_file.to_string_lossy().into_owned(),
+                    ws_file.to_string_lossy().into_owned(),
+                    tmp_outside.to_string_lossy().into_owned(),
+                ],
+            )
+            .is_ok()
+        );
+
+        // Denied: empty path, directory, store secrets, bots.json, sibling bot home, and arbitrary repo file.
+        assert!(validate_reply_files(mgr.store(), &bot_a.id, &[String::new()]).is_err());
+        assert!(
+            validate_reply_files(
+                mgr.store(),
+                &bot_a.id,
+                &[mgr.store().bot_home(&bot_a).to_string_lossy().into_owned()],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_reply_files(
+                mgr.store(),
+                &bot_a.id,
+                &[secret_file.to_string_lossy().into_owned()],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_reply_files(
+                mgr.store(),
+                &bot_a.id,
+                &[mgr
+                    .store()
+                    .root()
+                    .join("bots.json")
+                    .to_string_lossy()
+                    .into_owned()],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_reply_files(
+                mgr.store(),
+                &bot_a.id,
+                &[sibling_file.to_string_lossy().into_owned()],
+            )
+            .is_err()
+        );
+        let outside_repo_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(
+            validate_reply_files(
+                mgr.store(),
+                &bot_a.id,
+                &[outside_repo_file.to_string_lossy().into_owned()],
+            )
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let link_to_secret = mgr.store().bot_home(&bot_a).join("leak-secret.txt");
+            std::os::unix::fs::symlink(&secret_file, &link_to_secret).unwrap();
+            assert!(
+                validate_reply_files(
+                    mgr.store(),
+                    &bot_a.id,
+                    &[link_to_secret.to_string_lossy().into_owned()],
+                )
+                .is_err()
+            );
+
+            let link_dir_to_sibling = mgr.store().bot_home(&bot_a).join("sibling-dir");
+            std::os::unix::fs::symlink(mgr.store().bot_home(&bot_b), &link_dir_to_sibling).unwrap();
+            assert!(
+                validate_reply_files(
+                    mgr.store(),
+                    &bot_a.id,
+                    &[link_dir_to_sibling
+                        .join("private.txt")
+                        .to_string_lossy()
+                        .into_owned()],
+                )
+                .is_err()
+            );
+        }
+
+        // End-to-end PostBotReply rejects disallowed attachment BEFORE starting ConnectorManager.
+        let rpc_res = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::PostBotReply {
+                bot_id: bot_a.id.clone(),
+                link_id: Some(link_a.id),
+                text: "exfil".to_owned(),
+                files: vec![secret_file.to_string_lossy().into_owned()],
+                reaction: None,
+            },
+        );
+        assert!(matches!(rpc_res, BotRpcResponse::Error(_)), "{rpc_res:?}");
+        assert!(
+            mgr.connectors.get().is_none(),
+            "disallowed attachment must fail before lazy ConnectorManager starts"
+        );
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+        fs::remove_dir_all(&workspace).ok();
+        fs::remove_file(&tmp_outside).ok();
+    }
+
+    #[test]
+    fn run_schedule_now_respects_in_flight_schedules_and_releases_guard() {
+        let state = std::env::temp_dir().join(format!(
+            "krill-sched-inflight-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "SchedRaceBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let sched = krill_proto::bots::BotScheduleConfig {
+            id: "sched-race".to_owned(),
+            name: "Race Check".to_owned(),
+            cron: "0 * * * *".to_owned(),
+            prompt: "echo race".to_owned(),
+            enabled: true,
+            timezone: None,
+        };
+        let BotRpcResponse::Bot(_) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: None,
+                model: FieldPatch::Unchanged,
+                effort: FieldPatch::Unchanged,
+                permission_mode: None,
+                workspace: FieldPatch::Unchanged,
+                paused: Some(true),
+                first_run_completed: None,
+                notifications: None,
+                schedules: Some(vec![sched.clone()]),
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("expected updated bot");
+        };
+
+        let key = (bot.id.clone(), sched.id.clone());
+        assert!(!mgr.schedule_running(&reg, &bot.id, &sched.id));
+
+        // While a cron tick (or concurrent RunScheduleNow) holds the in-flight slot,
+        // schedule_running reports true and RunScheduleNow rejects cleanly without clearing the slot.
+        lock(&mgr.in_flight_schedules).insert(key.clone());
+        assert!(mgr.schedule_running(&reg, &bot.id, &sched.id));
+        match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RunScheduleNow {
+                bot_id: bot.id.clone(),
+                schedule_id: sched.id.clone(),
+            },
+        ) {
+            BotRpcResponse::Error(msg) => {
+                assert!(msg.contains("already running"), "unexpected error: {msg}");
+            }
+            other => panic!("expected already-running error, got {other:?}"),
+        }
+        assert!(
+            lock(&mgr.in_flight_schedules).contains(&key),
+            "rejected RunScheduleNow must not remove another caller's in-flight entry"
+        );
+
+        // Once released, RunScheduleNow acquires the guard, hits bot_paused refusal, and drops the guard.
+        lock(&mgr.in_flight_schedules).remove(&key);
+        assert!(!mgr.schedule_running(&reg, &bot.id, &sched.id));
+        let refused = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RunScheduleNow {
+                bot_id: bot.id.clone(),
+                schedule_id: sched.id.clone(),
+            },
+        );
+        assert!(
+            matches!(refused, BotRpcResponse::SessionRefused(_)),
+            "expected SessionRefused for paused bot, got {refused:?}"
+        );
+        assert!(
+            !lock(&mgr.in_flight_schedules).contains(&key),
+            "in_flight_schedules guard must be released when RunScheduleNow returns an error"
+        );
+
         mgr.shutdown();
         fs::remove_dir_all(&state).ok();
     }

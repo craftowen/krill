@@ -542,18 +542,82 @@ fn publish_status(
     }
 }
 
+const WINDOWS_LIVENESS_HEARTBEAT_MS: u64 = 1_000;
+const TELEMETRY_PERSIST_INTERVAL_MS: u64 = 15_000;
+const RTT_DELTA_MS: f64 = 1.0;
+
+fn same_structural_stream(
+    a: &crate::resume::StreamStatus,
+    b: &crate::resume::StreamStatus,
+) -> bool {
+    a.id == b.id
+        && a.state == b.state
+        && a.last_disconnect_at_ms == b.last_disconnect_at_ms
+        && a.disconnect_count == b.disconnect_count
+        && a.last_resume_ms == b.last_resume_ms
+        && a.close_reason == b.close_reason
+}
+
+fn same_structural_status(a: &HostTunnelStatus, b: &HostTunnelStatus) -> bool {
+    a.host_id == b.host_id
+        && a.host_name == b.host_name
+        && a.node_id == b.node_id
+        && a.socket_path == b.socket_path
+        && a.state == b.state
+        && a.route == b.route
+        && a.remote_addr == b.remote_addr
+        && a.reconnect_attempt == b.reconnect_attempt
+        && a.pid == b.pid
+        && a.build == b.build
+        && a.last_error == b.last_error
+        && a.last_error_kind == b.last_error_kind
+        && a.streams.len() == b.streams.len()
+        && a.streams
+            .iter()
+            .zip(&b.streams)
+            .all(|(lhs, rhs)| same_structural_stream(lhs, rhs))
+}
+
+fn rtt_changed_meaningfully(previous: Option<f64>, next: Option<f64>) -> bool {
+    match (previous, next) {
+        (None, None) => false,
+        (Some(a), Some(b)) => (a - b).abs() >= RTT_DELTA_MS,
+        _ => true,
+    }
+}
+
+fn stream_counters_changed(
+    previous: &[crate::resume::StreamStatus],
+    next: &[crate::resume::StreamStatus],
+) -> bool {
+    previous.iter().zip(next).any(|(a, b)| {
+        a.buffered_bytes != b.buffered_bytes || a.retransmitted_bytes != b.retransmitted_bytes
+    })
+}
+
 fn status_changed_or_due(previous: Option<&HostTunnelStatus>, next: &HostTunnelStatus) -> bool {
+    status_changed_or_due_for(previous, next, cfg!(windows))
+}
+
+fn status_changed_or_due_for(
+    previous: Option<&HostTunnelStatus>,
+    next: &HostTunnelStatus,
+    require_liveness_heartbeat: bool,
+) -> bool {
     let Some(previous) = previous else {
         return true;
     };
-    // Keep Windows' two-second liveness contract without making timestamp-only
-    // changes force a new file on every 400ms observation tick.
-    if next.updated_at_ms.saturating_sub(previous.updated_at_ms) >= 1_000 {
+    if !same_structural_status(previous, next) {
         return true;
     }
-    let mut comparable = next.clone();
-    comparable.updated_at_ms = previous.updated_at_ms;
-    &comparable != previous
+    let elapsed_ms = next.updated_at_ms.saturating_sub(previous.updated_at_ms);
+    // Only Windows uses `updated_at_ms` for liveness (`STALE_MS = 2_000`); Unix checks PID liveness.
+    if require_liveness_heartbeat && elapsed_ms >= WINDOWS_LIVENESS_HEARTBEAT_MS {
+        return true;
+    }
+    elapsed_ms >= TELEMETRY_PERSIST_INTERVAL_MS
+        && (rtt_changed_meaningfully(previous.rtt_ms, next.rtt_ms)
+            || stream_counters_changed(&previous.streams, &next.streams))
 }
 
 fn classify_error(error: &(dyn std::error::Error + 'static)) -> TunnelErrorKind {
@@ -720,23 +784,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_heartbeat_skips_timestamp_only_ticks_but_reports_changes() {
+    fn status_heartbeat_skips_timestamp_and_jitter_churn_on_unix_while_preserving_windows_liveness()
+    {
         let mut status: HostTunnelStatus = serde_json::from_value(serde_json::json!({
             "host_id":"test", "host_name":"Test", "node_id":"node",
-            "socket_path":"/tmp/test.sock", "state":"connecting", "route":"none",
-            "remote_addr":null, "rtt_ms":null, "reconnect_attempt":0,
-            "updated_at_ms":1000, "pid":null, "last_error":null
+            "socket_path":"/tmp/test.sock", "state":"connected", "route":"direct",
+            "remote_addr":"127.0.0.1:4433", "rtt_ms":7.2, "reconnect_attempt":0,
+            "updated_at_ms":1000, "pid":1234, "last_error":null
         }))
         .unwrap();
-        assert!(status_changed_or_due(None, &status));
+        assert!(status_changed_or_due_for(None, &status, false));
         let previous = status.clone();
+
+        // Timestamp-only tick: skipped on both Unix and Windows before 1s.
         status.updated_at_ms = 1400;
-        assert!(!status_changed_or_due(Some(&previous), &status));
+        assert!(!status_changed_or_due_for(Some(&previous), &status, false));
+        assert!(!status_changed_or_due_for(Some(&previous), &status, true));
+
+        // Structural change always flushes immediately on both platforms.
         status.last_error = Some("changed".into());
-        assert!(status_changed_or_due(Some(&previous), &status));
+        assert!(status_changed_or_due_for(Some(&previous), &status, false));
+        assert!(status_changed_or_due_for(Some(&previous), &status, true));
         status.last_error = None;
+
+        // 1s heartbeat triggers ONLY on Windows, never on Unix when idle/unchanged.
         status.updated_at_ms = 2000;
-        assert!(status_changed_or_due(Some(&previous), &status));
+        assert!(!status_changed_or_due_for(Some(&previous), &status, false));
+        assert!(status_changed_or_due_for(Some(&previous), &status, true));
+
+        // Sub-millisecond RTT jitter never triggers disk writes on Unix even after telemetry interval.
+        status.rtt_ms = Some(7.65);
+        status.updated_at_ms = 1000 + TELEMETRY_PERSIST_INTERVAL_MS + 1000;
+        assert!(!status_changed_or_due_for(Some(&previous), &status, false));
+
+        // Meaningful RTT shift (>= 1ms) throttles until telemetry interval elapses.
+        status.rtt_ms = Some(12.5);
+        status.updated_at_ms = 1000 + TELEMETRY_PERSIST_INTERVAL_MS - 1;
+        assert!(!status_changed_or_due_for(Some(&previous), &status, false));
+        status.updated_at_ms = 1000 + TELEMETRY_PERSIST_INTERVAL_MS;
+        assert!(status_changed_or_due_for(Some(&previous), &status, false));
     }
 
     #[test]

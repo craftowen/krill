@@ -5,6 +5,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
@@ -298,6 +301,12 @@ impl RateLimitLedger {
     }
 }
 
+#[derive(Default)]
+struct PendingLedgerSave {
+    latest: Option<(PathBuf, RateLimitLedger)>,
+    running: bool,
+}
+
 /// In-memory cache of the persisted rate-limit ledger, lazy-loaded per `state_dir`.
 #[derive(Default)]
 pub(super) struct RateLimitLedgerState {
@@ -306,6 +315,52 @@ pub(super) struct RateLimitLedgerState {
     /// Tracks the last `cancel_auto_continue` per chat so an immediate account switch from the
     /// rate-limit banner restores the cut for early continue on the switched account.
     pub(super) last_cancel_at: std::collections::HashMap<ChatKey, Instant>,
+    /// Coalescing off-thread persistence queue so atomic writes + `fsync` never block the GPUI
+    /// UI thread and back-to-back mutations stay strictly serialized.
+    pending_save: Arc<Mutex<PendingLedgerSave>>,
+    #[cfg(test)]
+    pub(super) save_calls: AtomicUsize,
+}
+
+impl RateLimitLedgerState {
+    fn schedule_save(&self, dir: PathBuf, cx: &gpui::App) {
+        #[cfg(test)]
+        self.save_calls.fetch_add(1, Ordering::Relaxed);
+        let snapshot = self.ledger.clone();
+        let queue = Arc::clone(&self.pending_save);
+        let should_spawn = {
+            let Ok(mut guard) = queue.lock() else {
+                return;
+            };
+            guard.latest = Some((dir, snapshot));
+            if guard.running {
+                false
+            } else {
+                guard.running = true;
+                true
+            }
+        };
+        if should_spawn {
+            cx.background_executor()
+                .spawn(async move {
+                    loop {
+                        let next = {
+                            let Ok(mut guard) = queue.lock() else {
+                                return;
+                            };
+                            let Some(item) = guard.latest.take() else {
+                                guard.running = false;
+                                return;
+                            };
+                            item
+                        };
+                        let (dir, ledger) = next;
+                        ledger.save(&dir);
+                    }
+                })
+                .detach();
+        }
+    }
 }
 
 fn host_key(host: &HostId) -> String {
@@ -533,7 +588,7 @@ impl Shell {
 
     fn save_rate_limit_ledger(&self, cx: &gpui::App) {
         if let Some(dir) = self.state_dir(cx) {
-            self.chat.rate_limit_ledger.ledger.save(&dir);
+            self.chat.rate_limit_ledger.schedule_save(dir, cx);
         }
     }
 
@@ -585,6 +640,15 @@ impl Shell {
         if info.reset_at.saturating_sub(now) > RESET_HORIZON_SECS {
             return false;
         }
+        if self
+            .chat
+            .auto_continue
+            .get(key)
+            .is_some_and(|e| e.reset_at == info.reset_at && e.account_id == account_id)
+        {
+            self.chat.auto_continue_declined.remove(key);
+            return true;
+        }
         let hk = host_key(&key.0);
         let manually_armed = !krill_app_core::settings::chat_auto_continue_after_rate_limit(cx);
         let cut_id = self.chat.rate_limit_ledger.ledger.arm_cut(
@@ -597,14 +661,6 @@ impl Shell {
         );
         self.save_rate_limit_ledger(cx);
         self.chat.auto_continue_declined.remove(key);
-        if self
-            .chat
-            .auto_continue
-            .get(key)
-            .is_some_and(|e| e.reset_at == info.reset_at && e.account_id == account_id)
-        {
-            return true;
-        }
         let wait = Duration::from_secs(info.reset_at.saturating_sub(now) + RESUME_GRACE_SECS);
         let task_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -1285,5 +1341,119 @@ mod tests {
         assert!(!second.manually_armed);
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn save_queue_runs_off_ui_thread_and_coalesces_to_latest_snapshot(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-rate-limit-queue-test-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut state = RateLimitLedgerState::default();
+        state
+            .ledger
+            .record_pending_cut("local", 11, Some("main".into()), Some(NOW + 60), NOW);
+        cx.update(|cx| state.schedule_save(dir.clone(), cx));
+
+        state
+            .ledger
+            .mark_disposition("local", 11, CutDisposition::Continued);
+        state.ledger.record_pending_cut(
+            "local",
+            12,
+            Some("fresh".into()),
+            Some(NOW + 120),
+            NOW + 1,
+        );
+        cx.update(|cx| state.schedule_save(dir.clone(), cx));
+
+        // Nothing written synchronously on the UI thread before background tasks drain.
+        assert!(!dir.join(RATE_LIMIT_LEDGER_FILE).exists());
+
+        cx.run_until_parked();
+
+        let reloaded = RateLimitLedger::load(&dir);
+        assert_eq!(
+            reloaded.get("local", 11).unwrap().disposition,
+            CutDisposition::Continued
+        );
+        assert_eq!(
+            reloaded
+                .get("local", 12)
+                .unwrap()
+                .limited_account_id
+                .as_deref(),
+            Some("fresh")
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn arm_auto_continue_is_idempotent_without_redundant_saves(cx: &mut gpui::TestAppContext) {
+        struct StateSource(krill_app_core::sidebar::Snapshot);
+        impl krill_app_core::sidebar::Source for StateSource {
+            fn fetch(&self) -> std::io::Result<krill_app_core::sidebar::Snapshot> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let (shell, cx) =
+            crate::shell::tests::open(cx, crate::shell::tests::state_path("rl-arm-idempotent"));
+        let sid = SessionId(77);
+        let key = (HostId::Local, sid);
+        let sessions = krill_app_core::sidebar::Snapshot {
+            sessions: vec![krill_app_core::sidebar::Session {
+                id: sid,
+                status: krill_proto::control::AgentStatus {
+                    state: krill_proto::control::AgentState::Done,
+                    agent: "claude".into(),
+                    since_unix_ns: 1,
+                    ..krill_proto::control::AgentStatus::UNKNOWN
+                },
+                worktree: None,
+                cwd: None,
+                account: Some(krill_proto::control::SessionAccount {
+                    session: sid,
+                    account_id: "main".into(),
+                    label: "main".into(),
+                }),
+            }],
+            trees: std::collections::BTreeMap::new(),
+        };
+        let account_snap = snap(Some(win(100, NOW + 600)), None);
+        shell.update(cx, |s, cx| {
+            s.chat.now_override = Some(NOW);
+            s.sidebar.update(cx, |sidebar, cx| {
+                sidebar.connect_source(Arc::new(StateSource(sessions)), cx);
+            });
+            s.apply_accounts_snapshot_for_host(HostId::Local, account_snap, cx);
+        });
+        cx.run_until_parked();
+
+        shell.update(cx, |s, cx| {
+            s.chat
+                .rate_limit_ledger
+                .save_calls
+                .store(0, Ordering::Relaxed);
+            assert!(s.arm_auto_continue(&key, cx));
+            assert_eq!(
+                s.chat.rate_limit_ledger.save_calls.load(Ordering::Relaxed),
+                1
+            );
+            // Re-arming for the exact same account & reset_at must be a zero-write no-op.
+            assert!(s.arm_auto_continue(&key, cx));
+            assert_eq!(
+                s.chat.rate_limit_ledger.save_calls.load(Ordering::Relaxed),
+                1
+            );
+        });
+        cx.run_until_parked();
     }
 }

@@ -184,12 +184,7 @@ fn upgrade_daemon(state_dir: Option<&Path>, check: bool, json: bool) -> ExitCode
                 daemon_upgrade_report(DaemonUpgradeOutcome::UpToDate(krill_version::BUILD), json)
             );
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
+        Err(e) if daemon::is_absent(&e) => {
             println!(
                 "{}",
                 daemon_upgrade_report(DaemonUpgradeOutcome::NotRunning, json)
