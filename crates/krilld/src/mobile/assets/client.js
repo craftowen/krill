@@ -866,8 +866,8 @@
             id =
               replacementId ||
               (!pairingPending && active ? active.id : matching?.id) ||
-              (patch.rid
-                ? "relay:" + patch.rid
+              (patch.rid || credentials.rid
+                ? "relay:" + (patch.rid || credentials.rid)
                 : pairingDirect
                   ? "direct:" + pairingDirect
                   : daemonId
