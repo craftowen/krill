@@ -179,3 +179,57 @@ test('view handoff includes Git patch, settings and connection logs',()=>{
   assert(resumed>=1,'transport resume must be invoked after failed update prepare');
   api.stop();
  });
+ test('updatePending clears and resumes once on null probe, abort, and busy deferral without double-resume',async()=>{
+  // 1) probeUpdate returns null (e.g. discovery 500) -> clears updatePending and resumes once; no resume when updatePending was false.
+  {
+   const f=fixture();let resumed=0;f.api.stop();
+   const origFetch=f.context.fetch;let probeCalls=0;
+   f.context.fetch=async(url,opts)=>{if(url.startsWith('/r/')){probeCalls++;if(probeCalls>1)return new Response('err',{status:500});}return origFetch(url,opts);};
+   const api=f.context.KrillMobile.updates.create({endpoint:f.endpoint,blocked:()=>false,busy:()=>false,capture:()=>f.state,restore:()=>{},resume:()=>{resumed++;}});
+   api.start();await flush();
+   assert.equal(resumed,0,'normal check without updatePending must not call resume');
+   probeCalls=0;
+   await f.endpoint.locate({isCurrent:()=>true,signal:new AbortController().signal});
+   await flush();
+   assert.equal(f.endpoint.updatePending,false,'null probeUpdate must clear updatePending');
+   assert.equal(resumed,1,'null probeUpdate must call resume exactly once');
+   api.stop();
+  }
+  // 2) Aborted update probe (timeout/invalidate) -> clears updatePending and resumes once.
+  {
+   const f=fixture();let resumed=0;f.api.stop();
+   const origFetch=f.context.fetch;let probeCalls=0;
+   f.context.fetch=async(url,opts)=>{
+    if(url.startsWith('/r/')){
+     probeCalls++;
+     if(probeCalls>1)return new Promise((_,reject)=>{opts.signal.addEventListener('abort',()=>reject(Object.assign(Error('Aborted'),{name:'AbortError'})),{once:true});});
+    }
+    return origFetch(url,opts);
+   };
+   const api=f.context.KrillMobile.updates.create({endpoint:f.endpoint,blocked:()=>false,busy:()=>false,capture:()=>f.state,restore:()=>{},resume:()=>{resumed++;}});
+   f.busy=true;api.start();await flush();f.busy=false;
+   probeCalls=0;
+   await f.endpoint.locate({isCurrent:()=>true,signal:new AbortController().signal});
+   assert.equal(f.endpoint.updatePending,true,'locate sets updatePending while probe is in flight');
+   api.invalidate();await flush();
+   assert.equal(f.endpoint.updatePending,false,'aborted update check must clear updatePending');
+   assert.equal(resumed,1,'aborted update check must call resume exactly once');
+   api.stop();
+  }
+  // 3) Busy deferral after prepare(): clears updatePending and resumes once so transport reconnects while apply() waits for idle.
+  {
+   const f=fixture();let resumed=0,busy=true;f.api.stop();
+   const api=f.context.KrillMobile.updates.create({endpoint:f.endpoint,blocked:()=>false,busy:()=>busy,capture:()=>f.state,restore:()=>{},resume:()=>{resumed++;}});
+   api.start();await flush();
+   await f.endpoint.locate({isCurrent:()=>true,signal:new AbortController().signal});
+   await flush();
+   assert.equal(f.endpoint.updatePending,false,'busy deferral after prepare must clear updatePending');
+   assert.equal(resumed,1,'busy deferral must call resume once');
+   await f.advance(3000);
+   assert.equal(resumed,1,'subsequent busy apply retries must not double-resume');
+   assert.equal(f.redirects.length,0,'navigation stays deferred while busy');
+   busy=false;await f.advance(2000);
+   assert.equal(f.redirects.length,1,'prepared update still navigates once idle');
+   api.stop();
+  }
+ });

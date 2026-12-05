@@ -675,11 +675,30 @@ def verify_origin(origin, asset_hash, fetch=default_fetch, node="node", browser=
     pwa_scripts = extract_html_scripts(pwa_html)
     if not pwa_scripts:
         raise VerificationError(f"{base}{prefix}: no <script src> tags found")
+    seen_paths = set()
     for src, is_module in pwa_scripts:
         script_path = prefix + src.lstrip("/")
+        if script_path in seen_paths:
+            continue
+        seen_paths.add(script_path)
         body = get_required(script_path)
         check_js_syntax(body, base + script_path, module=is_module, node=node)
         checked.append(script_path)
+
+    meta_match = UPDATE_META_RE.search(pwa_html)
+    if meta_match:
+        for rel in sorted(meta_match.group(1).split()):
+            if ".." in rel or rel.startswith("/"):
+                raise VerificationError(f"{base}{prefix}: invalid krill-update asset path: {rel!r}")
+            if not rel.endswith(".js"):
+                continue
+            script_path = prefix + rel
+            if script_path in seen_paths:
+                continue
+            seen_paths.add(script_path)
+            body = get_required(script_path)
+            check_js_syntax(body, base + script_path, module=False, node=node)
+            checked.append(script_path)
 
     runtime = verify_launcher_runtime(
         launcher_bytes,

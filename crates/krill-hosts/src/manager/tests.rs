@@ -658,11 +658,19 @@ if [ ! -f "$base/second" ]; then
       open my $fh, ">", "$base/accepted1" or die;
       close $fh;
       my $t0 = time;
-      while (!-f "$base/release1" && time - $t0 < 15) { select(undef, undef, undef, 0.01); }
+      while (!-f "$base/release1" && -d "$base" && time - $t0 < 15) { select(undef, undef, undef, 0.01); }
       close $c;
     }
   ' "$sock" "$base" </dev/null >/dev/null 2>&1 &
-  while [ ! -f "$base/kill_child1" ] && [ ! -f "$base/release1" ]; do sleep 0.02; done
+  perl_pid=$!
+  i=0
+  while [ "$i" -lt 750 ] && [ -d "$base" ] && [ ! -f "$base/kill_child1" ] && [ ! -f "$base/release1" ]; do
+    sleep 0.02
+    i=$((i + 1))
+  done
+  if [ "$i" -ge 750 ] || [ ! -d "$base" ]; then
+    kill "$perl_pid" 2>/dev/null || true
+  fi
   exit 0
 fi
 exec /usr/bin/perl -MIO::Socket::UNIX -e '
@@ -688,11 +696,21 @@ exec /usr/bin/perl -MIO::Socket::UNIX -e '
     script
 }
 
+struct CleanupGuard(PathBuf);
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        fs::write(self.0.join("kill_child1"), "").ok();
+        fs::write(self.0.join("release1"), "").ok();
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+
 #[test]
 fn delayed_dial_tunnel_failure_after_ipc_drop_cannot_kill_replacement_tunnel() {
     let dir = std::env::temp_dir().join(format!("krill-r4p01-ipc-drop-{}", std::process::id()));
     fs::remove_dir_all(&dir).ok();
     fs::create_dir_all(&dir).unwrap();
+    let _cleanup = CleanupGuard(dir.clone());
     let script = write_stalled_first_healthy_second_ssh(&dir);
 
     let manager = HostManager::with_ssh_program(dir.clone(), script.into_os_string());
@@ -766,6 +784,7 @@ fn delayed_dial_tunnel_failure_after_dead_child_reap_cannot_kill_replacement_tun
             std::env::temp_dir().join(format!("krill-r4p01-reap-{tag}-{}", std::process::id()));
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
+        let _cleanup = CleanupGuard(dir.clone());
         let script = write_stalled_first_healthy_second_ssh(&dir);
 
         let manager = HostManager::with_ssh_program(dir.clone(), script.into_os_string());

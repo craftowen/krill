@@ -307,10 +307,7 @@ impl std::error::Error for TakeError {
 
 fn connect_handover(sock: &Path) -> Result<UnixStream, TakeError> {
     UnixStream::connect(handoff_path(sock)).map_err(|error| {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-        ) {
+        if krill_proto::daemon::is_absent(&error) {
             TakeError::Unavailable(error)
         } else {
             TakeError::Transfer(error)

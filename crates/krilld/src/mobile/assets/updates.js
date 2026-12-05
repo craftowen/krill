@@ -60,40 +60,40 @@
   const deferInitial=()=>{clearInitial();if(stopped||document.hidden||!enabled())return;initialTimer=setTimeout(()=>{initialTimer=null;if(stopped||document.hidden||!enabled())return;if(options.busy?.())deferInitial();else check();},1000);};
   const schedule=()=>{clearTimeout(timer);if(!stopped)timer=setTimeout(()=>{check();schedule();},30000);};
   const retry=()=>{clearTimeout(applyTimer);if(pending&&!stopped)applyTimer=setTimeout(apply,1000);};
+  const clearPending=()=>{if(endpoint.updatePending){endpoint.clearUpdatePending();options.resume?.();}};
   async function apply(){
-   if(!pending)return;if(!idle()){retry();return;}
+   if(!pending)return;if(!idle()){clearPending();retry();return;}
    const candidate=pending,key=identity();
-   if(candidate.identity!==key){pending=null;return;}
+   if(candidate.identity!==key){pending=null;clearPending();return;}
    try{
     const found=await endpoint.probeUpdate({signal:controller.signal});
-    if(pending!==candidate||!idle()||identity()!==key){retry();return;}
+    if(pending!==candidate||!idle()||identity()!==key){clearPending();retry();return;}
     if(!found||found.hash!==candidate.hash){pending=null;check();return;}
     const record={schema:1,from:current,to:candidate.hash,identity:key,at:Date.now(),state:options.capture()};
     const encoded=JSON.stringify(record);sessionStorage.setItem(KEY,encoded);
     if(sessionStorage.getItem(KEY)!==encoded)throw Error('Update state not saved');
-    if(!endpoint.commitUpdate(found)){sessionStorage.removeItem(KEY);retry();return;}
+    if(!endpoint.commitUpdate(found)){sessionStorage.removeItem(KEY);clearPending();retry();return;}
     navigating=true;clearTimeout(timer);clearTimeout(applyTimer);clearInitial();
     location.replace(`/m/${candidate.hash}/`+location.search+location.hash);
-   }catch{retry();}
+   }catch{clearPending();retry();}
   }
-  const clearPendingIfBlocked=()=>{if(endpoint.updatePending){endpoint.clearUpdatePending();options.resume?.();}};
   async function run(){
    const key=identity();controller?.abort();controller=new AbortController();const signal=controller.signal,timeout=setTimeout(()=>controller.abort(),15000);
    try{
     const found=await endpoint.probeUpdate({signal});
-    if(!enabled()||signal.aborted||identity()!==key){if(!enabled())clearPendingIfBlocked();return;}
-    if(!found||found.hash===current){pending=null;if(found&&endpoint.updatePending){endpoint.clearUpdatePending();options.resume?.();}return;}
-    if(!navigator.serviceWorker?.controller){clearPendingIfBlocked();return;}
-    if(pending?.hash===found.hash&&pending.identity===key){retry();return;}
+    if(!enabled()||signal.aborted||identity()!==key){clearPending();return;}
+    if(!found||found.hash===current){pending=null;clearPending();return;}
+    if(!navigator.serviceWorker?.controller){clearPending();return;}
+    if(pending?.hash===found.hash&&pending.identity===key){if(!idle())clearPending();retry();return;}
     pending=null;await prepare(found.hash,signal);
-    if(!enabled()||signal.aborted||identity()!==key){if(!enabled())clearPendingIfBlocked();return;}
-    pending=found;retry();
+    if(!enabled()||signal.aborted||identity()!==key){clearPending();return;}
+    pending=found;if(!idle())clearPending();retry();
    }catch{
     // Unpublished desktop asset hashes (404) or cache failures must never leave reconnect deadlocked.
-    clearPendingIfBlocked();
+    clearPending();
    }finally{clearTimeout(timeout);}
   }
-  function check(){clearInitial();if(!enabled()){clearPendingIfBlocked();return Promise.resolve();}if(document.hidden)return Promise.resolve();if(work)return work;lastCheck=Date.now();work=run().finally(()=>work=null);return work;}
+  function check(){clearInitial();if(!enabled()){clearPending();return Promise.resolve();}if(document.hidden){clearPending();return Promise.resolve();}if(work)return work;lastCheck=Date.now();work=run().finally(()=>work=null);return work;}
   function invalidate(){controller?.abort();pending=null;clearTimeout(applyTimer);}
   function restore(){
    try{const raw=sessionStorage.getItem(KEY);if(!raw)return;const record=JSON.parse(raw);

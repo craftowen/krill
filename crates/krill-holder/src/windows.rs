@@ -299,10 +299,12 @@ impl Holder {
     }
     fn daemon_exited(&mut self, status: i32, uptime: Duration) -> bool {
         let idle = self.sessions.iter().all(|s| s.status.is_some());
-        if status == i32::from(KRILLD_DUPLICATE)
+        if (status == i32::from(KRILLD_DUPLICATE)
+            && ((idle && self.listener.is_none()) || self.streak >= 5))
             || (status == i32::from(KRILLD_FATAL_CONFIG) && idle)
         {
             self.daemon = None;
+            self.listener = None;
             self.parked = true;
             return self.idle();
         }
@@ -324,6 +326,9 @@ impl Holder {
     fn failed(&mut self) {
         self.streak = self.streak.saturating_add(1);
         self.parked |= self.sessions.iter().all(|s| s.status.is_some()) && self.streak >= 5;
+        if self.parked {
+            self.listener = None;
+        }
         if self.streak >= 3
             && let Some(path) = self.previous.take()
         {

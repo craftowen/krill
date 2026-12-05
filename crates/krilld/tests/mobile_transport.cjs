@@ -2907,3 +2907,124 @@ test("AUDIT-1: onStatus includes route matching state.route when relay or tailsc
     h.transport.close();
   }
 });
+
+test("AUDIT-2: manual reconnect clears endpoint.updatePending instead of no-oping", async () => {
+  const rid = "a".repeat(32);
+  const saved = { device_id: "phone", credential: "11".repeat(32), rid, hash: "0123456789abcdef" };
+  const h = harness(saved, undefined, true);
+  h.endpoint.setUpdateHandler(() => {});
+  h.context.fetch = async () => ({
+    ok: true,
+    json: async () => ({ hash: "fedcba9876543210", relay: true, url: "" }),
+  });
+  await h.endpoint.locate({ isCurrent: () => true, signal: new AbortController().signal });
+  assert.equal(h.endpoint.updatePending, true, "locate sets updatePending when updateHandler is active");
+  const before = h.sockets.length;
+  h.transport.connect();
+  assert.equal(h.sockets.length, before, "automatic connect stays paused while updatePending is true");
+  h.transport.reconnect();
+  await flush();
+  assert.equal(h.endpoint.updatePending, false, "manual reconnect must clear updatePending");
+  assert.equal(h.sockets.length, before + 1, "manual reconnect must open a new WebSocket");
+  h.transport.close();
+});
+
+test("AUDIT-3: locate() never redirects away from active pairing after bootstrap strips QR fragment", async () => {
+  const rid = "a".repeat(32);
+  const frag = `https://phone.test/m/0123456789abcdef/#pair=${"33".repeat(32)}&key=${"A".repeat(43)}&r=${rid}`;
+  const h = harness(null, frag, false);
+  h.context.history.replaceState = (_s, _t, u) => {
+    h.context.location.href = new URL(u, h.context.location).href;
+  };
+  const endpoint = h.context.KrillMobile.transport.bootstrap();
+  assert.equal(h.context.location.hash, "", "bootstrap stripped the QR fragment from location.hash");
+  assert(endpoint.pair?.ticket && endpoint.pair?.secret, "ticket and secret remain in memory");
+  h.context.fetch = async () => ({
+    ok: true,
+    json: async () => ({ hash: "fedcba9876543210", relay: true, url: "" }),
+  });
+  const located = await endpoint.locate({ isCurrent: () => true, signal: new AbortController().signal });
+  assert.equal(located, false, "locate() must not trigger reload during active pairing");
+  assert.deepEqual(h.redirects, [], "locate() must not call location.replace during active pairing");
+  const auth = endpoint.authenticated({ device_id: "paired-dev", credential: "22".repeat(32) });
+  assert.equal(auth.device_id, "paired-dev", "pairing still completes with the in-memory credentials");
+  h.transport.close();
+});
+
+test("AUDIT-4: hosted-PWA Tailscale-only pairing without &r= assigns distinct host IDs", () => {
+  const h = harness(null, undefined, true);
+  const first = h.endpoint.adopt(
+    "https://phone.test/m/0123456789abcdef/#pair=" + "1".repeat(64) + "&key=secretA&d=a.ts.net:8443",
+  );
+  first.use();
+  const authA = h.endpoint.authenticated({ device_id: "dev-a", credential: "aa".repeat(32) });
+  assert.equal(authA.id, "direct:https://a.ts.net:8443");
+
+  const second = h.endpoint.adopt(
+    "https://phone.test/m/0123456789abcdef/#pair=" + "2".repeat(64) + "&key=secretB&d=b.ts.net:8443",
+  );
+  assert.equal(second.existingId, undefined, "second Tailscale-only host must not collide with first");
+  second.use();
+  const authB = h.endpoint.authenticated({ device_id: "dev-b", credential: "bb".repeat(32) });
+  assert.equal(authB.id, "direct:https://b.ts.net:8443");
+  assert.notEqual(authA.id, authB.id);
+  assert.equal(h.endpoint.profiles().length, 2);
+  assert.equal(h.endpoint.forHost(authA.id).socketUrl(), "wss://a.ts.net:8443/ws");
+  assert.equal(h.endpoint.forHost(authB.id).socketUrl(), "wss://b.ts.net:8443/ws");
+  h.transport.close();
+});
+
+test("AUDIT-5: adopt() rejects userinfo/invalid rid while preserving in-place relay & Tailscale QR adoption", () => {
+  const ridA = "a".repeat(32);
+  const customOrigin = "https://relay.custom.example";
+  const h = harness(null, undefined, true);
+  // In-place relay QR adoption keeps location.origin relay behavior (contract in mobile_pwa.cjs:166).
+  const relay = h.endpoint.adopt(`${customOrigin}/m/0123456789abcdef/#pair=${"1".repeat(64)}&key=secretA&r=${ridA}`);
+  assert.ok(relay, "valid relay QR should be adopted in place");
+  assert.equal(relay.routeUrl, `wss://phone.test/r/${ridA}?v=0123456789abcdef`);
+  // Invalid rid or credentials in URL still throw instead of adopting/navigating.
+  assert.throws(
+    () => h.endpoint.adopt(`${customOrigin}/m/0123456789abcdef/#pair=${"1".repeat(64)}&key=secretA&r=notvalid`),
+    /Not a Krill pairing code/,
+  );
+  assert.throws(
+    () => h.endpoint.adopt(`https://user:pass@relay.custom.example/m/0123456789abcdef/#pair=${"1".repeat(64)}&key=secretA&r=${ridA}`),
+    /Not a Krill pairing code/,
+  );
+  // Direct Tailscale QR (&d=) on a different origin adopts in-place without navigating.
+  const direct = h.endpoint.adopt(
+    `${customOrigin}/m/0123456789abcdef/#pair=${"2".repeat(64)}&key=secretB&d=desktop.ts.net:8443`,
+  );
+  assert.equal(direct.routeUrl, "wss://desktop.ts.net:8443/ws");
+  h.transport.close();
+});
+
+test("AUDIT-6: transport.close() removes the exact navigator.connection change listener", () => {
+  const h = harness();
+  const added = [];
+  const removed = [];
+  const conn = new EventTarget();
+  const origAdd = conn.addEventListener.bind(conn);
+  const origRemove = conn.removeEventListener.bind(conn);
+  conn.addEventListener = (type, fn, opts) => {
+    added.push([type, fn]);
+    return origAdd(type, fn, opts);
+  };
+  conn.removeEventListener = (type, fn, opts) => {
+    removed.push([type, fn]);
+    return origRemove(type, fn, opts);
+  };
+  h.context.navigator.connection = conn;
+  const t = h.context.KrillMobile.transport.create({ endpoint: h.endpoint });
+  const changeAdded = added.filter(([type]) => type === "change");
+  assert.equal(changeAdded.length, 1, "transport registers one navigator.connection change listener");
+  t.close();
+  const changeRemoved = removed.filter(([type]) => type === "change");
+  assert.equal(changeRemoved.length, 1, "transport.close() removes one navigator.connection change listener");
+  assert.strictEqual(
+    changeRemoved[0][1],
+    changeAdded[0][1],
+    "close() must remove the exact listener function passed to addEventListener",
+  );
+  h.transport.close();
+});

@@ -60,6 +60,13 @@ impl Panel {
             .get("pending")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let starting_device_auth = data
+            .get("verification_uri_complete")
+            .and_then(serde_json::Value::as_str)
+            .is_some();
+        if !self.account.pending && !starting_device_auth && self.account.email.is_none() {
+            self.account.connect_after_login = None;
+        }
     }
 }
 impl SettingsView {
@@ -263,5 +270,54 @@ impl SettingsView {
             .text_size(crate::ui::TEXT_XS)
             .child(div().flex_1().min_w_0().child(label))
             .children(action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_panel() -> Panel {
+        Panel::new(Arc::new(|_| Err("unused".into())))
+    }
+
+    #[test]
+    fn accept_account_clears_connect_after_login_when_pending_ends_signed_out() {
+        let mut panel = test_panel();
+        panel.account.connect_after_login = Some(ConnectMode::Tunnel);
+
+        // Device-auth start response carries `verification_uri_complete` without `"pending"`;
+        // `connect_after_login` must stay intact until the flow completes or fails.
+        panel.accept_account(&serde_json::json!({
+            "verification_uri_complete": "https://relay.krill.page/auth/device?code=ABC"
+        }));
+        assert_eq!(panel.account.connect_after_login, Some(ConnectMode::Tunnel));
+
+        // While authorization is still pending, keep `connect_after_login`.
+        panel.accept_account(&serde_json::json!({"pending": true}));
+        assert!(panel.account.pending);
+        assert_eq!(panel.account.connect_after_login, Some(ConnectMode::Tunnel));
+
+        // When sign-in expires or is denied (`pending: false` and signed out), clear it.
+        panel.accept_account(&serde_json::json!({
+            "requires_sign_in": true,
+            "signed_in": false,
+            "pending": false
+        }));
+        assert!(!panel.account.pending);
+        assert!(panel.account.email.is_none());
+        assert_eq!(panel.account.connect_after_login, None);
+
+        // When sign-in succeeds (`signed_in: true`), preserve `connect_after_login` so
+        // `mobile_resume_after_login` can consume it.
+        panel.account.connect_after_login = Some(ConnectMode::Tunnel);
+        panel.accept_account(&serde_json::json!({
+            "requires_sign_in": true,
+            "signed_in": true,
+            "email": "user@example.com",
+            "pending": false
+        }));
+        assert_eq!(panel.account.email.as_deref(), Some("user@example.com"));
+        assert_eq!(panel.account.connect_after_login, Some(ConnectMode::Tunnel));
     }
 }

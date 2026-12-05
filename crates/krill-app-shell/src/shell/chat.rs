@@ -3139,6 +3139,9 @@ impl Shell {
         chat.request_tasks.remove(&old_key);
         chat.prompt_tasks.remove(&old_key);
         chat.turn_tasks.retain(|(k, _), _| k != &old_key);
+        chat.attach_tasks.retain(|(k, _), _| k != &old_key);
+        chat.autocomplete.remove(&old_key);
+        chat.autocomplete_missed_at.remove(&old_key);
         chat.fork_rewind_tasks.remove(&old_key);
         chat.prompt_cache_timers.remove(&old_key);
         chat.turn_diff_cache.remove(&old_key);
@@ -3252,9 +3255,6 @@ impl Shell {
         }
         if chat.multiline_blocked.remove(&old_key) {
             chat.multiline_blocked.insert(new_key.clone());
-        }
-        if let Some(ac) = chat.autocomplete.remove(&old_key) {
-            chat.autocomplete.entry(new_key.clone()).or_insert(ac);
         }
         if chat.quick_menu.remove(&old_key) {
             chat.quick_menu.insert(new_key.clone());
@@ -9973,5 +9973,103 @@ mod turn_index_guard_tests {
             full_seeded.turn_index_for_abs_idx(CHAT_BASE_ORIGIN + 3),
             Some(1)
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn rebind_chat_session_drops_inflight_autocomplete_and_attach_tasks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (shell, cx) = crate::shell::tests::open(
+            cx,
+            crate::shell::tests::state_path("rebind-autocomplete-attach"),
+        );
+        let old_sid = SessionId(10);
+        let new_sid = SessionId(20);
+        let other_sid = SessionId(30);
+        let old_key = (krill_app_core::hosts::HostId::Local, old_sid);
+        let new_key = (krill_app_core::hosts::HostId::Local, new_sid);
+        let other_key = (krill_app_core::hosts::HostId::Local, other_sid);
+
+        let ac_dropped = Arc::new(AtomicBool::new(false));
+        let attach_dropped = Arc::new(AtomicBool::new(false));
+        let other_dropped = Arc::new(AtomicBool::new(false));
+        let (_tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+        let (_tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+        let (_tx3, rx3) = tokio::sync::oneshot::channel::<()>();
+
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            let ac_flag = DropFlag(Arc::clone(&ac_dropped));
+            let ac_task = cx.spawn(async move |_, _| {
+                let _guard = ac_flag;
+                rx1.await.ok();
+            });
+            s.chat.autocomplete.insert(
+                old_key.clone(),
+                catalog::AutocompleteState {
+                    trigger: Some(catalog::AutocompleteTrigger {
+                        kind: catalog::AutocompleteKind::File,
+                        query: "src".into(),
+                        replace_range: 0..4,
+                    }),
+                    loading: true,
+                    generation: 3,
+                    task: Some(ac_task),
+                    ..Default::default()
+                },
+            );
+            s.chat
+                .autocomplete_missed_at
+                .insert(old_key.clone(), std::time::Instant::now());
+
+            let attach_flag = DropFlag(Arc::clone(&attach_dropped));
+            let attach_task = cx.spawn(async move |_, _| {
+                let _guard = attach_flag;
+                rx2.await.ok();
+            });
+            s.chat
+                .attach_tasks
+                .insert((old_key.clone(), 1), attach_task);
+
+            let other_flag = DropFlag(Arc::clone(&other_dropped));
+            let other_task = cx.spawn(async move |_, _| {
+                let _guard = other_flag;
+                rx3.await.ok();
+            });
+            s.chat
+                .attach_tasks
+                .insert((other_key.clone(), 2), other_task);
+
+            s.rebind_chat_session(
+                &krill_app_core::hosts::HostId::Local,
+                old_sid,
+                new_sid,
+                &[pane],
+            );
+
+            assert!(!s.chat.autocomplete.contains_key(&old_key));
+            assert!(
+                !s.chat.autocomplete.contains_key(&new_key),
+                "in-flight autocomplete state must not migrate wedged onto new_key"
+            );
+            assert!(!s.chat.autocomplete_missed_at.contains_key(&old_key));
+            assert!(!s.chat.attach_tasks.contains_key(&(old_key.clone(), 1)));
+            assert!(s.chat.attach_tasks.contains_key(&(other_key.clone(), 2)));
+        });
+        cx.run_until_parked();
+
+        assert!(ac_dropped.load(Ordering::Acquire));
+        assert!(attach_dropped.load(Ordering::Acquire));
+        assert!(!other_dropped.load(Ordering::Acquire));
     }
 }

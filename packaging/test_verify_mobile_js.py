@@ -207,6 +207,7 @@ class VerifyMobileJsTests(unittest.TestCase):
             f"/m/{HASH}/": (200, VALID_PWA_HTML.encode()),
             f"/m/{HASH}/manifest.json": (200, VALID_MANIFEST.encode()),
             f"/m/{HASH}/app.js": (200, b"(() => {})();"),
+            f"/m/{HASH}/sw.js": (200, VALID_SW.encode()),
         }
 
         class Handler(BaseHTTPRequestHandler):
@@ -284,6 +285,63 @@ class VerifyMobileJsTests(unittest.TestCase):
             )
             checked = vmj.verify_cloud_dir(cloud)
             self.assertTrue(checked["build_mjs"].endswith("build.mjs"))
+
+    def test_origin_verifies_lazy_krill_update_js_assets(self):
+        pwa_html = (
+            "<!doctype html><html><head>"
+            '<meta name="krill-update" content="1 app.css app.js index.html manifest.json qr.js screens/settings.js sw.js">'
+            '<script src="app.js" defer></script>'
+            "</head><body></body></html>"
+        )
+        routes = {
+            "/": (200, VALID_ROOT_HTML.encode()),
+            "/launcher.js": (200, VALID_LAUNCHER_INLINED.encode()),
+            "/sw.js": (200, VALID_SW.encode()),
+            "/manifest.json": (200, VALID_MANIFEST.encode()),
+            f"/m/{HASH}/": (200, pwa_html.encode()),
+            f"/m/{HASH}/manifest.json": (200, VALID_MANIFEST.encode()),
+            f"/m/{HASH}/app.js": (200, b"(() => {})();"),
+            f"/m/{HASH}/qr.js": (200, b"(() => { globalThis.jsQR = () => null; })();"),
+            f"/m/{HASH}/screens/settings.js": (200, b"(() => {})();"),
+            f"/m/{HASH}/sw.js": (200, VALID_SW.encode()),
+        }
+
+        def fake_fetch(url):
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+            return routes.get(path, (404, b"Not found"))
+
+        ok = vmj.verify_origin("https://example.test", HASH, fetch=fake_fetch)
+        self.assertIn(f"/m/{HASH}/app.js", ok["checked_js"])
+        self.assertIn(f"/m/{HASH}/qr.js", ok["checked_js"])
+        self.assertIn(f"/m/{HASH}/screens/settings.js", ok["checked_js"])
+        self.assertIn(f"/m/{HASH}/sw.js", ok["checked_js"])
+        self.assertEqual(ok["checked_js"].count(f"/m/{HASH}/app.js"), 1)
+
+        # Syntax error in lazy-loaded JS asset must fail.
+        routes[f"/m/{HASH}/qr.js"] = (200, b"function broken( {")
+        with self.assertRaises(vmj.VerificationError) as ctx:
+            vmj.verify_origin("https://example.test", HASH, fetch=fake_fetch)
+        self.assertIn("qr.js", str(ctx.exception))
+        self.assertIn("SyntaxError", str(ctx.exception))
+
+        # Missing lazy-loaded JS asset (HTTP 404) must fail.
+        routes[f"/m/{HASH}/qr.js"] = (200, b"(() => {})();")
+        del routes[f"/m/{HASH}/screens/settings.js"]
+        with self.assertRaises(vmj.VerificationError) as ctx:
+            vmj.verify_origin("https://example.test", HASH, fetch=fake_fetch)
+        self.assertIn("screens/settings.js", str(ctx.exception))
+        self.assertIn("404", str(ctx.exception))
+
+        # Unsafe path traversal in <meta name="krill-update"> must fail.
+        routes[f"/m/{HASH}/"] = (
+            200,
+            b'<!doctype html><html><head>'
+            b'<meta name="krill-update" content="1 app.js ../evil.js">'
+            b'<script src="app.js"></script></head></html>',
+        )
+        with self.assertRaises(vmj.VerificationError) as ctx:
+            vmj.verify_origin("https://example.test", HASH, fetch=fake_fetch)
+        self.assertIn("invalid krill-update asset path", str(ctx.exception))
 
 
 if __name__ == "__main__":

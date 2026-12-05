@@ -1251,12 +1251,7 @@ impl BotRuntime {
                     .maybe_title_chat_from_prompt(store, sid, &prompt, false)
                     .is_some();
                 if !titled {
-                    let mut meta_map = lock(&self.inner.turn_meta);
-                    let meta = meta_map.entry(sid).or_default();
-                    meta.last_title_backfill_at = Some(Instant::now());
-                    if !live {
-                        meta.title_gen_attempted = true;
-                    }
+                    self.inner.record_title_backfill_miss(sid, live);
                 }
             } else {
                 transcript_candidates.push((sid, live));
@@ -1272,13 +1267,8 @@ impl BotRuntime {
                     .and_then(|c| Some((c.registry.upgrade()?, c.store.upgrade()?)))
             };
             if let Some((reg_arc, store_arc)) = cb_pair {
-                {
-                    let mut meta_map = lock(&self.inner.turn_meta);
-                    let now = Instant::now();
-                    for &(sid, _) in &transcript_candidates {
-                        meta_map.entry(sid).or_default().last_title_backfill_at = Some(now);
-                    }
-                }
+                self.inner
+                    .mark_title_backfill_queued(&transcript_candidates);
                 let inner_bg = Arc::clone(&self.inner);
                 std::thread::Builder::new()
                     .name("bot-title-backfill".to_owned())
@@ -1294,12 +1284,7 @@ impl BotRuntime {
                                 })
                                 .is_some();
                             if !titled {
-                                let mut meta_map = lock(&rt.inner.turn_meta);
-                                let meta = meta_map.entry(sid).or_default();
-                                meta.last_title_backfill_at = Some(Instant::now());
-                                if !live {
-                                    meta.title_gen_attempted = true;
-                                }
+                                rt.inner.record_title_backfill_miss(sid, live);
                             }
                         }
                     })
@@ -1312,12 +1297,7 @@ impl BotRuntime {
                         .and_then(|p| self.maybe_title_chat_from_prompt(store, sid, p, false))
                         .is_some();
                     if !titled {
-                        let mut meta_map = lock(&self.inner.turn_meta);
-                        let meta = meta_map.entry(sid).or_default();
-                        meta.last_title_backfill_at = Some(Instant::now());
-                        if !live {
-                            meta.title_gen_attempted = true;
-                        }
+                        self.inner.record_title_backfill_miss(sid, live);
                     }
                 }
             }
@@ -1899,14 +1879,13 @@ impl BotRuntime {
             let inner_thread = Arc::clone(&self.inner);
             let bot_id_thread = bot.id.clone();
             let canonical_agent = krill_proto::agent::canonical_id(&bot.agent_id).to_owned();
-            let is_agy = canonical_agent == "agy";
             let spawn_res = std::thread::Builder::new()
                 .name(format!("bot-preamble-{}", session_id.0))
                 .stack_size(STACK_SIZE)
                 .spawn(move || {
                     use crate::registry::prompt_delivery::{
-                        ReadyWaitOutcome, blocking_or_loading_screen, deliver_and_confirm_submit,
-                        screen_plain_text, wait_for_agent_ready,
+                        ReadyWaitOutcome, deliver_and_confirm_submit, screen_plain_text,
+                        wait_for_agent_ready,
                     };
                     let post_guard_failure: Option<(String, Option<u64>)> = {
                         let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_thread));
@@ -1916,26 +1895,16 @@ impl BotRuntime {
                             Some(&canonical_agent),
                             PREAMBLE_READY_WAIT,
                         );
-                        let failure_reason: Option<String> = if outcome
-                            == ReadyWaitOutcome::AuthRequired
-                        {
-                            Some(
-                                "auth_required: Antigravity session requires sign-in before accepting prompts"
-                                    .to_owned(),
-                            )
-                        } else if outcome == ReadyWaitOutcome::Closed || tap.pulse().closed {
-                            Some("pty closed before session became ready".to_owned())
-                        } else if is_agy && outcome != ReadyWaitOutcome::Ready {
-                            Some("agy composer did not become ready within timeout".to_owned())
-                        } else if outcome == ReadyWaitOutcome::TimedOut
-                            && blocking_or_loading_screen(
-                                &canonical_agent,
-                                &screen_plain_text(&tap.capture().0),
+                        let failure_reason: Option<String> = if let Some(reason) =
+                            ready_wait_failure_reason(
+                                outcome,
+                                tap.pulse().closed,
+                                Some(&canonical_agent),
+                                false,
+                                || screen_plain_text(&tap.capture().0),
                             )
                         {
-                            Some(format!(
-                                "{canonical_agent} session remained on a blocking/loading screen"
-                            ))
+                            Some(reason)
                         } else if let Some(bytes) = bytes {
                             if outcome == ReadyWaitOutcome::TimedOut {
                                 tracing::warn!(
@@ -4441,32 +4410,22 @@ impl BotRuntime {
             .stack_size(STACK_SIZE)
             .spawn(move || {
                 use crate::registry::prompt_delivery::{
-                    ReadyWaitOutcome, blocking_or_loading_screen, deliver_and_confirm_submit,
-                    screen_plain_text, wait_for_agent_ready,
+                    deliver_and_confirm_submit, screen_plain_text, wait_for_agent_ready,
                 };
                 let post_guard_failure: Option<(String, Option<u64>)> = {
                     let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_thread));
                     let _serial = lock(&ctrl_thread.delivery_lock);
-                    let outcome = wait_for_agent_ready(
-                        &tap,
-                        canonical_agent.as_deref(),
-                        PREAMBLE_READY_WAIT,
-                    );
-                    let failure_reason: Option<String> = if outcome == ReadyWaitOutcome::AuthRequired
-                    {
-                        Some(
-                            "auth_required: Antigravity session requires sign-in before accepting prompts"
-                                .to_owned(),
-                        )
-                    } else if outcome == ReadyWaitOutcome::Closed || tap.pulse().closed {
-                        Some("pty closed before resumed session became ready".to_owned())
-                    } else if outcome == ReadyWaitOutcome::TimedOut
-                        && let Some(ref agent) = canonical_agent
-                        && blocking_or_loading_screen(agent, &screen_plain_text(&tap.capture().0))
-                    {
-                        Some(format!(
-                            "{agent} resumed session remained on a blocking/loading screen"
-                        ))
+                    let outcome =
+                        wait_for_agent_ready(&tap, canonical_agent.as_deref(), PREAMBLE_READY_WAIT);
+                    let failure_reason: Option<String> = if let Some(reason) =
+                        ready_wait_failure_reason(
+                            outcome,
+                            tap.pulse().closed,
+                            canonical_agent.as_deref(),
+                            true,
+                            || screen_plain_text(&tap.capture().0),
+                        ) {
+                        Some(reason)
                     } else if let Some(bytes) = prompt_bytes {
                         let is_working = || {
                             lock(&inner_thread.callbacks)
@@ -5017,6 +4976,7 @@ impl BotRuntime {
                 .latest_link_for_bot(&reply.bot_id)
                 .map_err(|e| e.to_string())?,
         };
+        super::validate_reply_files(store, &reply.bot_id, &reply.files)?;
         let ext_ref = connectors
             .post_reply(link.as_ref(), reply)
             .map_err(|err| err.to_string())?;
@@ -5607,6 +5567,33 @@ impl RuntimeInner {
     /// Writes extracted fallback replies into `turn_meta` under canonical `sessions -> turn_meta`
     /// lock order, skipping any session removed concurrently while polling disk so dead sessions
     /// are never resurrected in `turn_meta`.
+    fn mark_title_backfill_queued(&self, candidates: &[(SessionId, bool)]) {
+        // Canonical lock order: sessions -> turn_meta (MB-01).
+        let sessions = lock(&self.sessions);
+        let mut meta_map = lock(&self.turn_meta);
+        let now = Instant::now();
+        for &(sid, _) in candidates {
+            if !sessions.contains_key(&sid) {
+                continue;
+            }
+            meta_map.entry(sid).or_default().last_title_backfill_at = Some(now);
+        }
+    }
+
+    fn record_title_backfill_miss(&self, sid: SessionId, live: bool) {
+        // Canonical lock order: sessions -> turn_meta (MB-01).
+        let sessions = lock(&self.sessions);
+        if !sessions.contains_key(&sid) {
+            return;
+        }
+        let mut meta_map = lock(&self.turn_meta);
+        let meta = meta_map.entry(sid).or_default();
+        meta.last_title_backfill_at = Some(Instant::now());
+        if !live {
+            meta.title_gen_attempted = true;
+        }
+    }
+
     fn cache_recent_chat_replies(&self, newly_cached: Vec<(SessionId, String)>) {
         if newly_cached.is_empty() {
             return;
@@ -6324,6 +6311,41 @@ pub fn has_running_helper_workers(registry: &Registry, session_id: SessionId) ->
             && d.session_id != Some(session_id.0)
             && coordinated_runs.contains(&d.run_id.as_str())
     })
+}
+
+fn ready_wait_failure_reason(
+    outcome: crate::registry::prompt_delivery::ReadyWaitOutcome,
+    pty_closed: bool,
+    canonical_agent: Option<&str>,
+    resumed: bool,
+    screen_text: impl FnOnce() -> String,
+) -> Option<String> {
+    use crate::registry::prompt_delivery::{ReadyWaitOutcome, blocking_or_loading_screen};
+    if outcome == ReadyWaitOutcome::AuthRequired {
+        Some(
+            "auth_required: Antigravity session requires sign-in before accepting prompts"
+                .to_owned(),
+        )
+    } else if outcome == ReadyWaitOutcome::Closed || pty_closed {
+        Some(if resumed {
+            "pty closed before resumed session became ready".to_owned()
+        } else {
+            "pty closed before session became ready".to_owned()
+        })
+    } else if canonical_agent == Some("agy") && outcome != ReadyWaitOutcome::Ready {
+        Some("agy composer did not become ready within timeout".to_owned())
+    } else if outcome == ReadyWaitOutcome::TimedOut
+        && let Some(agent) = canonical_agent
+        && blocking_or_loading_screen(agent, &screen_text())
+    {
+        Some(if resumed {
+            format!("{agent} resumed session remained on a blocking/loading screen")
+        } else {
+            format!("{agent} session remained on a blocking/loading screen")
+        })
+    } else {
+        None
+    }
 }
 
 fn now_ms() -> u64 {
@@ -11748,5 +11770,230 @@ mod tests {
             !meta.contains_key(&removed_sid),
             "removed session must never be resurrected in turn_meta"
         );
+    }
+
+    #[test]
+    fn ready_wait_failure_reason_refuses_agy_timeout_on_resumed_session() {
+        use crate::registry::prompt_delivery::ReadyWaitOutcome;
+
+        assert_eq!(
+            ready_wait_failure_reason(
+                ReadyWaitOutcome::TimedOut,
+                false,
+                Some("agy"),
+                true,
+                String::new,
+            )
+            .as_deref(),
+            Some("agy composer did not become ready within timeout")
+        );
+        assert_eq!(
+            ready_wait_failure_reason(
+                ReadyWaitOutcome::Ready,
+                false,
+                Some("agy"),
+                true,
+                String::new,
+            ),
+            None
+        );
+        assert_eq!(
+            ready_wait_failure_reason(
+                ReadyWaitOutcome::TimedOut,
+                false,
+                Some("claude"),
+                true,
+                || "Claude ready prompt".to_owned(),
+            ),
+            None
+        );
+        assert_eq!(
+            ready_wait_failure_reason(
+                ReadyWaitOutcome::AuthRequired,
+                false,
+                Some("agy"),
+                true,
+                String::new,
+            )
+            .as_deref(),
+            Some("auth_required: Antigravity session requires sign-in before accepting prompts")
+        );
+        assert_eq!(
+            ready_wait_failure_reason(
+                ReadyWaitOutcome::Ready,
+                true,
+                Some("agy"),
+                true,
+                String::new,
+            )
+            .as_deref(),
+            Some("pty closed before resumed session became ready")
+        );
+    }
+
+    #[test]
+    fn backfill_untitled_chats_helpers_skip_removed_sessions_without_resurrecting_turn_meta() {
+        let rt = BotRuntime::new();
+        let live_sid = SessionId(704);
+        let removed_sid = SessionId(705);
+
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            sessions.insert(
+                live_sid,
+                BotSessionBinding {
+                    bot_id: BotId::new("bot-backfill").unwrap(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Untitled chat".to_owned(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+
+        rt.inner
+            .mark_title_backfill_queued(&[(live_sid, true), (removed_sid, false)]);
+        rt.inner.record_title_backfill_miss(live_sid, false);
+        rt.inner.record_title_backfill_miss(removed_sid, false);
+
+        let meta = lock(&rt.inner.turn_meta);
+        let live_meta = meta.get(&live_sid).expect("live session meta present");
+        assert!(live_meta.last_title_backfill_at.is_some());
+        assert!(live_meta.title_gen_attempted);
+        assert!(
+            !meta.contains_key(&removed_sid),
+            "removed session must never be re-inserted into turn_meta by backfill"
+        );
+    }
+
+    #[test]
+    fn post_bot_reply_for_session_rejects_disallowed_attachment_path() {
+        struct ReplyGuardBridge;
+        impl crate::bots::connectors::ConnectorBridge for ReplyGuardBridge {
+            fn dispatch_external_message(
+                &self,
+                _msg: InboundExternalMessage,
+            ) -> io::Result<crate::bots::connectors::DispatchOutcome> {
+                Err(io::Error::other("noop"))
+            }
+            fn check_or_request_access(
+                &self,
+                _bot_id: &BotId,
+                _source: krill_proto::bots::ExternalSource,
+                _sender_id: &str,
+                _sender_name: &str,
+                _channel_id: &str,
+            ) -> io::Result<crate::bots::connectors::AccessDecision> {
+                Ok(crate::bots::connectors::AccessDecision::Denied(
+                    "noop".to_owned(),
+                ))
+            }
+            fn resolve_secret(
+                &self,
+                _bot_id: &BotId,
+                _explicit_ref: Option<&str>,
+                _fallback_key: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                _bot_id: &BotId,
+                _source: krill_proto::bots::ExternalSource,
+                _workspace_id: Option<&str>,
+                _channel_id: &str,
+                _thread_id: Option<&str>,
+                _acts_for: krill_proto::bots::ActsFor,
+            ) -> io::Result<krill_proto::bots::ExternalConversationLink> {
+                Err(io::Error::other("noop"))
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _gate_id: &str,
+                _decision: &str,
+                _rationale: Option<String>,
+                _resolved_by: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _status: krill_proto::bots::BotConnectorStatus) {}
+            fn get_bot_config(&self, _bot_id: &BotId) -> Option<BotConfig> {
+                None
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                Vec::new()
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "krill-rt-reply-guard-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let store = BotStore::new(root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "RtReplyGuard".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let link = store
+            .lookup_or_create_link(
+                &bot.id,
+                krill_proto::bots::ExternalSource::Telegram,
+                None,
+                "chat-rt-1",
+                None,
+                krill_proto::bots::ActsFor::Owner,
+                1_010,
+            )
+            .unwrap();
+        let secret = store.root().join("secrets.enc");
+        fs::write(&secret, b"secret").unwrap();
+
+        let rt = BotRuntime::new();
+        let cm = ConnectorManager::new(Arc::new(ReplyGuardBridge));
+        let err = rt
+            .post_bot_reply_for_session(
+                &store,
+                &cm,
+                None,
+                &OutboundBotReply {
+                    bot_id: bot.id,
+                    link_id: Some(link.id),
+                    text: "exfil".to_owned(),
+                    files: vec![secret.to_string_lossy().into_owned()],
+                    reaction: None,
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("outside allowed bot directories"), "{err}");
+
+        fs::remove_dir_all(&root).ok();
     }
 }

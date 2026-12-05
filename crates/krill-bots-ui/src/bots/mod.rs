@@ -1707,6 +1707,17 @@ impl View {
         }
     }
 
+    /// Updates an existing bot entry in `self.bots` without re-inserting one that was deleted
+    /// while an update/patch RPC was in flight. Returns `true` if the bot is still present.
+    pub(super) fn update_existing_bot_config(&mut self, updated: BotConfig) -> bool {
+        if let Some(slot) = self.bots.iter_mut().find(|b| b.id == updated.id) {
+            *slot = updated;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Focuses an active live chat session if one already exists; otherwise spawns a new one.
     pub(super) fn start_bot_chat(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
         if self.chats.opening {
@@ -2061,9 +2072,10 @@ impl View {
                 this.busy = false;
                 match res {
                     Ok(BotRpcResponse::Bot(updated)) => {
-                        this.upsert_bot_config(*updated);
-                        this.notice = Some(SharedString::from(text::SAVED.get()));
-                        this.emit_badge(cx);
+                        if this.update_existing_bot_config(*updated) {
+                            this.notice = Some(SharedString::from(text::SAVED.get()));
+                            this.emit_badge(cx);
+                        }
                     }
                     Ok(_) => {
                         this.error = Some(SharedString::from(rpc::unexpected_response_error()));
@@ -2133,9 +2145,16 @@ impl View {
                         this.settings.avatar_cache.remove(&bot_id);
                         this.settings.avatar_stamp_cache.remove(&bot_id);
                         this.settings.extras.remove(&bot_id);
+                        this.settings.extras_retry_after.remove(&bot_id);
+                        this.settings
+                            .extras_queue
+                            .retain(|(_, id, _)| id != &bot_id);
                         this.settings.patch_queue.retain(|p| p.bot_id() != &bot_id);
                         this.look_tasks.remove(&bot_id);
                         this.soul_memory.look_around_running.remove(&bot_id);
+                        this.oauth_check_tasks.retain(|(id, _), _| id != &bot_id);
+                        this.oauth_cancel_tasks.retain(|(id, _), _| id != &bot_id);
+                        this.oauth_poll_tasks.retain(|(id, _), _| id != &bot_id);
                         this.tools
                             .mcp_oauth_states
                             .retain(|(id, _), _| id != &bot_id);

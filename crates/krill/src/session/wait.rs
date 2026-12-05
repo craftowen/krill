@@ -181,14 +181,7 @@ fn connection(
             Ok(_) => Err(fail(
                 "krilld does not support this command; update the daemon",
             )),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                assured(target, &hello, required)
-            }
+            Err(e) if daemon::is_absent(&e) => assured(target, &hello, required),
             Err(e) => Err(fail(e)),
         }
     } else {
