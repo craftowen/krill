@@ -2972,6 +2972,20 @@ test("AUDIT-4: hosted-PWA Tailscale-only pairing without &r= assigns distinct ho
   assert.equal(h.endpoint.forHost(authA.id).socketUrl(), "wss://a.ts.net:8443/ws");
   assert.equal(h.endpoint.forHost(authB.id).socketUrl(), "wss://b.ts.net:8443/ws");
   h.transport.close();
+  // Relay pairing whose desktop manifest provides host_id without echoing routes.relay.rid keeps relay:<rid>.
+  const ridR = "c".repeat(32);
+  const h2 = harness(null, undefined, true);
+  const relay = h2.endpoint.adopt(
+    `https://phone.test/m/0123456789abcdef/#pair=${"3".repeat(64)}&key=secretR&r=${ridR}`,
+  );
+  relay.use();
+  const authR = h2.endpoint.authenticated({
+    device_id: "dev-r",
+    credential: "cc".repeat(32),
+    desktop: { host_id: "d".repeat(32), host_name: "Mac C" },
+  });
+  assert.equal(authR.id, `relay:${ridR}`);
+  h2.transport.close();
 });
 
 test("AUDIT-5: adopt() rejects userinfo/invalid rid while preserving in-place relay & Tailscale QR adoption", () => {
