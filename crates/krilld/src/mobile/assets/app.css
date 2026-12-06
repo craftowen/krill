@@ -1472,8 +1472,8 @@ html,body{overscroll-behavior:none;touch-action:pan-y}
 @starting-style{.chat-jump-bottom:not([hidden]),.chat-process-toggle:not([hidden]){opacity:0}}
 .sheet[open]::backdrop,dialog.chat-model-sheet[open]::backdrop,.chat-actions-sheet[open]::backdrop{transition:background-color 180ms ease-out}
 @starting-style{.sheet[open]::backdrop,dialog.chat-model-sheet[open]::backdrop,.chat-actions-sheet[open]::backdrop{background-color:transparent}}
-.chat-actions-sheet[open]{transition:opacity 160ms ease-out,scale 180ms cubic-bezier(.22,1,.36,1)}
-@starting-style{.chat-actions-sheet[open]{opacity:0;scale:.96}}
+.chat-actions-sheet[open]{transition:opacity 160ms ease-out}
+@starting-style{.chat-actions-sheet[open]{opacity:0}}
 @media(max-width:599.98px){.sheet[open],dialog.chat-model-sheet[open]{transition:translate 180ms cubic-bezier(.22,1,.36,1),opacity 140ms ease-out}@starting-style{.sheet[open],dialog.chat-model-sheet[open]{translate:0 24px;opacity:0}}}
-@media(min-width:600px){.sheet[open]{transition:opacity 160ms ease-out,scale 180ms cubic-bezier(.22,1,.36,1)}@starting-style{.sheet[open]{opacity:0;scale:.97}}}
+@media(min-width:600px){.sheet[open]{transition:opacity 160ms ease-out}@starting-style{.sheet[open]{opacity:0}}}
 }
