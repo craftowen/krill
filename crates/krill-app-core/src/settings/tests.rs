@@ -3619,7 +3619,9 @@ fn owe658_terminal_settings_defaults_and_serialization(cx: &mut TestAppContext) 
                 ..krill_proto::screen::CursorStyle::default()
             }
         );
-        assert!(!option_as_meta(cx) && !copy_on_select(cx));
+        // macOS는 비미국 배열(테스트 플랫폼)에서 끄고, 그 밖의 OS는 배열과 상관없이 켠다(#349).
+        assert_eq!(option_as_meta(cx), !cfg!(target_os = "macos"));
+        assert!(!copy_on_select(cx));
         edit(cx, |s| {
             s.terminal_font_family = "  ".to_owned();
             s.terminal_cursor_shape = TerminalCursorShape::Underline;

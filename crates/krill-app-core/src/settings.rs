@@ -2009,12 +2009,15 @@ pub fn terminal_cursor(cx: &App) -> krill_proto::screen::CursorStyle {
 }
 
 /// Option+키를 Meta(ESC+키)로 보낼지(OWE-658). `init` 전이면 false.
+/// 자판 배열 조건은 macOS Option 전용이다. Windows·Linux의 Alt는 문자를 조합하지 않고
+/// AltGr는 Ctrl+Alt로 따로 오므로, 자동 모드면 배열과 상관없이 Meta로 보낸다(#349).
 pub fn option_as_meta(cx: &App) -> bool {
     let Some(config) = cx.try_global::<Config>() else {
         return false;
     };
     config.settings.option_as_meta
-        || (config.settings.option_as_meta_auto && us_keyboard_layout(cx.keyboard_layout().id()))
+        || (config.settings.option_as_meta_auto
+            && (!cfg!(target_os = "macos") || us_keyboard_layout(cx.keyboard_layout().id())))
 }
 
 fn us_keyboard_layout(id: &str) -> bool {
