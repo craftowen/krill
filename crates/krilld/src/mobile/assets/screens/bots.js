@@ -2532,6 +2532,13 @@ snapRefreshTimer = null;
 const syncAvatarsFromCache = (hosts) => {
 for (const h of hosts) {
 const bucket = botsCacheBucket(ctx, h.id);
+const prefix = h.id ? `${h.id}:` : null;
+for (const key of Array.from(avatars.keys())) {
+const match = prefix ? key.startsWith(prefix) : !key.includes(":");
+if (!match) continue;
+const bid = prefix ? key.slice(prefix.length) : key;
+if (!bucket.avatars.has(bid)) avatars.delete(key);
+}
 for (const [bid, av] of bucket.avatars.entries()) {
 const avKey = h.id ? `${h.id}:${bid}` : bid;
 if (av?.data_base64) avatars.set(avKey, av);
@@ -3718,6 +3725,9 @@ const detailNoStatusHosts = new Set();
 const detailFilterKey = () => `${botId}:${includeClosed ? 1 : 0}:${includeSnoozed ? 1 : 0}`;
 const syncAvatarsFromBucket = () => {
 const bucket = botsCacheBucket(ctx, activeHostId());
+for (const bid of Array.from(avatars.keys())) {
+if (!bucket.avatars.has(bid)) avatars.delete(bid);
+}
 for (const [bid, av] of bucket.avatars.entries()) {
 if (av?.data_base64) avatars.set(bid, av);
 else avatars.delete(bid);

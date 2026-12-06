@@ -5338,6 +5338,25 @@ async function botMascotAvatarRegressions(){
  const img2=mascotRow.descendants().find(n=>n.tagName==='IMG'&&n.className==='bot-avatar-img');
  assert.equal(img2.src,`data:image/svg+xml;base64,${mascotSvgDarkB64}`,'re-fetched mascot SVG updates DOM');
 
+ // Clearing bot.avatar must remove the stale <img> from the screen-local avatars map.
+ curBots=[
+  {id:'b-mascot',slug:'shop',name:'쇼핑봇',agent_id:'claude',avatar:null,avatar_color:null,emoji:null,updated_at_ms:3000,schedules:[]},
+  {id:'b-emoji',slug:'crab',name:'크랩봇',agent_id:'claude',avatar:'🦀',avatar_color:null,emoji:null,updated_at_ms:1000,schedules:[]},
+ ];
+ bf.find('.refresh-button').action();
+ await bf.flush();
+ await new Promise(r=>setTimeout(r,20));
+ const clearedRow=bf.root.descendants().find(n=>n.className&&n.className.includes('orca-bot-row')&&n.dataset.botId==='b-mascot');
+ assert(clearedRow,'cleared bot row still renders');
+ assert.equal(clearedRow.descendants().find(n=>n.tagName==='IMG'&&n.className==='bot-avatar-img'),undefined,'clearing bot.avatar must remove stale rendered <img>');
+
+ // .chat-actions-sheet handle clears ::before hit area above first button; app.js cleans sheet drag state.
+ const mobileAssetsDir=path.join(__dirname,'../src/mobile/assets');
+ const cssSrc=fs.readFileSync(path.join(mobileAssetsDir,'app.css'),'utf8');
+ assert(cssSrc.includes('.chat-actions-sheet>.sheet-handle{margin-bottom:14px}'),'chat-actions-sheet handle must clear ::before hit area');
+ const appSrc=fs.readFileSync(path.join(mobileAssetsDir,'app.js'),'utf8');
+ assert(appSrc.includes('_sheetDragCleanup')&&appSrc.includes('lostpointercapture'),'sheet drag must clean inline styles and handle lostpointercapture');
+
  // Selecting a template in Create Bot sheet must not copy raw mascot ID (e.g. "B1") into Emoji input.
  const newBtn=bf.root.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='New Bot');
  assert(newBtn,'New Bot button present');

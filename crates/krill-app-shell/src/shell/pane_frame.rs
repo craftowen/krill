@@ -99,6 +99,7 @@ pub(super) fn render_pane_card(
     id: PaneId,
     focus: PaneFocusState,
     is_split: bool,
+    translucent: bool,
     palette: &krill_app_core::ui::Palette,
     surface_bg: Hsla,
     content: AnyElement,
@@ -119,17 +120,20 @@ pub(super) fn render_pane_card(
         .bg(surface_bg)
         .overflow_hidden()
         .child(content)
-        .when(focus == PaneFocusState::Active, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(gpui::px(1.))
-                    .bg(krill_app_core::ui::smoked_glass_bevel(is_dark)),
-            )
-        })
+        .when(
+            translucent && is_split && focus == PaneFocusState::Active,
+            |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(gpui::px(1.))
+                        .bg(krill_app_core::ui::smoked_glass_bevel(translucent, is_dark)),
+                )
+            },
+        )
         .into_any_element()
 }
 

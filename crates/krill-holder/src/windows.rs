@@ -328,6 +328,7 @@ impl Holder {
             && let Some(path) = self.previous.take()
         {
             self.path = path;
+            self.streak = 0;
         }
         let wait = if self.streak <= 1 {
             0
@@ -1079,6 +1080,22 @@ mod tests {
             "terminated daemon must be reaped for restart"
         );
         drop((h, peer));
+    }
+
+    #[test]
+    fn failed_rollback_resets_streak_for_fresh_budget() {
+        let mut h = holder();
+        h.path = OsString::from("new-krilld.exe");
+        h.previous = Some(OsString::from("old-krilld.exe"));
+        h.failed();
+        assert_eq!(h.streak, 1);
+        h.failed();
+        assert_eq!(h.streak, 2);
+        h.failed();
+        assert_eq!(h.path, OsString::from("old-krilld.exe"));
+        assert!(h.previous.is_none());
+        assert_eq!(h.streak, 0);
+        assert!(!h.parked);
     }
 
     #[test]

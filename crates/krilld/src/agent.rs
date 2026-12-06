@@ -1717,11 +1717,13 @@ fn is_krill_managed_bot_home(state_dir: Option<&Path>, cwd: &Path) -> bool {
 
 /// Ensures Krill's async Antigravity (`agy`) hook bundle is installed in `<target_home>/.gemini/config/hooks.json`
 /// when missing or outdated (`DAEMON-7`). Existing user hooks in the same file are preserved.
+/// Skipped on Windows: `agy`'s hook shell is POSIX-only (`/bin/sh -c`) and fail-closed `PreToolUse`
+/// would break `agy` globally on Windows (matching `hook_install::Plan`).
 pub(crate) fn ensure_agy_hooks_installed_in(
     target_home: &Path,
     krill_exe: &Path,
 ) -> io::Result<bool> {
-    if target_home.as_os_str().is_empty() || krill_exe.as_os_str().is_empty() {
+    if cfg!(windows) || target_home.as_os_str().is_empty() || krill_exe.as_os_str().is_empty() {
         return Ok(false);
     }
     let Some(command) =
@@ -3700,6 +3702,28 @@ mod independent_state_verifier {
             "same cwd should not duplicate bot_home --add-dir: {same_joined}"
         );
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn ensure_agy_hooks_installed_respects_platform_guard() {
+        let root =
+            std::env::temp_dir().join(format!("krill-agy-hooks-platform-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        let installed =
+            ensure_agy_hooks_installed_in(&root, Path::new("/usr/local/bin/krill")).unwrap();
+        let hooks_file = root.join(".gemini/config/hooks.json");
+        if cfg!(windows) {
+            assert!(
+                !installed,
+                "agy POSIX hooks must never be written on Windows"
+            );
+            assert!(!hooks_file.exists());
+        } else {
+            assert!(installed);
+            assert!(hooks_file.exists());
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 }

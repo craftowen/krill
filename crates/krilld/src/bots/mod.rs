@@ -1247,6 +1247,7 @@ impl BotsManager {
             t.stop();
         }
         self.tool_relay.shutdown();
+        self.items.shutdown();
     }
 
     fn dispatch_rpc(

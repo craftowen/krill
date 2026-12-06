@@ -447,6 +447,9 @@ impl Shell {
         bot_id: &BotId,
         cx: &mut Context<Self>,
     ) {
+        if self.sidebar_scope == super::SidebarScope::Projects {
+            self.sidebar_scope = super::SidebarScope::All;
+        }
         self.bot_ui.collapsed = false;
         self.bot_ui.folded.remove(&(host.clone(), bot_id.clone()));
         let mut view = self.bot_view(cx);

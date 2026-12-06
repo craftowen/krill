@@ -1519,7 +1519,11 @@ impl Panel {
         let p = crate::ui::palette(cx);
         let translucent = crate::settings::chrome_translucent(cx);
         let is_dark = crate::ui::is_dark_palette(p);
-        let top_bar_bg = crate::ui::smoked_glass_chrome(p.sidebar, translucent, is_dark);
+        let top_bar_bg = if translucent {
+            crate::ui::transparent()
+        } else {
+            p.sidebar
+        };
         let file_count = self.changes.files.len();
         let show_badge = self.repo_error.is_none();
         let changes_active = self.tab == PanelTab::Changes;
@@ -1546,7 +1550,7 @@ impl Panel {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(crate::ui::smoked_glass_header_sheen(is_dark)),
+                    .bg(crate::ui::smoked_glass_header_sheen(translucent, is_dark)),
             )
             .child(
                 div()
@@ -1555,7 +1559,7 @@ impl Panel {
                     .left_0()
                     .right_0()
                     .h(px(1.))
-                    .bg(crate::ui::smoked_glass_bevel(is_dark)),
+                    .bg(crate::ui::smoked_glass_bevel(translucent, is_dark)),
             )
             .child(
                 div()
@@ -2592,14 +2596,8 @@ impl Render for Panel {
         )
         .track_scroll(&self.scroll)
         .py_1()
-        .map(|l| {
-            // 가운데 diff 모드면 본문이 패널에 없으므로 파일 목록이 남는 높이를 채운다.
-            if self.split_center {
-                l.flex_1().min_h_0()
-            } else {
-                l.h(px(176.)).max_h(gpui::relative(0.35)).flex_shrink_0()
-            }
-        });
+        .flex_1()
+        .min_h_0();
 
         let bottom = if self.split_center {
             (!has_visible_files).then(|| {
@@ -2646,7 +2644,9 @@ impl Render for Panel {
                         .debug_selector(|| "diff-changes-glass-card".into())
                         .relative()
                         .when(self.split_center, |c| c.flex_1().min_h_0())
-                        .when(!self.split_center, Styled::flex_shrink_0)
+                        .when(!self.split_center, |c| {
+                            c.h(px(176.)).max_h(gpui::relative(0.35)).flex_shrink_0()
+                        })
                         .mx_1p5()
                         .my_1()
                         .rounded(crate::ui::RADIUS_MD)
@@ -2663,7 +2663,7 @@ impl Render for Panel {
                                 .left_0()
                                 .right_0()
                                 .h(px(1.))
-                                .bg(crate::ui::smoked_glass_bevel(is_dark)),
+                                .bg(crate::ui::smoked_glass_bevel(translucent, is_dark)),
                         )
                         .child(list),
                 )

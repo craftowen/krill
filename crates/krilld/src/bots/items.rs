@@ -98,6 +98,15 @@ impl BotItemsStore {
         lock(&self.conn).is_some()
     }
 
+    /// Checkpoints and truncates the WAL and closes the SQLite connection on planned shutdown.
+    pub fn shutdown(&self) {
+        let mut guard = lock(&self.conn);
+        if let Some(conn) = guard.take() {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").ok();
+            drop(conn);
+        }
+    }
+
     /// Lists items optionally filtered by `bot_id`, `status`, closed status, and snooze window.
     pub fn list_items(
         &self,
@@ -1402,6 +1411,7 @@ fn open_and_migrate(path: &PathBuf) -> io::Result<Connection> {
     let conn = Connection::open(path).map_err(sql_err)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;\n\
+         PRAGMA journal_size_limit = 524288;\n\
          PRAGMA busy_timeout = 5000;\n\
          PRAGMA cache_size = -1000;\n\
          PRAGMA foreign_keys = ON;\n\
@@ -3880,6 +3890,45 @@ mod tests {
             "skip_remaining wake summary must preserve previously submitted answers"
         );
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn shutdown_checkpoints_truncates_wal_and_closes_connection() {
+        let (dir, db_path) = temp_db("shutdown-wal-truncate");
+        let store = BotItemsStore::new(db_path.clone());
+        let bot = BotId::new("bot-wal").unwrap();
+        let actor = BotItemActor::Bot {
+            bot_id: bot.clone(),
+            session_id: None,
+        };
+        let created = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot,
+                    title: "Persist before shutdown".to_owned(),
+                    description: Some("x".repeat(8192)),
+                    done_means: None,
+                    status: Some(BotItemStatus::Working),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &actor,
+                1_000,
+            )
+            .unwrap();
+        assert!(store.is_open());
+
+        store.shutdown();
+        assert!(!store.is_open());
+        let wal_path = db_path.with_extension("sqlite-wal");
+        let wal_len = fs::metadata(&wal_path).map_or(0, |m| m.len());
+        assert_eq!(wal_len, 0, "shutdown must truncate WAL before closing");
+
+        let reopened = BotItemsStore::new(db_path);
+        let loaded = reopened.get_item(&created.uid).unwrap().unwrap();
+        assert_eq!(loaded.title, "Persist before shutdown");
+        reopened.shutdown();
         fs::remove_dir_all(&dir).ok();
     }
 }

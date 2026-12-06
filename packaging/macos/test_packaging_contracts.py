@@ -236,6 +236,44 @@ class InstallerLanguageTests(unittest.TestCase):
         self.assertFalse(HANGUL_RE.search(result.stdout + result.stderr),
                          f"bundle.sh --help leaked Hangul:\n{result.stdout}")
 
+    def test_install_sh_rejects_untrusted_manifest_url_and_requires_https(self):
+        script = (PACKAGING / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("--proto '=https' --proto-redir '=https'", script)
+        self.assertIn("MANIFEST_SHA256", script)
+        with tempfile.TemporaryDirectory(prefix="krill-manifest-guard-") as tmp:
+            fake = Path(tmp)
+            curl_log = fake / "curl.log"
+            executable(
+                fake / "curl",
+                "#!/bin/sh\n"
+                f'echo "$@" >> "{curl_log}"\n'
+                'out=""\n'
+                'while [ $# -gt 0 ]; do\n'
+                '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
+                '  shift\n'
+                'done\n'
+                'printf \'{"url":"http://attacker.example/Krill-0.4.22-macos-arm64-adhoc.zip","sha256":"%s"}\' '
+                '"0000000000000000000000000000000000000000000000000000000000000000" > "$out"\n',
+            )
+            executable(fake / "gh", "#!/bin/sh\nexit 1\n")
+            env = {
+                "PATH": f"{fake}:/usr/bin:/bin",
+                "HOME": str(fake),
+                "LANG": "C",
+            }
+            res = subprocess.run(
+                [
+                    "bash", str(PACKAGING / "install.sh"),
+                    "--release", "--no-open",
+                    "--repo", "craftowen/krill-test-offline",
+                    "--app-dir", str(fake / "apps"),
+                ],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            logged = curl_log.read_text(encoding="utf-8") if curl_log.exists() else ""
+            self.assertNotIn("attacker.example", logged, "install.sh must never fetch unvalidated manifest URL")
+
     def test_windows_installer_i18n_contract(self):
         raw = (PACKAGING / "windows" / "install.ps1").read_bytes()
         self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must stay BOM-free")

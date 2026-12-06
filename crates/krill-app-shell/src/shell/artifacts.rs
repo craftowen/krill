@@ -832,6 +832,7 @@ impl Shell {
         })
     }
 
+    #[cfg(all(test, unix))]
     pub(super) fn refresh_bots_badge(&mut self, cx: &mut Context<Self>) {
         self.refresh_all_bot_hosts(true, cx);
     }
