@@ -1572,7 +1572,7 @@ impl Shell {
             )
             .into_any_element();
         if in_card {
-            super::pane_frame::render_pane_card(id, focus_state, p, p.background, file_el)
+            super::pane_frame::render_pane_card(id, focus_state, is_split, p, p.background, file_el)
         } else {
             file_el
         }

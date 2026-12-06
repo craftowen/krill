@@ -11,8 +11,8 @@ use krill_proto::theme::{Rgb, Theme as TerminalTheme};
 use serde::{Deserialize, Serialize};
 
 use super::app_themes::{
-    AMETHYST, CELADON, DUSK, GLACIER, GRAPHITE, LIMESTONE, MOCHA, MOONLIGHT, PEAT, PINE, ROSE_PINE,
-    TOKYO_NIGHT, TRENCH,
+    AMETHYST, CELADON, DUSK, GLACIER, GRAPHITE, LIMESTONE, MIDNIGHT, MOCHA, MOONLIGHT, PEAT, PINE,
+    ROSE_PINE, TOKYO_NIGHT, TRENCH,
 };
 
 /// UI 크롬(사이드바·탭 바·패널·대화상자·상태 바) 기본 산세리프 글꼴.
@@ -755,10 +755,11 @@ pub enum DarkUiTheme {
     Abyss,
     Tidepool,
     Glow,
+    Midnight,
 }
 
 impl DarkUiTheme {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::TokyoNight,
         Self::Mocha,
         Self::RosePine,
@@ -772,6 +773,7 @@ impl DarkUiTheme {
         Self::Abyss,
         Self::Tidepool,
         Self::Glow,
+        Self::Midnight,
     ];
 
     #[must_use]
@@ -790,6 +792,7 @@ impl DarkUiTheme {
             Self::Abyss => &ABYSS,
             Self::Tidepool => &TIDEPOOL,
             Self::Glow => &GLOW,
+            Self::Midnight => &MIDNIGHT,
         }
     }
 
@@ -811,6 +814,7 @@ impl DarkUiTheme {
             Self::Abyss => text::UI_THEME_ABYSS.get(),
             Self::Tidepool => text::UI_THEME_TIDEPOOL.get(),
             Self::Glow => text::UI_THEME_GLOW.get(),
+            Self::Midnight => text::UI_THEME_MIDNIGHT.get(),
         }
     }
 
@@ -831,6 +835,7 @@ impl DarkUiTheme {
             Self::Abyss => super::terminal_themes::KRILL_ABYSS,
             Self::Tidepool => super::terminal_themes::KRILL_TIDEPOOL,
             Self::Glow => super::terminal_themes::KRILL_GLOW,
+            Self::Midnight => super::terminal_themes::GITHUB_DARK,
         }
     }
 }
@@ -1492,7 +1497,7 @@ mod tests {
                     .map(|t| (t.label(), t.palette(), t.terminal_theme_name())),
             )
             .collect();
-        assert_eq!(themes.len(), 19);
+        assert_eq!(themes.len(), 20);
         for (name, p, term_name) in themes {
             let paired = super::super::builtin_terminal_theme(term_name)
                 .unwrap_or_else(|| panic!("{name} paired terminal theme `{term_name}` missing"));

@@ -24,11 +24,17 @@ impl PaneFocusState {
         matches!(self, Self::Active)
     }
 
+    /// 분할된 칸 중 입력을 받는 칸만 `ring`으로 강조한다. 칸이 하나면 고를 칸이 없고 포커스는
+    /// 터미널 커서(채움·빈 칸)가 이미 보여 주므로 `border` 머리카락 선만 그린다.
     #[must_use]
-    pub(super) const fn border_color(self, palette: &krill_app_core::ui::Palette) -> Hsla {
+    pub(super) const fn border_color(
+        self,
+        palette: &krill_app_core::ui::Palette,
+        is_split: bool,
+    ) -> Hsla {
         match self {
-            Self::Active => palette.ring,
-            Self::Retained | Self::Inactive => palette.border,
+            Self::Active if is_split => palette.ring,
+            Self::Active | Self::Retained | Self::Inactive => palette.border,
         }
     }
 
@@ -92,6 +98,7 @@ pub(super) fn render_pane_veil(id: PaneId, color: Hsla) -> AnyElement {
 pub(super) fn render_pane_card(
     id: PaneId,
     focus: PaneFocusState,
+    is_split: bool,
     palette: &krill_app_core::ui::Palette,
     surface_bg: Hsla,
     content: AnyElement,
@@ -106,7 +113,7 @@ pub(super) fn render_pane_card(
         .min_h_0()
         .rounded(krill_app_core::ui::RADIUS_SM)
         .border_1()
-        .border_color(focus.border_color(palette))
+        .border_color(focus.border_color(palette, is_split))
         .bg(surface_bg)
         .overflow_hidden()
         .child(content)
@@ -270,5 +277,20 @@ impl Shell {
         } else {
             PaneFocusState::Retained
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PaneFocusState;
+    use gpui_component::ThemeMode;
+
+    #[test]
+    fn focus_ring_only_marks_the_active_pane_of_a_split() {
+        let p = krill_app_core::ui::palette_for(ThemeMode::Dark);
+        assert_eq!(PaneFocusState::Active.border_color(p, true), p.ring);
+        assert_eq!(PaneFocusState::Active.border_color(p, false), p.border);
+        assert_eq!(PaneFocusState::Retained.border_color(p, true), p.border);
+        assert_eq!(PaneFocusState::Inactive.border_color(p, true), p.border);
     }
 }
