@@ -233,3 +233,18 @@ fn release_published_frees_socket_and_lock_while_listener_accepts() {
     drop(accept_thread);
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn watch_exits_marks_reused_pid_exited() {
+    let (reg, _process, _peer) = fixture();
+    let reg = Arc::new(reg);
+    let pid = std::process::id();
+    assert_eq!(reg.running(), vec![(SessionId(1), pid)]);
+    // Overwrite recorded root start_us so the live PID looks like a reused unrelated process.
+    reg.set_root_start_us_for_test(SessionId(1), pid, 1);
+    watch_exits(&reg);
+    assert!(
+        reg.running().is_empty(),
+        "watch_exits must immediately mark sessions Exited when root start_us mismatches PID"
+    );
+}

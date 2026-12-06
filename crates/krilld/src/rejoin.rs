@@ -162,17 +162,17 @@ fn orphan(
 }
 
 /// 끝나지 않은 세션마다 `NOTE_EXIT`를 걸고, 끝나면 [`STATUS_UNKNOWN`]으로 알린다(holder가 없어 종료 코드는 없다).
-// ponytail: holder가 죽은 뒤 등록하기 전에 세션이 끝나고 pid가 재사용되면 엉뚱한 프로세스를 본다. 창은 holder 링크
-// EOF부터 등록까지(수 ms 추정). 줄이려면 등록 뒤 proc 시작 시각을 세션 시작 시각과 대조한다.
+// 등록 뒤 pid의 시작 시각을 세션 시작 시각과 대조해, 그새 끝나고 재사용된 pid는 끝난 세션으로 본다.
 fn watch_exits(reg: &Arc<Registry>) {
     let Ok(watch) = ExitWatch::new() else { return };
     let mut by_pid = HashMap::new();
     for (id, pid) in reg.running() {
         match watch.add(pid) {
-            Ok(()) => {
+            // pid가 재사용됐으면(시작 시각 불일치) 원래 세션은 이미 끝났다.
+            Ok(()) if !reg.root_pid_reused(id, pid) => {
                 by_pid.insert(pid, id);
             }
-            Err(_) => reg.on_exited(id, STATUS_UNKNOWN), // ESRCH: 이미 끝났다
+            Ok(()) | Err(_) => reg.on_exited(id, STATUS_UNKNOWN), // ESRCH: 이미 끝났다
         }
     }
     if by_pid.is_empty() {

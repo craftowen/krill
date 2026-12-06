@@ -820,6 +820,18 @@ impl Registry {
             .collect()
     }
 
+    /// `pid` was recorded as session `id`'s root but now has a different start time.
+    pub(crate) fn root_pid_reused(&self, id: SessionId, pid: u32) -> bool {
+        lock(&self.state).roots.pid_reused(id, pid)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_root_start_us_for_test(&self, id: SessionId, pid: u32, start_us: u64) {
+        lock(&self.state)
+            .roots
+            .insert_with_start_us(id, pid, start_us);
+    }
+
     /// Wait for in-flight reader creation to finish registration before a handoff snapshots it.
     pub(crate) fn session_start_barrier(&self) -> std::sync::MutexGuard<'_, ()> {
         lock(&self.hook_commit)

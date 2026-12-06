@@ -75,6 +75,18 @@ impl Roots {
         let &(id, start) = self.pids.get(&pid)?;
         (start_us(pid).ok()? == start).then_some(id)
     }
+
+    /// `pid`가 세션 `id`의 루트로 기록돼 있는데 시작 시각이 달라졌으면(재사용된 PID) `true`.
+    /// 기록이 없거나 시작 시각을 못 읽으면 `false`(살아 있는 세션을 끝난 것으로 보지 않는다).
+    pub(crate) fn pid_reused(&self, id: SessionId, pid: u32) -> bool {
+        matches!(self.pids.get(&pid), Some(&(sid, start))
+            if sid == id && sys::start_us(pid).is_ok_and(|now| now != start))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn insert_with_start_us(&mut self, id: SessionId, pid: u32, start_us: u64) {
+        self.pids.insert(pid, (id, start_us));
+    }
 }
 
 /// 프로세스 조회. 실제는 [`Sys`], 테스트는 가짜 트리.
