@@ -1863,6 +1863,8 @@ impl Shell {
         let weak = cx.weak_entity();
         let focus = self.focus.clone();
         let has_session = session.is_some();
+        let translucent = krill_app_core::settings::chrome_translucent(cx);
+        let is_dark = ui::is_dark_palette(p);
         div()
             .id("status-bar")
             .debug_selector(|| "status-bar".into())
@@ -1874,7 +1876,7 @@ impl Shell {
             .items_center()
             .justify_between()
             .overflow_hidden()
-            .bg(p.sidebar)
+            .bg(ui::smoked_glass_statusbar(p.sidebar, translucent, is_dark))
             .border_t_1()
             .border_color(p.border)
             .text_size(ui::TEXT_XS)

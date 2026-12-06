@@ -98,9 +98,11 @@ pub(super) fn render_pane_card(
 ) -> AnyElement {
     let pane_num = id.get();
     let label = focus.debug_label();
+    let is_dark = krill_app_core::ui::is_dark_palette(palette);
     div()
         .id(ElementId::Name(format!("pane-card-{pane_num}").into()))
         .debug_selector(move || format!("pane-card-{pane_num}-{label}"))
+        .relative()
         .size_full()
         .min_w_0()
         .min_h_0()
@@ -110,6 +112,17 @@ pub(super) fn render_pane_card(
         .bg(surface_bg)
         .overflow_hidden()
         .child(content)
+        .when(focus == PaneFocusState::Active, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(gpui::px(1.))
+                    .bg(krill_app_core::ui::smoked_glass_bevel(is_dark)),
+            )
+        })
         .into_any_element()
 }
 
