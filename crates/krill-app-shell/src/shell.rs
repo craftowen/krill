@@ -9284,7 +9284,7 @@ impl Shell {
             None => pane.into_any_element(),
         };
         if in_card {
-            pane_frame::render_pane_card(id, focus_state, p, term_bg, pane_el)
+            pane_frame::render_pane_card(id, focus_state, is_split, p, term_bg, pane_el)
         } else {
             pane_el
         }

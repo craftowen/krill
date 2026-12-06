@@ -1195,7 +1195,15 @@ impl Shell {
             .into_any_element();
 
         if in_card {
-            super::pane_frame::render_pane_card(id, focus_state, p, p.background, pane_body)
+            let is_split = self.layout.visible().len() > 1;
+            super::pane_frame::render_pane_card(
+                id,
+                focus_state,
+                is_split,
+                p,
+                p.background,
+                pane_body,
+            )
         } else {
             pane_body
         }

@@ -78,7 +78,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
   - 라이트 `muted_foreground` `#646b78`: background/card/popover 5.36 · sidebar 5.00 · muted 4.88 · worktree_sidebar 4.82 · accent 4.70 · sidebar_accent 4.53. (초안 `#666d7a`는 sidebar_accent 위 4.40이라 한 단계 어둡게 정했다.)
   - `foreground`: 다크 12.61(accent)~18.61(background), 라이트 16.72(sidebar_accent)~19.80(background).
   - `preserve`: 다크 `#7dd3fc` background 위 11.65, 라이트 `#0369a1` 흰 바탕 위 5.93.
-- **포커스 링 비텍스트 대비 테스트 (`focus_ring_meets_non_text_contrast_on_workspace_surfaces`)**: 19개 모든 앱 테마(`DarkUiTheme::ALL` + `LightUiTheme::ALL`)에서 알파 합성된 `ring`이 `background`·`sidebar`·`editor_surface`·`card`·짝 터미널 배경 위에서 WCAG 비텍스트 대비 3.0:1 이상이고, `sidebar` 위에서 합성된 `border`와도 2.25:1 이상인지 단언한다(`LIGHT` `#6b7487`, `PAPER` `#756f63`, `DARK` `#7c869c`, `ABYSS` `#7a7a7a`).
+- **포커스 링 비텍스트 대비 테스트 (`focus_ring_meets_non_text_contrast_on_workspace_surfaces`)**: 20개 모든 앱 테마(`DarkUiTheme::ALL` + `LightUiTheme::ALL`)에서 알파 합성된 `ring`이 `background`·`sidebar`·`editor_surface`·`card`·짝 터미널 배경 위에서 WCAG 비텍스트 대비 3.0:1 이상이고, `sidebar` 위에서 합성된 `border`와도 2.25:1 이상인지 단언한다(`LIGHT` `#6b7487`, `PAPER` `#756f63`, `DARK` `#7c869c`, `ABYSS` `#7a7a7a`).
 
 ### 3.2 특수 상태 상수 및 헬퍼 함수
 
@@ -114,14 +114,14 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 - 기존 심해는 `TERMINAL_DEEP` / `Krill Deep`으로 계속 선택할 수 있다(배경 `#10131b`, 전경 `#ffffff`, 코랄 커서 `#ff5238`). 저장된 테마 이름과 색은 유지한다.
 - `TERMINAL_GHOSTTY_DARK`: Orca `Ghostty Default Style Dark`(배경 `#282c34`, 전경·커서 `#ffffff`). 내장 카탈로그에 선택지로 남긴다.
 - 라이트 모드 기본: `TERMINAL_LIGHT` = **`Krill Paper`** (`DEFAULT_TERMINAL_THEME_LIGHT`, 배경 `#fbf9f4`, 전경 `#24211d`, 커서 `#e5482f`). Orca `Builtin Tango Light`(`TERMINAL_TANGO_LIGHT`, 배경 `#ffffff`, 전경 `#000000`)는 `기본`(`LIGHT`) 앱 테마의 짝으로 내장 카탈로그에 유지한다.
-- 내장 카탈로그(`ui::BUILTIN_TERMINAL_THEMES`, [`ui/terminal_themes.rs`](../crates/krill-app/src/ui/terminal_themes.rs): Krill 15종 + Orca 내장 30종)와 사용자가 가져온 Ghostty·Warp 테마(`CustomTerminalTheme`)는 `ui::terminal_theme(cx)` / `ui::terminal_theme_for_mode(mode, settings)`로만 해석한다. 라이트 모드는 `terminal_use_separate_light_theme`(기본 켜짐)가 꺼져 있으면 다크 테마를 그대로 쓴다.
+- 내장 카탈로그(`ui::BUILTIN_TERMINAL_THEMES`, [`ui/terminal_themes.rs`](../crates/krill-app/src/ui/terminal_themes.rs): Krill 15종 + Orca 내장 30종 + `GitHub Dark`)와 사용자가 가져온 Ghostty·Warp 테마(`CustomTerminalTheme`)는 `ui::terminal_theme(cx)` / `ui::terminal_theme_for_mode(mode, settings)`로만 해석한다. 라이트 모드는 `terminal_use_separate_light_theme`(기본 켜짐)가 꺼져 있으면 다크 테마를 그대로 쓴다.
 - 설정 화면의 테마 스와치·미리보기처럼 터미널 `Rgb` 색을 UI 요소에 입힐 때는 생 색상 대신 `ui::terminal_rgb_hsla(rgb)`를 쓴다.
 - 터미널 칸 여백은 셀 배경과 일치하도록 `ui::terminal_surface(theme)` 또는 투명도 설정(`50..=100%`)이 반영된 `ui::terminal_surface_alpha(theme, opacity_pct)`를 쓴다. 메인 창의 워크스페이스 카드 무대 배경은 동일한 불투명도 규칙을 `palette.sidebar`에 적용하는 `ui::workspace_surface_alpha(palette, opacity_pct)`를 쓴다.
 
 ### 3.5 앱 테마 (`DarkUiTheme` / `LightUiTheme`)
 
 - 앱 색 조합은 다크·라이트 모드마다 하나씩 고른다(설정 > 일반 > 모양 · 인터페이스의 `다크 테마`·`라이트 테마`, 설정 키 `ui_theme_dark`·`ui_theme_light`). 모드 선택(다크·라이트·시스템, 기본 다크)은 그대로 `theme`이 맡는다.
-- 다크 기본은 **흑연**(`GRAPHITE`), 라이트 기본은 **종이**(`PAPER`)다. 설정 파일에 `ui_theme_dark`가 이미 저장된 사용자는 저장된 값을 그대로 쓴다. 다크 목록: 야광(`TOKYO_NIGHT`) · 모카(`MOCHA`) · 들장미(`ROSE_PINE`) · 해구(`TRENCH`) · 흑연(`GRAPHITE`) · 해송(`PINE`) · 자수정(`AMETHYST`) · 이탄(`PEAT`) · 황혼(`DUSK`) · 심해(`DARK`, 기존 색 유지) · 심연(`ABYSS`) · 조수(`TIDEPOOL`) · 발광(`GLOW`). 라이트 목록: 종이(`PAPER`) · 기본(`LIGHT`, 기존 색 유지) · 월광 · 석회 · 청자 · 빙하.
+- 다크 기본은 **흑연**(`GRAPHITE`), 라이트 기본은 **종이**(`PAPER`)다. 설정 파일에 `ui_theme_dark`가 이미 저장된 사용자는 저장된 값을 그대로 쓴다. 다크 목록: 야광(`TOKYO_NIGHT`) · 모카(`MOCHA`) · 들장미(`ROSE_PINE`) · 해구(`TRENCH`) · 흑연(`GRAPHITE`) · 해송(`PINE`) · 자수정(`AMETHYST`) · 이탄(`PEAT`) · 황혼(`DUSK`) · 심해(`DARK`, 기존 색 유지) · 심연(`ABYSS`) · 조수(`TIDEPOOL`) · 발광(`GLOW`) · 자정(`MIDNIGHT`). 라이트 목록: 종이(`PAPER`) · 기본(`LIGHT`, 기존 색 유지) · 월광 · 석회 · 청자 · 빙하.
 - 선택지가 4개를 넘는 테마 목록은 `DropdownMenu` / `PopupMenuItem`으로 표시하며 현재 항목에 체크하고 트리거에는 드롭다운 화살표를 둔다. 모드(다크·라이트·시스템)는 기존 세그먼트 컨트롤을 유지한다.
 - 새 팔레트는 [`ui/app_themes.rs`](../crates/krill-app/src/ui/app_themes.rs)에 둔다. 공통 `Palette`의 의미·치수는 그대로다.
 
@@ -140,6 +140,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 | 청자 | `CELADON` | `#f0f6f1` | `#e4eee7` | `Krill Celadon` |
 | 빙하 | `GLACIER` | `#f0f5f9` | `#e3edf4` | `Krill Glacier` |
 | 황혼 | `DUSK` | `#211d27` | `#292330` | `Krill Dusk` |
+| 자정 | `MIDNIGHT` | `#0d1117` | `#0d1117` | `GitHub Dark` |
 
 - 테마는 `Palette` 값만 바꾼다. 반경·간격·글자 크기 상수는 모든 테마가 같다. 새 테마도 `Palette` 상수 하나와 짝 터미널 테마 하나로 추가하고, `text_tokens_meet_wcag_aa_on_every_surface` 목록에 넣어 대비를 고정한다.
 - `ui::palette(cx)`는 `ui::apply`가 고른 팔레트를 전역으로 들고 있다가 돌려준다(렌더마다 설정을 복제하지 않는다). `ui::palette_for(mode)`는 모드 기본 팔레트(`TOKYO_NIGHT`·`PAPER`)만 돌려주므로 화면 코드는 `ui::palette(cx)`를 쓴다.
@@ -195,7 +196,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
   - `SIDEBAR_DEFAULT_WIDTH = 240pt`, `SIDEBAR_HEADER_HEIGHT = 32px`, `SIDEBAR_EMPTY_PY = 24px`
   - `SIDEBAR_ROW_HEIGHT = 32px` (사이드바 세션 행), `PANEL_ROW_HEIGHT = 26px` (우측 패널 파일·검색 행), `PANEL_TAB_HEIGHT = 24px` (우측 패널 탭), `PANE_HEADER_HEIGHT = 26px` (분할 창 헤더)
   - `PANEL_DEFAULT_WIDTH = 280pt`, `STATUS_BAR_HEIGHT = 20px`, `DIVIDER_HIT_PX = 5pt` (사이드바·우측 패널 열 구분선의 시각적 선은 1pt)
-  - **워크스페이스 카드 무대와 포커스 링**: 메인 창에 열린 탭이 있을 때 중앙 `"terminal-surface"`는 `ui::workspace_surface_alpha(p, opacity_pct)`(`p.sidebar` 기반)를 깔고 사방에 `PANE_GAP = 6px` 바깥 여백을 둔다. 보이는 각 세션·파일 칸은 `RADIUS_SM`(`6px`) 모서리와 1px 테두리를 가진 카드로 감싸며, 현재 활성 창에서 방해 오버레이 없이 실제 키보드 입력을 받는 칸만 `p.ring` 1px 테두리를 그리고 나머지 칸(크롬/모달/비활성 창에 의해 보류된 선택 칸 및 비선택 분할 형제 칸)은 `p.border` 1px 테두리를 그린다. 카드 안쪽 모서리에 닿는 불투명 자식 표면은 `PANE_CARD_INNER_RADIUS = 5px`로 맞춘다. 탭이 없는 빈 작업 공간과 `FLOATING_SIZE` 팝아웃 창은 여백과 카드 테두리 없이 꽉 채워 그린다.
+  - **워크스페이스 카드 무대와 포커스 링**: 메인 창에 열린 탭이 있을 때 중앙 `"terminal-surface"`는 `ui::workspace_surface_alpha(p, opacity_pct)`(`p.sidebar` 기반)를 깔고 사방에 `PANE_GAP = 6px` 바깥 여백을 둔다. 보이는 각 세션·파일 칸은 `RADIUS_SM`(`6px`) 모서리와 1px 테두리를 가진 카드로 감싸며, 칸이 둘 이상으로 분할돼 있을 때 현재 활성 창에서 방해 오버레이 없이 실제 키보드 입력을 받는 칸만 `p.ring` 1px 테두리를 그리고(칸이 하나면 포커스는 터미널 커서의 채움·빈 칸이 보여 주므로 `p.border`만 그린다) 나머지 칸(크롬/모달/비활성 창에 의해 보류된 선택 칸 및 비선택 분할 형제 칸)은 `p.border` 1px 테두리를 그린다. 카드 안쪽 모서리에 닿는 불투명 자식 표면은 `PANE_CARD_INNER_RADIUS = 5px`로 맞춘다. 탭이 없는 빈 작업 공간과 `FLOATING_SIZE` 팝아웃 창은 여백과 카드 테두리 없이 꽉 채워 그린다.
   - **분할 칸 사이 리사이즈 거터**: 분할된 카드 사이 간격은 `PANE_GAP = 6px`이며 평소에는 투명하게 비워 무대 배경이 그대로 드러나게 한다. 마우스를 올리면 중앙에 `SPLIT_GUTTER_PILL_THICKNESS = 2px` x `SPLIT_GUTTER_PILL_LENGTH = 24px` 둥근 알약 핸들(`p.split_divider`)을 보이고, 드래그 중에는 `p.split_divider_strong`으로 강조하며, 더블클릭하면 분할 비율을 `0.5`로 되돌린다.
   - 하단 바 버튼은 `STATUS_BAR_BUTTON_HEIGHT = 18px`로 맞춰 터미널 영역을 넓힌다.
   - 상태바 오른쪽 카운터는 0이 아니거나 이상할 때만 보인다: 확인 필요 종·포트·SSH는 1 이상, 데몬 점은 연결 정상(`Link::Up`)이 아닐 때만, 오케스트레이션은 실행·작업이 없으면 숫자 없이 아이콘만 둔다. 세션 수는 늘 보인다.

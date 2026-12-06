@@ -2286,6 +2286,7 @@ catalog! {
         UI_THEME_ABYSS => ("심연", "Abyss"),
         UI_THEME_TIDEPOOL => ("조수", "Tidepool"),
         UI_THEME_GLOW => ("발광", "Glow"),
+        UI_THEME_MIDNIGHT => ("자정", "Midnight"),
         UI_THEME_CLASSIC => ("기본", "Classic"),
         UI_THEME_PAPER => ("종이", "Paper"),
         ZOOM => ("UI 줌", "UI zoom"),

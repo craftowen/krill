@@ -1,4 +1,4 @@
-//! 내장 터미널 테마 카탈로그(Krill 15종 + Orca 호환 30종)·커스텀 테마·Ghostty/Warp 테마 가져오기(OWE-956).
+//! 내장 터미널 테마 카탈로그(Krill 15종 + Orca 호환 30종 + GitHub Dark)·커스텀 테마·Ghostty/Warp 테마 가져오기(OWE-956).
 //!
 //! 출처: `.ref/orca/src/shared/terminal-themes/` (`defaults.ts`, `popular-dark-core.ts`,
 //! `popular-dark-extended.ts`, `popular-light.ts`, `classic.ts`),
@@ -39,6 +39,8 @@ pub const KRILL_LIMESTONE: &str = "Krill Limestone";
 pub const KRILL_CELADON: &str = "Krill Celadon";
 pub const KRILL_GLACIER: &str = "Krill Glacier";
 pub const KRILL_DUSK: &str = "Krill Dusk";
+/// 앱 테마 `자정`의 짝. GitHub Primer 다크 터미널 색(MIT)이다.
+pub const GITHUB_DARK: &str = "GitHub Dark";
 /// 사용자 가져오기 테마 선택값 접두사(`custom:<id>`).
 pub const CUSTOM_TERMINAL_THEME_PREFIX: &str = "custom:";
 /// 사용자 가져오기 테마 최대 보관 개수(Orca `MAX_TERMINAL_CUSTOM_THEMES`).
@@ -1153,6 +1155,31 @@ pub const BUILTIN_TERMINAL_THEMES: &[BuiltinTerminalTheme] = &[
             0x00ee_e7f1,
         ],
     ),
+    builtin(
+        GITHUB_DARK,
+        true,
+        0x000d_1117,
+        0x00e6_edf3,
+        0x002f_81f7,
+        [
+            0x0048_4f58,
+            0x00ff_7b72,
+            0x003f_b950,
+            0x00d2_9922,
+            0x0058_a6ff,
+            0x00bc_8cff,
+            0x0039_c5cf,
+            0x00b1_bac4,
+            0x006e_7681,
+            0x00ff_a198,
+            0x0056_d364,
+            0x00e3_b341,
+            0x0079_c0ff,
+            0x00d2_a8ff,
+            0x0056_d4dd,
+            0x00ff_ffff,
+        ],
+    ),
 ];
 
 /// `#rrggbb`·`rrggbb`·`#rgb`·`rgb` 문자열을 [`Rgb`]로 파싱한다.
@@ -2209,7 +2236,7 @@ mod tests {
     #[test]
     fn builtin_catalog_has_krill_trench_and_all_existing_themes_with_unique_names() {
         // Krill 15종(기존 5종 + 신규 10종) + Orca 30종.
-        assert_eq!(BUILTIN_TERMINAL_THEMES.len(), 45);
+        assert_eq!(BUILTIN_TERMINAL_THEMES.len(), 46);
         assert_eq!(BUILTIN_TERMINAL_THEMES[0].name, KRILL_TRENCH);
         assert_eq!(
             builtin_terminal_theme(DEFAULT_TERMINAL_THEME_DARK).map(|b| b.theme),
