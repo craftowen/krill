@@ -3247,6 +3247,13 @@ impl BotRuntime {
         bot_id: &BotId,
         session_id: SessionId,
     ) -> io::Result<()> {
+        // Query the registry before taking runtime mutexes (MB-01).
+        if !registry.is_session_live(session_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "session is no longer live",
+            ));
+        }
         let binding = {
             let mut sessions = lock(&self.inner.sessions);
             match sessions.get(&session_id) {
@@ -3261,12 +3268,6 @@ impl BotRuntime {
                         ),
                     ));
                 }
-            }
-            if !registry.is_session_live(session_id) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "session is no longer live",
-                ));
             }
             lock(&self.inner.taken_over_sessions).insert(session_id);
             sessions.remove(&session_id)

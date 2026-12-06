@@ -297,13 +297,7 @@ impl TelegramSender {
         if !resp.is_success() || resp.body.is_empty() {
             return None;
         }
-        let inbox = bot_home.join("inbox");
-        fs::create_dir_all(&inbox).ok()?;
-        let safe_name = sanitize_attachment_filename(suggested_name, file_path);
-        let seq = INBOX_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dest = inbox.join(format!("{}-{seq}-{safe_name}", now_ms()));
-        krill_proto::os::write_atomic_0600(&dest, &resp.body).ok()?;
-        Some(dest.to_string_lossy().into_owned())
+        save_attachment_to_inbox(bot_home, suggested_name, file_path, &resp.body)
     }
 
     /// Acknowledges an inline-keyboard `callback_query` click.
@@ -321,6 +315,24 @@ impl TelegramSender {
         self.call_json("answerCallbackQuery", &payload, API_REQUEST_TIMEOUT)?;
         Ok(())
     }
+}
+
+fn save_attachment_to_inbox(
+    bot_home: &Path,
+    suggested_name: &str,
+    file_path: &str,
+    body: &[u8],
+) -> Option<String> {
+    crate::bots::secrets::ensure_no_symlink_path(bot_home).ok()?;
+    let inbox = bot_home.join("inbox");
+    crate::bots::secrets::ensure_no_symlink_path(&inbox).ok()?;
+    fs::create_dir_all(&inbox).ok()?;
+    crate::bots::secrets::ensure_no_symlink_path(&inbox).ok()?;
+    let safe_name = sanitize_attachment_filename(suggested_name, file_path);
+    let seq = INBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dest = inbox.join(format!("{}-{seq}-{safe_name}", now_ms()));
+    krill_proto::os::write_atomic_0600(&dest, body).ok()?;
+    Some(dest.to_string_lossy().into_owned())
 }
 
 impl PlatformSender for TelegramSender {
@@ -1805,5 +1817,27 @@ mod tests {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("hwpx"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn telegram_attachment_save_rejects_symlinked_inbox_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("krill-tg-symlink-inbox-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let outside = dir.join("outside");
+        let bot_home = dir.join("bot-home");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&bot_home).unwrap();
+        std::os::unix::fs::symlink(&outside, bot_home.join("inbox")).unwrap();
+
+        assert_eq!(
+            super::save_attachment_to_inbox(&bot_home, "secret.txt", "secret.txt", b"payload"),
+            None,
+            "symlinked inbox must be rejected without writing to target"
+        );
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

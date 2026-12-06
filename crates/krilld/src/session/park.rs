@@ -107,13 +107,19 @@ fn run(timer: &Deadlines) {
         }
         let deadline = pending.swap_remove(index);
         drop(pending);
-        if let Some(weak) = deadline.session {
-            if let Some(session) = weak.upgrade() {
-                // park() rechecks viewers and epoch under the live lock.
-                session.park(deadline.epoch);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(weak) = deadline.session {
+                if let Some(session) = weak.upgrade() {
+                    // park() rechecks viewers and epoch under the live lock.
+                    session.park(deadline.epoch);
+                }
+            } else {
+                crate::alloc::purge();
             }
-        } else {
-            crate::alloc::purge();
+        }))
+        .is_err()
+        {
+            tracing::warn!("park worker panicked; continuing");
         }
     }
 }
