@@ -14,40 +14,10 @@ use gpui::{AnyElement, Image, ImageFormat, ObjectFit, Pixels, StyledImage as _, 
 use crate::i18n::catalog::bots as text;
 use crate::ui;
 
-/// Every bundled mascot, in Orca's order.
-pub const MASCOT_IDS: [&str; 20] = [
-    "A1", "B1", "D1", "E1", "F1", "G1", "H1", "H2", "I1", "J1", "K2", "L2", "M1", "N1", "O1", "P3",
-    "Q1", "R3", "S2", "T1",
-];
-
-/// The New bot picker leaves out `S2`, which Orca keeps for a template.
-pub const PICKER_MASCOTS: [&str; 19] = [
-    "A1", "B1", "D1", "E1", "F1", "G1", "H1", "H2", "I1", "J1", "K2", "L2", "M1", "N1", "O1", "P3",
-    "Q1", "R3", "T1",
-];
-
-const MASCOT_SVGS: [&[u8]; 20] = [
-    include_bytes!("mascots/A1.svg"),
-    include_bytes!("mascots/B1.svg"),
-    include_bytes!("mascots/D1.svg"),
-    include_bytes!("mascots/E1.svg"),
-    include_bytes!("mascots/F1.svg"),
-    include_bytes!("mascots/G1.svg"),
-    include_bytes!("mascots/H1.svg"),
-    include_bytes!("mascots/H2.svg"),
-    include_bytes!("mascots/I1.svg"),
-    include_bytes!("mascots/J1.svg"),
-    include_bytes!("mascots/K2.svg"),
-    include_bytes!("mascots/L2.svg"),
-    include_bytes!("mascots/M1.svg"),
-    include_bytes!("mascots/N1.svg"),
-    include_bytes!("mascots/O1.svg"),
-    include_bytes!("mascots/P3.svg"),
-    include_bytes!("mascots/Q1.svg"),
-    include_bytes!("mascots/R3.svg"),
-    include_bytes!("mascots/S2.svg"),
-    include_bytes!("mascots/T1.svg"),
-];
+pub use krill_proto::bots::mascots::{
+    MASCOT_IDS, PICKER_MASCOTS, UPLOAD_AVATAR, format_avatar_color as format_color,
+    is_dark_avatar_color as is_dark, mascot_id, mascot_svg, parse_avatar_color as parse_color,
+};
 
 /// Orca's default background (Sky). Saved as "no colour".
 pub const DEFAULT_BACKGROUND: u32 = ui::BOT_AVATAR_BACKGROUNDS[0].0;
@@ -71,9 +41,6 @@ pub(super) fn background_label(rgb: u32) -> Option<&'static str> {
         _ => return None,
     })
 }
-
-/// What the stored file name of an uploaded picture looks like (`avatar.png` in the bot folder).
-pub const UPLOAD_AVATAR: &str = "avatar.png";
 
 /// Orca's picture rules: up to 10 MB, at least 128 px on the short side, stored as a
 /// 512 px square PNG.
@@ -401,69 +368,6 @@ pub fn picture_tint(png_bytes: &[u8]) -> Option<u32> {
     Some((chan(hue + 1.0 / 3.0) << 16) | (chan(hue) << 8) | chan(hue - 1.0 / 3.0))
 }
 
-/// Canonical mascot ID for a stored avatar value (`B1` or Orca's `mascot:B1`).
-#[must_use]
-pub fn mascot_id(raw: &str) -> Option<&'static str> {
-    let raw = raw.trim();
-    let id = raw.strip_prefix("mascot:").unwrap_or(raw);
-    MASCOT_IDS
-        .iter()
-        .copied()
-        .find(|m| m.eq_ignore_ascii_case(id))
-}
-
-/// `#rrggbb` → `0xRRGGBB`.
-#[must_use]
-pub fn parse_color(raw: &str) -> Option<u32> {
-    let hex = raw.trim().strip_prefix('#')?;
-    (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
-}
-
-/// `0xRRGGBB` → lowercase `#rrggbb`, the form Orca stores.
-#[must_use]
-pub fn format_color(rgb: u32) -> String {
-    format!("#{rgb:06x}")
-}
-
-/// WCAG relative luminance below 0.18 turns on the mascot's outline so it reads on dark ink.
-#[must_use]
-pub fn is_dark(rgb: u32) -> bool {
-    fn channel(c: u32) -> f32 {
-        #[expect(clippy::cast_precision_loss, reason = "8-bit channel")]
-        let v = (c & 0xff) as f32 / 255.0;
-        if v <= 0.039_28 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    let l = 0.0722f32.mul_add(
-        channel(rgb),
-        0.2126f32.mul_add(channel(rgb >> 16), 0.7152 * channel(rgb >> 8)),
-    );
-    l < 0.18
-}
-
-/// The mascot SVG with its background and outline filled in, ready for resvg.
-#[must_use]
-pub fn mascot_svg(id: &str, background: u32) -> Option<String> {
-    let index = MASCOT_IDS.iter().position(|m| *m == id)?;
-    let src = std::str::from_utf8(MASCOT_SVGS[index]).ok()?;
-    let rim = if is_dark(background) { "1" } else { "0" };
-    Some(
-        src.replace("var(--avatar-bg,#b3dbf4)", &format_color(background))
-            .replace("var(--avatar-rim,0)", rim)
-            // resvg rasterises at the intrinsic size; 256px keeps the 112px picker sharp on Retina.
-            .replacen(
-                r#"viewBox="0 0 128 128">"#,
-                r#"width="256" height="256" viewBox="0 0 128 128">"#,
-                1,
-            ),
-    )
-}
-
 /// Full-colour mascot image, cached per mascot and background.
 #[must_use]
 pub fn mascot_image(id: &'static str, background: u32) -> Option<Arc<Image>> {
@@ -705,12 +609,52 @@ fn render_inner(
         }
         Avatar::Emoji(_) | Avatar::Initial(_) => None,
     };
+    let fallback_tile = {
+        let glyph = match avatar {
+            Avatar::Emoji(g) | Avatar::Initial(g) => g.clone(),
+            Avatar::Mascot { .. } | Avatar::Upload => initial(fallback_name),
+        };
+        let text = if size >= gpui::px(56.) {
+            ui::TEXT_2XL
+        } else if size >= gpui::px(32.) {
+            ui::TEXT_LG
+        } else {
+            ui::TEXT_XS
+        };
+        let bg = p.muted;
+        let border = p.border;
+        let fg = if grayscale {
+            p.muted_foreground
+        } else {
+            p.foreground
+        };
+        move || {
+            div()
+                .flex_none()
+                .size(size)
+                .rounded(radius)
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .when(grayscale, |d| d.opacity(alpha))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(text)
+                // Orca BotAvatarTile: `font-semibold text-foreground` on the muted tile.
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(glyph.clone())
+                .into_any_element()
+        }
+    };
     if let Some(image) = image {
         let el = gpui::img(image)
             .flex_none()
             .size(size)
             .rounded(radius)
-            .object_fit(ObjectFit::Cover);
+            .object_fit(ObjectFit::Cover)
+            .with_fallback(fallback_tile);
         return if grayscale {
             div()
                 .flex_none()
@@ -721,38 +665,7 @@ fn render_inner(
             el.into_any_element()
         };
     }
-    let glyph = match avatar {
-        Avatar::Emoji(g) | Avatar::Initial(g) => g.clone(),
-        Avatar::Mascot { .. } | Avatar::Upload => initial(fallback_name),
-    };
-    let text = if size >= gpui::px(56.) {
-        ui::TEXT_2XL
-    } else if size >= gpui::px(32.) {
-        ui::TEXT_LG
-    } else {
-        ui::TEXT_XS
-    };
-    div()
-        .flex_none()
-        .size(size)
-        .rounded(radius)
-        .bg(p.muted)
-        .border_1()
-        .border_color(p.border)
-        .when(grayscale, |d| d.opacity(alpha))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(text)
-        // Orca BotAvatarTile: `font-semibold text-foreground` on the muted tile.
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(if grayscale {
-            p.muted_foreground
-        } else {
-            p.foreground
-        })
-        .child(glyph)
-        .into_any_element()
+    fallback_tile()
 }
 
 /// The name's first letter, upper-cased (Orca's no-picture avatar).
@@ -825,20 +738,42 @@ mod tests {
     }
 
     #[test]
-    fn bundled_mascots_match_their_recorded_hashes() {
-        let manifest: serde_json::Value =
-            serde_json::from_str(include_str!("mascots/sources.json")).unwrap();
-        let files = manifest["files"].as_array().unwrap();
-        assert_eq!(files.len(), MASCOT_IDS.len());
-        for (entry, (id, bytes)) in files.iter().zip(MASCOT_IDS.iter().zip(MASCOT_SVGS)) {
-            assert_eq!(entry["file"], format!("{id}.svg"));
-            let hex = crate::updater::ed25519::sha256_hex(bytes);
-            assert_eq!(
-                entry["sha256"], hex,
-                "{id}.svg changed without updating sources.json"
-            );
+    fn all_bundled_mascots_rasterize_to_visible_frames_in_gpui() {
+        assert_eq!(
+            DEFAULT_BACKGROUND,
+            krill_proto::bots::mascots::DEFAULT_AVATAR_BACKGROUND
+        );
+        let renderer = gpui::SvgRenderer::new(Arc::new(()));
+        for id in MASCOT_IDS {
+            for bg in [DEFAULT_BACKGROUND, 0x1f_2126] {
+                let color_img = mascot_image(id, bg).expect("mascot_image");
+                let rendered = color_img
+                    .to_image_data(renderer.clone())
+                    .unwrap_or_else(|e| panic!("mascot {id} bg #{bg:06x} failed to render: {e}"));
+                assert!(rendered.frame_count() >= 1, "{id} produced zero frames");
+                let sz = rendered.size(0);
+                assert_eq!(
+                    (i32::from(sz.width), i32::from(sz.height)),
+                    (512, 512),
+                    "{id} bg #{bg:06x} unexpected raster size"
+                );
+                assert!(
+                    rendered
+                        .as_bytes(0)
+                        .expect("frame bytes")
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|px| px[3] > 0),
+                    "{id} bg #{bg:06x} rendered fully transparent"
+                );
+            }
+            let gray = mascot_image_grayscale(id, DEFAULT_BACKGROUND).expect("grayscale mascot");
+            let rendered_gray = gray
+                .to_image_data(renderer.clone())
+                .unwrap_or_else(|e| panic!("grayscale mascot {id} failed to render: {e}"));
+            assert_eq!(rendered_gray.frame_count(), 1);
         }
-        assert!(PICKER_MASCOTS.iter().all(|m| *m != "S2"));
     }
 
     #[test]

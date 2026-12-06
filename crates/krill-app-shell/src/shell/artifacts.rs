@@ -393,6 +393,14 @@ impl Shell {
                         ev.bots.clone(),
                         cx,
                     );
+                    let known = this.known_bot_avatars_for_host(&ev.host);
+                    let needs_avatar_sync = ev.bots.iter().any(|b| {
+                        b.avatar == krill_bots_ui::bots::avatar::Avatar::Upload
+                            && known.get(&b.id) != Some(&b.updated_at_ms)
+                    });
+                    if needs_avatar_sync {
+                        this.refresh_bots_for_host(&ev.host, true, cx);
+                    }
                 } else {
                     let host = view.read(cx).host().clone();
                     this.refresh_bots_for_host(&host, true, cx);
@@ -1041,9 +1049,7 @@ impl Shell {
                             this.sidebar.update(cx, |sb, cx| {
                                 sb.set_bot_sessions(host_owned.clone(), sessions, cx);
                             });
-                            if !avatars.is_empty() {
-                                this.store_bot_avatars_for_host(&host_owned, avatars);
-                            }
+                            this.store_bot_avatars_for_host(&host_owned, avatars);
                         }
                         Err(krill_bots_ui::bots::SidebarFetchError::Unsupported(version)) => {
                             state.probed = true;

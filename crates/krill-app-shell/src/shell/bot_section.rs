@@ -1426,16 +1426,22 @@ impl Shell {
             let img = krill_bots_ui::bots::rpc::decode_png_avatar(&png).ok();
             self.bot_ui.avatars.insert((host.clone(), id), (at, img));
         }
-        let live: HashSet<&BotId> = self
+        let live_uploads: HashSet<&BotId> = self
             .bot_ui
             .hosts
             .get(host)
             .into_iter()
-            .flat_map(|h| h.snapshot.bots.iter().map(|b| &b.id))
+            .flat_map(|h| {
+                h.snapshot
+                    .bots
+                    .iter()
+                    .filter(|b| b.avatar == avatar::Avatar::Upload)
+                    .map(|b| &b.id)
+            })
             .collect();
         self.bot_ui
             .avatars
-            .retain(|(h, id), _| h != host || live.contains(id));
+            .retain(|(h, id), _| h != host || live_uploads.contains(id));
     }
 
     pub(super) fn known_bot_avatars_for_host(&self, host: &HostId) -> HashMap<BotId, u64> {

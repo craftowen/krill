@@ -5446,3 +5446,53 @@ fn bui_7_deleted_chats_retained_while_other_bot_renders(cx: &mut TestAppContext)
         );
     });
 }
+
+#[gpui::test]
+fn store_bot_avatars_for_host_caches_uploads_and_prunes_switched_to_mascot(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::hosts::HostId;
+    use krill_bots_ui::bots::avatar::Avatar;
+
+    let (view, cx) = open(cx, state_path("bot-avatar-cache-prune"));
+    let mut upload_bot = bot("alpha", "Alpha", "", vec![]);
+    upload_bot.avatar = Avatar::Upload;
+    upload_bot.updated_at_ms = 5_000;
+    let bot_id = upload_bot.id.clone();
+
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 180, 255, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+
+    view.update(cx, |s, cx| {
+        s.apply_sidebar_state(0, vec![upload_bot.clone()], Vec::new(), cx);
+        s.store_bot_avatars_for_host(&HostId::Local, vec![(bot_id.clone(), 5_000, png.clone())]);
+    });
+    view.read_with(cx, |s, _| {
+        let entry = s
+            .bot_ui
+            .avatars
+            .get(&(HostId::Local, bot_id.clone()))
+            .expect("uploaded PNG should be cached");
+        assert_eq!(entry.0, 5_000);
+        assert!(entry.1.is_some());
+    });
+
+    // Switching the bot back to a mascot and syncing an empty avatar delta must prune the stale upload entry.
+    let mut mascot_bot = upload_bot;
+    mascot_bot.avatar = Avatar::from_fields(Some("B1"), None, None, "Alpha");
+    mascot_bot.updated_at_ms = 6_000;
+    view.update(cx, |s, cx| {
+        s.apply_sidebar_state(0, vec![mascot_bot], Vec::new(), cx);
+        s.store_bot_avatars_for_host(&HostId::Local, Vec::new());
+    });
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.bot_ui
+                .avatars
+                .contains_key(&(HostId::Local, bot_id.clone())),
+            "switching a bot from Upload to Mascot must prune its stale PNG cache entry"
+        );
+    });
+}

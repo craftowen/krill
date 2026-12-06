@@ -5273,5 +5273,89 @@ async function mobBotAuditSweepRegressions(){
  }
  console.log('PASS MOB-BOT-6, MOB-BOT-7, MOB-BOT-9, MOB-BOT-10 bots.js regressions');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function botMascotAvatarRegressions(){
+ const mascotSvgB64=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" fill="#b3dbf4"/></svg>').toString('base64');
+ const mascotSvgDarkB64=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" fill="#1f2126"/></svg>').toString('base64');
+ let curBots=[
+  {id:'b-mascot',slug:'shop',name:'쇼핑봇',agent_id:'claude',avatar:'B1',avatar_color:null,emoji:null,updated_at_ms:1000,schedules:[]},
+  {id:'b-emoji',slug:'crab',name:'크랩봇',agent_id:'claude',avatar:'🦀',avatar_color:null,emoji:null,updated_at_ms:1000,schedules:[]},
+ ];
+ let fetchCount=0;
+ let serveDark=false;
+ const host={
+  id:'h-av',name:'Mac Mini',active:true,cacheScope:'scope-av-1',
+  connection:{phase:'ready'},cached:false,
+  snapshot:{capabilities:{bots:true,bots_bundle:true},bots:{count:2,needs_you:0,pending_access:0},sessions:[],orchestration:{gates:[],questions:[],runs:[],tasks:[]}},
+ };
+ const rpcImpl=async req=>{
+  if(req.action==='bots.hub'){
+   return {bots:curBots,bots_next_cursor:null,items:[],requests:[],statuses:[],groups:[],sessions:[],etag:'etag-av-'+(serveDark?2:1)};
+  }
+  if(req.action==='bots.avatars.read'){
+   fetchCount++;
+   const avatars={};
+   for(const id of req.bot_ids||[]){
+    avatars[id]=id==='b-mascot'?{bot_id:id,mime:'image/svg+xml',data_base64:serveDark?mascotSvgDarkB64:mascotSvgB64}:null;
+   }
+   return {avatars,remaining:[]};
+  }
+  if(req.action==='bots.templates'){
+   return {templates:[{id:'pr-review',category:'coding',name:'PR Review',description:'Reviews PRs',mascot:'B1'}]};
+  }
+  return {};
+ };
+ const bf=fixture('bots',{state:{snapshot:host.snapshot},rpc:rpcImpl});
+ bf.M.botsCache.clearHost();
+ bf.ctx.connections=[host];
+ bf.ctx.getConnections=()=>[host];
+ bf.ctx.filteredConnections=()=>[host];
+ bf.ctx.rpcForHost=(_hid,req)=>rpcImpl(req);
+ bf.view.update();
+ await bf.flush();
+ await new Promise(r=>setTimeout(r,20));
+
+ const rows=bf.root.descendants().filter(n=>n.className&&n.className.includes('orca-bot-row'));
+ const mascotRow=rows.find(r=>r.dataset.botId==='b-mascot');
+ const emojiRow=rows.find(r=>r.dataset.botId==='b-emoji');
+ assert(mascotRow,'mascot bot row renders');
+ const img=mascotRow.descendants().find(n=>n.tagName==='IMG'&&n.className==='bot-avatar-img');
+ assert(img,'mascot bot renders <img> avatar instead of initial fallback');
+ assert.equal(img.src,`data:image/svg+xml;base64,${mascotSvgB64}`,'mascot SVG data URI rendered cleanly');
+ const emojiBadge=emojiRow.descendants().find(n=>n.className&&n.className.includes('bot-avatar'));
+ assert.equal(emojiBadge.textContent,'🦀','emoji stored in bot.avatar renders as emoji fallback');
+ assert.equal(fetchCount,1,'initial hub load performs one batched avatar read');
+
+ // Changing avatar_color / updated_at_ms invalidates cache stamp and re-fetches updated SVG.
+ serveDark=true;
+ curBots=[
+  {id:'b-mascot',slug:'shop',name:'쇼핑봇',agent_id:'claude',avatar:'B1',avatar_color:'#1f2126',emoji:null,updated_at_ms:2000,schedules:[]},
+  {id:'b-emoji',slug:'crab',name:'크랩봇',agent_id:'claude',avatar:'🦀',avatar_color:null,emoji:null,updated_at_ms:1000,schedules:[]},
+ ];
+ bf.find('.refresh-button').action();
+ await bf.flush();
+ await new Promise(r=>setTimeout(r,20));
+ assert.equal(fetchCount,2,'changing avatar_color/updated_at_ms must re-fetch bot avatar');
+ const img2=mascotRow.descendants().find(n=>n.tagName==='IMG'&&n.className==='bot-avatar-img');
+ assert.equal(img2.src,`data:image/svg+xml;base64,${mascotSvgDarkB64}`,'re-fetched mascot SVG updates DOM');
+
+ // Selecting a template in Create Bot sheet must not copy raw mascot ID (e.g. "B1") into Emoji input.
+ const newBtn=bf.root.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='New Bot');
+ assert(newBtn,'New Bot button present');
+ newBtn.action();
+ const sb=bf.ctx.el('div');
+ bf.sheets.at(-1)[3](sb,new AbortController().signal);
+ await bf.flush();
+ await new Promise(r=>setTimeout(r,20));
+ const selects=sb.descendants().filter(n=>n.tagName==='SELECT');
+ const tplSelect=selects.find(s=>s.getAttribute('aria-label')==='Template');
+ const inputs=sb.descendants().filter(n=>n.tagName==='INPUT');
+ const emojiInput=inputs.find(i=>i.getAttribute('aria-label')==='Emoji');
+ assert(tplSelect&&emojiInput,'template select and emoji input exist');
+ tplSelect.value='pr-review';
+ emit(tplSelect,'change');
+ assert.equal(emojiInput.value,'','template selection must not stuff mascot ID "B1" into Emoji input');
+ bf.abort.abort();
+ console.log('PASS botMascotAvatarRegressions: SVG mascot render, stamp invalidation, emoji avatar, template emoji guard');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

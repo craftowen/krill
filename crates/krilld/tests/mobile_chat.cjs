@@ -8699,6 +8699,88 @@ async function unboundEmptyAndVisibilityTransitions() {
       fKb.dispose();
       console.log("PASS chat composer focus and click sync MkKeyboard");
     }
+    // Orca mobile UI polish regressions: no chat-feed horizontal reflow, unread dot on jump button, surfaces/hairlines/motion contracts.
+    {
+      const css = fs.readFileSync(
+        path.join(__dirname, "../src/mobile/assets/app.css"),
+        "utf8",
+      );
+      assert(
+        !css.includes("padding-right:56px"),
+        "floating chat buttons must not change .chat-feed right padding (causes horizontal reflow)",
+      );
+      assert(
+        css.includes("--chat-canvas:#161616;") &&
+          css.includes("--grouped-page:#f5f5f5;--grouped-card:#ffffff;"),
+        "Orca chat canvas and light grouped page/card tokens present",
+      );
+      assert(
+        css.includes(":where(button:not(:disabled)):active{opacity:.7;") &&
+          !css.includes("cursor:default}button:active{background:var(--surface-raised)}"),
+        "global button:active uses opacity press feedback instead of harsh grey background",
+      );
+      assert(
+        css.includes("@media(min-resolution:2dppx)") &&
+          css.includes("border-bottom-width:.5px") &&
+          css.includes("@media(prefers-reduced-motion:no-preference)"),
+        "Retina 0.5px hairlines and reduced-motion guarded transitions present",
+      );
+
+      let pollRound = 0;
+      const fUnread = fixture({
+        capabilities: { chat_tail: true },
+        handler: async (req) => {
+          if (req.action !== "chat_poll") return {};
+          pollRound++;
+          if (pollRound === 1) {
+            return {
+              generation: "g-unread",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 2,
+              items: [
+                { id: "m1", kind: "user", text: "first" },
+                { id: "m2", kind: "assistant", text: "reply 1" },
+              ],
+            };
+          }
+          return {
+            generation: "g-unread",
+            agent: "claude",
+            bound: true,
+            page_start: 2,
+            next_offset: 3,
+            items: [{ id: "m3", kind: "assistant", text: "new reply while scrolled up" }],
+          };
+        },
+      });
+      await flush();
+      const feed = fUnread.find("chat-feed");
+      const jumpBtn = fUnread.find("chat-jump-bottom");
+      feed.clientHeight = 500;
+      Object.defineProperty(feed, "scrollHeight", { value: 1200, configurable: true });
+      feed.scrollTop = 200;
+      feed.dispatchEvent(new Event("scroll"));
+      feed.scrollTop = 80;
+      feed.dispatchEvent(new Event("scroll"));
+      delete feed.scrollHeight;
+      await flush();
+      assert.equal(jumpBtn.hidden, false, "jump button shows when scrolled up");
+      assert.equal(jumpBtn.dataset.unread, "false", "no unread badge before new items arrive");
+      fUnread.update();
+      await flush();
+      assert.equal(
+        jumpBtn.dataset.unread,
+        "true",
+        "jump button marks unread dot when new message arrives while scrolled up",
+      );
+      jumpBtn.action();
+      await flush();
+      assert.equal(jumpBtn.dataset.unread, "false", "unread dot clears after jumping to latest");
+      fUnread.dispose();
+      console.log("PASS Orca mobile UI polish regressions: no feed reflow, unread jump badge, tokens/hairlines/motion");
+    }
   }
 }
 main().catch((error) => {

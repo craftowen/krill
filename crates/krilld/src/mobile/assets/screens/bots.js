@@ -356,10 +356,11 @@ return () => composing || Date.now() - compEnd < 80;
 const safeHref = (url) => (/^https?:\/\//i.test(String(url || "").trim()) ? String(url).trim() : null);
 const isValidColor = (color) => /^#[0-9a-f]{3,8}$/i.test(String(color || "").trim());
 const isSafeAvatarSrc = (mime, b64) =>
-/^image\/(?:png|jpeg|webp)$/i.test(String(mime || "").trim()) &&
+/^image\/(?:png|jpeg|webp|svg\+xml)$/i.test(String(mime || "").trim()) &&
 typeof b64 === "string" &&
 b64.length > 0 &&
 /^[A-Za-z0-9+/=]+$/.test(b64);
+const avatarStamp = (b) => `${b?.avatar || ""}|${b?.avatar_color || ""}|${b?.updated_at_ms || 0}`;
 const BOTS_ITEM_WAITING_CAPABILITY = "bots.item-waiting.v1";
 const resolveHostConn = (ctx, hostId) => {
 const conns = Array.isArray(ctx.connections) ? ctx.connections : ctx.getConnections?.() || [];
@@ -446,7 +447,7 @@ let avatarCount = 0;
 for (const [bid, av] of bucket.avatars.entries()) {
 if (!av || !isSafeAvatarSrc(av.mime, av.data_base64)) continue;
 if (avatarCount >= 16 || avatarBytes + av.data_base64.length > BOTS_SEED_MAX_AVATAR_B64) break;
-avatarsObj[bid] = { bot_id: av.bot_id || bid, mime: av.mime, data_base64: av.data_base64 };
+avatarsObj[bid] = { bot_id: av.bot_id || bid, mime: av.mime, data_base64: av.data_base64, stamp: av.stamp };
 avatarBytes += av.data_base64.length;
 avatarCount++;
 }
@@ -542,14 +543,31 @@ if (picked) bucket.activeSessions.set(bid, picked);
 function fetchMissingAvatars(ctx, hostId, botList, onLoaded) {
 const bucket = botsCacheBucket(ctx, hostId);
 const missing = [];
-const seen = new Set();
+const stamps = new Map();
+let cleared = false;
 for (const b of botList || []) {
-if (!b?.id || !b.avatar || seen.has(b.id)) continue;
-if (bucket.avatars.has(b.id) || bucket.avatarInFlight.has(b.id)) continue;
-seen.add(b.id);
+if (!b?.id || stamps.has(b.id)) continue;
+const st = avatarStamp(b);
+stamps.set(b.id, st);
+if (!b.avatar) {
+if (bucket.avatars.get(b.id)?.data_base64) cleared = true;
+bucket.avatars.delete(b.id);
+continue;
+}
+if (bucket.avatarInFlight.has(b.id) || bucket.avatars.get(b.id)?.stamp === st) continue;
 missing.push(b.id);
 }
+const notify = () => {
+saveBotsSeed(bucket);
+if (!ctx.signal.aborted) onLoaded();
+};
+if (cleared) notify();
 if (!missing.length) return;
+const finishAvatar = (id, av) => {
+const stamp = stamps.get(id), ok = av && isSafeAvatarSrc(av.mime, av.data_base64), had = bucket.avatars.get(id)?.data_base64;
+bucket.avatars.set(id, ok ? { ...av, stamp } : { stamp });
+return Boolean(ok || had);
+};
 if (hostSupportsBotsBundle(ctx, hostId)) {
 const runBatch = (ids) => {
 const batch = ids.slice(0, 32);
@@ -563,18 +581,10 @@ const remaining = Array.isArray(res?.remaining) ? res.remaining.filter((x) => ty
 const remSet = new Set(remaining);
 for (const id of batch) {
 bucket.avatarInFlight.delete(id);
-if (remSet.has(id)) continue;
-const av = map[id];
-if (av && isSafeAvatarSrc(av.mime, av.data_base64)) {
-bucket.avatars.set(id, av);
-changed = true;
-} else {
-bucket.avatars.set(id, null);
+if (!remSet.has(id) && finishAvatar(id, map[id])) changed = true;
 }
-}
-if (changed) saveBotsSeed(bucket);
-if (!ctx.signal.aborted && changed) onLoaded();
-const nextIds = [...remaining, ...rest].filter((id) => !bucket.avatars.has(id) && !bucket.avatarInFlight.has(id));
+if (changed) notify();
+const nextIds = [...remaining, ...rest].filter((id) => !bucket.avatarInFlight.has(id) && bucket.avatars.get(id)?.stamp !== stamps.get(id));
 if (!ctx.signal.aborted && nextIds.length) runBatch(nextIds);
 })
 .catch(() => {
@@ -589,13 +599,7 @@ bucket.avatarInFlight.add(id);
 rpcHost(ctx, hostId, { action: "bots.avatar.read", bot_id: id })
 .then((av) => {
 bucket.avatarInFlight.delete(id);
-if (av && isSafeAvatarSrc(av.mime, av.data_base64)) {
-bucket.avatars.set(id, av);
-saveBotsSeed(bucket);
-if (!ctx.signal.aborted) onLoaded();
-} else {
-bucket.avatars.set(id, null);
-}
+if (finishAvatar(id, av)) notify();
 })
 .catch(() => {
 bucket.avatarInFlight.delete(id);
@@ -920,7 +924,8 @@ img.src = `data:${avatarInfo.mime};base64,${avatarInfo.data_base64}`;
 badge.append(img);
 return badge;
 }
-badge.textContent = bot?.emoji || String(bot?.name || "B").slice(0, 1).toUpperCase();
+const s = String(bot?.avatar || "").trim();
+badge.textContent = (s && !/^(?:upload:|(?:mascot:)?[a-z]\d$)|\./i.test(s) && [...s].length <= 4 ? s : "") || bot?.emoji || String(bot?.name || "B").slice(0, 1).toUpperCase();
 return badge;
 }
 const rpcHost = (ctx, hostId, req) => {
@@ -2113,7 +2118,6 @@ const chosen = templates.find((x) => x.id === tplSelect.value);
 if (!chosen) return;
 if (!nameInput.value.trim()) nameInput.value = chosen.name;
 if (!descInput.value.trim()) descInput.value = chosen.description || "";
-if (!emojiInput.value.trim() && chosen.mascot) emojiInput.value = chosen.mascot;
 });
 const create = guardedAction(
 async () => {
@@ -2530,7 +2534,8 @@ for (const h of hosts) {
 const bucket = botsCacheBucket(ctx, h.id);
 for (const [bid, av] of bucket.avatars.entries()) {
 const avKey = h.id ? `${h.id}:${bid}` : bid;
-if (av) avatars.set(avKey, av);
+if (av?.data_base64) avatars.set(avKey, av);
+else avatars.delete(avKey);
 }
 }
 };
@@ -3017,6 +3022,7 @@ const workingCount = liveSessions.filter((s) => s.working).length;
 const avKey = bot._hostId ? `${bot._hostId}:${bot.id}` : bot.id;
 const avInfo = avatars.get(avKey);
 const avSig = JSON.stringify([
+bot.avatar || "",
 bot.avatar_color || "",
 avInfo?.mime || "",
 avInfo?.data_base64 || "",
@@ -3713,7 +3719,8 @@ const detailFilterKey = () => `${botId}:${includeClosed ? 1 : 0}:${includeSnooze
 const syncAvatarsFromBucket = () => {
 const bucket = botsCacheBucket(ctx, activeHostId());
 for (const [bid, av] of bucket.avatars.entries()) {
-if (av) avatars.set(bid, av);
+if (av?.data_base64) avatars.set(bid, av);
+else avatars.delete(bid);
 }
 };
 const hydrateDetailFromCache = () => {
