@@ -85,7 +85,13 @@ pub fn holder_pid() -> Option<u32> {
 /// holder가 살아 있는데 링크만 끊겼으면 고아를 선언하지 않는다. 고아 선언을 받은 클라이언트는 holder를 하나 더
 /// 띄우고, 두 holder가 같은 PTY를 쥔 채 진 쪽이 krilld를 끝없이 다시 띄운다(2026-10-31, 11-04 운영 사례).
 /// 대신 리더를 멈춰(기록 봉인) 끝난다. holder는 이를 krilld 크래시로 보고 세션과 소켓을 새 krilld에 넘긴다.
-pub fn link_lost(reg: &Arc<Registry>, sock: &Path, holder: Option<u32>, done: &Sender<()>) {
+pub fn link_lost(
+    reg: &Arc<Registry>,
+    sock: &Path,
+    holder: Option<u32>,
+    lock: Option<&crate::ipc::SocketLock>,
+    done: &Sender<()>,
+) {
     if let Some(pid) = holder
         && holder_alive(pid)
     {
@@ -103,7 +109,7 @@ pub fn link_lost(reg: &Arc<Registry>, sock: &Path, holder: Option<u32>, done: &S
         }
     }
     tracing::warn!("holder link lost and holder gone; serving as orphan");
-    if orphan(reg, sock).is_ok() {
+    if orphan(reg, sock, lock).is_ok() {
         done.send(()).ok();
     }
 }
@@ -121,7 +127,11 @@ fn holder_alive(holder: u32) -> bool {
 
 /// 세션 종료 감시를 걸고 다음 krilld를 기다린다. 세션을 넘겼으면
 /// `Ok` — 호출자는 프로세스를 끝낸다. 인계 소켓을 열지 못하면 오류(고아 운영만 계속한다).
-fn orphan(reg: &Arc<Registry>, sock: &Path) -> io::Result<()> {
+fn orphan(
+    reg: &Arc<Registry>,
+    sock: &Path,
+    lock: Option<&crate::ipc::SocketLock>,
+) -> io::Result<()> {
     watch_exits(reg);
     let path = handoff_path(sock);
     // 소켓 락을 쥔 이 krilld만 이 이름을 쓴다. 남은 파일은 고아인 채 죽은 이전 krilld의 것이다.
@@ -142,8 +152,12 @@ fn orphan(reg: &Arc<Registry>, sock: &Path) -> io::Result<()> {
         if sys::peer_uid(s.as_fd()).ok() != Some(uid) {
             continue;
         }
-        if give(reg, s).is_ok() {
+        if let Ok(link) = give(reg, s) {
             fs::remove_file(&path).ok();
+            if let Some(lock) = lock {
+                lock.release_published(sock);
+            }
+            drop(link);
             return Ok(());
         }
     }
@@ -181,7 +195,7 @@ fn watch_exits(reg: &Arc<Registry>) {
 }
 
 /// 리더를 멈추고 세션을 모두 넘긴 뒤 상대의 `Ready`를 기다린다.
-fn give(reg: &Registry, s: UnixStream) -> io::Result<()> {
+fn give(reg: &Registry, s: UnixStream) -> io::Result<HandoffLink> {
     s.set_read_timeout(Some(PEER_TIMEOUT))?;
     s.set_write_timeout(Some(PEER_TIMEOUT))?;
     #[cfg(unix)]
@@ -217,7 +231,7 @@ fn give(reg: &Registry, s: UnixStream) -> io::Result<()> {
     send(&link, &FromHolder::Ready, None)?;
     let p = link.recv()?.ok_or(io::ErrorKind::UnexpectedEof)?;
     match holder::decode(p)? {
-        Some((FromHolder::Ready, _)) => Ok(()),
+        Some((FromHolder::Ready, _)) => Ok(link),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }

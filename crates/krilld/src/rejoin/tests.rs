@@ -200,3 +200,36 @@ fn wait_for(mut condition: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(1));
     }
 }
+
+#[test]
+fn release_published_frees_socket_and_lock_while_listener_accepts() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("krill-release-pub-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = dir.join("krilld.sock");
+
+    let listener = crate::ipc::Listener::bind(&sock).unwrap();
+    let socket_lock = listener.lock_handle();
+    let (started_tx, started_rx) = mpsc::channel();
+    let accept_thread = thread::spawn(move || {
+        started_tx.send(()).ok();
+        listener.accept().ok();
+        listener
+    });
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    // Releasing published socket/lock after orphan handover lets successor bind immediately,
+    // even while the old daemon's accept thread still holds Listener across bots shutdown.
+    socket_lock.release_published(&sock);
+    let successor = crate::ipc::Listener::bind(&sock)
+        .expect("successor Listener::bind must succeed once published lock is released");
+    drop(successor);
+
+    UnixStream::connect(&sock).ok();
+    drop(accept_thread);
+    fs::remove_dir_all(&dir).ok();
+}

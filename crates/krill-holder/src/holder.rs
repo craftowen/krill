@@ -359,11 +359,13 @@ impl Holder {
             if self.krilld.as_ref().is_some_and(|k| k.pid == pid) {
                 let code = st.exit_status().and_then(|c| u8::try_from(c).ok());
                 let idle = self.sessions.iter().all(|s| s.status.is_some());
-                if (code == Some(KRILLD_DUPLICATE)
-                    && (self.owner.is_none() || self.streak >= GIVE_UP))
-                    || (code == Some(KRILLD_FATAL_CONFIG) && idle)
+                // 살아 있는 세션이 있거나 업그레이드 롤백이 남아 있으면 멈추지 않는다.
+                let stop_dup = code == Some(KRILLD_DUPLICATE)
+                    && (self.owner.is_none() || (idle && self.streak >= GIVE_UP));
+                if self.prev_krilld.is_none()
+                    && (stop_dup || (code == Some(KRILLD_FATAL_CONFIG) && idle))
                 {
-                    tracing::warn!(sessions = self.sessions.len(), ?code, "daemon duplicate");
+                    tracing::warn!(sessions = self.sessions.len(), ?code, "krilld parked");
                     (self.owner, self.listener, self.krilld, self.restart_at) =
                         (None, None, None, None);
                 } else {

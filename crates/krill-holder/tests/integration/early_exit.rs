@@ -285,3 +285,226 @@ fn upgrade_skips_exited_adopted_watch_and_terminate_release_completes() {
     holder.wait().ok();
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+#[expect(
+    clippy::exit,
+    reason = "simulated krilld exits with KRILLD_DUPLICATE to test holder retry"
+)]
+fn role_socket_owner_dup_krilld() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixListener;
+
+    if std::env::var("MKL_ROLE").as_deref() != Ok("socket_owner_dup") {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var("MKL_DIR").unwrap());
+    let mut link = Link::new(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let mut restored_sessions = Vec::new();
+    let mut restored_listener = None;
+    loop {
+        let p = link.recv().unwrap().unwrap();
+        let m = FromHolder::decode(p.frame()).unwrap();
+        match m {
+            FromHolder::Hello { .. } => {}
+            FromHolder::Session { id, pid, .. } => restored_sessions.push((id, pid)),
+            FromHolder::Listener { .. } => restored_listener = p.fds.into_iter().next(),
+            FromHolder::Ready => break,
+            other => panic!("unexpected during handshake: {other:?}"),
+        }
+    }
+
+    let count_path = dir.join("runs");
+    let run_idx = fs::read_to_string(&count_path).map_or(0, |s| s.lines().count()) + 1;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&count_path)
+        .unwrap();
+    writeln!(f, "{run_idx}").unwrap();
+    drop(f);
+
+    if run_idx == 1 {
+        let spawn = ToHolder::Spawn {
+            req: 1,
+            id: SessionId(1),
+            argv: vec![b"/bin/sleep".to_vec(), b"60".to_vec()],
+            env: Vec::new(),
+            cwd: Vec::new(),
+            size: krill_proto::holder::WinSize { cols: 80, rows: 24 },
+        };
+        link.send(&spawn.encode().unwrap(), &[]).unwrap();
+        let p = link.recv().unwrap().unwrap();
+        let FromHolder::Spawned { pid, .. } = FromHolder::decode(p.frame()).unwrap() else {
+            panic!("expected Spawned");
+        };
+        fs::write(dir.join("session_pid"), pid.to_string()).unwrap();
+
+        let tmp = dir.join("krilld.sock.tmp");
+        let listener = UnixListener::bind(&tmp).unwrap();
+        link.send(
+            &ToHolder::HoldListener {
+                req: 2,
+                info: Vec::new(),
+            }
+            .encode()
+            .unwrap(),
+            &[listener.as_fd()],
+        )
+        .unwrap();
+        // Yield until holder receives HoldListener and acquires <sock>.holder.lock.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let lock_path = PathBuf::from(format!("{}.holder.lock", dir.join("krilld.sock").display()));
+        while !lock_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::process::exit(i32::from(krill_proto::daemon::KRILLD_DUPLICATE));
+    }
+
+    if run_idx <= 6 {
+        std::process::exit(i32::from(krill_proto::daemon::KRILLD_DUPLICATE));
+    }
+
+    assert_eq!(restored_sessions.len(), 1, "live session was dropped");
+    assert!(restored_listener.is_some(), "listener fd was dropped");
+    fs::write(dir.join("recovered"), restored_sessions[0].1.to_string()).unwrap();
+    while let Ok(Some(_)) = link.recv() {}
+}
+
+#[test]
+fn socket_owner_with_live_session_does_not_park_on_duplicate() {
+    let dir = std::env::temp_dir().join(format!("krill-owner-dup-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let mut holder = Command::new(HOLDER)
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "early_exit::role_socket_owner_dup_krilld",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("MKL_ROLE", "socket_owner_dup")
+        .env("MKL_DIR", &dir)
+        .env("KRILL_LOG_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !dir.join("recovered").exists() {
+        if let Some(st) = holder.try_wait().unwrap() {
+            panic!("socket-owning holder parked prematurely with status {st}");
+        }
+        assert!(Instant::now() < deadline, "socket-owning holder stalled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let session_pid: i32 = fs::read_to_string(dir.join("session_pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    holder.kill().ok();
+    holder.wait().ok();
+    if let Some(pid) = rustix::process::Pid::from_raw(session_pid) {
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).ok();
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[expect(
+    clippy::exit,
+    reason = "simulated krilld tests UpgradeKrilld rollback across KRILLD_FATAL_CONFIG"
+)]
+fn role_upgrade_fatal_krilld() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if std::env::var("MKL_ROLE").as_deref() != Ok("upgrade_fatal") {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var("MKL_DIR").unwrap());
+    let mut link = Link::new(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    loop {
+        let p = link.recv().unwrap().unwrap();
+        if matches!(FromHolder::decode(p.frame()).unwrap(), FromHolder::Ready) {
+            break;
+        }
+    }
+
+    let marker = dir.join("gen1_upgraded");
+    if !marker.exists() {
+        fs::write(&marker, "1").unwrap();
+        let bad = dir.join("bad-krilld.sh");
+        fs::write(&bad, "#!/bin/sh\nexit 5\n").unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+        link.send(
+            &ToHolder::UpgradeKrilld {
+                req: 1,
+                path: bad.as_os_str().as_bytes().to_vec(),
+            }
+            .encode()
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let p = link.recv().unwrap().unwrap();
+        assert_eq!(
+            FromHolder::decode(p.frame()).unwrap(),
+            FromHolder::Done { req: 1 }
+        );
+        std::process::exit(0);
+    }
+
+    fs::write(dir.join("rolled_back"), "ok").unwrap();
+    while let Ok(Some(_)) = link.recv() {}
+}
+
+#[test]
+fn upgrade_krilld_fatal_config_rolls_back_without_duplicate_log() {
+    let dir = std::env::temp_dir().join(format!("krill-upg-fatal-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let mut holder = Command::new(HOLDER)
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "early_exit::role_upgrade_fatal_krilld",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("MKL_ROLE", "upgrade_fatal")
+        .env("MKL_DIR", &dir)
+        .env("KRILL_LOG_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !dir.join("rolled_back").exists() {
+        if let Some(st) = holder.try_wait().unwrap() {
+            panic!("holder exited with {st} instead of rolling back UpgradeKrilld");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "UpgradeKrilld rollback timed out"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let holder_pid = holder.id();
+    holder.kill().ok();
+    holder.wait().ok();
+
+    let log = fs::read_to_string(dir.join("krill-holder.log")).unwrap_or_default();
+    let pid_marker = format!("pid={holder_pid} ");
+    for line in log.lines().filter(|l| l.contains(&pid_marker)) {
+        assert!(
+            !line.contains("daemon duplicate"),
+            "mislabelled fatal config log in {line}"
+        );
+    }
+    fs::remove_dir_all(&dir).ok();
+}

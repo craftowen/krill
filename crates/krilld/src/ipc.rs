@@ -11,7 +11,7 @@ use std::io::{self, Seek as _, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -44,13 +44,32 @@ pub fn initialize_machine_identity(socket: &Path) {
     });
 }
 
+/// `<sock>.lock`과 게시된 `<sock>` 경로를 고아 인계 완료 직후 즉시 해제할 때 쓰는 핸들.
+#[derive(Clone, Debug)]
+pub struct SocketLock(Arc<Mutex<Option<File>>>);
+
+impl SocketLock {
+    /// `<sock>.lock`을 쥔 상태에서 게시 소켓을 지운 뒤 잠금을 놓아 후임 데몬의 `Listener::bind`가
+    /// `bots.shutdown()`·영속화 flush를 기다리지 않게 한다.
+    pub(crate) fn release_published(&self, sock: &Path) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() {
+            fs::remove_file(sock).ok();
+            *guard = None;
+        }
+    }
+}
+
 /// krilld의 listen 소켓. 자기와 같은 유효 UID의 피어만 받는다. 살아 있는 동안 단일 인스턴스 락을 쥔다.
 #[derive(Debug)]
 pub struct Listener {
     sock: UnixListener,
     uid: u32,
     /// `<sock>.lock`의 flock. 닫히면(프로세스가 어떻게 죽든) 커널이 푼다.
-    _lock: File,
+    lock: Arc<Mutex<Option<File>>>,
 }
 
 /// `path` 뒤에 `suffix`를 붙인 경로.
@@ -61,6 +80,12 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 impl Listener {
+    /// 고아 인계 완료 시 소켓 락을 해제할 수 있는 핸들을 돌려준다.
+    #[must_use]
+    pub fn lock_handle(&self) -> SocketLock {
+        SocketLock(Arc::clone(&self.lock))
+    }
+
     /// `path`에 소켓을 게시한다. 부모 디렉터리가 없으면 0700으로 만들고, 있으면 소유자가 나이고 그룹·기타 권한이
     /// 없는지 확인한다. 소켓·락 파일은 0600. 임시 이름(`<path>.tmp`)도 104바이트 제한을 지켜야 해서 `path`는
     /// 100바이트 미만이어야 한다.
@@ -117,7 +142,7 @@ impl Listener {
         Ok(Self {
             sock,
             uid,
-            _lock: lock,
+            lock: Arc::new(Mutex::new(Some(lock))),
         })
     }
 
@@ -129,7 +154,7 @@ impl Listener {
     #[cfg(unix)]
     pub fn adopt(path: &Path, sock: OwnedFd) -> io::Result<Self> {
         Ok(Self {
-            _lock: lock(path)?,
+            lock: Arc::new(Mutex::new(Some(lock(path)?))),
             sock: UnixListener::from(sock),
             uid: crate::os::euid(),
         })
@@ -142,7 +167,7 @@ impl Listener {
     #[cfg(windows)]
     pub fn adopt(path: &Path, sock: OwnedFd) -> io::Result<Self> {
         Ok(Self {
-            _lock: lock(path)?,
+            lock: Arc::new(Mutex::new(Some(lock(path)?))),
             sock: sys::adopt_listener(sock),
             uid: crate::os::euid(),
         })
