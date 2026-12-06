@@ -99,9 +99,7 @@ pub fn link_lost(
             holder = pid,
             "holder link lost but holder alive; exiting for restart"
         );
-        let _parked = halt_all(reg)
-            .inspect_err(|e| tracing::warn!(kind = ?e.kind(), "readers not parked before exit"))
-            .ok();
+        park_for_shutdown(reg);
         done.send(()).ok();
         // 프로세스가 끝날 때까지 리더를 멈춰 둔다. `_parked`를 놓으면 리더가 다시 읽는다.
         loop {
@@ -186,12 +184,27 @@ fn watch_exits(reg: &Arc<Registry>) {
         .spawn(move || {
             while !by_pid.is_empty() {
                 let Ok(pid) = watch.next() else { return };
-                if let Some(id) = by_pid.remove(&pid) {
-                    reg.on_exited(id, STATUS_UNKNOWN);
+                if let Some(id) = by_pid.remove(&pid)
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        reg.on_exited(id, STATUS_UNKNOWN);
+                    }))
+                    .is_err()
+                {
+                    tracing::warn!("orphan exit callback panicked; continuing");
                 }
             }
         })
         .ok();
+}
+
+/// Parks all PTY readers and seals active recorders before planned daemon exits.
+pub fn park_for_shutdown(reg: &Registry) {
+    match halt_all(reg) {
+        Ok(pause) => pause.commit(),
+        Err(error) => {
+            tracing::warn!(kind = ?error.kind(), "readers not parked before shutdown");
+        }
+    }
 }
 
 /// 리더를 멈추고 세션을 모두 넘긴 뒤 상대의 `Ready`를 기다린다.

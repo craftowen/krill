@@ -118,6 +118,7 @@ impl Recorder {
             mkdir(&rec.dir)?;
         }
         let mut paths = segments(&rec.dir)?;
+        let mut min_next_seq = 0_u64;
         while let Some(path) = paths.pop() {
             match segment::read(&path, store.key.as_deref())? {
                 Some(seg) if !seg.records.is_empty() => {
@@ -127,15 +128,23 @@ impl Recorder {
                             .open(&path)?
                             .set_len(seg.valid_len)?;
                     }
-                    rec.seq = seg.end_seq();
+                    rec.seq = seg.end_seq().max(min_next_seq);
                     rec.crashed = !seg.sealed;
                     rec.started = true;
                     break;
                 }
-                _ if !pause.paused => fs::remove_file(&path)?,
+                _ if !pause.paused => {
+                    if segment::is_reclaimable_unreadable(&path) {
+                        fs::remove_file(&path)?;
+                    } else if let Some(start) = super::start_of(&path) {
+                        min_next_seq = min_next_seq.max(start.saturating_add(1));
+                        rec.started = true;
+                    }
+                }
                 _ => {}
             }
         }
+        rec.seq = rec.seq.max(min_next_seq);
         Ok(rec)
     }
 

@@ -1450,6 +1450,7 @@ impl Registry {
                 return sent;
             }
             sent?;
+            control_slot = None;
             loop {
                 match ipc::read_frame(&mut s)? {
                     Some((control::kind::REQUEST, b)) => {

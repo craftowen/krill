@@ -511,6 +511,7 @@ fn main() -> ExitCode {
         })
         .ok();
     handed.recv().ok();
+    krilld::rejoin::park_for_shutdown(&registry);
     bot_scheduler_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(bots) = registry.bots_if_initialized() {
         bots.shutdown();

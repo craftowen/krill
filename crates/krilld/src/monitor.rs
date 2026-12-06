@@ -40,31 +40,39 @@ pub fn start(registry: Arc<Registry>, done: Sender<()>) -> io::Result<()> {
         let mut previous = sys::resources().ok().map(|(_, writes)| (Instant::now(), writes));
         loop {
             thread::sleep(INTERVAL);
-            let Ok((footprint, writes)) = sys::resources() else {
-                monitor.over = 0; // 측정 실패는 연속 초과로 세지 않는다.
-                monitor.log("sample_failed").ok();
-                continue;
-            };
-            let now = Instant::now();
-            if let Some((at, total)) = previous {
-                monitor.log(&format!(
-                    "disk_write elapsed_ms={} bytes={} total_bytes={writes} footprint_bytes={footprint}",
-                    now.duration_since(at).as_millis(), writes.saturating_sub(total)
-                )).ok();
-            }
-            previous = Some((now, writes));
-            if monitor.exceeded(footprint) {
-                // 재기동 후에도 제한을 지킨다. 기록 실패 시 세션을 지키며 계속 운영한다.
-                if monitor.reserve(unix_seconds()).unwrap_or(false) {
-                    if restart(&registry).is_ok() {
-                        monitor.log("restart_requested").ok();
-                        done.send(()).ok();
-                        return;
-                    }
-                    monitor.log("restart_unavailable").ok();
-                } else {
-                    monitor.log("restart_suppressed").ok();
+            let tick_done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Ok((footprint, writes)) = sys::resources() else {
+                    monitor.over = 0; // 측정 실패는 연속 초과로 세지 않는다.
+                    monitor.log("sample_failed").ok();
+                    return false;
+                };
+                let now = Instant::now();
+                if let Some((at, total)) = previous {
+                    monitor.log(&format!(
+                        "disk_write elapsed_ms={} bytes={} total_bytes={writes} footprint_bytes={footprint}",
+                        now.duration_since(at).as_millis(), writes.saturating_sub(total)
+                    )).ok();
                 }
+                previous = Some((now, writes));
+                if monitor.exceeded(footprint) {
+                    // 재기동 후에도 제한을 지킨다. 기록 실패 시 세션을 지키며 계속 운영한다.
+                    if monitor.reserve(unix_seconds()).unwrap_or(false) {
+                        if restart(&registry).is_ok() {
+                            monitor.log("restart_requested").ok();
+                            done.send(()).ok();
+                            return true;
+                        }
+                        monitor.log("restart_unavailable").ok();
+                    } else {
+                        monitor.log("restart_suppressed").ok();
+                    }
+                }
+                false
+            }));
+            match tick_done {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(_) => tracing::warn!("resource monitor panicked; continuing"),
             }
         }
     })?;

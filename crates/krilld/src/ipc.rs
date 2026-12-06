@@ -289,6 +289,7 @@ fn daemon_identity() -> Option<ipc::DaemonIdentity> {
 /// `hello`를 보내고 [`ClientHello`]를 받아 협상한다. 실패하면 호출자가 연결을 닫는다.
 pub fn handshake(s: &mut UnixStream, hello: &ServerHello) -> io::Result<(ClientHello, Negotiated)> {
     s.set_read_timeout(Some(HELLO_TIMEOUT))?;
+    s.set_write_timeout(Some(HELLO_TIMEOUT))?;
     let frame = match daemon_identity() {
         Some(identity) => {
             hello.encode_with_identities(identity, MACHINE_IDENTITY.get().copied().flatten())?

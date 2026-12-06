@@ -5733,3 +5733,56 @@ fn exit_with_does_not_deadlock_before_holder_reader_and_start_boot_recovery_resu
     reader_worker.join().ok();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn idle_control_keepalive_releases_admission_permit_between_requests() {
+    let reg = Arc::new(Registry::new(None, None));
+    let mut held = Vec::new();
+    while let Some(permit) = admission::control() {
+        held.push(permit);
+    }
+    assert!(!held.is_empty());
+    held.pop(); // Leave exactly one control admission slot free.
+
+    let spawn_ctrl = |name: &str| {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let reg = Arc::clone(&reg);
+        let thread = std::thread::spawn(move || {
+            let hello = ServerHello {
+                proto_min: ipc::PROTO_MIN,
+                proto_max: ipc::PROTO_MAX,
+                features: ipc::FEATURES,
+                build: "test".into(),
+                instance_id: 1,
+            };
+            reg.serve(server, &hello).unwrap();
+        });
+        let (kind, body) = ipc::read_frame(&mut client).unwrap().unwrap();
+        ServerHello::decode(kind, &body).unwrap();
+        let mut ch = krill_proto::daemon::client_hello(ipc::ClientRole::Cli, name);
+        ch.features = FEAT_CONTROL;
+        client.write_all(&ch.encode().unwrap()).unwrap();
+        client.write_all(&Request::List.encode().unwrap()).unwrap();
+        let (rk, rb) = ipc::read_frame(&mut client)
+            .unwrap()
+            .expect("control request should succeed");
+        assert!(matches!(
+            Reply::decode(rk, &rb).unwrap(),
+            Reply::Sessions(_)
+        ));
+        (client, thread)
+    };
+
+    // Keep client A open and idle in read_frame(); client B must still acquire the sole slot.
+    let (client_a, thread_a) = spawn_ctrl("idle-a");
+    let (client_b, thread_b) = spawn_ctrl("idle-b");
+
+    drop(client_a);
+    drop(client_b);
+    thread_a.join().unwrap();
+    thread_b.join().unwrap();
+    drop(held);
+}
