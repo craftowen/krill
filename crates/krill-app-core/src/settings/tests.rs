@@ -641,7 +641,7 @@ fn terminal_typography_and_visual_settings_defaults_and_clamping() {
     assert!((def.terminal_cell_width - 1.0).abs() < f32::EPSILON);
     assert!((def.terminal_scroll_speed - 1.0).abs() < f32::EPSILON);
     assert!(!def.terminal_font_ligatures);
-    assert!(!def.window_blur);
+    assert_eq!(def.window_blur, cfg!(target_os = "macos"));
     assert!((def.unfocused_pane_veil - 0.0).abs() < f32::EPSILON);
 
     // Backward-compatible serde defaults for both TOML and JSON.
@@ -652,7 +652,7 @@ fn terminal_typography_and_visual_settings_defaults_and_clamping() {
     assert!((from_empty_toml.terminal_cell_width - 1.0).abs() < f32::EPSILON);
     assert!((from_empty_toml.terminal_scroll_speed - 1.0).abs() < f32::EPSILON);
     assert!(!from_empty_toml.terminal_font_ligatures);
-    assert!(!from_empty_toml.window_blur);
+    assert_eq!(from_empty_toml.window_blur, cfg!(target_os = "macos"));
     assert!((from_empty_toml.unfocused_pane_veil - 0.0).abs() < f32::EPSILON);
 
     let from_empty_json: Settings = serde_json::from_str("{}").unwrap();
@@ -662,7 +662,7 @@ fn terminal_typography_and_visual_settings_defaults_and_clamping() {
     assert!((from_empty_json.terminal_cell_width - 1.0).abs() < f32::EPSILON);
     assert!((from_empty_json.terminal_scroll_speed - 1.0).abs() < f32::EPSILON);
     assert!(!from_empty_json.terminal_font_ligatures);
-    assert!(!from_empty_json.window_blur);
+    assert_eq!(from_empty_json.window_blur, cfg!(target_os = "macos"));
     assert!((from_empty_json.unfocused_pane_veil - 0.0).abs() < f32::EPSILON);
 
     // Out-of-bounds clamping via TOML parse and getters (including NaN).
@@ -745,8 +745,13 @@ fn settings_appearance_tab_exposes_typography_and_visual_controls(cx: &mut TestA
         assert!((terminal_cell_width(cx) - 1.05).abs() < 1e-4);
         assert!((terminal_scroll_speed(cx) - 1.25).abs() < 1e-4);
         assert!(terminal_font_ligatures(cx));
-        assert!(window_blur(cx));
-        assert_eq!(effective_terminal_opacity_pct(cx), 88);
+        let expected_blur = !cfg!(target_os = "macos");
+        assert_eq!(window_blur(cx), expected_blur);
+        assert_eq!(
+            effective_terminal_opacity_pct(cx),
+            if expected_blur { 94 } else { 100 }
+        );
+        assert_eq!(chrome_translucent(cx), expected_blur);
         assert!((unfocused_pane_veil(cx) - 0.05).abs() < 1e-4);
     });
     fs::remove_dir_all(d).unwrap();

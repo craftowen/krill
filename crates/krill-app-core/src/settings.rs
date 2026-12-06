@@ -230,8 +230,8 @@ pub struct Settings {
     /// 프로그래밍 합자 켜기/끄기(기본 false). 커서·선택 경계에서는 자동으로 분리한다.
     #[serde(default)]
     pub terminal_font_ligatures: bool,
-    /// 창 배경 흐림(macOS vibrancy / Windows blur, 기본 false).
-    #[serde(default)]
+    /// 창 배경 흐림(macOS vibrancy / Windows blur). macOS에서는 프로 스튜디오 스모크 글라스 기본값으로 켠다.
+    #[serde(default = "default_window_blur")]
     pub window_blur: bool,
     /// 다중 분할 탭에서 비활성 칸을 터미널 배경색으로 덮는 불투명도(0.0..=0.8, 기본 0.0).
     #[serde(default = "default_unfocused_pane_veil")]
@@ -445,6 +445,10 @@ const fn default_terminal_scroll_speed() -> f32 {
     DEFAULT_TERMINAL_SCROLL_SPEED
 }
 
+const fn default_window_blur() -> bool {
+    cfg!(target_os = "macos")
+}
+
 const fn default_unfocused_pane_veil() -> f32 {
     DEFAULT_UNFOCUSED_PANE_VEIL
 }
@@ -543,7 +547,7 @@ impl Default for Settings {
             terminal_cell_width: DEFAULT_TERMINAL_CELL_WIDTH,
             terminal_scroll_speed: DEFAULT_TERMINAL_SCROLL_SPEED,
             terminal_font_ligatures: false,
-            window_blur: false,
+            window_blur: default_window_blur(),
             unfocused_pane_veil: DEFAULT_UNFOCUSED_PANE_VEIL,
             terminal_cursor_shape: TerminalCursorShape::Block,
             terminal_cursor_blink: true,
@@ -1868,11 +1872,16 @@ pub fn terminal_opacity_alpha(cx: &App) -> f32 {
     f32::from(terminal_opacity_pct(cx)) / 100.
 }
 
-/// `window_blur`가 켜져 있고 불투명도가 100%일 때 기본 반투명도(88%)를 적용해
-/// 네이티브 창 흐림 효과가 바로 드러나도록 한다.
+/// `window_blur`가 켜져 있고 불투명도가 100%일 때 프로 스튜디오 스모크 글라스 기준
+/// 터미널 가독성을 지키는 94% 상한을 적용해 네이티브 창 흐림 효과가 자연스럽게 비치게 한다.
 pub fn effective_terminal_opacity_pct(cx: &App) -> u8 {
     let pct = terminal_opacity_pct(cx);
-    if window_blur(cx) { pct.min(88) } else { pct }
+    if window_blur(cx) { pct.min(94) } else { pct }
+}
+
+/// 크롬(사이드바·타이틀바·패널·상태바·모달)에 스모크 글라스 반투명을 입힐지 여부.
+pub fn chrome_translucent(cx: &App) -> bool {
+    window_blur(cx) || effective_terminal_opacity_pct(cx) < 100
 }
 
 /// `effective_terminal_opacity_pct`의 알파값(`0.5..=1.0`).

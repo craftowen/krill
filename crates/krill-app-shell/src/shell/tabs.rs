@@ -732,18 +732,36 @@ impl Shell {
             })
             .collect::<Vec<_>>();
         let trailing = self.render_tab_bar_trailing(is_bot_workspace, cx);
+        let translucent = krill_app_core::settings::chrome_translucent(cx);
+        let is_dark = ui::is_dark_palette(p);
         let titlebar = div()
             .id("titlebar")
             .debug_selector(|| "titlebar".into())
+            .relative()
             .flex()
             .items_center()
             .h(ui::TITLEBAR_HEIGHT)
             .min_w_0()
-            .bg(p.tab_bar())
+            .bg(ui::smoked_glass_chrome(p.tab_bar(), translucent, is_dark))
             .border_b_1()
             .border_color(p.border)
             .font_family(ui::FONT_UI)
             .text_size(ui::TEXT_SM)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(ui::smoked_glass_header_sheen(is_dark)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(ui::smoked_glass_bevel(is_dark)),
+            )
             .when(self.sidebar_collapsed, |d| {
                 d.child(
                     div()

@@ -116,7 +116,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 - 라이트 모드 기본: `TERMINAL_LIGHT` = **`Krill Paper`** (`DEFAULT_TERMINAL_THEME_LIGHT`, 배경 `#fbf9f4`, 전경 `#24211d`, 커서 `#e5482f`). Orca `Builtin Tango Light`(`TERMINAL_TANGO_LIGHT`, 배경 `#ffffff`, 전경 `#000000`)는 `기본`(`LIGHT`) 앱 테마의 짝으로 내장 카탈로그에 유지한다.
 - 내장 카탈로그(`ui::BUILTIN_TERMINAL_THEMES`, [`ui/terminal_themes.rs`](../crates/krill-app/src/ui/terminal_themes.rs): Krill 15종 + Orca 내장 30종 + `GitHub Dark`)와 사용자가 가져온 Ghostty·Warp 테마(`CustomTerminalTheme`)는 `ui::terminal_theme(cx)` / `ui::terminal_theme_for_mode(mode, settings)`로만 해석한다. 라이트 모드는 `terminal_use_separate_light_theme`(기본 켜짐)가 꺼져 있으면 다크 테마를 그대로 쓴다.
 - 설정 화면의 테마 스와치·미리보기처럼 터미널 `Rgb` 색을 UI 요소에 입힐 때는 생 색상 대신 `ui::terminal_rgb_hsla(rgb)`를 쓴다.
-- 터미널 칸 여백은 셀 배경과 일치하도록 `ui::terminal_surface(theme)` 또는 투명도 설정(`50..=100%`)이 반영된 `ui::terminal_surface_alpha(theme, opacity_pct)`를 쓴다. 메인 창의 워크스페이스 카드 무대 배경은 동일한 불투명도 규칙을 `palette.sidebar`에 적용하는 `ui::workspace_surface_alpha(palette, opacity_pct)`를 쓴다.
+- 터미널 칸 여백은 셀 배경과 일치하도록 `ui::terminal_surface(theme)` 또는 투명도 설정(`50..=100%`)이 반영된 `ui::terminal_surface_alpha(theme, opacity_pct)`를 쓴다. 메인 창의 워크스페이스 카드 무대 배경은 동일한 불투명도 규칙을 `palette.sidebar`에 적용하는 `ui::workspace_surface_alpha(palette, opacity_pct)` 또는 프로 스튜디오 스모크 글라스 헬퍼(`ui::smoked_glass_chrome`·`ui::smoked_glass_statusbar`·`ui::smoked_glass_header_sheen`·`ui::smoked_glass_bevel`·`ui::smoked_glass_card`·`ui::smoked_glass_segment_track`·`ui::smoked_glass_popover`)를 쓴다. macOS에서는 창 배경 흐림(`window_blur`)을 기본으로 켜 크롬은 84~86% 훈제 유리로, 터미널 표면은 94% 고대비 훈제 유리로 유지해 장시간 가독성과 깊이감을 함께 지킨다.
 
 ### 3.5 앱 테마 (`DarkUiTheme` / `LightUiTheme`)
 

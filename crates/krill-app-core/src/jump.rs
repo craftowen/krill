@@ -2060,8 +2060,10 @@ impl Render for Palette {
             });
         }
         let pal = crate::ui::palette(cx);
+        let translucent = crate::settings::chrome_translucent(cx);
+        let is_dark = crate::ui::is_dark_palette(pal);
         let (bg, fg, border, accent, accent_fg, muted) = (
-            pal.popover,
+            crate::ui::smoked_glass_popover(pal, translucent),
             pal.popover_foreground,
             pal.border,
             pal.accent,
@@ -3103,6 +3105,7 @@ impl Render for Palette {
         let palette = div()
             .id("jump-palette")
             .debug_selector(|| "jump-palette".into())
+            .relative()
             .occlude()
             .role(gpui::Role::Dialog)
             .aria_label(dialog_label)
@@ -3122,6 +3125,15 @@ impl Render for Palette {
             .border_color(border)
             .rounded(crate::ui::RADIUS_XL)
             .shadow_lg()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(crate::ui::smoked_glass_bevel(is_dark)),
+            )
             .capture_action(cx.listener(|p, _: &MoveUp, window, cx| {
                 if p.input_is_composing(window, cx) {
                     return;
