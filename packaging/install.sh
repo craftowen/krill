@@ -314,16 +314,45 @@ if [[ "${MODE}" == "release" ]]; then
 
     # [01/06] 릴리스 다운로드 경로 확인
     ui_step_start "01" "06" "$(msg "릴리스 확인 중" "Checking the release")"
+    MANIFEST_SHA256=""
     if command -v curl >/dev/null; then
         if [[ "${VALUE}" == "latest" ]]; then
             MANIFEST_URL="https://github.com/${REPO}/releases/latest/download/latest.json"
         else
             MANIFEST_URL="https://github.com/${REPO}/releases/download/${VALUE}/latest.json"
         fi
-        if curl -fsSL --connect-timeout 15 "${MANIFEST_URL}" -o "${WORK}/latest.json" 2>/dev/null; then
-            ZIP_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "${WORK}/latest.json" 2>/dev/null || true)"
-            if [[ -n "${ZIP_URL}" ]]; then
-                ZIP_NAME="$(basename "${ZIP_URL}")"
+        if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "${MANIFEST_URL}" -o "${WORK}/latest.json" 2>/dev/null; then
+            MANIFEST_INFO="$(python3 -c '
+import json, posixpath, re, sys, urllib.parse
+path, repo, arch = sys.argv[1], sys.argv[2], sys.argv[3]
+data = json.load(open(path, encoding="utf-8"))
+url = data.get("url", "")
+sha = data.get("sha256", "")
+if not isinstance(url, str) or not isinstance(sha, str):
+    sys.exit(1)
+parsed = urllib.parse.urlparse(url)
+prefix = f"/{repo}/releases/download/"
+parts = [p for p in parsed.path.split("/") if p]
+name = posixpath.basename(parsed.path)
+if (
+    parsed.scheme != "https"
+    or parsed.netloc != "github.com"
+    or parsed.query
+    or parsed.fragment
+    or not parsed.path.startswith(prefix)
+    or ".." in parts
+    or not re.fullmatch(rf"Krill-[A-Za-z0-9._-]+-{re.escape(arch)}-adhoc\.zip", name)
+    or not re.fullmatch(r"[0-9a-fA-F]{64}", sha)
+):
+    sys.exit(1)
+print(url)
+print(name)
+print(sha.lower())
+' "${WORK}/latest.json" "${REPO}" "${ARCH}" 2>/dev/null || true)"
+            if [[ -n "${MANIFEST_INFO}" ]]; then
+                ZIP_URL="$(printf '%s\n' "${MANIFEST_INFO}" | sed -n '1p')"
+                ZIP_NAME="$(printf '%s\n' "${MANIFEST_INFO}" | sed -n '2p')"
+                MANIFEST_SHA256="$(printf '%s\n' "${MANIFEST_INFO}" | sed -n '3p')"
             fi
         fi
     fi
@@ -350,8 +379,8 @@ if [[ "${MODE}" == "release" ]]; then
     # [02/06] 번들 다운로드
     ui_step_start "02" "06" "$(msg "번들 다운로드 중" "Downloading the bundle")" "Krill-*"
     if [[ -n "${ZIP_URL}" ]]; then
-        if curl -fsSL --connect-timeout 15 "${ZIP_URL}" -o "${WORK}/${ZIP_NAME}" 2>/dev/null && \
-           curl -fsSL --connect-timeout 15 "${ZIP_URL}.sha256" -o "${WORK}/${ZIP_NAME}.sha256" 2>/dev/null; then
+        if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "${ZIP_URL}" -o "${WORK}/${ZIP_NAME}" 2>/dev/null && \
+           curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "${ZIP_URL}.sha256" -o "${WORK}/${ZIP_NAME}.sha256" 2>/dev/null; then
             DOWNLOADED=1
         fi
     fi
@@ -412,6 +441,13 @@ if [[ "${MODE}" == "release" ]]; then
     if ! (cd "${WORK}" && shasum -a 256 -c ./*.sha256 >/dev/null); then
         ui_step_fail "03" "06" "$(msg "SHA-256 체크섬이 일치하지 않습니다" "SHA-256 checksum mismatch")"
         exit 1
+    fi
+    if [[ "${DOWNLOADED}" -eq 1 && -n "${MANIFEST_SHA256}" ]]; then
+        ACTUAL_SHA256="$(shasum -a 256 "${ZIP_FILE}" | awk '{print tolower($1)}')"
+        if [[ "${ACTUAL_SHA256}" != "${MANIFEST_SHA256}" ]]; then
+            ui_step_fail "03" "06" "$(msg "매니페스트 SHA-256이 일치하지 않습니다" "Manifest SHA-256 mismatch")"
+            exit 1
+        fi
     fi
     ui_step_done "03" "06" "$(msg "일치" "Matched")" "$(msg "SHA-256 체크섬 일치" "SHA-256 checksum matched")"
 

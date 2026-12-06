@@ -124,10 +124,18 @@ impl VoiceStreamHandle {
                 stopped,
                 reply: reply_tx,
             })
-            .map_err(|_| "Voice stream worker stopped".to_owned())?;
+            .map_err(|_| {
+                krill_app_core::i18n::catalog::settings::VOICE_STREAM_STOPPED
+                    .get()
+                    .to_owned()
+            })?;
         reply_rx
             .recv_timeout(Duration::from_secs(30))
-            .map_err(|_| "Voice transcription timed out".to_owned())?
+            .map_err(|_| {
+                krill_app_core::i18n::catalog::settings::VOICE_TRANSCRIBE_TIMEOUT
+                    .get()
+                    .to_owned()
+            })?
     }
 
     fn cancel(self) {

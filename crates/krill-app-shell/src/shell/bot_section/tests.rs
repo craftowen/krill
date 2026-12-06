@@ -4340,6 +4340,7 @@ fn bots2_open_bot_home_optimistic_insert_expands_sidebar_and_stages_draft(cx: &m
 
     view.update(cx, |s, cx| {
         s.bot_rpc_override = Some(rpc);
+        s.sidebar_scope = super::super::SidebarScope::Projects;
         s.bot_ui.collapsed = true;
         let mut bv = s.bot_view(cx);
         bv.toggle_bot(HostId::Local.as_key(), "other");
@@ -4347,6 +4348,11 @@ fn bots2_open_bot_home_optimistic_insert_expands_sidebar_and_stages_draft(cx: &m
         s.bot_ui.panel.stale = false;
 
         s.prepare_sidebar_for_bot(&HostId::Local, &cfg.id, cx);
+        assert_eq!(
+            s.sidebar_scope,
+            super::super::SidebarScope::All,
+            "prepare_sidebar_for_bot must reveal the Bots section when Projects scope is active"
+        );
         assert!(
             s.bot_ui.panel.stale,
             "prepare_sidebar_for_bot must mark bot panel stale before async refresh"

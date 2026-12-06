@@ -426,14 +426,17 @@ impl Shell {
     pub(in crate::shell) fn render_bots_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         self.bot_ui.spinners.clear();
+        let expand_full =
+            self.sidebar_scope == crate::shell::SidebarScope::Tools && !self.bot_ui.collapsed;
         let mut section = div()
             .id("bots-section")
             .debug_selector(|| "bots-section".into())
             .role(gpui::Role::Group)
             .aria_label(krill_app_core::i18n::catalog::sidebar::NAV_BOTS.get())
-            .flex_none()
-            // Orca caps the section at 40% of the sidebar; the bot list scrolls inside it.
-            .max_h(gpui::relative(0.4))
+            // Orca caps the section at 40% of the sidebar when Projects are also shown;
+            // in Tools-only scope, let the bot list fill the available sidebar height.
+            .when(expand_full, gpui::Styled::flex_1)
+            .when(!expand_full, |d| d.flex_none().max_h(gpui::relative(0.4)))
             // Orca SidebarBotsSplit: `border-b pb-2` with `worktree-sidebar-divider` tone.
             .border_b_1()
             .border_color(worktree_sidebar_divider(p))

@@ -1196,10 +1196,12 @@ impl Shell {
 
         if in_card {
             let is_split = self.layout.visible().len() > 1;
+            let translucent = krill_app_core::settings::chrome_translucent(cx);
             super::pane_frame::render_pane_card(
                 id,
                 focus_state,
                 is_split,
+                translucent,
                 p,
                 p.background,
                 pane_body,

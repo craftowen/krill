@@ -751,7 +751,7 @@ impl Shell {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(ui::smoked_glass_header_sheen(is_dark)),
+                    .bg(ui::smoked_glass_header_sheen(translucent, is_dark)),
             )
             .child(
                 div()
@@ -760,7 +760,7 @@ impl Shell {
                     .left_0()
                     .right_0()
                     .h(px(1.))
-                    .bg(ui::smoked_glass_bevel(is_dark)),
+                    .bg(ui::smoked_glass_bevel(translucent, is_dark)),
             )
             .when(self.sidebar_collapsed, |d| {
                 d.child(

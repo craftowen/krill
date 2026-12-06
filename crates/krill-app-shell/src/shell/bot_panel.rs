@@ -574,11 +574,14 @@ impl Shell {
             }
         }
         let body: AnyElement = match tab {
-            BotPanelTab::Files => div()
-                .size_full()
-                .bg(p.sidebar)
-                .child(self.diff.clone())
-                .into_any_element(),
+            BotPanelTab::Files => {
+                let translucent = krill_app_core::settings::chrome_translucent(cx);
+                div()
+                    .size_full()
+                    .when(!translucent, |d| d.bg(p.sidebar))
+                    .child(self.diff.clone())
+                    .into_any_element()
+            }
             BotPanelTab::Chats => self.render_bot_chats(bot, width, p, cx).into_any_element(),
             BotPanelTab::Connectors => div().size_full().children(view).into_any_element(),
             BotPanelTab::Home => {

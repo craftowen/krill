@@ -1050,8 +1050,12 @@ pub fn smoked_glass_statusbar(base: Hsla, translucent: bool, is_dark: bool) -> H
 }
 
 /// 상단 통합 헤더(사이드바 헤더·탭 바·우측 패널 헤더)용 미세 유리 광택 그라데이션.
+/// 불투명 모드에서는 투명 배경을 반환해 라이트 테마 헤더를 덮지 않는다.
 #[must_use]
-pub fn smoked_glass_header_sheen(is_dark: bool) -> gpui::Background {
+pub fn smoked_glass_header_sheen(translucent: bool, is_dark: bool) -> gpui::Background {
+    if !translucent {
+        return transparent().into();
+    }
     let (top, bottom) = if is_dark {
         (hexa(0x00ff_ffff, 0.06), hexa(0x00ff_ffff, 0.0))
     } else {
@@ -1065,8 +1069,12 @@ pub fn smoked_glass_header_sheen(is_dark: bool) -> gpui::Background {
 }
 
 /// 창 상단·모달·활성 카드에 얹는 1px 스펙큘러 베벨 하이라이트 선.
+/// 불투명 모드에서는 투명을 반환해 불투명 테마의 색감을 유지한다.
 #[must_use]
-pub const fn smoked_glass_bevel(is_dark: bool) -> Hsla {
+pub const fn smoked_glass_bevel(translucent: bool, is_dark: bool) -> Hsla {
+    if !translucent {
+        return transparent();
+    }
     if is_dark {
         hexa(0x00ff_ffff, 0.14)
     } else {
@@ -2237,8 +2245,10 @@ mod tests {
         assert!((smoked_glass_popover(&DARK, true).a - 0.92).abs() < 1e-4);
         assert!((smoked_glass_popover(&LIGHT, true).a - 0.94).abs() < 1e-4);
 
-        assert!(smoked_glass_bevel(true).a > 0.0 && smoked_glass_bevel(true).a < 0.3);
-        assert!(smoked_glass_bevel(false).a > 0.5);
+        assert!(smoked_glass_bevel(false, true).a.abs() < 1e-6);
+        assert!(smoked_glass_bevel(false, false).a.abs() < 1e-6);
+        assert!(smoked_glass_bevel(true, true).a > 0.0 && smoked_glass_bevel(true, true).a < 0.3);
+        assert!(smoked_glass_bevel(true, false).a > 0.5);
         assert!(smoked_glass_card(&DARK, true).a < 1.0);
         assert!(smoked_glass_segment_track(&DARK, true).a < 1.0);
     }

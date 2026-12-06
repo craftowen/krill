@@ -1001,7 +1001,8 @@ html.keyboard-open .tab-bar,html.keyboard-open .workspace-bottom-bar:not(:focus-
 #mobile-app .chat-meta>.chat-msg-more{display:grid;place-items:center;min-width:var(--touch-target);min-height:var(--touch-target);padding:0;border-radius:6px;color:var(--muted-foreground)}
 .chat-actions-sheet{max-width:320px;width:calc(100vw - 32px);padding:12px 12px calc(12px + max(0px, env(safe-area-inset-bottom) - var(--keyboard-inset,0px)));border:1px solid var(--border);border-radius:var(--radius-md);background:var(--surface-panel);color:var(--foreground)}
 .chat-actions-sheet::backdrop{background:rgb(0 0 0 / 55%)}
-.chat-actions-sheet-list{display:flex;flex-direction:column;gap:8px}
+.chat-actions-sheet>.sheet-handle{margin-bottom:14px}
+.chat-actions-sheet-list{position:relative;display:flex;flex-direction:column;gap:8px}
 .bots-list{display:flex;flex-direction:column;gap:14px}
 .bots-section{display:flex;flex-direction:column;gap:8px}
 .bots-offline-hint{margin:4px 4px 0}
