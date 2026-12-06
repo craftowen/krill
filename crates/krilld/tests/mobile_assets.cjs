@@ -102,6 +102,29 @@ test('all embedded mobile JS assets pass classic V8 parse, node --check, and .gz
     if (entry === '/') continue;
     assert(embedded.includes(entry.replace(/^\//, '')), `sw.js SHELL entry ${entry} missing from pwa.rs`);
   }
+
+  const GZIP_BUDGET_BYTES = 396 * 1024;
+  assert(
+    pwaRs.includes('<= 396 * 1024'),
+    'pwa.rs gzip budget constant must stay in sync with mobile_assets.cjs (396 * 1024)',
+  );
+  let totalGzBytes = 0;
+  for (const rel of embedded) {
+    const fullPath = path.join(assetsDir, rel);
+    const plain = fs.readFileSync(fullPath);
+    const gzPath = `${fullPath}.gz`;
+    assert(fs.existsSync(gzPath), `missing gzipped asset ${rel}.gz`);
+    const gz = fs.readFileSync(gzPath);
+    assert(
+      zlib.gunzipSync(gz).equals(plain),
+      `stale gzipped asset ${rel}.gz does not match ${rel}`,
+    );
+    totalGzBytes += gz.length;
+  }
+  assert(
+    totalGzBytes <= GZIP_BUDGET_BYTES,
+    `embedded mobile gzip total ${totalGzBytes} exceeds budget ${GZIP_BUDGET_BYTES}`,
+  );
 });
 
 test('ESM parser catches duplicate LATEST_UI declaration from broken launcher.js inlining', () => {

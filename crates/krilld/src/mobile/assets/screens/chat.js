@@ -1074,6 +1074,8 @@ const jumpGlyph = svgIcon("arrowDown");
 if (jumpGlyph) jumpBtn.replaceChildren(jumpGlyph);
 function syncJumpButton() {
 jumpBtn.hidden = !entry.items.length || (following && !entry.live);
+// New messages arrived below the reader: mark the jump button instead of moving them.
+jumpBtn.dataset.unread = String(!jumpBtn.hidden && !following && Boolean(entry.unreadFromId));
 }
 const processToggleBtn = button(
 t("Expand all work steps"),
