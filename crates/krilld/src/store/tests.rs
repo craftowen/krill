@@ -1524,3 +1524,71 @@ fn reclaim_empty_segment_recovers_truncated_trailing_segment_after_paused_restar
     assert_eq!(fs::read(&trailing).unwrap(), future);
     fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn unpaused_open_preserves_future_version_segment_and_advances_seq() {
+    let root = tmp("p1a2-future-unpaused");
+    let id = SessionId(33);
+    {
+        let store = Store::open(&root, Limits::default()).unwrap();
+        let mut rec = store.recorder(id, SIZE).unwrap();
+        rec.append(b"before-future");
+        rec.seal();
+    }
+    let mut future = Vec::with_capacity(segment::HEADER_LEN);
+    future.extend_from_slice(&segment::MAGIC);
+    future.extend_from_slice(&99_u16.to_le_bytes());
+    future.push(Base::Continue as u8);
+    future.push(segment::KEYFRAME_NONE);
+    future.extend_from_slice(&id.0.to_le_bytes());
+    future.extend_from_slice(&13_u64.to_le_bytes());
+    future.extend_from_slice(&SIZE.cols.to_le_bytes());
+    future.extend_from_slice(&SIZE.rows.to_le_bytes());
+    future.extend_from_slice(&crc32fast::hash(&future).to_le_bytes());
+    let trailing = root
+        .join("sessions")
+        .join("33.noindex")
+        .join("seg-00000000000000000013.krs");
+    fs::write(&trailing, &future).unwrap();
+
+    // Opening normally (unpaused) must keep the future segment and allocate a non-colliding seq.
+    let store = Store::open(&root, Limits::default()).unwrap();
+    let mut rec = store.recorder(id, SIZE).unwrap();
+    assert_eq!(fs::read(&trailing).unwrap(), future);
+    assert!(
+        rec.seq() > 13,
+        "seq {} must advance past future segment start",
+        rec.seq()
+    );
+    rec.append(b"after-future");
+    rec.seal();
+    assert_eq!(fs::read(&trailing).unwrap(), future);
+    assert!(
+        root.join("sessions")
+            .join("33.noindex")
+            .join(format!("seg-{:020}.krs", rec.seq() - 12))
+            .exists()
+    );
+    fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn write_cleared_preserves_prior_baseline_on_atomic_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tmp("p1a3-cleared-atomic");
+    let session_dir = root.join("session");
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    super::write_cleared(&session_dir, 50_000).unwrap();
+    assert_eq!(super::read_cleared(&session_dir), Some(50_000));
+
+    // Block temp-file creation and verify the existing baseline is never truncated.
+    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let err = super::write_cleared(&session_dir, 60_000).unwrap_err();
+    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(super::read_cleared(&session_dir), Some(50_000));
+    fs::remove_dir_all(&root).ok();
+}

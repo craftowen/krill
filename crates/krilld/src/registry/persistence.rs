@@ -85,7 +85,10 @@ impl StateWriter {
                             state.last_error = None;
                         }
                         drop(state);
-                        let result = write(&bytes);
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            write(&bytes)
+                        }))
+                        .unwrap_or_else(|_| Err(io::Error::other("state persistence panicked")));
                         if let Err(err) = &result {
                             tracing::warn!(
                                 target = label,
@@ -417,6 +420,37 @@ mod tests {
             "flush_saved waited too long during backoff: {:?}",
             started.elapsed()
         );
+        writer.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn panicking_write_keeps_state_writer_alive_for_subsequent_save() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::clone(&count);
+        let writer = StateWriter::start_with_retry(
+            "panic-survive",
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |bytes| {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    n != 0,
+                    "simulated persistence panic on {} bytes",
+                    bytes.len()
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        let v1 = writer.save(b"first".to_vec());
+        let err = writer
+            .flush_saved(Some(v1), Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        let v2 = writer.save(b"second".to_vec());
+        writer
+            .flush_saved(Some(v2), Duration::from_secs(2))
+            .unwrap();
         writer.shutdown(Duration::from_secs(1));
     }
 }

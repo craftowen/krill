@@ -258,6 +258,7 @@ fn duplicate_socket_guard_refuses_takeover_through_symlink_or_unlinked_lock() {
     let mut conn = live.accept().unwrap();
     let (client_hello, _) = handshake(&mut conn, &hello()).unwrap();
     assert_eq!(client_hello.name, "survivor");
+    assert_eq!(conn.write_timeout().unwrap(), Some(HELLO_TIMEOUT));
     drop(conn);
     peer.join().unwrap();
 }

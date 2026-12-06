@@ -230,6 +230,60 @@ fn aborted_upgrade_restores_existing_reader_and_new_session_output() {
     );
 }
 
+#[test]
+fn park_for_shutdown_seals_recorded_output_without_gaps() {
+    const ROLE: &str = "KRILL_TEST_PARK_SHUTDOWN";
+    if std::env::var_os(ROLE).is_none() {
+        let dir = std::env::temp_dir().join(format!("krill-park-shutdown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::pause_tests::park_for_shutdown_seals_recorded_output_without_gaps",
+                "--nocapture",
+            ])
+            .env(ROLE, "1")
+            .env("KRILL_STATE_DIR", &dir)
+            .env("HOME", &dir)
+            .env("USERPROFILE", &dir)
+            .env("LOCALAPPDATA", dir.join("Local"))
+            .env("APPDATA", dir.join("Roaming"))
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("KRILL_STATE_DIR").unwrap()).join("rec");
+    let store = Store::open(&root, crate::store::Limits::default()).unwrap();
+    let reg = crate::registry::Registry::new(None, None);
+    let (session, mut output) = fixture(1, Some(&store));
+    let expected = b"planned-shutdown-line\r\n".repeat(128);
+    output.write_all(&expected).unwrap();
+    wait_for(|| session.tap().pulse().end == expected.len() as u64);
+
+    // Park readers as planned shutdown does (keeping `output` open and checking `store` on disk).
+    crate::rejoin::park_for_shutdown(&reg);
+    assert!(HALTED.load(Ordering::SeqCst));
+    let mut replay = Vec::new();
+    store
+        .raw(SessionId(1), 0, expected.len() as u64, |piece| {
+            match piece {
+                Piece::Data { bytes, .. } => replay.extend(bytes),
+                Piece::Gap { .. } => panic!("planned shutdown park produced gap"),
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(replay, expected);
+    drop(output);
+}
+
 fn wait_for(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while !condition() {
