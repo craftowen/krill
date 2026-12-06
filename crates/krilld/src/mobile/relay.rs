@@ -605,6 +605,18 @@ fn run_once(
     registry: &Weak<Registry>,
     hello: &ServerHello,
 ) -> io::Result<CloseSource> {
+    // 로그인 세션이 없으면 연결을 맺기 전에 거절한다.
+    let session = lock(&shared.state)
+        .account
+        .session
+        .clone()
+        .filter(|session| session.valid(&publication.origin, now_ms()))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Sign in with Google to use the relay",
+            )
+        })?;
     let (tls, host_header, host, port) = parse_origin(&publication.origin)?;
     let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs()?.collect();
     let tcp = connect_any_addr(&addrs, TIMEOUT)?;
@@ -621,17 +633,6 @@ fn run_once(
         Transport::Plain(tcp)
     };
     let path = format!("/r/{}?hash={}", publication.rid, super::pwa::asset_hash());
-    let session = lock(&shared.state)
-        .account
-        .session
-        .clone()
-        .filter(|session| session.valid(&publication.origin, now_ms()))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Sign in with Google to use the relay",
-            )
-        })?;
     if let Err(error) = ws::connect_client(
         &mut transport,
         &host_header,
@@ -650,6 +651,8 @@ fn run_once(
                 state.account.session = None;
                 state.publication.session = None;
                 super::relay_auth::Session::remove(state.account.dir.as_deref()).ok();
+                drop(state);
+                shared.wake();
             }
         }
         return Err(error);
