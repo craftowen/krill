@@ -327,7 +327,11 @@ impl Scan {
             return;
         }
         let content = String::from_utf8_lossy(&bytes);
-        if kind == "Skill" && field(&content, "user-invocable").as_deref() == Some("false") {
+        // agy hides `disable-slash-command: true` skills (swarm worker internals) from `/`.
+        if kind == "Skill"
+            && (field(&content, "user-invocable").as_deref() == Some("false")
+                || field(&content, "disable-slash-command").as_deref() == Some("true"))
+        {
             return;
         }
         let name = if kind == "Skill" {

@@ -4515,8 +4515,9 @@ pub use agent_desktop::{
 use skills::ORCA_SKILL_NAMES;
 pub use skills::{
     ARTIFACTS_REFERENCES, BUILTIN_SKILLS, ORCHESTRATION_REFERENCES, SkillEntry, SkillSyncReport,
-    builtin_skills, canonical_skill_name, install_skill, skill_directories, skill_references,
-    sync_builtin_skills, sync_builtin_skills_at,
+    builtin_skills, canonical_skill_name, install_skill, is_external_skill_conflict,
+    is_unwritable_error, skill_directories, skill_references, sync_builtin_skills,
+    sync_builtin_skills_at,
 };
 
 // ============================================================================

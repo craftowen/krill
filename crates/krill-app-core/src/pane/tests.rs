@@ -739,23 +739,27 @@ fn write_failure_closes_the_connection() {
 #[test]
 fn large_paste_does_not_block_the_caller() {
     let (ours, mut theirs) = UnixStream::pair().unwrap();
+    // 소켓 버퍼를 붙여넣기보다 훨씬 작게 둔다. 소켓 쓰기를 기다리는 구현은 krilld가 읽기 전에는
+    // 끝나지 않아 쓰기 시한(WRITE_TIMEOUT)에 걸려 끊기고 아래 단언에서 실패한다.
+    rustix::net::sockopt::set_socket_send_buffer_size(&ours, 16 << 10).unwrap();
+    rustix::net::sockopt::set_socket_recv_buffer_size(&theirs, 16 << 10).unwrap();
+    let writer = Writer::spawn(ours).unwrap();
+    let queued = Arc::clone(&writer.bytes);
     let mut p = Pane::default();
     p.link(
         SessionId(1),
         9,
-        Writer::spawn(ours).unwrap(),
+        writer,
         input::FEAT_INPUT | FEAT_ROLES,
         Now::get(),
     );
     let paste: Vec<u8> = (0..1 << 20).map(|i: u32| i.to_le_bytes()[1]).collect();
-    let start = std::time::Instant::now();
     assert!(p.input(&paste, Now::get()).is_none());
-    assert!(
-        start.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        start.elapsed()
-    );
     assert!(p.is_linked());
+    // 걸린 시간(부하에 따라 달라진다) 대신 상태로 본다. krilld가 아직 읽지 않았으니 붙여넣기 대부분이
+    // 쓰기 큐에 남은 채 돌아와야 한다.
+    let held = queued.load(Ordering::Relaxed);
+    assert!(held > paste.len() / 2, "{held} bytes queued");
     std::thread::sleep(Duration::from_millis(300)); // 느린 krilld
     let mut got = Vec::new();
     while got.len() < paste.len() {

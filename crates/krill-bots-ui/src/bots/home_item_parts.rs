@@ -7,7 +7,6 @@
 //! @ mentions (`BotItemCommentBox`, `BotItemReplyingTo`).
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -24,13 +23,10 @@ use super::home::grouped;
 use super::rpc::call_checked;
 use super::{OpenSession, View, now_unix_ms};
 use crate::i18n::catalog::bot_home as hm;
-use crate::pull_request::Status as PrStatus;
 use crate::ui;
 
 /// Events Activity shows before "Show earlier" (Orca reads a page of the newest).
 pub(super) const ACTIVITY_PAGE: usize = 30;
-/// A PR chip's state is read again after this.
-const PR_REFRESH_MS: u64 = 60_000;
 
 /// The chat an item is from: the session whose bot made it, else the bot's Home Chat.
 #[derive(Debug, Clone)]
@@ -38,14 +34,6 @@ pub(super) struct ItemChat {
     pub session: Option<SessionId>,
     pub title: String,
     pub home: bool,
-}
-
-/// A PR chip's state as read from GitHub.
-#[derive(Debug, Clone)]
-pub(super) struct PrRead {
-    pub status: Option<PrStatus>,
-    pub title: String,
-    pub at: u64,
 }
 
 /// An open ask of several questions, stepped one line at a time.
@@ -562,64 +550,10 @@ impl View {
         }
     }
 
-    /// The PR's state and title, read once a minute per URL while its item is open.
-    pub(super) fn ensure_pr_reads(&mut self, item: &BotItem, cx: &mut Context<Self>) {
-        // A mock host (tests, previews) never runs gh.
-        if self.rpc_is_mock {
-            return;
-        }
-        let now = now_unix_ms();
-        let urls: Vec<String> = item
-            .links
-            .iter()
-            .filter_map(|l| match l {
-                BotItemLink::Pr(u) if u.starts_with("https://github.com/") => Some(u.clone()),
-                _ => None,
-            })
-            .filter(|u| {
-                self.items
-                    .pr_reads
-                    .get(u)
-                    .is_none_or(|r| now.saturating_sub(r.at) >= PR_REFRESH_MS)
-            })
-            .collect();
-        for url in urls {
-            // Marked read now, so a render while gh runs never starts another.
-            let prior = self.items.pr_reads.get(&url).cloned();
-            self.items.pr_reads.insert(
-                url.clone(),
-                PrRead {
-                    status: prior.as_ref().and_then(|p| p.status.clone()),
-                    title: prior.map(|p| p.title).unwrap_or_default(),
-                    at: now,
-                },
-            );
-            let key = url.clone();
-            cx.spawn(async move |this, cx| {
-                let read = cx
-                    .background_executor()
-                    .spawn(
-                        async move { crate::pull_request::shared().view_url(&url, Instant::now()) },
-                    )
-                    .await;
-                this.update(cx, |this, cx| {
-                    if let Ok((status, title)) = read
-                        && let Some(slot) = this.items.pr_reads.get_mut(&key)
-                    {
-                        slot.status = Some(status);
-                        slot.title = title;
-                        cx.notify();
-                    }
-                })
-                .ok();
-            })
-            .detach();
-        }
-    }
-
     /// Orca's `BotItemLinkChips`: full-width stacked PR/worker cards matching
-    /// `owner-orca-reference.png` (PR merge/open/closed icon + title + `#N`, worker state +
-    /// title + Stop while running; finished workers go last; >2 links expand via `+N more`).
+    /// `owner-orca-reference.png` (PR icon + `PR #N`, no GitHub status reads since 2026-12-07;
+    /// worker state + title + Stop while running; finished workers go last; >2 links expand
+    /// via `+N more`).
     pub(super) fn render_link_chips(
         &self,
         bot: &BotConfig,
@@ -741,58 +675,22 @@ impl View {
                         .into_any_element()
                 }
                 BotItemLink::Pr(url) => {
-                    let read = self.items.pr_reads.get(url);
-                    let number = url
+                    let label = url
                         .rsplit('/')
                         .next()
-                        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-                    let label = read
-                        .map(|r| r.title.clone())
-                        .filter(|t| !t.is_empty())
-                        .or_else(|| number.map(|n| hm::PR_NUMBER.format(&[("n", n)])))
-                        .unwrap_or_else(|| url.clone());
-                    let status = read.and_then(|r| r.status.clone());
-                    let (icon_name, color) = match status {
-                        Some(PrStatus::Merged) => (IconName::GitMerge, p.success),
-                        Some(PrStatus::Open) => (IconName::GitPullRequest, p.success),
-                        Some(PrStatus::Closed) => (IconName::GitPullRequestClosed, p.destructive),
-                        _ => (IconName::GitPullRequest, p.muted_foreground),
-                    };
-                    let tip = [
-                        Some(
-                            status
-                                .as_ref()
-                                .and_then(PrStatus::badge)
-                                .unwrap_or(hm::NOT_READ.get())
-                                .to_owned(),
-                        ),
-                        repo_of(url),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                    let tip = format!("{label} · {tip}");
+                        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                        .map_or_else(|| url.clone(), |n| hm::PR_NUMBER.format(&[("n", n)]));
+                    let tip = repo_of(url)
+                        .map_or_else(|| label.clone(), |repo| format!("{label} · {repo}"));
                     let open = url.clone();
                     card(format!("bot-item-link-{i}").into())
                         .child(
-                            Icon::new(icon_name)
+                            Icon::new(IconName::GitPullRequest)
                                 .size(px(14.))
                                 .flex_none()
-                                .text_color(color),
+                                .text_color(p.muted_foreground),
                         )
                         .child(div().flex_1().min_w_0().truncate().child(label))
-                        .children(
-                            number
-                                .filter(|_| read.is_some_and(|r| !r.title.is_empty()))
-                                .map(|n| {
-                                    div()
-                                        .flex_none()
-                                        .text_size(ui::TEXT_XS)
-                                        .text_color(p.muted_foreground)
-                                        .child(format!("#{n}"))
-                                }),
-                        )
                         .tooltip(move |w, cx| ui::tooltip_view("bot-item-pr", tip.clone(), w, cx))
                         .on_click(move |_, _, cx| {
                             if let Some(clean) = super::sanitize_http_url(&open) {

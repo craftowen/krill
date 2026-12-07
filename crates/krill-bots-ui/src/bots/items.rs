@@ -197,8 +197,6 @@ pub(super) struct ItemsState {
     pub(super) home_rpc_task: Option<gpui::Task<()>>,
     /// Monotonic generation bumped on host/bot switch to discard stale item/home RPC completions.
     pub(super) rpc_gen: u64,
-    /// Home: PR chips' state by URL.
-    pub(super) pr_reads: BTreeMap<String, super::home_item_parts::PrRead>,
     /// Home: "changed {field}" rows opened (`event:field`).
     pub(super) open_changes: std::collections::BTreeSet<String>,
     /// Home: an open ask of several questions, per (item, event).

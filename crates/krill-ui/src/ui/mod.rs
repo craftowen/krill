@@ -7,7 +7,7 @@
 
 mod app_themes;
 
-pub use app_themes::{GRAPHITE, MOCHA, ROSE_PINE, TOKYO_NIGHT, TRENCH};
+pub use app_themes::{GRAPHITE, MIDNIGHT, MOCHA, ROSE_PINE, TOKYO_NIGHT, TRENCH};
 
 pub mod icons;
 pub mod primitives;

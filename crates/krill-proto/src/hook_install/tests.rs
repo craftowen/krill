@@ -599,6 +599,89 @@ fn legacy_opencode_and_pi_receipts_upgrade_in_place_and_uninstall_cleanly() {
         ])
     );
 
+    // Existing v2 OpenCode receipt (3 files) upgrades in place to current marker while preserving
+    // entries added to tui.json after v2 installation.
+    let v2_server =
+        "// Krill managed hook (MK-048) [krill-opencode-hook-v2].\nexport default {};\n";
+    let v2_tui = "// Krill managed hook (MK-048) [krill-opencode-hook-v2].\nexport default {};\n";
+    let tui_url = hooks::path_to_file_url(&tui_plugin).unwrap();
+    let v2_tui_before = serde_json::to_string_pretty(&serde_json::json!({
+        "plugin": ["file:///Users/me/.config/opencode/plugins/orca-opencode-status-tui/tui.js"]
+    }))
+    .unwrap()
+        + "\n";
+    let v2_tui_after = hooks::install_opencode_tui_json(Some(&v2_tui_before), &tui_url).unwrap();
+    let v2_tui_current = serde_json::to_string_pretty(&serde_json::json!({
+        "plugin": [
+            "file:///Users/me/.config/opencode/plugins/orca-opencode-status-tui/tui.js",
+            tui_url,
+            "file:///later/added.js"
+        ]
+    }))
+    .unwrap()
+        + "\n";
+    fs::create_dir_all(tui_plugin.parent().unwrap()).unwrap();
+    fs::write(&server_plugin, v2_server).unwrap();
+    fs::write(&tui_plugin, v2_tui).unwrap();
+    fs::write(&tui_config, &v2_tui_current).unwrap();
+    let v2_receipt = Receipt {
+        agent: "opencode".to_owned(),
+        complete: true,
+        changes: vec![
+            Change {
+                path: server_plugin.clone(),
+                before: None,
+                after: v2_server.to_owned(),
+            },
+            Change {
+                path: tui_plugin.clone(),
+                before: None,
+                after: v2_tui.to_owned(),
+            },
+            Change {
+                path: tui_config.clone(),
+                before: Some(v2_tui_before),
+                after: v2_tui_after,
+            },
+        ],
+        codex: None,
+    };
+    assert!(v2_receipt.needs_upgrade());
+    fs::write(
+        &oc_receipt_path,
+        serde_json::to_string_pretty(&v2_receipt).unwrap() + "\n",
+    )
+    .unwrap();
+    let upgraded_v3 = install_hooks(
+        TargetAgent::Other(Agent::OpenCode),
+        &server_plugin,
+        &home.state(),
+        Path::new("/example/krill"),
+    )
+    .unwrap()
+    .expect("v2 opencode receipt should upgrade to v3");
+    assert!(!upgraded_v3.needs_upgrade());
+    assert!(
+        fs::read_to_string(&server_plugin)
+            .unwrap()
+            .contains(hooks::OPENCODE_HOOK_MARKER)
+    );
+    assert!(
+        fs::read_to_string(&tui_plugin)
+            .unwrap()
+            .contains(hooks::OPENCODE_HOOK_MARKER)
+    );
+    let tui_upgraded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&tui_config).unwrap()).unwrap();
+    assert_eq!(
+        tui_upgraded["plugin"],
+        serde_json::json!([
+            "file:///Users/me/.config/opencode/plugins/orca-opencode-status-tui/tui.js",
+            "file:///later/added.js",
+            tui_url
+        ])
+    );
+
     // Legacy Pi receipt upgrades in place when unmodified, and refuses when user-modified.
     let pi_ext = hooks::pi_extension_path(&home.0.join(".pi/agent"));
     fs::create_dir_all(pi_ext.parent().unwrap()).unwrap();

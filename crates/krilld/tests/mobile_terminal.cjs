@@ -1644,6 +1644,19 @@ async function testFailurePaths(){
   assert.equal(app.style.height,'480px','MkKeyboard.sync updates #mobile-app immediately on re-tap');
   assert.equal(html.style['--keyboard-inset'],'364px','MkKeyboard.sync updates --keyboard-inset');
 
+  // 5) WebKit Bug 254868: <=80px standalone viewport safe-area mismatch must NOT poison --keyboard-inset or pin #mobile-app.
+  viewport.height=844;viewport.offsetTop=0;context.innerHeight=844;app.offsetHeight=844;
+  event(viewport,'resize');await advance(16);
+  assert.equal(html.style['--keyboard-inset'],'0px','reset before sub-threshold test');
+  viewport.height=810; // 34px iOS standalone home-indicator mismatch
+  event(viewport,'resize');await advance(16);
+  assert.equal(html.style['--keyboard-inset'],'0px','<=80px viewport delta does not set --keyboard-inset');
+  assert.equal(app.style.height,'','<=80px viewport delta does not pin #mobile-app');
+  viewport.height=782; // 62px status-bar mismatch
+  event(viewport,'resize');await advance(16);
+  assert.equal(html.style['--keyboard-inset'],'0px','62px standalone mismatch does not eat bottom safe area');
+  assert.equal(app.style.height,'','62px standalone mismatch leaves #mobile-app unpinned');
+
   // Restore clean state.
   context.scrollTo=origScrollTo;
   context.document.activeElement=null;

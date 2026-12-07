@@ -8,8 +8,6 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::Sizable as _;
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_kit_assets::IconName;
 use krill_app_core::i18n::catalog::chat as ctext;
 use krill_app_core::ui;
@@ -515,25 +513,6 @@ fn resolve_file_path(path: &str, cwd: Option<&Path>) -> PathBuf {
     }
 }
 
-fn relative_path_for_diff(path: &str, cwd: Option<&Path>) -> Option<(PathBuf, String)> {
-    let base = cwd?;
-    let candidate = Path::new(path);
-    if candidate.is_absolute() {
-        let rel = candidate.strip_prefix(base).ok()?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.is_empty() {
-            return None;
-        }
-        Some((base.to_path_buf(), rel_str))
-    } else {
-        let clean = path.trim_start_matches("./").replace('\\', "/");
-        if clean.is_empty() || clean.starts_with("..") {
-            return None;
-        }
-        Some((base.to_path_buf(), clean))
-    }
-}
-
 impl Shell {
     /// Memoizes turn diff extraction per `(key, abs_idx)` while `log.content_stamp()` stays
     /// unchanged so scroll/timer re-renders do not re-parse tool payloads every frame.
@@ -569,30 +548,6 @@ impl Shell {
         }
         entry.1.insert(abs_idx, parsed.clone());
         parsed
-    }
-
-    pub(super) fn open_turn_diff_file(
-        &mut self,
-        worktree: PathBuf,
-        relative_path: &str,
-        window: &mut gpui::Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_settings(Some(window), cx);
-        if self.panel_collapsed {
-            self.panel_collapsed = false;
-            self.layout.panel_collapsed = false;
-            self.save();
-        }
-        let local_target = self.local_target();
-        self.diff.update(cx, |d, cx| {
-            if let Some(target) = local_target {
-                d.connect(target, cx);
-            }
-            d.set_visible(true, cx);
-            d.open_diff_file(worktree, relative_path, false, cx);
-        });
-        cx.notify();
     }
 
     pub(super) fn render_turn_diff_card(
@@ -741,17 +696,11 @@ impl Shell {
                 self.chat_bot(key)
                     .and_then(|bot| Self::bot_folder_on(&key.0, bot))
             });
-            let is_local = key.0 == krill_app_core::hosts::HostId::Local;
             let mut file_rows = Vec::with_capacity(summary.files.len());
             for (file_idx, file) in summary.files.iter().enumerate() {
                 let display_path = display_relative_path(&file.path, cwd.as_deref());
                 let full_path = resolve_file_path(&file.path, cwd.as_deref());
                 let open_host = key.0.clone();
-                let diff_target = if is_local {
-                    relative_path_for_diff(&file.path, cwd.as_deref())
-                } else {
-                    None
-                };
 
                 let mut counts = div()
                     .flex_none()
@@ -771,23 +720,6 @@ impl Shell {
                             .child(format!("-{}", file.deleted)),
                     );
                 }
-
-                let diff_btn = diff_target.map(|(wt, rel)| {
-                    Button::new(SharedString::from(format!(
-                        "chat-turn-diff-open-diff-{}-{abs_idx}-{file_idx}",
-                        pane.get()
-                    )))
-                    .debug_selector(|| "chat-turn-diff-open-diff".into())
-                    .icon(IconName::GitCompare)
-                    .tooltip(ctext::TURN_DIFF_OPEN_DIFF_TIP.get())
-                    .accessibility_label(ctext::TURN_DIFF_OPEN_DIFF_TIP.get())
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_turn_diff_file(wt.clone(), &rel, window, cx);
-                    }))
-                });
 
                 let mut left = div()
                     .flex_1()
@@ -860,8 +792,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(counts)
-                            .children(diff_btn),
+                            .child(counts),
                     );
                 file_rows.push(row);
             }

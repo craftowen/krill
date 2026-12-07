@@ -94,7 +94,15 @@ impl Shell {
             .entry(id)
             .or_insert_with(|| {
                 let weak = cx.weak_entity();
-                cx.new(|_| PaneView::new(weak, id))
+                let view = cx.new(|_| PaneView::new(weak, id));
+                // gpui는 렌더 중에 만든 캐시 뷰를 그 뷰의 접근 목록에 넣지 못한다. 그대로 두면 다른
+                // 뷰만 다시 그린 프레임을 한 번 거친 뒤부터 이 패인으로 가는 알림(터미널 출력·hover·
+                // 셸 알림)이 무시된다. 그리기가 끝나면 한 번 더 그려 목록에 올린다.
+                let fresh = view.downgrade();
+                cx.defer(move |cx| {
+                    fresh.update(cx, |_, cx| cx.notify()).ok();
+                });
+                view
             })
             .clone();
         view.cached(StyleRefinement::default().size_full())

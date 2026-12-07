@@ -227,6 +227,36 @@ fn render_counters_and_work_trace_record_terminal_updates(cx: &mut TestAppContex
     }
 }
 
+/// 렌더 중 새로 만든 패인 뷰도 오른쪽 패널만 다시 그린 프레임을 거친 뒤 알림을 받는다.
+/// gpui는 렌더 중 만든 캐시 뷰를 그 뷰의 접근 목록에 넣지 못해, 그런 프레임 뒤에는 새 패인으로
+/// 가는 알림(터미널 출력·hover·셸 알림)이 무시됐다.
+#[gpui::test]
+fn new_pane_view_takes_notifications_after_a_panel_only_frame(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-new-pane-tracked"));
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, krill_app_core::layout::Layout::new_tab);
+        });
+    });
+    cx.run_until_parked();
+    let pane = layout_of(&view, cx).active_tab().focused;
+    assert!(cx.update(|_, cx| pane_view_renders(view.read(cx), pane, cx)) > 0);
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.right_panel_view.update(cx, |_, cx| cx.notify());
+        });
+    });
+    cx.run_until_parked();
+    let before = cx.update(|_, cx| pane_view_renders(view.read(cx), pane, cx));
+    cx.update(|_, cx| view.update(cx, |s, cx| s.notify_pane(pane, cx)));
+    cx.run_until_parked();
+    let after = cx.update(|_, cx| pane_view_renders(view.read(cx), pane, cx));
+    assert!(
+        after > before,
+        "new pane view ignored notify_pane: {before} -> {after}"
+    );
+}
+
 #[gpui::test]
 fn terminal_update_isolates_siblings_and_chrome_while_shell_notify_rerenders_panes(
     cx: &mut TestAppContext,
@@ -1703,7 +1733,7 @@ fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut Tes
             let pane_b = s.layout.focused().unwrap();
             s.begin_pane_rename(pane_b, window, cx);
             assert!(s.pane_rename.is_some());
-            assert!(s.has_workspace_focus_blocker(cx));
+            assert!(s.has_workspace_focus_blocker());
         });
     });
     cx.run_until_parked();
@@ -1721,7 +1751,7 @@ fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut Tes
             s.pane_rename.is_none(),
             "closing renamed pane must clear pane_rename"
         );
-        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(!s.has_workspace_focus_blocker());
         assert!(
             s.focus.is_focused(window),
             "closing renamed pane must restore Shell workspace focus"
@@ -1757,7 +1787,7 @@ fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut Tes
             s.pane_rename.is_none(),
             "switching tabs while pane_rename is active must clear hidden pane_rename"
         );
-        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(!s.has_workspace_focus_blocker());
         assert!(s.focus.is_focused(window));
     });
 
@@ -1766,7 +1796,7 @@ fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut Tes
         view.update(cx, |s, cx| {
             s.begin_tab_rename(1, window, cx);
             assert!(s.tab_rename.is_some());
-            assert!(s.has_workspace_focus_blocker(cx));
+            assert!(s.has_workspace_focus_blocker());
         });
     });
     cx.run_until_parked();
@@ -1784,7 +1814,7 @@ fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut Tes
             s.tab_rename.is_none(),
             "closing renamed tab must clear tab_rename"
         );
-        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(!s.has_workspace_focus_blocker());
         assert!(s.focus.is_focused(window));
     });
 
@@ -1839,7 +1869,7 @@ fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut Tes
             s.tab_rename.is_none(),
             "switching to another workspace must clear hidden tab_rename"
         );
-        assert!(!s.has_workspace_focus_blocker(cx));
+        assert!(!s.has_workspace_focus_blocker());
         assert!(s.focus.is_focused(window));
     });
 
@@ -1855,7 +1885,7 @@ fn layout_changes_clear_orphaned_pane_and_tab_rename_focus_blockers(cx: &mut Tes
                 s.pane_rename.is_none(),
                 "entering Chat View must clear active pane_rename on that pane"
             );
-            assert!(!s.has_workspace_focus_blocker(cx));
+            assert!(!s.has_workspace_focus_blocker());
         });
     });
 }

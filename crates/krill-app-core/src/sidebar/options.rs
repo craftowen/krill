@@ -30,29 +30,53 @@ use crate::ui;
 
 /// 사이드바 워크트리 목록 그룹화 기준.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "StoredGroupBy", into = "StoredGroupBy")]
 pub enum GroupBy {
     #[default]
+    Repo,
+    WorkspaceStatus,
+    None,
+}
+
+/// `sidebar.bin`(postcard)에 쓰는 그룹화 기준. postcard는 변형 순번을 저장하므로 순서를 바꾸거나 지우지 않는다.
+/// `PrStatus`(2026-12-07에 없앤 PR 상태별 묶기)는 프로젝트별 묶기로 읽는다.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum StoredGroupBy {
     Repo,
     WorkspaceStatus,
     PrStatus,
     None,
 }
 
+impl From<StoredGroupBy> for GroupBy {
+    fn from(stored: StoredGroupBy) -> Self {
+        match stored {
+            StoredGroupBy::Repo | StoredGroupBy::PrStatus => Self::Repo,
+            StoredGroupBy::WorkspaceStatus => Self::WorkspaceStatus,
+            StoredGroupBy::None => Self::None,
+        }
+    }
+}
+
+impl From<GroupBy> for StoredGroupBy {
+    fn from(group_by: GroupBy) -> Self {
+        match group_by {
+            GroupBy::Repo => Self::Repo,
+            GroupBy::WorkspaceStatus => Self::WorkspaceStatus,
+            GroupBy::None => Self::None,
+        }
+    }
+}
+
 impl GroupBy {
-    /// Orca `SidebarGroupByToggle` 세그먼트 순서(없음 · 상태 · PR · 프로젝트).
-    pub const SEGMENT_ORDER: [Self; 4] = [
-        Self::None,
-        Self::WorkspaceStatus,
-        Self::PrStatus,
-        Self::Repo,
-    ];
+    /// Orca `SidebarGroupByToggle` 세그먼트 순서(없음 · 상태 · 프로젝트).
+    pub const SEGMENT_ORDER: [Self; 3] = [Self::None, Self::WorkspaceStatus, Self::Repo];
 
     #[must_use]
     pub fn short_label(self) -> &'static str {
         match self {
             Self::None => text::GROUP_BY_SHORT_NONE.get(),
             Self::WorkspaceStatus => text::GROUP_BY_SHORT_STATUS.get(),
-            Self::PrStatus => text::GROUP_BY_SHORT_PR.get(),
             Self::Repo => text::GROUP_BY_SHORT_REPO.get(),
         }
     }
@@ -62,7 +86,6 @@ impl GroupBy {
         match self {
             Self::None => "sidebar-group-by-none",
             Self::WorkspaceStatus => "sidebar-group-by-status",
-            Self::PrStatus => "sidebar-group-by-pr",
             Self::Repo => "sidebar-group-by-repo",
         }
     }
@@ -155,7 +178,6 @@ impl CardLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CardProperty {
     Issue,
-    Pr,
     Comment,
     Ports,
     Branch,
@@ -163,9 +185,8 @@ pub enum CardProperty {
 }
 
 impl CardProperty {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Issue,
-        Self::Pr,
         Self::Comment,
         Self::Ports,
         Self::Branch,
@@ -176,7 +197,6 @@ impl CardProperty {
     pub fn label(self) -> &'static str {
         match self {
             Self::Issue => text::PROP_ISSUE.get(),
-            Self::Pr => text::PROP_PR.get(),
             Self::Comment => text::PROP_COMMENT.get(),
             Self::Ports => text::PROP_PORTS.get(),
             Self::Branch => text::PROP_BRANCH.get(),
@@ -188,7 +208,6 @@ impl CardProperty {
     pub const fn selector(self) -> &'static str {
         match self {
             Self::Issue => "sidebar-prop-issue",
-            Self::Pr => "sidebar-prop-pr",
             Self::Comment => "sidebar-prop-comment",
             Self::Ports => "sidebar-prop-ports",
             Self::Branch => "sidebar-prop-branch",
@@ -205,6 +224,7 @@ impl CardProperty {
 )]
 pub struct CardProperties {
     pub issue: bool,
+    /// 2026-12-07에 없앤 PR 배지 토글. `sidebar.bin`(postcard)은 필드 순서로 읽으므로 자리만 남긴다.
     pub pr: bool,
     pub comment: bool,
     pub ports: bool,
@@ -230,7 +250,6 @@ impl CardProperties {
     pub const fn get(self, prop: CardProperty) -> bool {
         match prop {
             CardProperty::Issue => self.issue,
-            CardProperty::Pr => self.pr,
             CardProperty::Comment => self.comment,
             CardProperty::Ports => self.ports,
             CardProperty::Branch => self.branch,
@@ -241,7 +260,6 @@ impl CardProperties {
     pub const fn set(&mut self, prop: CardProperty, enabled: bool) {
         match prop {
             CardProperty::Issue => self.issue = enabled,
-            CardProperty::Pr => self.pr = enabled,
             CardProperty::Comment => self.comment = enabled,
             CardProperty::Ports => self.ports = enabled,
             CardProperty::Branch => self.branch = enabled,
@@ -256,7 +274,6 @@ impl CardProperties {
     #[must_use]
     pub const fn enabled_count(self) -> usize {
         (self.issue as usize)
-            + (self.pr as usize)
             + (self.comment as usize)
             + (self.ports as usize)
             + (self.branch as usize)
@@ -382,70 +399,57 @@ impl WorkspaceOptions {
     }
 }
 
-/// PR 상태 그룹(`GroupBy::PrStatus`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum PrGroup {
-    Merged,
-    Open,
-    DraftOrNoPr,
-    Closed,
-}
-
-impl PrGroup {
-    pub const ALL: [Self; 4] = [Self::Merged, Self::Open, Self::DraftOrNoPr, Self::Closed];
-
-    #[must_use]
-    pub const fn from_status(
-        status: Option<&crate::pull_request::Status>,
-        has_checkpoint_pr: bool,
-    ) -> Self {
-        match status {
-            Some(crate::pull_request::Status::Merged) => Self::Merged,
-            Some(crate::pull_request::Status::Open) => Self::Open,
-            Some(crate::pull_request::Status::Closed) => Self::Closed,
-            Some(
-                crate::pull_request::Status::Draft
-                | crate::pull_request::Status::NoPr
-                | crate::pull_request::Status::Missing
-                | crate::pull_request::Status::Failed(_),
-            ) => Self::DraftOrNoPr,
-            None => {
-                if has_checkpoint_pr {
-                    Self::Open
-                } else {
-                    Self::DraftOrNoPr
-                }
-            }
-        }
-    }
-
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Merged => text::PR_MERGED.get(),
-            Self::Open => text::PR_OPEN.get(),
-            Self::DraftOrNoPr => text::PR_DRAFT_OR_NONE.get(),
-            Self::Closed => text::PR_CLOSED.get(),
-        }
-    }
-
-    #[must_use]
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::Merged => "pr-merged",
-            Self::Open => "pr-open",
-            Self::DraftOrNoPr => "pr-draft",
-            Self::Closed => "pr-closed",
-        }
-    }
-}
-
-/// 상태별·PR 상태별 그룹 헤더 키.
+/// 상태별 그룹 헤더 키.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredGroupKey", into = "StoredGroupKey")]
 pub enum GroupKey {
     WorkspaceStatus(WorkspaceStatus),
-    PrStatus(PrGroup),
     Pinned,
+}
+
+/// `sidebar.bin`(postcard)에 쓰는 그룹 키. postcard는 변형 순번을 저장하므로 순서를 바꾸거나 지우지 않는다.
+/// `PrStatus`는 2026-12-07에 없앤 PR 상태별 묶기의 접힘 기록이다. 값은 옛 `PrGroup` 순번(postcard varint)이고,
+/// [`deserialize_group_keys`]가 읽으면서 버린다.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum StoredGroupKey {
+    WorkspaceStatus(WorkspaceStatus),
+    PrStatus(u32),
+    Pinned,
+}
+
+impl TryFrom<StoredGroupKey> for GroupKey {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredGroupKey) -> Result<Self, Self::Error> {
+        match stored {
+            StoredGroupKey::WorkspaceStatus(status) => Ok(Self::WorkspaceStatus(status)),
+            StoredGroupKey::Pinned => Ok(Self::Pinned),
+            StoredGroupKey::PrStatus(_) => Err("PR status groups were removed"),
+        }
+    }
+}
+
+impl From<GroupKey> for StoredGroupKey {
+    fn from(key: GroupKey) -> Self {
+        match key {
+            GroupKey::WorkspaceStatus(status) => Self::WorkspaceStatus(status),
+            GroupKey::Pinned => Self::Pinned,
+        }
+    }
+}
+
+/// 접힌 그룹 목록을 읽는다. 옛 PR 상태 그룹은 건너뛰어 나머지 사이드바 상태를 지킨다.
+pub(super) fn deserialize_group_keys<'de, D>(
+    deserializer: D,
+) -> Result<BTreeSet<GroupKey>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let stored = Vec::<StoredGroupKey>::deserialize(deserializer)?;
+    Ok(stored
+        .into_iter()
+        .filter_map(|key| GroupKey::try_from(key).ok())
+        .collect())
 }
 
 impl PartialOrd for GroupKey {
@@ -474,7 +478,6 @@ impl GroupKey {
             Self::WorkspaceStatus(WorkspaceStatus::InProgress) => text::STATUS_IN_PROGRESS.get(),
             Self::WorkspaceStatus(WorkspaceStatus::InReview) => text::STATUS_IN_REVIEW.get(),
             Self::WorkspaceStatus(WorkspaceStatus::Completed) => text::STATUS_COMPLETED.get(),
-            Self::PrStatus(pr) => pr.label(),
             Self::Pinned => text::PINNED_GROUP.get(),
         }
     }
@@ -486,7 +489,6 @@ impl GroupKey {
             Self::WorkspaceStatus(WorkspaceStatus::InProgress) => "status-in-progress",
             Self::WorkspaceStatus(WorkspaceStatus::InReview) => "status-in-review",
             Self::WorkspaceStatus(WorkspaceStatus::Completed) => "status-completed",
-            Self::PrStatus(pr) => pr.slug(),
             Self::Pinned => "pinned",
         }
     }
@@ -503,8 +505,6 @@ pub(super) const WORKSPACE_STATUS_ORDER: [WorkspaceStatus; 4] = [
 #[derive(Default, Clone, Copy)]
 pub(super) struct WorktreeContext<'a> {
     pub meta: Option<&'a Meta>,
-    pub prs: Option<&'a BTreeMap<PathBuf, crate::pull_request::Status>>,
-    pub checkpoint_prs: Option<&'a BTreeSet<PathBuf>>,
     pub statuses: Option<&'a BTreeMap<PathBuf, WorkspaceStatus>>,
     pub updated_at: Option<&'a BTreeMap<PathBuf, u64>>,
     pub created_at: Option<&'a BTreeMap<PathBuf, u64>>,
@@ -1120,59 +1120,6 @@ pub(super) fn rows_with_options<'a>(
                 }
             }
         }
-        GroupBy::PrStatus => {
-            for p in ctx.pending_worktrees {
-                if !is_removed(&p.repo) && options.filters.contains_repo(&p.repo) {
-                    out.push(Row::PendingWorktree {
-                        id: p.id,
-                        repo: p.repo.clone(),
-                        name: p.name.clone(),
-                    });
-                }
-            }
-            let mut buckets: BTreeMap<PrGroup, Vec<&PathBuf>> = BTreeMap::new();
-            for (repo, trees) in &snapshot.trees {
-                if is_removed(repo) || !options.filters.contains_repo(repo) {
-                    continue;
-                }
-                for tree in visible_in_repo(repo, trees) {
-                    let status = ctx.prs.and_then(|m| m.get(tree));
-                    let has_cp = ctx.checkpoint_prs.is_some_and(|set| set.contains(tree));
-                    buckets
-                        .entry(PrGroup::from_status(status, has_cp))
-                        .or_default()
-                        .push(tree);
-                }
-            }
-            for pr_group in PrGroup::ALL {
-                let Some(mut bucket) = buckets.remove(&pr_group).filter(|b| !b.is_empty()) else {
-                    continue;
-                };
-                sort_worktrees(
-                    &mut bucket,
-                    snapshot,
-                    &sessions_by_wt,
-                    prefs,
-                    options.sort_by,
-                    ctx,
-                );
-                let key = GroupKey::PrStatus(pr_group);
-                out.push(Row::GroupHeader {
-                    key,
-                    count: bucket.len(),
-                });
-                if !collapsed_groups.contains(&key) {
-                    let ordered = super::lineage::order_lineage_worktrees(
-                        bucket,
-                        ctx.parents,
-                        ctx.collapsed_lineage,
-                    );
-                    for tree in ordered {
-                        push_worktree_and_sessions(&mut out, tree, &sessions_by_wt, collapsed);
-                    }
-                }
-            }
-        }
         GroupBy::None => {
             for p in ctx.pending_worktrees {
                 if !is_removed(&p.repo) && options.filters.contains_repo(&p.repo) {
@@ -1259,11 +1206,9 @@ pub(super) struct LocalRowsCache {
     store_statuses: BTreeMap<String, String>,
     store_updated: BTreeMap<String, u64>,
     store_unread: BTreeMap<String, bool>,
-    store_prs: BTreeMap<String, u64>,
     statuses: BTreeMap<PathBuf, WorkspaceStatus>,
     updated_at: BTreeMap<PathBuf, u64>,
     unread_worktrees: BTreeSet<PathBuf>,
-    checkpoint_prs: BTreeSet<PathBuf>,
 }
 
 impl LocalRowsCache {
@@ -1301,15 +1246,6 @@ impl LocalRowsCache {
                 .map(|(path, _)| PathBuf::from(path))
                 .collect();
         }
-        if self.store_prs != store.prs {
-            self.store_prs.clone_from(&store.prs);
-            self.checkpoint_prs = store
-                .prs
-                .iter()
-                .filter(|(_, pr)| **pr > 0)
-                .map(|(path, _)| PathBuf::from(path))
-                .collect();
-        }
     }
 }
 
@@ -1329,19 +1265,6 @@ impl Sidebar {
                     status.unwrap_or(WorkspaceStatus::Todo),
                 ))
             }
-            GroupBy::PrStatus => {
-                let checkpoint = if host.is_local() {
-                    let mut derived = self.local_rows_cache.borrow_mut();
-                    derived.refresh(self);
-                    derived.checkpoint_prs.contains(path)
-                } else {
-                    false
-                };
-                Some(GroupKey::PrStatus(PrGroup::from_status(
-                    self.prs.get(path),
-                    checkpoint,
-                )))
-            }
             GroupBy::Repo | GroupBy::None => None,
         }
     }
@@ -1358,8 +1281,6 @@ impl Sidebar {
         let local_project_order = self.project_order_for(&HostId::Local);
         let ctx = WorktreeContext {
             meta: Some(&self.meta),
-            prs: Some(&self.prs),
-            checkpoint_prs: Some(&derived.checkpoint_prs),
             statuses: Some(&derived.statuses),
             updated_at: Some(&derived.updated_at),
             created_at: Some(&self.disk.worktree_created_at),
@@ -1444,7 +1365,6 @@ impl Sidebar {
         let ctx = WorktreeContext {
             pending_worktrees: &pending,
             meta: Some(&remote.meta),
-            prs: Some(&self.prs),
             statuses: Some(&self.worktree_statuses),
             updated_at: Some(&self.worktree_updated_at),
             focused: self
@@ -1517,7 +1437,6 @@ impl Sidebar {
         if !self.disk.initialized {
             let field = match prop {
                 CardProperty::Issue => "card_properties.issue",
-                CardProperty::Pr => "card_properties.pr",
                 CardProperty::Comment => "card_properties.comment",
                 CardProperty::Ports => "card_properties.ports",
                 CardProperty::Branch => "card_properties.branch",
@@ -3197,7 +3116,6 @@ mod projection_tests {
             .updated_at
             .insert("/repo/tree".into(), 12);
         sidebar.disk.store.unread.insert("/repo/tree".into(), true);
-        sidebar.disk.store.prs.insert("/repo/tree".into(), 44);
         sidebar
             .worktree_statuses
             .insert(path.clone(), WorkspaceStatus::InProgress);
@@ -3206,7 +3124,6 @@ mod projection_tests {
         assert_eq!(cache.statuses[&path], WorkspaceStatus::InProgress);
         assert_eq!(cache.updated_at[&path], 12);
         assert!(cache.unread_worktrees.contains(&path));
-        assert!(cache.checkpoint_prs.contains(&path));
         let status = &raw const cache.statuses[&path];
         cache.refresh(&sidebar);
         assert_eq!(status, &raw const cache.statuses[&path]);
@@ -3217,12 +3134,10 @@ mod projection_tests {
             .updated_at
             .insert("/repo/tree".into(), 15);
         sidebar.disk.store.unread.insert("/repo/tree".into(), false);
-        sidebar.disk.store.prs.remove("/repo/tree");
         cache.refresh(&sidebar);
         assert_eq!(cache.statuses[&path], WorkspaceStatus::Completed);
         assert_eq!(cache.updated_at[&path], 15);
         assert!(!cache.unread_worktrees.contains(&path));
-        assert!(!cache.checkpoint_prs.contains(&path));
     }
 
     #[test]

@@ -15,7 +15,7 @@
 
 <p align="center">
   <strong>在原生应用中并行运行多个 CLI 编程 Agent，不用 Electron，也没有 Web 视图。</strong><br/>
-  Claude Code、Codex、Antigravity、Cursor 和 OpenCode 各自拥有独立的 Git worktree 和终端，并提供等待你处理的 Agent 队列和 diff 审查。在我们最新的 10 终端基准测试中（2026-10-28，Krill 0.2.20 对比 Orca 1.4.242，屏幕开启），Krill 的内存占用为 <strong>153.3 MiB</strong>，而 Orca 为 <strong>1,153.6 MiB</strong>，约为 1/7。
+  Claude Code、Codex、Antigravity、Cursor 和 OpenCode 各自拥有独立的 Git worktree 和终端，并提供等待你处理的 Agent 队列。在我们最新的 10 终端基准测试中（2026-10-28，Krill 0.2.20 对比 Orca 1.4.242，屏幕开启），Krill 的内存占用为 <strong>153.3 MiB</strong>，而 Orca 为 <strong>1,153.6 MiB</strong>，约为 1/7。
 </p>
 
 <p align="center">
@@ -106,8 +106,8 @@
 </td>
 <td width="50%" valign="top">
 
-### 2. 并行 Git Worktree 与 Diff 审查
-从侧边栏或通过 `krill worktree new` 为每个任务创建独立的 Git worktree，运行仓库设置脚本前先审查，在 5 个审查标签页（`Changes`、`Files`、`Search`、`Checks`、`History`）中检查变更，并在终端旁直接添加行内 diff 评论。
+### 2. 并行 Git Worktree
+从侧边栏或通过 `krill worktree new` 为每个任务创建独立的 Git worktree，运行仓库设置脚本前先审查，并在终端旁的 3 个标签页（`Files`、`Search`、`History`）中浏览文件、搜索工作区、重新打开过去的对话。
 
 [快速开始 →](GETTING_STARTED.md)
 

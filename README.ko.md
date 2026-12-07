@@ -103,8 +103,8 @@ PC에서 릴레이 연결을 고를 때만 Google 로그인이 필요합니다. 
 </td>
 <td width="50%" valign="top">
 
-### 5. 병렬 Git 워크트리 &amp; 내장 Diff 리뷰
-사이드바나 `krill worktree new`로 작업마다 격리된 Git 워크트리를 만들고, 저장소 setup 스크립트를 검토 후 실행합니다. 터미널 바로 옆 5개 탭(`Changes`, `Files`, `Search`, `Checks`, `History`)에서 변경 파일과 diff를 확인하고 줄 단위 코멘트를 남길 수 있습니다.
+### 5. 병렬 Git 워크트리
+사이드바나 `krill worktree new`로 작업마다 격리된 Git 워크트리를 만들고, 저장소 setup 스크립트를 검토 후 실행합니다. 터미널 바로 옆 3개 탭(`Files`, `Search`, `History`)에서 파일을 둘러보고, 작업 공간을 검색하고, 지난 대화를 다시 열 수 있습니다.
 
 [첫 실행 가이드 →](GETTING_STARTED.ko.md)
 

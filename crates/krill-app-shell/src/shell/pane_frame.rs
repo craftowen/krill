@@ -246,10 +246,9 @@ impl Shell {
     }
 
     #[must_use]
-    pub(super) fn has_workspace_focus_blocker(&self, cx: &App) -> bool {
+    pub(super) fn has_workspace_focus_blocker(&self) -> bool {
         self.modal.is_some()
             || self.dashboard.is_some()
-            || self.diff.read(cx).has_center_diff()
             || self.onboarding.is_some()
             || self.jump.is_some()
             || self.files.has_quick_open()
@@ -276,7 +275,7 @@ impl Shell {
         }
         if !window.is_window_active()
             || !self.security.is_window_active()
-            || self.has_workspace_focus_blocker(cx)
+            || self.has_workspace_focus_blocker()
         {
             return PaneFocusState::Retained;
         }

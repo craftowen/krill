@@ -690,3 +690,27 @@ fn ligatures_break_cleanly_at_cursor_selection_and_bg_boundaries() {
     let split_wide = split_segments_for_ligatures(&wide_plan, Some((1, 1)), Some((0, 2)));
     assert_eq!(split_wide, wide_plan.segments);
 }
+
+#[test]
+fn plan_handles_column_65534_and_oversized_rows_without_overflow() {
+    let total = usize::from(u16::MAX) + 2;
+    let w = wide('한');
+    let mut row = vec![cell(' '); total];
+    row[65_532] = w[0].clone();
+    row[65_533] = w[1].clone();
+    row[65_534] = cell('x');
+    let framed = plan_row(&row, &DEFAULT);
+    assert!(framed.segments.iter().any(|s| s.column == 65_532));
+    assert!(framed.segments.iter().any(|s| s.column == 65_534));
+
+    let mut wide_row = vec![cell(' '); total];
+    wide_row[65_533] = w[0].clone();
+    wide_row[65_534] = w[1].clone();
+    let framed_wide = plan_row(&wide_row, &DEFAULT);
+    assert!(framed_wide.segments.iter().any(|s| s.column == 65_533));
+
+    let mut tail_wide = vec![cell(' '); total];
+    tail_wide[65_534] = w[0].clone();
+    tail_wide[65_535] = w[1].clone();
+    let _ = plan_row(&tail_wide, &DEFAULT);
+}

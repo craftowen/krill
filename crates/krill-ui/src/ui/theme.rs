@@ -629,7 +629,7 @@ pub const TIDEPOOL: Palette = Palette {
     ring: hex(0x005e_81ac),
     sidebar: hex(0x0023_2935),
     sidebar_foreground: hex(0x00e5_e9f0),
-    sidebar_primary: hex(0x005e_81ac),
+    sidebar_primary: hex(0x003b_6391),
     sidebar_primary_foreground: hex(0x00fa_fafa),
     sidebar_accent: hex(0x0032_3a4b),
     sidebar_accent_foreground: hex(0x00e5_e9f0),
@@ -745,7 +745,6 @@ pub enum DarkUiTheme {
     Mocha,
     RosePine,
     Trench,
-    #[default]
     Graphite,
     Pine,
     Amethyst,
@@ -755,11 +754,13 @@ pub enum DarkUiTheme {
     Abyss,
     Tidepool,
     Glow,
+    #[default]
     Midnight,
 }
 
 impl DarkUiTheme {
     pub const ALL: [Self; 14] = [
+        Self::Midnight,
         Self::TokyoNight,
         Self::Mocha,
         Self::RosePine,
@@ -773,7 +774,6 @@ impl DarkUiTheme {
         Self::Abyss,
         Self::Tidepool,
         Self::Glow,
-        Self::Midnight,
     ];
 
     #[must_use]
@@ -1237,11 +1237,11 @@ pub fn terminal_theme(cx: &App) -> TerminalTheme {
     terminal_theme_for_mode(mode, &current_theme_settings(cx))
 }
 
-/// 주어진 [`ThemeMode`]의 기본 팔레트(흑연·[`LIGHT`]). 설정 테마는 [`palette`]가 반영한다.
+/// 주어진 [`ThemeMode`]의 기본 팔레트(자정·[`LIGHT`]). 설정 테마는 [`palette`]가 반영한다.
 #[inline]
 pub const fn palette_for(mode: ThemeMode) -> &'static Palette {
     if matches!(mode, ThemeMode::Dark) {
-        &GRAPHITE
+        &MIDNIGHT
     } else {
         &LIGHT
     }
@@ -1249,7 +1249,7 @@ pub const fn palette_for(mode: ThemeMode) -> &'static Palette {
 
 /// [`apply`]가 설정 테마(`ui_theme_dark`·`ui_theme_light`)로 고른 [`Palette`]를 돌려준다. [`apply`] 전에는 활성
 /// [`ThemeMode`]의 기본 팔레트다.
-/// `gpui_component::init`를 부르지 않은 단위 테스트에서도 패닉 없이 흑연 팔레트로 동작한다.
+/// `gpui_component::init`를 부르지 않은 단위 테스트에서도 패닉 없이 자정 팔레트로 동작한다.
 #[inline]
 pub fn palette(cx: &App) -> &'static Palette {
     if let Some(active) = cx.try_global::<ActivePalette>() {
@@ -1257,7 +1257,7 @@ pub fn palette(cx: &App) -> &'static Palette {
     } else if cx.has_global::<Theme>() {
         palette_for(cx.theme().mode)
     } else {
-        &GRAPHITE
+        &MIDNIGHT
     }
 }
 
@@ -1509,7 +1509,7 @@ mod tests {
         assert!(light.foreground.l < 0.15);
         assert!(dark.foreground.l > 0.90);
         assert_eq!(light, &LIGHT);
-        assert_eq!(dark, &GRAPHITE);
+        assert_eq!(dark, &MIDNIGHT);
     }
 
     #[gpui::test]
@@ -1518,10 +1518,10 @@ mod tests {
             gpui_component::init(cx);
             apply(ThemeMode::Dark, cx);
             assert_eq!(cx.theme().mode, ThemeMode::Dark);
-            assert_eq!(cx.theme().background, GRAPHITE.background);
-            assert_eq!(cx.theme().sidebar, GRAPHITE.sidebar);
-            assert_eq!(cx.theme().tab_bar, GRAPHITE.tab_bar());
-            assert_eq!(cx.theme().tab_active, GRAPHITE.tab_active());
+            assert_eq!(cx.theme().background, MIDNIGHT.background);
+            assert_eq!(cx.theme().sidebar, MIDNIGHT.sidebar);
+            assert_eq!(cx.theme().tab_bar, MIDNIGHT.tab_bar());
+            assert_eq!(cx.theme().tab_active, MIDNIGHT.tab_active());
             assert_eq!(cx.theme().radius, RADIUS_SM);
             assert_ne!(cx.theme().button, cx.theme().button_hover);
             assert_ne!(cx.theme().button_hover, cx.theme().button_active);
@@ -1720,13 +1720,55 @@ mod tests {
                 warning_on_bg >= 4.5,
                 "{name}: warning on background = {warning_on_bg:.2}:1 < 4.5:1"
             );
+            for (pair_name, fg, bg) in [
+                ("card_foreground/card", p.card_foreground, p.card),
+                (
+                    "popover_foreground/popover",
+                    p.popover_foreground,
+                    p.popover,
+                ),
+                (
+                    "primary_foreground/primary",
+                    p.primary_foreground,
+                    p.primary,
+                ),
+                (
+                    "secondary_foreground/secondary",
+                    p.secondary_foreground,
+                    p.secondary,
+                ),
+                ("accent_foreground/accent", p.accent_foreground, p.accent),
+                (
+                    "sidebar_foreground/sidebar",
+                    p.sidebar_foreground,
+                    p.sidebar,
+                ),
+                (
+                    "sidebar_primary_foreground/sidebar_primary",
+                    p.sidebar_primary_foreground,
+                    p.sidebar_primary,
+                ),
+                (
+                    "sidebar_accent_foreground/sidebar_accent",
+                    p.sidebar_accent_foreground,
+                    p.sidebar_accent,
+                ),
+                (
+                    "worktree_sidebar_foreground/worktree_sidebar",
+                    p.worktree_sidebar_foreground,
+                    p.worktree_sidebar,
+                ),
+            ] {
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= 4.5, "{name}: {pair_name} = {ratio:.2}:1 < 4.5:1");
+            }
         }
     }
 
     /// 앱 테마마다 자기 팔레트를 쓰고, 짝 터미널 테마는 같은 밝기(다크·라이트)의 내장 테마다.
     #[test]
     fn ui_themes_map_to_palettes_and_paired_terminal_themes() {
-        assert_eq!(DarkUiTheme::default().palette(), &GRAPHITE);
+        assert_eq!(DarkUiTheme::default().palette(), &MIDNIGHT);
         assert_eq!(LightUiTheme::default().palette(), &LIGHT);
         for theme in DarkUiTheme::ALL {
             let p = theme.palette();
@@ -1948,8 +1990,30 @@ mod tests {
         false
     }
 
+    fn collapse_whitespace_with_lines(src: &str) -> (String, Vec<usize>) {
+        let mut compact = String::with_capacity(src.len());
+        let mut lines = Vec::with_capacity(src.len());
+        let mut line_no = 1usize;
+        for ch in src.chars() {
+            if ch == '\n' {
+                line_no += 1;
+                continue;
+            }
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            let start = compact.len();
+            compact.push(ch);
+            for _ in start..compact.len() {
+                lines.push(line_no);
+            }
+        }
+        (compact, lines)
+    }
+
     fn scan_design_system_violations(rel: &str, src: &str) -> Vec<String> {
         let stripped = strip_comments_and_strings(src);
+        let (compact, compact_lines) = collapse_whitespace_with_lines(&stripped);
         let forbidden = [
             "gpui::rgb(",
             "gpui::rgba(",
@@ -1957,6 +2021,8 @@ mod tests {
             "gpui::black(",
             "gpui::white(",
             "gpui::transparent_black(",
+            "gpui::transparent_white(",
+            "gpui::opaque_grey(",
             "gpui::red(",
             "gpui::green(",
             "gpui::blue(",
@@ -1965,10 +2031,6 @@ mod tests {
             "ui::hexa(",
             "theme::hex(",
             "theme::hexa(",
-            // 비수식 `hex(0x...)` 호출(`use crate::ui::hex;` 임포트 우회, OWE-885).
-            // `worktree::hex(hash)` 같은 비색상 헬퍼와 구분되도록 `0x` 리터럴에만 반응한다.
-            "hex(0x",
-            "hexa(0x",
             // STYLEGUIDE §5.4: `.shadow_lg()` 외 그림자 단계 금지(OWE-885).
             ".shadow_xs(",
             ".shadow_sm(",
@@ -1990,12 +2052,43 @@ mod tests {
             // STYLEGUIDE §6.5: 생 픽셀 아이콘 크기(`.with_size(px(..))`) 대신 `ui::ICON_*` 토큰만 쓴다.
             ".with_size(px(",
             ".with_size(gpui::px(",
+            // STYLEGUIDE §4: 생 문자열 글꼴명 대신 `ui::FONT_UI` / `ui::FONT_MONO` 토큰만 쓴다.
+            ".font_family(\"\"",
         ];
-        let unqualified = ["rgb", "rgba", "hsla", "black", "white", "hex", "hexa"];
+        // 비수식 `hex(0x...)` 호출(`use crate::ui::hex;` 임포트 우회, OWE-885).
+        // `worktree::hex(hash)` 같은 비색상 헬퍼와 구분되도록 `0x` 리터럴에만 반응한다.
+        let line_only_forbidden = ["hex(0x", "hexa(0x"];
+        let unqualified = [
+            "rgb",
+            "rgba",
+            "hsla",
+            "black",
+            "white",
+            "transparent_black",
+            "transparent_white",
+            "red",
+            "green",
+            "blue",
+            "yellow",
+            "opaque_grey",
+            "hex",
+            "hexa",
+        ];
 
         let mut violations = Vec::new();
+        for pat in forbidden {
+            let mut offset = 0usize;
+            while let Some(pos) = compact.get(offset..).and_then(|s| s.find(pat)) {
+                let abs = offset + pos;
+                let line_no = compact_lines.get(abs).copied().unwrap_or(1);
+                violations.push(format!(
+                    "src/{rel}:{line_no}: forbidden `{pat}` (use `crate::ui` tokens per docs/STYLEGUIDE.md)"
+                ));
+                offset = abs + pat.len();
+            }
+        }
         for (line_no, line) in stripped.lines().enumerate() {
-            for pat in forbidden {
+            for pat in line_only_forbidden {
                 if line.contains(pat) {
                     violations.push(format!(
                         "src/{rel}:{}: forbidden `{pat}` (use `crate::ui` tokens per docs/STYLEGUIDE.md)",
@@ -2045,19 +2138,26 @@ mod tests {
             "krill-app",
         ] {
             let src_dir = crates_dir.join(crate_name).join("src");
-            let mut files = Vec::new();
-            collect_rs_files(&src_dir, &mut files);
-            files.sort();
-            for file in files {
-                if file.starts_with(&ui_dir) || file == terminal_rs || file == terminal_tests_rs {
-                    continue;
+            let mut dirs = vec![(src_dir.clone(), "src")];
+            if crate_name == "krill-app" {
+                dirs.push((crates_dir.join(crate_name).join("examples"), "examples"));
+            }
+            for (dir, prefix) in dirs {
+                let mut files = Vec::new();
+                collect_rs_files(&dir, &mut files);
+                files.sort();
+                for file in files {
+                    if file.starts_with(&ui_dir) || file == terminal_rs || file == terminal_tests_rs
+                    {
+                        continue;
+                    }
+                    let content = std::fs::read_to_string(&file).unwrap();
+                    let rel = file.strip_prefix(&dir).unwrap_or(&file);
+                    violations.extend(scan_design_system_violations(
+                        &format!("{crate_name}/{prefix}/{}", rel.display()),
+                        &content,
+                    ));
                 }
-                let content = std::fs::read_to_string(&file).unwrap();
-                let rel = file.strip_prefix(&src_dir).unwrap_or(&file);
-                violations.extend(scan_design_system_violations(
-                    &format!("{crate_name}/{}", rel.display()),
-                    &content,
-                ));
             }
         }
         assert!(
@@ -2077,7 +2177,7 @@ mod tests {
             */
             let s = "gpui::rgb(0x123456) .text_size(px(12.)) rgb(0)";
             let r = r#"hsla(0., 0., 0., 1.) black() Hsla { h: 0. }"#;
-            div().bg(p.background).text_size(ui::TEXT_SM)
+            div().bg(p.background).text_size(ui::TEXT_SM).font_family(ui::FONT_MONO)
             fn tint(p: &Palette) -> gpui::Hsla {
             impl From<Rgb> for Hsla {
             let digest = worktree::hex(hash);
@@ -2101,6 +2201,10 @@ mod tests {
             "div().bg(Rgba{ r: 0., g: 0., b: 0., a: 1. })",
             "let c = gpui::Rgba {",
             "div().border_color(gpui::transparent_black())",
+            "div().border_color(transparent_black())",
+            "div().border_color(transparent_white())",
+            "div().text_color(red())",
+            "div().bg(opaque_grey(0.5, 0.5))",
             "div().text_color(gpui::red())",
             "div().text_color(gpui::green())",
             "div().text_color(gpui::blue())",
@@ -2111,9 +2215,11 @@ mod tests {
             "div().shadow_xl()",
             "div().shadow_2xl()",
             "div().text_size(px(13.))",
+            "div()\n  .text_size(\n    px(13.)\n  )",
             "div().text_size(rems(0.75))",
             "div().text_sm()",
             "Icon::new(IconName::File).with_size(px(14.))",
+            "div().font_family(\"Menlo\")",
         ] {
             let v = scan_design_system_violations("bad.rs", bad);
             assert!(!v.is_empty(), "expected violation for `{bad}`");
@@ -2159,11 +2265,16 @@ mod tests {
         for required in [
             "FONT_UI",
             "FONT_MONO",
+            "TEXT_3XS",
             "TEXT_2XS",
             "TEXT_XS",
             "TEXT_SM",
+            "TEXT_DETAIL",
             "TEXT_MD",
             "TEXT_LG",
+            "TEXT_HEADING",
+            "TEXT_XL",
+            "TEXT_2XL",
             "RADIUS_XS",
             "RADIUS_SM",
             "RADIUS_MD",
@@ -2184,6 +2295,9 @@ mod tests {
             "SWITCH_WIDTH",
             "SWITCH_HEIGHT",
             "SWITCH_THUMB",
+            "SWITCH_COMPACT_WIDTH",
+            "SWITCH_COMPACT_HEIGHT",
+            "SWITCH_COMPACT_THUMB",
             "COMMAND_PALETTE_WIDTH",
             "MODAL_BACKDROP",
             "AGENT_UNREAD",

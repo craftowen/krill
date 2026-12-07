@@ -204,6 +204,23 @@ class WorkflowTests(unittest.TestCase):
             release = nightly.Release({"run_root": root, "target_dir": "/t", "key_file": "/k"}, Path(root))
         self.assertEqual(set(session) & set(release.env), set())
 
+    def test_manual_release_pushes_with_the_user_instruction_without_leaking_it_to_checks(self):
+        reason = "사용자 지시: 지금 릴리스 배포"
+        with tempfile.TemporaryDirectory() as root:
+            config = {"run_root": root, "target_dir": "/t", "key_file": "/k"}
+            with patch.dict(os.environ, {nightly.REASON_ENV: reason}):
+                manual = nightly.Release(config, Path(root))
+            with patch.dict(os.environ):
+                os.environ.pop(nightly.REASON_ENV, None)
+                scheduled = nightly.Release(config, Path(root))
+        self.assertEqual(manual.env["KRILL_ALLOW_PROTECTED_PUSH"], reason)
+        self.assertNotIn(nightly.REASON_ENV, manual.env)
+        self.assertEqual(manual.state["trigger"], "manual: " + reason)
+        self.assertEqual(scheduled.env["KRILL_ALLOW_PROTECTED_PUSH"], nightly.AUTHORIZATION)
+        self.assertEqual(scheduled.state["trigger"], "schedule")
+        self.assertTrue(nightly.outcome({**manual.state, "status": "published", "tag": "v1.2.3"})
+                        .startswith("Krill 수동 릴리스 배포 완료"))
+
     def test_patch_version_is_newer_than_both_workspace_and_latest_release(self):
         self.assertEqual(nightly.bump_version("0.1.2", "0.1.4"), "0.1.5")
         self.assertEqual(nightly.bump_version("0.2.0", "0.1.4"), "0.2.1")
@@ -232,6 +249,7 @@ class PublicationTests(unittest.TestCase):
         self.release.prepare = lambda: (SHA, "release/nightly-test", "0.1.2", BASE)
         self.release.run = self.fake_run
         self.release.wait_ci = self.fake_ci
+        self.release.settle_checks = lambda sha: self.calls.append(("settle", sha))
         preflight = patch.object(nightly, "preflight", return_value=PUB)
         preflight.start()
         self.addCleanup(preflight.stop)
@@ -241,6 +259,9 @@ class PublicationTests(unittest.TestCase):
         downloader = patch("nightly_assets.download_artifact", return_value={"id": 1})
         self.downloader = downloader.start()
         self.addCleanup(downloader.stop)
+        quiet = patch.object(nightly, "QUIET_BUILDS_LOCK", root / "cargo-slots" / "release.lock")
+        quiet.start()
+        self.addCleanup(quiet.stop)
 
     def fake_run(self, *args, **_kwargs):
         args = tuple(map(str, args))
@@ -289,12 +310,47 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.downloader.call_count, 1)
         self.assertTrue(all(call.args[3].endswith("-attempt-2") for call in self.downloader.call_args_list))
 
-    def test_promotion_fast_forwards_dev_to_the_release_commit(self):
+    def test_promotion_fast_forwards_dev_to_the_release_commit_after_publication(self):
         self.release.publish()
-        self.assertIn(("git", "push", "origin", f"{SHA}:refs/heads/dev"), self.calls)
-        self.assertLess(self.calls.index(("git", "push", "origin", f"{SHA}:refs/heads/dev")),
-                        self.calls.index(("wait-ci", "main")))
+        dev = self.calls.index(("git", "push", "origin", f"{SHA}:refs/heads/dev"))
+        publish = next(i for i, call in enumerate(self.calls) if "packaging/publish-github.sh" in call)
+        # dev push CI가 같은 SHA에 돌기 전에 게시해야 게시 가드가 진행 중인 check-run에 막히지 않는다.
+        self.assertLess(self.calls.index(("settle", SHA)), publish)
+        self.assertLess(publish, dev)
         self.assertEqual(self.release.state["dev_sync"], "fast-forwarded")
+
+    def test_failed_publication_after_promotion_still_puts_the_release_commit_on_dev(self):
+        self.failure = "packaging/publish-github.sh"
+        with self.assertRaises(nightly.NightlyError):
+            self.release.publish()
+        self.assertTrue(self.promoted())
+        self.assertIn(("git", "push", "origin", f"{SHA}:refs/heads/dev"), self.calls)
+        self.assertNotEqual(self.release.state["status"], "published")
+
+    def settle_release(self, pages):
+        release = nightly.Release(self.config, self.release.state_dir)
+        release.run = self.fake_run
+        reads = patch.object(nightly, "gh_json", side_effect=pages)
+        reads.start()
+        self.addCleanup(reads.stop)
+        sleep = patch.object(nightly.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        return release
+
+    def test_publication_waits_for_every_run_on_the_sha_and_reruns_a_cancelled_one_once(self):
+        def page(*runs):
+            return [{"workflow_runs": [{"id": run_id, "status": status, "conclusion": conclusion, "run_attempt": attempt}
+                                       for run_id, status, conclusion, attempt in runs]}]
+        release = self.settle_release([
+            page((1, "completed", "success", 1), (2, "in_progress", None, 1)),
+            page((1, "completed", "success", 1), (2, "completed", "cancelled", 1)),
+            page((1, "completed", "success", 1), (2, "queued", None, 2)),
+            page((1, "completed", "success", 1), (2, "completed", "success", 2)),
+        ])
+        release.settle_checks(SHA)
+        self.assertEqual([call for call in self.calls if call[:3] == ("gh", "run", "rerun")],
+                         [("gh", "run", "rerun", "2", "--repo", "o/r")])
 
     def test_moved_dev_gets_a_merge_and_a_failed_sync_does_not_block_publication(self):
         self.dev = "d" * 40
@@ -320,6 +376,71 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(len(reruns), 1)
         self.assertNotIn("--failed", reruns[0])
         self.assertFalse(any(call[:3] == ("gh", "workflow", "run") for call in self.calls))
+
+    def quiet_lock_free(self):
+        with nightly.QUIET_BUILDS_LOCK.open("a") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            return True
+
+    def test_local_validation_pauses_other_builds_but_not_its_own_cargo(self):
+        held = []
+        original = self.release.run
+        def observe(*args, **kwargs):
+            if "validate" in map(str, args):
+                held.append(not self.quiet_lock_free())
+            return original(*args, **kwargs)
+        self.release.run = observe
+        self.release.publish()
+        self.assertEqual(held, [True])
+        self.assertTrue(self.quiet_lock_free())
+        self.assertEqual(self.release.env["KRILL_RELEASE_BUILD"], "1")
+
+    def ci_release(self, outcomes):
+        release = nightly.Release(self.config, self.release.state_dir)
+        release.run = self.fake_run
+        evidence = patch.object(nightly, "Evidence")
+        evidence.start().return_value.proof.side_effect = outcomes
+        self.addCleanup(evidence.stop)
+        sleep = patch.object(nightly.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        return release
+
+    def test_failed_candidate_ci_is_rerun_once_in_place_instead_of_restarting_the_cycle(self):
+        first = {"id": 7, "run_attempt": 1, "conclusion": "failure", "html_url": "https://example.invalid/7"}
+        release = self.ci_release([nightly.FailedRun(first), nightly.FailedRun(first), nightly.Pending("rerun queued"),
+                                   {"run_id": 7, "attempt": 2}])
+        self.assertEqual(release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"}),
+                         {"ci-macos.yml": {"run_id": 7, "attempt": 2}})
+        reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
+        self.assertEqual(reruns, [("gh", "run", "rerun", "7", "--repo", "o/r")])
+        self.assertEqual(release.state["ci_reruns"], [7])
+
+    def test_several_failed_workflows_are_rerun_in_the_same_poll(self):
+        polls = {"ci-macos.yml": 0, "ci-windows.yml": 0}
+        def proof(workflow, *_args, **_kwargs):
+            polls[workflow] += 1
+            run_id = 1 if workflow == "ci-macos.yml" else 2
+            if polls[workflow] == 1:
+                raise nightly.FailedRun({"id": run_id, "run_attempt": 1, "conclusion": "failure"})
+            return {"run_id": run_id, "attempt": 2}
+        release = self.ci_release(proof)
+        release.wait_ci(SHA, "release/nightly", set(polls))
+        reruns = [call[3] for call in self.calls if call[:3] == ("gh", "run", "rerun")]
+        self.assertEqual(reruns, ["1", "2"])
+        self.assertEqual(polls, {"ci-macos.yml": 2, "ci-windows.yml": 2})
+
+    def test_second_failure_after_the_rerun_stops_the_release(self):
+        first = {"id": 7, "run_attempt": 1, "conclusion": "failure"}
+        release = self.ci_release([nightly.FailedRun(first), nightly.Pending("rerun queued"),
+                                   nightly.FailedRun({**first, "run_attempt": 2})])
+        with self.assertRaisesRegex(nightly.NightlyError, "failed again"):
+            release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"})
+        self.assertEqual(len([call for call in self.calls if call[:3] == ("gh", "run", "rerun")]), 1)
 
     def test_readback_failure_cannot_mark_published(self):
         original = self.release.run
@@ -516,6 +637,11 @@ class SnapshotTests(unittest.TestCase):
             with patch.object(nightly, "command", side_effect=local_command):
                 release, (sha, _branch, version, base) = prepare()
                 self.assertEqual(version, "0.1.2")
+                # 게시와 dev 반영 전에 멈춤: 후보가 main에만 올라갔다. dev에 main이 없어도 멈추지 않고 이어 간다.
+                git(release.work, "push", "origin", f"{sha}:refs/heads/main")
+                release, again = prepare()
+                self.assertEqual(again, (sha, nightly.CANDIDATE_BRANCH, "0.1.2", base))
+                self.assertTrue(release.state["resumed"])
                 # 게시 전 멈춤: 후보가 main과 dev에 이미 올라갔다.
                 git(release.work, "push", "origin", f"{sha}:refs/heads/main", f"{sha}:refs/heads/dev")
                 release, again = prepare()
@@ -764,6 +890,54 @@ class RecoveryTests(unittest.TestCase):
             finally:
                 signal.signal(signal.SIGTERM, previous_handler)
                 timer.join()
+
+
+class StartTests(unittest.TestCase):
+    """수동 출고는 설치된 실행기를 세션과 분리해 띄우고 바로 돌아와야 한다(터미널이 닫혀도 계속 진행)."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.config = self.root / "config.json"
+        self.config.write_text("{}")
+        self.report = self.root / "runner.json"
+        for name, value in (("LOGS", self.root / "logs"), ("START_GRACE", 1)):
+            patcher = patch.object(nightly, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def install_runner(self, body):
+        (self.root / "nightly.py").write_text("import json, os, sys, time\n" + body)
+
+    def test_runner_is_detached_from_the_caller_session_and_receives_the_reason(self):
+        self.install_runner(
+            f"json.dump({{'argv': sys.argv[1:], 'sid': os.getsid(0), 'reason': os.environ.get({nightly.REASON_ENV!r})}},"
+            f" open({str(self.report)!r}, 'w'))\ntime.sleep(30)\n")
+        pid = nightly.start(self.config, "사용자 지시: 릴리스")
+        self.addCleanup(lambda: os.kill(pid, signal.SIGKILL))
+        for _ in range(100):
+            if self.report.exists() and self.report.stat().st_size:
+                break
+            time.sleep(0.05)
+        report = json.loads(self.report.read_text())
+        self.assertEqual(report["argv"], ["run", "--config", str(self.config)])
+        self.assertEqual(report["reason"], "사용자 지시: 릴리스")
+        self.assertNotEqual(report["sid"], os.getsid(0))
+        self.assertEqual(report["sid"], pid)
+
+    def test_start_refuses_without_reason_runner_or_while_a_release_runs_and_reports_early_exit(self):
+        with self.assertRaisesRegex(nightly.NightlyError, "--reason"):
+            nightly.start(self.config, " ")
+        with self.assertRaisesRegex(nightly.NightlyError, "not installed"):
+            nightly.start(self.config, "사용자 지시")
+        self.install_runner("sys.exit(3)\n")
+        with (self.root / "run.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(nightly.NightlyError, "already in progress"):
+                nightly.start(self.config, "사용자 지시")
+        with self.assertRaisesRegex(nightly.NightlyError, r"exited early \(3\)"):
+            nightly.start(self.config, "사용자 지시")
 
 
 class NotifyTests(unittest.TestCase):

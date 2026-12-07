@@ -68,7 +68,7 @@ impl Tunnel {
         listener.set_nonblocking(true)?;
         let args = keepalive_args(opts);
         let Process {
-            child,
+            mut child,
             stdin,
             mut stdout,
             mut stderr,
@@ -93,7 +93,7 @@ impl Tunnel {
             })?;
         let stderr_tail = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let stderr_sink = Arc::clone(&stderr_tail);
-        thread::Builder::new()
+        let stderr_reader = thread::Builder::new()
             .name("ssh-keepalive-stderr".into())
             .spawn(move || {
                 const CAP: usize = 16 * 1024;
@@ -110,22 +110,31 @@ impl Tunnel {
                     }
                 }
             })?;
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?
-            .map_err(|error| {
-                let detail = stderr_tail
-                    .lock()
-                    .ok()
-                    .map(|raw| String::from_utf8_lossy(&raw).trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let message = match detail {
-                    Some(detail) => {
-                        format!("ssh forwarding to {} failed: {detail}", opts.destination)
-                    }
-                    None => format!("ssh forwarding to {} failed: {error}", opts.destination),
-                };
-                io::Error::new(error.kind(), message)
-            })?;
+        let ready = rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))
+            .and_then(|result| result);
+        if let Err(error) = ready {
+            // Unix 터널처럼 ssh가 끝나고 stderr를 다 읽은 뒤에 메시지를 만든다. 먼저 읽으면
+            // `Permission denied`를 놓쳐 인증 실패 백오프가 걸리지 않는다.
+            drop(stdin);
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while matches!(child.0.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            child.stop();
+            stderr_reader.join().ok();
+            let detail = stderr_tail
+                .lock()
+                .ok()
+                .map(|raw| String::from_utf8_lossy(&raw).trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let message = match detail {
+                Some(detail) => format!("ssh forwarding to {} failed: {detail}", opts.destination),
+                None => format!("ssh forwarding to {} failed: {error}", opts.destination),
+            };
+            return Err(io::Error::new(error.kind(), message));
+        }
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
         let opts = opts.clone();

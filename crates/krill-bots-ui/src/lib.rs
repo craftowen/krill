@@ -3,8 +3,7 @@
 // 기존 `bots/*.rs`의 `crate::ui`, `crate::i18n`, `crate::settings` 등 참조를
 // 파일 무수정으로 유지하면서 공개 API는 `agent_models`·`bots`만 노출한다.
 pub(crate) use krill_app_core::{
-    accounts, hosts, i18n, jump, local_time, onboarding, platform, pull_request, settings,
-    terminal, ui,
+    accounts, hosts, i18n, jump, local_time, onboarding, platform, settings, terminal, ui,
 };
 
 pub mod agent_models;

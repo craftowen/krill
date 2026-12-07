@@ -338,12 +338,8 @@ pub fn sync_builtin_skills(directories: &[PathBuf]) -> SkillSyncReport {
                     report.busy.push(dir.clone());
                     break;
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-                    ) || (cfg!(unix) && error.raw_os_error() == Some(1)) =>
-                {
+                // 루트 자체가 막혔을 때만 이 루트를 건너뛴다. 스킬 폴더 하나만 막혔으면 실패로 적고 나머지를 깐다.
+                Err(error) if is_unwritable_error(&error) && root_is_unwritable(dir) => {
                     break;
                 }
                 Err(error) if is_external_skill_conflict(&error) => {
@@ -364,7 +360,22 @@ pub fn sync_builtin_skills(directories: &[PathBuf]) -> SkillSyncReport {
     report
 }
 
-fn is_external_skill_conflict(error: &io::Error) -> bool {
+pub fn is_unwritable_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    ) || (cfg!(unix) && error.raw_os_error() == Some(1))
+}
+
+fn root_is_unwritable(dir: &Path) -> bool {
+    let lock = dir.join(".krill-skills.lock");
+    regular_or_missing(&lock).unwrap_or(false)
+        && fs::create_dir_all(dir)
+            .and_then(|()| skill_lock(&lock).map(drop))
+            .is_err_and(|error| is_unwritable_error(&error))
+}
+
+pub fn is_external_skill_conflict(error: &io::Error) -> bool {
     let msg = error.to_string();
     (error.kind() == io::ErrorKind::AlreadyExists
         && msg == "skill paths belong to external skills or symlinks")

@@ -19,7 +19,6 @@ enum Kind {
     SidebarNotice,
     SidebarPreferenceError,
     SidebarPollError,
-    SidebarPrGuidance,
     Stalled,
     StartupStall,
     AccountInput,
@@ -36,7 +35,6 @@ impl Kind {
             Self::SidebarNotice => "sidebar-notice".into(),
             Self::SidebarPreferenceError => "sidebar-preference-error".into(),
             Self::SidebarPollError => "sidebar-poll-error".into(),
-            Self::SidebarPrGuidance => "sidebar-pr-guidance".into(),
             Self::Stalled => "stalled".into(),
             Self::StartupStall => "agent-startup-stall".into(),
             Self::AccountInput => "account-input-recovery".into(),
@@ -76,13 +74,12 @@ impl Shell {
             self.account_holds.get(&(hold.host.clone(), hold.session)) == Some(hold)
         });
         let mut current = Vec::new();
-        let (sb_notice, sb_pref_err, sb_poll_err, sb_pr_guidance) = {
+        let (sb_notice, sb_pref_err, sb_poll_err) = {
             let sb = self.sidebar.read(cx);
             (
                 sb.notice().map(str::to_owned),
                 sb.preference_error().map(str::to_owned),
                 sb.poll_error_notice().map(str::to_owned),
-                sb.pr_guidance().map(str::to_owned),
             )
         };
         for (kind, message) in [
@@ -96,7 +93,6 @@ impl Shell {
             (Kind::SidebarNotice, sb_notice),
             (Kind::SidebarPreferenceError, sb_pref_err),
             (Kind::SidebarPollError, sb_poll_err),
-            (Kind::SidebarPrGuidance, sb_pr_guidance),
             (Kind::Stalled, self.stalled_banner()),
             (Kind::StartupStall, self.startup_stall_banner(cx)),
         ] {
@@ -190,9 +186,7 @@ impl Shell {
                     // resolved or dismissed. One-shot notices use the stack's 5s timer.
                     let note = note.autohide(matches!(
                         kind,
-                        Kind::Notice
-                            | Kind::SidebarNotice
-                            | Kind::SidebarPrGuidance
+                        Kind::Notice | Kind::SidebarNotice
                     ));
                     let marker = kind.key();
                     let note = note.content(move |_, _, _| {
@@ -213,7 +207,6 @@ impl Shell {
                             | Kind::SidebarNotice
                             | Kind::SidebarPreferenceError
                             | Kind::SidebarPollError
-                            | Kind::SidebarPrGuidance
                     ) {
                         let click_shell = close_shell.clone();
                         let click_value = value.clone();
@@ -245,13 +238,6 @@ impl Shell {
                                             this.sidebar.update(cx, |sb, cx| {
                                                 if sb.poll_error() == Some(message.as_str()) {
                                                     sb.clear_poll_error(cx);
-                                                }
-                                            });
-                                        }
-                                        (Kind::SidebarPrGuidance, Value::Text(message)) => {
-                                            this.sidebar.update(cx, |sb, cx| {
-                                                if sb.pr_guidance() == Some(message.as_str()) {
-                                                    sb.dismiss_pr_guidance(cx);
                                                 }
                                             });
                                         }
@@ -356,13 +342,6 @@ impl Shell {
                                 this.sidebar.update(cx, |sb, cx| {
                                     if sb.poll_error() == Some(message.as_str()) {
                                         sb.clear_poll_error(cx);
-                                    }
-                                });
-                            }
-                            (Kind::SidebarPrGuidance, Value::Text(message)) => {
-                                this.sidebar.update(cx, |sb, cx| {
-                                    if sb.pr_guidance() == Some(message.as_str()) {
-                                        sb.dismiss_pr_guidance(cx);
                                     }
                                 });
                             }

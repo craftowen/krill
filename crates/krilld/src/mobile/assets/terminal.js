@@ -150,27 +150,32 @@ globalThis.MkKeyboard = (() => {
       lastResetKey = "";
     }
     // iOS can keep the page panned above the keyboard, so the app follows the visual viewport.
-    const nextTop = height > 0 ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0,
+    // Ignore <=80px viewport deltas (e.g. WebKit Bug 254868 standalone safe-area mismatch or Safari chrome)
+    // so non-keyboard deltas never poison --keyboard-inset or eat bottom safe-area padding.
+    const rawTop = height > 0 ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0,
+      keyboardOpen = next + rawTop > 80,
+      effectiveNext = keyboardOpen ? next : 0,
+      nextTop = keyboardOpen ? rawTop : 0,
       topChanged = nextTop !== top;
     if (topChanged) {
       top = nextTop;
       doc?.documentElement?.style.setProperty("--viewport-top", `${top}px`);
     }
-    const changed = next !== inset,
+    const changed = effectiveNext !== inset,
       notify = changed || topChanged || resized;
     resized = false;
     if (changed) {
-      inset = next;
+      inset = effectiveNext;
       doc?.documentElement?.style.setProperty("--keyboard-inset", `${inset}px`);
     }
-    if (changed || topChanged)
+    if (changed || topChanged || height > 0)
       doc?.documentElement?.classList?.toggle?.(
         "keyboard-open",
         inset + top > 80,
       );
     const app = appNode();
     if (app?.style) {
-      if (height > 0 && unzoomed() && vv.height > 0) {
+      if (keyboardOpen && height > 0 && unzoomed() && vv.height > 0) {
         const vh = `${Math.max(120, Math.round(vv.height))}px`,
           vt = `${nextTop}px`;
         if (

@@ -590,3 +590,34 @@ fn broken_pipe_exits_zero() {
         assert!(!err.contains("panicked"), "{err}");
     }
 }
+
+#[test]
+fn ls_and_search_broken_pipe_exit_zero() {
+    let dir = state_dir("epipe-ls-search");
+    let first = doctor(&dir);
+    let out = stdout(&first);
+    assert!(first.status.success(), "{out}");
+    let _d = Daemon::new(instance(&out), dir.clone());
+
+    for args in [["ls"].as_slice(), ["search", "krill"].as_slice()] {
+        let mut child = {
+            let _g = SPAWN.lock().unwrap();
+            Command::new(MK)
+                .args(args)
+                .env("KRILL_STATE_DIR", &dir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        drop(child.stdout.take());
+        let done = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&done.stderr);
+        assert!(
+            done.status.success(),
+            "args={args:?} status={:?} stderr={err}",
+            done.status.code()
+        );
+        assert!(!err.contains("panicked"), "{err}");
+    }
+}

@@ -15,7 +15,7 @@
 
 <p align="center">
   <strong>複数の CLI コーディングエージェントを、ネイティブアプリで並行実行。Electron も Web ビューも使いません。</strong><br/>
-  Claude Code、Codex、Antigravity、Cursor、OpenCode にそれぞれ Git worktree とターミナルを割り当て、あなたの対応を待っているエージェントのキューと diff レビューを備えています。最新の 10 ターミナルベンチマーク（2026-10-28、Krill 0.2.20 対 Orca 1.4.242、画面オン）では、Krill のメモリ使用量は Orca の <strong>1,153.6 MiB</strong> に対して <strong>153.3 MiB</strong> で、約 1/7 でした。
+  Claude Code、Codex、Antigravity、Cursor、OpenCode にそれぞれ Git worktree とターミナルを割り当て、あなたの対応を待っているエージェントのキューを備えています。最新の 10 ターミナルベンチマーク（2026-10-28、Krill 0.2.20 対 Orca 1.4.242、画面オン）では、Krill のメモリ使用量は Orca の <strong>1,153.6 MiB</strong> に対して <strong>153.3 MiB</strong> で、約 1/7 でした。
 </p>
 
 <p align="center">
@@ -106,8 +106,8 @@
 </td>
 <td width="50%" valign="top">
 
-### 2. 並行 Git Worktree と Diff レビュー
-サイドバーまたは `krill worktree new` からタスクごとに分離された Git worktree を作成し、リポジトリのセットアップスクリプトを実行前に確認し、5 つのレビュータブ（`Changes`、`Files`、`Search`、`Checks`、`History`）で変更を調べ、ターミナルのすぐ横でインライン diff コメントを付けられます。
+### 2. 並行 Git Worktree
+サイドバーまたは `krill worktree new` からタスクごとに分離された Git worktree を作成し、リポジトリのセットアップスクリプトを実行前に確認し、ターミナルのすぐ横の 3 つのタブ（`Files`、`Search`、`History`）でファイルを見て、ワークスペースを検索し、過去の会話を開き直せます。
 
 [はじめに →](GETTING_STARTED.md)
 

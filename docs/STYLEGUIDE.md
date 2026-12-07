@@ -12,7 +12,7 @@
 
 Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 끊김 없이 병렬 실행하는 macOS 데스크톱 앱이다. 앱이 죽거나 업데이트돼도 세션은 살아남는다. 시각적 정체성은 **심해의 고요 위 하나의 살아 있는 점**이다 — 크롬은 푸른 기 도는 심해 뉴트럴로 물러나고, 코랄은 Krill 자신(로고)에만, 상태색은 의미(에이전트 작업/질문/차단/완료, 파괴적 동작, Git 변경 장식)에만 쓰며, 세션 보존은 경고가 아닌 `preserve` 톤으로 보여 준다.
 
-앱 화면의 대부분은 터미널 격자, Diff 뷰, 코드 에디터가 차지하므로 Krill 자체의 크롬은 뒤로 물러나 콘텐츠를 감싸는 액자 역할을 해야 한다.
+앱 화면의 대부분은 터미널 격자와 코드 에디터가 차지하므로 Krill 자체의 크롬은 뒤로 물러나 콘텐츠를 감싸는 액자 역할을 해야 한다.
 
 확신이 서지 않을 때의 기본 원칙:
 1. 유채색을 찾기 전에 **`muted` / `accent` / `border`**를 먼저 쓴다.
@@ -121,7 +121,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 ### 3.5 앱 테마 (`DarkUiTheme` / `LightUiTheme`)
 
 - 앱 색 조합은 다크·라이트 모드마다 하나씩 고른다(설정 > 일반 > 모양 · 인터페이스의 `다크 테마`·`라이트 테마`, 설정 키 `ui_theme_dark`·`ui_theme_light`). 모드 선택(다크·라이트·시스템, 기본 다크)은 그대로 `theme`이 맡는다.
-- 다크 기본은 **흑연**(`GRAPHITE`), 라이트 기본은 **종이**(`PAPER`)다. 설정 파일에 `ui_theme_dark`가 이미 저장된 사용자는 저장된 값을 그대로 쓴다. 다크 목록: 야광(`TOKYO_NIGHT`) · 모카(`MOCHA`) · 들장미(`ROSE_PINE`) · 해구(`TRENCH`) · 흑연(`GRAPHITE`) · 해송(`PINE`) · 자수정(`AMETHYST`) · 이탄(`PEAT`) · 황혼(`DUSK`) · 심해(`DARK`, 기존 색 유지) · 심연(`ABYSS`) · 조수(`TIDEPOOL`) · 발광(`GLOW`) · 자정(`MIDNIGHT`). 라이트 목록: 종이(`PAPER`) · 기본(`LIGHT`, 기존 색 유지) · 월광 · 석회 · 청자 · 빙하.
+- 다크 기본은 **자정**(`MIDNIGHT`, GitHub Primer 다크 색으로 사이드바·탭바·터미널이 한 면), 라이트 기본은 **종이**(`PAPER`)다. 설정 파일에 `ui_theme_dark`가 이미 저장된 사용자는 저장된 값을 그대로 쓴다. 다크 목록: 자정(`MIDNIGHT`) · 야광(`TOKYO_NIGHT`) · 모카(`MOCHA`) · 들장미(`ROSE_PINE`) · 해구(`TRENCH`) · 흑연(`GRAPHITE`) · 해송(`PINE`) · 자수정(`AMETHYST`) · 이탄(`PEAT`) · 황혼(`DUSK`) · 심해(`DARK`, 기존 색 유지) · 심연(`ABYSS`) · 조수(`TIDEPOOL`) · 발광(`GLOW`). 라이트 목록: 종이(`PAPER`) · 기본(`LIGHT`, 기존 색 유지) · 월광 · 석회 · 청자 · 빙하.
 - 선택지가 4개를 넘는 테마 목록은 `DropdownMenu` / `PopupMenuItem`으로 표시하며 현재 항목에 체크하고 트리거에는 드롭다운 화살표를 둔다. 모드(다크·라이트·시스템)는 기존 세그먼트 컨트롤을 유지한다.
 - 새 팔레트는 [`ui/app_themes.rs`](../crates/krill-app/src/ui/app_themes.rs)에 둔다. 공통 `Palette`의 의미·치수는 그대로다.
 
@@ -143,7 +143,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 | 자정 | `MIDNIGHT` | `#0d1117` | `#0d1117` | `GitHub Dark` |
 
 - 테마는 `Palette` 값만 바꾼다. 반경·간격·글자 크기 상수는 모든 테마가 같다. 새 테마도 `Palette` 상수 하나와 짝 터미널 테마 하나로 추가하고, `text_tokens_meet_wcag_aa_on_every_surface` 목록에 넣어 대비를 고정한다.
-- `ui::palette(cx)`는 `ui::apply`가 고른 팔레트를 전역으로 들고 있다가 돌려준다(렌더마다 설정을 복제하지 않는다). `ui::palette_for(mode)`는 모드 기본 팔레트(`TOKYO_NIGHT`·`PAPER`)만 돌려주므로 화면 코드는 `ui::palette(cx)`를 쓴다.
+- `ui::palette(cx)`는 `ui::apply`가 고른 팔레트를 전역으로 들고 있다가 돌려준다(렌더마다 설정을 복제하지 않는다). `ui::palette_for(mode)`는 모드 기본 팔레트(`MIDNIGHT`·`LIGHT`)만 돌려주므로 화면 코드는 `ui::palette(cx)`를 쓴다.
 - 앱 테마 키가 없으면 새 기본값을 쓰고, 명시적으로 저장된 기존 앱·터미널 선택은 유지한다. 터미널 테마 키가 없으면 선택된 앱 테마의 짝을 쓴다.
 - 앱 테마를 바꿀 때 그 모드의 터미널 테마가 이전 앱 테마의 짝이면 새 짝으로 함께 바꾸고, 사용자가 다른 터미널 테마를 골라 두었으면 그대로 두고 행에 `맞추기` 버튼을 보인다(`Settings::set_ui_theme_dark`·`set_ui_theme_light`·`match_terminal_theme`).
 
@@ -157,11 +157,14 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 
 | 상수 | 기준 크기 (줌 100%) | Orca 대응 | 용도 |
 |---|---|---|---|
+| `TEXT_3XS` | `10px` (`0.625rem`) | `text-3xs` | 배지·미세 캡션 별칭(`TEXT_2XS`와 동일 크기) |
 | `TEXT_2XS` | `10px` (`0.625rem`) | `text-3xs` / `text-[10px]` | 배지, 카운터(`+N`), 미세 캡션, SHA 해시, 상태 알약, 사이드바 서브에이전트 줄 |
 | `TEXT_XS` | `11px` (`0.6875rem`) | `text-2xs` / `text-[11px]` | 사이드바 섹션 머리글, 사이드바 세션 행(Orca 에이전트 행 `text-[11px]`), 폼 설명문(`muted_foreground`), 키캡, 상태 바 |
 | `TEXT_SM` | `12px` (`0.75rem`) | `text-xs` / `12px` | 설정 행 제목, 탭 라벨, 파일 경로, 부가 텍스트, 기본 고정폭 크기, 사이드바 워크트리 카드 제목 |
+| `TEXT_DETAIL` | `12.5px` (`0.78125rem`) | `text-[12.5px]` | 대화·상세 보조 메타데이터 |
 | `TEXT_MD` | `13px` (`0.8125rem`) | `13px` | 사이드바 프로젝트 머리줄, 밀도 높은 목록 행, 앱 기본 글자 크기(`theme.font_size`) |
 | `TEXT_LG` | `14px` (`0.875rem`) | `text-sm` / `14px` | 모달 대화상자 제목, 온보딩·관리자 페이지 주요 제목 |
+| `TEXT_HEADING` | `15px` (`0.9375rem`) | `text-[15px]` | 봇 항목 상세 제목·모달 부제목 |
 | `TEXT_XL` | `18px` (`1.125rem`) | `text-lg` | Orca식 생성 대화상자 제목(새 봇) |
 | `TEXT_2XL` | `24px` (`1.5rem`) | `text-2xl` | 대화상자의 주인공 입력(새 봇 이름) |
 
@@ -215,7 +218,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
   - 설정 화면 좌측 탐색 열 너비: 모달 폭 `60rem` 이상 `SETTINGS_NAV_WIDTH = 248px`, 그 아래 `SETTINGS_NAV_WIDTH_NARROW = 10.5rem`(줌 100%에서 168px). 우측 본문 열 최대 너비 `SETTINGS_CONTENT_MAX_WIDTH = 1120px` (별도 창에서 초대형 모니터의 과도한 행 길이 방지). 제목 띠는 두지 않는다. "설정"은 탐색 열 위, 탭 이름과 닫기는 본문 위 머리 띠(`SETTINGS_BAND_HEIGHT = 44px`, 좁으면 `SETTINGS_BAND_HEIGHT_NARROW = 40px`)에 두고, 하위 페이지는 머리 띠 앞에 부모로 돌아가는 버튼을 붙인다. 부제는 본문 첫 줄이다. 모달 폭이 `42.5rem` 미만(줌 100%에서 680px)이면 탐색 열 대신 탭 선택 드롭다운과 검색을 머리 띠 아래에 표시하고 본문 좌우 여백을 `SPACE_4`로 줄인다. 기준이 rem이라 UI 줌을 높이면 그만큼 일찍 좁아진다.
   - 설정 검색: 입력하는 순간 본문이 맞은 설정 목록으로 바뀌고 탭 본문은 만들지 않는다. 탐색 열 탭은 자리를 지키며 맞은 개수를 붙이거나 흐려진다. ↑↓로 고르고 Enter나 클릭으로 그 행까지 간 뒤 검색어를 비운다. Esc는 검색어를 지우고, 비어 있으면 설정을 닫는다.
   - 채팅 대화와 입력창은 `CHAT_CONTENT_MAX_WIDTH = 46rem`(줌 100%에서 736px)의 같은 중앙 열에 정렬한다. 좁은 칸에서는 가용 폭을 채우며 가로로 넘치지 않는다(Orca `--chat-content-max-width`).
-  - 토글 스위치(`ui::switch`) 치수: 트랙 `SWITCH_WIDTH = 36px` × `SWITCH_HEIGHT = 20px`, 썸 지름 `SWITCH_THUMB = 14px`
+  - 토글 스위치(`ui::switch`) 치수: 트랙 `SWITCH_WIDTH = 32px` × `SWITCH_HEIGHT = 18px`, 썸 지름 `SWITCH_THUMB = 14px` (콤팩트 `ui::switch_compact`: `SWITCH_COMPACT_WIDTH = 24px` × `SWITCH_COMPACT_HEIGHT = 14px`, 썸 `SWITCH_COMPACT_THUMB = 10px`)
   - 상단 커맨드/Jump 팔레트 너비: `COMMAND_PALETTE_WIDTH = 900px`
   - 세션 기록은 우측 패널의 탭으로 열며 `PANEL_DEFAULT_WIDTH`와 사용자가 조절한 패널 폭을 따른다. 목록은 남은 높이 전체를 스크롤 영역으로 사용하고, 바깥 클릭으로 닫지 않는다.
   - 팝아웃 기본 크기: `FLOATING_SIZE = 640×400`. 인앱 대시보드는 창 가장자리 16px 여백 안에서 `DASHBOARD_SIZE = 1800×1100`까지 확장한다. 레인은 `DASHBOARD_LANE_MIN_WIDTH = 240px` 이상을 유지하고, 좁은 창에서는 가로로 스크롤하며 각 레인의 카드는 세로로 스크롤한다.
@@ -284,7 +287,7 @@ Orca와 동일하게 그림자는 꼭 필요한 곳에만 3단계로 제한한�
   - 작업 중 스피너 모양은 Orca 3/4 링 대신 **테이퍼드 코멧 링**(은은한 배경 트랙 + 연속 알파 꼬리 + 둥근 선두, `RING_SVG`)이다.
   - **접근성 감속(`cx.reduce_motion()`)**: 움직임 감속이 켜져 있으면 멈춘 코멧 꼬리가 고장처럼 보이지 않도록 닫힌 정적 링(`RING_FULL_SVG`, 0fps)으로 대체한다.
 - **워크트리 상태 요약 (`ui::status::summary_element`)**: 주의를 요하는 순서(`Waiting` → `Blocked` → `Working` → `Done` → `Exited` → `Unknown`)로 최대 3개 그룹(`MAX_GROUPS`), 그룹당 최대 3개 에이전트 아이콘(`MAX_GROUP_ICONS`)을 간격을 두고 나란히 그리고 나머지는 `+N`으로 축약한다. 세션 목록을 펼치면 요약 바는 세션 개수와 접기 화살표로 바뀐다. 접힘·펼침 모두 요약 바와 그룹에 별도 배경·테두리를 두지 않는다(알약 없음). 행 호버·선택과 활성 워크트리 표면(`worktree_sidebar` 배경 + `worktree_sidebar_border` 1px)은 유지한다.
-- **사이드바 카드 배지**: `기본` 표시와 배지 줄(체크포인트·호스트·이슈·포트·PR)은 배경·테두리 없는 `TEXT_XS` `muted_foreground` 글자다(포트만 `success`). 세션 행은 상태 글리프·에이전트 아이콘·제목·경과 시간만 상시 보이고, 계정 라벨이 없는 계정 전환 버튼은 행 호버 때만 보인다.
+- **사이드바 카드 배지**: `기본` 표시와 배지 줄(체크포인트·호스트·이슈·포트)은 배경·테두리 없는 `TEXT_XS` `muted_foreground` 글자다(포트만 `success`). 세션 행은 상태 글리프·에이전트 아이콘·제목·경과 시간만 상시 보이고, 계정 라벨이 없는 계정 전환 버튼은 행 호버 때만 보인다.
 
 ### 6.5 프로바이더 아이콘 (Provider & Agent Icons — OWE-875)
 
