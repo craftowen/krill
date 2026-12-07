@@ -10211,7 +10211,7 @@ impl Render for Shell {
             }))
             // OWE-871: 2차원 분할에서 상하좌우 기하 방향으로 포커스를 옮긴다.
             .on_action(cx.listener(|this, _: &FocusPaneLeft, _, cx| {
-                if this.has_blocking_overlay() {
+                if this.has_blocking_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.change(true, cx, |l| {
@@ -10219,7 +10219,7 @@ impl Render for Shell {
                 });
             }))
             .on_action(cx.listener(|this, _: &FocusPaneRight, _, cx| {
-                if this.has_blocking_overlay() {
+                if this.has_blocking_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.change(true, cx, |l| {
@@ -10227,7 +10227,7 @@ impl Render for Shell {
                 });
             }))
             .on_action(cx.listener(|this, _: &FocusPaneUp, _, cx| {
-                if this.has_blocking_overlay() {
+                if this.has_blocking_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.change(true, cx, |l| {
@@ -10235,7 +10235,7 @@ impl Render for Shell {
                 });
             }))
             .on_action(cx.listener(|this, _: &FocusPaneDown, _, cx| {
-                if this.has_blocking_overlay() {
+                if this.has_blocking_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.change(true, cx, |l| {
@@ -10453,7 +10453,7 @@ impl Render for Shell {
                 this.begin_tab_rename(this.layout.active(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateWorkspace1, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if !this.jump_to_palette_row(0, cx) {
@@ -10462,7 +10462,7 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateWorkspace2, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if !this.jump_to_palette_row(1, cx) {
@@ -10471,7 +10471,7 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateWorkspace3, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if !this.jump_to_palette_row(2, cx) {
@@ -10480,7 +10480,7 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateWorkspace4, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if !this.jump_to_palette_row(3, cx) {
@@ -10489,7 +10489,7 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateWorkspace5, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if !this.jump_to_palette_row(4, cx) {
@@ -10498,7 +10498,7 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateWorkspace6, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if !this.jump_to_palette_row(5, cx) {
@@ -10507,7 +10507,7 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateWorkspace7, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if !this.jump_to_palette_row(6, cx) {
@@ -10516,7 +10516,7 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateWorkspace8, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if !this.jump_to_palette_row(7, cx) {
@@ -10525,7 +10525,7 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateWorkspace9, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 if !this.jump_to_palette_row(8, cx) {
@@ -10534,55 +10534,55 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab1, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.activate_tab_index(0, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateTab2, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.activate_tab_index(1, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateTab3, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.activate_tab_index(2, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateTab4, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.activate_tab_index(3, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateTab5, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.activate_tab_index(4, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateTab6, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.activate_tab_index(5, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateTab7, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.activate_tab_index(6, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateTab8, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.activate_tab_index(7, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateTab9, _, cx| {
-                if this.has_dialog_or_viewer_overlay() {
+                if this.has_dialog_or_viewer_overlay() || this.dashboard.is_some() {
                     return;
                 }
                 this.activate_tab_index(8, cx);

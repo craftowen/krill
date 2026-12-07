@@ -16,6 +16,9 @@ use crate::hosts::HostId;
 
 /// 분할 칸·옆 열의 최소 크기(pt). T3 #11 기준.
 pub const MIN_PANE_PX: f32 = 50.0;
+/// 분할 트리 최대 깊이. 칸 렌더가 깊이만큼 재귀하므로 이보다 깊으면 앱 스택이 넘친다
+/// (2 MiB 테스트 스레드에서 40단이 넘쳤다).
+pub const MAX_SPLIT_DEPTH: usize = 16;
 
 const FILE_NAME: &str = "layout.bin";
 /// 파일 첫 바이트. 형식을 바꾸면 올리고, 모르는 버전은 기본 레이아웃으로 시작한다.
@@ -216,16 +219,42 @@ impl PaneTree {
         }
     }
 
-    fn ratios_valid(&self) -> bool {
-        match self {
-            Self::Leaf(_) => true,
-            Self::Split {
+    fn within_depth_and_valid_ratios(&self) -> bool {
+        let mut stack = vec![(self, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > MAX_SPLIT_DEPTH {
+                return false;
+            }
+            if let Self::Split {
                 ratio,
                 first,
                 second,
                 ..
-            } => *ratio > 0.0 && *ratio < 1.0 && first.ratios_valid() && second.ratios_valid(),
+            } = node
+            {
+                if !(*ratio > 0.0 && *ratio < 1.0) {
+                    return false;
+                }
+                stack.push((first, depth + 1));
+                stack.push((second, depth + 1));
+            }
         }
+        true
+    }
+
+    fn leaf_depth(&self, target: PaneId) -> Option<usize> {
+        let mut stack = vec![(self, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            match node {
+                Self::Leaf(id) if *id == target => return Some(depth),
+                Self::Leaf(_) => {}
+                Self::Split { first, second, .. } => {
+                    stack.push((first, depth + 1));
+                    stack.push((second, depth + 1));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -1793,6 +1822,13 @@ impl Layout {
             self.new_tab();
             return;
         };
+        if self.tabs[self.active]
+            .root
+            .leaf_depth(focused)
+            .is_none_or(|depth| depth >= MAX_SPLIT_DEPTH)
+        {
+            return;
+        }
         let launch = self.inherited_launch();
         let host = self.host(focused).clone();
         let new = self.alloc_pane();
@@ -2076,7 +2112,7 @@ impl Layout {
         let tabs_ok = self.tabs.iter().all(|tab| {
             let start = seen.len();
             tab.root.leaves(&mut seen);
-            tab.root.ratios_valid() && seen[start..].contains(&tab.focused)
+            tab.root.within_depth_and_valid_ratios() && seen[start..].contains(&tab.focused)
         });
         let ids_ok = seen.iter().all(|id| id.0 < self.next_pane) && {
             let mut sorted: Vec<u32> = seen.iter().map(|id| id.0).collect();
@@ -2591,6 +2627,40 @@ mod leaf_mru_tests {
         );
         assert_eq!(layout.file_state(p_b), None);
         assert!(layout.is_valid());
+    }
+
+    #[test]
+    fn split_caps_depth_at_max_split_depth_and_validation_rejects_deeper_trees() {
+        let mut layout = Layout::default();
+        for _ in 0..(MAX_SPLIT_DEPTH + 4) {
+            layout.split(Axis::Horizontal);
+        }
+        assert_eq!(
+            layout.visible().len(),
+            MAX_SPLIT_DEPTH + 1,
+            "splitting repeatedly must stop once leaf reaches MAX_SPLIT_DEPTH={MAX_SPLIT_DEPTH}"
+        );
+        assert!(layout.is_valid());
+
+        // Construct a deeper tree than MAX_SPLIT_DEPTH iteratively and verify validation rejects it
+        // cleanly without relying on unbounded recursion.
+        let mut deep = PaneTree::Leaf(PaneId(0));
+        let limit = MAX_SPLIT_DEPTH + 8;
+        for next_id in 1..=limit {
+            let leaf = PaneId(u32::try_from(next_id).unwrap());
+            deep = PaneTree::Split {
+                axis: Axis::Vertical,
+                ratio: 0.5,
+                first: Box::new(deep),
+                second: Box::new(PaneTree::Leaf(leaf)),
+            };
+        }
+        assert!(!deep.within_depth_and_valid_ratios());
+        let mut malformed = Layout::default();
+        malformed.tabs[0].root = deep;
+        malformed.tabs[0].focused = PaneId(0);
+        malformed.next_pane = u32::try_from(limit + 1).unwrap();
+        assert!(!malformed.is_valid());
     }
 }
 

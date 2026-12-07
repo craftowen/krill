@@ -175,6 +175,8 @@ pub(super) struct BotGroupUiState {
     pub rooms: HashMap<GroupRoomKey, RoomState>,
     pub last_seen_ms: HashMap<(HostId, String), u64>,
     poll_timer: Option<Task<()>>,
+    /// In-flight `NewGroupThread`; a second click while it runs is ignored (no duplicate threads).
+    pub(super) create_thread_task: Option<Task<()>>,
 }
 
 /// Returns true when a bot session's label belongs to `group_id` (and `thread_id`, if specified),
@@ -1003,6 +1005,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bot_ui.group_chat.create_thread_task.is_some() {
+            return;
+        }
         let Some(rpc) = self.bot_rpc_on(host) else {
             self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
             cx.notify();
@@ -1011,6 +1016,8 @@ impl Shell {
         let host_owned = host.clone();
         let window_handle = window.window_handle();
         let gid = group_id.clone();
+        let launch_tab = self.layout.active();
+        let launch_pane = self.layout.focused();
         let prior_threads: HashSet<String> = self
             .bot_ui
             .group_chat
@@ -1020,7 +1027,7 @@ impl Shell {
             .filter_map(|(_, r)| r.room.as_ref())
             .flat_map(|rv| rv.threads.iter().map(|t| t.thread_id.clone()))
             .collect();
-        cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -1034,6 +1041,12 @@ impl Shell {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.bot_ui.group_chat.create_thread_task = None;
+                // The user may have moved on while the RPC ran; open the thread only where they started.
+                let same_context = !this.has_blocking_overlay()
+                    && this.dashboard.is_none()
+                    && this.layout.active() == launch_tab
+                    && this.layout.focused() == launch_pane;
                 match res {
                     Ok(BotRpcResponse::GroupView(view)) => {
                         let newest = view
@@ -1047,7 +1060,15 @@ impl Shell {
                             })
                             .map(|t| t.thread_id.clone());
                         let _ = window_handle;
-                        this.open_bot_group_on(&host_owned, &group_id, newest.as_deref(), None, cx);
+                        if same_context {
+                            this.open_bot_group_on(
+                                &host_owned,
+                                &group_id,
+                                newest.as_deref(),
+                                None,
+                                cx,
+                            );
+                        }
                         this.refresh_bots_for_host(&host_owned, true, cx);
                     }
                     Ok(BotRpcResponse::GroupRoom(view)) => {
@@ -1062,7 +1083,15 @@ impl Shell {
                             })
                             .or_else(|| view.threads.first().map(|t| t.thread_id.clone()));
                         let _ = window_handle;
-                        this.open_bot_group_on(&host_owned, &group_id, newest.as_deref(), None, cx);
+                        if same_context {
+                            this.open_bot_group_on(
+                                &host_owned,
+                                &group_id,
+                                newest.as_deref(),
+                                None,
+                                cx,
+                            );
+                        }
                         this.refresh_bots_for_host(&host_owned, true, cx);
                     }
                     Ok(_) => {
@@ -1073,8 +1102,8 @@ impl Shell {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
+        self.bot_ui.group_chat.create_thread_task = Some(task);
     }
 
     fn ensure_group_poll_timer(&mut self, cx: &mut Context<Self>) {

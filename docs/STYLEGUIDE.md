@@ -157,11 +157,14 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 
 | 상수 | 기준 크기 (줌 100%) | Orca 대응 | 용도 |
 |---|---|---|---|
+| `TEXT_3XS` | `10px` (`0.625rem`) | `text-3xs` | 배지·미세 캡션 별칭(`TEXT_2XS`와 동일 크기) |
 | `TEXT_2XS` | `10px` (`0.625rem`) | `text-3xs` / `text-[10px]` | 배지, 카운터(`+N`), 미세 캡션, SHA 해시, 상태 알약, 사이드바 서브에이전트 줄 |
 | `TEXT_XS` | `11px` (`0.6875rem`) | `text-2xs` / `text-[11px]` | 사이드바 섹션 머리글, 사이드바 세션 행(Orca 에이전트 행 `text-[11px]`), 폼 설명문(`muted_foreground`), 키캡, 상태 바 |
 | `TEXT_SM` | `12px` (`0.75rem`) | `text-xs` / `12px` | 설정 행 제목, 탭 라벨, 파일 경로, 부가 텍스트, 기본 고정폭 크기, 사이드바 워크트리 카드 제목 |
+| `TEXT_DETAIL` | `12.5px` (`0.78125rem`) | `text-[12.5px]` | 대화·상세 보조 메타데이터 |
 | `TEXT_MD` | `13px` (`0.8125rem`) | `13px` | 사이드바 프로젝트 머리줄, 밀도 높은 목록 행, 앱 기본 글자 크기(`theme.font_size`) |
 | `TEXT_LG` | `14px` (`0.875rem`) | `text-sm` / `14px` | 모달 대화상자 제목, 온보딩·관리자 페이지 주요 제목 |
+| `TEXT_HEADING` | `15px` (`0.9375rem`) | `text-[15px]` | 봇 항목 상세 제목·모달 부제목 |
 | `TEXT_XL` | `18px` (`1.125rem`) | `text-lg` | Orca식 생성 대화상자 제목(새 봇) |
 | `TEXT_2XL` | `24px` (`1.5rem`) | `text-2xl` | 대화상자의 주인공 입력(새 봇 이름) |
 
@@ -215,7 +218,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
   - 설정 화면 좌측 탐색 열 너비: 모달 폭 `60rem` 이상 `SETTINGS_NAV_WIDTH = 248px`, 그 아래 `SETTINGS_NAV_WIDTH_NARROW = 10.5rem`(줌 100%에서 168px). 우측 본문 열 최대 너비 `SETTINGS_CONTENT_MAX_WIDTH = 1120px` (별도 창에서 초대형 모니터의 과도한 행 길이 방지). 제목 띠는 두지 않는다. "설정"은 탐색 열 위, 탭 이름과 닫기는 본문 위 머리 띠(`SETTINGS_BAND_HEIGHT = 44px`, 좁으면 `SETTINGS_BAND_HEIGHT_NARROW = 40px`)에 두고, 하위 페이지는 머리 띠 앞에 부모로 돌아가는 버튼을 붙인다. 부제는 본문 첫 줄이다. 모달 폭이 `42.5rem` 미만(줌 100%에서 680px)이면 탐색 열 대신 탭 선택 드롭다운과 검색을 머리 띠 아래에 표시하고 본문 좌우 여백을 `SPACE_4`로 줄인다. 기준이 rem이라 UI 줌을 높이면 그만큼 일찍 좁아진다.
   - 설정 검색: 입력하는 순간 본문이 맞은 설정 목록으로 바뀌고 탭 본문은 만들지 않는다. 탐색 열 탭은 자리를 지키며 맞은 개수를 붙이거나 흐려진다. ↑↓로 고르고 Enter나 클릭으로 그 행까지 간 뒤 검색어를 비운다. Esc는 검색어를 지우고, 비어 있으면 설정을 닫는다.
   - 채팅 대화와 입력창은 `CHAT_CONTENT_MAX_WIDTH = 46rem`(줌 100%에서 736px)의 같은 중앙 열에 정렬한다. 좁은 칸에서는 가용 폭을 채우며 가로로 넘치지 않는다(Orca `--chat-content-max-width`).
-  - 토글 스위치(`ui::switch`) 치수: 트랙 `SWITCH_WIDTH = 36px` × `SWITCH_HEIGHT = 20px`, 썸 지름 `SWITCH_THUMB = 14px`
+  - 토글 스위치(`ui::switch`) 치수: 트랙 `SWITCH_WIDTH = 32px` × `SWITCH_HEIGHT = 18px`, 썸 지름 `SWITCH_THUMB = 14px` (콤팩트 `ui::switch_compact`: `SWITCH_COMPACT_WIDTH = 24px` × `SWITCH_COMPACT_HEIGHT = 14px`, 썸 `SWITCH_COMPACT_THUMB = 10px`)
   - 상단 커맨드/Jump 팔레트 너비: `COMMAND_PALETTE_WIDTH = 900px`
   - 세션 기록은 우측 패널의 탭으로 열며 `PANEL_DEFAULT_WIDTH`와 사용자가 조절한 패널 폭을 따른다. 목록은 남은 높이 전체를 스크롤 영역으로 사용하고, 바깥 클릭으로 닫지 않는다.
   - 팝아웃 기본 크기: `FLOATING_SIZE = 640×400`. 인앱 대시보드는 창 가장자리 16px 여백 안에서 `DASHBOARD_SIZE = 1800×1100`까지 확장한다. 레인은 `DASHBOARD_LANE_MIN_WIDTH = 240px` 이상을 유지하고, 좁은 창에서는 가로로 스크롤하며 각 레인의 카드는 세로로 스크롤한다.

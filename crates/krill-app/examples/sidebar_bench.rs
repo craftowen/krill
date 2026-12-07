@@ -41,8 +41,8 @@ impl Render for Bench {
         div()
             .relative()
             .size_full()
-            .font_family("Menlo")
-            .text_sm()
+            .font_family(krill_app::ui::FONT_MONO)
+            .text_size(krill_app::ui::TEXT_SM)
             .child(self.sidebar.clone())
             .child(
                 canvas(
@@ -62,7 +62,7 @@ impl Render for Bench {
 fn main() -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let result = failed.clone();
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(krill_app::ui::icons::AppAssets).run(move |cx: &mut App| {
         gpui_component::init(cx);
         let trees: Vec<_> = (0..250).map(|i| PathBuf::from(format!("/repo/branch-{i:03}"))).collect();
         let sessions = trees.iter().take(249).enumerate().filter_map(|(i, p)| Some(Session {
