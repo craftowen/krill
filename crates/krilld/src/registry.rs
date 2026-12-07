@@ -5059,9 +5059,11 @@ impl Registry {
         let entry = state.sessions.get(&id).ok_or(io::ErrorKind::NotFound)?;
         if state.exited.contains_key(&id)
             || entry.session.is_closed()
-            || self.agents.account_binding_retiring(id)
             || self.status.get(id).state == control::AgentState::Exited
         {
+            return Err(io::Error::other("Session has exited."));
+        }
+        if self.agents.account_binding_retiring(id) {
             return Err(io::Error::other(
                 "Wait for the running agent to become idle",
             ));

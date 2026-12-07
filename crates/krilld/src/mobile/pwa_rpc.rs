@@ -883,6 +883,8 @@ enum Action {
     SetEffort {
         session: u64,
         effort: String,
+        #[serde(default)]
+        model: Option<String>,
     },
     DropPut {
         upload: String,
@@ -999,6 +1001,8 @@ enum Action {
         cwd: Option<String>,
         #[serde(default)]
         prompt: Option<String>,
+        #[serde(default)]
+        session_id: Option<u64>,
     },
     #[serde(rename = "bots.items")]
     BotsItems {
@@ -1581,6 +1585,7 @@ pub(crate) fn sanitize_tap_reason(error: &io::Error) -> &'static str {
         return "Session is no longer active.";
     }
     match error.to_string().trim() {
+        "Session has exited." => "Session has exited.",
         "Wait for the running agent to become idle" => "Wait for the running agent to become idle",
         "Wait for an idle Claude Code 2.1.311 or later chat with an empty native composer" => {
             "Wait for an idle Claude Code 2.1.311 or later chat with an empty native composer"
@@ -1892,7 +1897,7 @@ impl Backend {
                             .is_some_and(|screen| {
                                 krill_proto::screen::prompt::detect(&screen.rows).is_some()
                             });
-                    if mode == PromptMode::Steer || has_live_prompt {
+                    if has_live_prompt {
                         return Err(io::Error::other(
                             "Wait for the active prompt before sending a new message",
                         ));
@@ -1997,48 +2002,79 @@ impl Backend {
                     None
                 };
                 let send_text = clear_cmd.as_deref().unwrap_or(&combined);
-                // MOB-1: Route non-clear prompts for bot-bound sessions through BotRuntime's
-                // serialized owner-prompt delivery (preamble gate + delivery lock + startup error check).
-                let bot_binding = if clear_cmd.is_none() && !send_text.trim().is_empty() {
+                // MOB-1 / BOT-2 / MODEL-2: Route both normal prompts and `/clear` for bot-bound
+                // sessions through serialized bot delivery (preamble gate + delivery lock +
+                // startup error check + transparent resume for dormant/exited normal prompts).
+                let bot_binding = if send_text.trim().is_empty() {
+                    None
+                } else {
                     self.registry.upgrade().and_then(|reg| {
                         let bots = Arc::clone(reg.bots_if_configured()?);
                         let bot_id = bots.bot_id_for_session_in(&reg, SessionId(session))?;
                         Some((reg, bots, bot_id))
                     })
-                } else {
-                    None
                 };
                 let delivered_via_bot = bot_binding.is_some();
-                let result = if let Some((reg, bots, bot_id)) = bot_binding {
-                    self.ensure_not_agy_auth_screen(session).and_then(|()| {
-                        bots.deliver_owner_prompt_in(&reg, &bot_id, SessionId(session), send_text)
-                            .map_err(|err| match err {
-                                crate::bots::runtime::BotStartError::Refused(refusal) => {
-                                    io::Error::other(BotRefusedIoError(refusal))
-                                }
-                                crate::bots::runtime::BotStartError::Other(msg) => {
-                                    io::Error::other(msg)
-                                }
+                let map_bot_err = |err: crate::bots::runtime::BotStartError| match err {
+                    crate::bots::runtime::BotStartError::Refused(refusal) => {
+                        io::Error::other(BotRefusedIoError(refusal))
+                    }
+                    crate::bots::runtime::BotStartError::Other(msg) => io::Error::other(msg),
+                };
+                let result: io::Result<Option<SessionId>> = if clear_cmd.is_some() {
+                    if let Some((reg, bots, bot_id)) = bot_binding {
+                        self.ensure_not_agy_auth_screen(session).and_then(|()| {
+                            bots.clear_owner_chat_in(&reg, &bot_id, SessionId(session), send_text)
+                                .map(|()| None)
+                                .map_err(map_bot_err)
+                        })
+                    } else if let Some(reg) = self.registry.upgrade() {
+                        let sid = SessionId(session);
+                        if reg.is_session_closed(sid)
+                            || !reg.is_session_live(sid)
+                            || reg.is_agent_exited(sid)
+                        {
+                            Err(io::Error::other("Session has exited."))
+                        } else {
+                            self.ensure_not_agy_auth_screen(session).and_then(|()| {
+                                reg.deliver_bot_input(sid, send_text.as_bytes(), true)
+                                    .map(|()| None)
                             })
+                        }
+                    } else {
+                        self.send_prompt(session, send_text).map(|()| None)
+                    }
+                } else if let Some((reg, bots, bot_id)) = bot_binding {
+                    self.ensure_not_agy_auth_screen(session).and_then(|()| {
+                        bots.deliver_or_resume_owner_prompt_in(
+                            &reg,
+                            &bot_id,
+                            SessionId(session),
+                            send_text,
+                        )
+                        .map_err(map_bot_err)
                     })
                 } else {
-                    self.send_prompt(session, send_text)
+                    self.send_prompt(session, send_text).map(|()| None)
                 };
                 if result.is_err() {
                     for path in saved_paths {
                         fs::remove_file(path).ok();
                     }
                 }
-                result?;
+                let resumed_session_id = result?;
                 let mut cleared_at_ms = None;
                 if clear_cmd.is_some() {
                     if let Some(reg) = self.registry.upgrade() {
                         cleared_at_ms = reg.clear_chat_session(SessionId(session)).ok().flatten();
                     }
+                    self.clear_pending_model(SessionId(session));
                     feed::unsubscribe_chat(session);
                     composer_status::invalidate_all();
                 } else {
-                    if let Some(baseline) = agy_steer_baseline {
+                    if resumed_session_id.is_none()
+                        && let Some(baseline) = agy_steer_baseline
+                    {
                         self.promote_agy_steer_if_queued(session, send_text, baseline);
                     }
                     if !delivered_via_bot
@@ -2056,8 +2092,10 @@ impl Backend {
                         payload.insert("cleared_at_ms".into(), ms.into());
                     }
                     Ok(Value::Object(payload))
+                } else if let Some(new_sid) = resumed_session_id {
+                    Ok(json!({"sent": true, "session_id": new_sid.0}))
                 } else {
-                    Ok(json!({"sent":true}))
+                    Ok(json!({"sent": true}))
                 }
             }
             Action::Interrupt { session } => {
@@ -2098,17 +2136,24 @@ impl Backend {
                     }
                     None => format!("{quoted} "),
                 };
+                let mut resumed_session_id = None;
                 if trimmed_prompt.is_some() {
                     self.ensure_not_agy_auth_screen(session)?;
-                    // MOB-14: Route bot session photo+prompt submissions through serialized bot
-                    // delivery so preamble gate, owner_turn_pending, and chat_log stay consistent.
+                    // MOB-14 / BOT-2: Route bot session photo+prompt submissions through serialized
+                    // bot delivery (with transparent auto-resume for dormant/exited sessions).
                     let bot_binding = self.registry.upgrade().and_then(|reg| {
                         let bots = Arc::clone(reg.bots_if_configured()?);
                         let bot_id = bots.bot_id_for_session_in(&reg, SessionId(session))?;
                         Some((reg, bots, bot_id))
                     });
                     if let Some((reg, bots, bot_id)) = bot_binding {
-                        bots.deliver_owner_prompt_in(&reg, &bot_id, SessionId(session), &combined)
+                        resumed_session_id = bots
+                            .deliver_or_resume_owner_prompt_in(
+                                &reg,
+                                &bot_id,
+                                SessionId(session),
+                                &combined,
+                            )
                             .map_err(|err| match err {
                                 crate::bots::runtime::BotStartError::Refused(refusal) => {
                                     io::Error::other(BotRefusedIoError(refusal))
@@ -2135,7 +2180,16 @@ impl Backend {
                     self.input(session, payload)?;
                 }
                 guard.0 = None;
-                Ok(json!({"attached":true,"path":path.to_string_lossy()}))
+                if let Some(new_sid) = resumed_session_id {
+                    Ok(json!({
+                        "attached": true,
+                        "sent": true,
+                        "session_id": new_sid.0,
+                        "path": path.to_string_lossy(),
+                    }))
+                } else {
+                    Ok(json!({"attached":true,"path":path.to_string_lossy()}))
+                }
             }
             Action::AttachPut {
                 upload,
@@ -2237,6 +2291,7 @@ impl Backend {
             Action::ChatClear { session } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
                 let cleared_at_ms = registry.clear_chat_session(SessionId(session))?;
+                self.clear_pending_model(SessionId(session));
                 feed::unsubscribe_chat(session);
                 composer_status::invalidate_all();
                 let mut payload = serde_json::Map::new();
@@ -2371,9 +2426,13 @@ impl Backend {
                 composer_status::invalidate_all();
                 self.set_composer_model(session, &model, effort.as_deref())
             }
-            Action::SetEffort { session, effort } => {
+            Action::SetEffort {
+                session,
+                effort,
+                model,
+            } => {
                 composer_status::invalidate_all();
-                self.set_composer_effort(session, &effort)
+                self.set_composer_effort(session, &effort, model.as_deref())
             }
             Action::DropPut {
                 upload,
@@ -2726,6 +2785,7 @@ impl Backend {
                 bot_id,
                 cwd,
                 prompt,
+                session_id,
             } => {
                 self.ensure_bots_active()?;
                 let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
@@ -2736,6 +2796,30 @@ impl Backend {
                     true,
                     false,
                 )?;
+                if let Some(target_sid) = session_id {
+                    let registry = self.registry.upgrade().ok_or_else(invalid)?;
+                    let mgr = registry.bots().map_err(io::Error::other)?;
+                    let (opened_sid, pid) = mgr
+                        .open_specific_bot_session_in(
+                            &registry,
+                            &bot_id,
+                            SessionId(target_sid),
+                            prompt.as_deref(),
+                        )
+                        .map_err(|err| match err {
+                            crate::bots::runtime::BotStartError::Refused(refusal) => {
+                                io::Error::other(BotRefusedIoError(refusal))
+                            }
+                            crate::bots::runtime::BotStartError::Other(msg) => {
+                                io::Error::other(msg)
+                            }
+                        })?;
+                    return Ok(json!({
+                        "bot_id": bot_id.as_str(),
+                        "session_id": opened_sid.0,
+                        "pid": pid,
+                    }));
+                }
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::StartBotSession {
                     bot_id,
                     cwd,
@@ -3831,6 +3915,7 @@ impl Backend {
         }
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let mgr = registry.bots().map_err(io::Error::other)?;
+        mgr.ensure_runtime_rehydrated(&registry);
         let count = mgr.store().list_bots()?.len();
         let needs_you = mgr.items().count_needs_you(unix_ms())?;
         let pending_access = mgr
@@ -4070,6 +4155,7 @@ impl Backend {
         let supports_waiting = krill_proto::bots::client_supports_item_waiting(capabilities);
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let mgr = registry.bots().map_err(io::Error::other)?;
+        mgr.ensure_runtime_rehydrated(&registry);
         let ts = unix_ms();
 
         let all_bots = mgr.store().list_bots()?;
@@ -4149,6 +4235,7 @@ impl Backend {
         let supports_waiting = krill_proto::bots::client_supports_item_waiting(capabilities);
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let mgr = registry.bots().map_err(io::Error::other)?;
+        mgr.ensure_runtime_rehydrated(&registry);
         let ts = unix_ms();
 
         let all_bots = mgr.store().list_bots()?;
@@ -4925,6 +5012,7 @@ impl Backend {
             let bot_session_ids: HashSet<SessionId> = registry
                 .bots_if_configured()
                 .map(|mgr| {
+                    mgr.ensure_runtime_rehydrated(&registry);
                     mgr.runtime()
                         .list_sessions(&registry, None)
                         .into_iter()
@@ -5017,7 +5105,7 @@ impl Backend {
             let git = git_cwd(&cwd_bytes, &group)
                 .and_then(|path| git.get(&path))
                 .unwrap_or(&Value::Null);
-            cards.push(json!({"id":info.session.0,"state":card_state(state.state,info.status.is_some()),"agent":agent,"title":title,"foreground":state.foreground,"startup_stall":state.startup_stall,"turn_error":state.turn_error,"cwd":cwd,"lines":lines,"exited":info.status.is_some(),"branch":git.get("branch"),"added":git.get("added"),"deleted":git.get("deleted"),
+            cards.push(json!({"id":info.session.0,"state":card_state(state.state,info.status.is_some()),"agent":agent,"title":title,"foreground":state.foreground,"startup_stall":state.startup_stall,"turn_error":state.turn_error,"cwd":cwd,"lines":lines,"exited":info.status.is_some(),"agent_exited":state.state == control::AgentState::Exited,"branch":git.get("branch"),"added":git.get("added"),"deleted":git.get("deleted"),
                 "profile_id":stored_launch.as_ref().map(|s|s.profile.as_str()),
                 "account_id":stored_launch.as_ref().and_then(|s|s.account.as_ref()).map(|a|a.id.as_str()),
                 "command_context":composer::command_context(stored_launch.as_ref(), &agent_profiles, &agent),
@@ -11222,5 +11310,350 @@ value = "{}"
             quote_mobile_attachment_path(unix_apostrophe, false),
             r#"'/tmp/krill-paste/O'"'"'Brien/보고서.pdf'"#
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_1_model_4_model_2_mob_5_mob_6c_backend_fixes() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mk-pwa-backend-fixes-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        reg.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&reg),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "backend-fixes-test".into(),
+                instance_id: 1,
+            },
+        );
+
+        let sid = SessionId(9301);
+        let mut peer = reg
+            .insert_mock_live_session_for_test(sid, dir.clone())
+            .unwrap();
+        reg.set_agent_state_for_test(sid, control::AgentState::Done);
+
+        // BOT-1: Active session emits `agent_exited: false`; exited agent emits `agent_exited: true`.
+        let snap_active: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"snapshot"}"#)).unwrap();
+        assert_eq!(snap_active["ok"], true, "{snap_active}");
+        let card_active = snap_active["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == sid.0)
+            .expect("session card in snapshot");
+        assert_eq!(card_active["agent_exited"], false);
+
+        // MOB-6C: Waiting state WITHOUT live prompt on screen must allow PromptMode::Steer.
+        reg.set_agent_state_for_test(sid, control::AgentState::Waiting);
+        let steer_ok: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "prompt",
+                    "session": sid.0,
+                    "text": "keep going",
+                    "mode": "steer",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            steer_ok["ok"], true,
+            "MOB-6C: steer must succeed when Waiting has no live prompt on screen: {steer_ok}"
+        );
+
+        // MOB-6C: Waiting state WITH an interactive prompt detected on screen must block Steer.
+        let prompt_screen =
+            "\x1b[2J\x1b[HDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\nEsc to cancel\r\n";
+        peer.write_all(prompt_screen.as_bytes()).unwrap();
+        let tap = reg.session_tap(sid).unwrap();
+        tap.wait_timeout(Duration::from_secs(1), |p| p.end > 0);
+        std::thread::sleep(Duration::from_millis(30));
+        let steer_blocked: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "prompt",
+                    "session": sid.0,
+                    "text": "blocked steer",
+                    "mode": "steer",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            steer_blocked["ok"], false,
+            "MOB-6C: steer must reject when live interactive prompt is on screen: {steer_blocked}"
+        );
+
+        // BOT-1 + MODEL-4 + BOT-9: AgentState::Exited reports `agent_exited: true` and
+        // `mobile_composer_tap` + `sanitize_tap_reason` report `"Session has exited."`.
+        reg.set_agent_state_for_test(sid, control::AgentState::Exited);
+        *crate::session::lock(&backend.snapshot_cache) = None;
+        let snap_exited: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"snapshot"}"#)).unwrap();
+        let card_exited = snap_exited["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == sid.0)
+            .expect("exited card in snapshot");
+        assert_eq!(card_exited["exited"], false);
+        assert_eq!(card_exited["agent_exited"], true);
+
+        let tap_err = reg.mobile_composer_tap(sid).unwrap_err();
+        assert_eq!(tap_err.to_string(), "Session has exited.");
+        assert_eq!(sanitize_tap_reason(&tap_err), "Session has exited.");
+
+        // MODEL-2: `/clear` on exited session must be rejected BEFORE writing `/clear\r`.
+        let clear_exited: Value =
+            serde_json::from_str(&backend.request(
+                &json!({"action": "prompt", "session": sid.0, "text": "/clear"}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(clear_exited["ok"], false, "{clear_exited}");
+        assert_eq!(clear_exited["error"], "Session has exited.");
+
+        // MOB-5: Action::ChatClear clears any pending queued model change.
+        let set_effort_parsed: Action = serde_json::from_str(
+            r#"{"action":"set_effort","session":9301,"effort":"high","model":"gemini-4-argon"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            set_effort_parsed,
+            Action::SetEffort {
+                session: 9301,
+                ref effort,
+                model: Some(ref m),
+            } if effort == "high" && m == "gemini-4-argon"
+        ));
+        let clear_res: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "chat_clear", "session": sid.0}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(clear_res["ok"], true, "{clear_res}");
+        assert!(
+            crate::session::lock(&backend.pending_models)
+                .get(&sid)
+                .is_none()
+        );
+
+        drop(peer);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_5_and_bot_7_specific_chat_open_and_cold_rehydration() {
+        use crate::bots::runtime::{BotChatLabelSource, BotSessionBinding};
+        use krill_proto::bots::{
+            BotRpcRequest, BotRpcResponse, BotSessionKind, CreateBotParams, MemorySnapshot,
+            UpdateBotParams,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "mk-pwa-bot5-bot7-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        // Seed a bot and persist a binding to disk via Registry #1.
+        let reg1 = Arc::new(Registry::new(None, Some(&dir)));
+        let mgr1 = reg1.bots().unwrap();
+        let bot = match mgr1.handle_rpc(
+            &reg1,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "RehydrateBot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "BOT-5 & BOT-7 test".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => *b,
+            other => panic!("unexpected create bot reply: {other:?}"),
+        };
+        let chat_sid = SessionId(9401);
+        // Make chat_sid resumable on disk so rehydration keeps it.
+        fs::create_dir_all(dir.join("sessions").join(format!("{}.noindex", chat_sid.0))).unwrap();
+        {
+            crate::session::lock(mgr1.runtime().sessions_for_test()).insert(
+                chat_sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 0,
+                    label: "Secondary Chat".to_owned(),
+                    label_source: BotChatLabelSource::User,
+                    first_prompt: Some("secondary".to_owned()),
+                    created_at_ms: unix_ms(),
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            // Persist bindings by touching a rename (no-op label update) or via store.
+            mgr1.runtime()
+                .rename_chat(mgr1.store(), &bot.id, chat_sid, "Secondary Chat")
+                .unwrap();
+        }
+        drop(reg1);
+
+        // Fresh Registry #2 simulates cold daemon startup BEFORE any BotRpcRequest.
+        let reg2 = Arc::new(Registry::new(None, Some(&dir)));
+        let backend2 = Backend::new(
+            Arc::downgrade(&reg2),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "bot5-bot7-test".into(),
+                instance_id: 2,
+            },
+        );
+
+        // BOT-7: `bots.hub` and `bots.workspace` rehydrate persisted bindings on cold startup.
+        let hub: Value =
+            serde_json::from_str(&backend2.request(r#"{"action":"bots.hub"}"#)).unwrap();
+        assert_eq!(hub["ok"], true, "{hub}");
+        let hub_sessions = hub["data"]["sessions"].as_array().unwrap();
+        assert!(
+            hub_sessions
+                .iter()
+                .any(|s| s["session_id"] == chat_sid.0 && s["kind"] == "chat"),
+            "BOT-7: cold bots.hub must rehydrate persisted bot sessions: {hub}"
+        );
+
+        let ws: Value =
+            serde_json::from_str(&backend2.request(
+                &json!({"action": "bots.workspace", "bot_id": bot.id.as_str()}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(ws["ok"], true, "{ws}");
+        assert!(
+            ws["data"]["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["session_id"] == chat_sid.0),
+            "BOT-7: cold bots.workspace must include rehydrated sessions: {ws}"
+        );
+
+        // BOT-5: `bots.chat.open` with `session_id` returns live secondary Chat directly without
+        // hijacking Home, and refuses paused bots cleanly with `bot_paused`.
+        let live_chat_sid = SessionId(9402);
+        let _peer = reg2
+            .insert_mock_live_session_for_test(live_chat_sid, dir.clone())
+            .unwrap();
+        {
+            let mgr2 = reg2.bots().unwrap();
+            crate::session::lock(mgr2.runtime().sessions_for_test()).insert(
+                live_chat_sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Live Secondary".to_owned(),
+                    label_source: BotChatLabelSource::User,
+                    first_prompt: None,
+                    created_at_ms: unix_ms(),
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        let opened_live: Value = serde_json::from_str(
+            &backend2.request(
+                &json!({
+                    "action": "bots.chat.open",
+                    "bot_id": bot.id.as_str(),
+                    "session_id": live_chat_sid.0,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(opened_live["ok"], true, "{opened_live}");
+        assert_eq!(opened_live["data"]["session_id"], live_chat_sid.0);
+
+        // Pause bot -> opening dormant secondary session returns structured `bot_paused` refusal.
+        let mgr2 = reg2.bots().unwrap();
+        mgr2.store()
+            .update_bot(
+                UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: krill_proto::bots::FieldPatch::Unchanged,
+                    avatar: krill_proto::bots::FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: krill_proto::bots::FieldPatch::Unchanged,
+                    effort: krill_proto::bots::FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: krill_proto::bots::FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                },
+                unix_ms(),
+            )
+            .unwrap();
+        let paused_open: Value = serde_json::from_str(
+            &backend2.request(
+                &json!({
+                    "action": "bots.chat.open",
+                    "bot_id": bot.id.as_str(),
+                    "session_id": chat_sid.0,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(paused_open["ok"], false, "{paused_open}");
+        assert_eq!(
+            paused_open["data"]["refusal"]["code"], "bot_paused",
+            "BOT-5: paused bot must return structured bot_paused refusal: {paused_open}"
+        );
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

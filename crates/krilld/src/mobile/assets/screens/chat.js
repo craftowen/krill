@@ -3,6 +3,7 @@
 const M = (globalThis.KrillMobile ||= {});
 M.screens ||= {};
 const pushHandlers = new Set();
+let composerVarOwner = null;
 function fmtT(t, s, ...v) {
 const b = typeof t === "function" ? t(s, ...v) : s;
 return v.reduce((o, val, i) => o.replaceAll(`{${i}}`, String(val)), String(b ?? s));
@@ -1200,6 +1201,24 @@ input.placeholder = t("Message agent (Bracketed Paste)…");
 input.setAttribute("aria-label", t("Chat prompt"));
 let floatLiveCard = null,
 floatRateBanner = null;
+function rootComposerTargets() {
+const doc = globalThis.document;
+if (!doc) return [];
+const targets = [];
+const app = doc.getElementById?.("mobile-app");
+if (app?.style) targets.push(app);
+if (doc.documentElement?.style && doc.documentElement !== app)
+targets.push(doc.documentElement);
+return targets;
+}
+function clearRootComposerVars() {
+if (composerVarOwner !== shell) return;
+composerVarOwner = null;
+for (const target of rootComposerTargets()) {
+target.style.removeProperty?.("--chat-composer-h");
+target.style.removeProperty?.("--chat-float-bottom");
+}
+}
 function syncComposerHeight() {
 if (shell.style && composer.offsetHeight) {
 const composerH = composer.offsetHeight;
@@ -1215,6 +1234,13 @@ floatRateBanner.offsetHeight
 ? floatRateBanner.offsetHeight + 4
 : 0);
 shell.style.setProperty("--chat-float-bottom", floatBottom + "px");
+if (visible && !disposed) {
+composerVarOwner = shell;
+for (const target of rootComposerTargets()) {
+target.style.setProperty?.("--chat-composer-h", composerH + "px");
+target.style.setProperty?.("--chat-float-bottom", floatBottom + "px");
+}
+}
 }
 }
 let sizedValue = null,
@@ -1229,7 +1255,7 @@ sizedWidth = width;
 input.style.height = "auto";
 if (input.scrollHeight)
 input.style.height =
-Math.min(140, Math.max(28, input.scrollHeight)) + "px";
+Math.min(140, Math.max(36, input.scrollHeight)) + "px";
 syncComposerHeight();
 if (input.style.height !== prev) {
 if (
@@ -1250,6 +1276,10 @@ const clean = String(text ?? "")
 .replace(/\r\n?/g, "\n")
 .replace(/^\n+|\n+$/g, "");
 if (!clean) return false;
+if (entry.progress?.phase === "error") {
+entry.progress = null;
+updateStatus();
+}
 const value = input.value,
 start =
 typeof input.selectionStart === "number"
@@ -1641,6 +1671,10 @@ event?.inputType !== "insertCompositionText"
 ) {
 compositionEndedAt = 0;
 }
+if (entry.progress?.phase === "error") {
+entry.progress = null;
+updateStatus();
+}
 entry.draftVersion = (entry.draftVersion || 0) + 1;
 input.value
 ? drafts.set(sessionId, input.value)
@@ -1649,6 +1683,30 @@ saveDrafts();
 sizeInput();
 suggest();
 syncWorkingControls();
+});
+input.addEventListener("paste", (event) => {
+if (!active() || liveQuestion || entry.sending) return;
+const cd = event?.clipboardData;
+if (!cd) return;
+const files = [];
+const items = cd.items ? [...cd.items] : [];
+for (const item of items) {
+if (item?.kind === "file" && typeof item.getAsFile === "function") {
+const f = item.getAsFile();
+if (f) files.push(f);
+}
+}
+if (!files.length && cd.files?.length) {
+for (const f of cd.files) if (f) files.push(f);
+}
+if (!files.length) return;
+const canFiles = supportsFileAttachments();
+const attachable = canFiles ? files : files.filter((f) => isImageAttachmentFile(f));
+if (!attachable.length) return;
+const plainText = typeof cd.getData === "function" ? cd.getData("text/plain") : "";
+if (!plainText) event.preventDefault?.();
+addAttachmentFiles(attachable);
+input.focus?.();
 });
 input.addEventListener("change", syncDraft);
 input.addEventListener("blur", syncDraft);
@@ -1702,18 +1760,13 @@ actionsDialog.setAttribute("aria-modal", "true");
 actionsDialog.setAttribute("aria-label", t("Actions"));
 const supportsFileAttachments = () =>
 capability("file_attachments") && typeof ctx.attachFile === "function";
-const photoPicker = el("input");
-photoPicker.type = "file";
-photoPicker.accept = capability("file_attachments") ? "" : "image/*";
-photoPicker.multiple = true;
-photoPicker.hidden = true;
-photoPicker.addEventListener("change", () => {
-const files = [...(photoPicker.files || [])];
-photoPicker.value = "";
-if (!files.length) return;
+function addAttachmentFiles(files) {
+const list = [...(files || [])].filter(Boolean);
+if (!list.length) return false;
 const canFiles = supportsFileAttachments();
+if (entry.progress?.phase === "error") entry.progress = null;
 const room = Math.max(0, MAX_PHOTOS - currentAttachments().length);
-if (files.length > room)
+if (list.length > room)
 ctx.error?.(
 Error(
 t(
@@ -1723,8 +1776,8 @@ canFiles
 ),
 ),
 );
-const picked = files.slice(0, room);
-if (!picked.length) return;
+const picked = list.slice(0, room);
+if (!picked.length) return false;
 entry.attachments ||= [];
 const added = picked.map((f) => {
 const kind = canFiles && !isImageAttachmentFile(f) ? "file" : "photo";
@@ -1756,6 +1809,17 @@ for (const att of added) {
 if (isFileAttachment(att)) void prepareFile(att.file, att);
 else void preparePhoto(att.file, att);
 }
+return true;
+}
+const photoPicker = el("input");
+photoPicker.type = "file";
+photoPicker.accept = capability("file_attachments") ? "" : "image/*";
+photoPicker.multiple = true;
+photoPicker.hidden = true;
+photoPicker.addEventListener("change", () => {
+const files = [...(photoPicker.files || [])];
+photoPicker.value = "";
+addAttachmentFiles(files);
 });
 const attachBtn = button(
 t("Photo"),
@@ -1969,6 +2033,18 @@ syncWorkingControls();
 },
 });
 box.append(suggestions, statusLine, queuedStrip, attachment, input, workingActions, statusRow);
+box.addEventListener("click", (event) => {
+if (!active() || liveQuestion || input.disabled) return;
+const target = event?.target;
+if (!target || target === input) return;
+if (typeof target.closest === "function") {
+if (target.closest("button,input,textarea,a,select,dialog,.chat-composer-suggestions")) return;
+} else {
+const tag = String(target.tagName || target.tag || "").toLowerCase();
+if (["button", "input", "textarea", "a", "select", "dialog"].includes(tag)) return;
+}
+input.focus?.();
+});
 composer.append(box, photoPicker);
 // Like Orca, the send tap takes focus so the IME commits the last syllable first.
 for (const row of [attachment, leading, contextMeter])
@@ -2119,23 +2195,55 @@ entry.latestRecovery = true;
 latestBtn.hidden = false;
 history.hidden = false;
 }
+function isSessionExited() {
+const sess = state.sessions?.get(sessionId);
+return Boolean(
+opts.isSessionExited?.() ||
+sess?.exited ||
+(botSession && sess?.agent_exited),
+);
+}
 function scope() {
 const sess = state.sessions?.get(sessionId),
+agent = chatAgent(),
+canon = normScopeAgent(agent || sess?.agent || ""),
+profile = sess?.profile_id || "",
+cmdCtx = sess?.command_context ?? "",
+fg = canon || profile || cmdCtx ? "" : sess?.foreground || "",
 key = JSON.stringify([
-chatAgent(),
+agent,
 sess?.agent || "",
-sess?.foreground || "",
+fg,
 sess?.cwd || "",
 sess?.groupKey || "",
 sess?.provider || "",
 sess?.account_id || "",
-sess?.profile_id || "",
-sess?.command_context ?? "",
+profile,
+cmdCtx,
 ]);
 // A scope epoch also fences A → B → A account/profile switches while a read/change is pending.
 if (entry.composerScope !== key) {
+const prevSynth = !!entry.composerScopeSynthetic,
+curSynth = !!sess?._synthetic,
+prevNormAgent = entry.composerScopeAgent || "",
+compatibleAgent = !prevNormAgent || !canon || prevNormAgent === canon,
+syntheticHydration =
+entry.composerScope !== undefined &&
+prevSynth &&
+!curSynth &&
+compatibleAgent &&
+(!entry.composerScopeProvider || entry.composerScopeProvider === (sess?.provider || "")) &&
+(!entry.composerScopeAccount || entry.composerScopeAccount === (sess?.account_id || "")) &&
+(!entry.composerScopeProfile || entry.composerScopeProfile === profile);
 entry.composerScope = key;
+entry.composerScopeSynthetic = curSynth;
+entry.composerScopeAgent = canon;
+entry.composerScopeProvider = sess?.provider || "";
+entry.composerScopeAccount = sess?.account_id || "";
+entry.composerScopeProfile = profile;
+if (!syntheticHydration) {
 entry.composerEpoch = (entry.composerEpoch || 0) + 1;
+entry.composerStableKey = key;
 entry.model = null;
 entry.composerStatus = null;
 entry.composerStatusAt = 0;
@@ -2146,7 +2254,8 @@ discovery.clear();
 discovering.clear();
 closeSuggestions();
 }
-return `${entry.composerEpoch}:${key}`;
+}
+return `${entry.composerEpoch}:${entry.composerStableKey ?? entry.composerScope}`;
 }
 function capability(name) {
 return state.snapshot?.capabilities?.[name] === true;
@@ -2176,7 +2285,11 @@ function paintChoices(items, message) {
 const isModels = picker?.kind === "models";
 choices = items;
 choiceIndex = isModels ? Math.max(0, items.findIndex((i) => i.current)) : 0;
-suggestions.replaceChildren();
+const keepModelDialog =
+isModels &&
+(modelDialog.parentNode === suggestions ||
+modelDialog.parentElement === suggestions);
+if (!keepModelDialog) suggestions.replaceChildren();
 choiceList.replaceChildren();
 suggestions.hidden = false;
 if (isModels) suggestions.dataset.kind = "models";
@@ -2267,7 +2380,7 @@ if (message) modelDialog.append(el("p", message, "muted chat-picker-note"));
 if (message) modelDialog.append(el("p", message, "muted chat-picker-note"));
 modelDialog.append(choiceList);
 }
-suggestions.append(modelDialog);
+if (!keepModelDialog) suggestions.append(modelDialog);
 if (!modelDialog.open && typeof modelDialog.showModal === "function")
 modelDialog.showModal();
 } else {
@@ -2442,9 +2555,34 @@ return;
 }
 if (token.kind === "models") {
 if (choice.group === "efforts") {
-applyModel(null, choice.id); return;
+const agent = chatAgent();
+const activeModelId =
+modelSheetState?.activeModelId ||
+entry.model?.id ||
+entry.composerStatus?.model ||
+null;
+const footerUncertain = !entry.composerStatus?.model || !entry.bound;
+if (
+!token.botFallback &&
+(agent === "agy" || agent === "codex") &&
+activeModelId &&
+footerUncertain
+) {
+const activeModelChoice =
+modelSheetState?.models?.find((m) => m.id === activeModelId) ||
+{ id: activeModelId, label: entry.model?.label || activeModelId };
+applyModel(activeModelChoice, choice.id, { effortOnly: true });
+return;
 }
-const effort = entry.composerStatus?.effort;
+applyModel(null, choice.id, {
+modelHint: activeModelId,
+sendModelHint: footerUncertain,
+botFallback: Boolean(token.botFallback),
+});
+return;
+}
+const effort =
+modelSheetState?.activeEffort || entry.composerStatus?.effort;
 const modelEffort = chatAgent() === "claude"
 ? undefined
 : choice.efforts?.length === 1
@@ -2452,7 +2590,7 @@ const modelEffort = chatAgent() === "claude"
 : choice.efforts?.includes(effort)
 ? effort
 : undefined;
-applyModel(choice, modelEffort); return;
+applyModel(choice, modelEffort, { botFallback: Boolean(token.botFallback) }); return;
 }
 const current = trigger();
 if (
@@ -2577,24 +2715,35 @@ closeSuggestions();
 return;
 }
 closeSuggestions();
-if (!capability("composer_models")) return;
+const useBotFallback = Boolean(
+botSession &&
+isSessionExited() &&
+typeof opts.loadBotModels === "function" &&
+typeof opts.onPickBotModel === "function",
+);
+if (!useBotFallback && !capability("composer_models")) return;
 globalThis.document?.activeElement?.blur?.();
 const context = scope(),
 version = suggestVersion,
 warm =
 entry.modelChoices?.scope === context ? entry.modelChoices.items : [];
-entry.model = null;
-syncAgent();
-picker = { kind: "models", scope: context };
+picker = { kind: "models", scope: context, botFallback: useBotFallback };
 paintChoices(warm, warm.length ? undefined : t("Loading…"));
 try {
-const [, data] = await Promise.all([
+let data;
+if (useBotFallback) {
+data = await opts.loadBotModels();
+} else {
+const [, discovered] = await Promise.all([
 refreshStatus(true).catch(() => { /* demock: allow refreshStatus already resets composerStatus/syncAgent; keep picker usable */ }),
 discover("composer_models"),
 ]);
+data = discovered;
+}
 if (!active() || version !== suggestVersion || scope() !== context)
 return;
 if (
+!useBotFallback &&
 data?.supported &&
 capability("chat_composer") &&
 !entry.composerStatus?.effort_supported &&
@@ -2609,8 +2758,9 @@ const models = data?.supported
 (item) => typeof item.id === "string" && item.id,
 )
 : [];
-const status = entry.composerStatus,
+const status = useBotFallback ? null : entry.composerStatus,
 agent = chatAgent(),
+observedEffort = useBotFallback ? data?.effort || null : status?.effort || null,
 current = models.find((item) => item.id === data.current);
 entry.model = current
 ? {
@@ -2618,7 +2768,7 @@ agent,
 scope: context,
 id: current.id,
 label: current.label || current.name || current.id,
-effort: status?.effort || null,
+effort: observedEffort,
 statusBefore: status?.model,
 statusEffortBefore: status?.effort,
 fromPicker: true,
@@ -2666,7 +2816,7 @@ for (const effort of efforts)
 items.push({
 id: effort,
 group: "efforts",
-current: effort === status?.effort,
+current: effort === observedEffort,
 label: t(EFFORT_LABELS.get(effort) || effort),
 });
 entry.modelChoices = { scope: context, items };
@@ -2676,7 +2826,7 @@ effortSupported,
 models: items.filter((it) => it.group === "models"),
 statusEfforts: status?.efforts || [],
 activeModelId: items.find((it) => it.group === "models" && it.current)?.id || activeModelId || null,
-activeEffort: status?.effort || null,
+activeEffort: observedEffort,
 };
 paintChoices(
 items,
@@ -2730,23 +2880,31 @@ child.className = "danger chat-picker-note";
 }
 }
 }
-async function applyModel(choice, effort) {
+async function applyModel(choice, effort, applyOpts = {}) {
 if (!active() || state.connection?.phase !== "ready")
 return;
+const effortOnly = Boolean(applyOpts?.effortOnly);
+const botFallback = Boolean(
+applyOpts?.botFallback ||
+picker?.botFallback ||
+(botSession && isSessionExited() && typeof opts.onPickBotModel === "function"),
+);
+const modelHint = applyOpts?.modelHint || modelSheetState?.activeModelId || null;
+const sendModelHint = Boolean(applyOpts?.sendModelHint && modelHint);
 if (entry.modelPending) {
-if (!choice && effort) queuedEffort = effort;
+if ((!choice || effortOnly) && effort) queuedEffort = effort;
 return;
 }
 const context = scope(),
 version = suggestVersion,
 operation = { scope: context },
-sendEffort = choice && chatAgent() === "claude" ? undefined : effort,
+sendEffort = choice && !effortOnly && chatAgent() === "claude" ? undefined : effort,
 prevSheetState = modelSheetState ? { ...modelSheetState } : null;
 entry.modelPending = operation;
 if (picker?.kind === "models" && !suggestions.hidden) {
 suggestions.dataset.pending = "true";
 if (modelSheetState && modelSheetState.context === context) {
-if (choice) {
+if (choice && !effortOnly) {
 modelSheetState.activeModelId = choice.id;
 const nextEfforts = choice.efforts?.length
 ? choice.efforts
@@ -2759,12 +2917,12 @@ modelSheetState.activeEffort = nextEfforts[0] || null;
 modelSheetState.activeEffort = effort;
 }
 paintChoices(buildModelSheetItems(modelSheetState));
-const chosen = choice
+const chosen = choice && !effortOnly
 ? choices.find((item) => item.group === "models" && item.id === choice.id)
 : choices.find((item) => item.group === "efforts" && item.id === effort);
 if (chosen?.node) chosen.node.dataset.pending = "true";
 for (const item of choices) {
-if (item.node && (choice ? item.group === "models" : true))
+if (item.node && (choice && !effortOnly ? item.group === "models" : true))
 item.node.disabled = true;
 }
 }
@@ -2772,12 +2930,35 @@ item.node.disabled = true;
 updateComposer();
 let succeeded = false;
 try {
-const result = await ctx.rpc({
+let result = botFallback
+? await opts.onPickBotModel({
+model: choice ? choice.id : modelHint,
+effort: sendEffort,
+})
+: await ctx.rpc({
 action: choice ? "set_model" : "set_effort",
 session: sessionId,
-...(choice ? { model: choice.id } : {}),
+...(choice ? { model: choice.id } : sendModelHint ? { model: modelHint } : {}),
 ...(sendEffort ? { effort: sendEffort } : {}),
 });
+if (
+!botFallback &&
+!choice &&
+result?.applied !== true &&
+modelHint &&
+sendEffort &&
+(chatAgent() === "agy" || chatAgent() === "codex") &&
+ownsEntry() &&
+entry.modelPending === operation &&
+scope() === context
+) {
+result = await ctx.rpc({
+action: "set_model",
+session: sessionId,
+model: modelHint,
+effort: sendEffort,
+});
+}
 if (
 !ownsEntry() ||
 entry.modelPending !== operation ||
@@ -2838,7 +3019,7 @@ appliedTimer = setTimeout(() => {
 delete modelBtn.dataset.applied;
 }, 1500);
 if (active() && version === suggestVersion) {
-if (!choice) {
+if (!choice || effortOnly) {
 closeSuggestions();
 } else if (picker?.kind === "models" && !suggestions.hidden) {
 if (modelSheetState && modelSheetState.context === context) {
@@ -2850,6 +3031,7 @@ paintChoices(nextItems);
 }
 }
 }
+if (!botFallback && active()) refreshStatus(true).catch(() => {});
 } else if (active() && version === suggestVersion) {
 if (prevSheetState) modelSheetState = prevSheetState;
 queuedEffort = null;
@@ -2876,14 +3058,23 @@ cleaned && cleaned !== generic
 }
 } finally {
 delete suggestions.dataset.pending;
-const followEffort = succeeded && choice ? queuedEffort : null;
+const followEffort = succeeded && choice && !effortOnly ? queuedEffort : null;
 queuedEffort = null;
 if (entry.modelPending === operation) {
 entry.modelPending = null;
 if (ownsEntry()) entry.notifyComposer?.();
 }
 if (followEffort && active() && scope() === context && version === suggestVersion) {
-void applyModel(null, followEffort);
+const followModelId = modelSheetState?.activeModelId || entry.model?.id || null;
+const agent = chatAgent();
+if (!botFallback && (agent === "agy" || agent === "codex") && followModelId) {
+const activeModelChoice =
+modelSheetState?.models?.find((m) => m.id === followModelId) ||
+{ id: followModelId, label: entry.model?.label || followModelId };
+void applyModel(activeModelChoice, followEffort, { effortOnly: true });
+} else {
+void applyModel(null, followEffort, { modelHint: followModelId, botFallback });
+}
 }
 }
 }
@@ -2897,7 +3088,7 @@ function hasSettledComposerMeta(status) {
 if (!status) return false;
 const hasModel = Boolean(status.model || (status.supported && status.model_label));
 if (!hasModel) return false;
-if (state.sessions?.get(sessionId)?.exited) return true;
+if (isSessionExited()) return true;
 const reason = String(status.reason || "");
 if (!status.supported && /still loading|try again in a moment/i.test(reason)) return false;
 const agent = chatAgent();
@@ -2967,11 +3158,23 @@ return selected === observed || agent === "claude" && ["opus","sonnet","haiku","
 function syncAgent() {
 const context = scope(),
 agent = chatAgent(),
+exitedBot = Boolean(botSession && isSessionExited()),
+botMeta = exitedBot ? opts.getBotModel?.() || null : null,
 status = matchesChatAgent(entry.composerStatus?.agent) ? entry.composerStatus : null,
 currentEntryModel = entry.model?.agent === agent && entry.model.scope === context ? entry.model : null,
 currentModel = currentEntryModel?.label || null,
-observedModel = currentModel || status?.model_label || status?.model,
-observedEffort = currentEntryModel?.effort || status?.effort,
+observedModel =
+currentModel ||
+status?.model_label ||
+status?.model ||
+botMeta?.label ||
+botMeta?.model ||
+null,
+observedEffort =
+currentEntryModel?.effort ||
+status?.effort ||
+botMeta?.effort ||
+null,
 effortKey = String(observedEffort || "").toLowerCase(),
 hasEffort = Boolean(observedEffort && (EFFORT_SHORT.has(effortKey) || EFFORT_LABELS.has(effortKey))),
 hasStatus = capability("chat_composer"),
@@ -2999,8 +3202,22 @@ setContextRing(contextMeter, usage);
 } else {
 delete contextMeter.dataset.percent;
 }
-const controllable = ["claude", "codex", "agy"].includes(agent);
-modelBtn.hidden = !agent || !capability("composer_models") || (!controllable && !!status && !status.supported && !status.model && !status.model_label && !currentModel);
+const controllable = ["claude", "codex", "agy", "pi"].includes(agent);
+const canBotModelFallback = Boolean(
+exitedBot &&
+typeof opts.loadBotModels === "function" &&
+typeof opts.onPickBotModel === "function",
+);
+modelBtn.hidden =
+!agent ||
+(!canBotModelFallback &&
+(!capability("composer_models") ||
+(!controllable &&
+!!status &&
+!status.supported &&
+!status.model &&
+!status.model_label &&
+!currentModel)));
 modelBtn.disabled =
 !!entry.modelPending ||
 state.connection?.phase !== "ready";
@@ -3375,16 +3592,16 @@ const prevWorkingHidden = workingActions.hidden;
 stopBtn.hidden = !showWorkingDraft;
 stopBtn.disabled = stopDisabled();
 workingActions.hidden = !showWorkingDraft;
-const disabled =
+const queueDisabled =
 !!liveQuestion ||
-!!entry.modelPending ||
 !!entry.sending ||
 hasBusyOrErr ||
 state.connection?.phase !== "ready";
+const steerDisabled = queueDisabled || !!entry.modelPending;
 queueBtn.hidden = !showWorkingDraft;
 steerBtn.hidden = !showWorkingDraft;
-queueBtn.disabled = disabled;
-steerBtn.disabled = disabled;
+queueBtn.disabled = queueDisabled;
+steerBtn.disabled = steerDisabled;
 if (prevWorkingHidden !== workingActions.hidden) syncComposerHeight();
 }
 function renderQueuedStrip() {
@@ -3500,7 +3717,6 @@ const atts = currentAttachments();
 if (
 !active() ||
 liveQuestion ||
-entry.modelPending ||
 atts.some((a) => a.status === "pending" || a.status === "error")
 )
 return;
@@ -3595,6 +3811,7 @@ closeSuggestions();
 if (hadLive) renderItems();
 updateComposer();
 pinLatestSoon();
+let targetSessionId = sessionId;
 run(async () => {
 try {
 if (!active()) return;
@@ -3629,20 +3846,25 @@ if (
 totalRawBytes > MAX_PROMPT_PHOTO_HARD_RAW_BYTES ||
 requestBytes > MAX_PROMPT_REQUEST_BYTES
 ) {
-throw Error(
+throw Object.assign(
+Error(
 t(
 "Photos are too large to send together. Remove a photo or choose smaller images.",
 ),
+),
+{ definitive: true },
 );
 }
 }
 voiceCtl?.onSend?.(text);
-if (
-state.sessions?.get(sessionId)?.exited &&
-typeof opts.onSendExited === "function"
-) {
+const maybeClear = /^\/(clear|new)$/i.test(text.trim());
+const sendViaExitedResume = async () => {
 if (!attList.length) {
-await opts.onSendExited(text);
+const nextSid = Number(await opts.onSendExited(text));
+if (!Number.isSafeInteger(nextSid) || nextSid <= 0) {
+throw Object.assign(Error(t("Could not open bot chat")), { definitive: true });
+}
+targetSessionId = nextSid;
 if (entry.progress === progress) entry.progress.phase = "accepted";
 entry.notifyComposer?.();
 if (fromDraft) {
@@ -3655,15 +3877,16 @@ saveDrafts();
 entry.notifyComposer?.({ version, text });
 }
 }
-return;
+return true;
 }
 const nextSid = Number(
 await opts.onSendExited(undefined, { keepAttachments: true }),
 );
 if (!Number.isSafeInteger(nextSid) || nextSid <= 0) {
-throw Error(t("Could not open bot chat"));
+throw Object.assign(Error(t("Could not open bot chat")), { definitive: true });
 }
 rpcPayload.session = nextSid;
+targetSessionId = nextSid;
 if (state.chatCache) {
 const nextEntry = state.chatCache.get(nextSid);
 if (nextEntry) {
@@ -3677,11 +3900,47 @@ ids: new Set((nextEntry.items || []).map((item) => item.id)),
 nextEntry.notifyComposer?.();
 }
 }
+return false;
+};
+if (
+!maybeClear &&
+isSessionExited() &&
+typeof opts.onSendExited === "function"
+) {
+if (await sendViaExitedResume()) return;
 }
-const maybeClear = /^\/(clear|new)$/i.test(text.trim());
 if (maybeClear) entry.clearing = true;
-const rpcRes = await ctx.rpc(rpcPayload);
+let rpcRes;
+try {
+rpcRes = await ctx.rpc(rpcPayload);
+} catch (rpcErr) {
+if (
+botSession &&
+!maybeClear &&
+rpcPayload.session === sessionId &&
+typeof opts.onSendExited === "function" &&
+rpcErr?.definitive &&
+/bot session is not running/i.test(String(rpcErr?.message || ""))
+) {
+if (await sendViaExitedResume()) return;
+rpcRes = await ctx.rpc(rpcPayload);
+} else {
+throw rpcErr;
+}
+}
+const switchedSid = Number(rpcRes?.session_id);
+if (
+Number.isSafeInteger(switchedSid) &&
+switchedSid > 0 &&
+switchedSid !== sessionId
+) {
+targetSessionId = switchedSid;
+opts.onSessionSwitch?.(switchedSid);
+}
+let didClear = false;
 if (rpcRes?.cleared) {
+didClear = true;
+const prevAgent = entry.agent;
 if (typeof rpcRes.cleared_at_ms === "number")
 entry.clearedAtMs = rpcRes.cleared_at_ms;
 entry.clearEpoch = (entry.clearEpoch || 0) + 1;
@@ -3695,6 +3954,9 @@ failures = 0;
 pollStatus.hidden = true;
 following = true;
 clearTranscript(true);
+entry.agent = rpcRes.agent || prevAgent || "";
+entry.model = null;
+if (liveQuestion?._fromLivePrompt) setQuestion(null);
 entry.offset = 0;
 entry.generation = "";
 entry.initialized = false;
@@ -3729,8 +3991,8 @@ entry.attachments = (entry.attachments || []).filter(
 syncEntryPhoto();
 }
 }
-if (rpcPayload.session !== sessionId) {
-const nextEntry = state.chatCache?.get?.(rpcPayload.session);
+if (targetSessionId !== sessionId) {
+const nextEntry = state.chatCache?.get?.(targetSessionId);
 if (nextEntry?.progress && nextEntry.progress.phase === "sending") {
 nextEntry.progress.phase = "accepted";
 nextEntry.notifyComposer?.();
@@ -3738,15 +4000,27 @@ nextEntry.notifyComposer?.();
 }
 if (!disposed) {
 await pollNow();
+if (didClear) refreshStatus(true).catch(() => {});
 await ctx.refresh?.();
-} else if (rpcPayload.session !== sessionId) {
+} else if (targetSessionId !== sessionId) {
 await ctx.refresh?.();
 }
 } catch (error) {
 const message = cleanRpcError(error, t);
+const isDefinitive = Boolean(error?.definitive && !error?.transport);
 if (entry.progress === progress && entry.progress.phase === "sending") {
 entry.progress.phase = "error";
 entry.progress.error = message;
+entry.progress.definitive = isDefinitive;
+}
+if (targetSessionId !== sessionId) {
+const nextEntry = state.chatCache?.get?.(targetSessionId);
+if (nextEntry?.progress && nextEntry.progress.phase === "sending") {
+nextEntry.progress.phase = "error";
+nextEntry.progress.error = message;
+nextEntry.progress.definitive = isDefinitive;
+nextEntry.notifyComposer?.();
+}
 }
 if (queuedItem) {
 queuedItem.failed = true;
@@ -3754,7 +4028,12 @@ entry.queuePaused = true;
 entry.queuedPrompts ||= [];
 entry.queuedPrompts.unshift(queuedItem);
 }
-throw Error(message);
+throw Object.assign(Error(message), {
+...(error?.definitive ? { definitive: true } : {}),
+...(error?.transport ? { transport: true } : {}),
+...(error?.code !== undefined ? { code: error.code } : {}),
+...(error?.data !== undefined ? { data: error.data } : {}),
+});
 } finally {
 entry.clearing = false;
 entry.sending = false;
@@ -3762,6 +4041,7 @@ entry.notifyComposer?.();
 }
 });
 }
+let lastAttachmentSig = null;
 function updateComposer(sent) {
 updateStatus();
 let cleared = false;
@@ -3796,25 +4076,38 @@ renderQueuedStrip();
 Promise.resolve().then(() => {
 if (!disposed) flushQueued();
 });
+const attSig = atts.length
+? JSON.stringify(
+atts.map((a) => [
+a.version,
+a.kind || "photo",
+a.name || "",
+a.status || "",
+a.error || "",
+a.prepared?.mime || "",
+a.prepared?.data?.length || 0,
+a.prepared?.attachmentId || "",
+Boolean(entry.sending),
+]),
+)
+: "";
+if (attSig === lastAttachmentSig) return;
+const prevWasEmpty = !lastAttachmentSig;
+lastAttachmentSig = attSig;
 attachment.replaceChildren();
-if (!atts.length) return;
+if (!atts.length) {
+if (!prevWasEmpty) syncComposerHeight();
+return;
+}
 for (const att of atts) {
 const isFile = isFileAttachment(att);
 const chip = el(
 "div",
 undefined,
-isFile ? "chat-attachment-chip chat-file-chip" : "chat-attachment-chip",
+isFile ? "chat-attachment-chip chat-attachment-file" : "chat-attachment-chip",
 );
-if (!isFile && att.status === "ready" && att.prepared?.data) {
-const img = el("img", undefined, "chat-photo-thumb"),
-src = `data:${att.prepared.mime || "image/jpeg"};base64,${att.prepared.data}`;
-img.alt = "";
-img.src = src;
-img.setAttribute("alt", "");
-img.setAttribute("src", src);
-chip.append(img);
-}
-const text =
+chip.dataset.status = att.status || "pending";
+const statusMsg =
 att.status === "pending"
 ? t(isFile ? "Uploading file…" : "Preparing photo…")
 : att.status === "error"
@@ -3829,13 +4122,43 @@ isFile
 ? "File ready. It will be sent with this message."
 : "Photo ready. It will be sent with this message.",
 );
+const fullLabel = `${att.name}: ${statusMsg}`;
+chip.title = fullLabel;
+chip.setAttribute("aria-label", fullLabel);
+if (!isFile) {
+if (att.status === "ready" && att.prepared?.data) {
+const img = el("img", undefined, "chat-photo-thumb"),
+src = `data:${att.prepared.mime || "image/jpeg"};base64,${att.prepared.data}`;
+img.alt = "";
+img.src = src;
+img.setAttribute("alt", "");
+img.setAttribute("src", src);
+chip.append(img);
+} else if (att.status === "error") {
+chip.append(el("span", statusMsg, "chat-attachment-meta danger"));
+} else {
+chip.append(el("span", "…", "chat-attachment-badge muted"));
+}
+} else {
 chip.append(
 el(
 "span",
-`${att.name}: ${text}`,
-att.status === "error" ? "danger" : "muted",
+att.name || t("File"),
+att.status === "error" ? "chat-attachment-name danger" : "chat-attachment-name",
 ),
 );
+if (att.status !== "ready") {
+chip.append(
+el(
+"span",
+statusMsg,
+att.status === "error"
+? "chat-attachment-meta danger"
+: "chat-attachment-meta muted",
+),
+);
+}
+}
 if (att.status === "error") {
 const retryAttBtn = button(
 t(isFile ? "Retry file" : "Retry photo"),
@@ -3844,26 +4167,33 @@ if (entry.sending) return;
 if (isFile) prepareFile(att.file, att);
 else preparePhoto(att.file, att);
 },
-"ghost small",
+"ghost small chat-attachment-retry",
 );
 retryAttBtn.disabled = !!entry.sending;
 chip.append(retryAttBtn);
 }
-chip.append(
-button(
-t(isFile ? "Remove file" : "Remove photo"),
+const removeLabel = t(isFile ? "Remove file" : "Remove photo");
+const removeBtn = button(
+removeLabel,
 () => {
 if (entry.sending) return;
+const hadFocus = globalThis.document?.activeElement === input;
+if (entry.progress?.phase === "error") entry.progress = null;
 entry.photoVersion++;
 entry.attachments = (entry.attachments || []).filter(
 (a) => a !== att,
 );
 syncEntryPhoto();
 updateComposer();
+if (hadFocus) input.focus?.();
 },
-"ghost small",
-),
+"chat-attachment-remove",
 );
+removeBtn.type = "button";
+removeBtn.setAttribute("aria-label", removeLabel);
+removeBtn.title = removeLabel;
+removeBtn.disabled = !!entry.sending;
+chip.append(removeBtn);
 attachment.append(chip);
 }
 syncComposerHeight();
@@ -4015,11 +4345,8 @@ triggerStop(e);
 composer.addEventListener("submit", (e) => {
 e.preventDefault();
 if (!suggestions.hidden) {
-if (!choices.length || input.value.trim().toLowerCase() === "/clear") {
+if (picker?.kind === "models") return;
 closeSuggestions();
-} else {
-return;
-}
 }
 dispatchPrompt({
 text: input.value,
@@ -5878,6 +6205,7 @@ sess.startup_stall,
 )
 : "";
 const sessionErr = sess?.turn_error || sess?.last_error || stallMsg;
+const exitedNow = isSessionExited();
 let status = sess?.state || "Unknown",
 message = sess?.lines?.at(-1) || "";
 if (state.connection?.phase !== "ready") {
@@ -5897,10 +6225,11 @@ status = "Sending";
 message = t("Sending…");
 } else if (progress.phase === "error") {
 status = "Blocked";
-message = t(
-"Send not confirmed. Draft kept; check activity before retrying.",
-);
-} else if (sess?.exited) {
+message =
+progress.definitive && progress.error
+? progress.error
+: t("Send not confirmed. Draft kept; check activity before retrying.");
+} else if (exitedNow) {
 status = "Exited";
 message = sessionErr || t("Session ended.");
 } else if (sessionErr) {
@@ -5958,13 +6287,13 @@ message = t("Waiting for input");
 }
 }
 } else if (sessionErr) {
-status = sess?.exited
+status = exitedNow
 ? "Exited"
 : sess?.turn_error || sess?.last_error
 ? "Blocked"
 : "Waiting";
 message = sessionErr;
-} else if (botSession && sess?.exited) {
+} else if (botSession && exitedNow) {
 status = "Exited";
 message = t("Session ended.");
 }
@@ -5972,18 +6301,21 @@ const unconfirmed = progress && !progress.confirmed,
 // Online, the status above already names the send phase.
 receipt = !unconfirmed || status !== "Offline"
 ? ""
-: t(
-progress.phase === "sending"
-? "Sending…"
+: progress.phase === "sending"
+? t("Sending…")
 : progress.phase === "error"
-? "Send not confirmed"
-: "Accepted. Awaiting agent response…",
-),
-draft = unconfirmed ? progress.text || t("Photo") : "",
+? progress.definitive && progress.error
+? progress.error
+: t("Send not confirmed")
+: t("Accepted. Awaiting agent response…"),
+draft =
+unconfirmed && !(progress.phase === "error" && progress.definitive)
+? progress.text || t("Photo")
+: "",
 badge = t(status),
 bare = (text) => text.replace(/[….]+$/, "");
 statusLine.hidden =
-!liveQuestion && !progress && !sessionErr && !(botSession && sess?.exited) &&
+!liveQuestion && !progress && !sessionErr && !(botSession && exitedNow) &&
 state.connection?.phase === "ready" &&
 !["Waiting", "Blocked", "Working"].includes(status);
 statusBadge.textContent = badge;
@@ -6315,7 +6647,7 @@ incoming.some(
 ).catch(() => {});
 syncChatSubscription();
 }
-function applyCrossClientClear(clearedAtMs) {
+function applyCrossClientClear(clearedAtMs, resAgent) {
 const adoptHistorical =
 !entry.initialized &&
 !entry.items.length &&
@@ -6328,14 +6660,17 @@ entry.progress.at > clearedAtMs)),
 );
 entry.clearedAtMs = clearedAtMs;
 if (adoptHistorical) {
+if (resAgent && !entry.agent) entry.agent = resAgent;
 entry.loaded = true;
 entry.latestRecovery = false;
 pollStatus.hidden = true;
 renderItems();
 updateStatus();
 syncChatSubscription();
+refreshStatus().catch(() => {});
 return;
 }
+const prevAgent = entry.agent;
 entry.clearEpoch = (entry.clearEpoch || 0) + 1;
 earlierEpoch++;
 earlierQueued = false;
@@ -6347,6 +6682,9 @@ failures = 0;
 pollStatus.hidden = true;
 following = true;
 clearTranscript(true);
+entry.agent = resAgent || prevAgent || "";
+entry.model = null;
+if (liveQuestion?._fromLivePrompt) setQuestion(null);
 entry.offset = 0;
 entry.generation = "";
 entry.initialized = false;
@@ -6359,6 +6697,7 @@ subscribedConn = null;
 renderItems();
 updateStatus();
 syncChatSubscription();
+refreshStatus(true).catch(() => {});
 }
 function handlePush(p) {
 if (
@@ -6386,7 +6725,7 @@ if (
 typeof res.cleared_at_ms === "number" &&
 res.cleared_at_ms > (entry.clearedAtMs || 0)
 ) {
-applyCrossClientClear(res.cleared_at_ms);
+applyCrossClientClear(res.cleared_at_ms, res.agent);
 if (!res.bound && !(res.items || []).length) return;
 }
 const changed = Boolean(
@@ -6466,7 +6805,7 @@ if (
 typeof res.cleared_at_ms === "number" &&
 res.cleared_at_ms > (entry.clearedAtMs || 0)
 ) {
-applyCrossClientClear(res.cleared_at_ms);
+applyCrossClientClear(res.cleared_at_ms, res.agent);
 epoch = earlierEpoch;
 clearEpoch = entry.clearEpoch || 0;
 start = 0;
@@ -6478,12 +6817,14 @@ typeof res.cleared_at_ms === "number" &&
 entry.clearedAtMs === res.cleared_at_ms &&
 !entry.items.length
 ) {
+if (res.agent) entry.agent = res.agent;
 entry.loaded = true;
 entry.latestRecovery = false;
 pollStatus.hidden = true;
 renderItems();
 updateStatus();
 syncChatSubscription();
+refreshStatus().catch(() => {});
 return;
 }
 let changed =
@@ -6515,7 +6856,7 @@ if (
 typeof res.cleared_at_ms === "number" &&
 res.cleared_at_ms > (entry.clearedAtMs || 0)
 ) {
-applyCrossClientClear(res.cleared_at_ms);
+applyCrossClientClear(res.cleared_at_ms, res.agent);
 epoch = earlierEpoch;
 clearEpoch = entry.clearEpoch || 0;
 start = 0;
@@ -6798,6 +7139,7 @@ openQuestion,
 setVisible(next) {
 const changed = visible !== !!next;
 visible = !!next;
+if (!visible) clearRootComposerVars();
 if (changed) visibilityChanged();
 },
 update() {
@@ -6817,6 +7159,7 @@ pollNow(); refreshStatus();
 },
 unmount() {
 if (disposed) return;
+clearRootComposerVars();
 voiceCtl?.cleanup?.();
 syncDraft();
 earlierEpoch++;

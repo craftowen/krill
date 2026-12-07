@@ -146,6 +146,7 @@ impl Adapter for Codex {
     fn resolve_model_selection(
         &self,
         context: &Context,
+        _live: &Live<'_>,
         model: &str,
         effort: Option<&str>,
     ) -> io::Result<ResolvedSelection> {
@@ -192,7 +193,7 @@ impl Adapter for Codex {
         let model = screen_model
             .or_else(|| fallback_model.map(str::to_owned))
             .ok_or_else(no_current_model)?;
-        self.resolve_model_selection(context, &model, Some(effort))
+        self.resolve_model_selection(context, live, &model, Some(effort))
     }
 
     fn set_model(

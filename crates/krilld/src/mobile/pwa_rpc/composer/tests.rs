@@ -395,3 +395,18 @@ fn resolve_preserves_stored_agent_when_foreground_is_shell_and_supports_custom_d
     );
     assert_eq!(unregistered.agent, "agy");
 }
+
+#[test]
+fn catalog_contains_effort_validates_efforts_and_rejects_injection() {
+    let catalog = json!({
+        "items": [
+            {"id": "gemini-4-argon", "efforts": ["low", "medium", "high"]},
+            {"id": "gemini-pro-orchestrator", "efforts": []},
+        ]
+    });
+    assert!(catalog_contains_effort(&catalog, "high"));
+    assert!(catalog_contains_effort(&catalog, "MEDIUM"));
+    assert!(!catalog_contains_effort(&catalog, "ultra"));
+    assert!(!catalog_contains_effort(&catalog, "high\n/model"));
+    assert!(!catalog_contains_effort(&catalog, ""));
+}

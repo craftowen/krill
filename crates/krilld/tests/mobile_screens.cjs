@@ -3496,7 +3496,7 @@ async function v0334MobileFixesRegressions(){
  const idxNonSess=css.indexOf('body:not([data-screen=session]) #notice');
  const idxTabBar=css.indexOf('body:has(.tab-bar) #notice{bottom:calc(76px');
  const idxWsTab=css.indexOf('body:has(.workspace-bottom-bar):has(.tab-bar) #notice{bottom:calc(144px');
- const idxComposer=css.indexOf('body:has(.chat-composer) #notice{bottom:calc(110px');
+ const idxComposer=css.indexOf('body:has(.chat-composer) #notice{bottom:min(calc(100svh - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px))');
  assert(idxNonSess>0&&idxTabBar>idxNonSess&&idxWsTab>idxTabBar&&idxComposer>idxWsTab,'MOB-06/LIVE-03: ordered :has() #notice rules clear tab bar, workspace bar, and composer');
  assert(/\.chat-model-sheet\{[^}]*bottom:\s*var\(--keyboard-inset,0px\)/.test(css)&&/\.chat-model-sheet\{[^}]*var\(--keyboard-inset,0px\)/.test(css),'MOB-07: .chat-model-sheet offsets bottom and max-height for virtual keyboard');
  assert(css.includes('.scanner-frame{')&&css.includes('border:2px solid var(--on-accent)')&&css.includes('.scanner-close{position:absolute;top:calc(8px + env(safe-area-inset-top));right:12px;background:rgb(0 0 0 / 45%);color:var(--on-accent)}')&&css.includes('.scanner:not(.photo-only) .scanner-link{color:var(--on-accent);'),'MOB-08: live scanner controls use invariant white --on-accent');
@@ -5376,5 +5376,165 @@ async function botMascotAvatarRegressions(){
  bf.abort.abort();
  console.log('PASS botMascotAvatarRegressions: SVG mascot render, stamp invalidation, emoji avatar, template emoji guard');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function mobileBotAndModelSweepRegressions(){
+ // BOT-1, BOT-3, BOT-5, BOT-9, MODEL-4, COMP-4, MOB-1/2/4/5A/6D/8/9/10/11 + Korean i18n
+ const hostSnap={capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true},truncated:false,agents:[{id:'agy',name:'Antigravity'},{id:'claude',name:'Claude Code'}],sessions:[{id:501,agent:'agy',state:'Done',exited:false,agent_exited:true,last_error:'stale err'}]};
+ const mountedOpts=[];
+ let chatUpdateCalls=0;
+ let workspaceSessions=[{session_id:501,bot_id:'b1',live:false,working:false,kind:'chat',label:'Chat 2',last_error:null}];
+ let workspaceStatuses=[];
+ let syncTabBarCalls=0;
+ const f=fixture('bots',{
+  route:{botId:'b1'},
+  state:{
+   connection:{phase:'ready'},
+   snapshot:hostSnap,
+   sessions:new Map([[501,{id:501,agent:'agy',state:'Done',exited:false,agent_exited:true,last_error:'stale err'}]]),
+   chatCache:new Map(),
+  },
+  rpc:async req=>{
+   if(req.action==='bots.workspace')return {
+    bot:{id:'b1',name:'크릴',agent_id:'agy',model:'gemini-4-carbon-high',effort:'high',paused:false},
+    bots:[{id:'b1',name:'크릴',agent_id:'agy',model:'gemini-4-carbon-high',effort:'high',paused:false}],
+    items:[],statuses:workspaceStatuses,suggestions:[],requests:[],sessions:workspaceSessions,etag:'e-sweep',
+   };
+   if(req.action==='bots.models')return {models:[{id:'gemini-4-carbon-high',label:'Gemini 4 Carbon (High)'},{id:'gemini-4-argon-low',label:'Gemini 4 Argon (Low)'}]};
+   if(req.action==='bots.update')return {bot:{id:'b1',name:'크릴',agent_id:'agy',model:req.model,effort:req.effort,paused:false}};
+   if(req.action==='bots.chat.open')return {bot_id:'b1',session_id:req.session_id||777,pid:123};
+   if(req.action==='bots.sessions.stop')return {stopped:true};
+   return {};
+  },
+ });
+ f.ctx.syncTabBar=()=>{syncTabBarCalls++;};
+ f.M.chat={
+  mount:(_root,opts)=>{
+   mountedOpts.push(opts);
+   return {update(){chatUpdateCalls++;},setVisible(){},setQuestion(){},unmount(){}};
+  },
+ };
+ await f.flush();
+ // BOT-1 + MOB-2: non-synthetic session with s.live===false / agent_exited marked exited AND stale last_error cleared.
+ assert.equal(f.state.sessions.get(501).exited,true,'BOT-1: non-synthetic session reconciled to exited');
+ assert.equal(f.state.sessions.get(501).last_error,null,'BOT-1: one-way last_error latch cleared');
+ // BOT-3: live.length===0 shows gray unknown dot + Inactive (never green Active).
+ const dot=f.all().find(n=>String(n.className||'').includes('bot-header-meta-dot'));
+ assert(dot&&dot.className.includes('unknown')&&!dot.className.includes('connected'),'BOT-3: zero live sessions uses gray unknown dot');
+ assert(f.root.textContent.includes('Inactive')&&!f.root.textContent.includes('Active'),'BOT-3: zero live sessions shows Inactive');
+ // BOT-9: More sheet includes New Chat, Resume chat, and Open in terminal on exited bot session.
+ await f.find('.bot-more-btn').action();
+ const moreLabels=f.sheets.at(-1)[1].map(a=>a.label);
+ assert(moreLabels.includes('New Chat')&&moreLabels.includes('Resume chat')&&moreLabels.includes('Open in terminal'),'BOT-9: More sheet exposes New Chat, Resume chat, and Open in terminal');
+ // BOT-5: onSendExited passes session_id for secondary exited chat.
+ assert.equal(mountedOpts.length,1);
+ await mountedOpts[0].onSendExited('continue secondary');
+ assert(f.calls.some(c=>c.action==='bots.chat.open'&&c.session_id===501&&c.prompt==='continue secondary'),'BOT-5: onSendExited passes session_id for secondary chat');
+ // MODEL-4: getBotModel / loadBotModels / onPickBotModel work on exited bot chat.
+ const meta=mountedOpts[0].getBotModel();
+ assert.equal(meta.label,'Gemini 4 Carbon','MODEL-4: getBotModel formats bot model');
+ assert.equal(meta.effort,'high');
+ const catalog=await mountedOpts[0].loadBotModels();
+ assert(catalog.supported&&catalog.items.some(m=>m.id==='gemini-4-argon'),'MODEL-4: loadBotModels collapses agy families');
+ const picked=await mountedOpts[0].onPickBotModel({model:'gemini-4-argon',effort:'low'});
+ assert.equal(picked.applied,true,'MODEL-4: onPickBotModel updates bot via bots.update');
+ assert(f.calls.some(c=>c.action==='bots.update'&&c.model==='gemini-4-argon-low'&&c.effort==='low'));
+ // COMP-4: view.update() invokes chatHandle.update() only once (no duplicate second call).
+ chatUpdateCalls=0;
+ f.view.update();
+ assert.equal(chatUpdateCalls,1,'COMP-4: mountBotDetail.update() calls chatHandle.update() once');
+ // MOB-11: openEditAgentSheet includes none, minimal, ultra for agy.
+ await f.find('.bot-panel-btn').action();
+ const pBody=f.ctx.el('div');
+ f.sheets.at(-1)[3](pBody,new AbortController().signal);
+ await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+ await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+ const eaBody=f.ctx.el('div');
+ f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+ const effSel=eaBody.descendants().filter(n=>n.tagName==='SELECT')[2];
+ const effVals=effSel.children.map(o=>o.value);
+ assert(effVals.includes('none')&&effVals.includes('minimal')&&effVals.includes('ultra'),'MOB-11: agy effort select includes none, minimal, ultra');
+ // MOB-10 + MOB-6D: refresh loads live working session -> syncs s.working onto Done session -> bots.sessions.stop calls syncTabBar.
+ workspaceSessions=[{session_id:501,bot_id:'b1',live:true,working:true,kind:'home',label:'Home'}];
+ f.state.sessions.set(501,{id:501,agent:'agy',state:'Done',exited:false});
+ await f.find('.bot-more-btn').action();
+ await f.sheets.at(-1)[1].find(a=>a.label==='Refresh').action();
+ await f.flush();
+ assert.equal(f.state.sessions.get(501).state,'Working','MOB-6D: s.working syncs onto non-synthetic Done session');
+ await f.find('.bot-more-btn').action();
+ const stopAct=f.sheets.at(-1)[1].find(a=>a.label==='Stop active work');
+ assert(stopAct,'Stop active work present for working session');
+ await stopAct.action();
+ assert(syncTabBarCalls>=1,'MOB-10: bots.sessions.stop invokes ctx.syncTabBar');
+ // BOT-3 Error state on header when connector error exists.
+ workspaceStatuses=[{bot_id:'b1',source:'telegram',enabled:true,state:'error'}];
+ await f.find('.bot-more-btn').action();
+ const refAct=f.sheets.at(-1)[1].find(a=>a.label==='Refresh');
+ await refAct.action();
+ await f.flush();
+ const errDot=f.all().find(n=>String(n.className||'').includes('bot-header-meta-dot'));
+ assert(errDot&&errDot.className.includes('blocked'),'BOT-3: connector error shows blocked dot on header');
+ assert(f.root.textContent.includes('Error'),'BOT-3: connector error shows Error label');
+ f.abort.abort();
+
+ // MOB-1 + MOB-8 + MOB-5A: startOrOpenBotChat preserves definitive/code on error, throws when offline, and chatRefusal shows in statusNotice on exited chat.
+ const fRef=fixture('bots',{
+  route:{botId:'b1'},
+  state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},truncated:false,sessions:[]},sessions:new Map(),chatCache:new Map()},
+  rpc:async req=>{
+   if(req.action==='bots.workspace')return {bot:{id:'b1',name:'크릴',agent_id:'agy',paused:false},bots:[],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:808,bot_id:'b1',live:false,working:false,kind:'home'}],etag:'e-r'};
+   if(req.action==='bots.chat.open')throw Object.assign(Error('bot session is not running; resume or start the session first'),{definitive:true,code:'E_NOT_RUNNING'});
+   return {};
+  },
+ });
+ const refMounted=[];
+ fRef.M.chat={mount:(_r,o)=>{refMounted.push(o);return {update(){},setVisible(){},setQuestion(){},unmount(){}};}};
+ await fRef.flush();
+ let caught=null;
+ try{await refMounted[0].onSendExited('wake');}catch(e){caught=e;}
+ assert(caught&&caught.definitive===true&&caught.code==='E_NOT_RUNNING','MOB-1: startOrOpenBotChat preserves definitive and code');
+ assert(fRef.root.textContent.includes('bot session is not running'),'MOB-8: chatRefusal stays visible in statusNotice on exited chat');
+ fRef.state.connection.phase='disconnected';
+ fRef.view.update();
+ let offErr=null;
+ try{await refMounted[0].onSendExited('offline');}catch(e){offErr=e;}
+ assert(offErr&&offErr.definitive===true,'BOT-5/MOB-5A: startOrOpenBotChat throws definitive error when offline instead of returning undefined');
+ fRef.abort.abort();
+
+ // MOB-9 + BOT-3 hub: failed manual reset preserves existing bots list; session last_error surfaced on hub row; offline clears failure.
+ let failHub=false;
+ const fHub=fixture('bots',{
+  state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]}},
+  rpc:async req=>{
+   if(req.action==='bots.hub'){
+    if(failHub)throw Error('temporary hub failure');
+    return {
+     bots:[{id:'b1',name:'크릴',agent_id:'agy',paused:false}],
+     items:[],requests:[],statuses:[],groups:[],
+     sessions:[{session_id:901,bot_id:'b1',live:false,working:false,last_error:'Crash loop'}],
+     etag:'eh1',
+    };
+   }
+   return {};
+  },
+ });
+ await fHub.flush();
+ assert(fHub.root.textContent.includes('Crash loop'),'BOT-3 hub: session last_error surfaced on bot row');
+ failHub=true;
+ await fHub.find('.refresh-button').action();
+ await fHub.flush();
+ assert(fHub.root.textContent.includes('크릴'),'MOB-9: failed manual refresh preserves existing bots list');
+ assert(fHub.root.textContent.includes('temporary hub failure'));
+ fHub.state.connection.phase='disconnected';
+ fHub.view.update();
+ await fHub.flush();
+ assert(!fHub.root.textContent.includes('temporary hub failure'),'MOB-9: offline transition clears stale hub failure');
+ fHub.abort.abort();
+
+ // Korean i18n coverage for new bot/error strings
+ const i18nSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8');
+ for(const key of ['bot session is not running; resume or start the session first','Session has exited.','Inactive','Resume chat']){
+  assert(i18nSrc.includes(key),`i18n.js includes Korean entry for ${key}`);
+ }
+ console.log('PASS mobileBotAndModelSweepRegressions: BOT-1/3/5/9, MODEL-4, COMP-4, MOB-1/2/4/5A/6D/8/9/10/11 & ko i18n');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

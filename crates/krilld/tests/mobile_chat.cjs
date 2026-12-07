@@ -207,6 +207,11 @@ function fixture(options = {}) {
     sessionId: 7,
     visible: options.visible,
     botSession: options.botSession,
+    isSessionExited: options.isSessionExited,
+    getBotModel: options.getBotModel,
+    loadBotModels: options.loadBotModels,
+    onPickBotModel: options.onPickBotModel,
+    onSessionSwitch: options.onSessionSwitch,
     onSendExited: options.onSendExited,
     getQuestion: options.getQuestion,
     onAnswerQuestion: options.onAnswerQuestion,
@@ -1270,7 +1275,7 @@ async function markdownFormatting() {
     get: () => 18,
   });
   f.input("short");
-  assert.equal(chatInput.style.height, "28px", "sizeInput clamps to 28px min");
+  assert.equal(chatInput.style.height, "36px", "sizeInput clamps to 36px min");
   f.dispose();
   console.log(
     "PASS mobile Markdown: Korean bold, inline code, ol/blockquote/table, headings, emphasis, safe links, literal code/HTML and sizeInput",
@@ -1713,7 +1718,6 @@ async function composerRaces() {
     "account_id",
     "profile_id",
     "provider",
-    "foreground",
     "groupKey",
     "command_context",
   ]) {
@@ -1863,12 +1867,21 @@ async function composerRaces() {
     modelButton(f).action();
     assert.equal(
       f.find("composer-model-name").textContent,
-      "Model",
-      "fresh model authority is uncertain until the reply",
+      "Model A",
+      "MODEL-7: opening model picker preserves prior model until discovery resolves",
     );
     await flush();
-    assert.equal(f.find("composer-model-name").textContent, "Model");
-    assert.equal(f.entry.model, null);
+    if (data === null) {
+      assert.equal(
+        f.find("composer-model-name").textContent,
+        "Model A",
+        "MODEL-7: discovery error preserves prior model instead of blanking to Model",
+      );
+      assert.equal(f.entry.model?.label, "Model A");
+    } else {
+      assert.equal(f.find("composer-model-name").textContent, "Model");
+      assert.equal(f.entry.model, null);
+    }
     assert.equal(
       f.calls.filter((q) => q.action === "composer_models").length,
       2,
@@ -5384,7 +5397,7 @@ async function unboundEmptyAndVisibilityTransitions() {
   });
   switched.input("line1\nline2\nline3");
   await flush();
-  assert.equal(input.style.height, "28px");
+  assert.equal(input.style.height, "36px");
 
   // User taps Chat while hidden poll is still inFlight.
   isShown = true;
@@ -8058,7 +8071,7 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert(uploaded.every((u) => u.sid === 7 && u.opts?.prepare === true));
       const chips = fAtt.root
         .descendants()
-        .filter((n) => String(n.className || "").includes("chat-file-chip"));
+        .filter((n) => String(n.className || "").includes("chat-attachment-file"));
       assert.equal(chips.length, 3, "renders 3 file chips");
       assert(
         !fAtt.root.descendants().some((n) => n.className === "chat-photo-thumb"),
@@ -8780,6 +8793,378 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(jumpBtn.dataset.unread, "false", "unread dot clears after jumping to latest");
       fUnread.dispose();
       console.log("PASS Orca mobile UI polish regressions: no feed reflow, unread jump badge, tokens/hairlines/motion");
+    }
+
+    // Comprehensive mobile bot/model/composer regressions (MODEL-1/3/4/6/7/8, COMP-1..7, BOT-1/5/6, MOB-1, MOB-4A)
+    {
+      // MODEL-1: /clear & pollNow early-return & cross-client clear preserve agent, clear stale liveQuestion, and refreshStatus to restore model.
+      let clearStatusCount = 0;
+      let cleared = false;
+      const clearDef = deferred();
+      const fM1 = fixture({
+        capabilities: { chat_tail: true, chat_composer: true, composer_models: true, model_set: true },
+        session: { id: 7, agent: "agy", state: "Waiting", cwd: "/work" },
+        handler: async (req) => {
+          if (req.action === "chat_composer") {
+            clearStatusCount++;
+            return { agent: "agy", supported: true, model: "gemini-4-carbon", model_label: "Gemini 4 Carbon", effort: "high", effort_supported: true };
+          }
+          if (req.action === "prompt" && req.text === "/clear") {
+            cleared = true;
+            return clearDef.promise;
+          }
+          if (req.action === "chat_poll") {
+            if (cleared) return { bound: false, agent: "agy", cleared_at_ms: 5000, items: [], next_offset: 0 };
+            return { bound: true, agent: "agy", generation: "g1", items: [{ id: "1", kind: "user", text: "hi" }], next_offset: 1 };
+          }
+          return { sent: true };
+        },
+      });
+      await flush();
+      assert.equal(fM1.find("composer-model-name").textContent, "Gemini 4 Carbon");
+      const beforeClearStatus = clearStatusCount;
+      fM1.input("/clear");
+      fM1.submit();
+      await flush();
+      fM1.setQuestion({ identity: "lp:1", title: "Pick", choices: [{ label: "A" }], _fromLivePrompt: true });
+      assert.equal(fM1.find("chat-live-question").hidden, false);
+      clearDef.resolve({ sent: true, cleared: true, cleared_at_ms: 5000, agent: "agy" });
+      await flush();
+      assert.equal(fM1.entry.agent, "agy", "MODEL-1: agent preserved after /clear");
+      assert.equal(fM1.find("chat-live-question").hidden, true, "MODEL-1: stale _fromLivePrompt cleared on /clear");
+      assert(clearStatusCount > beforeClearStatus, "MODEL-1: refreshStatus fires after /clear");
+      assert.equal(fM1.find("composer-model-name").textContent, "Gemini 4 Carbon", "MODEL-1: model pill restored after /clear");
+      // Cross-client clear via push also preserves agent, clears stale _fromLivePrompt & refreshes model.
+      fM1.setQuestion({ identity: "lp:2", title: "Pick 2", choices: [{ label: "B" }], _fromLivePrompt: true });
+      const beforeXClear = clearStatusCount;
+      fM1.M.chat.onPush({ push: "chat_delta", session: 7, data: { bound: false, agent: "agy", cleared_at_ms: 6000, items: [] } });
+      await flush();
+      assert.equal(fM1.entry.agent, "agy", "MODEL-1: cross-client clear preserves agent");
+      assert.equal(fM1.find("chat-live-question").hidden, true, "MODEL-1: cross-client clear clears stale _fromLivePrompt");
+      assert(clearStatusCount > beforeXClear, "MODEL-1: cross-client clear triggers refreshStatus");
+      fM1.dispose();
+
+      // MODEL-3: volatile foreground ignored when canonical agent known; _synthetic -> real preserves composerEpoch, model & open picker.
+      const fM3 = fixture({
+        capabilities: { chat_composer: true, composer_models: true },
+        session: { id: 7, agent: "agy", state: "Waiting", cwd: "/work", _synthetic: true },
+        handler: async (req) => {
+          if (req.action === "chat_composer") {
+            return { agent: "agy", supported: true, model: "gemini-4-carbon", model_label: "Gemini 4 Carbon", effort: "high" };
+          }
+          if (req.action === "composer_models") {
+            return { supported: true, current: "gemini-4-carbon", items: [{ id: "gemini-4-carbon", label: "Gemini 4 Carbon", efforts: ["low", "high"] }] };
+          }
+          return { bound: true, agent: "agy", generation: "g3", items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+      const epoch0 = fM3.entry.composerEpoch;
+      fM3.buttons.find((b) => b.className === "composer-pill").action();
+      await flush();
+      assert.equal(fM3.find("chat-composer-suggestions").hidden, false);
+      // Hydrate synthetic -> real snapshot with same compatible agent + new cwd/foreground.
+      const s3 = fM3.state.sessions.get(7);
+      s3._synthetic = false;
+      s3.foreground = "git";
+      s3.cwd = "/work/sub";
+      fM3.update();
+      await flush();
+      assert.equal(fM3.entry.composerEpoch, epoch0, "MODEL-3: synthetic->real hydration does not bump composerEpoch");
+      assert.equal(fM3.find("chat-composer-suggestions").hidden, false, "MODEL-3: synthetic->real hydration keeps model picker open");
+      assert.equal(fM3.find("composer-model-name").textContent, "Gemini 4 Carbon", "MODEL-3: synthetic->real keeps model");
+      // Subsequent volatile foreground churn with canonical agent does not bump epoch or close picker.
+      s3.foreground = "node";
+      fM3.update();
+      assert.equal(fM3.entry.composerEpoch, epoch0, "MODEL-3: volatile foreground ignored when canonical agent is known");
+      assert.equal(fM3.find("chat-composer-suggestions").hidden, false);
+      fM3.dispose();
+
+      // MODEL-4: exited bot chat displays configured bot model & opens working model/effort picker via loadBotModels + onPickBotModel.
+      let botPicked = null;
+      let botModelState = { agent: "agy", model: "gemini-4-carbon", label: "Gemini 4 Carbon", effort: "high" };
+      const fM4 = fixture({
+        capabilities: { chat_tail: true },
+        session: { id: 7, agent: "agy", state: "Exited", exited: true },
+        botSession: true,
+        isSessionExited: () => true,
+        getBotModel: () => botModelState,
+        loadBotModels: async () => ({
+          agent: "agy",
+          supported: true,
+          current: botModelState.model,
+          effort: botModelState.effort,
+          items: [
+            { id: "gemini-4-carbon", label: "Gemini 4 Carbon", efforts: ["medium", "high"] },
+            { id: "gemini-4-argon", label: "Gemini 4 Argon", efforts: ["medium", "high"] },
+          ],
+        }),
+        onPickBotModel: async (picked) => {
+          botPicked = picked;
+          botModelState = { agent: "agy", model: picked.model, label: "Gemini 4 Argon", effort: picked.effort || "high" };
+          return { applied: true, model: picked.model, label: "Gemini 4 Argon", effort: picked.effort || "high" };
+        },
+        handler: async () => ({ bound: true, agent: "agy", generation: "g4", items: [], next_offset: 0 }),
+      });
+      await flush();
+      const m4Pill = fM4.find("composer-pill");
+      assert.equal(m4Pill.hidden, false, "MODEL-4: exited bot chat shows model pill");
+      assert.equal(fM4.find("composer-model-name").textContent, "Gemini 4 Carbon", "MODEL-4: exited bot chat displays configured bot model");
+      m4Pill.action();
+      await flush();
+      const argonBtn = fM4.find("chat-composer-options").descendants().find((n) => n.attrs?.role === "option" && n.textContent.includes("Gemini 4 Argon"));
+      assert(argonBtn, "MODEL-4: bot fallback picker renders models");
+      argonBtn.action();
+      await flush();
+      assert.deepEqual({ ...botPicked }, { model: "gemini-4-argon", effort: "high" }, "MODEL-4: picking model calls onPickBotModel");
+      assert.equal(fM4.find("composer-model-name").textContent, "Gemini 4 Argon");
+      fM4.dispose();
+
+      // MODEL-6 + MODEL-7 + MODEL-8: post-/clear effort chip sends set_model with activeModelId; pi controllable; dialog stays attached in place; enqueuePrompt works while modelPending.
+      let showModalCount = 0;
+      const setModelGate = deferred();
+      const fM678 = fixture({
+        capabilities: { chat_composer: true, composer_models: true, model_set: true, chat_interrupt: true },
+        session: { id: 7, agent: "agy", state: "Working", cwd: "/work" },
+        handler: async (req) => {
+          if (req.action === "chat_poll") return { bound: false, agent: "agy", cleared_at_ms: 100, items: [], next_offset: 0 };
+          if (req.action === "chat_composer") return { agent: "agy", supported: true, model: null, effort: "high", effort_supported: true };
+          if (req.action === "composer_models") {
+            return {
+              supported: true,
+              current: "gemini-4-carbon",
+              items: [{ id: "gemini-4-carbon", label: "Gemini 4 Carbon", efforts: ["low", "high"] }],
+            };
+          }
+          if (req.action === "set_model") return setModelGate.promise;
+          return { sent: true };
+        },
+      });
+      await flush();
+      fM678.find("composer-pill").action();
+      await flush();
+      const dlg678 = fM678.find("chat-composer-suggestions").descendants().find((n) => n.tag === "dialog");
+      dlg678.open = true;
+      dlg678.showModal = () => { showModalCount++; dlg678.open = true; };
+      const lowChip = fM678.find("chat-composer-options").descendants().find((n) => n.attrs?.role === "option" && n.textContent === "Low");
+      lowChip.action();
+      await flush();
+      assert.equal(showModalCount, 0, "MODEL-7: paintChoices updates open modelDialog in place without re-calling showModal");
+      const effCall = fM678.calls.find((c) => c.action === "set_model");
+      assert.deepEqual({ ...effCall }, { action: "set_model", session: 7, model: "gemini-4-carbon", effort: "low" }, "MODEL-6: post-clear effort chip on agy sends set_model with activeModelId");
+      // MODEL-8: enqueuePrompt allowed while modelPending is in flight.
+      assert(fM678.entry.modelPending, "modelPending is active");
+      fM678.input("queued while switching model");
+      assert.equal(fM678.button("Queue").disabled, false, "MODEL-8: Queue button enabled while modelPending");
+      fM678.button("Queue").action();
+      assert.equal(fM678.entry.queuedPrompts.length, 1, "MODEL-8: prompt enqueued during modelPending");
+      setModelGate.resolve({ applied: true, model: "gemini-4-carbon", effort: "low" });
+      await flush();
+      assert.equal(fM678.entry.modelPending, null);
+      fM678.dispose();
+
+      // MODEL-7: pi is controllable
+      const fPi = fixture({
+        capabilities: { chat_composer: true, composer_models: true },
+        session: { id: 7, agent: "pi", state: "Waiting" },
+        handler: async (req) =>
+          req.action === "chat_composer"
+            ? { agent: "pi", supported: false, model: null, model_label: null }
+            : { bound: true, agent: "pi", generation: "gp", items: [], next_offset: 0 },
+      });
+      await flush();
+      assert.equal(fPi.find("composer-pill").hidden, false, "MODEL-7: pi stays controllable and visible");
+      fPi.dispose();
+
+      // COMP-1 + COMP-3 + COMP-4 + COMP-5 + COMP-6 + COMP-7: composer vars mirroring, multi-image paste dedup/batch, signature-gated attachments, box tap focus, error clear on edit, CSS contracts.
+      const appCss = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.css"), "utf8");
+      assert(appCss.includes("body:has(.chat-composer) #notice{bottom:min(calc(100svh - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)))}"), "COMP-1: #notice anchors above live composer height");
+      assert(appCss.includes("body:has(.chat-composer) .voice-pill{bottom:min(calc(100svh - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)))}"), "COMP-1: .voice-pill anchors above live composer height");
+      assert(appCss.includes(".chat-attachments-list{display:flex;flex-wrap:nowrap;") && appCss.includes("overflow-x:auto;") && appCss.includes("max-height:84px"), "COMP-2: compact single-row horizontal attachment strip CSS");
+      assert(appCss.includes(".chat-attachments-list .small::after{inset:0}"), "COMP-5: no vertical .small::after bleed in attachment strip");
+      assert(appCss.includes("html.keyboard-open #mobile-app .chat-composer-box>.chat-input{max-height:min(96px,22svh)}"), "COMP-2: bounded composer input height when keyboard open");
+      assert(appCss.includes(":not(:has(.chat-attachment-chip)) .composer-send"), "COMP-7: attachment lights up primary send button even with empty textarea");
+
+      const fComp = fixture({
+        capabilities: { chat_tail: true, file_attachments: false },
+        handler: async (req) =>
+          req.action === "prompt"
+            ? (() => { throw Object.assign(Error("bot session is not running; resume or start the session first"), { definitive: true }); })()
+            : { bound: true, agent: "claude", generation: "gc", items: [], next_offset: 0 },
+      });
+      await flush();
+      const mobileAppEl = new Element("div");
+      const rootVars = new Map();
+      mobileAppEl.style = {
+        setProperty: (k, v) => rootVars.set(k, v),
+        removeProperty: (k) => rootVars.delete(k),
+      };
+      fComp.doc.getElementById = (id) => (id === "mobile-app" ? mobileAppEl : null);
+      const compEl = fComp.find("chat-composer");
+      compEl.offsetHeight = 132;
+      const shellEl = fComp.find("chat-view");
+      shellEl.style = { setProperty: () => {} };
+      fComp.update();
+      assert.equal(rootVars.get("--chat-composer-h"), "132px", "COMP-1: mirrors --chat-composer-h to #mobile-app");
+      assert.equal(rootVars.get("--chat-float-bottom"), "132px", "COMP-1: mirrors --chat-float-bottom to #mobile-app");
+      fComp.setVisible(false);
+      assert.equal(rootVars.has("--chat-composer-h"), false, "COMP-1: clears root vars on setVisible(false)");
+      fComp.setVisible(true);
+      assert.equal(rootVars.get("--chat-composer-h"), "132px", "COMP-1: restores root vars on setVisible(true)");
+
+      // MOB-1 + COMP-6: definitive error shows actual error text directly, and editing input clears it.
+      fComp.input("fail me");
+      fComp.submit();
+      await flush();
+      assert.equal(
+        fComp.find("chat-live-text").textContent,
+        "bot session is not running; resume or start the session first",
+        "MOB-1: definitive rejection shows actual error message directly",
+      );
+      fComp.input("edited draft");
+      assert.equal(fComp.entry.progress, null, "COMP-6: editing input clears error progress");
+
+      // COMP-3 + COMP-4 + COMP-5: multi-image paste deduplicates items vs files, batches maxBytes once, signature-gates DOM, and preserves focus on remove & box click.
+      const pasteBudgets = [];
+      fComp.prepare = async (_s, f, opts) => {
+        pasteBudgets.push({ name: f.name, maxBytes: opts?.maxBytes });
+        return { mime: "image/png", data: "AAAA" };
+      };
+      let focusCount = 0;
+      const compInput = fComp.find("chat-input");
+      compInput.focus = () => { focusCount++; fComp.doc.activeElement = compInput; };
+      // Text-only paste does NOT preventDefault.
+      const textPaste = new Event("paste", { cancelable: true });
+      textPaste.clipboardData = { items: [{ kind: "string" }], files: [], getData: () => "hello" };
+      compInput.dispatchEvent(textPaste);
+      assert.equal(textPaste.defaultPrevented, false, "COMP-3: text-only paste not prevented");
+      // 2-image paste with BOTH items and files (must deduplicate to 2, not 4!).
+      const img1 = { name: "p1.png", type: "image/png" },
+        img2 = { name: "p2.png", type: "image/png" };
+      const imgPaste = new Event("paste", { cancelable: true });
+      imgPaste.clipboardData = {
+        items: [
+          { kind: "file", getAsFile: () => img1 },
+          { kind: "file", getAsFile: () => img2 },
+        ],
+        files: [img1, img2],
+        getData: () => "",
+      };
+      compInput.dispatchEvent(imgPaste);
+      await flush();
+      assert.equal(imgPaste.defaultPrevented, true, "COMP-3: pure image paste calls preventDefault");
+      assert.equal(fComp.entry.attachments.length, 2, "COMP-3: deduplicates items vs files");
+      assert.equal(pasteBudgets.length, 2, "COMP-3: batched paste prepares each image once with split budget");
+      assert.equal(pasteBudgets[0].maxBytes, pasteBudgets[1].maxBytes, "COMP-3: perPhotoMax computed once for batch");
+      assert(pasteBudgets[0].maxBytes > 0, "COMP-3: perPhotoMax split for 2 images");
+      // COMP-4: unchanged attachments do NOT call replaceChildren on updateComposer.
+      const attList = fComp.find("chat-actions chat-attachments-list");
+      let replaceCount = 0;
+      const origReplace = attList.replaceChildren.bind(attList);
+      attList.replaceChildren = (...args) => { replaceCount++; return origReplace(...args); };
+      fComp.update();
+      assert.equal(replaceCount, 0, "COMP-4: signature gate skips redundant replaceChildren");
+      // COMP-5: clicking composer box focuses input, removing attachment keeps focus on input.
+      const beforeFocus = focusCount;
+      const compBox = fComp.find("chat-composer-box");
+      const boxClick = new Event("click");
+      Object.defineProperty(boxClick, "target", { value: compBox });
+      compBox.dispatchEvent(boxClick);
+      assert(focusCount > beforeFocus, "COMP-5: tapping composer box padding focuses input");
+      const beforeRmFocus = focusCount;
+      fComp.button("Remove photo").action();
+      assert(focusCount > beforeRmFocus, "COMP-5: removing attachment preserves input focus");
+      fComp.dispose();
+      assert.equal(rootVars.has("--chat-composer-h"), false, "COMP-1: unmount clears root composer vars");
+
+      // BOT-1 + BOT-5 + BOT-6 + MOB-4A: agent_exited, auto-resume session_id switch, /clear never calls onSendExited, BOT-6 nextEntry error propagation, MOB-4A slash submit with suggestions open.
+      let clearCalledResume = false;
+      const fClearEx = fixture({
+        capabilities: { chat_tail: true, command_catalog: true },
+        session: { id: 7, agent: "agy", state: "Running", exited: false, agent_exited: true },
+        botSession: true,
+        onSendExited: async () => { clearCalledResume = true; return 99; },
+        handler: async (req) =>
+          req.action === "command_catalog"
+            ? { items: [{ name: "compact", text: "/compact", kind: "Command" }] }
+            : req.action === "chat_poll"
+              ? { bound: true, agent: "agy", generation: "g5", items: [], next_offset: 0 }
+              : { sent: true, cleared: req.text === "/clear" },
+      });
+      await flush();
+      assert.equal(fClearEx.find("badge").dataset.state, "Exited", "BOT-1: agent_exited marks bot chat Exited");
+      fClearEx.input("/clear");
+      fClearEx.submit();
+      await flush();
+      assert.equal(clearCalledResume, false, "BOT-5: /clear on exited bot chat must NOT invoke onSendExited");
+      fClearEx.dispose();
+
+      // MOB-4A: explicit submit of /compact while suggestions popover is open dispatches prompt!
+      const fSlash = fixture({
+        capabilities: { chat_tail: true, command_catalog: true },
+        handler: async (req) =>
+          req.action === "command_catalog"
+            ? { items: [{ name: "compact", text: "/compact", kind: "Command" }] }
+            : req.action === "chat_poll"
+              ? { bound: true, agent: "claude", generation: "gs", items: [], next_offset: 0 }
+              : { sent: true, session_id: 88 },
+      });
+      await flush();
+      fSlash.input("/compact");
+      await flush();
+      assert.equal(fSlash.find("chat-composer-suggestions").hidden, false);
+      fSlash.submit();
+      await flush();
+      assert(fSlash.calls.some((c) => c.action === "prompt" && c.text === "/compact"), "MOB-4A: Send dispatches /compact even with suggestions open");
+      assert.equal(fSlash.find("chat-composer-suggestions").hidden, true);
+      fSlash.dispose();
+
+      // BOT-1 auto-resume session_id switch + BOT-6 nextEntry error propagation.
+      let switchedTo = null;
+      const fAuto = fixture({
+        capabilities: { chat_tail: true },
+        botSession: true,
+        onSessionSwitch: (sid) => { switchedTo = sid; },
+        handler: async (req) =>
+          req.action === "prompt"
+            ? { sent: true, session_id: 123 }
+            : { bound: true, agent: "agy", generation: "ga", items: [], next_offset: 0 },
+      });
+      await flush();
+      fAuto.input("wake via backend");
+      fAuto.submit();
+      await flush();
+      assert.equal(switchedTo, 123, "BOT-1: backend auto-resume session_id invokes onSessionSwitch");
+      fAuto.dispose();
+
+      const sharedCache = new Map([
+        [99, { items: [], offset: 0, generation: "", agent: "agy", bound: false, loaded: false, pages: [], progress: null, notifyComposer: () => {} }],
+      ]);
+      const fB6 = fixture({
+        capabilities: { chat_tail: true, file_attachments: true },
+        chatCache: sharedCache,
+        session: { id: 7, agent: "agy", state: "Exited", exited: true },
+        botSession: true,
+        onSendExited: async () => 99,
+        attachFile: async () => ({ kind: "file", attachmentId: "b".repeat(32), name: "a.pdf", size: 100 }),
+        handler: async (req) => {
+          if (req.action === "prompt") throw Object.assign(Error("disk full"), { definitive: true });
+          return { bound: true, agent: "agy", generation: "gb6", items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+      const b6Picker = fB6.root.descendants().find((n) => n.tag === "input" && n.type === "file");
+      b6Picker.files = [{ name: "a.pdf", type: "application/pdf", size: 100 }];
+      b6Picker.dispatchEvent(new Event("change"));
+      await flush();
+      fB6.input("attach fail");
+      fB6.submit();
+      await flush();
+      assert.equal(sharedCache.get(99).progress?.phase, "error", "BOT-6: failed resumed prompt transitions nextEntry.progress to error");
+      assert.equal(sharedCache.get(99).progress?.definitive, true, "BOT-6: definitive flag propagated to nextEntry");
+      fB6.dispose();
+
+      console.log("PASS MODEL-1/3/4/6/7/8, COMP-1..7, BOT-1/5/6, MOB-1, MOB-4A mobile_chat regressions");
     }
   }
 }
