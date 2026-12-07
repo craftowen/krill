@@ -24,13 +24,52 @@ const POLL: Duration = Duration::from_millis(50);
 const READ_POLL: Duration = Duration::from_millis(250);
 const MAX_CONNECTIONS: usize = 128;
 
-#[derive(Debug)]
 pub struct Tunnel {
     child: ChildGuard,
     _stdin: Pipe,
+    cancel_io: Cancel,
     socket: PathBuf,
     stopped: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Tunnel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tunnel")
+            .field("child", &self.child)
+            .field("socket", &self.socket)
+            .field("stopped", &self.stopped)
+            .field("cancel_triggered", &self.cancel_io.is_triggered())
+            .finish_non_exhaustive()
+    }
+}
+
+fn read_exact_cancellable(pipe: &mut Pipe, mut buf: &mut [u8], cancel: &Cancel) -> io::Result<()> {
+    while !buf.is_empty() {
+        match pipe.read_cancellable(buf, READ_POLL, cancel) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = buf.get_mut(n..).unwrap_or(&mut []);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if cancel.is_triggered() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 impl Tunnel {
     pub fn start_at_with_program(
@@ -73,40 +112,79 @@ impl Tunnel {
             mut stdout,
             mut stderr,
         } = stdio::spawn(ssh_bin, &args)?;
+        let cancel_io = Cancel::default();
+        let cancel_ready = cancel_io.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("ssh-ready".into())
             .spawn(move || {
                 let mut marker = [0; READY.len()];
-                let result = stdout.read_exact(&mut marker).and_then(|()| {
-                    if marker == READY {
-                        Ok(())
-                    } else {
-                        Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid ssh readiness marker",
-                        ))
-                    }
-                });
+                let result = read_exact_cancellable(&mut stdout, &mut marker, &cancel_ready)
+                    .and_then(|()| {
+                        if marker == READY {
+                            Ok(())
+                        } else {
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid ssh readiness marker",
+                            ))
+                        }
+                    });
                 tx.send(result).ok();
-                io::copy(&mut stdout, &mut io::sink()).ok();
+                if cancel_ready.is_triggered() {
+                    return;
+                }
+                let mut sink_buf = [0_u8; 4096];
+                loop {
+                    match stdout.read_cancellable(&mut sink_buf, READ_POLL, &cancel_ready) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if cancel_ready.is_triggered() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
             })?;
         let stderr_tail = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let stderr_sink = Arc::clone(&stderr_tail);
+        let cancel_stderr = cancel_io.clone();
         let stderr_reader = thread::Builder::new()
             .name("ssh-keepalive-stderr".into())
             .spawn(move || {
                 const CAP: usize = 16 * 1024;
                 let mut buf = [0u8; 4096];
-                while let Ok(n) = stderr.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    if let Ok(mut collected) = stderr_sink.lock()
-                        && collected.len() < CAP
-                    {
-                        let room = CAP - collected.len();
-                        collected.extend_from_slice(&buf[..n.min(room)]);
+                loop {
+                    match stderr.read_cancellable(&mut buf, READ_POLL, &cancel_stderr) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Ok(mut collected) = stderr_sink.lock()
+                                && collected.len() < CAP
+                            {
+                                let room = CAP - collected.len();
+                                if let Some(slice) = buf.get(..n.min(room)) {
+                                    collected.extend_from_slice(slice);
+                                }
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if cancel_stderr.is_triggered() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
             })?;
@@ -123,6 +201,11 @@ impl Tunnel {
                 thread::sleep(Duration::from_millis(10));
             }
             child.stop();
+            let drain_deadline = std::time::Instant::now() + Duration::from_millis(100);
+            while !stderr_reader.is_finished() && std::time::Instant::now() < drain_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            cancel_io.trigger();
             stderr_reader.join().ok();
             let detail = stderr_tail
                 .lock()
@@ -146,6 +229,7 @@ impl Tunnel {
         Ok(Self {
             child,
             _stdin: stdin,
+            cancel_io,
             socket,
             stopped,
             worker: Some(worker),
@@ -171,6 +255,7 @@ impl Tunnel {
 impl Drop for Tunnel {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.cancel_io.trigger();
         self.child.stop();
         if let Some(worker) = self.worker.take() {
             worker.join().ok();
@@ -491,6 +576,45 @@ mod tests {
         );
         drop((accepted, client, listener));
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn cancellable_keepalive_readers_abort_while_inherited_handles_remain_open() {
+        let Process {
+            mut child,
+            stdin,
+            mut stdout,
+            mut stderr,
+        } = stdio::spawn(
+            OsStr::new("cmd.exe"),
+            &["/d".into(), "/c".into(), "more".into()],
+        )
+        .unwrap();
+        let cancel = Cancel::default();
+        let cancel_out = cancel.clone();
+        let out_thread = thread::spawn(move || {
+            let mut marker = [0_u8; READY.len()];
+            read_exact_cancellable(&mut stdout, &mut marker, &cancel_out)
+        });
+        let cancel_err = cancel.clone();
+        let err_thread = thread::spawn(move || {
+            let mut buf = [0_u8; 64];
+            stderr.read_cancellable(&mut buf, READ_POLL, &cancel_err)
+        });
+        thread::sleep(Duration::from_millis(30));
+        let started = std::time::Instant::now();
+        cancel.trigger();
+        assert_eq!(
+            out_thread.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            err_thread.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(stdin);
+        child.stop();
     }
 
     // 외부 네트워크를 쓰는 실측은 명시 실행한다. 일반 테스트는 네트워크에 접속하지 않는다.

@@ -198,7 +198,7 @@ fn directories(
             _ => {}
         }
     }
-    if agent == "all"
+    if (agent == "all" || agent == "agy")
         && let Some(root) = env_path(launch, "ANTIGRAVITY_CLI_HOME")
     {
         dirs.extend(skill_directories(&root, "agy"));
@@ -344,6 +344,36 @@ mod tests {
                 None,
             )
             .contains(&PathBuf::from("/isolated/claude/skills"))
+        );
+        let agy_env = Launch {
+            argv: Vec::new(),
+            env: vec![(
+                b"ANTIGRAVITY_CLI_HOME".to_vec(),
+                b"/isolated/agy-home".to_vec(),
+            )],
+        };
+        let agy_dirs = directories(
+            Path::new("/fake/home"),
+            Some(&profiles.profiles["agy"]),
+            &agy_env,
+            None,
+        );
+        for expected in skill_directories(Path::new("/isolated/agy-home"), "agy") {
+            assert!(
+                agy_dirs.contains(&expected),
+                "ANTIGRAVITY_CLI_HOME must sync agy skill dir {expected:?}: {agy_dirs:?}"
+            );
+        }
+        assert!(
+            !directories(
+                Path::new("/fake/home"),
+                Some(&profiles.profiles["claude"]),
+                &agy_env,
+                None,
+            )
+            .iter()
+            .any(|p| p.starts_with("/isolated/agy-home")),
+            "non-agy profile must not sync ANTIGRAVITY_CLI_HOME"
         );
     }
 

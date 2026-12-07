@@ -2746,19 +2746,28 @@ impl Sidebar {
     }
 
     /// 사이드바 상단 '에이전트 대시보드' 행에 표시할 `(확인 필요 수, 작업 중 수, 완료 수)`.
-    /// 대시보드 모달(`dashboard_sessions`)과 동일한 호스트 필터 및 상태 분류 기준을 따른다.
+    /// 대시보드 모달(`dashboard_sessions`)과 동일한 호스트 필터 및 상태 분류 기준을 따르되,
+    /// `Session` 구조체나 임시 `Vec` 복제 없이 슬라이스를 직접 순회한다.
     #[must_use]
     pub fn agent_counts(&self) -> (usize, usize, usize) {
         let mut waiting = 0usize;
         let mut working = 0usize;
         let mut done = 0usize;
-        for (_, s) in self.dashboard_sessions() {
-            match s.status.state {
-                AgentState::Waiting | AgentState::Blocked => waiting += 1,
-                AgentState::Working => working += 1,
-                AgentState::Done => done += 1,
-                AgentState::Exited | AgentState::Unknown => {}
+        let mut tally = |sessions: &[Session]| {
+            for s in sessions {
+                match s.status.state {
+                    AgentState::Waiting | AgentState::Blocked => waiting += 1,
+                    AgentState::Working => working += 1,
+                    AgentState::Done => done += 1,
+                    AgentState::Exited | AgentState::Unknown => {}
+                }
             }
+        };
+        if self.host_filter_matches(&HostId::Local) {
+            tally(&self.snapshot.sessions);
+        }
+        for remote in self.live_remote_hosts() {
+            tally(&remote.snapshot.sessions);
         }
         (waiting, working, done)
     }

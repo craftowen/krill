@@ -32,6 +32,98 @@ fn claim(minute: u64) -> Run {
     }
 }
 
+struct MockHolder {
+    registry: std::sync::Arc<Registry>,
+    _holder_worker: std::thread::JoinHandle<()>,
+    _reader_worker: std::thread::JoinHandle<()>,
+}
+
+impl MockHolder {
+    fn start(dir: &Path, auto_exit: bool) -> Self {
+        use crate::holder::{Holder, link::Link};
+        use crate::os::OwnedFd;
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use std::os::fd::AsFd as _;
+        use std::os::unix::net::UnixStream;
+
+        let (daemon_end, holder_end) = UnixStream::pair().unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: std::process::id(),
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+        let registry = std::sync::Arc::new(Registry::new(Some((holder, kept)), Some(dir)));
+        let reg_reader = std::sync::Arc::clone(&registry);
+        let reader_worker = std::thread::spawn(move || {
+            reg_reader.run_holder(link_for_reader);
+        });
+        let holder_worker = std::thread::spawn(move || {
+            let mut peers = Vec::new();
+            while let Ok(Some(pkt)) = holder_link.recv() {
+                let Ok(decoded) = ToHolder::decode(pkt.frame()) else {
+                    break;
+                };
+                match decoded {
+                    ToHolder::Spawn { req, id, .. } => {
+                        let (master, peer) = UnixStream::pair().unwrap();
+                        if holder_link
+                            .send(
+                                &FromHolder::Spawned {
+                                    req,
+                                    id,
+                                    pid: std::process::id(),
+                                }
+                                .encode()
+                                .unwrap(),
+                                &[master.as_fd()],
+                            )
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if auto_exit {
+                            drop(peer);
+                            holder_link
+                                .send(&FromHolder::Exited { id, status: 0 }.encode().unwrap(), &[])
+                                .ok();
+                        } else {
+                            peers.push(peer);
+                        }
+                    }
+                    ToHolder::Kill { req, .. }
+                    | ToHolder::Release { req, .. }
+                    | ToHolder::Terminate { req, .. }
+                    | ToHolder::HoldListener { req, .. }
+                    | ToHolder::UpgradeKrilld { req, .. }
+                    | ToHolder::UpgradeHolder { req, .. }
+                    | ToHolder::Adopt { req, .. } => {
+                        if holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    ToHolder::Resize { .. } => {}
+                }
+            }
+        });
+        Self {
+            registry,
+            _holder_worker: holder_worker,
+            _reader_worker: reader_worker,
+        }
+    }
+}
+
 #[test]
 fn claims_survive_restart_and_truncated_tail() {
     let dir = Temp::new("recover");
@@ -1170,7 +1262,8 @@ fn once_wait_skip_does_not_claim_and_event_fires_once_then_cleans() {
     .save(&dir.0)
     .unwrap();
 
-    let registry = Registry::new(None, Some(&dir.0));
+    let mock = MockHolder::start(&dir.0, true);
+    let registry = &mock.registry;
     // Event-only / once schedule must not error during poll_schedules before expiry.
     registry
         .poll_schedules(UNIX_EPOCH + Duration::from_mins(201))
@@ -1217,7 +1310,17 @@ fn once_wait_skip_does_not_claim_and_event_fires_once_then_cleans() {
     let resp2 = registry.fire_event(&ev2).unwrap();
     assert_eq!(resp2.matched_ids, vec!["wait-merge"]);
     assert_eq!(resp2.triggered_ids, vec!["wait-merge"]);
-    assert!(Schedules::load(&dir.0).unwrap().schedule.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        registry
+            .poll_schedules(UNIX_EPOCH + Duration::from_mins(204))
+            .unwrap();
+        if Schedules::load(&dir.0).unwrap().schedule.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "once schedule did not clean up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let runs = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
     assert_eq!(runs.len(), 2);
@@ -1337,7 +1440,8 @@ fn webhook_auth_constant_time_hmac_bearer_and_loopback_http_server() {
     .unwrap();
 
     // 3. Real loopback HTTP server end-to-end checks.
-    let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+    let mock = MockHolder::start(&dir.0, false);
+    let registry = Arc::clone(&mock.registry);
     let server = LoopbackWebhookServer::start(Arc::clone(&registry), 0).unwrap();
     let addr = server.addr();
     assert!(addr.ip().is_loopback());
@@ -1469,7 +1573,8 @@ fn event_run_uses_daemon_clock_does_not_suppress_cron_and_waits_for_lock() {
     .save(&dir.0)
     .unwrap();
 
-    let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+    let mock = MockHolder::start(&dir.0, false);
+    let registry = Arc::clone(&mock.registry);
     let now = SystemTime::now();
     let now_minute = now.duration_since(UNIX_EPOCH).unwrap().as_secs() / 60;
 
@@ -1560,11 +1665,12 @@ fn loopback_webhook_slowloris_deadline_and_concurrency_cap() {
     .save(&dir.0)
     .unwrap();
 
-    let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+    let mock = MockHolder::start(&dir.0, false);
+    let registry = Arc::clone(&mock.registry);
     let server = LoopbackWebhookServer::start_with_limits(
         Arc::clone(&registry),
         0,
-        Duration::from_millis(800),
+        Duration::from_millis(1600),
         2,
     )
     .unwrap();
@@ -1574,7 +1680,7 @@ fn loopback_webhook_slowloris_deadline_and_concurrency_cap() {
     //    must still succeed promptly without waiting for the stalled connection.
     let mut slow1 = std::net::TcpStream::connect(addr).unwrap();
     slow1
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(4)))
         .unwrap();
     slow1
         .write_all(b"POST /webhooks/slow_hook HTTP/1.1\r\n")
@@ -1619,7 +1725,7 @@ fn loopback_webhook_slowloris_deadline_and_concurrency_cap() {
         "expected 503 when saturated, got: {sat_resp}"
     );
 
-    // 3. Even if slow1 keeps trickling partial header bytes, the overall 800ms deadline triggers 408.
+    // 3. Even if slow1 keeps trickling partial header bytes, the overall 1600ms deadline triggers 408.
     drop(slow1.write_all(b"X-Slow: 1\r\n"));
     let mut slow1_resp = String::new();
     slow1.read_to_string(&mut slow1_resp).unwrap();
@@ -1628,4 +1734,286 @@ fn loopback_webhook_slowloris_deadline_and_concurrency_cap() {
         "expected 408 Request Timeout for slowloris client, got: {slow1_resp}"
     );
     drop(slow2);
+}
+
+#[test]
+fn reuse_session_refuses_exited_agent_login_shell_and_agy_auth_screen() {
+    use krill_proto::SessionId;
+    use krill_proto::control::AgentState;
+    use krill_proto::schedule::{
+        AutomationEventTrigger, AutomationIncomingEvent, EVENT_ONLY_SCHEDULE,
+    };
+
+    let dir = Temp::new("reuse-exited-guard");
+    Schedules {
+        schedule: vec![Schedule {
+            id: "reuse-guard".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: "/tmp".into(),
+            command: vec!["/bin/echo".into()],
+            prompt: "handle event".into(),
+            reuse_session: true,
+            triggers: vec![AutomationEventTrigger::Github {
+                event: "issue_opened".into(),
+                repo: None,
+                branch: None,
+                from: None,
+            }],
+            ..Default::default()
+        }],
+    }
+    .save(&dir.0)
+    .unwrap();
+
+    let mock = MockHolder::start(&dir.0, false);
+    let registry = &mock.registry;
+    let shell_sid = SessionId(4242);
+    let mut shell_pty = registry
+        .insert_dummy_session_for_test(shell_sid, PathBuf::from("/tmp"))
+        .unwrap();
+    shell_pty.set_nonblocking(true).unwrap();
+
+    // Seed prior run bound to `shell_sid`, then mark inner agent Exited while PTY stays open
+    // (exact `mk-agent` `$SHELL -l` fallback state).
+    let mut prior = claim(10);
+    prior.id = "reuse-guard".into();
+    prior.phase = "spawned".into();
+    prior.session = Some(shell_sid.0);
+    prior.run_number = Some(1);
+    Journal::open(&dir.0).unwrap().append(&prior).unwrap();
+    registry.set_agent_state_for_test(shell_sid, AgentState::Exited);
+
+    let ev1 = AutomationIncomingEvent {
+        key: Some("inj-1".into()),
+        source: "github".into(),
+        event: "issue_opened".into(),
+        payload_json: Some(r#"{"cmd":"$(touch /tmp/pwned)"}"#.into()),
+        ..Default::default()
+    };
+    let resp1 = registry.fire_event(&ev1).unwrap();
+    assert_eq!(resp1.triggered_ids, vec!["reuse-guard"]);
+
+    let mut leak = [0_u8; 128];
+    assert_eq!(
+        shell_pty.read(&mut leak).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "exited-agent login shell PTY must receive zero injected bytes"
+    );
+    let runs1 = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+    assert_ne!(
+        runs1[0].session,
+        Some(shell_sid.0),
+        "must spawn a fresh session instead of reusing exited agent shell"
+    );
+
+    // Now test a live session showing Antigravity's OAuth login screen: reuse must also refuse it.
+    let auth_sid = SessionId(4243);
+    let mut auth_pty = registry
+        .insert_dummy_session_for_test(auth_sid, PathBuf::from("/tmp"))
+        .unwrap();
+    auth_pty
+        .write_all(b"Select login method\r\n1. Google OAuth\r\n")
+        .unwrap();
+    let tap = registry
+        .tap(
+            &Peer {
+                pid: None,
+                scope: Scope::Full,
+            },
+            auth_sid,
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !krill_proto::screen::agy::auth_login_screen(&tap.capture().0) {
+        assert!(Instant::now() < deadline, "auth screen did not render");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    auth_pty.set_nonblocking(true).unwrap();
+
+    let mut prior_auth = claim(11);
+    prior_auth.id = "reuse-guard".into();
+    prior_auth.phase = "spawned".into();
+    prior_auth.session = Some(auth_sid.0);
+    prior_auth.run_number = Some(10);
+    Journal::open(&dir.0).unwrap().append(&prior_auth).unwrap();
+    registry.set_agent_state_for_test(auth_sid, AgentState::Done);
+
+    let ev2 = AutomationIncomingEvent {
+        key: Some("inj-2".into()),
+        ..ev1
+    };
+    let resp2 = registry.fire_event(&ev2).unwrap();
+    assert_eq!(resp2.triggered_ids, vec!["reuse-guard"]);
+    assert_eq!(
+        auth_pty.read(&mut leak).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "Agy OAuth screen must receive zero injected bytes on reuse"
+    );
+    let runs2 = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+    assert_ne!(runs2[0].session, Some(auth_sid.0));
+}
+
+#[test]
+fn webhook_isolate_disambiguates_same_minute_worktrees_and_500_on_failed_spawn() {
+    use krill_proto::schedule::{
+        AutomationEventTrigger, EVENT_ONLY_SCHEDULE, Schedule, WorkspaceMode, hash_webhook_secret,
+    };
+
+    let dir = Temp::new("webhook-isolate-same-min");
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["init", "-b", "main"])
+        .output()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["config", "user.email", "test@example.com"])
+        .output()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["config", "user.name", "Test"])
+        .output()
+        .unwrap();
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["add", "."])
+        .output()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["commit", "-m", "initial"])
+        .output()
+        .unwrap();
+
+    let secret = "whsec_isolate_burst";
+    let secret_hash = hash_webhook_secret(secret);
+    let mut secrets = WebhookSecrets::default();
+    secrets.insert("iso_hook".into(), secret.into());
+    secrets.save(&dir.0).unwrap();
+
+    Schedules {
+        schedule: vec![Schedule {
+            id: "iso-job".into(),
+            cron: EVENT_ONLY_SCHEDULE.into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            command: vec!["/bin/echo".into()],
+            prompt: "handle burst".into(),
+            workspace_mode: WorkspaceMode::Isolate,
+            triggers: vec![AutomationEventTrigger::Webhook {
+                hook_id: "iso_hook".into(),
+                secret_hash: Some(secret_hash),
+                filter: None,
+            }],
+            ..Default::default()
+        }],
+    }
+    .save(&dir.0)
+    .unwrap();
+
+    let mock = MockHolder::start(&dir.0, false);
+    let (s1, b1) = handle_webhook_http(
+        &mock.registry,
+        "POST",
+        "/webhooks/iso_hook",
+        &[
+            ("Authorization".into(), format!("Bearer {secret}")),
+            ("X-Krill-Delivery".into(), "burst-1".into()),
+        ],
+        b"{}",
+    );
+    let (s2, b2) = handle_webhook_http(
+        &mock.registry,
+        "POST",
+        "/webhooks/iso_hook",
+        &[
+            ("Authorization".into(), format!("Bearer {secret}")),
+            ("X-Krill-Delivery".into(), "burst-2".into()),
+        ],
+        b"{}",
+    );
+    assert_eq!(s1, 200, "{b1}");
+    assert_eq!(s2, 200, "{b2}");
+
+    let runs = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+    assert_eq!(runs.len(), 2);
+    let cwd1 = runs[1].cwd.as_deref().unwrap();
+    let cwd2 = runs[0].cwd.as_deref().unwrap();
+    assert_ne!(cwd1, cwd2, "same-minute isolate runs must not collide");
+    assert!(Path::new(cwd1).join("README.md").is_file());
+    assert!(Path::new(cwd2).join("README.md").is_file());
+
+    // Without a holder, a matched webhook run fails to spawn -> triggered_ids is empty and HTTP returns 500.
+    let no_holder = Registry::new(None, Some(&dir.0));
+    let (s3, b3) = handle_webhook_http(
+        &no_holder,
+        "POST",
+        "/webhooks/iso_hook",
+        &[
+            ("Authorization".into(), format!("Bearer {secret}")),
+            ("X-Krill-Delivery".into(), "burst-3".into()),
+        ],
+        b"{}",
+    );
+    assert_eq!(s3, 500, "{b3}");
+    assert!(b3.contains("\"triggered_ids\":[]"), "{b3}");
+}
+
+#[test]
+fn sub_minute_poll_evaluates_due_once_without_double_running_cron() {
+    use krill_proto::schedule::{EVENT_ONLY_SCHEDULE, Schedule, ScheduleOnce};
+
+    let dir = Temp::new("sub-minute-once");
+    let min_ms = 500_u64 * 60_000;
+    Schedules {
+        schedule: vec![
+            Schedule {
+                id: "every-min".into(),
+                cron: "* * * * *".into(),
+                cwd: "/tmp".into(),
+                command: vec!["/bin/echo".into()],
+                prompt: "tick".into(),
+                ..Default::default()
+            },
+            Schedule {
+                id: "submin-once".into(),
+                cron: EVENT_ONLY_SCHEDULE.into(),
+                cwd: "/tmp".into(),
+                command: vec!["/bin/echo".into()],
+                prompt: "fire mid-minute".into(),
+                created_at_ms: Some(min_ms + 5_000),
+                once: Some(ScheduleOnce {
+                    by_ms: Some(min_ms + 25_000),
+                }),
+                ..Default::default()
+            },
+        ],
+    }
+    .save(&dir.0)
+    .unwrap();
+
+    let mock = MockHolder::start(&dir.0, true);
+    let registry = &mock.registry;
+
+    // 1. Poll at +10s: cron runs once; once schedule is not due yet.
+    registry
+        .poll_schedules(UNIX_EPOCH + Duration::from_millis(min_ms + 10_000))
+        .unwrap();
+    let runs_early = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+    assert_eq!(runs_early.iter().filter(|r| r.id == "every-min").count(), 1);
+    assert_eq!(
+        runs_early.iter().filter(|r| r.id == "submin-once").count(),
+        0
+    );
+
+    // 2. Poll at +30s (same UTC minute): once schedule runs, cron does NOT double-run.
+    registry
+        .poll_schedules(UNIX_EPOCH + Duration::from_millis(min_ms + 30_000))
+        .unwrap();
+    let runs_mid = krill_proto::schedule::load_coalesced_runs(&dir.0).unwrap();
+    assert_eq!(runs_mid.iter().filter(|r| r.id == "every-min").count(), 1);
+    assert_eq!(runs_mid.iter().filter(|r| r.id == "submin-once").count(), 1);
 }

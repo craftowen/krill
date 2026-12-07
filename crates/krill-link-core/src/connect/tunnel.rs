@@ -717,13 +717,14 @@ async fn drive_client_stream(
                     .open_bi()
                     .await
                     .map_err(|e| Error::Transport(e.to_string()))?;
-                // 스트림이 열린 뒤에만 세대를 올린다. 열기 전에 끊긴 시도가 세대를 쓰면 다음 연결이
-                // 서버가 모르는 스트림의 Resume을 보내 거절당한다.
-                generation = generation.saturating_add(1);
+                // `write_hello`가 성공한 뒤에만 세대를 확정한다. `open_bi` 직후나 `write_hello` 도중에
+                // 끊긴 시도가 세대 1을 소모하면 다음 연결이 서버가 모르는 스트림의 Resume을 보내 거절당한다.
+                let next_generation = generation.saturating_add(1);
                 let hello = logical
-                    .hello(generation, generation > 1, grace)
+                    .hello(next_generation, next_generation > 1, grace)
                     .map_err(|_| Error::Protocol("invalid local state"))?;
                 crate::resume::wire::write_hello(&mut send, hello).await?;
+                generation = next_generation;
                 let mut code = [0];
                 recv.read_exact(&mut code)
                     .await
@@ -1173,6 +1174,149 @@ mod tests {
         driver.await.unwrap();
         actor.await.unwrap();
         server_ep.close().await;
+        client_ep.close().await;
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn aborted_write_hello_does_not_burn_stream_generation_before_reconnect() {
+        use iroh::Endpoint;
+        use iroh::address_lookup::AddrFilter;
+        use iroh::endpoint::{QuicTransportConfig, VarInt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kl-write-hello-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("local.sock");
+        let listener = Listener::bind(&sock_path).unwrap();
+        let client_accept = tokio::spawn({
+            let sock_path = sock_path.clone();
+            async move { crate::local::Stream::connect(&sock_path).await.unwrap() }
+        });
+        let (local_stream, _) = listener.accept().await.unwrap();
+        let _local_peer = client_accept.await.unwrap();
+
+        // Cap per-stream receive window to 16 bytes (< HELLO_LEN = 54) so open_bi() succeeds
+        // and write_hello() enters and stalls mid-preamble until aborted.
+        let capped_cfg = QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams(VarInt::from_u32(4))
+            .stream_receive_window(VarInt::from_u32(16))
+            .build();
+        let server_ep1 = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_address_lookup()
+            .addr_filter(AddrFilter::unfiltered())
+            .transport_config(capped_cfg)
+            .alpns(vec![ALPN_LINK.to_vec()])
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let server_ep2 = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_address_lookup()
+            .addr_filter(AddrFilter::unfiltered())
+            .alpns(vec![ALPN_LINK.to_vec()])
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let client_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_address_lookup()
+            .addr_filter(AddrFilter::unfiltered())
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+
+        let (conn1, accepted1) = tokio::join!(
+            async {
+                client_ep
+                    .connect(server_ep1.addr(), ALPN_LINK)
+                    .await
+                    .unwrap()
+            },
+            async { server_ep1.accept().await.unwrap().await.unwrap() },
+        );
+
+        let id = crate::resume::StreamId([9u8; 16]);
+        let grace = Duration::from_secs(5);
+        let (logical, actor) =
+            crate::resume::Logical::spawn(local_stream, id, grace, 64 * 1024).unwrap();
+        let (conn_tx, conn_rx) = watch::channel(ConnectionState {
+            epoch: 1,
+            connection: Some(conn1.clone()),
+        });
+        let driver = tokio::spawn(drive_client_stream(Arc::clone(&logical), conn_rx, grace));
+
+        let (_srv_send1, mut srv_recv1) =
+            tokio::time::timeout(Duration::from_secs(3), accepted1.accept_bi())
+                .await
+                .expect("open_bi must succeed before write_hello stalls")
+                .unwrap();
+        let mut magic = [0u8; 4];
+        srv_recv1.read_exact(&mut magic).await.unwrap();
+        assert_eq!(magic, crate::resume::wire::MAGIC);
+        srv_recv1.stop(0u32.into()).ok();
+        accepted1.close(0u32.into(), b"abort mid-write_hello");
+        conn1.closed().await;
+
+        let (conn2, accepted2) = tokio::join!(
+            async {
+                client_ep
+                    .connect(server_ep2.addr(), ALPN_LINK)
+                    .await
+                    .unwrap()
+            },
+            async { server_ep2.accept().await.unwrap().await.unwrap() },
+        );
+        conn_tx
+            .send(ConnectionState {
+                epoch: 2,
+                connection: Some(conn2),
+            })
+            .unwrap();
+
+        let (mut srv_send2, mut srv_recv2) =
+            tokio::time::timeout(Duration::from_secs(3), accepted2.accept_bi())
+                .await
+                .expect("driver should open fresh bi-stream on reconnect")
+                .unwrap();
+        let hello = crate::resume::wire::read_hello(&mut srv_recv2)
+            .await
+            .unwrap();
+        assert_eq!(hello.id, id);
+        assert_eq!(hello.generation, 1);
+        assert!(!hello.resume);
+
+        srv_send2.write_all(&[0]).await.unwrap();
+        crate::resume::wire::write_hello(
+            &mut srv_send2,
+            crate::resume::wire::Hello {
+                id: hello.id,
+                generation: hello.generation,
+                received: 0,
+                received_fin: false,
+                resume: false,
+                grace_ms: 0,
+                sent: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+        logical.close("test done");
+        driver.await.unwrap();
+        actor.await.unwrap();
+        server_ep1.close().await;
+        server_ep2.close().await;
         client_ep.close().await;
         fs::remove_dir_all(&dir).ok();
     }

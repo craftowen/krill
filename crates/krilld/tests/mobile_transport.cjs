@@ -3068,25 +3068,40 @@ test("MOB-3: prompt, bots.chat.open, and bots.suggestions.start use 45s LONG_RPC
   }
 });
 
-test("navigator.connection change while connecting aborts stale attempt and reconnects without throwing", async () => {
-  const h = harness();
-  h.transport.connect();
+test("navigator.connection real interface switch while connecting aborts stale attempt, while NQE-only change preserves handshake", async () => {
+  // 1) NQE-only change (`type` unchanged or `undefined` on desktop Chrome) MUST NOT abort connecting handshake.
+  const hNqe = harness();
+  hNqe.transport.connect();
   await flush();
-  assert.equal(h.sockets.length, 1);
-  const first = h.sockets[0];
-  h.context.navigator.connection.dispatchEvent(new Event("change"));
+  assert.equal(hNqe.sockets.length, 1);
+  const sNqe = hNqe.sockets[0];
+  hNqe.context.navigator.connection.dispatchEvent(new Event("change"));
   await flush();
-  assert.equal(first.closed, true, "stale connecting socket is closed on network change");
-  assert.equal(h.sockets.length, 2, "network change opens a fresh socket immediately");
-  await h.advance(h.sockets[1]);
-  h.response(h.sockets[1], { sessions: [] });
+  assert.equal(sNqe.closed, undefined, "NQE-only change without type switch must not tear down connecting socket");
+  assert.equal(hNqe.sockets.length, 1);
+  hNqe.context.navigator.connection.type = "wifi";
+  hNqe.context.navigator.connection.dispatchEvent(new Event("change"));
+  hNqe.context.navigator.connection.rtt = 120;
+  hNqe.context.navigator.connection.dispatchEvent(new Event("change"));
   await flush();
-  assert.equal(h.transport.ready, true);
-  h.transport.close();
+  assert.equal(sNqe.closed, undefined, "same-type wifi->wifi NQE change must not tear down connecting socket");
+  assert.equal(hNqe.sockets.length, 1);
+
+  // 2) Real interface switch (`wifi` -> `cellular`) aborts stale connecting socket and redials immediately.
+  hNqe.context.navigator.connection.type = "cellular";
+  hNqe.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(sNqe.closed, true, "stale connecting socket is closed on real wifi->cellular switch");
+  assert.equal(hNqe.sockets.length, 2, "interface switch opens a fresh socket immediately");
+  await hNqe.advance(hNqe.sockets[1]);
+  hNqe.response(hNqe.sockets[1], { sessions: [] });
+  await flush();
+  assert.equal(hNqe.transport.ready, true);
+  hNqe.transport.close();
 });
 
-test("navigator.connection change while disconnected or mid-RPC resumes without throwing", async () => {
-  // 1) Disconnected and waiting in retry backoff
+test("navigator.connection change while disconnected reconnects and mid-RPC protects in-flight mutations", async () => {
+  // 1) Disconnected and waiting in retry backoff: even without type switch, reconnects immediately.
   const h1 = harness();
   h1.transport.connect();
   await flush();
@@ -3103,20 +3118,60 @@ test("navigator.connection change while disconnected or mid-RPC resumes without 
   assert.equal(h1.transport.ready, true);
   h1.transport.close();
 
-  // 2) Connected with an in-flight RPC
-  const h2 = harness(),
-    { pending, socket } = await h2.start(4);
+  // 2a) Surviving in-flight mutation across wifi->cellular (e.g. Tailscale/VPN) completes cleanly without uncertainMutation!
+  const hSurvive = harness();
+  hSurvive.context.navigator.connection.type = "wifi";
+  hSurvive.context.navigator.connection.dispatchEvent(new Event("change"));
+  const { pending: pSurv, socket: sSurv } = await hSurvive.start(4);
+  hSurvive.transport.setActive(false);
+  hSurvive.response(sSurv, { sessions: [] });
+  await pSurv;
+  const mutSurvive = hSurvive.transport.rpc({ action: "prompt", session: 1, text: "vpn survives" });
+  await flush();
+  hSurvive.context.navigator.connection.type = "cellular";
+  hSurvive.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(sSurv.closed, undefined, "surviving mutation socket stays open across interface switch");
+  hSurvive.response(sSurv, { sent: true });
+  hSurvive.response(sSurv, { sessions: [] });
+  const survRes = await mutSurvive;
+  await flush();
+  assert.equal(survRes.sent, true);
+  assert.equal(hSurvive.transport.updateBusy, false, "surviving mutation must not trip uncertainMutation");
+  hSurvive.transport.close();
+
+  // 2b) Connected with an in-flight mutation RPC where old path died:
+  //     NQE-only change leaves socket untouched; real switch arms PROBE_DEADLINE (8s) then drops & redials.
+  const h2 = harness();
+  h2.context.navigator.connection.type = "wifi";
+  h2.context.navigator.connection.dispatchEvent(new Event("change"));
+  const { pending, socket } = await h2.start(4);
   h2.transport.setActive(false);
   h2.response(socket, { sessions: [] });
   await pending;
-  const inflight = h2.transport.rpc({ action: "git" });
+  const inflight = h2.transport.rpc({ action: "prompt", session: 1, text: "keep safe" });
   inflight.catch(() => {});
   await flush();
-  const countBefore = h2.sockets.length;
+  const sentBeforeNqe = socket.sent.length;
+  h2.context.navigator.connection.rtt = 95;
   h2.context.navigator.connection.dispatchEvent(new Event("change"));
   await flush();
-  assert.equal(socket.closed, true, "in-flight RPC socket is replaced on network change");
-  assert.equal(h2.sockets.length, countBefore + 1, "new socket opened for network change during RPC");
+  assert.equal(socket.closed, undefined, "NQE-only change must not close socket during pendingRpc");
+  assert.equal(socket.sent.length, sentBeforeNqe, "NQE-only change must not inject extra refresh during pendingRpc");
+  assert.equal(h2.transport.updateBusy, true);
+
+  // Real interface switch while mutation RPC is still in flight: probes with PROBE_DEADLINE instead of instant kill.
+  const countBeforeSwitch = h2.sockets.length;
+  h2.context.navigator.connection.type = "cellular";
+  h2.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(socket.closed, undefined, "real interface switch during pendingRpc arms probe instead of immediately killing mutation");
+  assert.equal(h2.sockets.length, countBeforeSwitch);
+  // If old path is dead and no inbound frame arrives within PROBE_DEADLINE (8s), probe drops dead socket and redials.
+  await h2.tick(8000);
+  await h2.tick(0);
+  assert.equal(socket.closed, true, "unanswered liveness probe drops stalled socket at PROBE_DEADLINE");
+  assert.equal(h2.sockets.length, countBeforeSwitch + 1, "transport redials after PROBE_DEADLINE");
   await h2.advance(h2.sockets.at(-1));
   h2.response(h2.sockets.at(-1), { sessions: [] });
   await flush();
@@ -3124,18 +3179,29 @@ test("navigator.connection change while disconnected or mid-RPC resumes without 
   h2.transport.close();
 });
 
-test("navigator.connection change probes a connected socket even without an active feed", async () => {
-  const h = harness(),
-    { pending, socket } = await h.start(4);
+test("navigator.connection change probes armed feed on NQE change and replaces idle socket on real interface switch", async () => {
+  // 1) NQE change while armed > 0 sends immediate probe; when armed === 0 and no type switch, stays quiet.
+  const h = harness();
+  h.context.navigator.connection.type = "wifi";
+  h.context.navigator.connection.dispatchEvent(new Event("change"));
+  const { pending, socket } = await h.start(4);
   h.transport.setActive(false);
-  h.response(socket, { sessions: [] });
+  h.response(socket, { sessions: [], capabilities: { change_feed: true }, feed: 2500 });
   await pending;
   await flush();
   const sent = socket.sent.length;
   h.context.navigator.connection.dispatchEvent(new Event("change"));
   await flush();
-  assert.equal(socket.sent.length, sent + 1, "probe sent immediately even when armed === 0");
-  await h.tick(8000);
-  assert.equal(h.transport.ready, false, "unanswered probe drops dead socket");
+  assert.equal(socket.sent.length, sent + 1, "NQE change probes immediately when feed is armed");
+  h.response(socket, { sessions: [], capabilities: { change_feed: true }, feed: 2500 });
+  await flush();
+
+  // 2) Real interface switch (`wifi` -> `cellular`) while idle (`pendingRpc === 0`) immediately replaces socket.
+  const countBefore = h.sockets.length;
+  h.context.navigator.connection.type = "cellular";
+  h.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(socket.closed, true, "idle socket on old network interface is replaced immediately");
+  assert.equal(h.sockets.length, countBefore + 1);
   h.transport.close();
 });

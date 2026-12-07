@@ -1428,10 +1428,15 @@ fn boot_verdict(
 ) -> Option<std::result::Result<(), &'static str>> {
     const BLOCKED: &str =
         "is blocked on a trust/permission prompt; answer it, then resend the prompt";
+    const AUTH_REQUIRED: &str =
+        "is waiting for Antigravity sign-in; authenticate the account, then retry";
     match state {
         AgentState::Exited => return Some(Err("exited during startup")),
         AgentState::Blocked | AgentState::Waiting => return Some(Err(BLOCKED)),
         AgentState::Done | AgentState::Working | AgentState::Unknown => {}
+    }
+    if krill_proto::screen::agy::auth_login_text(screen) {
+        return Some(Err(AUTH_REQUIRED));
     }
     if rules.menu_hit(screen).is_some() {
         return Some(Err(BLOCKED));
@@ -1727,6 +1732,17 @@ mod tests {
         assert!(boot_verdict(AgentState::Working, ">", 5000, elapsed, &rules).is_none());
         assert!(boot_verdict(AgentState::Unknown, "Loading...", 5000, elapsed, &rules).is_none());
         assert!(boot_verdict(AgentState::Unknown, ">", 0, Duration::ZERO, &rules).is_none());
+        assert!(
+            boot_verdict(
+                AgentState::Unknown,
+                "Select login method\n1. Google OAuth",
+                5000,
+                elapsed,
+                &rules
+            )
+            .unwrap()
+            .is_err()
+        );
     }
 
     #[test]

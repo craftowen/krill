@@ -593,14 +593,16 @@ pub(crate) fn latest_page(
     let mut closing = false;
     let mut zero_lookback = 0usize;
     let mut pending_zero: Vec<AcceptedTailLine> = Vec::new();
-    let mut latest_context_usage: Option<ContextUsageSnapshot> = None;
+    let mut latest_context_usage: Option<(ContextUsageSnapshot, bool)> = None;
     let mut observed_model: Option<String> = None;
-    for line in bytes
+    let mut max_windows = MaxModelWindows::default();
+    let mut pending_nameless_usages: Vec<ContextUsageSnapshot> = Vec::new();
+    let mut rev_lines = bytes
         .get(leading..complete)
         .unwrap_or_default()
         .split_inclusive(|b| *b == b'\n')
-        .rev()
-    {
+        .rev();
+    for line in rev_lines.by_ref() {
         let mut line_items = Vec::new();
         let mut codex_record = None;
         let mut agy_media = Vec::new();
@@ -608,13 +610,27 @@ pub(crate) fn latest_page(
         if !trimmed.is_empty()
             && let Ok(value) = serde_json::from_slice::<Value>(trimmed)
         {
+            let rec_model = extract_record_model(agent, &value);
             if observed_model.is_none() {
-                observed_model = extract_record_model(agent, &value);
+                observed_model.clone_from(&rec_model);
             }
-            if latest_context_usage.is_none()
-                && let Some(usage) = extract_context_usage_from_record(agent, &value)
+            if let Some((usage, explicit_win)) = extract_context_usage_with_flag(agent, &value) {
+                if !usage.model.is_empty() {
+                    max_windows.observe(&usage);
+                } else if !explicit_win {
+                    pending_nameless_usages.push(usage.clone());
+                }
+                if latest_context_usage.is_none() {
+                    latest_context_usage = Some((usage, explicit_win));
+                }
+            }
+            if let Some(ref m) = rec_model
+                && !pending_nameless_usages.is_empty()
             {
-                latest_context_usage = Some(usage);
+                for mut u in pending_nameless_usages.drain(..) {
+                    fill_missing_usage_model(&mut u, Some(m));
+                    max_windows.observe(&u);
+                }
             }
             if agent == VaultAgent::Codex {
                 codex_record = match value.get("type").and_then(Value::as_str) {
@@ -768,9 +784,49 @@ pub(crate) fn latest_page(
             break;
         }
     }
-    if let Some(usage) = &mut latest_context_usage {
-        fill_missing_usage_model(usage, observed_model.as_deref());
+    if latest_context_usage.as_ref().is_some_and(|(_, exp)| !*exp)
+        || observed_model.is_none()
+        || !pending_nameless_usages.is_empty()
+    {
+        for line in rev_lines {
+            let trimmed = trim_ascii_whitespace(line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(trimmed) else {
+                continue;
+            };
+            let rec_model = extract_record_model(agent, &value);
+            if observed_model.is_none() {
+                observed_model.clone_from(&rec_model);
+            }
+            if let Some((usage, explicit_win)) = extract_context_usage_with_flag(agent, &value) {
+                if !usage.model.is_empty() {
+                    max_windows.observe(&usage);
+                } else if !explicit_win {
+                    pending_nameless_usages.push(usage);
+                }
+            }
+            if let Some(ref m) = rec_model
+                && !pending_nameless_usages.is_empty()
+            {
+                for mut u in pending_nameless_usages.drain(..) {
+                    fill_missing_usage_model(&mut u, Some(m));
+                    max_windows.observe(&u);
+                }
+            }
+        }
     }
+    for mut u in pending_nameless_usages {
+        fill_missing_usage_model(&mut u, observed_model.as_deref());
+        max_windows.observe(&u);
+    }
+    let latest_context_usage = latest_context_usage.map(|(mut usage, explicit_win)| {
+        fill_missing_usage_model(&mut usage, observed_model.as_deref());
+        max_windows.observe(&usage);
+        max_windows.apply_if_inferred(&mut usage, explicit_win);
+        usage
+    });
     let page = ChatPollSnapshot {
         agent: bounded(agent.profile(), MAX_TEXT),
         session_id: bounded(&snapshot.session_id, MAX_TEXT),
@@ -840,8 +896,9 @@ fn poll_transcript_file_until(
     let mut page_bytes = 0_usize;
     let mut items: Vec<ChatItem> = Vec::new();
     let mut previous_codex_record = None;
-    let mut latest_context_usage: Option<ContextUsageSnapshot> = None;
+    let mut latest_context_usage: Option<(ContextUsageSnapshot, bool)> = None;
     let mut observed_model: Option<String> = None;
+    let mut max_windows = MaxModelWindows::default();
     let max_line = usize::try_from(MAX_POLL_BYTES).unwrap_or(512 * 1024);
 
     while batch_bytes < MAX_POLL_BYTES {
@@ -924,9 +981,11 @@ fn poll_transcript_file_until(
         if let Some(model) = extract_record_model(agent, &val) {
             observed_model = Some(model);
         }
-        if let Some(mut usage) = extract_context_usage_from_record(agent, &val) {
+        if let Some((mut usage, explicit_win)) = extract_context_usage_with_flag(agent, &val) {
             fill_missing_usage_model(&mut usage, observed_model.as_deref());
-            latest_context_usage = Some(usage);
+            max_windows.observe(&usage);
+            max_windows.apply_if_inferred(&mut usage, explicit_win);
+            latest_context_usage = Some((usage, explicit_win));
         }
         let codex_record = if agent == VaultAgent::Codex {
             match val.get("type").and_then(Value::as_str) {
@@ -998,9 +1057,12 @@ fn poll_transcript_file_until(
         }
     }
 
-    if let Some(usage) = &mut latest_context_usage {
-        fill_missing_usage_model(usage, observed_model.as_deref());
-    }
+    let latest_context_usage = latest_context_usage.map(|(mut usage, explicit_win)| {
+        fill_missing_usage_model(&mut usage, observed_model.as_deref());
+        max_windows.observe(&usage);
+        max_windows.apply_if_inferred(&mut usage, explicit_win);
+        usage
+    });
     ChatPollSnapshot {
         agent: agent_str,
         session_id: sid_str,
@@ -1281,12 +1343,22 @@ fn poll_opencode_database(
     let mut remaining = MAX_SKIP_BYTES;
     let mut page_bytes = 0usize;
     let mut digest = session.prefix_digest;
+    let mut max_windows = MaxModelWindows::default();
+    let mut observed_model: Option<String> = None;
     for (record, proof) in session.messages.into_iter().zip(session.message_digests) {
         if consumed >= end {
             break;
         }
         let mut items = Vec::new();
-        if let Some(usage) = extract_context_usage_from_record(VaultAgent::OpenCode, &record) {
+        if let Some(model) = extract_record_model(VaultAgent::OpenCode, &record) {
+            observed_model = Some(model);
+        }
+        if let Some((mut usage, explicit_win)) =
+            extract_context_usage_with_flag(VaultAgent::OpenCode, &record)
+        {
+            fill_missing_usage_model(&mut usage, observed_model.as_deref());
+            max_windows.observe(&usage);
+            max_windows.apply_if_inferred(&mut usage, explicit_win);
             page.context_usage = Some(usage);
         }
         parse_opencode_message_record(&record, None, &mut items, &mut remaining, None);
@@ -1377,19 +1449,27 @@ fn latest_opencode_database(
     let mut count = 0usize;
     let mut page_bytes = 0usize;
     let mut remaining = MAX_SKIP_BYTES;
-    let mut latest_usage: Option<ContextUsageSnapshot> = None;
-    for record in session
+    let mut latest_usage: Option<(ContextUsageSnapshot, bool)> = None;
+    let mut max_windows = MaxModelWindows::default();
+    let mut observed_model: Option<String> = None;
+    let mut rev_records = session
         .messages
         .into_iter()
         .take(take)
         .collect::<Vec<_>>()
         .into_iter()
-        .rev()
-    {
-        if latest_usage.is_none()
-            && let Some(usage) = extract_context_usage_from_record(VaultAgent::OpenCode, &record)
+        .rev();
+    for record in rev_records.by_ref() {
+        if observed_model.is_none() {
+            observed_model = extract_record_model(VaultAgent::OpenCode, &record);
+        }
+        if let Some((usage, explicit_win)) =
+            extract_context_usage_with_flag(VaultAgent::OpenCode, &record)
         {
-            latest_usage = Some(usage);
+            max_windows.observe(&usage);
+            if latest_usage.is_none() {
+                latest_usage = Some((usage, explicit_win));
+            }
         }
         let mut items = Vec::new();
         parse_opencode_message_record(&record, None, &mut items, &mut remaining, None);
@@ -1410,11 +1490,22 @@ fn latest_opencode_database(
             break;
         }
     }
+    for record in rev_records {
+        if observed_model.is_none() {
+            observed_model = extract_record_model(VaultAgent::OpenCode, &record);
+        }
+        if let Some((usage, _)) = extract_context_usage_with_flag(VaultAgent::OpenCode, &record) {
+            max_windows.observe(&usage);
+        }
+    }
     let start = end.saturating_sub(u64::try_from(records.len()).unwrap_or(0));
     let mut page = snapshot.clone();
     page.items = records.into_iter().rev().flatten().collect();
-    if latest_usage.is_some() {
-        page.context_usage = latest_usage;
+    if let Some((mut usage, explicit_win)) = latest_usage {
+        fill_missing_usage_model(&mut usage, observed_model.as_deref());
+        max_windows.observe(&usage);
+        max_windows.apply_if_inferred(&mut usage, explicit_win);
+        page.context_usage = Some(usage);
     }
     page.next_offset = if before.is_some() {
         if proof.is_some() {
@@ -1465,6 +1556,8 @@ fn load_opencode_session(agent: &str, sid: &str, path: &Path, path_str: &str) ->
         &mut remaining,
         Some(&mut fingerprint),
     );
+    let mut max_windows = MaxModelWindows::default();
+    let mut observed_model: Option<String> = None;
     if let Some(root) = storage_root
         && crate::agent::control::valid_session_id(&page.session_id)
     {
@@ -1474,7 +1567,15 @@ fn load_opencode_session(agent: &str, sid: &str, path: &Path, path_str: &str) ->
             let Ok(value) = read_json_bounded(&message, &mut remaining) else {
                 return page;
             };
-            if let Some(usage) = extract_context_usage_from_record(VaultAgent::OpenCode, &value) {
+            if let Some(model) = extract_record_model(VaultAgent::OpenCode, &value) {
+                observed_model = Some(model);
+            }
+            if let Some((mut usage, explicit_win)) =
+                extract_context_usage_with_flag(VaultAgent::OpenCode, &value)
+            {
+                fill_missing_usage_model(&mut usage, observed_model.as_deref());
+                max_windows.observe(&usage);
+                max_windows.apply_if_inferred(&mut usage, explicit_win);
                 page.context_usage = Some(usage);
             }
             parse_opencode_message_record(
@@ -2960,8 +3061,33 @@ fn extract_record_model(agent: VaultAgent, v: &Value) -> Option<String> {
             .and_then(Value::as_str),
     };
     raw.map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.starts_with('<'))
         .map(|s| bounded(s, MAX_TEXT))
+}
+
+#[derive(Default)]
+struct MaxModelWindows {
+    by_model: BTreeMap<String, u64>,
+}
+
+impl MaxModelWindows {
+    fn observe(&mut self, usage: &ContextUsageSnapshot) {
+        if !usage.model.is_empty() && usage.context_window_tokens > 0 {
+            let entry = self.by_model.entry(usage.model.clone()).or_insert(0);
+            if usage.context_window_tokens > *entry {
+                *entry = usage.context_window_tokens;
+            }
+        }
+    }
+
+    fn apply_if_inferred(&self, usage: &mut ContextUsageSnapshot, explicit_window: bool) {
+        if !explicit_window
+            && let Some(&max_win) = self.by_model.get(&usage.model)
+            && max_win > usage.context_window_tokens
+        {
+            usage.context_window_tokens = max_win;
+        }
+    }
 }
 
 fn fill_missing_usage_model(usage: &mut ContextUsageSnapshot, observed_model: Option<&str>) {
@@ -2986,17 +3112,27 @@ fn widen_overflowed_window(usage: &mut ContextUsageSnapshot) {
 }
 
 /// Extracts real-time turn context usage from a single provider transcript record.
+#[cfg(all(test, unix))]
 #[must_use]
 pub(crate) fn extract_context_usage_from_record(
     agent: VaultAgent,
     v: &Value,
 ) -> Option<ContextUsageSnapshot> {
-    let mut usage = extract_context_usage_raw(agent, v)?;
-    widen_overflowed_window(&mut usage);
-    Some(usage)
+    extract_context_usage_with_flag(agent, v).map(|(usage, _)| usage)
 }
 
-fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsageSnapshot> {
+fn extract_context_usage_with_flag(
+    agent: VaultAgent,
+    v: &Value,
+) -> Option<(ContextUsageSnapshot, bool)> {
+    let (mut usage, explicit_window) = extract_context_usage_raw(agent, v)?;
+    if !explicit_window {
+        widen_overflowed_window(&mut usage);
+    }
+    Some((usage, explicit_window))
+}
+
+fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<(ContextUsageSnapshot, bool)> {
     let captured_at_ms = parse_record_timestamp_ms(v);
     match agent {
         VaultAgent::Claude => {
@@ -3009,9 +3145,10 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
             let msg = v.get("message").unwrap_or(v);
             let usage = msg.get("usage")?;
             let model = extract_record_model(agent, v).unwrap_or_default();
-            let window = json_u64_opt(usage, "context_window")
+            let explicit_window = json_u64_opt(usage, "context_window")
                 .or_else(|| json_u64_opt(v, "context_window"))
-                .unwrap_or_else(|| model_context_window_tokens(&model));
+                .filter(|&w| w > 0);
+            let window = explicit_window.unwrap_or_else(|| model_context_window_tokens(&model));
             let snap = ContextUsageSnapshot {
                 input_tokens: json_u64(usage, "input_tokens"),
                 cache_creation_input_tokens: json_u64(usage, "cache_creation_input_tokens"),
@@ -3021,7 +3158,8 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
                 model,
                 captured_at_ms,
             };
-            snap.has_usage().then_some(snap)
+            snap.has_usage()
+                .then_some((snap, explicit_window.is_some()))
         }
         VaultAgent::Codex => {
             let rec_type = v.get("type").and_then(Value::as_str).unwrap_or("");
@@ -3030,17 +3168,16 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
                 && payload.get("type").and_then(Value::as_str) == Some("token_count")
             {
                 let info = payload.get("info")?;
-                let usage = info
-                    .get("last_token_usage")
-                    .or_else(|| info.get("total_token_usage"))?;
+                let usage = info.get("last_token_usage")?;
                 let raw_input = json_u64(usage, "input_tokens");
                 let cached = json_u64(usage, "cached_input_tokens")
                     .max(json_u64(usage, "cache_read_input_tokens"));
                 let cache_create = json_u64(usage, "cache_creation_input_tokens");
                 let model = extract_record_model(agent, v).unwrap_or_default();
-                let window = json_u64_opt(info, "model_context_window")
+                let explicit_window = json_u64_opt(info, "model_context_window")
                     .or_else(|| json_u64_opt(payload, "model_context_window"))
-                    .unwrap_or_else(|| model_context_window_tokens(&model));
+                    .filter(|&w| w > 0);
+                let window = explicit_window.unwrap_or_else(|| model_context_window_tokens(&model));
                 // In OpenAI/Codex usage payloads, `input_tokens` already includes `cached_input_tokens`.
                 let snap = ContextUsageSnapshot {
                     input_tokens: raw_input.saturating_sub(cached),
@@ -3051,7 +3188,9 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
                     model,
                     captured_at_ms,
                 };
-                return snap.has_usage().then_some(snap);
+                return snap
+                    .has_usage()
+                    .then_some((snap, explicit_window.is_some()));
             }
             let usage = v
                 .get("usage")
@@ -3060,8 +3199,8 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
             let cached = json_u64(usage, "cached_input_tokens")
                 .max(json_u64(usage, "cache_read_input_tokens"));
             let model = extract_record_model(agent, v).unwrap_or_default();
-            let window = json_u64_opt(usage, "model_context_window")
-                .unwrap_or_else(|| model_context_window_tokens(&model));
+            let explicit_window = json_u64_opt(usage, "model_context_window").filter(|&w| w > 0);
+            let window = explicit_window.unwrap_or_else(|| model_context_window_tokens(&model));
             let snap = ContextUsageSnapshot {
                 input_tokens: raw_input.saturating_sub(cached),
                 cache_creation_input_tokens: json_u64(usage, "cache_creation_input_tokens"),
@@ -3071,14 +3210,15 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
                 model,
                 captured_at_ms,
             };
-            snap.has_usage().then_some(snap)
+            snap.has_usage()
+                .then_some((snap, explicit_window.is_some()))
         }
         VaultAgent::OpenCode => {
             let tokens = v.get("tokens")?;
             let cache = tokens.get("cache");
             let model = extract_record_model(agent, v).unwrap_or_default();
-            let window = json_u64_opt(tokens, "context_window")
-                .unwrap_or_else(|| model_context_window_tokens(&model));
+            let explicit_window = json_u64_opt(tokens, "context_window").filter(|&w| w > 0);
+            let window = explicit_window.unwrap_or_else(|| model_context_window_tokens(&model));
             let snap = ContextUsageSnapshot {
                 input_tokens: json_u64(tokens, "input"),
                 cache_creation_input_tokens: cache
@@ -3092,15 +3232,17 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
                 model,
                 captured_at_ms,
             };
-            snap.has_usage().then_some(snap)
+            snap.has_usage()
+                .then_some((snap, explicit_window.is_some()))
         }
         VaultAgent::Pi => {
             let msg = v.get("message").unwrap_or(v);
             let usage = msg.get("usage")?;
             let model = extract_record_model(agent, v).unwrap_or_default();
-            let window = json_u64_opt(usage, "contextWindow")
+            let explicit_window = json_u64_opt(usage, "contextWindow")
                 .or_else(|| json_u64_opt(usage, "context_window"))
-                .unwrap_or_else(|| model_context_window_tokens(&model));
+                .filter(|&w| w > 0);
+            let window = explicit_window.unwrap_or_else(|| model_context_window_tokens(&model));
             let snap = ContextUsageSnapshot {
                 input_tokens: json_u64(usage, "input").max(json_u64(usage, "input_tokens")),
                 cache_creation_input_tokens: json_u64(usage, "cacheWrite")
@@ -3112,7 +3254,8 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
                 model,
                 captured_at_ms,
             };
-            snap.has_usage().then_some(snap)
+            snap.has_usage()
+                .then_some((snap, explicit_window.is_some()))
         }
         VaultAgent::Agy => {
             let usage = v
@@ -3120,9 +3263,10 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
                 .or_else(|| v.get("usage"))
                 .or_else(|| v.get("token_usage"))?;
             let model = extract_record_model(agent, v).unwrap_or_default();
-            let window = json_u64_opt(usage, "context_window")
+            let explicit_window = json_u64_opt(usage, "context_window")
                 .or_else(|| json_u64_opt(v, "context_window"))
-                .unwrap_or_else(|| model_context_window_tokens(&model));
+                .filter(|&w| w > 0);
+            let window = explicit_window.unwrap_or_else(|| model_context_window_tokens(&model));
             let (input_tokens, cache_creation, cache_read, output_tokens) =
                 if usage.get("promptTokenCount").is_some() {
                     let prompt = json_u64(usage, "promptTokenCount");
@@ -3150,7 +3294,8 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsag
                 model,
                 captured_at_ms,
             };
-            snap.has_usage().then_some(snap)
+            snap.has_usage()
+                .then_some((snap, explicit_window.is_some()))
         }
     }
 }
@@ -7848,6 +7993,193 @@ mod performance_tests {
         assert_eq!(codex_usage.context_window_tokens, 272_000);
         assert_eq!(codex_usage.percent(), Some(50));
         assert_eq!(codex_usage.model, "gpt-5-codex");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn context_window_estimation_preserves_widened_1m_and_respects_explicit_windows_and_synthetic_records()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-ctx-364-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // (a) Codex `total_token_usage` without `last_token_usage` must NOT inflate active context.
+        assert!(
+            extract_context_usage_from_record(
+                VaultAgent::Codex,
+                &serde_json::json!({
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "model_context_window": 272_000,
+                            "total_token_usage": {
+                                "input_tokens": 950_000,
+                                "cached_input_tokens": 800_000,
+                                "output_tokens": 20_000
+                            }
+                        }
+                    }
+                }),
+            )
+            .is_none(),
+            "total_token_usage alone must never be used as active turn context usage"
+        );
+
+        // (b) Explicit `context_window` / `model_context_window` must NOT be widened to 1M.
+        let explicit_codex = extract_context_usage_from_record(
+            VaultAgent::Codex,
+            &serde_json::json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "model_context_window": 272_000,
+                        "last_token_usage": {
+                            "input_tokens": 280_000,
+                            "cached_input_tokens": 200_000,
+                            "output_tokens": 500
+                        }
+                    }
+                }
+            }),
+        )
+        .expect("explicit codex window");
+        assert_eq!(explicit_codex.context_window_tokens, 272_000);
+
+        let explicit_claude = extract_context_usage_from_record(
+            VaultAgent::Claude,
+            &serde_json::json!({
+                "message": {
+                    "model": "claude-opus-5-5",
+                    "usage": {
+                        "context_window": 200_000,
+                        "input_tokens": 210_000,
+                        "output_tokens": 100
+                    }
+                }
+            }),
+        )
+        .expect("explicit claude window");
+        assert_eq!(explicit_claude.context_window_tokens, 200_000);
+
+        // (c) `<synthetic>` model markers must be ignored by `extract_record_model`, and
+        // (d) a proven 1M window (>200k turn) survives post-compaction (<200k) in both
+        //     `poll_transcript_file` and `latest_page`, as well as OpenCode session storage.
+        assert_eq!(
+            extract_record_model(
+                VaultAgent::Claude,
+                &serde_json::json!({"message": {"model": "<synthetic>"}}),
+            ),
+            None
+        );
+
+        let claude_compacted = dir.join("claude-compacted.jsonl");
+        let lines = [
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "model": "claude-opus-5-5",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Pre-compact"}],
+                    "usage": {
+                        "input_tokens": 10_000,
+                        "cache_read_input_tokens": 240_000,
+                        "output_tokens": 500
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "model": "<synthetic>",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Compacted"}]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Post-compact without model field"}],
+                    "usage": {
+                        "input_tokens": 5_000,
+                        "cache_read_input_tokens": 45_000,
+                        "output_tokens": 300
+                    }
+                }
+            }),
+        ];
+        fs::write(
+            &claude_compacted,
+            lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let forward = poll_transcript_file(VaultAgent::Claude, "compacted", &claude_compacted, 0);
+        let fwd_usage = forward.context_usage.as_ref().expect("forward usage");
+        assert_eq!(fwd_usage.model, "claude-opus-5-5");
+        assert_eq!(fwd_usage.used_tokens(), 50_000);
+        assert_eq!(
+            fwd_usage.context_window_tokens, 1_000_000,
+            "forward poll must preserve widened 1M window across post-compaction turns"
+        );
+
+        let (tail, _) = latest_page(forward, None).unwrap();
+        let tail_usage = tail.context_usage.as_ref().expect("latest_page usage");
+        assert_eq!(tail_usage.model, "claude-opus-5-5");
+        assert_eq!(tail_usage.used_tokens(), 50_000);
+        assert_eq!(
+            tail_usage.context_window_tokens, 1_000_000,
+            "latest_page must preserve widened 1M window across post-compaction turns"
+        );
+
+        // OpenCode storage (`load_opencode_session`) also preserves widened 1M window for same model.
+        let oc_root = dir.join("opencode-storage");
+        let oc_sid = "ses_364_test";
+        let oc_sess_dir = oc_root.join("session/global");
+        let oc_msg_dir = oc_root.join("message").join(oc_sid);
+        fs::create_dir_all(&oc_sess_dir).unwrap();
+        fs::create_dir_all(&oc_msg_dir).unwrap();
+        let oc_sess_file = oc_sess_dir.join(format!("{oc_sid}.json"));
+        fs::write(&oc_sess_file, serde_json::json!({"id": oc_sid}).to_string()).unwrap();
+        fs::write(
+            oc_msg_dir.join("msg_001.json"),
+            serde_json::json!({
+                "id": "msg_001",
+                "role": "assistant",
+                "modelID": "claude-opus-5-5",
+                "tokens": { "input": 260_000, "output": 400 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            oc_msg_dir.join("msg_002.json"),
+            serde_json::json!({
+                "id": "msg_002",
+                "role": "assistant",
+                "modelID": "claude-opus-5-5",
+                "tokens": { "input": 42_000, "output": 200 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let oc_snap = poll_transcript_file(VaultAgent::OpenCode, oc_sid, &oc_sess_file, 0);
+        let oc_usage = oc_snap.context_usage.as_ref().expect("opencode usage");
+        assert_eq!(oc_usage.used_tokens(), 42_000);
+        assert_eq!(oc_usage.context_window_tokens, 1_000_000);
+
         fs::remove_dir_all(&dir).ok();
     }
 }

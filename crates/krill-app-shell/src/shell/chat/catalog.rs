@@ -915,7 +915,7 @@ fn walk_command_md_dir(
         if path
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|name| name == ".git" || name == "node_modules")
+            .is_some_and(|name| name.starts_with('.') || name == "node_modules")
         {
             continue;
         }
@@ -989,7 +989,9 @@ fn walk_skill_dir(
         if path
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|name| name == ".git" || name == "node_modules")
+            .is_some_and(|name| {
+                (name.starts_with('.') && name != ".system") || name == "node_modules"
+            })
         {
             continue;
         }
@@ -1276,10 +1278,14 @@ pub(super) fn scan_slash_catalog_with_context(
     let mut seen = BTreeSet::new();
     let mut ranked: Vec<(u8, usize, String, String, AutocompleteSource)> = Vec::new();
     for (idx, (slug, desc, source)) in raw.into_iter().enumerate() {
-        let key_lower = krill_app_core::jump::normalize_search_str(&slug);
-        if !seen.insert(key_lower.clone()) {
+        let cmd = format_slash_command(family, &slug, source);
+        let cmd_norm = krill_app_core::jump::normalize_search_str(&cmd);
+        if !seen.insert(cmd_norm.clone()) {
             continue;
         }
+        let key_lower = krill_app_core::jump::normalize_search_str(&slug);
+        let cmd_trim_lower =
+            krill_app_core::jump::normalize_search_str(cmd.trim_start_matches(['/', '$']));
         let desc_clean = strip_control_chars(&desc);
         let desc_norm = krill_app_core::jump::normalize_search_str(&desc_clean);
         let rank = if query_lower.is_empty() {
@@ -1289,34 +1295,49 @@ pub(super) fn scan_slash_catalog_with_context(
                 AutocompleteSource::Skill => 2,
                 AutocompleteSource::File => 3,
             }
-        } else if key_lower == query_lower {
+        } else if key_lower == query_lower
+            || cmd_trim_lower == query_lower
+            || cmd_norm == query_lower
+        {
             0
-        } else if key_lower.starts_with(&query_lower) {
+        } else if key_lower.starts_with(&query_lower) || cmd_trim_lower.starts_with(&query_lower) {
             1
-        } else if key_lower.contains(&query_lower) {
+        } else if key_lower.contains(&query_lower) || cmd_trim_lower.contains(&query_lower) {
             2
         } else if desc_norm.contains(&query_lower) {
             3
         } else {
             continue;
         };
-        ranked.push((rank, idx, slug, desc_clean, source));
+        ranked.push((rank, idx, cmd, desc_clean, source));
     }
 
     ranked.sort_by_key(|a| (a.0, a.1));
     ranked
         .into_iter()
         .take(MAX_AUTOCOMPLETE_ITEMS)
-        .map(|(_, _, slug, detail, source)| {
-            let cmd = format!("/{slug}");
-            AutocompleteCandidate {
-                insert_text: format!("{cmd} "),
-                label: cmd,
-                detail,
-                source,
-            }
+        .map(|(_, _, cmd, detail, source)| AutocompleteCandidate {
+            insert_text: format!("{cmd} "),
+            label: cmd,
+            detail,
+            source,
         })
         .collect()
+}
+
+fn format_slash_command(family: &str, slug: &str, source: AutocompleteSource) -> String {
+    match source {
+        AutocompleteSource::Builtin | AutocompleteSource::File => format!("/{slug}"),
+        AutocompleteSource::Command => match family {
+            "codex" => format!("/prompts:{slug}"),
+            _ => format!("/{slug}"),
+        },
+        AutocompleteSource::Skill => match family {
+            "codex" => format!("${slug}"),
+            "pi" | "omp" => format!("/skill:{slug}"),
+            _ => format!("/{slug}"),
+        },
+    }
 }
 
 pub(super) fn user_home_dir() -> Option<PathBuf> {
@@ -1880,8 +1901,8 @@ mod tests {
 
         let codex_items = scan_slash_catalog(Some(&home), Some(&repo), "codex", true, "deploy");
         assert_eq!(codex_items.len(), 1);
-        assert_eq!(codex_items[0].label, "/deploy-check");
-        assert_eq!(codex_items[0].insert_text, "/deploy-check ");
+        assert_eq!(codex_items[0].label, "$deploy-check");
+        assert_eq!(codex_items[0].insert_text, "$deploy-check ");
 
         let agy_items = scan_slash_catalog(Some(&home), Some(&repo), "agy", true, "agy-boost");
         assert_eq!(agy_items.len(), 1);
@@ -2070,7 +2091,8 @@ mod tests {
         // CHAT-11b + CHAT-18b: `omp` scans `.pi/agent/skills` and matches NFC query against NFD skill name.
         let hits = scan_slash_catalog(Some(&dir), None, "omp", true, "가나");
         assert!(
-            hits.iter().any(|c| c.detail == "Actual body description"),
+            hits.iter()
+                .any(|c| c.detail == "Actual body description" && c.label.starts_with("/skill:")),
             "omp must scan .pi/agent/skills and match NFC '가나' against NFD skill: {hits:?}"
         );
 
@@ -2234,7 +2256,7 @@ mod tests {
         // Codex discovers nested `.system/skill-creator` and partial-matches.
         let codex_hits = scan_slash_catalog(Some(&home), Some(&repo), "codex", true, "creator");
         assert!(
-            codex_hits.iter().any(|c| c.label == "/skill-creator"),
+            codex_hits.iter().any(|c| c.label == "$skill-creator"),
             "codex must discover nested .system skills: {codex_hits:?}"
         );
 
@@ -2425,5 +2447,91 @@ mod tests {
     #[test]
     fn user_home_dir_delegates_to_proto_home_dir() {
         assert_eq!(user_home_dir(), krill_proto::os::home_dir());
+    }
+
+    #[test]
+    fn slash_catalog_skips_dot_trash_dirs_and_uses_true_provider_prefixes() {
+        let root = temp_test_dir("provider-prefixes-and-trash");
+        let home = root.join("home");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(home.join(".claude/skills/.trash/retired-skill")).unwrap();
+        fs::create_dir_all(home.join(".claude/skills/live-skill")).unwrap();
+        fs::create_dir_all(home.join(".codex/skills/.trash/trashed-codex")).unwrap();
+        fs::create_dir_all(home.join(".codex/skills/.system/sys-helper")).unwrap();
+        fs::create_dir_all(home.join(".codex/prompts")).unwrap();
+        fs::create_dir_all(home.join(".pi/agent/skills/pi-audit")).unwrap();
+        fs::create_dir_all(home.join(".pi/agent/prompts")).unwrap();
+
+        for (path, desc) in [
+            (
+                home.join(".claude/skills/.trash/retired-skill/SKILL.md"),
+                "Trashed claude skill",
+            ),
+            (
+                home.join(".claude/skills/live-skill/SKILL.md"),
+                "Live claude skill",
+            ),
+            (
+                home.join(".codex/skills/.trash/trashed-codex/SKILL.md"),
+                "Trashed codex skill",
+            ),
+            (
+                home.join(".codex/skills/.system/sys-helper/SKILL.md"),
+                "Bundled codex system skill",
+            ),
+            (
+                home.join(".codex/prompts/ship-check.md"),
+                "Codex custom prompt",
+            ),
+            (
+                home.join(".pi/agent/skills/pi-audit/SKILL.md"),
+                "Pi skill invocation",
+            ),
+            (home.join(".pi/agent/prompts/pi-prompt.md"), "Pi prompt"),
+        ] {
+            fs::write(path, format!("---\ndescription: {desc}\n---\n")).unwrap();
+        }
+
+        let claude = scan_slash_catalog(Some(&home), Some(&repo), "claude", true, "");
+        assert!(claude.iter().any(|c| c.label == "/live-skill"));
+        assert!(
+            !claude.iter().any(|c| c.label.contains("retired-skill")),
+            ".trash skills must never be indexed: {claude:?}"
+        );
+
+        let codex = scan_slash_catalog(Some(&home), Some(&repo), "codex", true, "");
+        assert!(
+            !codex.iter().any(|c| c.label.contains("trashed-codex")),
+            "dot-directories other than .system must be skipped: {codex:?}"
+        );
+        assert!(
+            codex
+                .iter()
+                .any(|c| c.label == "$sys-helper" && c.insert_text == "$sys-helper "),
+            "codex skills must use $slug syntax: {codex:?}"
+        );
+        assert!(
+            codex.iter().any(
+                |c| c.label == "/prompts:ship-check" && c.insert_text == "/prompts:ship-check "
+            ),
+            "codex custom prompts must use /prompts:slug syntax: {codex:?}"
+        );
+
+        for agent in ["pi", "omp"] {
+            let pi = scan_slash_catalog(Some(&home), Some(&repo), agent, true, "");
+            assert!(
+                pi.iter()
+                    .any(|c| c.label == "/skill:pi-audit" && c.insert_text == "/skill:pi-audit "),
+                "{agent} skills must use /skill:slug syntax: {pi:?}"
+            );
+            assert!(
+                pi.iter()
+                    .any(|c| c.label == "/pi-prompt" && c.insert_text == "/pi-prompt "),
+                "{agent} prompts must keep /slug syntax: {pi:?}"
+            );
+        }
+
+        fs::remove_dir_all(&root).ok();
     }
 }

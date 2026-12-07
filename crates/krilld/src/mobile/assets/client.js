@@ -1889,15 +1889,27 @@
             connected && current === generation && options.onError?.(e);
           });
       }
+      const conn = globalThis.navigator?.connection;
+      let lastConnType = typeof conn?.type === "string" ? conn.type : null;
       function onConnectionChange() {
-        if (stopped || globalThis.document?.hidden) return;
-        if (connecting || !connected || pendingRpc > 0) {
-          resume("network");
+        if (stopped) return;
+        const nextType = typeof conn?.type === "string" ? conn.type : null;
+        const switched =
+          lastConnType !== null && nextType !== null && nextType !== lastConnType;
+        lastConnType = nextType;
+        if (globalThis.document?.hidden) return;
+        if (!switched) {
+          if (!connected && !connecting) resume(!1);
+          else if (connected && pendingRpc === 0 && armed > 0) probe(!0);
           return;
         }
-        probe(!0);
+        if (connected && pendingRpc > 0) {
+          resume(!0);
+          return;
+        }
+        resume("network");
       }
-      globalThis.navigator?.connection?.addEventListener?.("change", onConnectionChange);
+      conn?.addEventListener?.("change", onConnectionChange);
       // 숨은 탭은 갱신하지 않고(복귀 시 resume이 즉시 갱신), 라이브 터미널이 열려 있으면 화면 스트림이 주가 되므로 간격을 늘린다.
       // 피드가 켜져 있으면 타이머는 로컬 확인만 한다: 간격이 바뀌었으면(터미널 전환) 묻고,
       // 5초 동안 아무 프레임도 없으면 작은 snapshot(since)으로 살아 있는지 묻는다. 5초 안에 답이 없으면 끊고 다시 붙는다.
@@ -2783,7 +2795,7 @@
             "visibilitychange",
             visibility,
           );
-          globalThis.navigator?.connection?.removeEventListener?.("change", onConnectionChange);
+          conn?.removeEventListener?.("change", onConnectionChange);
           connectController?.abort();
           clearTimeout(timer);
           clearTimeout(retryTimer);

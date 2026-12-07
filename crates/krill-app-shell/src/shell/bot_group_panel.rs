@@ -120,7 +120,9 @@ impl Shell {
             .debug_selector(|| "bot-group-panel".into())
             .size_full()
             .min_w_0()
-            .bg(p.sidebar)
+            .when(!krill_app_core::settings::chrome_translucent(cx), |d| {
+                d.bg(p.sidebar)
+            })
             .text_color(p.sidebar_foreground)
             .flex()
             .flex_col()

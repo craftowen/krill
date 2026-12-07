@@ -437,12 +437,12 @@ where
 
             match resume_fn(old_sid, &dispatch) {
                 Ok(new_sid) => {
-                    rebind_dispatch_session(state_dir, &dispatch.id, new_sid)?;
                     if let Some(offer) = ledger.find_by_id_mut(&dispatch.id) {
                         offer.resumed_session_id = Some(new_sid);
                         offer.updated_at_ms = now_ms;
                     }
                     ledger.save(state_dir)?;
+                    rebind_dispatch_session(state_dir, &dispatch.id, new_sid)?;
                     report.resumed.push((dispatch.id, old_sid, new_sid));
                     continue;
                 }
@@ -583,12 +583,12 @@ where
 
             match on_resume_worker(old_sid, &dispatch) {
                 Ok(new_sid) => {
-                    rebind_dispatch_session(state_dir, &dispatch.id, new_sid)?;
                     if let Some(offer) = ledger.find_by_id_mut(&dispatch.id) {
                         offer.resumed_session_id = Some(new_sid);
                         offer.updated_at_ms = now_ms;
                     }
                     ledger.save(state_dir)?;
+                    rebind_dispatch_session(state_dir, &dispatch.id, new_sid)?;
                     Ok(RestartResumeOutcome::WorkerResumed {
                         dispatch_id: dispatch.id,
                         old_session: old_sid,
@@ -983,5 +983,54 @@ mod tests {
         fs::remove_dir_all(&dir_on).ok();
         fs::remove_dir_all(&dir_off).ok();
         fs::remove_dir_all(&dir_no_meta).ok();
+    }
+
+    #[test]
+    fn ledger_persists_resumed_session_id_before_rebind_dispatch_session() {
+        let dir_boot = temp_dir("order-boot");
+        let (_r, _t, disp_boot) = seed_active_worker(&dir_boot, 951);
+        let err = recover_lost_terminal_workers_with(
+            &dir_boot,
+            true,
+            50_000,
+            |_| false,
+            |_| true,
+            |_, _| {
+                // Corrupt orchestration.json during spawn so rebind_dispatch_session fails;
+                // ledger.save must still record Some(new_sid) before rebind is attempted.
+                fs::write(dir_boot.join(ORCH_FILE), b"{corrupt").unwrap();
+                Ok(SessionId(952))
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            RestartRecoveryLedger::load(&dir_boot)
+                .find_by_dispatch(&disp_boot)
+                .and_then(|o| o.resumed_session_id),
+            Some(SessionId(952))
+        );
+
+        let dir_manual = temp_dir("order-manual");
+        let (_r2, _t2, disp_manual) = seed_active_worker(&dir_manual, 961);
+        let err_manual = handle_restart_resume(
+            &dir_manual,
+            RestartTarget::OfferId(&disp_manual),
+            60_000,
+            |_| Err(io::Error::other("unexpected chat resume")),
+            |_, _| {
+                fs::write(dir_manual.join(ORCH_FILE), b"{corrupt").unwrap();
+                Ok(SessionId(962))
+            },
+        );
+        assert!(err_manual.is_err());
+        assert_eq!(
+            RestartRecoveryLedger::load(&dir_manual)
+                .find_by_dispatch(&disp_manual)
+                .and_then(|o| o.resumed_session_id),
+            Some(SessionId(962))
+        );
+
+        fs::remove_dir_all(&dir_boot).ok();
+        fs::remove_dir_all(&dir_manual).ok();
     }
 }

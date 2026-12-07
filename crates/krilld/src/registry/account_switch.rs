@@ -706,6 +706,14 @@ impl Registry {
             };
             observed = identity::discover_claude_with(&claude_homes, root_pid, fg_pid, mode)?;
         }
+        if let Some(acc) = stored.and_then(|s| s.account.as_ref()) {
+            let preferred = if acc.dir.is_empty() {
+                accounts::host_default_dir(home, provider)
+            } else {
+                std::path::PathBuf::from(&acc.dir)
+            };
+            observed = observed.map(|found| found.reconcile_hardlink_home(provider, &preferred));
+        }
         Ok(observed)
     }
 
@@ -2189,6 +2197,16 @@ impl Registry {
                 stored.session_id = Some(sid);
             }
             if let Some(found) = observed {
+                let found = if let Some(acc) = stored.account.as_ref() {
+                    let preferred = if acc.dir.is_empty() {
+                        accounts::host_default_dir(home, provider)
+                    } else {
+                        std::path::PathBuf::from(&acc.dir)
+                    };
+                    found.reconcile_hardlink_home(provider, &preferred)
+                } else {
+                    found
+                };
                 // Old versions could persist a display-only cwd guess. A live process
                 // observation must agree even when a record already contains an ID.
                 if (stored.session_id.is_some() || stored.transcript_path.is_some())
@@ -2450,6 +2468,11 @@ impl Registry {
             let entry = state.sessions.get(&new).ok_or(Failure::NoSession)?;
             (entry.session.tap(), entry.pid)
         };
+        let target_home = if target.host_default {
+            accounts::host_default_dir(home, provider)
+        } else {
+            std::path::PathBuf::from(&target.profile_dir)
+        };
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut ready = false;
         let mut confirmed_at = None;
@@ -2518,7 +2541,10 @@ impl Registry {
                                 .zip(host_expected.canonicalize().ok().as_ref())
                                 .is_some_and(|(a, b)| a == b)
                     })
-                    .map(|found| (found.id, Some(found.path)));
+                    .map(|found| {
+                        let found = found.reconcile_hardlink_home(provider, &target_home);
+                        (found.id, Some(found.path))
+                    });
                 if let Some((sid, path)) = observed
                     && sid == session_id
                 {
@@ -2707,6 +2733,7 @@ impl Registry {
                 if let Ok(Some(found)) = observed
                     && found.id == session_id
                 {
+                    let found = found.reconcile_hardlink_home(provider, &target_home);
                     self.agents
                         .bind_discovered_session(new, &found.id, Some(&found.path));
                     self.agents.observe_account_resume(new, &session_id);

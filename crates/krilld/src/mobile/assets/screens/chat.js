@@ -3812,6 +3812,7 @@ if (hadLive) renderItems();
 updateComposer();
 pinLatestSoon();
 let targetSessionId = sessionId;
+let lockedNextEntry = null;
 run(async () => {
 try {
 if (!active()) return;
@@ -3897,6 +3898,10 @@ canConfirm: Boolean(nextEntry.loaded && nextEntry.bound),
 generation: nextEntry.generation || "",
 ids: new Set((nextEntry.items || []).map((item) => item.id)),
 };
+if (nextSid !== sessionId) {
+lockedNextEntry = nextEntry;
+nextEntry.sending = true;
+}
 nextEntry.notifyComposer?.();
 }
 }
@@ -4003,6 +4008,8 @@ await pollNow();
 if (didClear) refreshStatus(true).catch(() => {});
 await ctx.refresh?.();
 } else if (targetSessionId !== sessionId) {
+const nextEntry = state.chatCache?.get?.(targetSessionId);
+await nextEntry?.pollNow?.();
 await ctx.refresh?.();
 }
 } catch (error) {
@@ -4015,11 +4022,40 @@ entry.progress.definitive = isDefinitive;
 }
 if (targetSessionId !== sessionId) {
 const nextEntry = state.chatCache?.get?.(targetSessionId);
-if (nextEntry?.progress && nextEntry.progress.phase === "sending") {
+let restoredText = false;
+if (fromDraft) {
+if (text && !drafts.get(targetSessionId)) {
+drafts.set(targetSessionId, text);
+if (drafts.get(sessionId) === text) drafts.delete(sessionId);
+saveDrafts();
+if (nextEntry) nextEntry.draftVersion = (nextEntry.draftVersion || 0) + 1;
+restoredText = true;
+}
+if (attList.length && nextEntry) {
+const migratedSet = new Set(attList);
+entry.attachments = (entry.attachments || []).filter((a) => !migratedSet.has(a));
+syncEntryPhoto();
+const existingAtts = Array.isArray(nextEntry.attachments)
+? nextEntry.attachments
+: nextEntry.photo
+? [nextEntry.photo]
+: [];
+const mergedAtts = [...existingAtts];
+for (const a of attList) {
+if (!mergedAtts.includes(a)) mergedAtts.push(a);
+}
+nextEntry.attachments = mergedAtts;
+nextEntry.photo = mergedAtts[0] || null;
+nextEntry.photoVersion = (nextEntry.photoVersion || 0) + 1;
+}
+}
+if (nextEntry) {
+if (nextEntry.progress && nextEntry.progress.phase === "sending") {
 nextEntry.progress.phase = "error";
 nextEntry.progress.error = message;
 nextEntry.progress.definitive = isDefinitive;
-nextEntry.notifyComposer?.();
+}
+nextEntry.notifyComposer?.(restoredText ? { restore: true, text } : undefined);
 }
 }
 if (queuedItem) {
@@ -4037,6 +4073,10 @@ throw Object.assign(Error(message), {
 } finally {
 entry.clearing = false;
 entry.sending = false;
+if (lockedNextEntry) {
+lockedNextEntry.sending = false;
+lockedNextEntry.notifyComposer?.();
+}
 entry.notifyComposer?.();
 }
 });
@@ -4048,11 +4088,19 @@ let cleared = false;
 // Completion belongs to the shared draft version, including a newly mounted composer.
 if (
 sent &&
+!sent.restore &&
 (entry.draftVersion || 0) === sent.version &&
 input.value === sent.text
 ) {
 input.value = "";
 cleared = true;
+} else if (
+sent?.restore &&
+!input.value &&
+typeof sent.text === "string" &&
+sent.text
+) {
+input.value = sent.text;
 }
 if (liveQuestion) syncDraft();
 sizeInput();
@@ -7123,6 +7171,7 @@ globalThis.document?.addEventListener?.(
 visibilityChanged,
 );
 entry.notifyComposer = updateComposer;
+entry.pollNow = pollNow;
 active();
 renderItems();
 updateStatus();
@@ -7211,6 +7260,8 @@ pollTimer = null;
 stopCooldownTimer = null;
 if (entry.notifyComposer === updateComposer)
 entry.notifyComposer = null;
+if (entry.pollNow === pollNow)
+entry.pollNow = null;
 },
 };
 }

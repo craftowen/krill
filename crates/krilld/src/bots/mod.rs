@@ -71,7 +71,7 @@ pub struct BotsManager {
     items: Arc<BotItemsStore>,
     secrets: Arc<SecretVault>,
     tool_relay: Arc<BotToolRelay>,
-    runtime: Arc<BotRuntime>,
+    pub(crate) runtime: Arc<BotRuntime>,
     groups: Arc<GroupCoordinator>,
     scheduler_state: Arc<SchedulerStateStore>,
     connectors: OnceLock<Arc<ConnectorManager>>,
@@ -999,7 +999,12 @@ impl BotsManager {
                 let bot_tz = bot
                     .schedules
                     .iter()
-                    .find_map(|s| s.timezone.clone())
+                    .find_map(|s| {
+                        s.timezone
+                            .as_deref()
+                            .filter(|tz| look_around::cron_calendar_for_tz(0, Some(tz)).is_ok())
+                            .map(ToOwned::to_owned)
+                    })
                     .or_else(look_around::local_tz);
                 let bot_tz = bot_tz.as_deref();
                 let extras = self.store.settings_extras(&bot.id).unwrap_or_default();
@@ -1629,6 +1634,15 @@ impl BotsManager {
                         return BotRpcResponse::Error(err);
                     }
                 }
+                if let Some(ref schedules) = params.schedules {
+                    for sched in schedules {
+                        if let Err(err) =
+                            look_around::cron_calendar_for_tz(0, sched.timezone.as_deref())
+                        {
+                            return BotRpcResponse::Error(err.to_string());
+                        }
+                    }
+                }
                 match self.store.update_bot(*params, ts) {
                     Ok(bot) => {
                         let next_agent = krill_proto::agent::canonical_id(&bot.agent_id);
@@ -1854,7 +1868,17 @@ impl BotsManager {
                         )
                         .ok();
                     }
-                    BotRpcResponse::Ok
+                    if let Some(new_sid) = resumed_sid
+                        && new_sid != session_id
+                    {
+                        BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: new_sid,
+                            pid: registry.session_pid(new_sid).unwrap_or(0),
+                        }
+                    } else {
+                        BotRpcResponse::Ok
+                    }
                 }
                 Err(err) => err.into_rpc_response(),
             },
@@ -2669,7 +2693,7 @@ impl BotsManager {
                 reaction,
             } => {
                 // Validate bot, link, and attachment paths BEFORE initializing the lazy ConnectorManager threads.
-                if let Err(err) = validate_reply_target(
+                let canon_files = match validate_reply_target(
                     &self.store,
                     &self.runtime,
                     peer_session,
@@ -2677,8 +2701,9 @@ impl BotsManager {
                     link_id.as_deref(),
                     &files,
                 ) {
-                    return BotRpcResponse::Error(err);
-                }
+                    Ok(resolved) => resolved,
+                    Err(err) => return BotRpcResponse::Error(err),
+                };
                 let mgr = self.connector_manager();
                 match self.runtime.post_bot_reply_for_session(
                     &self.store,
@@ -2688,7 +2713,7 @@ impl BotsManager {
                         bot_id,
                         link_id,
                         text,
-                        files,
+                        files: canon_files,
                         reaction,
                     },
                 ) {
@@ -3968,20 +3993,23 @@ impl Drop for InFlightScheduleGuard<'_> {
     }
 }
 
-/// Validates outbound reply attachment file paths before any connector touches disk.
+/// Validates outbound reply attachment file paths before any connector touches disk,
+/// returning canonicalized absolute file paths ready for connector delivery.
 ///
-/// Rejects empty paths, symlinks, non-files, and paths outside the bot's allowed roots
-/// (the bot's own home directory, its configured workspace, or `std::env::temp_dir()`).
-/// Any path inside `store.root()` is strictly restricted to this bot's own home directory
-/// so store secrets, databases, and sibling bots can never be exfiltrated even when
-/// `store.root()` itself resides under `temp_dir()`.
+/// Relative paths are resolved against the bot's own home directory. Rejects empty paths,
+/// symlinks, non-files, and paths outside the bot's allowed roots (the bot's own home
+/// directory, its configured workspace, or `std::env::temp_dir()`). Any path inside
+/// `<state_dir>` (`store.root().parent()`) is strictly restricted to this bot's own home
+/// directory so daemon/store secrets, databases, account directories, and sibling bots can
+/// never be exfiltrated even when `bot.workspace` is an ancestor of `<state_dir>` or
+/// `<state_dir>` resides under `temp_dir()`.
 pub(crate) fn validate_reply_files(
     store: &BotStore,
     bot_id: &BotId,
     files: &[String],
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     if files.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let bot = match store.get_bot(bot_id) {
         Ok(Some(b)) => b,
@@ -3991,7 +4019,9 @@ pub(crate) fn validate_reply_files(
 
     let canon_store_root = krill_proto::os::canonicalize(store.root())
         .map_err(|err| format!("bot store root cannot be resolved: {err}"))?;
-    let canon_bot_home = krill_proto::os::canonicalize(&store.bot_home(&bot)).ok();
+    let canon_state_root = canon_store_root.parent().unwrap_or(&canon_store_root);
+    let bot_home = store.bot_home(&bot);
+    let canon_bot_home = krill_proto::os::canonicalize(&bot_home).ok();
     let canon_workspace = bot
         .workspace
         .as_deref()
@@ -4000,12 +4030,20 @@ pub(crate) fn validate_reply_files(
         .and_then(|ws| krill_proto::os::canonicalize(Path::new(ws)).ok());
     let canon_temp_dir = krill_proto::os::canonicalize(&std::env::temp_dir()).ok();
 
+    let mut resolved = Vec::with_capacity(files.len());
     for raw in files {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("attachment file path cannot be empty".to_owned());
         }
-        let path = Path::new(trimmed);
+        let candidate = Path::new(trimmed);
+        let joined_home;
+        let path = if candidate.is_relative() {
+            joined_home = bot_home.join(candidate);
+            joined_home.as_path()
+        } else {
+            candidate
+        };
         let sym_meta = std::fs::symlink_metadata(path)
             .map_err(|err| format!("attachment file '{trimmed}' is not accessible: {err}"))?;
         if sym_meta.file_type().is_symlink() {
@@ -4019,21 +4057,19 @@ pub(crate) fn validate_reply_files(
         let canon_path = krill_proto::os::canonicalize(path)
             .map_err(|err| format!("attachment file '{trimmed}' cannot be resolved: {err}"))?;
 
-        if canon_path.starts_with(&canon_store_root) {
-            let in_own_home = canon_bot_home
-                .as_ref()
-                .is_some_and(|home| canon_path.starts_with(home));
+        let in_own_home = canon_bot_home
+            .as_ref()
+            .is_some_and(|home| canon_path.starts_with(home));
+        if canon_path.starts_with(canon_state_root) {
             if !in_own_home {
                 return Err(format!(
                     "attachment file '{trimmed}' is outside allowed bot directories"
                 ));
             }
+            resolved.push(canon_path.to_string_lossy().into_owned());
             continue;
         }
 
-        let in_own_home = canon_bot_home
-            .as_ref()
-            .is_some_and(|home| canon_path.starts_with(home));
         let in_workspace = canon_workspace
             .as_ref()
             .is_some_and(|ws| canon_path.starts_with(ws));
@@ -4046,8 +4082,9 @@ pub(crate) fn validate_reply_files(
                 "attachment file '{trimmed}' is outside allowed bot directories"
             ));
         }
+        resolved.push(canon_path.to_string_lossy().into_owned());
     }
-    Ok(())
+    Ok(resolved)
 }
 
 fn validate_reply_target(
@@ -4057,7 +4094,7 @@ fn validate_reply_target(
     bot_id: &BotId,
     explicit_link_id: Option<&str>,
     files: &[String],
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     match store.get_bot(bot_id) {
         Ok(Some(_)) => {}
         Ok(None) => return Err(format!("bot not found: {}", bot_id.as_str())),
@@ -4571,6 +4608,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         }
                         MemoryUpdateError::Io(io_e) => io_e.to_string(),
                     })?;
+                mgr.runtime.refresh_memory_snapshot(&ctx.bot_id, content);
                 Ok(json!({ "ok": true }).to_string())
             }
             "memory_forget" => {
@@ -4923,7 +4961,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .map(ToOwned::to_owned)
                     .or_else(|| ctx.link.clone());
                 // Validate bot, link ownership, and attachment paths BEFORE initializing lazy ConnectorManager (MB-05).
-                validate_reply_target(
+                let canon_files = validate_reply_target(
                     &mgr.store,
                     &mgr.runtime,
                     ctx.session_id,
@@ -4939,7 +4977,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         bot_id: ctx.bot_id.clone(),
                         link_id,
                         text,
-                        files,
+                        files: canon_files,
                         reaction,
                     },
                 )?;
@@ -9549,6 +9587,298 @@ mod tests {
         assert_eq!(cleared.workspace, None);
 
         mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn validate_reply_files_blocks_sibling_state_dir_secrets_and_canonicalizes_relative_bot_home_paths()
+     {
+        let suffix = format!("{}-{}", std::process::id(), now_ms());
+        let parent_root = std::env::temp_dir().join(format!("krill-reply-state-parent-{suffix}"));
+        let state = parent_root.join(".krill-state");
+        fs::remove_dir_all(&parent_root).ok();
+        fs::create_dir_all(state.join("claude-settings/other")).unwrap();
+        fs::write(state.join("store.key"), b"master-store-key").unwrap();
+        fs::write(state.join("mobile-gateway.json"), b"{\"secret\":true}").unwrap();
+        fs::write(
+            state.join("claude-settings/other/token"),
+            b"other-bot-token",
+        )
+        .unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        // Even when `bot.workspace` is an ancestor of `<state_dir>` (e.g. `$HOME`) AND
+        // `<state_dir>` sits under `std::env::temp_dir()`, sibling `<state_dir>` secrets must fail.
+        let bot = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "StateGuardBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: Some(parent_root.to_string_lossy().into_owned()),
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        for forbidden in [
+            state.join("store.key"),
+            state.join("mobile-gateway.json"),
+            state.join("claude-settings/other/token"),
+        ] {
+            let res = validate_reply_files(
+                mgr.store(),
+                &bot.id,
+                &[forbidden.to_string_lossy().into_owned()],
+            );
+            assert!(
+                res.is_err(),
+                "expected state_dir secret {} to be blocked even with ancestor workspace, got {res:?}",
+                forbidden.display()
+            );
+        }
+
+        // Relative path inside `bot_home` resolves relative to `bot_home` and returns canonical path.
+        let bot_home = mgr.store().bot_home(&bot);
+        fs::create_dir_all(bot_home.join("out")).unwrap();
+        let rel_target = bot_home.join("out/summary.txt");
+        fs::write(&rel_target, b"hello from bot home").unwrap();
+        let expected_canon = krill_proto::os::canonicalize(&rel_target)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let resolved =
+            validate_reply_files(mgr.store(), &bot.id, &["out/summary.txt".to_owned()]).unwrap();
+        assert_eq!(resolved, vec![expected_canon]);
+
+        // Sibling workspace file outside `<state_dir>` remains allowed.
+        let safe_ws_file = parent_root.join("project-notes.txt");
+        fs::write(&safe_ws_file, b"public notes").unwrap();
+        let ws_resolved = validate_reply_files(
+            mgr.store(),
+            &bot.id,
+            &[safe_ws_file.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        assert_eq!(ws_resolved.len(), 1);
+
+        // Built-in MCP `memory_update` refreshes `runtime` memory snapshot immediately.
+        let sid = SessionId(991);
+        lock(mgr.runtime.sessions_for_test()).insert(
+            sid,
+            runtime::BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: krill_proto::bots::MemorySnapshot::capture("# Memory\n"),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 1,
+                label: "Home".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        let handler = DaemonBuiltinMcpHandler {
+            registry: Arc::downgrade(&reg),
+            manager: Arc::downgrade(&mgr),
+        };
+        let next_mem = "# Memory\n\n- 2026-12-08 Added fact via MCP\n";
+        handler
+            .call_tool(
+                &BuiltinMcpCallContext {
+                    bot_id: bot.id.clone(),
+                    session_id: Some(sid),
+                    link: None,
+                },
+                "memory_update",
+                &json!({ "content": next_mem }),
+            )
+            .unwrap();
+        let snap = &lock(mgr.runtime.sessions_for_test())[&sid].memory_snapshot;
+        assert!(
+            snap.content().contains("Added fact via MCP"),
+            "MCP memory_update must refresh runtime MemorySnapshot: {:?}",
+            snap.content()
+        );
+
+        mgr.shutdown();
+        fs::remove_dir_all(&parent_root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn send_bot_chat_prompt_returns_session_started_when_auto_resuming_exited_session() {
+        use crate::holder::{Holder, link::Link};
+        use crate::os::{AsFd as _, OwnedFd};
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use std::os::unix::net::UnixStream;
+
+        let suffix = format!("{}-{}", std::process::id(), now_ms());
+        let state = std::env::temp_dir().join(format!("krill-send-bot-resume-{suffix}"));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(state.join("agent-launches")).unwrap();
+
+        let (daemon_end, holder_end) = UnixStream::pair().unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || reg_reader.run_holder(link_for_reader));
+
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "ResumePromptBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        let old_sid = SessionId(740);
+        let _old_peer = reg
+            .insert_mock_live_session_for_test(old_sid, state.clone())
+            .unwrap();
+        reg.set_agent_state_for_test(old_sid, krill_proto::control::AgentState::Exited);
+        fs::write(
+            state.join(format!("agent-launches/{}.json", old_sid.0)),
+            serde_json::json!({
+                "profile": "claude",
+                "permission": "yolo",
+                "session_id": "conv-bot-740",
+                "cwd": mgr.store().bot_home(&bot).to_string_lossy().as_bytes(),
+                "hibernation_blocked": false,
+                "launched_at": 1_700_000_000_u64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        lock(mgr.runtime.sessions_for_test()).insert(
+            old_sid,
+            runtime::BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 111,
+                label: "ResumePromptBot".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+
+        let expected_pid = 42_424_u32;
+        let holder_worker = std::thread::spawn(move || {
+            let pkt_spawn = holder_link.recv().unwrap().unwrap();
+            let ToHolder::Spawn {
+                req: req_spawn,
+                id: new_id,
+                ..
+            } = ToHolder::decode(pkt_spawn.frame()).unwrap()
+            else {
+                panic!("expected Spawn for auto-resumed bot session");
+            };
+            let (master, _peer) = UnixStream::pair().unwrap();
+            holder_link
+                .send(
+                    &FromHolder::Spawned {
+                        req: req_spawn,
+                        id: new_id,
+                        pid: expected_pid,
+                    }
+                    .encode()
+                    .unwrap(),
+                    &[master.as_fd()],
+                )
+                .unwrap();
+
+            let pkt_term = holder_link.recv().unwrap().unwrap();
+            let ToHolder::Terminate { req: req_term, .. } =
+                ToHolder::decode(pkt_term.frame()).unwrap()
+            else {
+                panic!("expected Terminate for exited old PTY");
+            };
+            holder_link
+                .send(&FromHolder::Done { req: req_term }.encode().unwrap(), &[])
+                .unwrap();
+            new_id
+        });
+
+        let resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: old_sid,
+                prompt: "Hello after agent exit".to_owned(),
+            },
+        );
+        let spawned_new_id = holder_worker.join().unwrap();
+        match resp {
+            BotRpcResponse::SessionStarted {
+                bot_id: got_bot,
+                session_id: got_sid,
+                pid: got_pid,
+            } => {
+                assert_eq!(got_bot, bot.id);
+                assert_eq!(got_sid, spawned_new_id);
+                assert_ne!(got_sid, old_sid);
+                assert_eq!(got_pid, expected_pid);
+            }
+            other => {
+                panic!("expected SessionStarted on auto-resumed SendBotChatPrompt, got {other:?}")
+            }
+        }
+
+        mgr.shutdown();
+        drop(reg);
+        reader_worker.join().ok();
         fs::remove_dir_all(&state).ok();
     }
 }

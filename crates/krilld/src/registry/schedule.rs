@@ -16,8 +16,8 @@ use krill_proto::control::CaptureFormat;
 use krill_proto::schedule::{
     Cron, MAX_OUTPUT_BYTES, MAX_PRECHECK_TIMEOUT_SECS, MAX_RUNS, PREVIOUS_RUNS, RUN_NOW, RUNS,
     Schedule, ScheduleRun as Run, Schedules, WorkspaceMode, coalesce_runs, has_automation_schedule,
-    load_runs, once_claimed_since, once_due_at, once_run_finished_since, run_at_or_after_creation,
-    take_run_now, tokenize_command_line, truncate_output,
+    load_runs, once_claimed_since, once_due_at, once_run_finished_since, record_run_started_at_ms,
+    run_belongs_to_creation, take_run_now, tokenize_command_line, truncate_output,
 };
 
 pub mod triggers;
@@ -311,21 +311,32 @@ impl Registry {
         let now_ms = u64::try_from(now_duration.as_millis()).unwrap_or(u64::MAX);
         let minute = seconds / 60;
         let has_run_now = dir.join(RUN_NOW).exists();
-        if !has_run_now && lock(&self.schedule_minute).is_some_and(|previous| previous >= minute) {
+        if !has_run_now
+            && lock(&self.schedule_minute).is_some_and(|previous| previous >= minute)
+            && !Schedules::load(dir)
+                .is_ok_and(|s| s.schedule.iter().any(|entry| entry.once.is_some()))
+        {
             return Ok(());
         }
         let calendar = crate::sys::cron_calendar(seconds)?;
         let _guard = exclusive(dir)?;
-        let cron_due = {
+        let (schedules, cron_due) = {
             let mut last = lock(&self.schedule_minute);
-            if !has_run_now && last.is_some_and(|previous| previous >= minute) {
-                return Ok(());
+            let cron_already_polled = last.is_some_and(|previous| previous >= minute);
+            if !has_run_now && cron_already_polled {
+                let Ok(loaded) = Schedules::load(dir) else {
+                    return Ok(());
+                };
+                if !loaded.schedule.iter().any(|entry| entry.once.is_some()) {
+                    return Ok(());
+                }
+                (loaded, false)
+            } else {
+                let due = !cron_already_polled;
+                *last = Some(minute);
+                (Schedules::load(dir)?, due)
             }
-            let due = last.is_none_or(|previous| previous < minute);
-            *last = Some(minute);
-            due
         };
-        let schedules = Schedules::load(dir)?;
         if schedules.schedule.is_empty() && !dir.join(RUNS).exists() {
             if dir.join(RUN_NOW).exists() {
                 take_run_now(dir)?;
@@ -402,8 +413,7 @@ impl Registry {
                 .iter()
                 .filter(|r| {
                     r.id == entry.id
-                        && (entry.once.is_none()
-                            || run_at_or_after_creation(r.minute, entry.created_at_ms))
+                        && (entry.once.is_none() || run_belongs_to_creation(r, entry.created_at_ms))
                 })
                 .cloned()
                 .collect();
@@ -418,11 +428,15 @@ impl Registry {
             let target_minute = if forced {
                 Some(minute)
             } else if entry.once.is_some() {
-                if once_claimed_since(&entry_history, entry.created_at_ms) {
+                let already_attempted_this_minute = entry_history
+                    .iter()
+                    .any(|r| r.trigger.as_deref() != Some("manual") && r.minute >= minute);
+                if once_claimed_since(&entry_history, entry.created_at_ms)
+                    || already_attempted_this_minute
+                {
                     None
                 } else if let Some(due_ms) = once_due_at(&entry, now_ms)
                     && now_ms >= due_ms
-                    && !journal.claimed(&entry.id, minute)
                 {
                     Some(minute)
                 } else {
@@ -474,6 +488,7 @@ impl Registry {
                 RunExecutionContext {
                     dir,
                     target_minute,
+                    started_at_ms: now_ms,
                     trigger: if forced { "manual" } else { "scheduled" },
                     event_key: None,
                     event_summary: None,
@@ -488,9 +503,7 @@ impl Registry {
             if is_once && !forced {
                 let updated_history: Vec<Run> = history
                     .iter()
-                    .filter(|r| {
-                        r.id == entry_id && run_at_or_after_creation(r.minute, entry_created_at_ms)
-                    })
+                    .filter(|r| r.id == entry_id && run_belongs_to_creation(r, entry_created_at_ms))
                     .cloned()
                     .collect();
                 if once_run_finished_since(&updated_history, entry_created_at_ms) {
@@ -536,6 +549,7 @@ impl Registry {
             event_summary: ctx.event_summary,
             ..Default::default()
         };
+        record_run_started_at_ms(&mut run, ctx.started_at_ms);
         history.push(run.clone());
         journal.append(&run)?;
         if let Some(precheck) = entry.precheck.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -560,7 +574,7 @@ impl Registry {
                     pid: None,
                     scope: Scope::Full,
                 };
-                let alive = {
+                let alive = !self.is_agent_exited(id) && {
                     let state = lock(&self.state);
                     !state.exited.contains_key(&id)
                         && state
@@ -568,7 +582,11 @@ impl Registry {
                             .get(&id)
                             .is_some_and(|e| !e.session.is_closed())
                 };
-                if alive && let Some(tap) = self.tap(&peer, id) {
+                if alive
+                    && let Some(tap) = self.tap(&peer, id).filter(|tap| {
+                        !krill_proto::screen::agy::auth_login_screen(&tap.capture().0)
+                    })
+                {
                     let upgrading = lock(&self.upgrading);
                     if *upgrading {
                         run.phase = "failed".into();
@@ -637,7 +655,11 @@ impl Registry {
         let run_cwd = match entry.workspace_mode {
             WorkspaceMode::Reuse => PathBuf::from(&entry.cwd),
             WorkspaceMode::Isolate => {
-                let wt_name = format!("schedule-{}-{target_minute}", entry.id);
+                let wt_name = if ctx.trigger == "scheduled" {
+                    format!("schedule-{}-{target_minute}", entry.id)
+                } else {
+                    format!("schedule-{}-{target_minute}-{run_number}", entry.id)
+                };
                 match create_isolated(
                     &entry.cwd,
                     &wt_name,
@@ -916,6 +938,7 @@ impl Registry {
 pub(super) struct RunExecutionContext<'a> {
     pub(super) dir: &'a Path,
     pub(super) target_minute: u64,
+    pub(super) started_at_ms: u64,
     pub(super) trigger: &'a str,
     pub(super) event_key: Option<String>,
     pub(super) event_summary: Option<String>,

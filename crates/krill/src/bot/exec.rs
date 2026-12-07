@@ -988,6 +988,7 @@ where
             json,
         } => {
             let bot_id = resolve_bot_id(client, &bot)?;
+            let files = resolve_reply_file_paths(files)?;
             let resp = client.call(BotRpcRequest::PostBotReply {
                 bot_id: bot_id.clone(),
                 link_id,
@@ -2784,4 +2785,58 @@ fn list_filtered_items_page(
         total_count,
         unseen_count,
     })
+}
+
+fn resolve_reply_file_paths(files: Vec<String>) -> Result<Vec<String>, CliError> {
+    if !files
+        .iter()
+        .any(|f| !f.trim().is_empty() && Path::new(f.trim()).is_relative())
+    {
+        return Ok(files);
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|err| CliError::fail(format!("failed to resolve current directory: {err}")))?;
+    Ok(resolve_reply_file_paths_in(&cwd, files))
+}
+
+fn resolve_reply_file_paths_in(cwd: &Path, files: Vec<String>) -> Vec<String> {
+    files
+        .into_iter()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_relative() {
+                cwd.join(trimmed).to_string_lossy().into_owned()
+            } else {
+                raw
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod exec_reply_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_reply_file_paths_joins_relative_paths_onto_cwd_and_preserves_absolute() {
+        let base = std::env::temp_dir().join("krill-cli-reply-cwd");
+        let abs = base.join("already-abs.png").to_string_lossy().into_owned();
+        let resolved = resolve_reply_file_paths_in(
+            &base,
+            vec![
+                "out/report.pdf".to_owned(),
+                "./chart.png".to_owned(),
+                abs.clone(),
+            ],
+        );
+        assert_eq!(
+            resolved[0],
+            base.join("out/report.pdf").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            resolved[1],
+            base.join("./chart.png").to_string_lossy().as_ref()
+        );
+        assert_eq!(resolved[2], abs);
+    }
 }

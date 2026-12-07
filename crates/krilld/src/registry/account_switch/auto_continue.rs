@@ -271,6 +271,12 @@ impl Registry {
             return;
         };
         if found.id == plan.session_id {
+            let target_home = if plan.target.host_default {
+                accounts::host_default_dir(&plan.home, plan.provider)
+            } else {
+                PathBuf::from(&plan.target.profile_dir)
+            };
+            let found = found.reconcile_hardlink_home(plan.provider, &target_home);
             self.agents
                 .bind_discovered_session(plan.new, &found.id, Some(&found.path));
             self.agents

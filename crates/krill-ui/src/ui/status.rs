@@ -6,12 +6,17 @@
 //! 계정 배지 모양만 Orca `CodexRestartChip.tsx:140-155`의 칩 의도를 따르되,
 //! 이어가기는 OWE-699(대화 기록 공유, 오웬 결정 대기)까지 숨긴다.
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, ContentMask, Hsla,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Styled as _,
-    Transformation, canvas, div, percentage, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ContentMask, Entity,
+    Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, SharedString,
+    Styled as _, Transformation, canvas, div, percentage, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName;
@@ -99,8 +104,21 @@ pub fn status_glyph(state: AgentState, unread: bool, size: Size, cx: &App) -> gp
 
 /// 캐시된 뷰(사이드바) 안의 스피너 자리. 스피너 틱마다 그 뷰 전체가 다시 렌더되지 않도록
 /// 행은 자리(창 좌표·클립·색)만 적고, 회전은 부모 뷰가 [`spinner_overlay`]로 그 위에 그린다.
-#[derive(Debug, Clone, Default)]
-pub struct SpinnerSlots(Rc<RefCell<Vec<SpinnerSlot>>>);
+#[derive(Debug, Clone)]
+pub struct SpinnerSlots {
+    id: usize,
+    slots: Rc<RefCell<Vec<SpinnerSlot>>>,
+}
+
+impl Default for SpinnerSlots {
+    fn default() -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            slots: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct SpinnerSlot {
@@ -112,12 +130,12 @@ struct SpinnerSlot {
 impl SpinnerSlots {
     /// 뷰를 다시 렌더할 때 부른다. 재사용된 프레임에서는 지난 자리가 그대로 유효하다.
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        self.slots.borrow_mut().clear();
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.borrow().is_empty()
+        self.slots.borrow().is_empty()
     }
 }
 
@@ -159,19 +177,21 @@ pub fn status_glyph_for(
     glyph_frame(status.state, unread, size, slots, cx)
 }
 
-/// `slots`에 적힌 자리마다 도는 스피너를 그린다. 이 요소를 그리는 뷰(루트)만 틱마다 다시 렌더된다.
+/// `slots`에 적힌 자리마다 도는 스피너를 그린다. 각 스피너는 독립 [`CometSpinnerView`] 엔티티로
+/// 격리되어 30fps 애니메이션 틱이 부모 뷰(`Shell` 등)의 `cx.observe`를 깨우지 않는다.
 /// 자리를 적은 캐시 뷰보다 뒤(위)에 두고, 그 뷰의 메뉴·모달은 deferred라 이 위에 그려진다.
 pub fn spinner_overlay(slots: &SpinnerSlots) -> impl gpui::IntoElement {
-    let slots = slots.clone();
+    let overlay_id = slots.id;
+    let slots = slots.slots.clone();
     canvas(
         move |_, window, cx| {
-            let slots = slots.0.borrow();
+            let slots = slots.borrow();
             slots
                 .iter()
                 .enumerate()
                 .map(|(i, slot)| {
                     let mut ring = div()
-                        .id(("spinner-slot", i))
+                        .id(SharedString::from(format!("spinner-slot-{overlay_id}-{i}")))
                         .child(spinning_ring(slot.bounds.size.width.into(), slot.color))
                         .into_any_element();
                     window.with_content_mask(Some(slot.mask), |window| {
@@ -210,6 +230,43 @@ pub fn working_spinner(size_px: f32, color: Hsla) -> gpui::Div {
         .child(spinning_ring(size_px, color))
 }
 
+/// 30fps 애니메이션 타이머(`AnimationElement`)의 `window.current_view()` 대상을 부모 뷰(`Shell`·`Sidebar` 등)에서
+/// 분리하는 전용 경량 뷰. `cx.notify()`가 이 엔티티에만 전달되어 `Shell::chrome_sync` 같은 부모 observer를 깨우지 않는다.
+struct CometSpinnerView {
+    size_px: f32,
+    color: Hsla,
+}
+
+impl CometSpinnerView {
+    fn render_ring(size_px: f32, color: Hsla, window: &gpui::Window, cx: &App) -> AnyElement {
+        if cx.reduce_motion() {
+            icon(RING_FULL_SVG, size_px, color).into_any_element()
+        } else if window.is_window_active() {
+            icon(RING_SVG, size_px, color)
+                .with_animation(
+                    "agent-spinner",
+                    Animation::new(SPIN_DURATION)
+                        .repeat_synced()
+                        .with_max_fps(SPIN_FPS),
+                    |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
+                )
+                .into_any_element()
+        } else {
+            icon(RING_SVG, size_px, color).into_any_element()
+        }
+    }
+}
+
+impl gpui::Render for CometSpinnerView {
+    fn render(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        Self::render_ring(self.size_px, self.color, window, cx)
+    }
+}
+
 /// 창 활성 상태와 감속 설정을 프레임 레이아웃 시점에 확인하는 저부하 스피너 요소.
 ///
 /// - 활성 창 + 일반 모션: 정적 코멧 SVG(`RING_SVG`)를 30fps 공용 시계(`repeat_synced`)로 GPU 회전.
@@ -234,7 +291,7 @@ impl gpui::Element for ActiveCometSpinner {
     type PrepaintState = ();
 
     fn id(&self) -> Option<gpui::ElementId> {
-        None
+        Some("comet-spinner".into())
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -243,25 +300,39 @@ impl gpui::Element for ActiveCometSpinner {
 
     fn request_layout(
         &mut self,
-        _global_id: Option<&gpui::GlobalElementId>,
+        global_id: Option<&gpui::GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
         window: &mut gpui::Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        let mut child = if cx.reduce_motion() {
-            icon(RING_FULL_SVG, self.size_px, self.color).into_any_element()
-        } else if window.is_window_active() {
-            icon(RING_SVG, self.size_px, self.color)
-                .with_animation(
-                    "agent-spinner",
-                    Animation::new(SPIN_DURATION)
-                        .repeat_synced()
-                        .with_max_fps(SPIN_FPS),
-                    |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
-                )
-                .into_any_element()
+        let size_px = self.size_px;
+        let color = self.color;
+        let mut child = if let Some(global_id) = global_id {
+            let view = window.with_element_state::<Entity<CometSpinnerView>, _>(
+                global_id,
+                |state, _window| {
+                    let view = match state {
+                        Some(existing) => {
+                            let changed = {
+                                let cur = existing.read(cx);
+                                (cur.size_px - size_px).abs() > f32::EPSILON || cur.color != color
+                            };
+                            if changed {
+                                existing.update(cx, |v, _| {
+                                    v.size_px = size_px;
+                                    v.color = color;
+                                });
+                            }
+                            existing
+                        }
+                        None => cx.new(|_| CometSpinnerView { size_px, color }),
+                    };
+                    (view.clone(), view)
+                },
+            );
+            view.into_any_element()
         } else {
-            icon(RING_SVG, self.size_px, self.color).into_any_element()
+            CometSpinnerView::render_ring(size_px, color, window, cx)
         };
         let layout_id = child.request_layout(window, cx);
         (layout_id, child)
@@ -316,7 +387,7 @@ fn glyph_frame(
         }
         Glyph::Spinner => match slots {
             Some(slots) => {
-                let slots = slots.0.clone();
+                let slots = slots.slots.clone();
                 canvas(
                     move |bounds, window, _| {
                         slots.borrow_mut().push(SpinnerSlot {
@@ -637,8 +708,6 @@ pub fn continue_chip_visible(
 
 #[cfg(test)]
 mod tests {
-    use gpui::AppContext as _;
-
     use super::*;
 
     #[test]
@@ -920,6 +989,96 @@ mod tests {
             view.read_with(vcx, |v, _| v.renders),
             before,
             "reduce_motion must keep active window spinner at 0fps"
+        );
+    }
+
+    #[gpui::test]
+    fn active_spinner_ticks_without_notifying_parent_view_observers(cx: &mut gpui::TestAppContext) {
+        struct ObservedParent {
+            slots_a: SpinnerSlots,
+            slots_b: SpinnerSlots,
+            renders: usize,
+        }
+        impl gpui::Render for ObservedParent {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                self.renders += 1;
+                self.slots_a.clear();
+                self.slots_b.clear();
+                div()
+                    .size(px(100.))
+                    .child(
+                        div()
+                            .id("direct-working-spinner")
+                            .child(working_spinner(14., palette(cx).warning)),
+                    )
+                    .child(status_glyph_slot(
+                        AgentState::Working,
+                        false,
+                        Size::Sm,
+                        Some(&self.slots_a),
+                        cx,
+                    ))
+                    .child(status_glyph_slot(
+                        AgentState::Working,
+                        false,
+                        Size::Md,
+                        Some(&self.slots_b),
+                        cx,
+                    ))
+                    .child(spinner_overlay(&self.slots_a))
+                    .child(spinner_overlay(&self.slots_b))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let self_notifications = Rc::new(std::cell::Cell::new(0usize));
+        let ext_notifications = Rc::new(std::cell::Cell::new(0usize));
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            let self_count = Rc::clone(&self_notifications);
+            cx.observe_self(move |_, _| {
+                self_count.set(self_count.get() + 1);
+            })
+            .detach();
+            ObservedParent {
+                slots_a: SpinnerSlots::default(),
+                slots_b: SpinnerSlots::default(),
+                renders: 0,
+            }
+        });
+        vcx.update(|_, cx| {
+            let ext_count = Rc::clone(&ext_notifications);
+            cx.observe(&view, move |_, _| {
+                ext_count.set(ext_count.get() + 1);
+            })
+            .detach();
+        });
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+
+        self_notifications.set(0);
+        ext_notifications.set(0);
+        let renders_before = view.read_with(vcx, |v, _| v.renders);
+        for _ in 0..12 {
+            vcx.executor().advance_clock(Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
+        assert!(
+            view.read_with(vcx, |v, _| v.renders) >= renders_before + 10,
+            "active spinners must continue ticking at 30fps"
+        );
+        assert_eq!(
+            self_notifications.get(),
+            0,
+            "advancing spinner frames must not fire cx.observe_self on parent view"
+        );
+        assert_eq!(
+            ext_notifications.get(),
+            0,
+            "advancing spinner frames must not fire cx.observe on parent view"
         );
     }
 

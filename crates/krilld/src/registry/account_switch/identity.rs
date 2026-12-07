@@ -91,6 +91,28 @@ pub(in crate::registry) struct Identity {
     pub home: PathBuf,
 }
 
+impl Identity {
+    #[must_use]
+    pub(in crate::registry) fn reconcile_hardlink_home(
+        mut self,
+        provider: ProviderKind,
+        preferred_home: &Path,
+    ) -> Self {
+        if matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
+            && !preferred_home.as_os_str().is_empty()
+            && self.home != preferred_home
+            && let Ok(rel) = self.path.strip_prefix(&self.home)
+        {
+            let candidate = preferred_home.join(rel);
+            if same_file::is_same_file(&self.path, &candidate).unwrap_or(false) {
+                self.path = candidate;
+                self.home = preferred_home.to_path_buf();
+            }
+        }
+        self
+    }
+}
+
 /// Codex 0.165 queues `SessionStart` until the next turn. Its per-thread writer lock
 /// proves an idle resume without injecting a prompt or trusting launch argv alone.
 #[cfg(windows)]
@@ -489,3 +511,53 @@ fn profile_home(provider: ProviderKind, path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hardlink_reconcile_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn codex_hardlink_vnode_alias_reconciles_to_preferred_home_only_for_same_inode() {
+        let root = std::env::temp_dir().join(format!("krill-hardlink-home-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let from = root.join("from");
+        let to = root.join("to");
+        let distinct = root.join("distinct");
+        let rel = Path::new("sessions/2026/12/08/rollout-known.jsonl");
+        let from_file = from.join(rel);
+        let to_file = to.join(rel);
+        let distinct_file = distinct.join(rel);
+        fs::create_dir_all(from_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(to_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(distinct_file.parent().unwrap()).unwrap();
+        fs::write(
+            &from_file,
+            r#"{"type":"session_meta","payload":{"id":"known"}}"#,
+        )
+        .unwrap();
+        fs::hard_link(&from_file, &to_file).unwrap();
+        fs::write(
+            &distinct_file,
+            r#"{"type":"session_meta","payload":{"id":"known"}}"#,
+        )
+        .unwrap();
+
+        let resolved = from_paths(ProviderKind::Codex, [from_file.clone()])
+            .unwrap()
+            .unwrap()
+            .reconcile_hardlink_home(ProviderKind::Codex, &to);
+        assert_eq!(resolved.id, "known");
+        assert_eq!(resolved.path, to_file);
+        assert_eq!(resolved.home, to);
+
+        let unchanged = from_paths(ProviderKind::Codex, [from_file.clone()])
+            .unwrap()
+            .unwrap()
+            .reconcile_hardlink_home(ProviderKind::Codex, &distinct);
+        assert_eq!(unchanged.path, from_file);
+        assert_eq!(unchanged.home, from);
+
+        fs::remove_dir_all(&root).ok();
+    }
+}

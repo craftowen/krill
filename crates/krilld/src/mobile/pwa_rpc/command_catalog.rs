@@ -22,6 +22,7 @@ struct Scan {
     visited: HashSet<PathBuf>,
     remaining: usize,
     truncated: bool,
+    frontmatter_names: bool,
 }
 
 fn insert_builtins(scan: &mut Scan, provider: &str) {
@@ -125,6 +126,7 @@ pub(super) fn load(
         visited: HashSet::new(),
         remaining: MAX_VISITS,
         truncated: false,
+        frontmatter_names: provider != "claude",
     };
     insert_builtins(&mut scan, provider);
     // CLI가 부모 프로젝트의 지시도 읽으므로 가까운 작업 폴더부터 위로 찾는다.
@@ -295,9 +297,11 @@ impl Scan {
             return;
         }
         for child in paths {
-            if child
-                .file_name()
-                .is_some_and(|name| name == ".git" || name == "node_modules")
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if matches!(name, ".git" | "node_modules")
+                || (name.starts_with('.') && name != ".system")
             {
                 continue;
             }
@@ -329,22 +333,27 @@ impl Scan {
         let content = String::from_utf8_lossy(&bytes);
         // agy hides `disable-slash-command: true` skills (swarm worker internals) from `/`.
         if kind == "Skill"
-            && (field(&content, "user-invocable").as_deref() == Some("false")
-                || field(&content, "disable-slash-command").as_deref() == Some("true"))
+            && (field(&content, "user-invocable").is_some_and(|v| v.eq_ignore_ascii_case("false"))
+                || field(&content, "disable-slash-command")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true")))
         {
             return;
         }
-        let name = if kind == "Skill" {
-            field(&content, "name").unwrap_or_else(|| fallback.to_owned())
+        let frontmatter_name = if kind == "Skill" && self.frontmatter_names {
+            field(&content, "name")
         } else {
-            fallback.to_owned()
+            None
         };
-        if name.is_empty()
-            || name.len() > 100
-            || !name
-                .chars()
-                .all(|c| c.is_alphanumeric() || "-_.:".contains(c))
+        if frontmatter_name
+            .as_deref()
+            .is_some_and(|n| n.chars().any(char::is_control))
         {
+            return;
+        }
+        let name = frontmatter_name
+            .filter(|n| is_valid_slug(n))
+            .unwrap_or_else(|| fallback.to_owned());
+        if !is_valid_slug(&name) {
             return;
         }
         let text = format!("{prefix}{name}");
@@ -399,5 +408,117 @@ fn field(content: &str, key: &str) -> Option<String> {
     None
 }
 
+fn is_valid_slug(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_.:".contains(c))
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sync_364_tests {
+    use super::*;
+
+    #[test]
+    fn claude_uses_folder_slugs_and_agents_skills_while_non_slug_frontmatter_falls_back_and_trash_is_skipped()
+     {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "krill-mobile-catalog-364-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::remove_dir_all(&root).ok();
+        let home = root.join("home");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let write_skill = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+
+        // Folder name vs frontmatter `name` + human-readable non-slug frontmatter `name` fallback.
+        write_skill(
+            "repo/.claude/skills/claude-folder-skill/SKILL.md",
+            "---\nname: renamed-for-agy\ndescription: Claude skill\n---",
+        );
+        write_skill(
+            "repo/.agents/skills/shared-agent-skill/SKILL.md",
+            "---\nname: renamed-for-agy\ndescription: Shared skill\n---",
+        );
+        write_skill(
+            "home/.agents/skills/gws-calendar/SKILL.md",
+            "---\nname: Google Calendar\ndescription: Calendar helper\n---",
+        );
+        write_skill(
+            "home/.claude/skills/gws-calendar/SKILL.md",
+            "---\nname: Google Calendar\ndescription: Calendar helper\n---",
+        );
+        // `.trash` and other dot-directories excluded, while `.system` remains included.
+        write_skill(
+            "home/.codex/skills/.trash/deleted-skill/SKILL.md",
+            "---\nname: deleted-skill\ndescription: Should be skipped\n---",
+        );
+        write_skill(
+            "home/.codex/skills/.system/openai-docs/SKILL.md",
+            "---\nname: openai-docs\ndescription: System skill\n---",
+        );
+
+        // Claude uses folder names (`claude-folder-skill`, `gws-calendar`) under `.claude/skills` and does not read `.agents/skills`.
+        let claude = load(&home, &repo, "claude", None);
+        let claude_items = claude["items"].as_array().unwrap();
+        assert!(
+            claude_items
+                .iter()
+                .any(|i| i["text"] == "/claude-folder-skill"),
+            "claude must discover .claude/skills by folder slug: {claude_items:?}"
+        );
+        assert!(
+            !claude_items
+                .iter()
+                .any(|i| i["text"] == "/shared-agent-skill"),
+            "claude must not include .agents/skills: {claude_items:?}"
+        );
+        assert!(
+            !claude_items.iter().any(|i| i["text"] == "/renamed-for-agy"),
+            "claude must ignore frontmatter name override"
+        );
+        assert!(
+            claude_items.iter().any(|i| i["text"] == "/gws-calendar"),
+            "claude must discover home/.claude/skills/gws-calendar: {claude_items:?}"
+        );
+
+        // Agy prefers frontmatter `name` (`renamed-for-agy`) and falls back to folder slug (`gws-calendar`)
+        // when frontmatter `name` contains spaces (`Google Calendar`).
+        let agy = load(&home, &repo, "agy", None);
+        let agy_items = agy["items"].as_array().unwrap();
+        assert!(
+            agy_items.iter().any(|i| i["text"] == "/renamed-for-agy"),
+            "agy must use valid frontmatter name: {agy_items:?}"
+        );
+        assert!(
+            agy_items.iter().any(|i| i["text"] == "/gws-calendar"),
+            "agy must fall back to folder slug when frontmatter name has spaces: {agy_items:?}"
+        );
+
+        // Codex discovers `.system/openai-docs` and skips `.trash/deleted-skill`.
+        let codex = load(&home, &repo, "codex", None);
+        let codex_items = codex["items"].as_array().unwrap();
+        assert!(
+            codex_items.iter().any(|i| i["text"] == "$openai-docs"),
+            "codex must keep .system skills: {codex_items:?}"
+        );
+        assert!(
+            !codex_items.iter().any(|i| i["text"] == "$deleted-skill"),
+            ".trash skills must be excluded: {codex_items:?}"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+}

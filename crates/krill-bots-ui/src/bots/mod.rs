@@ -596,12 +596,31 @@ impl View {
             self.connectors.page = None;
             self.connectors.adding = None;
             self.connectors.add_rail = 0;
+            self.connectors.synced_bot_id = None;
+            self.connectors.needs_sync_from_bot = true;
             clear_input_on_window(&mut self.connectors.add_search, self.window_handle, cx);
             self.clear_connector_inputs_on_bot_switch(cx);
             self.clear_tool_inputs_on_bot_switch(cx);
             self.soul_memory.set_loaded(String::new(), String::new());
             self.soul_memory.suggestions.clear();
             self.soul_memory.selected_topic = None;
+            self.settings.synced_bot_id = None;
+            self.settings.loaded_bot = None;
+            self.settings.needs_sync_from_bot = true;
+            self.settings.force_sync = false;
+            self.settings.schedules.clear();
+            for slot in [
+                &mut self.settings.name_input,
+                &mut self.settings.desc_input,
+                &mut self.settings.emoji_input,
+                &mut self.settings.model_input,
+                &mut self.settings.workspace_input,
+                &mut self.settings.sched_name_input,
+                &mut self.settings.sched_cron_input,
+                &mut self.settings.sched_prompt_input,
+            ] {
+                clear_input_on_window(slot, self.window_handle, cx);
+            }
             self.settings.avatar_cache.clear();
             self.settings.extras.clear();
             self.settings.reset_pages();
@@ -3639,4 +3658,156 @@ pub(super) fn opt_textarea_composing(
                 && state.marked_text_range(window, cx).is_some()
         })
     })
+}
+
+#[cfg(test)]
+mod host_switch_tests {
+    use std::sync::Arc;
+
+    use gpui::TestAppContext;
+    use krill_proto::bots::{ActsFor, BotConfig, BotId, BotRpcResponse};
+
+    use super::*;
+
+    #[gpui::test]
+    fn host_switch_resets_synced_bot_state_and_clears_connector_allowlists(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+
+        let mut host_a_bot =
+            BotConfig::new(BotId::new("bot-1").unwrap(), "Host A Bot", "claude", 1_000).unwrap();
+        host_a_bot.description = "Host A description".to_owned();
+        host_a_bot.workspace = Some("/host-a/work".to_owned());
+        host_a_bot.connectors.telegram.allowed_chat_ids = vec![111, 222];
+        host_a_bot.connectors.telegram.allowed_user_ids = vec![333];
+        host_a_bot.connectors.telegram.acts_for = ActsFor::Member("alice-a".to_owned());
+        host_a_bot.connectors.slack.allowed_channel_ids = vec!["C_HOST_A".to_owned()];
+        host_a_bot.connectors.discord.allowed_guild_ids = vec!["G_HOST_A".to_owned()];
+        host_a_bot.connectors.github.repos = vec!["org-a/repo-a".to_owned()];
+        host_a_bot.connectors.linear.team_keys = vec!["TEAMA".to_owned()];
+
+        let mut host_b_bot =
+            BotConfig::new(BotId::new("bot-1").unwrap(), "Host B Bot", "codex", 2_000).unwrap();
+        host_b_bot.description = "Host B description".to_owned();
+        host_b_bot.workspace = Some("/host-b/work".to_owned());
+        host_b_bot.connectors.telegram.allowed_chat_ids = vec![999];
+        host_b_bot.connectors.slack.allowed_channel_ids = vec!["C_HOST_B".to_owned()];
+        host_b_bot.connectors.github.repos = vec!["org-b/repo-b".to_owned()];
+
+        let noop_rpc: BotRpcCall = Arc::new(|_| Ok(BotRpcResponse::Bots(Vec::new())));
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| View::with_rpc_on_host(HostId::Local, noop_rpc, None, cx));
+        vcx.run_until_parked();
+
+        // Sync Host A's `bot-1` into settings and connector inputs (including an unsaved dirty edit).
+        let host_a_bot_c = host_a_bot.clone();
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.window_handle = Some(window.window_handle());
+                v.ensure_settings_inputs(&host_a_bot_c, window, cx);
+                v.ensure_connector_inputs(&host_a_bot_c, window, cx);
+                if let Some(tg_chats) = &v.connectors.tg_chats {
+                    assert_eq!(tg_chats.read(cx).value().as_str(), "111, 222");
+                    tg_chats.update(cx, |s, cx| {
+                        s.set_value("111, 222, 777".to_owned(), window, cx);
+                    });
+                }
+                if let Some(name_in) = &v.settings.name_input {
+                    assert_eq!(name_in.read(cx).value().as_str(), "Host A Bot");
+                    name_in.update(cx, |s, cx| {
+                        s.set_value("Host A Unsaved Edit".to_owned(), window, cx);
+                    });
+                }
+            });
+        });
+
+        // Switch to Host B: synced_bot_id, loaded_bot, and non-secret allowlist inputs must clear.
+        let remote_b = HostId::Remote("host-b".to_owned());
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.rpc_is_mock = false;
+                v.set_host_target(remote_b.clone(), None, Vec::new(), cx);
+                assert!(v.settings.synced_bot_id.is_none());
+                assert!(v.settings.loaded_bot.is_none());
+                assert!(v.settings.needs_sync_from_bot);
+                assert!(!v.settings.force_sync);
+                assert!(v.connectors.synced_bot_id.is_none());
+                assert!(v.connectors.needs_sync_from_bot);
+                for slot in [
+                    &v.connectors.tg_chats,
+                    &v.connectors.tg_users,
+                    &v.connectors.tg_member,
+                    &v.connectors.slack_channels,
+                    &v.connectors.discord_guilds,
+                    &v.connectors.github_repos,
+                    &v.connectors.linear_teams,
+                ] {
+                    assert!(
+                        slot.as_ref()
+                            .is_none_or(|i| i.read(cx).value().as_str().is_empty()),
+                        "non-secret connector input must be cleared on host switch"
+                    );
+                }
+            });
+        });
+
+        // Now Host B's `bot-1` (same BotId!) loads: Host B's values must populate cleanly
+        // without Host A's `bot-1` blocking sync or leaking allowlists.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.ensure_settings_inputs(&host_b_bot, window, cx);
+                v.ensure_connector_inputs(&host_b_bot, window, cx);
+                assert_eq!(
+                    v.settings
+                        .name_input
+                        .as_ref()
+                        .map(|i| i.read(cx).value().to_string()),
+                    Some("Host B Bot".to_owned())
+                );
+                assert_eq!(
+                    v.settings
+                        .workspace_input
+                        .as_ref()
+                        .map(|i| i.read(cx).value().to_string()),
+                    Some("/host-b/work".to_owned())
+                );
+                assert_eq!(
+                    v.connectors
+                        .tg_chats
+                        .as_ref()
+                        .map(|i| i.read(cx).value().to_string()),
+                    Some("999".to_owned())
+                );
+                assert_eq!(
+                    v.connectors
+                        .slack_channels
+                        .as_ref()
+                        .map(|i| i.read(cx).value().to_string()),
+                    Some("C_HOST_B".to_owned())
+                );
+                assert_eq!(
+                    v.connectors
+                        .discord_guilds
+                        .as_ref()
+                        .map(|i| i.read(cx).value().to_string()),
+                    Some(String::new())
+                );
+                assert_eq!(
+                    v.connectors
+                        .github_repos
+                        .as_ref()
+                        .map(|i| i.read(cx).value().to_string()),
+                    Some("org-b/repo-b".to_owned())
+                );
+                assert_eq!(
+                    v.connectors
+                        .linear_teams
+                        .as_ref()
+                        .map(|i| i.read(cx).value().to_string()),
+                    Some(String::new())
+                );
+            });
+        });
+    }
 }

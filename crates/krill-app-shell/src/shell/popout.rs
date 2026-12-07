@@ -220,7 +220,7 @@ fn options(title: &str, dimensions: gpui::Size<gpui::Pixels>, cx: &App) -> Windo
         titlebar: Some(ui::titlebar(title.to_owned())),
         app_owns_titlebar_drag: ui::APP_OWNS_TITLEBAR_DRAG,
         window_background: krill_app_core::settings::window_background_appearance(
-            krill_app_core::settings::window_blur(cx),
+            krill_app_core::settings::effective_window_blur(cx),
         ),
         ..Default::default()
     }

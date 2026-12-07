@@ -5762,7 +5762,13 @@ fn exit_with_does_not_deadlock_before_holder_reader_and_start_boot_recovery_resu
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let reloaded = OrchestrationStore::load(&dir).unwrap();
-        if reloaded.dispatches.first().and_then(|d| d.session_id) == Some(resumed_sid.0) {
+        let ledger_ready = crate::rejoin::recovery::RestartRecoveryLedger::load(&dir)
+            .find_by_dispatch("disp-reboot-1")
+            .and_then(|o| o.resumed_session_id)
+            == Some(resumed_sid);
+        if reloaded.dispatches.first().and_then(|d| d.session_id) == Some(resumed_sid.0)
+            && ledger_ready
+        {
             break;
         }
         assert!(

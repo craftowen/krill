@@ -265,15 +265,15 @@ const PERMISSION_SETTLE_MS = 500;
 const TUI_TICK_MS = 200;
 const MAX_TRACKED_ITEMS = 64;
 const MAX_RESOLVED_IDS = 256;
+const MAX_QUEUE = 32;
 const NOOP = () => {{}};
 
 let inFlight = false;
-let queued = null;
+const queue = [];
 
 function flushQueue() {{
-  if (inFlight || !queued) return;
-  const payload = queued;
-  queued = null;
+  if (inFlight || queue.length === 0) return;
+  const payload = queue.shift();
   inFlight = true;
   let settled = false;
   let timer = null;
@@ -335,16 +335,26 @@ function enqueue(payload) {{
   if (typeof payload.error === "string" && payload.error) {{
     clean.error = payload.error;
   }}
-  if (
-    queued &&
-    queued.hook_event_name === clean.hook_event_name &&
-    queued.session_id === clean.session_id &&
-    queued.prompt &&
-    !clean.prompt
-  ) {{
-    clean.prompt = queued.prompt;
+  if (queue.length > 0) {{
+    const tail = queue[queue.length - 1];
+    if (
+      tail.hook_event_name === clean.hook_event_name &&
+      tail.session_id === clean.session_id
+    ) {{
+      if (tail.prompt && !clean.prompt) clean.prompt = tail.prompt;
+      if (tail.terminationReason && !clean.terminationReason) {{
+        clean.terminationReason = tail.terminationReason;
+      }}
+      if (tail.error && !clean.error) clean.error = tail.error;
+      queue[queue.length - 1] = clean;
+      flushQueue();
+      return;
+    }}
   }}
-  queued = clean;
+  if (queue.length >= MAX_QUEUE) {{
+    queue.shift();
+  }}
+  queue.push(clean);
   flushQueue();
 }}
 
@@ -1825,6 +1835,28 @@ mod tests {
                 url
             ])
         );
+    }
+
+    #[test]
+    fn opencode_v3_hook_uses_bounded_fifo_queue_and_tail_coalescing() {
+        for plugin in [
+            opencode_plugin(Path::new("/usr/local/bin/krill")).unwrap(),
+            opencode_tui_plugin(Path::new("/usr/local/bin/krill")).unwrap(),
+        ] {
+            assert!(!plugin.contains("let queued = null;"));
+            assert!(plugin.contains("const MAX_QUEUE = 32;"));
+            assert!(plugin.contains("const queue = [];"));
+            assert!(plugin.contains("if (inFlight || queue.length === 0) return;"));
+            assert!(plugin.contains("const payload = queue.shift();"));
+            assert!(plugin.contains("const tail = queue[queue.length - 1];"));
+            assert!(
+                plugin.contains("if (tail.prompt && !clean.prompt) clean.prompt = tail.prompt;")
+            );
+            assert!(plugin.contains("clean.terminationReason = tail.terminationReason;"));
+            assert!(plugin.contains("if (tail.error && !clean.error) clean.error = tail.error;"));
+            assert!(plugin.contains("if (queue.length >= MAX_QUEUE) {\n    queue.shift();\n  }"));
+            assert!(plugin.contains("queue.push(clean);"));
+        }
     }
 
     #[test]
