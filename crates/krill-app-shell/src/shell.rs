@@ -9681,8 +9681,23 @@ fn fitted_column_widths(width: Pixels, sidebar: f32, panel: f32) -> (f32, f32) {
     (sidebar * scale, panel * scale)
 }
 
+/// 사이드바·우측 패널 분할선의 기본 배경색.
+///
+/// 반투명(Smoked Glass) 모드에서는 창 루트 `shell_bg`가 `transparent()`이므로, `DIVIDER_GRAB`(5px)
+/// 히트 영역에도 크롬 배경을 채우지 않으면 가운데 1px 선 양옆으로 창 뒤 화면이 그대로 비친다.
+fn column_divider_bg(palette: &krill_app_core::ui::Palette, translucent: bool) -> gpui::Hsla {
+    let is_dark = krill_app_core::ui::is_dark_palette(palette);
+    krill_app_core::ui::smoked_glass_chrome(palette.sidebar, translucent, is_dark)
+}
+
 /// 분할선. 더블클릭하면 분할은 50:50, 사이드바·우측 패널은 기본 너비로 되돌린다.
-fn divider(id: ElementId, drag: Drag, axis: Axis, cx: &mut Context<Shell>) -> impl IntoElement {
+fn divider(
+    id: ElementId,
+    drag: Drag,
+    axis: Axis,
+    bg: gpui::Hsla,
+    cx: &mut Context<Shell>,
+) -> gpui::Stateful<gpui::Div> {
     let p = krill_app_core::ui::palette(cx);
     let line = div().bg(p.split_divider);
     div()
@@ -9690,6 +9705,7 @@ fn divider(id: ElementId, drag: Drag, axis: Axis, cx: &mut Context<Shell>) -> im
         .flex_none()
         .flex()
         .justify_center()
+        .bg(bg)
         .hover(|d| d.bg(p.split_divider_strong))
         .map(|d| match axis {
             Axis::Horizontal => d
@@ -10052,6 +10068,7 @@ impl Render for Shell {
             krill_app_core::ui::smoked_glass_chrome(p.worktree_sidebar, translucent, is_dark);
         let panel_column_bg =
             krill_app_core::ui::smoked_glass_chrome(sidebar_bg, translucent, is_dark);
+        let divider_bg = column_divider_bg(p, translucent);
         let show_sidebar_tools = self.sidebar_scope != SidebarScope::Projects;
         let show_sidebar_projects = self.sidebar_scope != SidebarScope::Tools;
         let shell_bg = if translucent {
@@ -10827,6 +10844,7 @@ impl Render for Shell {
                             "divider-sidebar".into(),
                             Drag::Sidebar,
                             Axis::Horizontal,
+                            divider_bg,
                             cx,
                         ))
                     })
@@ -10865,6 +10883,7 @@ impl Render for Shell {
                             "divider-panel".into(),
                             Drag::Panel,
                             Axis::Horizontal,
+                            divider_bg,
                             cx,
                         ))
                         .child(

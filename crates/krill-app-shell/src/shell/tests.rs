@@ -17332,3 +17332,48 @@ fn new_group_thread_deduplicates_in_flight_and_fences_tab_switch_on_navigation(
         "stale NewGroupThread completion must not hijack tab after user navigated away"
     );
 }
+
+#[test]
+fn column_divider_bg_uses_smoked_glass_chrome_when_translucent() {
+    use krill_app_core::ui::{DARK, LIGHT, MIDNIGHT, is_dark_palette, smoked_glass_chrome};
+
+    for palette in [&MIDNIGHT, &DARK, &LIGHT] {
+        let is_dark = is_dark_palette(palette);
+        let translucent_bg = column_divider_bg(palette, true);
+        assert_eq!(
+            translucent_bg,
+            smoked_glass_chrome(palette.sidebar, true, is_dark)
+        );
+        assert!(
+            translucent_bg.a > 0.0,
+            "translucent column divider must paint smoked glass chrome, not a transparent hole"
+        );
+
+        let opaque_bg = column_divider_bg(palette, false);
+        assert_eq!(opaque_bg, palette.sidebar);
+    }
+}
+
+#[gpui::test]
+fn column_divider_element_paints_background_in_translucent_mode(cx: &mut TestAppContext) {
+    let (view, visual) = open(cx, state_path("divider-glass-background"));
+    let expected = visual.update(|_, cx| {
+        let palette = krill_app_core::ui::palette(cx);
+        let bg = column_divider_bg(palette, true);
+        view.update(cx, |_, cx| {
+            for (id, drag) in [
+                ("divider-sidebar", Drag::Sidebar),
+                ("divider-panel", Drag::Panel),
+            ] {
+                let mut el = divider(id.into(), drag, Axis::Horizontal, bg, cx);
+                assert_eq!(
+                    el.style().background,
+                    Some(gpui::Fill::Color(bg.into())),
+                    "{id} must paint its smoked glass background across the full grab area"
+                );
+            }
+        });
+        bg
+    });
+    assert!(expected.a > 0.0);
+}
