@@ -34,6 +34,9 @@ pub(super) struct SettingsState {
     /// Last synced bot snapshot for dirty detection so background reloads never clobber edits.
     pub(super) loaded_bot: Option<BotConfig>,
     pub(super) needs_sync_from_bot: bool,
+    /// `sync_from_bot` asked for this sync, so it overwrites the fields even if they differ.
+    /// A bare `needs_sync_from_bot` (tab switch, reload) leaves unsaved edits alone.
+    pub(super) force_sync: bool,
     pub(super) name_input: Option<Entity<InputState>>,
     pub(super) desc_input: Option<Entity<InputState>>,
     pub(super) emoji_input: Option<Entity<InputState>>,
@@ -186,6 +189,7 @@ impl SettingsState {
         self.notifications = bot.notifications;
         self.schedules.clone_from(&bot.schedules);
         self.needs_sync_from_bot = true;
+        self.force_sync = true;
     }
 
     pub(super) fn input_is_composing(&self, window: &mut Window, app: &mut App) -> bool {
@@ -234,7 +238,7 @@ impl SettingsState {
 }
 
 impl View {
-    fn ensure_settings_inputs(
+    pub(super) fn ensure_settings_inputs(
         &mut self,
         bot: &BotConfig,
         window: &mut Window,
@@ -243,6 +247,7 @@ impl View {
         if !cx.has_global::<gpui_component::Theme>() {
             return;
         }
+        let fresh = self.settings.name_input.is_none();
         if self.settings.name_input.is_none() {
             self.settings.name_input = Some(cx.new(|cx| {
                 InputState::new(window, cx).placeholder(text::FIELD_NAME_PLACEHOLDER.get())
@@ -287,7 +292,15 @@ impl View {
             self.settings.sync_from_bot(bot);
         }
         if self.settings.needs_sync_from_bot {
+            // Retry on a later frame instead of wiping an active IME preedit.
+            if self.settings.input_is_composing(window, cx) {
+                return;
+            }
             self.settings.needs_sync_from_bot = false;
+            let force = std::mem::take(&mut self.settings.force_sync) || fresh;
+            if !force && self.settings.has_dirty_edits(cx) {
+                return;
+            }
             if let Some(i) = &self.settings.name_input {
                 let v = bot.name.clone();
                 i.update(cx, |s, cx| s.set_value(v, window, cx));

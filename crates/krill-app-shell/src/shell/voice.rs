@@ -918,13 +918,33 @@ impl Shell {
         }
     }
 
-    fn insert_voice_text(
+    /// 받아쓰기 대상 입력칸이 지금 포커스 칸에 보이는지.
+    fn is_voice_target_active(&self, target: &VoiceComposerTarget) -> bool {
+        let Some(pane) = self.layout.focused() else {
+            return false;
+        };
+        match target {
+            VoiceComposerTarget::Chat(key) => self.chat_key(pane).as_ref() == Some(key),
+            VoiceComposerTarget::Group(key) => {
+                self.layout.host(pane) == &key.host
+                    && self.layout.group_pane(pane).is_some_and(|gp| {
+                        gp.group_id == key.group_id && gp.thread_id == key.thread_id
+                    })
+            }
+        }
+    }
+
+    pub(super) fn insert_voice_text(
         &mut self,
         target: &VoiceComposerTarget,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // 모달·대시보드가 열려 있거나 대상이 다른 칸이면 글만 넣고 포커스는 옮기지 않는다.
+        let should_focus = !self.has_blocking_overlay()
+            && self.dashboard.is_none()
+            && self.is_voice_target_active(target);
         let input: Option<Entity<TextareaState>> = match target {
             VoiceComposerTarget::Chat(key) => {
                 self.chat.inputs.get(key).map(|(input, _)| input.clone())
@@ -949,7 +969,9 @@ impl Shell {
                 format!("{cur} {text}")
             };
             state.set_value(next.clone(), window, cx);
-            state.focus(window, cx);
+            if should_focus {
+                state.focus(window, cx);
+            }
             next
         });
         if let VoiceComposerTarget::Group(key) = target
