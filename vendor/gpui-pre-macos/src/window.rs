@@ -4015,38 +4015,10 @@ unsafe fn remove_layer_background(layer: id) {
 
         let class_name: id = msg_send![layer, className];
         if class_name.isEqualToString("CAChameleonLayer") {
-            // Remove the desktop tinting effect.
+            // Remove the desktop tinting overlay so dark themes stay crisp while
+            // preserving NSVisualEffectView's native `colorSaturate` vibrancy filter.
             let _: () = msg_send![layer, setHidden: YES];
             return;
-        }
-
-        let filters: id = msg_send![layer, filters];
-        if !filters.is_null() {
-            // Remove the increased saturation.
-            // The effect of a `CAFilter` or `CIFilter` is determined by its name, and the
-            // `description` reflects its name and some parameters. Currently `NSVisualEffectView`
-            // uses a `CAFilter` named "colorSaturate". If one day they switch to `CIFilter`, the
-            // `description` will still contain "Saturat" ("... inputSaturation = ...").
-            let test_string: id = ns_string("Saturat");
-            let count = NSArray::count(filters);
-            for i in 0..count {
-                let description: id = msg_send![filters.objectAtIndex(i), description];
-                let hit: BOOL = msg_send![description, containsString: test_string];
-                if hit == NO {
-                    continue;
-                }
-
-                let all_indices = NSRange {
-                    location: 0,
-                    length: count,
-                };
-                let indices: id = msg_send![class!(NSMutableIndexSet), indexSet];
-                let _: () = msg_send![indices, addIndexesInRange: all_indices];
-                let _: () = msg_send![indices, removeIndex:i];
-                let filtered: id = msg_send![filters, objectsAtIndexes: indices];
-                let _: () = msg_send![layer, setFilters: filtered];
-                break;
-            }
         }
 
         let sublayers: id = msg_send![layer, sublayers];

@@ -3122,7 +3122,7 @@ impl Render for Palette {
             .text_size(crate::ui::TEXT_MD)
             .text_color(fg)
             .border_1()
-            .border_color(border)
+            .border_color(crate::ui::smoked_glass_border(translucent, is_dark, border))
             .rounded(crate::ui::RADIUS_XL)
             .shadow_lg()
             .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(
