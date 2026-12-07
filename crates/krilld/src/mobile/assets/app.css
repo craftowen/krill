@@ -856,7 +856,10 @@ dialog.chat-model-sheet::backdrop{background:rgb(0 0 0 / 55%)}
 .workspace-agent-pill>.status-dot{width:8px;height:8px;--spin-w:1.6px}
 .workspace-agent-pill>svg{width:12px;height:12px}
 /* Orca MobileHomeTabBar 1:1 parity: 5 equal tabs, 52px bar + safe area, icon-only press scale, amber badges. */
-.tab-bar{order:100;flex:none;display:flex;flex-direction:row;border-top:1px solid var(--border-subtle);background:var(--bg-base);padding:6px max(4px,env(safe-area-inset-right)) max(0px, calc(max(env(safe-area-inset-bottom),16px) - var(--keyboard-inset,0px))) max(4px,env(safe-area-inset-left))}
+.tab-bar{order:100;flex:none;display:flex;flex-direction:row;border-top:1px solid var(--border-subtle);background:var(--bg-base);padding:6px max(4px,env(safe-area-inset-right)) max(env(safe-area-inset-bottom),16px) max(4px,env(safe-area-inset-left))}
+html.ios-home-indicator .tab-bar{padding-bottom:max(env(safe-area-inset-bottom),34px)}
+html.ios-tablet-home-indicator .tab-bar{padding-bottom:max(env(safe-area-inset-bottom),21px)}
+@media(orientation:landscape){html.ios-home-indicator .tab-bar{padding-bottom:max(env(safe-area-inset-bottom),21px)}}
 html.keyboard-open .tab-bar,html.keyboard-open .workspace-bottom-bar:not(:focus-within){display:none}
 @media(min-resolution:2dppx){.tab-bar{border-top-width:.5px}}
 .tab-bar-item{position:relative;flex:1 1 0;min-width:0;min-height:46px;padding:2px 0 0;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:3px;color:var(--text-muted);background:transparent}
@@ -1545,3 +1548,9 @@ html,body{overscroll-behavior:none;touch-action:pan-y}
 /* 탭 알약이 도크로 내려오면 토스트를 도크 위로 올린다(알약·작성창을 가리지 않게). */
 body:has(.session-tabs[data-dock=true]) #notice{bottom:calc(166px + env(safe-area-inset-bottom) + var(--keyboard-inset,0px))}
 body:has(.terminal-mount[data-input-mode=buffered] .session-tabs[data-dock=true]) #notice{bottom:calc(216px + env(safe-area-inset-bottom) + var(--keyboard-inset,0px))}
+/* iOS standalone PWA with Home Indicator: preserve bottom clearance even when WebKit reports 0/21px safe-area-inset-bottom. */
+html.ios-home-indicator body:has(.tab-bar) #notice{bottom:calc(76px + max(env(safe-area-inset-bottom),34px) + var(--keyboard-inset,0px))}
+html.ios-home-indicator:not(.keyboard-open) #mobile-app .session .command-dock{padding-bottom:max(env(safe-area-inset-bottom),28px)}
+html.ios-home-indicator:not(.keyboard-open) #mobile-app .chat-composer{padding-bottom:max(calc(10px + env(safe-area-inset-bottom)),34px)}
+html.ios-home-indicator:not(.keyboard-open) .workspaces:not(:has(>.tab-bar))>.workspace-bottom-bar{padding-bottom:max(calc(10px + env(safe-area-inset-bottom)),34px)}
+@media(orientation:landscape){html.ios-home-indicator body:has(.tab-bar) #notice{bottom:calc(76px + max(env(safe-area-inset-bottom),21px) + var(--keyboard-inset,0px))}html.ios-home-indicator:not(.keyboard-open) #mobile-app .session .command-dock{padding-bottom:max(env(safe-area-inset-bottom),18px)}html.ios-home-indicator:not(.keyboard-open) #mobile-app .chat-composer{padding-bottom:max(calc(4px + env(safe-area-inset-bottom)),21px)}html.ios-home-indicator:not(.keyboard-open) .workspaces:not(:has(>.tab-bar))>.workspace-bottom-bar{padding-bottom:max(calc(6px + env(safe-area-inset-bottom)),21px)}}
