@@ -727,6 +727,8 @@ fn builtin_slash_commands(family: &str) -> Vec<(&'static str, &'static str)> {
 
 struct MarkdownMeta {
     description: String,
+    /// Frontmatter `name`, which non-Claude CLIs (agy, Codex, ...) use as the slash name.
+    name: Option<String>,
     user_invocable: bool,
 }
 
@@ -734,6 +736,7 @@ fn read_markdown_meta(path: &Path) -> MarkdownMeta {
     use std::io::Read as _;
     let default_meta = || MarkdownMeta {
         description: String::new(),
+        name: None,
         user_invocable: true,
     };
     let Ok(meta) = fs::metadata(path) else {
@@ -758,6 +761,7 @@ fn read_markdown_meta(path: &Path) -> MarkdownMeta {
     let mut lines = text.lines().peekable();
     let mut had_frontmatter = false;
     let mut description = String::new();
+    let mut name = None;
     let mut user_invocable = true;
 
     if let Some(first) = lines.peek()
@@ -778,13 +782,18 @@ fn read_markdown_meta(path: &Path) -> MarkdownMeta {
             };
             let key = key.trim();
             let raw_val = rest.trim();
+            let flag = raw_val.trim_matches(['\'', '"']);
             if key == "user-invocable" {
-                if raw_val
-                    .trim_matches(['\'', '"'])
-                    .eq_ignore_ascii_case("false")
-                {
+                if flag.eq_ignore_ascii_case("false") {
                     user_invocable = false;
                 }
+            } else if key == "disable-slash-command" {
+                // agy hides these from its `/` menu (e.g. swarm_monitor worker skills).
+                if flag.eq_ignore_ascii_case("true") {
+                    user_invocable = false;
+                }
+            } else if key == "name" && name.is_none() {
+                name = valid_slash_slug(flag);
             } else if key == "description" && description.is_empty() {
                 let value = if matches!(raw_val, ">" | "|" | ">-" | "|-") {
                     let mut block = String::new();
@@ -835,6 +844,7 @@ fn read_markdown_meta(path: &Path) -> MarkdownMeta {
 
     MarkdownMeta {
         description,
+        name,
         user_invocable,
     }
 }
@@ -858,13 +868,16 @@ fn valid_slash_slug(slug: &str) -> Option<String> {
 struct SkillScanBudget {
     visited: HashSet<PathBuf>,
     remaining: usize,
+    /// Claude Code names skills by folder; the other CLIs by frontmatter `name`.
+    frontmatter_names: bool,
 }
 
 impl SkillScanBudget {
-    fn new() -> Self {
+    fn new(family: &str) -> Self {
         Self {
             visited: HashSet::new(),
             remaining: MAX_SKILL_VISITS,
+            frontmatter_names: family != "claude",
         }
     }
 
@@ -947,13 +960,15 @@ fn walk_skill_dir(
     }
     let skill_md = dir.join("SKILL.md");
     if depth > 0 && skill_md.is_file() {
-        let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+        let mut meta = read_markdown_meta(&skill_md);
+        let named = meta.name.take().filter(|_| budget.frontmatter_names);
+        let Some(slug) = named.or_else(|| {
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .and_then(valid_slash_slug)
+        }) else {
             return;
         };
-        let Some(slug) = valid_slash_slug(name) else {
-            return;
-        };
-        let meta = read_markdown_meta(&skill_md);
         if meta.user_invocable {
             found.push((slug, meta.description, AutocompleteSource::Skill));
         }
@@ -1074,7 +1089,7 @@ pub(super) fn scan_slash_catalog_with_context(
         .collect();
 
     if local {
-        let mut budget = SkillScanBudget::new();
+        let mut budget = SkillScanBudget::new(family);
         if let Some(cwd) = cwd {
             for anc in workspace_ancestors(cwd, home) {
                 match family {
@@ -2044,7 +2059,7 @@ mod tests {
         let md_path = skill_dir.join("SKILL.md");
         fs::write(
             &md_path,
-            "---\nname: test\n---\n# Heading\nActual body description\n",
+            "---\nlicense: MIT\n---\n# Heading\nActual body description\n",
         )
         .unwrap();
         assert_eq!(
@@ -2060,6 +2075,38 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn agy_slash_names_follow_frontmatter_and_hide_disabled_skills_like_the_cli() {
+        let root = temp_test_dir("agy-swarm-names");
+        let home = root.join("home");
+        let builtin = home.join(".gemini/antigravity-cli/builtin/skills");
+        let swarm = "---\nname: swarm\ndescription: >-\n  (Preview) Run a swarm\n---\n";
+        for (dir, body) in [
+            ("native_swarm", swarm),
+            ("native_swarm_coordination", swarm),
+            (
+                "swarm_monitor",
+                "---\nname: swarm_monitor\ndescription: worker\ndisable-slash-command: true\n---\n",
+            ),
+        ] {
+            fs::create_dir_all(builtin.join(dir)).unwrap();
+            fs::write(builtin.join(dir).join("SKILL.md"), body).unwrap();
+        }
+        let labels: Vec<_> = scan_slash_catalog(Some(&home), None, "agy", true, "swarm")
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        assert_eq!(labels, ["/swarm"]);
+
+        // Claude Code keeps naming skills by folder.
+        let skill = home.join(".claude/skills/calendar");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: gws-calendar\n---\n").unwrap();
+        let claude = scan_slash_catalog(Some(&home), None, "claude", true, "calendar");
+        assert!(claude.iter().any(|c| c.label == "/calendar"), "{claude:?}");
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

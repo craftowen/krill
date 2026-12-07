@@ -4583,7 +4583,14 @@ impl Shell {
         });
         let observed_now_ms = self.chat_now_epoch_ms();
         let log = self.chat.logs.entry(key.clone()).or_default();
-        if let Some(usage) = snap.context_usage {
+        if let Some(mut usage) = snap.context_usage {
+            // A window proven larger earlier (e.g. 1M after passing 200k) outlives compaction.
+            if let Some(prev) = &prev_usage
+                && prev.model == usage.model
+            {
+                usage.context_window_tokens =
+                    usage.context_window_tokens.max(prev.context_window_tokens);
+            }
             if let Some(pct) = usage.percent() {
                 log.meta.context_percent = Some(pct);
             }
