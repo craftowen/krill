@@ -70,6 +70,7 @@
 
  const ios=/iPhone|iPad|iPod/.test(navigator.userAgent)||/Macintosh/.test(navigator.userAgent)&&navigator.maxTouchPoints>1,standalone=()=>!!globalThis.matchMedia?.('(display-mode: standalone)').matches||navigator.standalone===true;
  const android=/Android/i.test(navigator.userAgent),installed=standalone;
+ const syncHomeIndicator=()=>{const sw=globalThis.screen?.width||0,sh=globalThis.screen?.height||0,lo=Math.min(sw,sh),hi=Math.max(sw,sh),isPhoneBar=lo>0&&lo<600&&(hi>=812||hi/lo>=2),isTabletBar=lo>=600&&hi>=1024,hasBar=ios&&standalone()&&(isPhoneBar||isTabletBar),cl=document.documentElement?.classList;if(!cl)return;cl.toggle('ios-home-indicator',hasBar);cl.toggle('ios-tablet-home-indicator',hasBar&&isTabletBar);};syncHomeIndicator();globalThis.matchMedia?.('(display-mode: standalone)')?.addEventListener?.('change',syncHomeIndicator);
 
  if(ios)document.querySelector('link[rel=manifest]')?.remove();
  async function installIos(){
