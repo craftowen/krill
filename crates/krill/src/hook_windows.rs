@@ -205,11 +205,58 @@ fn deliver(socket: &Path, frame: &[u8], deadline: Instant) -> io::Result<()> {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let mut stream = connection.stream;
-    stream.set_write_timeout(Some(left(deadline)?))?;
-    stream.write_all(frame)?;
-    stream.set_read_timeout(Some(left(deadline)?))?;
-    match ipc::read_frame(&mut stream)? {
+    write_frame(&mut stream, frame, deadline)?;
+    wait_ack(&mut stream, deadline)
+}
+
+// Unix `hook.rs`와 같다: 보낸 뒤 기한이 지나도 ACK_GRACE만큼은 ACK를 기다린다. 바로 실패하면
+// krilld가 이미 받은 이벤트를 스풀에 또 적어 두 번 들어간다.
+fn write_frame(
+    stream: &mut krill_proto::os::net::UnixStream,
+    frame: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    stream
+        .set_write_timeout(Some(left(deadline).unwrap_or(ACK_GRACE)))
+        .ok();
+    stream.write_all(frame)
+}
+
+fn wait_ack(stream: &mut krill_proto::os::net::UnixStream, deadline: Instant) -> io::Result<()> {
+    stream
+        .set_read_timeout(Some(left(deadline).unwrap_or(ACK_GRACE)))
+        .ok();
+    match ipc::read_frame(stream)? {
         Some((hook::kind::ACK, body)) if body.is_empty() => Ok(()),
         _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffered_ack_survives_expired_deadline_and_peer_close() {
+        let dir = std::env::temp_dir().join(format!("krill-win-hook-ack-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("hook.sock");
+        let listener = krill_proto::os::net::UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 5];
+            peer.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"frame");
+            peer.write_all(&hook::ack()).unwrap();
+        });
+        let mut client = krill_proto::os::net::UnixStream::connect(&sock).unwrap();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(20))
+            .unwrap_or_else(Instant::now);
+        write_frame(&mut client, b"frame", expired).unwrap();
+        srv.join().unwrap();
+        wait_ack(&mut client, expired).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

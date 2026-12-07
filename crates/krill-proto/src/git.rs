@@ -339,7 +339,8 @@ fn strip_orchestration_or_handoff_wrapper(s: &str) -> Option<&str> {
     {
         if let Some((_, after_label)) = rest.split_once("Task Prompt:") {
             let body = after_label
-                .split_once("\nFirst read the Krill worker contract:")
+                .split_once("\nUse KRILL_CLI if set")
+                .or_else(|| after_label.split_once("\nFirst read the Krill worker contract:"))
                 .map_or(after_label, |(prompt, _)| prompt);
             return Some(body.trim());
         }
@@ -1254,6 +1255,29 @@ mod slug_tests {
         assert_eq!(
             prompt_branch_slug(orch_prompt).as_deref(),
             Some("상단-탭-클릭-시-사이드바")
+        );
+        let mut orch_store = crate::orchestration::OrchestrationStore::default();
+        let orch_run = orch_store.create_run("Title strip", None).unwrap();
+        let orch_task = orch_store
+            .create_task(&orch_run.id, "Strip", "", Vec::new())
+            .unwrap();
+        let fenced_prompt = "```rust\nfn main() {}\n```\nFix fenced worker title";
+        let orch_disp = orch_store
+            .start_worker(
+                &orch_run.id,
+                Some(&orch_task.id),
+                "w1",
+                "codex",
+                None,
+                "/tmp",
+                fenced_prompt,
+            )
+            .unwrap();
+        let current_orch_prompt = crate::orchestration::worker_preamble(&orch_disp);
+        assert_eq!(clean_user_prompt(&current_orch_prompt), fenced_prompt);
+        assert_eq!(
+            prompt_branch_slug(&current_orch_prompt).as_deref(),
+            Some("fix-fenced-worker-title")
         );
         let min_prompt = "[Krill Worker] run=run-1 task=task-1 dispatch=disp-1 worker=w1: 모바일 채팅 레이아웃 수정\nRead `krill skills get orchestration --reference references/worker-contract.md`";
         assert_eq!(clean_user_prompt(min_prompt), "모바일 채팅 레이아웃 수정");

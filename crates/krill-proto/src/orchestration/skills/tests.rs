@@ -453,3 +453,44 @@ fn symlinked_skill_root_is_classified_as_skipped_external_not_failure() {
         report.skipped_external
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn readonly_single_skill_subdir_records_failure_and_installs_remaining_skills() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = home("readonly-single-skill");
+    let root = home.join("skills");
+    let first = sync_builtin_skills(std::slice::from_ref(&root));
+    assert!(first.failures.is_empty(), "{:?}", first.failures);
+
+    // Outdate `artifacts` (keeping ownership MARKER) and lock `root/artifacts` while `root` remains writable.
+    let artifacts_dir = root.join("artifacts");
+    let artifacts_md = artifacts_dir.join("SKILL.md");
+    fs::write(&artifacts_md, format!("stale\n{MARKER}\n")).unwrap();
+    fs::set_permissions(&artifacts_md, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&artifacts_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Remove `krill-orchestration` so we observe later built-in skills being reinstalled.
+    fs::remove_dir_all(root.join("krill-orchestration")).unwrap();
+
+    let report = sync_builtin_skills(std::slice::from_ref(&root));
+    let orch_exists = root.join("krill-orchestration/SKILL.md").is_file();
+
+    fs::set_permissions(&artifacts_dir, fs::Permissions::from_mode(0o755)).ok();
+    fs::set_permissions(&artifacts_md, fs::Permissions::from_mode(0o644)).ok();
+    fs::remove_dir_all(home).ok();
+
+    assert!(
+        orch_exists,
+        "later built-in skills must still install in writable root"
+    );
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|entry| entry.starts_with("artifacts (")),
+        "expected per-skill failure for artifacts, got: {:?}",
+        report.failures
+    );
+}
