@@ -747,10 +747,25 @@ async function tabBarAndLayoutContracts(){
  assert(/\.workspace-bottom-bar\{[^}]*\bflex:\s*none\b/.test(css)&&/\.workspace-bottom-bar\{[^}]*\bflex-wrap:\s*nowrap\b/.test(css),'.workspace-bottom-bar stays flex:none and nowrap');
  assert(/\.tab-bar\{[^}]*background:\s*var\(--bg-base\)/.test(css)&&/\.tab-bar\{[^}]*border-top:\s*1px solid var\(--border-subtle\)/.test(css),'.tab-bar uses Orca bgBase + borderSubtle');
  assert(/\.tab-bar\{[^}]*max\(env\(safe-area-inset-bottom\),16px\)/.test(css),'.tab-bar reserves >=16px safe-area bottom inset');
+ assert(!/\.tab-bar\{[^}]*--keyboard-inset/.test(css),'.tab-bar does not subtract --keyboard-inset (hidden when keyboard-open; sub-80px deltas cannot collapse bottom padding)');
+ assert(css.includes('html.ios-home-indicator .tab-bar{padding-bottom:max(env(safe-area-inset-bottom),34px)}'),'iOS Face ID standalone PWA reserves 34px bottom safe-area floor on .tab-bar');
+ assert(css.includes('html.ios-tablet-home-indicator .tab-bar{padding-bottom:max(env(safe-area-inset-bottom),21px)}'),'iPad standalone PWA reserves 21px bottom safe-area floor on .tab-bar');
+ assert(css.includes('html.ios-home-indicator:not(.keyboard-open) #mobile-app .session .command-dock{padding-bottom:max(env(safe-area-inset-bottom),28px)}'),'iOS standalone PWA preserves bottom clearance on terminal command-dock');
+ assert(css.includes('html.ios-home-indicator:not(.keyboard-open) #mobile-app .chat-composer{padding-bottom:max(calc(10px + env(safe-area-inset-bottom)),34px)}'),'iOS standalone PWA preserves bottom clearance on chat composer');
+ const source=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+ {const line=source.split('\n').find(l=>l.includes('const syncHomeIndicator='));
+  assert(line,'app.js defines syncHomeIndicator for iOS standalone Home Indicator floor');
+  const probe=(ua,standaloneFlag,sw,sh,touch=5)=>{const classes=new Set(),cl={toggle:(k,v)=>v?classes.add(k):classes.delete(k)};const sandbox={navigator:{userAgent:ua,maxTouchPoints:touch,standalone:standaloneFlag},screen:{width:sw,height:sh},matchMedia:()=>({matches:standaloneFlag}),document:{documentElement:{classList:cl}}};sandbox.globalThis=sandbox;vm.runInNewContext(`const ios=/iPhone|iPad|iPod/.test(navigator.userAgent)||/Macintosh/.test(navigator.userAgent)&&navigator.maxTouchPoints>1,standalone=()=>!!globalThis.matchMedia?.('(display-mode: standalone)').matches||navigator.standalone===true;\n${line}`,sandbox);return classes;};
+  assert.deepEqual([...probe('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',true,402,874)].sort(),['ios-home-indicator'],'iPhone 16 Pro standalone sets ios-home-indicator');
+  assert.deepEqual([...probe('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',true,320,693)].sort(),['ios-home-indicator'],'Face ID iPhone in Display Zoom standalone sets ios-home-indicator');
+  assert.deepEqual([...probe('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',true,375,667)].sort(),[],'Home-button iPhone SE standalone does not set ios-home-indicator');
+  assert.deepEqual([...probe('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',false,402,874)].sort(),[],'Non-standalone Safari does not set ios-home-indicator');
+  assert.deepEqual([...probe('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',true,820,1180,5)].sort(),['ios-home-indicator','ios-tablet-home-indicator'],'iPadOS standalone sets tablet home-indicator class');
+ }
  assert(/\.tab-icon-wrap\{[^}]*width:\s*30px;height:\s*26px/.test(css)&&/\.tab-icon-wrap>svg\{[^}]*width:\s*25px;height:\s*25px/.test(css),'.tab-icon-wrap matches Orca 30x26 container and 25px glyph');
  assert(/\.tab-bar-item:active \.tab-icon-wrap,\.tab-bar-item\.is-pressed \.tab-icon-wrap\{[^}]*transform:\s*scale\(\.88\)/.test(css),'tab press scales icon glyph only to 0.88');
  assert(/\.tab-badge\{[^}]*top:\s*-4px;left:\s*20px;min-width:\s*17px;height:\s*17px[^}]*background:\s*var\(--status-amber\);border:\s*1\.5px solid var\(--bg-base\);color:\s*#000/.test(css),'.tab-badge matches Orca amber pill spec');
- const source=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8'),renderStart=source.indexOf(' function render(){'),renderEnd=source.indexOf(' // IME',renderStart),syncTabLine=source.split('\n').find(l=>l.includes('function syncTabBar('));
+ const renderStart=source.indexOf(' function render(){'),renderEnd=source.indexOf(' // IME',renderStart),syncTabLine=source.split('\n').find(l=>l.includes('function syncTabBar('));
  assert(renderStart>=0&&renderEnd>renderStart&&syncTabLine,'app.js render() and syncTabBar() slice markers must stay intact');
  const renderSrc=syncTabLine+'\n'+source.slice(renderStart,renderEnd);
  const makeSandbox=(routeFn,profilesFn,screens,loadScreenFn,connsFn=()=>[])=>{
