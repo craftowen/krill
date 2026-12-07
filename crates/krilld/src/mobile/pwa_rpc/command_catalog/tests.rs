@@ -343,3 +343,30 @@ fn discovers_pi_omp_prompts_and_opencode_workspace_command_dir() {
         "opencode must discover workspace .opencode/command: {oc_items:?}"
     );
 }
+
+#[test]
+fn agy_uses_frontmatter_name_and_hides_disabled_slash_skills_like_the_cli() {
+    let f = Fixture::new();
+    let swarm = "---\nname: swarm\ndescription: >-\n  (Preview) Run a swarm\n---";
+    f.file(
+        "home/.gemini/antigravity-cli/builtin/skills/native_swarm/SKILL.md",
+        swarm,
+    );
+    f.file(
+        "home/.gemini/antigravity-cli/builtin/skills/native_swarm_coordination/SKILL.md",
+        swarm,
+    );
+    f.file(
+        "home/.gemini/antigravity-cli/builtin/skills/swarm_monitor/SKILL.md",
+        "---\nname: swarm_monitor\ndescription: worker only\ndisable-slash-command: true\n---",
+    );
+    let loaded = f.load("agy");
+    let texts: Vec<_> = loaded["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["text"].as_str())
+        .filter(|t| t.contains("swarm"))
+        .collect();
+    assert_eq!(texts, ["/swarm"]);
+}

@@ -2972,6 +2972,16 @@ fn fill_missing_usage_model(usage: &mut ContextUsageSnapshot, observed_model: Op
     }
     if usage.context_window_tokens == 0 && !usage.model.is_empty() {
         usage.context_window_tokens = model_context_window_tokens(&usage.model);
+        widen_overflowed_window(usage);
+    }
+}
+
+/// A turn cannot read more than its window, so usage past a model-name guess proves a larger
+/// window. Claude transcripts name `claude-opus-5-5` even when the account runs it at 1M.
+fn widen_overflowed_window(usage: &mut ContextUsageSnapshot) {
+    let used = usage.used_tokens();
+    if usage.context_window_tokens != 0 && used > usage.context_window_tokens {
+        usage.context_window_tokens = used.max(1_000_000);
     }
 }
 
@@ -2981,6 +2991,12 @@ pub(crate) fn extract_context_usage_from_record(
     agent: VaultAgent,
     v: &Value,
 ) -> Option<ContextUsageSnapshot> {
+    let mut usage = extract_context_usage_raw(agent, v)?;
+    widen_overflowed_window(&mut usage);
+    Some(usage)
+}
+
+fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<ContextUsageSnapshot> {
     let captured_at_ms = parse_record_timestamp_ms(v);
     match agent {
         VaultAgent::Claude => {
@@ -7770,6 +7786,16 @@ mod performance_tests {
             model_context_window_tokens("claude-opus-4-6[1m]"),
             1_000_000
         );
+        // A bare Claude model name past 200k is running on a 1M window (224k/200k regression).
+        let overflow = extract_context_usage_from_record(
+            VaultAgent::Claude,
+            &serde_json::json!({"message": {"model": "claude-opus-5-5", "usage": {
+                "input_tokens": 2, "cache_creation_input_tokens": 4_000,
+                "cache_read_input_tokens": 220_000, "output_tokens": 10}}}),
+        )
+        .expect("overflow usage");
+        assert_eq!(overflow.context_window_tokens, 1_000_000);
+        assert_eq!(overflow.percent(), Some(22));
 
         // `latest_page` also populates context_usage.
         let (tail, _) = latest_page(snap, None).unwrap();

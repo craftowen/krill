@@ -7475,7 +7475,43 @@ impl SettingsView {
         let zoom_at_min = zoom_val <= ZOOM_MIN + f32::EPSILON;
         let zoom_at_max = zoom_val >= ZOOM_MAX - f32::EPSILON;
         let zoom_at_default = (zoom_val - 1.0).abs() < f32::EPSILON;
+        let view_mode_term = layout::segment(
+            p,
+            "admin-view-mode-terminal",
+            text::DEFAULT_VIEW_MODE_TERMINAL.get(),
+            s.default_view_mode == DefaultViewMode::Terminal,
+        )
+        .debug_selector(|| "admin-view-mode-terminal".into())
+        .on_click(|_, _, cx| {
+            edit(cx, move |s| s.default_view_mode = DefaultViewMode::Terminal);
+        });
+        let view_mode_chat = layout::segment(
+            p,
+            "admin-view-mode-chat",
+            text::DEFAULT_VIEW_MODE_CHAT.get(),
+            s.default_view_mode == DefaultViewMode::Chat,
+        )
+        .debug_selector(|| "admin-view-mode-chat".into())
+        .on_click(|_, _, cx| {
+            edit(cx, move |s| s.default_view_mode = DefaultViewMode::Chat);
+        });
+        let default_view_mode_row = crate::ui::group_row()
+            .child(search_focus.label(
+                p,
+                text::DEFAULT_VIEW_MODE_TITLE.get(),
+                Some(text::DEFAULT_VIEW_MODE_DESC.get()),
+            ))
+            .child(
+                layout::controls().child(
+                    layout::segmented_control(p, [view_mode_term, view_mode_chat])
+                        .id("admin-default-view-mode")
+                        .debug_selector(|| "admin-default-view-mode".into()),
+                ),
+            )
+            .into_any_element();
+
         let mut rows = vec![
+            default_view_mode_row,
             crate::ui::group_row()
                 .child(search_focus.label(p, text::LANGUAGE.get(), None))
                 .child(layout::controls().child(layout::segmented_control(
@@ -9772,40 +9808,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let p = crate::ui::palette(cx);
-        let view_mode_term = layout::segment(
-            p,
-            "admin-view-mode-terminal",
-            text::DEFAULT_VIEW_MODE_TERMINAL.get(),
-            s.default_view_mode == DefaultViewMode::Terminal,
-        )
-        .debug_selector(|| "admin-view-mode-terminal".into())
-        .on_click(|_, _, cx| {
-            edit(cx, move |s| s.default_view_mode = DefaultViewMode::Terminal);
-        });
-        let view_mode_chat = layout::segment(
-            p,
-            "admin-view-mode-chat",
-            text::DEFAULT_VIEW_MODE_CHAT.get(),
-            s.default_view_mode == DefaultViewMode::Chat,
-        )
-        .debug_selector(|| "admin-view-mode-chat".into())
-        .on_click(|_, _, cx| {
-            edit(cx, move |s| s.default_view_mode = DefaultViewMode::Chat);
-        });
-        let default_view_mode_row = crate::ui::group_row()
-            .child(self.search_focus.label(
-                p,
-                text::DEFAULT_VIEW_MODE_TITLE.get(),
-                Some(text::DEFAULT_VIEW_MODE_DESC.get()),
-            ))
-            .child(
-                layout::controls().child(
-                    layout::segmented_control(p, [view_mode_term, view_mode_chat])
-                        .id("admin-default-view-mode")
-                        .debug_selector(|| "admin-default-view-mode".into()),
-                ),
-            );
-
         let chat_auto_continue_row = crate::ui::group_row()
             .child(self.search_focus.label(
                 p,
@@ -10074,7 +10076,6 @@ impl SettingsView {
                 p,
                 [
                     open_toml_row,
-                    default_view_mode_row,
                     chat_auto_continue_row,
                     resume_work_on_restart_row,
                     prompt_cache_timer_row,

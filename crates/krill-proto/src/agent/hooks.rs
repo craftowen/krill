@@ -218,7 +218,7 @@ pub fn codex_args(command: &str) -> Vec<String> {
 }
 
 /// Version marker present in `OpenCode` v1+v2 dual server/TUI plugins.
-pub const OPENCODE_HOOK_MARKER: &str = "krill-opencode-hook-v2";
+pub const OPENCODE_HOOK_MARKER: &str = "krill-opencode-hook-v3";
 
 /// Version marker present in non-blocking, lifecycle-complete Pi extensions.
 pub const PI_EXTENSION_MARKER: &str = "krill-pi-ext-v2";
@@ -262,6 +262,10 @@ import {{ fileURLToPath }} from "node:url";
 const EXE = {exe_json};
 const TUI_ONLY = {tui_only_flag};
 const PERMISSION_SETTLE_MS = 500;
+const TUI_TICK_MS = 200;
+const MAX_TRACKED_ITEMS = 64;
+const MAX_RESOLVED_IDS = 256;
+const NOOP = () => {{}};
 
 let inFlight = false;
 let queued = null;
@@ -331,8 +335,73 @@ function enqueue(payload) {{
   if (typeof payload.error === "string" && payload.error) {{
     clean.error = payload.error;
   }}
+  if (
+    queued &&
+    queued.hook_event_name === clean.hook_event_name &&
+    queued.session_id === clean.session_id &&
+    queued.prompt &&
+    !clean.prompt
+  ) {{
+    clean.prompt = queued.prompt;
+  }}
   queued = clean;
   flushQueue();
+}}
+
+function boundedSetAdd(set, value, max) {{
+  if (!value) return;
+  set.delete(value);
+  set.add(value);
+  if (set.size > max) {{
+    set.delete(set.values().next().value);
+  }}
+}}
+
+function boundedMapSet(map, key, value, max) {{
+  if (!key) return;
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > max) {{
+    map.delete(map.keys().next().value);
+  }}
+}}
+
+function eventData(details) {{
+  if (details?.data && typeof details.data === "object") return details.data;
+  if (details?.properties && typeof details.properties === "object") return details.properties;
+  return details;
+}}
+
+function extractSessionId(details) {{
+  const data = eventData(details);
+  const sid =
+    data?.sessionID ??
+    data?.session_id ??
+    data?.form?.sessionID ??
+    data?.form?.session_id ??
+    data?.info?.id ??
+    data?.item?.sessionID ??
+    details?.sessionID ??
+    details?.session_id ??
+    details?.form?.sessionID ??
+    details?.info?.id ??
+    details?.item?.sessionID ??
+    details?.properties?.sessionID ??
+    details?.properties?.info?.id;
+  return typeof sid === "string" && sid && sid !== "global" ? sid : null;
+}}
+
+function isStatusBusy(st) {{
+  if (typeof st === "string") {{
+    return st === "running" || st === "busy" || st === "retry";
+  }}
+  const t = st?.type;
+  return t === "running" || t === "busy" || t === "retry";
+}}
+
+function isStatusIdle(st) {{
+  if (typeof st === "string") return st === "idle";
+  return st?.type === "idle";
 }}
 
 function mapV1Event(event) {{
@@ -347,11 +416,11 @@ function mapV1Event(event) {{
     "question.replied": "PostToolUse",
     "question.rejected": "PostToolUse",
   }};
-  if (event.type === "session.status" && event.properties?.status?.type === "busy") {{
-    return "UserPromptSubmit";
-  }}
-  if (event.type === "session.status" && event.properties?.status?.type === "idle") {{
-    return "Stop";
+  const data = eventData(event);
+  if (event.type === "session.status") {{
+    const st = data?.status ?? event.properties?.status;
+    if (isStatusBusy(st)) return "UserPromptSubmit";
+    if (isStatusIdle(st)) return "Stop";
   }}
   return names[event.type];
 }}
@@ -366,236 +435,489 @@ function hasSiblingTuiPlugin() {{
 }}
 
 function extractError(details) {{
-  const err = details?.error ?? details?.properties?.error;
+  const data = eventData(details);
+  const err = data?.error ?? details?.error ?? details?.properties?.error;
   if (typeof err === "string" && err.trim()) return err.trim();
   if (err && typeof err.message === "string" && err.message.trim()) return err.message.trim();
+  if (err && typeof err.type === "string" && err.type.trim()) return err.type.trim();
+  if (typeof data?.message === "string" && data.message.trim()) return data.message.trim();
   if (typeof details?.message === "string" && details.message.trim()) return details.message.trim();
   return undefined;
 }}
 
 function setupOpenCode2(ctx) {{
-  if (!process.env.MK_PANE_ID) return {{}};
+  if (!process.env.MK_PANE_ID) return NOOP;
   const isTui =
     typeof ctx?.ui?.router?.current === "function" &&
     typeof ctx?.data?.listen === "function";
   if (isTui) {{
     return setupTui(ctx);
   }}
-  if (TUI_ONLY) return {{}};
+  if (TUI_ONLY) return NOOP;
   if ((process.argv.includes("serve") || process.argv.includes("service")) && hasSiblingTuiPlugin()) {{
-    return {{}};
+    return NOOP;
   }}
   if (typeof ctx?.event?.subscribe === "function") {{
     return setupServer(ctx);
   }}
-  return {{}};
+  return NOOP;
+}}
+
+function paneStatusMemory(ctx) {{
+  const initial = {{ owned: [], lastKey: "", lastState: "", lastRoot: "", started: false, endings: [] }};
+  try {{
+    if (typeof ctx.storage?.memory === "function") {{
+      const pair = ctx.storage.memory("krill-pane-status", {{ initial }});
+      if (Array.isArray(pair) && pair[0] && typeof pair[1] === "function") return pair;
+    }}
+  }} catch {{}}
+  const local = {{ ...initial }};
+  return [local, (mutate) => mutate(local)];
 }}
 
 function setupTui(ctx) {{
+  const sessionData = ctx.data?.session;
+  const hasLiveData = typeof sessionData?.status === "function";
+  const [memory, setMemory] = paneStatusMemory(ctx);
+  const earlyPrompts = new Map();
+  const pendingPrompts = new Map();
+  const resolvedIds = new Set();
+  const permSeenAt = new Map();
+  const fallbackForms = new Map();
+  let disposed = false;
   let permTimer = null;
-  let lastSessionId = null;
 
-  const currentRouteSid = () => {{
-    try {{
-      const route = ctx.ui.router.current();
-      if (route?.type === "session" && typeof route.sessionID === "string" && route.sessionID) {{
-        lastSessionId = route.sessionID;
-        return route.sessionID;
-      }}
-    }} catch {{}}
-    return lastSessionId;
+  const clearPermTimer = () => {{
+    if (permTimer !== null) {{
+      clearTimeout(permTimer);
+      permTimer = null;
+    }}
   }};
 
   const rootOf = (sid) => {{
     if (!sid) return null;
     try {{
-      const root = ctx.data?.session?.root?.(sid);
+      const root = sessionData?.root?.(sid);
       if (typeof root === "string" && root) return root;
     }} catch {{}}
     return sid;
   }};
 
-  const isRelevant = (sid) => {{
-    const active = currentRouteSid();
-    if (!active || !sid) return true;
-    return sid === active || rootOf(sid) === rootOf(active);
-  }};
-
-  const hasPendingPrompt = (sid) => {{
-    if (!sid) return false;
+  const familyOf = (root) => {{
+    if (!root) return [];
+    const out = [root];
     try {{
-      const perms = ctx.data?.session?.permission?.list?.(sid);
-      if (Array.isArray(perms) && perms.length > 0) return true;
-      const forms = ctx.data?.session?.form?.list?.(sid);
-      if (Array.isArray(forms) && forms.length > 0) return true;
+      const ids = sessionData?.family?.(root);
+      if (Array.isArray(ids)) {{
+        for (const id of ids) {{
+          if (typeof id === "string" && id && !out.includes(id)) out.push(id);
+        }}
+      }}
     }} catch {{}}
-    return false;
+    return out;
   }};
 
-  const isFamilyBusy = (sid) => {{
-    if (!sid) return false;
+  const currentRouteRoot = () => {{
     try {{
-      const ids = ctx.data?.session?.family?.(sid);
-      const list = Array.isArray(ids) && ids.length > 0 ? ids : [sid];
-      for (const id of list) {{
-        const st = ctx.data?.session?.status?.(id);
-        if (st?.type === "busy" || st?.type === "retry") return true;
+      const route = ctx.ui.router.current();
+      if (route?.type === "session" && typeof route.sessionID === "string" && route.sessionID) {{
+        return rootOf(route.sessionID);
+      }}
+    }} catch {{}}
+    return null;
+  }};
+
+  const isFamilyBusy = (root) => {{
+    if (!root || !hasLiveData) return false;
+    try {{
+      for (const id of familyOf(root)) {{
+        if (isStatusBusy(sessionData.status(id))) return true;
       }}
     }} catch {{}}
     return false;
   }};
 
-  const clearPermTimer = () => {{
-    if (permTimer !== null) {{
-      clearTimeout(permTimer);
-      permTimer = null;
+  const findBlocker = (root, seenPermIds) => {{
+    let form = null;
+    const hasFormList = typeof sessionData?.form?.list === "function";
+    for (const member of familyOf(root)) {{
+      try {{
+        const perms = sessionData?.permission?.list?.(member);
+        if (Array.isArray(perms)) {{
+          for (const req of perms) {{
+            const id = req?.id;
+            if (id && resolvedIds.has(id)) continue;
+            const key = id ?? `${{member}}:perm`;
+            seenPermIds.add(key);
+            if (!permSeenAt.has(key)) permSeenAt.set(key, Date.now());
+            if (Date.now() - permSeenAt.get(key) >= PERMISSION_SETTLE_MS) {{
+              return {{ kind: "permission", id: key, root }};
+            }}
+          }}
+        }}
+      }} catch {{}}
+      if (!form && hasFormList) {{
+        try {{
+          const forms = sessionData.form.list(member);
+          if (Array.isArray(forms)) {{
+            for (const req of forms) {{
+              if (req?.sessionID === "global") continue;
+              const id = req?.id;
+              if (id && resolvedIds.has(id)) continue;
+              form = {{ kind: "form", id: id ?? `${{member}}:form`, root }};
+              break;
+            }}
+          }}
+        }} catch {{}}
+      }}
     }}
+    if (!form && !hasFormList && fallbackForms.has(root)) {{
+      const id = fallbackForms.get(root);
+      if (!resolvedIds.has(id)) {{
+        form = {{ kind: "form", id, root }};
+      }}
+    }}
+    return form;
   }};
 
-  const emitStopOrBusy = (sid, failedDetails, interrupted) => {{
-    clearPermTimer();
-    if (hasPendingPrompt(sid)) {{
-      enqueue({{ hook_event_name: "PermissionRequest", session_id: sid }});
-      return;
-    }}
-    if (isFamilyBusy(sid)) return;
-    if (interrupted) {{
-      enqueue({{ hook_event_name: "Interrupt", session_id: sid }});
-      return;
-    }}
-    const error = failedDetails ? extractError(failedDetails) : undefined;
-    enqueue({{
-      hook_event_name: "Stop",
-      session_id: sid,
-      ...(failedDetails ? {{ terminationReason: "ERROR", error: error ?? "Turn failed" }} : {{}}),
+  const setEnding = (root, entry) => {{
+    setMemory((draft) => {{
+      const list = (draft.endings || []).filter((item) => item[0] !== root);
+      if (entry) list.push([root, entry]);
+      draft.endings = list.slice(-MAX_TRACKED_ITEMS);
     }});
   }};
 
-  const unsub = ctx.data.listen((ev) => {{
+  const getEnding = (root) => {{
+    if (!root) return null;
+    const found = (memory.endings || []).find((item) => item[0] === root);
+    return found ? found[1] : null;
+  }};
+
+  const derive = () => {{
+    const routeRoot = currentRouteRoot();
+    let owned = Array.isArray(memory.owned) ? [...memory.owned] : [];
+    if (routeRoot && !owned.includes(routeRoot) && isFamilyBusy(routeRoot)) {{
+      owned.push(routeRoot);
+      const early = earlyPrompts.get(routeRoot);
+      if (early) {{
+        earlyPrompts.delete(routeRoot);
+        boundedMapSet(pendingPrompts, routeRoot, early, MAX_TRACKED_ITEMS);
+      }}
+    }}
+    owned = owned.filter((root) => root === routeRoot || isFamilyBusy(root));
+    if (owned.join("\n") !== (memory.owned || []).join("\n")) {{
+      setMemory((draft) => {{ draft.owned = owned; }});
+    }}
+    const active = owned.filter(isFamilyBusy);
+    const seenPermIds = new Set();
+    let waiting = null;
+    for (const root of active) {{
+      const hit = findBlocker(root, seenPermIds);
+      if (hit && !waiting) waiting = hit;
+    }}
+    for (const key of permSeenAt.keys()) {{
+      if (!seenPermIds.has(key)) permSeenAt.delete(key);
+    }}
+    for (const root of fallbackForms.keys()) {{
+      if (!active.includes(root)) fallbackForms.delete(root);
+    }}
+    if (waiting) {{
+      return {{
+        state: "waiting",
+        kind: waiting.kind,
+        root: waiting.root,
+        key: `waiting:${{waiting.kind}}:${{waiting.id}}:${{waiting.root}}`,
+      }};
+    }}
+    if (active.length > 0) {{
+      const root = active[active.length - 1];
+      return {{
+        state: "working",
+        root,
+        key: `working:${{root}}`,
+      }};
+    }}
+    const idleRoot = memory.lastRoot || "";
+    return {{
+      state: "idle",
+      root: idleRoot || null,
+      key: `idle:${{idleRoot}}`,
+    }};
+  }};
+
+  const publish = () => {{
+    if (disposed || !hasLiveData) return;
+    let level;
     try {{
-      const details = ev?.details ?? ev;
-      const type = details?.type;
-      if (!type) return;
-      const rawSid =
-        details.sessionID ??
-        details.session_id ??
-        details.info?.id ??
-        details.item?.sessionID ??
-        details.properties?.sessionID ??
-        details.properties?.info?.id;
-      const sid = rawSid ?? currentRouteSid();
-      if (type === "server.connected") {{
-        enqueue({{ hook_event_name: "SessionStart", session_id: currentRouteSid() }});
-        return;
+      level = derive();
+    }} catch {{
+      return;
+    }}
+    const isInitial = !memory.started;
+    if (!isInitial && level.key === memory.lastKey) return;
+    const prevState = memory.lastState;
+    setMemory((draft) => {{
+      draft.started = true;
+      draft.lastKey = level.key;
+      draft.lastState = level.state;
+      if (level.state !== "idle" && level.root) {{
+        draft.lastRoot = level.root;
       }}
-      if (type === "session.created") {{
-        const isChild = Boolean(details.info?.parentID ?? details.parentID);
-        if (!isChild) {{
-          if (sid) lastSessionId = sid;
-          enqueue({{ hook_event_name: "SessionStart", session_id: sid }});
-        }}
-        return;
-      }}
-      if (type === "session.deleted") {{
-        if (!sid || sid === currentRouteSid()) {{
-          clearPermTimer();
-          enqueue({{ hook_event_name: "SessionEnd", session_id: sid }});
-        }}
-        return;
-      }}
-      if (!isRelevant(sid)) return;
-      if (type === "session.inbox.enqueued") {{
-        clearPermTimer();
-        const prompt = details.item?.payload?.text;
+    }});
+    if (level.state === "waiting") {{
+      enqueue({{
+        hook_event_name: level.kind === "permission" ? "PermissionRequest" : "AskUserQuestion",
+        session_id: level.root,
+      }});
+      return;
+    }}
+    if (level.state === "working") {{
+      setEnding(level.root, null);
+      const prompt = pendingPrompts.get(level.root);
+      if (prompt) pendingPrompts.delete(level.root);
+      if (prevState === "waiting" && !prompt) {{
+        enqueue({{ hook_event_name: "PostToolUse", session_id: level.root }});
+      }} else {{
         enqueue({{
           hook_event_name: "UserPromptSubmit",
-          session_id: sid,
+          session_id: level.root,
+          ...(prompt ? {{ prompt }} : {{}}),
+        }});
+      }}
+      return;
+    }}
+    if (isInitial) {{
+      enqueue({{ hook_event_name: "SessionStart", session_id: currentRouteRoot() }});
+      return;
+    }}
+    const root = level.root;
+    const ending = getEnding(root);
+    const session = root ? sessionData.get?.(root) : null;
+    const idleAt = session?.time?.idle;
+    const sameTurn = !Number.isFinite(idleAt) || !Number.isFinite(ending?.idleAt) || ending.idleAt === idleAt;
+    if (ending?.kind === "interrupted" && sameTurn) {{
+      enqueue({{ hook_event_name: "Interrupt", session_id: root }});
+      return;
+    }}
+    if ((ending?.kind === "failed" && sameTurn) || session?.outcome === "failed") {{
+      enqueue({{
+        hook_event_name: "Stop",
+        session_id: root,
+        terminationReason: "ERROR",
+        error: (sameTurn && ending?.error) || "Turn failed",
+      }});
+      return;
+    }}
+    enqueue({{ hook_event_name: "Stop", session_id: root }});
+  }};
+
+  const observeEvent = (details) => {{
+    const type = details?.type;
+    if (typeof type !== "string" || !type) return;
+    const data = eventData(details);
+
+    if (type === "server.connected") {{
+      if (hasLiveData) {{
+        const roots = new Set(memory.owned || []);
+        const routeRoot = currentRouteRoot();
+        if (routeRoot) roots.add(routeRoot);
+        for (const root of roots) {{
+          for (const member of familyOf(root)) {{
+            try {{ sessionData.permission?.sync?.(member)?.catch?.(NOOP); }} catch {{}}
+            try {{ sessionData.form?.sync?.(member)?.catch?.(NOOP); }} catch {{}}
+          }}
+        }}
+      }}
+      return;
+    }}
+
+    if (type === "permission.replied") {{
+      const reqId = data?.requestID ?? data?.id ?? details?.requestID ?? details?.id;
+      boundedSetAdd(resolvedIds, reqId, MAX_RESOLVED_IDS);
+    }} else if (type === "form.replied" || type === "form.cancelled" || type === "question.replied" || type === "question.rejected") {{
+      const reqId = data?.id ?? data?.requestID ?? details?.id ?? details?.requestID;
+      boundedSetAdd(resolvedIds, reqId, MAX_RESOLVED_IDS);
+    }}
+
+    const sid = extractSessionId(details);
+    if (!sid) return;
+    const root = rootOf(sid);
+
+    if (type === "session.deleted") {{
+      earlyPrompts.delete(root);
+      pendingPrompts.delete(root);
+      fallbackForms.delete(root);
+      if ((memory.owned || []).includes(root)) {{
+        setMemory((draft) => {{
+          draft.owned = (draft.owned || []).filter((id) => id !== root);
+        }});
+      }}
+      return;
+    }}
+
+    const routeRoot = currentRouteRoot();
+    const isOwned = (memory.owned || []).includes(root);
+    const isThisPane = isOwned || (routeRoot !== null && root === routeRoot);
+
+    if (type === "session.inbox.enqueued") {{
+      const item = data?.item ?? details?.item;
+      const prompt = item?.payload?.text;
+      if (
+        sid === root &&
+        (!item?.type || item.type === "user") &&
+        typeof prompt === "string" &&
+        prompt.trim()
+      ) {{
+        if (isOwned && memory.lastState !== "waiting") {{
+          if (hasLiveData && memory.lastState === "working") {{
+            enqueue({{ hook_event_name: "UserPromptSubmit", session_id: root, prompt }});
+          }} else {{
+            boundedMapSet(pendingPrompts, root, prompt, MAX_TRACKED_ITEMS);
+          }}
+        }} else if (routeRoot !== null && root === routeRoot) {{
+          boundedMapSet(pendingPrompts, root, prompt, MAX_TRACKED_ITEMS);
+        }} else {{
+          boundedMapSet(earlyPrompts, root, prompt, MAX_TRACKED_ITEMS);
+        }}
+      }}
+      if (!hasLiveData && isThisPane) {{
+        clearPermTimer();
+        enqueue({{
+          hook_event_name: "UserPromptSubmit",
+          session_id: root,
           ...(typeof prompt === "string" && prompt.trim() ? {{ prompt }} : {{}}),
         }});
-        return;
       }}
+      return;
+    }}
+
+    if (type === "form.created" || type === "question.asked" || type === "question.v2.asked") {{
+      if (isThisPane) {{
+        const reqId = data?.form?.id ?? data?.id ?? details?.form?.id ?? details?.id ?? `${{sid}}:form`;
+        boundedMapSet(fallbackForms, root, reqId, MAX_TRACKED_ITEMS);
+        if (!hasLiveData) {{
+          clearPermTimer();
+          enqueue({{ hook_event_name: "AskUserQuestion", session_id: root }});
+        }}
+      }}
+      return;
+    }}
+
+    if (sid === root && isThisPane) {{
       if (type === "session.execution.started") {{
-        clearPermTimer();
-        enqueue({{ hook_event_name: "UserPromptSubmit", session_id: sid }});
+        setEnding(root, null);
+        if (!hasLiveData) {{
+          clearPermTimer();
+          enqueue({{ hook_event_name: "UserPromptSubmit", session_id: root }});
+        }}
         return;
       }}
       if (type === "session.execution.succeeded") {{
-        emitStopOrBusy(sid, null, false);
+        setEnding(root, null);
+        if (!hasLiveData) {{
+          clearPermTimer();
+          enqueue({{ hook_event_name: "Stop", session_id: root }});
+        }}
         return;
       }}
       if (type === "session.execution.failed") {{
-        emitStopOrBusy(sid, details, false);
+        const error = extractError(details) ?? "Turn failed";
+        setEnding(root, {{ kind: "failed", error, idleAt: sessionData?.get?.(root)?.time?.idle }});
+        if (!hasLiveData) {{
+          clearPermTimer();
+          enqueue({{ hook_event_name: "Stop", session_id: root, terminationReason: "ERROR", error }});
+        }}
         return;
       }}
       if (type === "session.execution.interrupted") {{
-        emitStopOrBusy(sid, null, true);
-        return;
-      }}
-      if (type === "session.status") {{
-        const st = details.status?.type ?? details.properties?.status?.type;
-        if (st === "busy" || st === "retry") {{
+        setEnding(root, {{ kind: "interrupted", idleAt: sessionData?.get?.(root)?.time?.idle }});
+        if (!hasLiveData) {{
           clearPermTimer();
-          enqueue({{ hook_event_name: "UserPromptSubmit", session_id: sid }});
-        }} else if (st === "idle") {{
-          emitStopOrBusy(sid, null, false);
+          enqueue({{ hook_event_name: "Interrupt", session_id: root }});
         }}
         return;
       }}
-      if (type === "session.idle") {{
-        emitStopOrBusy(sid, null, false);
-        return;
-      }}
-      if (
-        type === "permission.asked" ||
-        type === "permission.v2.asked" ||
-        type === "permission.updated"
-      ) {{
+    }}
+
+    if (hasLiveData || !isThisPane) return;
+
+    if (type === "session.status") {{
+      const st = data?.status ?? details?.properties?.status;
+      if (isStatusBusy(st)) {{
         clearPermTimer();
-        permTimer = setTimeout(() => {{
-          permTimer = null;
-          const canCheck = typeof ctx.data?.session?.permission?.list === "function";
-          if (!canCheck || hasPendingPrompt(sid)) {{
-            enqueue({{ hook_event_name: "PermissionRequest", session_id: sid }});
-          }}
-        }}, PERMISSION_SETTLE_MS);
-        permTimer.unref?.();
-        return;
-      }}
-      if (type === "form.created" || type === "question.asked" || type === "question.v2.asked") {{
+        enqueue({{ hook_event_name: "UserPromptSubmit", session_id: root }});
+      }} else if (isStatusIdle(st)) {{
         clearPermTimer();
-        enqueue({{ hook_event_name: "AskUserQuestion", session_id: sid }});
-        return;
+        enqueue({{ hook_event_name: "Stop", session_id: root }});
       }}
-      if (
-        type === "permission.replied" ||
-        type === "form.replied" ||
-        type === "form.cancelled" ||
-        type === "question.replied" ||
-        type === "question.rejected"
-      ) {{
-        clearPermTimer();
-        if (hasPendingPrompt(sid)) {{
-          enqueue({{ hook_event_name: "PermissionRequest", session_id: sid }});
-        }} else if (isFamilyBusy(sid)) {{
-          enqueue({{ hook_event_name: "PostToolUse", session_id: sid }});
-        }} else {{
-          enqueue({{ hook_event_name: "Stop", session_id: sid }});
-        }}
-      }}
+      return;
+    }}
+    if (type === "session.idle") {{
+      clearPermTimer();
+      enqueue({{ hook_event_name: "Stop", session_id: root }});
+      return;
+    }}
+    if (type === "permission.asked" || type === "permission.v2.asked" || type === "permission.updated") {{
+      clearPermTimer();
+      permTimer = setTimeout(() => {{
+        permTimer = null;
+        enqueue({{ hook_event_name: "PermissionRequest", session_id: root }});
+      }}, PERMISSION_SETTLE_MS);
+      permTimer.unref?.();
+      return;
+    }}
+    if (
+      type === "permission.replied" ||
+      type === "form.replied" ||
+      type === "form.cancelled" ||
+      type === "question.replied" ||
+      type === "question.rejected"
+    ) {{
+      clearPermTimer();
+      enqueue({{ hook_event_name: "PostToolUse", session_id: root }});
+    }}
+  }};
+
+  const unsub = ctx.data.listen((ev) => {{
+    if (disposed) return;
+    try {{
+      const details = ev?.details ?? ev;
+      if (!details || typeof details.type !== "string") return;
+      observeEvent(details);
+      publish();
     }} catch {{}}
   }});
 
-  enqueue({{ hook_event_name: "SessionStart", session_id: currentRouteSid() }});
-  return {{
-    dispose: () => {{
-      clearPermTimer();
-      try {{ unsub?.(); }} catch {{}}
-    }},
+  let tick = null;
+  if (hasLiveData) {{
+    tick = setInterval(() => {{
+      try {{ publish(); }} catch {{}}
+    }}, TUI_TICK_MS);
+    tick.unref?.();
+    publish();
+  }} else if (!memory.started) {{
+    setMemory((draft) => {{ draft.started = true; }});
+    enqueue({{ hook_event_name: "SessionStart", session_id: currentRouteRoot() }});
+  }}
+
+  return () => {{
+    disposed = true;
+    clearPermTimer();
+    if (tick !== null) {{
+      clearInterval(tick);
+      tick = null;
+    }}
+    try {{
+      if (typeof unsub === "function") unsub();
+    }} catch {{}}
   }};
 }}
 
 function setupServer(ctx) {{
+  let disposed = false;
   let permTimer = null;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
   const clearPermTimer = () => {{
     if (permTimer !== null) {{
       clearTimeout(permTimer);
@@ -603,19 +925,16 @@ function setupServer(ctx) {{
     }}
   }};
 
-  const unsub = ctx.event.subscribe((ev) => {{
+  const handleEvent = (ev) => {{
+    if (disposed) return;
     try {{
       const details = ev?.details ?? ev;
       const type = details?.type;
-      if (!type) return;
-      const sid =
-        details.sessionID ??
-        details.session_id ??
-        details.info?.id ??
-        details.properties?.sessionID ??
-        details.properties?.info?.id;
+      if (typeof type !== "string" || !type) return;
+      const data = eventData(details);
+      const sid = extractSessionId(details);
       if (type === "session.created") {{
-        if (!details.info?.parentID && !details.parentID) {{
+        if (!data?.parentID && !data?.info?.parentID && !details?.info?.parentID && !details?.parentID) {{
           enqueue({{ hook_event_name: "SessionStart", session_id: sid }});
         }}
         return;
@@ -664,6 +983,7 @@ function setupServer(ctx) {{
         return;
       }}
       if (type === "form.created" || type === "question.asked" || type === "question.v2.asked") {{
+        if (type === "form.created" && (data?.form?.sessionID === "global" || !sid)) return;
         clearPermTimer();
         enqueue({{ hook_event_name: "AskUserQuestion", session_id: sid }});
         return;
@@ -685,11 +1005,39 @@ function setupServer(ctx) {{
         enqueue({{ hook_event_name: fallback, session_id: sid }});
       }}
     }} catch {{}}
-  }});
+  }};
 
+  let unsub = null;
+  try {{
+    const sub = controller
+      ? ctx.event.subscribe({{ signal: controller.signal }})
+      : ctx.event.subscribe(handleEvent);
+    if (sub && typeof sub[Symbol.asyncIterator] === "function") {{
+      (async () => {{
+        try {{
+          for await (const ev of sub) {{
+            if (disposed || controller?.signal?.aborted) break;
+            handleEvent(ev);
+          }}
+        }} catch {{}}
+      }})();
+    }} else if (typeof sub === "function") {{
+      unsub = sub;
+    }} else if (controller) {{
+      const cbSub = ctx.event.subscribe(handleEvent);
+      if (typeof cbSub === "function") unsub = cbSub;
+    }}
+  }} catch {{
+    try {{
+      const cbSub = ctx.event.subscribe(handleEvent);
+      if (typeof cbSub === "function") unsub = cbSub;
+    }} catch {{}}
+  }}
+
+  let promptReg = null;
   if (typeof ctx.session?.hook === "function") {{
     try {{
-      ctx.session.hook("prompt", (input) => {{
+      promptReg = ctx.session.hook("prompt", (input) => {{
         try {{
           const sid = input?.sessionID ?? input?.session_id;
           const prompt = typeof input?.text === "string" ? input.text : undefined;
@@ -704,11 +1052,17 @@ function setupServer(ctx) {{
   }}
 
   enqueue({{ hook_event_name: "SessionStart" }});
-  return {{
-    dispose: () => {{
-      clearPermTimer();
-      try {{ unsub?.(); }} catch {{}}
-    }},
+  return () => {{
+    disposed = true;
+    clearPermTimer();
+    try {{ controller?.abort?.(); }} catch {{}}
+    try {{
+      if (typeof unsub === "function") unsub();
+    }} catch {{}}
+    try {{
+      if (typeof promptReg === "function") promptReg();
+      else promptReg?.dispose?.();
+    }} catch {{}}
   }};
 }}
 

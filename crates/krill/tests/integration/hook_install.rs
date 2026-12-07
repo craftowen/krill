@@ -639,6 +639,248 @@ if (!process.env.MK_PANE_ID) {
 }
 
 #[test]
+fn opencode_v2_tui_and_server_plugins_isolate_sessions_and_return_function_disposers() {
+    let Some(bun) = krill_proto::agent::which("bun", &std::env::var_os("PATH").unwrap_or_default())
+    else {
+        return;
+    };
+    let h = Home::new();
+    success(&h.run("install", "opencode", &["--yes"], ""));
+    let script = h.0.join("probe-v2.mjs");
+    fs::write(
+        &script,
+        r"
+import tuiPlugin from './.config/opencode/plugins/krill-tui/tui.js';
+import serverPlugin from './.config/opencode/plugins/krill.js';
+
+const events = [];
+Bun.spawn = (args, options) => {
+  if (args[1] !== 'hook' || args[2] !== 'opencode') throw Error('bad args: ' + JSON.stringify(args));
+  events.push(JSON.parse(new TextDecoder().decode(options.stdin)));
+  return { exited: Promise.resolve(0) };
+};
+const flush = () => new Promise((r) => setTimeout(r, 20));
+const assertEq = (a, b, msg) => {
+  const ja = JSON.stringify(a);
+  const jb = JSON.stringify(b);
+  if (ja !== jb) throw Error(`${msg}: expected ${jb}, got ${ja}`);
+};
+
+// 1. Outside a Krill pane: setup must still return a callable cleanup function and emit nothing.
+delete process.env.MK_PANE_ID;
+const outsideCleanup = tuiPlugin.setup({ ui: { router: { current: () => ({ type: 'home' }) } }, data: { listen: () => () => {} } });
+if (typeof outsideCleanup !== 'function') throw Error('outside cleanup must be a function');
+outsideCleanup();
+await flush();
+assertEq(events, [], 'outside pane should emit nothing');
+
+process.env.MK_PANE_ID = 'pane-test';
+
+// Helper to build a mock OpenCode v2 TUI context sharing one service event bus.
+function makeTuiCtx(initialRoute, state) {
+  let route = initialRoute;
+  const listeners = new Set();
+  const memStore = new Map();
+  return {
+    setRoute(r) { route = r; },
+    emit(details) {
+      for (const fn of listeners) fn({ details });
+    },
+    ctx: {
+      ui: { router: { current: () => route } },
+      storage: {
+        memory(key, { initial }) {
+          if (!memStore.has(key)) memStore.set(key, structuredClone(initial));
+          const obj = memStore.get(key);
+          return [obj, (fn) => fn(obj)];
+        },
+      },
+      data: {
+        listen(fn) {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        session: {
+          root: (id) => state.parents[id] || id,
+          family: (root) => Object.keys(state.parents).filter((id) => state.parents[id] === root),
+          status: (id) => state.status[id] || 'idle',
+          get: (id) => state.sessions[id] || null,
+          permission: { list: (id) => state.permissions[id] || [] },
+          form: { list: (id) => state.forms[id] || [] },
+        },
+      },
+    },
+  };
+}
+
+// 2. Home screen pane (#123990 scenario) must NOT react to another session's form.created / execution.
+{
+  events.length = 0;
+  const shared = {
+    parents: {},
+    status: { ses_other: 'running' },
+    sessions: {},
+    permissions: {},
+    forms: { ses_other: [{ id: 'f1', sessionID: 'ses_other' }] },
+  };
+  const homePane = makeTuiCtx({ type: 'home' }, shared);
+  const dispose = tuiPlugin.setup(homePane.ctx);
+  if (typeof dispose !== 'function') throw Error('TUI setup must return a cleanup function');
+  await flush();
+  assertEq(events, [{ hook_event_name: 'SessionStart' }], 'home pane initial boot');
+
+  events.length = 0;
+  homePane.emit({ type: 'session.execution.started', data: { sessionID: 'ses_other' } });
+  homePane.emit({ type: 'form.created', data: { form: { id: 'f1', sessionID: 'ses_other' } } });
+  homePane.emit({ type: 'permission.asked', data: { id: 'p1', sessionID: 'ses_other' } });
+  await flush();
+  assertEq(events, [], 'home pane must ignore other sessions');
+  dispose();
+}
+
+// 3. Idle pane viewing ses_old (#123939 scenario) must NOT react to ses_other's form.created.
+{
+  events.length = 0;
+  const shared = {
+    parents: {},
+    status: { ses_old: 'idle', ses_other: 'running' },
+    sessions: {},
+    permissions: {},
+    forms: { ses_other: [{ id: 'f1', sessionID: 'ses_other' }] },
+  };
+  const oldPane = makeTuiCtx({ type: 'session', sessionID: 'ses_old' }, shared);
+  const dispose = tuiPlugin.setup(oldPane.ctx);
+  await flush();
+  assertEq(events, [{ hook_event_name: 'SessionStart', session_id: 'ses_old' }], 'old pane boot');
+
+  events.length = 0;
+  oldPane.emit({ type: 'session.execution.started', data: { sessionID: 'ses_other' } });
+  oldPane.emit({ type: 'form.created', data: { form: { id: 'f1', sessionID: 'ses_other' } } });
+  await flush();
+  assertEq(events, [], 'idle pane must ignore other sessions');
+  dispose();
+}
+
+// 4. Active pane (#123973 scenario): prompt -> working -> form waiting -> reply PostToolUse -> idle Stop,
+//    plus global form ignored and hot-reload preserves state without spurious SessionStart.
+{
+  events.length = 0;
+  const shared = {
+    parents: {},
+    status: { ses_a: 'idle' },
+    sessions: { ses_a: { time: { idle: 100 } } },
+    permissions: {},
+    forms: {},
+  };
+  const pane = makeTuiCtx({ type: 'session', sessionID: 'ses_a' }, shared);
+  const dispose1 = tuiPlugin.setup(pane.ctx);
+  await flush();
+  assertEq(events, [{ hook_event_name: 'SessionStart', session_id: 'ses_a' }], 'active pane boot');
+
+  // Prompt enqueued & execution started
+  events.length = 0;
+  shared.status.ses_a = 'running';
+  pane.emit({
+    type: 'session.inbox.enqueued',
+    data: { sessionID: 'ses_a', item: { type: 'user', payload: { text: 'check phone call' } } },
+  });
+  await flush();
+  assertEq(
+    events,
+    [{ hook_event_name: 'UserPromptSubmit', session_id: 'ses_a', prompt: 'check phone call' }],
+    'active pane prompt submit',
+  );
+
+  // Global form must be ignored
+  events.length = 0;
+  shared.forms.ses_a = [{ id: 'fg', sessionID: 'global' }];
+  pane.emit({ type: 'form.created', data: { form: { id: 'fg', sessionID: 'global' } } });
+  await flush();
+  assertEq(events, [], 'global form must not trigger Waiting');
+
+  // Real session form -> AskUserQuestion
+  shared.forms.ses_a = [{ id: 'f1', sessionID: 'ses_a' }];
+  pane.emit({ type: 'form.created', data: { form: { id: 'f1', sessionID: 'ses_a' } } });
+  await flush();
+  assertEq(events, [{ hook_event_name: 'AskUserQuestion', session_id: 'ses_a' }], 'real form triggers Waiting');
+
+  // Hot-reload while waiting must NOT emit SessionStart or reset state
+  events.length = 0;
+  dispose1();
+  const dispose2 = tuiPlugin.setup(pane.ctx);
+  await flush();
+  assertEq(events, [], 'hot-reload while waiting must not emit SessionStart');
+
+  // User replies to form while session continues running -> PostToolUse
+  events.length = 0;
+  shared.forms.ses_a = [];
+  pane.emit({ type: 'form.replied', data: { id: 'f1', sessionID: 'ses_a' } });
+  await flush();
+  assertEq(events, [{ hook_event_name: 'PostToolUse', session_id: 'ses_a' }], 'form reply resumes working');
+
+  // Session fails -> Stop with ERROR
+  events.length = 0;
+  shared.status.ses_a = 'idle';
+  shared.sessions.ses_a = { outcome: 'failed', time: { idle: 200 } };
+  pane.emit({ type: 'session.execution.failed', data: { sessionID: 'ses_a', error: { message: 'boom' } } });
+  await flush();
+  assertEq(
+    events,
+    [{ hook_event_name: 'Stop', session_id: 'ses_a', terminationReason: 'ERROR', error: 'boom' }],
+    'failed turn reports error',
+  );
+
+  // Next turn interrupted -> Interrupt
+  events.length = 0;
+  shared.status.ses_a = 'running';
+  shared.sessions.ses_a = { time: { idle: 200 } };
+  pane.emit({ type: 'session.execution.started', data: { sessionID: 'ses_a' } });
+  await flush();
+  assertEq(events, [{ hook_event_name: 'UserPromptSubmit', session_id: 'ses_a' }], 'next turn working');
+
+  events.length = 0;
+  shared.status.ses_a = 'idle';
+  shared.sessions.ses_a = { outcome: 'interrupted', time: { idle: 300 } };
+  pane.emit({ type: 'session.execution.interrupted', data: { sessionID: 'ses_a' } });
+  await flush();
+  assertEq(events, [{ hook_event_name: 'Interrupt', session_id: 'ses_a' }], 'interrupted turn reports Interrupt');
+  dispose2();
+}
+
+// 5. Server mode with OpenCode v2 async-iterable ctx.event.subscribe({ signal })
+{
+  events.length = 0;
+  let aborted = false;
+  async function* gen(signal) {
+    signal.addEventListener('abort', () => { aborted = true; });
+    yield { type: 'session.execution.started', data: { sessionID: 'ses_srv' } };
+    yield { type: 'form.created', data: { form: { id: 'fg', sessionID: 'global' } } };
+    yield { type: 'form.created', data: { form: { id: 'f2', sessionID: 'ses_srv' } } };
+    yield { type: 'session.execution.succeeded', data: { sessionID: 'ses_srv' } };
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  const dispose = serverPlugin.setup({
+    event: { subscribe: ({ signal }) => gen(signal) },
+  });
+  if (typeof dispose !== 'function') throw Error('server setup must return a cleanup function');
+  await new Promise((r) => setTimeout(r, 40));
+  dispose();
+  if (!aborted) throw Error('server cleanup must abort event subscription');
+  assertEq(
+    events.some((e) => e.hook_event_name === 'Stop' && e.session_id === 'ses_srv'),
+    true,
+    'server async iterable should deliver Stop for ses_srv',
+  );
+}
+",
+    )
+    .unwrap();
+    let mut c = Command::new(bun);
+    c.arg(script).env("HOME", &h.0);
+    success(&output(&mut c, ""));
+}
+
+#[test]
 fn agy_hook_install_roundtrip_and_pre_tool_use_response() {
     let h = Home::new();
     let original = json!({
