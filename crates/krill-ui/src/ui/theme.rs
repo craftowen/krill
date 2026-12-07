@@ -745,7 +745,6 @@ pub enum DarkUiTheme {
     Mocha,
     RosePine,
     Trench,
-    #[default]
     Graphite,
     Pine,
     Amethyst,
@@ -755,11 +754,13 @@ pub enum DarkUiTheme {
     Abyss,
     Tidepool,
     Glow,
+    #[default]
     Midnight,
 }
 
 impl DarkUiTheme {
     pub const ALL: [Self; 14] = [
+        Self::Midnight,
         Self::TokyoNight,
         Self::Mocha,
         Self::RosePine,
@@ -773,7 +774,6 @@ impl DarkUiTheme {
         Self::Abyss,
         Self::Tidepool,
         Self::Glow,
-        Self::Midnight,
     ];
 
     #[must_use]
@@ -1212,11 +1212,11 @@ pub fn terminal_theme(cx: &App) -> TerminalTheme {
     terminal_theme_for_mode(mode, &current_theme_settings(cx))
 }
 
-/// 주어진 [`ThemeMode`]의 기본 팔레트(흑연·[`LIGHT`]). 설정 테마는 [`palette`]가 반영한다.
+/// 주어진 [`ThemeMode`]의 기본 팔레트(자정·[`LIGHT`]). 설정 테마는 [`palette`]가 반영한다.
 #[inline]
 pub const fn palette_for(mode: ThemeMode) -> &'static Palette {
     if matches!(mode, ThemeMode::Dark) {
-        &GRAPHITE
+        &MIDNIGHT
     } else {
         &LIGHT
     }
@@ -1224,7 +1224,7 @@ pub const fn palette_for(mode: ThemeMode) -> &'static Palette {
 
 /// [`apply`]가 설정 테마(`ui_theme_dark`·`ui_theme_light`)로 고른 [`Palette`]를 돌려준다. [`apply`] 전에는 활성
 /// [`ThemeMode`]의 기본 팔레트다.
-/// `gpui_component::init`를 부르지 않은 단위 테스트에서도 패닉 없이 흑연 팔레트로 동작한다.
+/// `gpui_component::init`를 부르지 않은 단위 테스트에서도 패닉 없이 자정 팔레트로 동작한다.
 #[inline]
 pub fn palette(cx: &App) -> &'static Palette {
     if let Some(active) = cx.try_global::<ActivePalette>() {
@@ -1232,7 +1232,7 @@ pub fn palette(cx: &App) -> &'static Palette {
     } else if cx.has_global::<Theme>() {
         palette_for(cx.theme().mode)
     } else {
-        &GRAPHITE
+        &MIDNIGHT
     }
 }
 
@@ -1484,7 +1484,7 @@ mod tests {
         assert!(light.foreground.l < 0.15);
         assert!(dark.foreground.l > 0.90);
         assert_eq!(light, &LIGHT);
-        assert_eq!(dark, &GRAPHITE);
+        assert_eq!(dark, &MIDNIGHT);
     }
 
     #[gpui::test]
@@ -1493,10 +1493,10 @@ mod tests {
             gpui_component::init(cx);
             apply(ThemeMode::Dark, cx);
             assert_eq!(cx.theme().mode, ThemeMode::Dark);
-            assert_eq!(cx.theme().background, GRAPHITE.background);
-            assert_eq!(cx.theme().sidebar, GRAPHITE.sidebar);
-            assert_eq!(cx.theme().tab_bar, GRAPHITE.tab_bar());
-            assert_eq!(cx.theme().tab_active, GRAPHITE.tab_active());
+            assert_eq!(cx.theme().background, MIDNIGHT.background);
+            assert_eq!(cx.theme().sidebar, MIDNIGHT.sidebar);
+            assert_eq!(cx.theme().tab_bar, MIDNIGHT.tab_bar());
+            assert_eq!(cx.theme().tab_active, MIDNIGHT.tab_active());
             assert_eq!(cx.theme().radius, RADIUS_SM);
             assert_ne!(cx.theme().button, cx.theme().button_hover);
             assert_ne!(cx.theme().button_hover, cx.theme().button_active);
@@ -1701,7 +1701,7 @@ mod tests {
     /// 앱 테마마다 자기 팔레트를 쓰고, 짝 터미널 테마는 같은 밝기(다크·라이트)의 내장 테마다.
     #[test]
     fn ui_themes_map_to_palettes_and_paired_terminal_themes() {
-        assert_eq!(DarkUiTheme::default().palette(), &GRAPHITE);
+        assert_eq!(DarkUiTheme::default().palette(), &MIDNIGHT);
         assert_eq!(LightUiTheme::default().palette(), &LIGHT);
         for theme in DarkUiTheme::ALL {
             let p = theme.palette();
