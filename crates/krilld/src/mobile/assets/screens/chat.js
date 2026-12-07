@@ -3104,7 +3104,7 @@ return true;
 async function refreshStatus(force = false) {
 if (!active() || !capability("chat_composer") || state.cached || state.connection?.phase !== "ready") return;
 const binding = scope(), generation = entry.generation, owner = ctx.transport, linkEpoch = state.connection?.generation;
-if (statusFlight?.binding === binding) return statusFlight.promise;
+if (statusFlight?.binding === binding) return force ? statusFlight.promise : statusFlight.promise.catch(() => {});
 const hasLiveMeta = hasSettledComposerMeta(entry.composerStatus),
 probes = entry.composerProbes || 0,
 ttl = hasLiveMeta || probes >= 12 ? 15000 : probes <= 1 ? 700 : 1500;
