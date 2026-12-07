@@ -274,7 +274,6 @@ impl View {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         self.ensure_per_item_inputs(&item.uid, window, cx);
-        self.ensure_pr_reads(item, cx);
         // Orca `#47076`: keep an asking comment expanded even after it is answered.
         if let Some(ask) = waiting_question_with_skipped(item, &self.items.skipped_asks)
             && self.items.asked_here.insert(ask.id)

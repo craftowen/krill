@@ -856,6 +856,17 @@ fn key_override_and_unbind(cx: &mut TestAppContext) {
         assert!(bindings(own_bindings(), &bad, cx).is_err());
         let bad = Keys::parse("[bindings]\n\"cmd-k\" = 3").unwrap();
         assert!(bindings(own_bindings(), &bad, cx).is_err());
+
+        // 없앤 동작(2026-12-07 변경 사항 탭)이 남은 keys.toml도 거부하지 않고 나머지 재정의를 적용한다.
+        let stale = Keys::parse(
+            "[bindings]\n\"cmd-shift-g\" = \"shell::ToggleChanges\"\n\"cmd-k\" = \"test::Probe\"",
+        )
+        .unwrap();
+        let b = bindings(own_bindings(), &stale, cx).unwrap();
+        let typed = [Keystroke::parse("cmd-k").unwrap()];
+        assert!(b.iter().any(
+            |b| b.action().name() == Probe.name() && b.match_keystrokes(&typed) == Some(false)
+        ));
     });
 }
 
@@ -3199,12 +3210,13 @@ fn owe660_recorder_records_conflicts_and_resets(cx: &mut TestAppContext) {
 /// OWE-799: 단축키 액션이 6개 기능 영역 카테고리에 빠짐없이 분류되고, 로컬 검색·수정 여부가 정확히 판별된다.
 /// (OWE-868에서 `shell::FindNext`·`shell::FindPrev`, OWE-848에서 `shell::ToggleChanges`,
 /// OWE-862에서 `shell::CommandPalette`, OWE-871에서 `shell::FocusPane{Left,Right,Up,Down}`,
-/// v0.3.26에서 `shell::ResizePane{Left,Right,Up,Down}`·`shell::RenamePane`이 추가되어 65개가 되었다.)
+/// v0.3.26에서 `shell::ResizePane{Left,Right,Up,Down}`·`shell::RenamePane`이 추가되어 65개가 되었고,
+/// 2026-12-07에 변경 사항 탭과 함께 `shell::ToggleChanges`를 없애 64개다.)
 #[test]
 fn owe799_category_mapping_and_search_matching() {
     use shortcuts::{ACTIONS, Category, action_category, is_modified, matches_query};
 
-    assert_eq!(ACTIONS.len(), 65);
+    assert_eq!(ACTIONS.len(), 64);
     for &cat in Category::ALL {
         let count = ACTIONS
             .iter()
@@ -3233,7 +3245,7 @@ fn owe799_category_mapping_and_search_matching() {
     ] {
         assert_eq!(action_category(action), Category::Terminal, "{action}");
     }
-    assert_eq!(action_category("shell::ToggleChanges"), Category::Panels);
+    assert_eq!(action_category("shell::ToggleExplorer"), Category::Panels);
 
     let cur = vec!["cmd-y".to_owned()];
     let def = vec!["cmd-=".to_owned()];

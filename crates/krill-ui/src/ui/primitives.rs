@@ -1397,13 +1397,10 @@ mod tests {
                 catalog::artifacts::SHARE_BUTTON,
                 catalog::artifacts::SHARING,
             ),
+            (catalog::import_bot::CREATE, catalog::import_bot::CREATING),
             (
-                catalog::pull_request::AI_GENERATE,
-                catalog::pull_request::AI_GENERATING,
-            ),
-            (
-                catalog::pull_request::SUBMIT,
-                catalog::pull_request::SUBMITTING,
+                catalog::bots::NB_CREATE_SHORT,
+                catalog::bots::NB_CREATING_SHORT,
             ),
         ];
         for language in [Language::Ko, Language::En] {

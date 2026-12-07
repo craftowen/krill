@@ -527,34 +527,28 @@ fn cmd_click_terminal_path_opens_editor_at_line(cx: &mut TestAppContext) {
     );
 }
 
-/// OWE-732(MK-178): `⌘⇧E` 파일 탐색기 토글 단축키와 `krill file open|diff` 요청 큐 통합 검증.
+/// OWE-732(MK-178): `⌘⇧E` 파일 탐색기 토글 단축키와 `krill file open` 요청 큐 통합 검증.
+/// 변경 사항 탭을 없앤 뒤(2026-12-07) 옛 CLI가 남긴 `diff` 요청은 파일을 연다.
 #[gpui::test]
-fn toggle_explorer_shortcut_and_cli_file_open_diff_requests_work(cx: &mut TestAppContext) {
+fn toggle_explorer_shortcut_and_cli_file_open_requests_work(cx: &mut TestAppContext) {
     let dir = TempDir::new("cli-explorer");
     fs::create_dir_all(dir.0.join("src")).unwrap();
     let file = dir.0.join("src/lib.rs");
     fs::write(&file, "line1\n    line2_col5\nline3\n").unwrap();
-    let diff_target = dir.0.join("src/staged.rs");
-    fs::write(&diff_target, "pub fn staged() {}\n").unwrap();
+    let legacy_diff = dir.0.join("src/staged.rs");
+    fs::write(&legacy_diff, "pub fn staged() {}\n").unwrap();
 
     let layout_file = state_path("files-cli-explorer");
     let state_dir = layout_file.parent().unwrap().to_path_buf();
     fs::create_dir_all(&state_dir).unwrap();
     let (view, cx) = open(cx, layout_file);
 
-    // 1. `cmd-shift-e` switches right panel to `Files` tab, second press collapses, third reopens on `Files`.
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).diff.read(cx).active_tab()),
-        krill_app_core::diff::PanelTab::Changes
-    );
-    cx.simulate_keystrokes("cmd-shift-e");
-    cx.run_until_parked();
+    // 1. The right panel starts open on `Files`; `cmd-shift-e` collapses it and a second press reopens on `Files`.
     assert!(!cx.update(|_, cx| view.read(cx).panel_collapsed));
     assert_eq!(
         cx.update(|_, cx| view.read(cx).diff.read(cx).active_tab()),
         krill_app_core::diff::PanelTab::Files
     );
-
     cx.simulate_keystrokes("cmd-shift-e");
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).panel_collapsed));
@@ -567,14 +561,23 @@ fn toggle_explorer_shortcut_and_cli_file_open_diff_requests_work(cx: &mut TestAp
         krill_app_core::diff::PanelTab::Files
     );
 
-    // 2. Write `file-requests.json` queue (as `krill file open` and `krill file diff --staged` do)
-    // and verify the running shell consumes it, opens `src/lib.rs` at line 2 col 5, and opens
-    // `src/staged.rs` in the right Diff panel (`Comparison::Index`).
+    // 2. Write `file-requests.json` queue (a legacy `diff` request, then `krill file open`) and verify
+    // the running shell consumes it, opens `src/staged.rs`, and focuses `src/lib.rs` at line 2 col 5.
     let queue_json = serde_json::json!({
         "next_id": 3,
         "requests": [
             {
                 "id": 1,
+                "kind": "diff",
+                "worktree": dir.0,
+                "path": legacy_diff,
+                "relative_path": "src/staged.rs",
+                "staged": true,
+                "focus": false,
+                "created_at_ms": 1
+            },
+            {
+                "id": 2,
                 "kind": "open",
                 "worktree": dir.0,
                 "path": file,
@@ -582,16 +585,6 @@ fn toggle_explorer_shortcut_and_cli_file_open_diff_requests_work(cx: &mut TestAp
                 "line": 2,
                 "column": 5,
                 "staged": false,
-                "focus": false,
-                "created_at_ms": 1
-            },
-            {
-                "id": 2,
-                "kind": "diff",
-                "worktree": dir.0,
-                "path": diff_target,
-                "relative_path": "src/staged.rs",
-                "staged": true,
                 "focus": false,
                 "created_at_ms": 2
             }
@@ -603,6 +596,12 @@ fn toggle_explorer_shortcut_and_cli_file_open_diff_requests_work(cx: &mut TestAp
     tick(cx);
 
     assert!(!req_file.exists(), "file-requests.json must be consumed");
+    assert!(
+        layout_of(&view, cx)
+            .files()
+            .any(|(_, path)| path == legacy_diff.as_path()),
+        "legacy diff request must open the file"
+    );
     let opened = layout_of(&view, cx).active_tab().focused;
     assert_eq!(layout_of(&view, cx).file(opened), Some(file.as_path()));
     let cursor = cx.update(|_, cx| {
@@ -610,20 +609,6 @@ fn toggle_explorer_shortcut_and_cli_file_open_diff_requests_work(cx: &mut TestAp
         state.read(cx).cursor_position()
     });
     assert_eq!(cursor, gpui_component::input::Position::new(1, 4));
-
-    assert!(!cx.update(|_, cx| view.read(cx).panel_collapsed));
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).diff.read(cx).active_tab()),
-        krill_app_core::diff::PanelTab::Changes
-    );
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).diff.read(cx).comparison()),
-        krill_app_core::diff::Comparison::Index
-    );
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).diff.read(cx).selected_path()),
-        Some("src/staged.rs".to_owned())
-    );
 }
 
 #[gpui::test]
@@ -650,7 +635,7 @@ fn cmd_shift_f_toggles_search_and_match_click_moves_editor_cursor(cx: &mut TestA
     assert!(!cx.update(|_, cx| view.read(cx).panel_collapsed));
     assert_eq!(
         cx.update(|_, cx| view.read(cx).diff.read(cx).active_tab()),
-        krill_app_core::diff::PanelTab::Changes
+        krill_app_core::diff::PanelTab::Files
     );
 
     // 1. Pressing `cmd-shift-f` switches the right panel to `PanelTab::Search`.

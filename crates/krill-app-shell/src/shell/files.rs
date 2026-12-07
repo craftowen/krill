@@ -33,6 +33,7 @@ const MAX_REQUEST_FILE_BYTES: u64 = 256 * 1024;
 #[serde(rename_all = "snake_case")]
 pub(super) enum CliFileActionKind {
     Open,
+    /// 옛 CLI(`krill file diff`)가 남긴 항목. 변경 사항 탭을 없앤 뒤(2026-12-07) 파일 열기로 처리한다.
     Diff,
 }
 
@@ -48,8 +49,6 @@ pub(super) struct CliFileRequest {
     pub line: Option<u32>,
     #[serde(default)]
     pub column: Option<u32>,
-    #[serde(default)]
-    pub staged: bool,
     #[serde(default)]
     pub focus: bool,
 }
@@ -737,8 +736,6 @@ impl Shell {
             .then_some(ws.folder)
             .filter(|f| !f.as_os_str().is_empty());
         self.close_settings(None, cx);
-        self.diff
-            .update(cx, krill_app_core::diff::Panel::clear_selection);
         self.change(true, cx, move |l| {
             let pane = l.open_file_on(host, path);
             if l.launch(pane).is_none_or(|c| c.cwd.is_empty())
@@ -774,8 +771,6 @@ impl Shell {
             .then_some(ws.folder)
             .filter(|f| !f.as_os_str().is_empty());
         self.close_settings(None, cx);
-        self.diff
-            .update(cx, krill_app_core::diff::Panel::clear_selection);
         let tabs = self.workspace_tabs(cx);
         self.change(true, cx, move |l| {
             let pane = l.open_file_preview_on(host, path, &tabs);
@@ -2203,7 +2198,7 @@ impl Shell {
         }
     }
 
-    /// `krill file open|diff` CLI가 상태 디렉터리(`file-requests.json`)에 넣은 요청을 소비한다.
+    /// `krill file open` CLI가 상태 디렉터리(`file-requests.json`)에 넣은 요청을 소비한다.
     pub(super) fn apply_file_requests(
         &mut self,
         requests: Vec<CliFileRequest>,
@@ -2218,30 +2213,12 @@ impl Shell {
                 window.activate_window();
             }
             match req.kind {
-                CliFileActionKind::Open => {
+                // 옛 CLI의 `krill file diff` 항목은 변경 사항 탭을 없앤 뒤(2026-12-07) 파일을 연다.
+                CliFileActionKind::Open | CliFileActionKind::Diff => {
                     self.files.goto = req
                         .line
                         .map(|line| (req.path.clone(), line, req.column.unwrap_or(1)));
                     self.open_file_on(krill_app_core::hosts::HostId::Local, req.path, cx);
-                }
-                CliFileActionKind::Diff => {
-                    self.close_settings(Some(window), cx);
-                    if self.panel_collapsed {
-                        self.panel_collapsed = false;
-                        self.layout.panel_collapsed = false;
-                        self.save();
-                    }
-                    let worktree = req.worktree;
-                    let rel = req.relative_path;
-                    let staged = req.staged;
-                    let local_target = self.local_target();
-                    self.diff.update(cx, |d, cx| {
-                        if let Some(target) = local_target {
-                            d.connect(target, cx);
-                        }
-                        d.set_visible(true, cx);
-                        d.open_diff_file(worktree, &rel, staged, cx);
-                    });
                 }
             }
         }
@@ -2324,7 +2301,7 @@ impl Shell {
                     .is_none_or(|p| self.layout.file(p).is_none())
                     && bar.read(cx).is_focused(window, cx)
             });
-            if !self.has_workspace_focus_blocker(cx) && !search_focused {
+            if !self.has_workspace_focus_blocker() && !search_focused {
                 self.files.refocus = false;
                 let focused = self.layout.focused();
                 let editor = focused

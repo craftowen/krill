@@ -103,8 +103,8 @@ Quit, crash, or update `krill-app` while your agents keep working in the backgro
 </td>
 <td width="50%" valign="top">
 
-### 5. Parallel Git Worktrees &amp; Diff Review
-Create an isolated Git worktree per task from the sidebar or via `krill worktree new`, review repository setup scripts before running them, inspect changes across 5 review tabs (`Changes`, `Files`, `Search`, `Checks`, `History`), and drop inline diff comments right beside the terminal.
+### 5. Parallel Git Worktrees
+Create an isolated Git worktree per task from the sidebar or via `krill worktree new`, review repository setup scripts before running them, and browse files, search the workspace, and reopen past conversations from 3 tabs (`Files`, `Search`, `History`) right beside the terminal.
 
 [Getting Started →](GETTING_STARTED.md)
 

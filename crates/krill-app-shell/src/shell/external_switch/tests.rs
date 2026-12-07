@@ -155,6 +155,8 @@ fn remote_switch<'a>(
     cx.update(|cx| cx.set_reduce_motion(true));
     let (view, cx) = open(cx, state_path(name));
     set_policy(cx, policy);
+    // 정책 변경이 부른 로컬 새로고침의 호스트 동기화는 모르는 원격 대상을 지운다. 끝난 뒤 등록한다.
+    cx.run_until_parked();
     let host = HostId::Remote("studio".into());
     view.update(cx, |s, cx| {
         s.host_targets.insert(

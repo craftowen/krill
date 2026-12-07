@@ -38,7 +38,6 @@ mod ipc;
 pub mod lineage;
 pub mod options;
 mod path_identity;
-mod pr;
 mod profiles;
 mod session_order;
 mod startup;
@@ -48,7 +47,7 @@ mod viewport;
 pub use async_state::flush_file_io;
 pub use lineage::{MAX_LINEAGE_DEPTH, can_assign_parent};
 pub use options::{
-    CardLayout, CardProperties, CardProperty, GroupBy, GroupKey, PrGroup, SortBy, WorkspaceFilters,
+    CardLayout, CardProperties, CardProperty, GroupBy, GroupKey, SortBy, WorkspaceFilters,
     WorkspaceOptions,
 };
 
@@ -640,7 +639,7 @@ fn save_read_done(
 pub(crate) struct UiExpansionState {
     #[serde(default)]
     pub collapsed: BTreeSet<PathBuf>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "options::deserialize_group_keys")]
     pub collapsed_groups: BTreeSet<GroupKey>,
     #[serde(default)]
     pub collapsed_hosts: BTreeSet<HostId>,
@@ -1051,10 +1050,6 @@ pub struct Sidebar {
     session_order: BTreeMap<HostId, BTreeMap<SessionId, usize>>,
     row_hosts: Vec<HostId>,
     action_host: Option<HostId>,
-    prs: BTreeMap<PathBuf, crate::pull_request::Status>,
-    pr_guidance_dismissed: bool,
-    pr_task: Option<Task<()>>,
-    pr_service: Option<Arc<crate::pull_request::Service>>,
     rows: Vec<Row>,
     /// 논리 세션 행 → 카드 머리줄. 렌더 중 계보를 매번 역탐색하지 않는다.
     card_parents: Vec<Option<usize>>,
@@ -1418,10 +1413,6 @@ impl Sidebar {
             session_order: BTreeMap::new(),
             row_hosts: Vec::new(),
             action_host: None,
-            prs: BTreeMap::new(),
-            pr_guidance_dismissed: false,
-            pr_task: None,
-            pr_service: None,
             rows: Vec::new(),
             card_parents: Vec::new(),
             prefs,
@@ -3319,22 +3310,6 @@ impl Sidebar {
                         uncollapsed = true;
                     }
                 }
-                GroupBy::PrStatus => {
-                    let pr_group = if host.is_local() {
-                        let has_cp = self
-                            .disk
-                            .store
-                            .prs
-                            .get(wt.to_string_lossy().as_ref())
-                            .is_some_and(|&pr| pr > 0);
-                        options::PrGroup::from_status(self.prs.get(wt), has_cp)
-                    } else {
-                        options::PrGroup::from_status(None, false)
-                    };
-                    if self.collapsed_groups.remove(&GroupKey::PrStatus(pr_group)) {
-                        uncollapsed = true;
-                    }
-                }
                 GroupBy::Repo | GroupBy::None => {}
             }
         }
@@ -4239,7 +4214,6 @@ impl Sidebar {
 
     pub fn connect(&mut self, target: impl Into<HostTarget>, cx: &mut Context<Self>) {
         self.connect_source(Arc::new(ipc::Socket::new(target)), cx);
-        self.connect_pr(crate::pull_request::shared(), cx);
     }
 
     pub fn connect_source(&mut self, source: Arc<dyn Source>, cx: &mut Context<Self>) {
@@ -5723,25 +5697,6 @@ impl Sidebar {
 
     pub fn clear_notice(&mut self, cx: &mut Context<Self>) {
         if self.notice.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    /// PR CLI(gh) 미설치/인증 안내 문구(셸 우하단 토스트 동기화용).
-    #[must_use]
-    pub fn pr_guidance(&self) -> Option<&'static str> {
-        (!self.pr_guidance_dismissed)
-            .then(|| {
-                self.prs
-                    .values()
-                    .find_map(crate::pull_request::Status::guidance)
-            })
-            .flatten()
-    }
-
-    pub fn dismiss_pr_guidance(&mut self, cx: &mut Context<Self>) {
-        if !self.pr_guidance_dismissed {
-            self.pr_guidance_dismissed = true;
             cx.notify();
         }
     }

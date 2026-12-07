@@ -1014,6 +1014,9 @@ impl Keys {
     }
 }
 
+/// 없앤 동작. `keys.toml`에 남아 있어도 파일 전체를 거부하지 않고 건너뛴다(2026-12-07 변경 사항 탭 제거).
+const REMOVED_ACTIONS: &[&str] = &["shell::ToggleChanges"];
+
 /// 기본 바인딩(`defaults`) 위에 `keys`를 얹은 최종 바인딩. 재정의는 같은 액션의 기본 바인딩과 같은 문맥에
 /// 걸어(깊이가 같아야 나중 것이 이긴다) 기본 키를 대신한다. 빈 이름은 그 키의 기본 바인딩을 모두 빼고,
 /// `[disabled]`는 그 액션의 기본 바인딩만 뺀다.
@@ -1056,6 +1059,9 @@ pub fn bindings(
         let typed = parse(key)?;
         if name.is_empty() {
             out.retain(|b| b.match_keystrokes(&typed) != Some(false));
+            continue;
+        }
+        if REMOVED_ACTIONS.contains(&name) {
             continue;
         }
         let action = cx

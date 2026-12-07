@@ -359,7 +359,6 @@ impl Shell {
         self.sync_cursor_blink(active && self.terminal_focus_owned, cx);
         krill_app_core::alert::set_active(active, cx);
         self.sidebar.update(cx, |s, cx| s.set_active(active, cx));
-        self.diff.update(cx, |d, cx| d.set_active(active, cx));
         cx.notify();
     }
 

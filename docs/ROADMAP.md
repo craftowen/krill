@@ -76,8 +76,8 @@
 | MK-050 | 다중 클라이언트 역할과 크기 규칙(interactive/observer, latest) | M3 | P1 | 앱 + CLI interactive + observer 2개에서 크기 규칙·입력 순서·observer 쓰기 거부 | MK-023 | T2#17 | OWE-415 |
 | MK-051 | 프로세스 그룹 종료 단계와 탈출 후손 스윕, 세션 상한 256 | M3 | P1 | setsid 후손까지 정리, 257번째 세션 명확한 오류 | MK-018 | T2#18 | OWE-416 |
 | MK-052 | 세션 재개: resume 버튼(claude --resume, codex resume) + Restart 칩 | M3 | P1 | 데몬 강제 종료·재부팅 뒤 같은 대화 재개 | MK-032, MK-040, MK-048 | T1#18, T4-22 | OWE-417 |
-| MK-053 | 변경 파일·numstat(FSEvents, 1000개 제한, 숨김 시 정지) | M3 | P1 | 저장 후 4초 안 갱신(디바운스·최소 간격 3초와 일치), 창 숨김 시 git 호출 0, 앱 상주 증가 < 10MB, 1000개 상한 도달 시 자식 정리 | MK-041 | T4-17 | OWE-418 |
-| MK-054 | 읽기 전용 diff 뷰(가상 스크롤, 문법 강조) | M3 | P1 | 5,000줄 diff 60fps, 앱 +20MB 이하 | MK-030, MK-053 | T3#20, T3 S8 | OWE-419 |
+| MK-053 | 변경 파일·numstat(FSEvents, 1000개 제한, 숨김 시 정지; 데스크톱 변경 패널은 제거됨, 2026-12-07 미니멀 정리, 데몬 감시·사이드바·모바일·CLI는 유지) | M3 | P1 | 저장 후 4초 안 갱신(디바운스·최소 간격 3초와 일치), 창 숨김 시 git 호출 0, 앱 상주 증가 < 10MB, 1000개 상한 도달 시 자식 정리 | MK-041 | T4-17 | OWE-418 |
+| MK-054 | 읽기 전용 diff 뷰(가상 스크롤, 문법 강조; 데스크톱은 제거됨, 2026-12-07 미니멀 정리, 모바일 diff는 유지) | M3 | P1 | 5,000줄 diff 60fps, 앱 +20MB 이하 | MK-030, MK-053 | T3#20, T3 S8 | OWE-419 |
 | MK-055 | Open in(VS Code·Cursor·Zed·Finder) + 비-git 폴더 세션 | M3 | P1 | Open in 동작, git 아닌 폴더에서 에이전트 실행 | MK-042 | T1#20 | OWE-420 |
 | MK-056 | 한글·이모지 바이트열 퍼징(데몬 파서 + 렌더 셰이핑) | M3 | P1 | 1시간 퍼징 panic 0 | MK-019, MK-027 | T3#16 | OWE-421 |
 | MK-057 | Jump 팔레트(Cmd+J) 퍼지 검색 | M3 | P2 | 한글 IME 입력, 1,000개 항목 응답 ≤ 50ms | MK-028, MK-046 | T3#19, T1#19 | OWE-422 |
@@ -108,12 +108,12 @@
 | MK-082 | 에이전트 세션 히스토리(요청 시 스캔) | M5 | P2 | 과거 세션 목록에서 Resume, 상주 프로세스 없음 | MK-052 | T1#30 | OWE-447 |
 | MK-083 | `claude agents --json` 연동 | M5 | P2 | agent view 백그라운드 세션이 사이드바에 상태와 함께 표시 | MK-039 | T1#31 | OWE-448 |
 | MK-084 | 사용량·레이트리밋 표시(Claude·Codex 로컬 파일) | M5 | P2 | 상태바에 5시간·주간 사용률, 80% 경고 | MK-039 | T1#32 | OWE-449 |
-| MK-085 | diff 줄 주석 → 에이전트에 보내기 | M5 | P2 | 주석을 모아 프롬프트 1개로 주입 | MK-054 | T1#33, T3#28 | OWE-450 |
+| MK-085 | diff 줄 주석 → 에이전트에 보내기(제거됨, 2026-12-07 미니멀 정리) | M5 | P2 | 주석을 모아 프롬프트 1개로 주입 | MK-054 | T1#33, T3#28 | OWE-450 |
 | MK-086 | 알림 웹훅(ntfy·Telegram·Discord, 본문 제외; 제거됨, 2026-11-03 0.3 필수 기능 정리) | M5 | P2 | 완료 이벤트 POST, 재시도 1회, 출력 본문 미포함 | MK-044 | T1#34 | OWE-451 |
 | MK-087 | 메뉴바 아이콘 + 앱 꺼진 상태 알림 | M5 | P2 | 창을 닫아도 working·대기 수 표시, 앱 종료 상태에서 권한 요청 알림 | MK-044 | T1#35, T4-38 | OWE-452 |
-| MK-088 | Git 변경 패널·커밋 UI | M5 | P2 | 스테이징·언스테이징·커밋이 UI에서 끝남 | MK-054 | T3#21 | OWE-453 |
+| MK-088 | Git 변경 패널·커밋 UI(제거됨, 2026-12-07 미니멀 정리) | M5 | P2 | 스테이징·언스테이징·커밋이 UI에서 끝남 | MK-054 | T3#21 | OWE-453 |
 | MK-089 | 사용 통계 기본 활성(2026-10-27 사용자 지시로 opt-in 변경, DO_NOT_TRACK 유지) | M5 | P2 | 설치·실행·일별 입력 활동의 닫힌 스키마, 상한 큐·백그라운드 전송, 비활성화 시 수집 중단, 인증된 운영 조회. 수집기 배포·새 앱 배포는 별도 | MK-077 | T4-34 | OWE-454 |
-| MK-090 | PR 상태 배지 + PR 만들기(gh, 페이싱) | M5 | P2 | 배지 표시, 요청 ≤ 20회/5분, gh 없으면 안내 | MK-042 | T4-35 | OWE-455 |
+| MK-090 | PR 상태 배지 + PR 만들기(gh, 페이싱; 제거됨, 2026-12-07 미니멀 정리) | M5 | P2 | 배지 표시, 요청 ≤ 20회/5분, gh 없으면 안내 | MK-042 | T4-35 | OWE-455 |
 | MK-091 | 에이전트 프로필·화면 규칙 원격 갱신(서명된 규칙 파일) | M5 | P2 | 앱 업데이트 없이 규칙 교체, 서명 틀리면 거부 | MK-049 | T4-37 | OWE-456 |
 | MK-092 | Quick Commands + Copy Context | M5 | P3 | 저장 명령 클릭 주입, 최근 출력 N줄 복사 | MK-030 | T1#36 | OWE-457 |
 | MK-093 | 워크트리 코멘트(`krill set --comment`) + 외부 워크트리 감지 | M5 | P3 | CLI 코멘트가 사이드바에 표시, .claude/worktrees 숨김 카드 | MK-045, MK-046 | T1#37 | OWE-458 |
@@ -172,14 +172,14 @@
 | MK-175 | 워크스페이스 디스크 용량 분석(`Space`) & 머지된 워크트리 일괄 클린업(`Cleanup`) | M10 | P1 | 워크트리별 용량 측정 및 PR 머지·경과일·clean 조건별 일괄 정리 CLI/GUI 테스트 통과, `scripts/check.sh` 0 | MK-043, MK-090 | M10 | OWE-729 |
 | MK-176 | 부모-자식 워크트리 계보 트리(`Worktree Lineage`) & 워크트리 탐색 히스토리(`Back`/`Forward` `⌘⌥←/→`) | M10 | P1 | 부모-자식 워크트리 계층 접기/펼치기 및 `⌘⌥←`/`⌘⌥→` 탐색 히스토리 이동 테스트 통과, `scripts/check.sh` 0 | MK-046 | M10 | OWE-730 |
 | MK-177 | 사이드바 그룹화·정렬·필터 메뉴 & 워크트리 카드 표시 속성 커스터마이징 | M10 | P1 | Group by·Smart Sort·수면/자동화 필터·카드 밀도 토글 영속화 및 500행 60fps 유지, `scripts/check.sh` 0 | MK-046 | M10 | OWE-731 |
-| MK-178 | 우측 패널: 가상화 파일 탐색기(`File Explorer` `⌘⇧E`) & `krill file open/diff` CLI | M10 | P0 | `⌘⇧E` 파일 트리 탐색·파일 생성/이름변경/삭제·에디터 열기 및 `krill file open/diff` CLI 통합 테스트 통과, `scripts/check.sh` 0 | MK-119 | M10 | OWE-732 |
+| MK-178 | 우측 패널: 가상화 파일 탐색기(`File Explorer` `⌘⇧E`) & `krill file open/diff` CLI(`diff`는 제거됨, 2026-12-07 미니멀 정리) | M10 | P0 | `⌘⇧E` 파일 트리 탐색·파일 생성/이름변경/삭제·에디터 열기 및 `krill file open/diff` CLI 통합 테스트 통과, `scripts/check.sh` 0 | MK-119 | M10 | OWE-732 |
 | MK-179 | 우측 패널: 워크스페이스 코드 전문 검색(`Search` `⌘⇧F`) | M10 | P1 | `⌘⇧F` 전문 검색(대소문자·정규식·글로브 필터) 및 결과 클릭 시 에디터 해당 줄 이동 테스트 통과, `scripts/check.sh` 0 | MK-119, MK-178 | M10 | OWE-733 |
 | MK-180 | 탭 바 고도화: 탭 고정(`Pin Tab`) · 9색 탭 태그 · `Ctrl+Tab` MRU 최근 탭 스위처 | M10 | P1 | 탭 고정 닫기 방지, 9색 태그 영속화, `Ctrl+Tab` MRU 전환 테스트 통과, `scripts/check.sh` 0 | MK-030 | M10 | OWE-734 |
 | MK-181 | AI Vault: 멀티 에이전트 대화 전문 검색(`krill search` + GUI 볼트 패널) | M10 | P0 | 다중 에이전트 트랜스크립트 본문 검색(`krill search`) 및 GUI 볼트 패널 검색·원클릭 세션 재개 테스트 통과, `scripts/check.sh` 0 | MK-052, MK-082 | M10 | OWE-735 |
 | MK-182 | 에이전트 세션 포크(`Fork Agent Session`) & 새 세션에 요약 이어하기(`Continue in New Session`) | M10 | P1 | `krill fork` CLI 및 GUI 탭/터미널 우클릭에서 세션 포크·새 세션 이어하기 동작 테스트 통과, `scripts/check.sh` 0 | MK-052, MK-115 | M10 | OWE-736 |
 | MK-183 | 첫 프롬프트 기반 브랜치·세션 이름 자동 변경 + Claude 프롬프트 캐시 타이머(`CacheTimer`) + 워크스페이스 신뢰 프리셋 | M10 | P1 | 첫 프롬프트 브랜치/세션 자동 리네임, 사이드바 Claude 캐시 타이머 표시, 새 워크트리 신뢰 프리셋 주입 테스트 통과, `scripts/check.sh` 0 | MK-039, MK-042 | M10 | OWE-737 |
-| MK-184 | Git 패널 `Push`/`Pull`/`Sync` 액션 + AI 커밋 메시지·PR 본문 자동 생성 + Git 실패 AI 복구 배너 | M10 | P0 | Git 패널 Push/Pull/Sync 동작, AI 커밋/PR 문구 생성, Git 실패 시 에러 배너→에이전트 프롬프트 주입 테스트 통과, `scripts/check.sh` 0 | MK-088, MK-090 | M10 | OWE-738 |
-| MK-185 | PR CI Checks 실패 로그 조회 & "AI로 CI 실패 / PR 리뷰 코멘트 수정" 원클릭 큐 | M10 | P1 | PR CI 체크 상태·실패 로그·리뷰 코멘트 파싱 및 선택 항목 에이전트 프롬프트 일괄 전송 테스트 통과, `scripts/check.sh` 0 | MK-085, MK-090 | M10 | OWE-739 |
+| MK-184 | Git 패널 `Push`/`Pull`/`Sync` 액션 + AI 커밋 메시지·PR 본문 자동 생성 + Git 실패 AI 복구 배너(제거됨, 2026-12-07 미니멀 정리) | M10 | P0 | Git 패널 Push/Pull/Sync 동작, AI 커밋/PR 문구 생성, Git 실패 시 에러 배너→에이전트 프롬프트 주입 테스트 통과, `scripts/check.sh` 0 | MK-088, MK-090 | M10 | OWE-738 |
+| MK-185 | PR CI Checks 실패 로그 조회 & "AI로 CI 실패 / PR 리뷰 코멘트 수정" 원클릭 큐(제거됨, 2026-12-07 미니멀 정리) | M10 | P1 | PR CI 체크 상태·실패 로그·리뷰 코멘트 파싱 및 선택 항목 에이전트 프롬프트 일괄 전송 테스트 통과, `scripts/check.sh` 0 | MK-085, MK-090 | M10 | OWE-739 |
 | MK-186 | 스케줄 자동화 Precheck 셸 게이트 & 새 워크트리 격리 실행 · 실행 상세 로그 뷰어 | M10 | P1 | `precheck` 비-0 종료 시 에이전트 실행 생략(`skipped`), 새 워크트리 격리 실행, Workflows 탭 실행 로그 조회 및 `Run Now` 테스트 통과, `scripts/check.sh` 0 | MK-101 | M10 | OWE-740 |
 | MK-187 | macOS 네이티브 Computer Use (`krill computer` CLI + `computer-use` 내장 스킬). **2026-11-03 대체**: CLI·워커 삭제, `computer-use` 스킬이 vercel-labs/agent-desktop을 설치·사용 | M10 | P1 | `krill computer` 서브커맨드(앱/창 목록, AX 스냅샷, 클릭/키 입력 합성) 및 `computer-use` 내장 스킬 설치·조회 테스트 통과, `scripts/check.sh` 0 | MK-115 | M10 | OWE-741 |
 | MK-188 | Windows 포팅 기획·전략(상위) | M11 | P1 | 하위 MK-189~222 진행, Phase별 결정 기록 | — | boost-2026-10-18 | OWE-807 |
@@ -223,7 +223,7 @@
 | MK-226 | 스케줄 자동화 실행 이력 상세 CLI (`runs`/`show`/`cancel`/`--enabled`/`--precheck`) & 타임아웃 프로세스 그룹 정리 | M12 | P1 | `krill schedule` 서브커맨드 확장 및 타임아웃 시 음수 PGID 그룹 시그널 정리 테스트 통과 | MK-101, MK-186 | Orca 감사 | OWE-921 |
 | MK-227 | 오케스트레이션 `ask --question-id` 멱등 재대기·`worker start --preamble` 3모드·스킬 공유 `--include- untracked` | M12 | P1 | `question_id` 중복 생성 방지·재대기, `preamble` 모드별 시스템 지시문 제어, untracked 스킬 동기화 테스트 통과 | MK-114, MK-115 | Orca 감사 | OWE-922 |
 | MK-228 | AI History Vault 대용량 JSONL(≤ 64 MiB) Head+Tail 분할 스캔·증분 mtime 캐시·최신순 정렬 | M12 | P1 | 8 MiB 초과 JSONL Head+Tail 파싱 및 `(path, mtime_ns, size)` 증분 캐시 재사용 테스트 통과 | MK-181 | Orca 감사 | OWE-923 |
-| MK-229 | 멀티 에이전트 Fan-Out 워크트리 생성 & 초기 프롬프트·Git Hunk/Line 스테이징·Unified/Split Diff·인앱 PR 머지 | M12 | P1 | 다중 에이전트 동시 워크트리 스폰·초기 프롬프트 주입, Hunk/Line stage/unstage/discard, PR Squash/Rebase/Merge 및 Draft 전환 테스트 통과 | MK-042, MK-054, MK-085, MK-185 | Orca 감사 | OWE-924 |
+| MK-229 | 멀티 에이전트 Fan-Out 워크트리 생성 & 초기 프롬프트·Git Hunk/Line 스테이징·Unified/Split Diff·인앱 PR 머지(Hunk/Line 스테이징·Diff·PR 머지는 제거됨, 2026-12-07 미니멀 정리) | M12 | P1 | 다중 에이전트 동시 워크트리 스폰·초기 프롬프트 주입, Hunk/Line stage/unstage/discard, PR Squash/Rebase/Merge 및 Draft 전환 테스트 통과 | MK-042, MK-054, MK-085, MK-185 | Orca 감사 | OWE-924 |
 | MK-244 | Computer-use 실행 결과·클립보드 계약 | M13 | P0 | 전송·관찰·검증·정리 분리, 불명 결과 재시도 금지, 변이 뒤 대체 입력 제거, 클립보드 원문 비노출·보존·충돌 테스트 | MK-187 | M13 Computer-use | OWE-1030 |
 | MK-245 | 스냅샷·대상 동일성 및 호출자 문맥 | M13 | P0 | 스냅샷·앱·창·요소 동일성, 순서 변경·모호성·소멸·문맥 교차 참조 거부, 원자 캐시 테스트 | MK-244 | M13 Computer-use | OWE-1031 |
 | MK-246 | GUI 입력 전역 잠금·데드라인·취소 | M13 | P0 | 상태 디렉터리와 무관한 잠금, CLI 사망 뒤 실행기 잠금 유지, 제한 파이프·데드라인·취소·kill/reap 테스트 | MK-244 | M13 Computer-use | OWE-1032 |

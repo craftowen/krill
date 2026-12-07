@@ -2713,7 +2713,7 @@ pub(super) enum PanelRevealHost {
 
 pub(super) fn panel_reveal_host(panel: &Panel) -> PanelRevealHost {
     if let Some(target) = panel.explorer.remote_target() {
-        if panel.source.is_none() || target.socket().as_os_str().is_empty() {
+        if target.socket().as_os_str().is_empty() {
             PanelRevealHost::RemoteDisconnected
         } else {
             PanelRevealHost::RemoteConnected(Box::new(target.clone()))

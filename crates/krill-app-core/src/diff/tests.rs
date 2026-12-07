@@ -1,49 +1,11 @@
 use super::*;
-use gpui::{Modifiers, MouseButton, ScrollStrategy};
-use krill_proto::git::Numstat;
-use std::fmt::Write as _;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::UnixListener;
+use gpui::{Modifiers, MouseButton};
+use std::io;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
-
-/// Theme `mono_font_size` is already zoomed; Diff must not apply the window rem scale again.
-#[gpui::test]
-fn diff_font_scales_once_with_ui_zoom(cx: &mut gpui::TestAppContext) {
-    use gpui_component::diff::{Diff, DiffFile, DiffState};
-
-    struct FontProbe(Entity<DiffState>);
-    impl Render for FontProbe {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            Diff::new(&self.0).size_full()
-        }
-    }
-
-    cx.update(gpui_component::init);
-    let (_, cx) = cx.add_window_view(|_, cx| {
-        let files =
-            DiffFile::parse("--- a/review.txt\n+++ b/review.txt\n@@ -1 +1 @@\n-old\n+new\n")
-                .unwrap();
-        FontProbe(cx.new(|cx| DiffState::new(files, cx)))
-    });
-    for zoom in [0.75, 1., 1.5, 2.] {
-        cx.update(|window, cx| {
-            window.set_rem_size(px(16. * zoom));
-            gpui_component::Theme::update(cx, |theme| theme.mono_font_size = px(12. * zoom));
-        });
-        cx.run_until_parked();
-        let row = cx
-            .debug_bounds("diff-code-line-0-Original-0")
-            .expect("rendered code row");
-        let expected = 12. * zoom * 1.6;
-        assert!(
-            (f32::from(row.size.height) - expected).abs() < 1.,
-            "Diff code row at {zoom}: {row:?}"
-        );
-    }
-}
 
 struct Repo(PathBuf);
 impl Repo {
@@ -77,131 +39,11 @@ impl Repo {
                 .success()
         );
     }
-    fn file(path: &[u8], status: [u8; 2]) -> ChangedFile {
-        ChangedFile {
-            path: path.to_vec(),
-            old_path: None,
-            status,
-            staged: None,
-            unstaged: None,
-        }
-    }
-    fn script(&self, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = self.0.join("fake-git.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
 }
 impl Drop for Repo {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).ok();
     }
-}
-
-#[test]
-fn index_worktree_untracked_and_literal_paths() {
-    let repo = Repo::new();
-    let name = "한🙂[a].rs";
-    std::fs::write(repo.0.join(name), "fn old() {}\n").unwrap();
-    repo.git(&["add", "--", name]);
-    let f = Repo::file(name.as_bytes(), *b"AM");
-    let staged = patch(&repo.0, &f, Comparison::Index).unwrap();
-    assert_eq!(staged[0].additions(), 1);
-    assert_eq!(staged[0].deletions(), 0);
-    std::fs::write(repo.0.join(name), "fn new() {}\n").unwrap();
-    let working = patch(&repo.0, &f, Comparison::Worktree).unwrap();
-    assert_eq!(working[0].additions(), 1);
-    assert_eq!(working[0].deletions(), 1);
-    std::fs::write(repo.0.join("new.rs"), "fn added() {}\n").unwrap();
-    let f = Repo::file(b"new.rs", *b"??");
-    assert_eq!(
-        patch(&repo.0, &f, Comparison::Worktree).unwrap()[0].additions(),
-        1
-    );
-    assert!(patch(&repo.0, &f, Comparison::Index).unwrap().is_empty());
-}
-
-#[test]
-fn binary_invalid_encoding_path_and_patch_cap_are_explicit() {
-    let repo = Repo::new();
-    std::fs::write(repo.0.join("binary"), b"\0\xff").unwrap();
-    let f = Repo::file(b"binary", *b"??");
-    assert!(patch(&repo.0, &f, Comparison::Worktree).unwrap()[0].is_binary());
-    let invalid = OsStr::from_bytes(b"bad\xff.rs");
-    let f = Repo::file(invalid.as_bytes(), *b"??");
-    // APFS rejects this name with EILSEQ; the query must return an error, not panic.
-    assert!(patch(&repo.0, &f, Comparison::Worktree).is_err());
-    assert!(
-        patch(
-            &repo.0,
-            &Repo::file(b"../outside", *b"??"),
-            Comparison::Worktree
-        )
-        .is_err()
-    );
-    std::fs::write(repo.0.join("huge"), vec![b'a'; MAX_PATCH_BYTES + 1]).unwrap();
-    let error = patch(&repo.0, &Repo::file(b"huge", *b"??"), Comparison::Worktree)
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("4 MiB"));
-}
-
-/// AS-06: EUC-KR 텍스트 파일도 통째로 거부하지 않고 손실 변환으로 보여준다.
-#[test]
-fn non_utf8_text_patch_is_lossy_not_rejected() {
-    let repo = Repo::new();
-    // "한글\n"의 EUC-KR 바이트열(UTF-8로 디코드 실패, 위치 124 근처).
-    std::fs::write(repo.0.join("euc.txt"), [0xc7, 0xd1, 0xb1, 0xdb, 0x0a]).unwrap();
-    let files = patch(
-        &repo.0,
-        &Repo::file(b"euc.txt", *b"??"),
-        Comparison::Worktree,
-    )
-    .unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].additions(), 1);
-}
-
-/// AS-05: 목록이 같아도 선택 파일은 다시 받는다(미추적 numstat 없음·같은 줄 수정·수동 새로고침).
-#[test]
-fn watch_action_reselects_selected_file_even_when_list_is_same() {
-    use super::{WatchAction, watch_action};
-    use krill_proto::git::Changes;
-    let file = |path: &[u8]| ChangedFile {
-        path: path.to_vec(),
-        old_path: None,
-        status: *b" M",
-        staged: None,
-        unstaged: None,
-    };
-    let changes = || Changes {
-        files: vec![file(b"a.rs"), file(b"b.rs")],
-        limited: false,
-    };
-    let same = changes();
-    // 첫 로딩·목록 변경·선택 유지 → 다시 선택(패치 재조회).
-    assert_eq!(
-        watch_action(false, None, &Changes::default(), &same, Some(b"a.rs")),
-        WatchAction::Reselect(0)
-    );
-    assert_eq!(
-        watch_action(true, None, &same, &changes(), Some(b"b.rs")),
-        WatchAction::Reselect(1)
-    );
-    // 목록이 같고 선택이 없으면 무시(불필요한 재조회 없음).
-    assert_eq!(
-        watch_action(true, None, &same, &changes(), None),
-        WatchAction::Ignore
-    );
-    // 선택 파일이 목록에서 사라지면 비운다.
-    let mut gone = changes();
-    gone.files.remove(0);
-    assert_eq!(
-        watch_action(true, None, &same, &gone, Some(b"a.rs")),
-        WatchAction::Reset
-    );
 }
 
 #[gpui::test]
@@ -282,372 +124,17 @@ fn expanding_a_second_folder_during_scan_keeps_both_user_intents(cx: &mut gpui::
     });
 }
 
-/// AS-26: 패치 실패 문구는 카탈로그 한글로 보인다(원문 영어는 `patch`에 유지).
-#[test]
-fn patch_error_message_is_korean_catalog() {
-    let too_large = io::Error::other("diff exceeds 4 MiB limit");
-    assert_eq!(
-        patch_error_message(&too_large),
-        "diff가 4 MiB 한도를 넘었습니다"
-    );
-    let timeout = io::Error::new(io::ErrorKind::TimedOut, "git diff timed out");
-    assert_eq!(
-        patch_error_message(&timeout),
-        "git diff 시간이 초과됐습니다"
-    );
-    let other = io::Error::other("git diff failed");
-    assert!(patch_error_message(&other).contains("git diff failed"));
-    assert!(patch_error_message(&other).starts_with("diff를 읽지 못했습니다"));
-}
-
-#[test]
-fn status_codes_and_abbreviated_paths_match_orca_conventions() {
-    assert_eq!(status_code(*b"??", Comparison::Worktree), "U");
-    assert_eq!(status_code(*b".M", Comparison::Worktree), "M");
-    assert_eq!(status_code(*b"A.", Comparison::Index), "A");
-    assert_eq!(status_code(*b".D", Comparison::Worktree), "D");
-    assert_eq!(status_code(*b"R.", Comparison::Index), "R");
-    assert_eq!(status_code(*b"C.", Comparison::Index), "C");
-    assert_eq!(status_code(*b"UU", Comparison::Worktree), "!");
-
-    assert_eq!(
-        abbreviate_path(b"Cargo.toml", None),
-        ("Cargo.toml".to_owned(), None)
-    );
-    assert_eq!(
-        abbreviate_path(b"src/diff.rs", None),
-        ("diff.rs".to_owned(), Some("src".to_owned()))
-    );
-    assert_eq!(
-        abbreviate_path(b"crates/krill-app/src/ui/theme.rs", None),
-        ("theme.rs".to_owned(), Some("crates/…/ui".to_owned()))
-    );
-    assert_eq!(
-        abbreviate_path(
-            b"crates/krill-app/src/new.rs",
-            Some(b"crates/krill-app/src/old.rs")
-        ),
-        (
-            "new.rs".to_owned(),
-            Some("crates/krill-app/src · ← old.rs".to_owned())
-        )
-    );
-}
-
 #[gpui::test]
-fn five_thousand_lines_keep_source_positions(cx: &mut gpui::TestAppContext) {
-    let mut patch =
-        String::from("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1,5000 @@\n");
-    for i in 0..5000 {
-        writeln!(patch, "+let value_{i} = \"한🙂\";").unwrap();
-    }
-    let files = DiffFile::parse(&patch).unwrap();
-    assert_eq!(files[0].additions(), 5000);
-    let state = cx.new(|cx| DiffState::new(files, cx).with_inline_unit(None));
-    state.update(cx, |state, cx| {
-        state.set_selected_lines(
-            Some(gpui_component::diff::DiffLineRange::new(
-                "a.rs",
-                gpui_component::diff::DiffSide::Modified,
-                5000,
-                5000,
-            )),
-            cx,
-        );
-        assert_eq!(state.selected_text(cx), "let value_4999 = \"한🙂\";\n");
-    });
-}
-
-#[gpui::test]
-fn panel_auto_refreshes_within_4s_when_visible(cx: &mut gpui::TestAppContext) {
-    let repo = Repo::new();
-    repo.git(&["config", "user.email", "test@example.com"]);
-    repo.git(&["config", "user.name", "Test"]);
-    std::fs::write(repo.0.join("tracked.txt"), "v1\n").unwrap();
-    repo.git(&["add", "--", "tracked.txt"]);
-    repo.git(&["commit", "-q", "-m", "init"]);
-
-    cx.update(gpui_component::init);
-    let repo_path = repo.0.clone();
-    let (view, cx) = cx.add_window_view(|_, cx| Panel::new(repo_path, cx));
-    // The 4s budget starts from a saved edit under an established watch. The first snapshot waits
-    // for FSEvents registration, which took over 4s right after a rebuild.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while cx.update(|_, cx| view.read(cx).watch_gen) == 0 {
-        assert!(Instant::now() < deadline, "initial snapshot should load");
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    std::fs::write(repo.0.join("tracked.txt"), "v2\n").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let mut found = false;
-    while Instant::now() < deadline {
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
-        if cx.update(|_, cx| {
-            view.read(cx)
-                .changes
-                .files
-                .iter()
-                .any(|f| f.path == b"tracked.txt")
-        }) {
-            found = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        found,
-        "visible diff::Panel must auto-refresh within 4s via FSEvents watch without manual refresh()"
-    );
-}
-
-#[gpui::test]
-fn uds_ipc_watch_and_hidden_panel_spawns_zero_git_children(cx: &mut gpui::TestAppContext) {
-    // 1. Real UDS socket server (`krilld::Registry`) serving `Request::GitWatch`.
-    let repo = Repo::new();
-    repo.git(&["config", "user.email", "test@example.com"]);
-    repo.git(&["config", "user.name", "Test"]);
-    std::fs::write(repo.0.join("ipc.txt"), "one\n").unwrap();
-    repo.git(&["add", "--", "ipc.txt"]);
-    repo.git(&["commit", "-q", "-m", "init"]);
-
-    let sock_dir = Repo::plain();
-    let socket = sock_dir.0.join("krilld.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let registry = Arc::new(krilld::registry::Registry::new(None, None));
-    let reg = Arc::clone(&registry);
-    std::thread::spawn(move || {
-        let hello = ipc::ServerHello {
-            proto_min: ipc::PROTO_MIN,
-            proto_max: ipc::PROTO_MAX,
-            features: ipc::FEATURES,
-            build: "test".into(),
-            instance_id: 1,
-        };
-        while let Ok((stream, _)) = listener.accept() {
-            let reg = Arc::clone(&reg);
-            let hello = hello.clone();
-            std::thread::spawn(move || {
-                reg.serve(stream, &hello).ok();
-            });
-        }
-    });
-    let paths = Paths {
-        socket,
-        holder: PathBuf::new(),
-        krilld: PathBuf::new(),
-    };
-
-    // Edit before connecting: the first UDS snapshot must carry it. Racing the edit against watch
-    // setup made this flaky in parallel runs (FSEvents registration stalled 5.6-6.5s while other
-    // watcher tests churned fseventsd). The 4s save-to-refresh budget is
-    // `panel_auto_refreshes_within_4s_when_visible`'s job.
-    std::fs::write(repo.0.join("ipc.txt"), "one\ntwo\n").unwrap();
-    cx.update(gpui_component::init);
-    let repo_path = repo.0.clone();
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(repo_path, cx);
-        panel.connect(paths, cx);
-        panel
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut updated = false;
-    while Instant::now() < deadline {
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
-        if cx.update(|_, cx| {
-            view.read(cx)
-                .changes
-                .files
-                .iter()
-                .any(|f| f.path == b"ipc.txt")
-        }) {
-            updated = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(updated, "UDS FEAT_GIT_WATCH must deliver file changes");
-
-    // 2. Hiding the panel cancels and reaps in-flight git children and spawns 0 git children while hidden.
-    let slow_repo = Repo::new();
-    let q = Arc::new(
-        krilld::git::GitQueue::with_program(slow_repo.script("echo $$ >> calls; exec sleep 30"), 1)
-            .unwrap(),
-    );
-    let slow_source = Arc::new(TestHubSource(Mutex::new(
-        krilld::git::watch::Hub::with_queue(q),
-    )));
-    let slow_path = slow_repo.0.clone();
-    cx.update(|_, cx| {
-        view.update(cx, |panel, cx| {
-            panel.set_repo(slow_path, cx);
-            panel.connect_source(slow_source, cx);
-        });
-    });
-    cx.run_until_parked();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    // Keep polling: the first query waits for FSEvents registration.
-    while !slow_repo.0.join("calls").exists() {
-        assert!(Instant::now() < deadline, "visible watch should start git");
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    cx.update(|_, cx| {
-        view.update(cx, |panel, cx| panel.set_visible(false, cx));
-    });
-    cx.run_until_parked();
-    let calls = std::fs::read_to_string(slow_repo.0.join("calls")).unwrap();
-    let pid: i32 = calls.trim().parse().unwrap();
-    assert!(
-        rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()).is_err(),
-        "hiding panel must cancel and reap in-flight git child"
-    );
-    for _ in 0..20 {
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.run_until_parked();
-    }
-    assert_eq!(
-        std::fs::read_to_string(slow_repo.0.join("calls")).unwrap(),
-        calls,
-        "hidden panel must spawn 0 git children"
-    );
-}
-
-#[gpui::test]
-fn virtualized_500_files_and_zero_idle_renders(cx: &mut gpui::TestAppContext) {
-    struct StaticSource(Changes);
-    impl Source for StaticSource {
-        fn watch(&self, req: &GitWatchRequest) -> io::Result<GitWatchReply> {
-            if !req.visible {
-                return Ok(GitWatchReply::Hidden);
-            }
-            if req.since == 0 || req.force {
-                Ok(GitWatchReply::Changed {
-                    generation: 1,
-                    changes: self.0.clone(),
-                })
-            } else {
-                Ok(GitWatchReply::Unchanged { pending: false })
-            }
-        }
-    }
-
-    let files: Vec<ChangedFile> = (0..500)
-        .map(|i| ChangedFile {
-            path: format!("crates/krill-app/src/mod_{i:03}/file_{i:03}.rs").into_bytes(),
-            old_path: None,
-            status: *b".M",
-            staged: None,
-            unstaged: Some(Numstat {
-                added: Some(i + 1),
-                deleted: Some(i % 7),
-            }),
-        })
-        .collect();
-    let changes = Changes {
-        files,
-        limited: false,
-    };
-
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut p = Panel::unconnected(PathBuf::from("/repo"), cx);
-        p.connect_source(Arc::new(StaticSource(changes)), cx);
-        p
-    });
-    cx.run_until_parked();
-    assert_eq!(cx.update(|_, cx| view.read(cx).changes.files.len()), 500);
-    assert!(
-        cx.update(|_, cx| view.read(cx).rendered_rows) < 100,
-        "uniform_list must virtualize 500 file rows"
-    );
-
-    let before = cx.update(|_, cx| view.read(cx).renders);
-    for _ in 0..20 {
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
-    }
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).renders),
-        before,
-        "unchanged watch polls must cause 0 idle renders"
-    );
-
-    let mut max_rows = 0;
-    for i in 0..120 {
-        cx.update(|_, cx| {
-            view.update(cx, |p, cx| {
-                p.rendered_rows = 0;
-                p.scroll.scroll_to_item((i * 7) % 500, ScrollStrategy::Top);
-                cx.notify();
-            });
-        });
-        cx.run_until_parked();
-        max_rows = max_rows.max(cx.update(|_, cx| view.read(cx).rendered_rows));
-    }
-    assert!(max_rows < 100, "scrolling 500 rows must stay virtualized");
-}
-
-#[gpui::test]
-fn empty_states_selection_and_collapse_button_work(cx: &mut gpui::TestAppContext) {
+fn collapse_button_emits_toggle_collapse(cx: &mut gpui::TestAppContext) {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    let not_git = Repo::plain();
-    let git_repo = Repo::new();
-    git_repo.git(&["config", "user.email", "test@example.com"]);
-    git_repo.git(&["config", "user.name", "Test"]);
-
+    let repo = Repo::plain();
     cx.update(gpui_component::init);
-    let not_git_path = not_git.0.clone();
-    let (view, cx) = cx.add_window_view(|_, cx| Panel::new(not_git_path, cx));
+    let path = repo.0.clone();
+    let (view, cx) = cx.add_window_view(|_, cx| Panel::unconnected(path, cx));
     cx.run_until_parked();
 
-    // 1. Non-git directory shows `diff-empty-not-git`.
-    assert!(cx.debug_bounds("diff-empty-not-git").is_some());
-
-    // 2. Switching to clean git repo shows `diff-empty-clean`.
-    let git_path = git_repo.0.clone();
-    cx.update(|_, cx| view.update(cx, |p, cx| p.set_repo(git_path, cx)));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while cx.debug_bounds("diff-empty-clean").is_none() {
-        assert!(Instant::now() < deadline);
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(cx.debug_bounds("diff-empty-clean").is_some());
-
-    // 3. Adding a file transitions to file list + `diff-empty-unselected`, and clicking the file opens `diff-viewer`.
-    std::fs::write(git_repo.0.join("hello.rs"), "pub fn hi() {}\n").unwrap();
-    cx.update(|_, cx| view.update(cx, Panel::refresh));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while cx.debug_bounds("changed-file-0").is_none() {
-        assert!(Instant::now() < deadline);
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(cx.debug_bounds("diff-empty-unselected").is_some());
-
-    let row = cx.debug_bounds("changed-file-0").unwrap();
-    cx.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_up(row.center(), MouseButton::Left, Modifiers::default());
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while cx.debug_bounds("diff-viewer").is_none() {
-        assert!(Instant::now() < deadline);
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(cx.debug_bounds("diff-viewer").is_some());
-
-    // 4. Clicking `diff-collapse` emits `ToggleCollapse`.
     let collapsed = Rc::new(Cell::new(false));
     let flag = collapsed.clone();
     let _sub =
@@ -921,10 +408,21 @@ fn file_explorer_virtualized_tree_and_editor_open_work(cx: &mut gpui::TestAppCon
     assert!(cx.debug_bounds("explorer-pane").is_some());
     assert!(cx.debug_bounds("explorer-toolbar").is_some());
     assert_eq!(cx.update(|_, cx| view.read(cx).explorer_rows().len()), 201);
+    // 파일 탭이 기본이라 클릭 전에도 그린다. 누적이 아니라 한 프레임에 그린 행 수로 가상화를 본다.
+    view.update(cx, |p, cx| {
+        p.explorer.rendered_rows = 0;
+        cx.notify();
+    });
+    cx.run_until_parked();
     assert!(
         cx.update(|_, cx| view.read(cx).explorer.rendered_rows) < 60,
         "uniform_list must virtualize 200+ explorer rows"
     );
+    // 가만히 둔 파일 탭은 다시 그리지 않는다.
+    let renders = cx.update(|_, cx| view.read(cx).renders);
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).renders), renders);
 
     // Click row 0 (`src` directory) to expand it, then click `src/alpha.rs` to open in editor.
     let src_row = cx.debug_bounds("explorer-row-0").unwrap();
@@ -997,25 +495,6 @@ fn file_explorer_virtualized_tree_and_editor_open_work(cx: &mut gpui::TestAppCon
     cx.run_until_parked();
     assert!(!src_dir.exists());
     assert!(tmp_home.join(".Trash").join("src").is_dir());
-
-    // `open_diff_file` switches to `PanelTab::Changes` with requested comparison and file selection.
-    let r = repo.0.clone();
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| p.open_diff_file(r, "file_000.txt", true, cx));
-    });
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).active_tab()),
-        PanelTab::Changes
-    );
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).comparison()),
-        Comparison::Index
-    );
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).selected_path()),
-        Some("file_000.txt".to_owned())
-    );
 
     std::fs::remove_dir_all(&tmp_home).ok();
 }
@@ -1498,28 +977,22 @@ fn workspace_search_whole_word_matches_ripgrep_half_boundaries() {
 }
 
 /// APP-F01·F05: 원격 호스트 작업공간인데 전송이 없으면(시작 중·호스트 제거) 같은 절대 경로의 로컬
-/// 저장소에 붙은 채로 두지 않는다. 변경 목록·검색·PR 체크·기록 범위가 모두 닫히고 연결 안내만 보이며,
-/// 전송이 생겨 실제 원격 타깃이 오면 원격 모드를 유지하고, 로컬로 돌아오면 로컬 목록이 다시 로드된다.
+/// 저장소에 붙은 채로 두지 않는다. 검색·기록 범위가 원격 호스트로 바뀌고, 전송이 생겨 실제 원격 타깃이
+/// 오면 원격 모드를 유지하며, 로컬로 돌아오면 로컬 모드로 돌아온다.
 #[gpui::test]
 fn remote_workspace_without_transport_never_touches_colliding_local_repo(
     cx: &mut gpui::TestAppContext,
 ) {
     use krill_proto::agent_history::VaultScope;
+    use krill_proto::daemon::Paths;
 
     let repo = Repo::new();
-    repo.git(&["config", "user.email", "test@example.com"]);
-    repo.git(&["config", "user.name", "Test"]);
-    std::fs::write(repo.0.join("tracked.txt"), "one\n").unwrap();
-    repo.git(&["add", "tracked.txt"]);
-    repo.git(&["commit", "-q", "-m", "init"]);
-    std::fs::write(repo.0.join("tracked.txt"), "two\n").unwrap();
-
     cx.update(gpui_component::init);
     let history = cx.update(|cx| {
         cx.new(|_| {
-            crate::agent_history::Panel::new(Arc::new(|_| {
-                Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
+            crate::agent_history::Panel::new(std::sync::Arc::new(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
                     "no daemon in tests",
                 ))
             }))
@@ -1528,8 +1001,7 @@ fn remote_workspace_without_transport_never_touches_colliding_local_repo(
     let repo_path = repo.0.clone();
     let hist = history.clone();
     let (view, cx) = cx.add_window_view(|_, cx| {
-        // `Panel::new`는 테스트에서 실제 git을 읽는 인메모리 감시 허브를 단다(로컬 호스트).
-        let mut p = Panel::new(repo_path, cx);
+        let mut p = Panel::unconnected(repo_path, cx);
         p.set_history(hist, cx);
         p
     });
@@ -1537,27 +1009,6 @@ fn remote_workspace_without_transport_never_touches_colliding_local_repo(
     cx.update(|_, cx| {
         history.update(cx, |h, cx| h.set_scope(VaultScope::Workspace, cx));
     });
-    let local_files = |cx: &mut gpui::VisualTestContext| {
-        cx.update(|_, cx| {
-            view.read(cx)
-                .changes
-                .files
-                .iter()
-                .map(|f| f.path.clone())
-                .collect::<Vec<_>>()
-        })
-    };
-    // 허브의 첫 스냅샷은 FSEvents 등록·백그라운드 git을 기다린다(기존 감시 테스트와 같은 대기).
-    let wait_local_files = |cx: &mut gpui::VisualTestContext| {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while local_files(cx) != [b"tracked.txt".to_vec()] {
-            assert!(Instant::now() < deadline, "local snapshot should load");
-            cx.executor().advance_clock(Duration::from_millis(100));
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    wait_local_files(cx);
     assert!(!cx.update(|_, cx| view.read(cx).remote_host()));
     let scope_path = repo.0.display().to_string();
     assert_eq!(
@@ -1565,7 +1016,7 @@ fn remote_workspace_without_transport_never_touches_colliding_local_repo(
         [scope_path.as_str()]
     );
 
-    // 전송 없는 원격 호스트로 전환: 로컬 목록·감시를 끄고 기록은 같은 경로의 원격 호스트에 묶는다.
+    // 전송 없는 원격 호스트로 전환: 검색은 원격 모드로 닫고 기록은 같은 경로의 원격 호스트에 묶는다.
     cx.update(|_, cx| {
         view.update(cx, |p, cx| {
             p.disconnect_remote(&HostId::Remote("studio".into()), cx);
@@ -1575,48 +1026,30 @@ fn remote_workspace_without_transport_never_touches_colliding_local_repo(
     cx.update(|_, cx| {
         let p = view.read(cx);
         assert!(p.remote_host());
-        assert!(p.source.is_none());
-        assert!(p.watch_task.is_none());
-        assert!(p.changes.files.is_empty());
-        assert!(p.loaded);
-        assert_eq!(
-            p.repo_error.as_deref(),
-            Some(text::REMOTE_DISCONNECTED.get())
-        );
         assert!(p.search.remote);
-        assert!(p.checks.inspection.is_none());
         assert_eq!(history.read(cx).host(), &HostId::Remote("studio".into()));
         assert_eq!(
             history.read(cx).build_search_query().paths,
             [scope_path.as_str()]
         );
     });
-    assert!(cx.debug_bounds("diff-empty-error").is_some());
 
-    // 다른 폴더로 바꾸거나(셸의 `set_repo` 순서) 같은 경로를 다시 지정하거나 새로고침해도 로컬 저장소를
-    // 읽지 않고 연결 안내를 유지한다.
+    // 다른 폴더로 바꾸거나(셸의 `set_repo` 순서) 같은 경로를 다시 지정해도 원격 모드를 유지한다.
     let repo_path = repo.0.clone();
     let other = repo.0.join("other");
     cx.update(|_, cx| {
         view.update(cx, |p, cx| {
             p.set_repo(other, cx);
             p.set_repo(repo_path, cx);
-            p.refresh(cx);
             p.disconnect_remote(&HostId::Remote("studio".into()), cx);
         });
     });
     cx.run_until_parked();
     cx.update(|_, cx| {
         let p = view.read(cx);
-        assert!(p.source.is_none());
-        assert!(p.changes.files.is_empty());
         assert!(p.remote_host());
-        assert_eq!(
-            p.repo_error.as_deref(),
-            Some(text::REMOTE_DISCONNECTED.get())
-        );
+        assert!(p.search.remote);
     });
-    assert!(cx.debug_bounds("diff-empty-error").is_some());
 
     // 로컬 호스트는 `disconnect_remote`의 대상이 아니다(전송 없는 로컬은 그대로 둔다).
     cx.update(|_, cx| {
@@ -1624,7 +1057,7 @@ fn remote_workspace_without_transport_never_touches_colliding_local_repo(
     });
     assert!(cx.update(|_, cx| view.read(cx).remote_host()));
 
-    // 전송이 생기면 같은 호스트의 실제 타깃으로 바꾸되 원격 모드는 유지한다(로컬 목록이 돌아오지 않는다).
+    // 전송이 생기면 같은 호스트의 실제 타깃으로 바꾸되 원격 모드는 유지한다.
     let sock = repo.0.join("missing.sock");
     cx.update(|_, cx| {
         view.update(cx, |p, cx| {
@@ -1635,33 +1068,29 @@ fn remote_workspace_without_transport_never_touches_colliding_local_repo(
     cx.update(|_, cx| {
         let p = view.read(cx);
         assert!(p.remote_host());
-        assert!(p.source.is_some());
-        assert!(p.changes.files.is_empty());
         assert!(p.search.remote);
     });
 
-    // 로컬 호스트로 돌아오면 이 Mac의 저장소 목록이 다시 로드된다.
+    // 로컬 호스트로 돌아오면 검색·기록이 이 Mac으로 돌아온다.
     let paths = Paths {
         socket: repo.0.join("local.sock"),
         holder: PathBuf::new(),
         krilld: PathBuf::new(),
     };
     cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            let hub: Arc<dyn Source> = Arc::new(TestHubSource(Mutex::new(
-                krilld::git::watch::Hub::default(),
-            )));
-            p.connect_with(HostTarget::local(paths), Some(hub), cx);
-        });
+        view.update(cx, |p, cx| p.connect(HostTarget::local(paths), cx));
     });
     cx.run_until_parked();
-    assert!(!cx.update(|_, cx| view.read(cx).remote_host()));
-    wait_local_files(cx);
-    assert!(cx.update(|_, cx| view.read(cx).repo_error.is_none()));
-    assert_eq!(
-        cx.update(|_, cx| history.read(cx).build_search_query().paths),
-        [scope_path.as_str()]
-    );
+    cx.update(|_, cx| {
+        let p = view.read(cx);
+        assert!(!p.remote_host());
+        assert!(!p.search.remote);
+        assert_eq!(history.read(cx).host(), &HostId::Local);
+        assert_eq!(
+            history.read(cx).build_search_query().paths,
+            [scope_path.as_str()]
+        );
+    });
 }
 
 #[gpui::test]
@@ -1816,98 +1245,6 @@ fn workspace_search_panel_tab_virtualized_rows_and_open_file_at_work(
     cx.simulate_mouse_up(header_row.center(), MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
     assert_eq!(cx.update(|_, cx| view.read(cx).search_rows().len()), 1);
-}
-
-#[gpui::test]
-fn open_diff_file_renders_untracked_file_and_apply_watch_recomputes_provisional_patch(
-    cx: &mut gpui::TestAppContext,
-) {
-    let repo = Repo::new();
-    std::fs::write(
-        repo.0.join("untracked_new.rs"),
-        "pub fn brand_new() -> usize {\n    42\n}\n",
-    )
-    .unwrap();
-
-    cx.update(gpui_component::init);
-    let repo_path = repo.0.clone();
-    let (view, cx) = cx.add_window_view(|_, cx| Panel::unconnected(repo_path, cx));
-    cx.run_until_parked();
-
-    // 1. Opening an untracked file before `apply_watch` has populated `changes.files`
-    // probes its actual git status (`??`) and renders the added lines immediately.
-    let r = repo.0.clone();
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            p.open_diff_file(r, "untracked_new.rs", false, cx);
-        });
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while cx.update(|_, cx| view.read(cx).patch_pending()) {
-        assert!(
-            Instant::now() < deadline,
-            "open_diff_file must render untracked file diff without waiting for next watch cycle"
-        );
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    cx.update(|_, cx| {
-        let p = view.read(cx);
-        assert_eq!(p.changes.files[0].status, *b"??");
-        assert!(p.force_next);
-    });
-
-    // 2. Even if a provisional entry was inserted with `.M` (`staged: None, unstaged: None`)
-    // and produced an empty patch, receiving the authoritative `??` snapshot via `apply_watch`
-    // (`WatchAction::Keep`) must re-run `select` and populate the diff viewer.
-    std::fs::write(
-        repo.0.join("provisional.rs"),
-        "pub const FIXED: bool = true;\n",
-    )
-    .unwrap();
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            p.changes = Changes {
-                files: vec![ChangedFile {
-                    path: b"provisional.rs".to_vec(),
-                    old_path: None,
-                    status: *b".M",
-                    staged: None,
-                    unstaged: None,
-                }],
-                limited: false,
-            };
-            p.selected = Some(0);
-            p.loaded = false;
-            p.state.update(cx, |s, cx| s.set_files([], cx));
-            p.apply_watch(
-                Ok(GitWatchReply::Changed {
-                    generation: 1,
-                    changes: Changes {
-                        files: vec![ChangedFile {
-                            path: b"provisional.rs".to_vec(),
-                            old_path: None,
-                            status: *b"??",
-                            staged: None,
-                            unstaged: None,
-                        }],
-                        limited: false,
-                    },
-                }),
-                cx,
-            );
-        });
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while cx.update(|_, cx| view.read(cx).patch_pending()) {
-        assert!(
-            Instant::now() < deadline,
-            "apply_watch Keep on provisional entry must recompute patch for untracked file"
-        );
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(cx.debug_bounds("diff-viewer").is_some());
 }
 
 #[test]
@@ -2208,62 +1545,6 @@ fn right_panel_icon_only_tabs_switch_on_click_show_tooltips_and_fit_default_widt
     cx: &mut gpui::TestAppContext,
 ) {
     use crate::i18n::Language;
-    use crate::pull_request::{
-        Action, CheckItem, CheckState, PrInspection, ReviewComment, Runner, Service, Status,
-    };
-
-    struct MockPrRunner;
-    impl Runner for MockPrRunner {
-        fn run(&self, _: &Path, _: &str, _: Action) -> io::Result<Status> {
-            Ok(Status::Open)
-        }
-
-        fn inspect_pr(&self, _: &Path, _: &str) -> io::Result<PrInspection> {
-            Ok(PrInspection {
-                metadata: None,
-                status: Status::Open,
-                number: Some(787),
-                title: "Icon-only right panel tabs".into(),
-                url: "https://github.com/acme/krill/pull/787".into(),
-                checks: vec![
-                    CheckItem {
-                        name: "cargo nextest".into(),
-                        state: CheckState::Failed,
-                        description: Some("1 test failed".into()),
-                        details_url: None,
-                        run_id: None,
-                        job_id: None,
-                        log_tail: None,
-                    },
-                    CheckItem {
-                        name: "cargo clippy".into(),
-                        state: CheckState::Passed,
-                        description: None,
-                        details_url: None,
-                        run_id: None,
-                        job_id: None,
-                        log_tail: None,
-                    },
-                ],
-                review_comments: vec![ReviewComment {
-                    id: "c1".into(),
-                    thread_id: Some("t1".into()),
-                    author: "owen".into(),
-                    is_bot: false,
-                    body: "Looks good".into(),
-                    path: "crates/krill-app/src/diff.rs".into(),
-                    line: Some(10),
-                    original_line: Some(10),
-                    diff_hunk: String::new(),
-                    created_at: "2026-10-18T00:00:00Z".into(),
-                    url: String::new(),
-                    is_resolved: false,
-                    is_outdated: false,
-                    replies: Vec::new(),
-                }],
-            })
-        }
-    }
 
     struct NarrowHost(Entity<Panel>);
     impl Render for NarrowHost {
@@ -2280,68 +1561,54 @@ fn right_panel_icon_only_tabs_switch_on_click_show_tooltips_and_fit_default_widt
 
     cx.update(gpui_component::init);
     cx.update(|cx| crate::i18n::set_language(Language::Ko, cx));
-    assert_eq!(PanelTab::Changes.label(), "변경 사항");
     assert_eq!(PanelTab::Files.label(), "파일");
     assert_eq!(PanelTab::Search.label(), "검색");
-    assert_eq!(PanelTab::Checks.label(), "PR · CI");
-    assert_eq!(PanelTab::Changes.tooltip(), "변경 사항 (⇧⌘G)");
     assert_eq!(PanelTab::Files.tooltip(), "파일 탐색기 (⇧⌘E)");
     assert_eq!(PanelTab::Search.tooltip(), "워크스페이스 검색 (⇧⌘F)");
-    assert_eq!(PanelTab::Checks.tooltip(), "PR · CI");
 
     cx.update(|cx| crate::i18n::set_language(Language::En, cx));
-    assert_eq!(PanelTab::Changes.label(), "Changes");
     assert_eq!(PanelTab::Files.label(), "Files");
     assert_eq!(PanelTab::Search.label(), "Search");
-    assert_eq!(PanelTab::Checks.label(), "PR · CI");
-    assert_eq!(PanelTab::Changes.tooltip(), "Changes (⇧⌘G)");
     assert_eq!(PanelTab::Files.tooltip(), "File Explorer (⇧⌘E)");
     assert_eq!(PanelTab::Search.tooltip(), "Search in Workspace (⇧⌘F)");
-    assert_eq!(PanelTab::Checks.tooltip(), "PR · CI");
     cx.update(|cx| crate::i18n::set_language(Language::Ko, cx));
 
     let repo = Repo::new();
-    std::fs::write(repo.0.join("changed.rs"), "pub fn demo() {}\n").unwrap();
-
     let repo_path = repo.0.clone();
-    let pr_service = Arc::new(Service::new(Arc::new(MockPrRunner)));
     let mut panel_handle: Option<Entity<Panel>> = None;
     let (_, cx) = cx.add_window_view(|_, cx| {
-        let p = cx.new(|cx| {
-            let mut panel = Panel::unconnected(repo_path, cx);
-            panel.set_pr_service(pr_service);
-            panel.set_checks_branch("craftowen/m10-owe-787");
-            panel
-        });
+        let p = cx.new(|cx| Panel::unconnected(repo_path, cx));
         panel_handle = Some(p.clone());
         NarrowHost(p)
     });
     let view = panel_handle.unwrap();
     cx.run_until_parked();
 
-    // Default tab is Changes; only Changes active indicator bar is rendered.
+    // Default tab is Files; only its active indicator bar is rendered.
     assert_eq!(
         cx.update(|_, cx| view.read(cx).active_tab()),
-        PanelTab::Changes
+        PanelTab::Files
     );
-    assert!(cx.debug_bounds("diff-tab-changes-active").is_some());
-    assert!(cx.debug_bounds("diff-tab-files-active").is_none());
-    assert!(cx.debug_bounds("diff-tab-search-active").is_none());
-    assert!(cx.debug_bounds("diff-tab-checks-active").is_none());
-    assert!(cx.debug_bounds("diff-file-count").is_some());
+    for candidate in PanelTab::ALL {
+        assert_eq!(
+            cx.debug_bounds(candidate.active_selector()).is_some(),
+            candidate == PanelTab::Files,
+            "{candidate:?}"
+        );
+    }
 
-    // Icon-only tabs stay compact (< 40pt for icon-only tabs without badges) and all 4 tabs fit before refresh/collapse buttons in 280pt panel.
+    // Icon-only tabs stay compact and every tab fits before the refresh button in a 280pt panel.
     let files_bounds = cx.debug_bounds("diff-tab-files").unwrap();
     let search_bounds = cx.debug_bounds("diff-tab-search").unwrap();
-    let checks_bounds = cx.debug_bounds("diff-tab-checks").unwrap();
+    let history_bounds = cx.debug_bounds("diff-tab-history").unwrap();
     let refresh_bounds = cx.debug_bounds("diff-refresh").unwrap();
     assert!(
         files_bounds.size.width <= px(36.) && search_bounds.size.width <= px(36.),
         "icon-only tabs must not include inline text labels: files={files_bounds:?}, search={search_bounds:?}"
     );
     assert!(
-        checks_bounds.right() <= refresh_bounds.origin.x,
-        "all 4 icon tabs must fit left of refresh button inside 280pt panel: checks={checks_bounds:?}, refresh={refresh_bounds:?}"
+        history_bounds.right() <= refresh_bounds.origin.x,
+        "all icon tabs must fit left of refresh button inside 280pt panel: history={history_bounds:?}, refresh={refresh_bounds:?}"
     );
 
     let click = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
@@ -2352,13 +1619,7 @@ fn right_panel_icon_only_tabs_switch_on_click_show_tooltips_and_fit_default_widt
     };
 
     // Click each tab and verify active_tab() + active bottom indicator bar transition.
-    for tab in [
-        PanelTab::Files,
-        PanelTab::Search,
-        PanelTab::Checks,
-        PanelTab::History,
-        PanelTab::Changes,
-    ] {
+    for tab in [PanelTab::Search, PanelTab::History, PanelTab::Files] {
         click(tab.selector(), cx);
         assert_eq!(cx.update(|_, cx| view.read(cx).active_tab()), tab);
         for candidate in PanelTab::ALL {
@@ -2369,16 +1630,6 @@ fn right_panel_icon_only_tabs_switch_on_click_show_tooltips_and_fit_default_widt
             );
         }
     }
-
-    // After Checks inspection completes, both status dot and actionable count badge are rendered on the Checks tab icon button and still fit inside 280pt.
-    assert!(cx.debug_bounds("diff-checks-dot").is_some());
-    assert!(cx.debug_bounds("diff-checks-count").is_some());
-    let checks_with_badge = cx.debug_bounds("diff-tab-checks").unwrap();
-    let refresh_after = cx.debug_bounds("diff-refresh").unwrap();
-    assert!(
-        checks_with_badge.right() <= refresh_after.origin.x,
-        "Checks tab with status dot and count badge must still fit left of refresh button in 280pt panel"
-    );
 
     // Hovering each tab icon opens its specific tooltip popup.
     for tab in PanelTab::ALL {
@@ -2398,316 +1649,39 @@ fn right_panel_icon_only_tabs_switch_on_click_show_tooltips_and_fit_default_widt
     }
 }
 
-/// OWE-844: 창이 비포커스(`set_active(false)`)되어도 패널이 열려 있으면(`visible == true`)
-/// `GitWatch`를 숨김으로 전환하지 않고 완화된 주기로 변경 사항을 계속 반영하며, 수동 새로고침은 즉시 실행된다.
-#[gpui::test]
-fn unfocused_panel_keeps_git_watch_and_manual_refresh_working(cx: &mut gpui::TestAppContext) {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-    struct DynamicWatchSource {
-        generation: AtomicU64,
-        hidden_seen: AtomicBool,
-        changes: Mutex<Changes>,
-    }
-    impl Source for DynamicWatchSource {
-        fn watch(&self, req: &GitWatchRequest) -> io::Result<GitWatchReply> {
-            if !req.visible {
-                self.hidden_seen.store(true, Ordering::SeqCst);
-                return Ok(GitWatchReply::Hidden);
-            }
-            let cur = self.generation.load(Ordering::SeqCst);
-            if req.since < cur || req.force {
-                Ok(GitWatchReply::Changed {
-                    generation: cur,
-                    changes: self.changes.lock().unwrap().clone(),
-                })
-            } else {
-                Ok(GitWatchReply::Unchanged { pending: false })
-            }
-        }
-    }
-
-    let source = Arc::new(DynamicWatchSource {
-        generation: AtomicU64::new(1),
-        hidden_seen: AtomicBool::new(false),
-        changes: Mutex::new(Changes {
-            files: vec![ChangedFile {
-                path: b"src/lib.rs".to_vec(),
-                old_path: None,
-                status: *b".M",
-                staged: None,
-                unstaged: None,
-            }],
-            limited: false,
-        }),
-    });
-
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut p = Panel::unconnected(PathBuf::from("/repo"), cx);
-        p.connect_source(source.clone(), cx);
-        p
-    });
-    cx.run_until_parked();
-    assert_eq!(cx.update(|_, cx| view.read(cx).changes.files.len()), 1);
-
-    // 창이 비포커스되어도 `visible`은 유지되고 `visible: false` 요청을 보내지 않는다.
-    cx.update(|_, cx| view.update(cx, |p, cx| p.set_active(false, cx)));
-    cx.run_until_parked();
-    assert!(cx.update(|_, cx| view.read(cx).is_visible()));
-    assert!(!cx.update(|_, cx| view.read(cx).is_active()));
-    assert!(
-        !source.hidden_seen.load(Ordering::SeqCst),
-        "unfocused visible diff panel must not send GitWatch visible=false"
-    );
-
-    // 비포커스 상태에서 파일이 추가되면 백그라운드 감시 주기에 맞춰 자동 반영된다.
-    *source.changes.lock().unwrap() = Changes {
-        files: vec![
-            ChangedFile {
-                path: b"src/lib.rs".to_vec(),
-                old_path: None,
-                status: *b".M",
-                staged: None,
-                unstaged: None,
-            },
-            ChangedFile {
-                path: b"src/main.rs".to_vec(),
-                old_path: None,
-                status: *b"??",
-                staged: None,
-                unstaged: None,
-            },
-        ],
-        limited: false,
-    };
-    source.generation.store(2, Ordering::SeqCst);
-    for _ in 0..3 {
-        cx.executor().advance_clock(Duration::from_millis(500));
-        cx.run_until_parked();
-    }
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).changes.files.len()),
-        2,
-        "unfocused visible diff panel must continue updating Git changes"
-    );
-
-    // 비포커스 상태에서 수동 새로고침(`refresh`) 호출 시 타이머를 기다리지 않고 즉시 반영된다.
-    *source.changes.lock().unwrap() = Changes {
-        files: Vec::new(),
-        limited: false,
-    };
-    source.generation.store(3, Ordering::SeqCst);
-    cx.update(|_, cx| view.update(cx, Panel::refresh));
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).changes.files.len()),
-        0,
-        "manual diff refresh must execute immediately while window is unfocused"
-    );
-}
-
-#[gpui::test]
-fn comparison_tabs_filter_worktree_and_index_files_and_clear_mismatched_selection(
-    cx: &mut gpui::TestAppContext,
-) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut p = Panel::unconnected(PathBuf::from("/repo"), cx);
-        p.visible = false;
-        p.changes = Changes {
-            files: vec![
-                ChangedFile {
-                    path: b"src/unstaged_only.rs".to_vec(),
-                    old_path: None,
-                    status: *b".M",
-                    staged: None,
-                    unstaged: Some(Numstat {
-                        added: Some(4),
-                        deleted: Some(1),
-                    }),
-                },
-                ChangedFile {
-                    path: b"src/untracked.rs".to_vec(),
-                    old_path: None,
-                    status: *b"??",
-                    staged: None,
-                    unstaged: None,
-                },
-                ChangedFile {
-                    path: b"src/staged_only.rs".to_vec(),
-                    old_path: None,
-                    status: *b"M.",
-                    staged: Some(Numstat {
-                        added: Some(10),
-                        deleted: Some(2),
-                    }),
-                    unstaged: None,
-                },
-                ChangedFile {
-                    path: b"src/both.rs".to_vec(),
-                    old_path: None,
-                    status: *b"MM",
-                    staged: Some(Numstat {
-                        added: Some(3),
-                        deleted: Some(0),
-                    }),
-                    unstaged: Some(Numstat {
-                        added: Some(1),
-                        deleted: Some(1),
-                    }),
-                },
-            ],
-            limited: false,
-        };
-        p
-    });
-    cx.run_until_parked();
-
-    // 1. Default tab is `Comparison::Worktree`: shows indices 0, 1, 3 and hides staged-only index 2.
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).visible_file_indices(Comparison::Worktree)),
-        vec![0, 1, 3]
-    );
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).visible_file_indices(Comparison::Index)),
-        vec![2, 3]
-    );
-    assert!(cx.debug_bounds("changed-file-0").is_some());
-    assert!(cx.debug_bounds("changed-file-1").is_some());
-    assert!(cx.debug_bounds("changed-file-2").is_none());
-    assert!(cx.debug_bounds("changed-file-3").is_some());
-
-    // Select unstaged-only file 0, then click `comparison-1` (`Index`):
-    // selection must be cleared to `None` (`diff-empty-unselected`), and only indices 2 and 3 are rendered.
-    let row0 = cx.debug_bounds("changed-file-0").unwrap();
-    cx.simulate_click(row0.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).selected_path()),
-        Some("src/unstaged_only.rs".to_owned())
-    );
-
-    let index_tab = cx.debug_bounds("comparison-1").unwrap();
-    cx.simulate_click(index_tab.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).comparison()),
-        Comparison::Index
-    );
-    assert_eq!(cx.update(|_, cx| view.read(cx).selected_path()), None);
-    assert!(cx.debug_bounds("diff-empty-unselected").is_some());
-    assert!(cx.debug_bounds("changed-file-0").is_none());
-    assert!(cx.debug_bounds("changed-file-1").is_none());
-    assert!(cx.debug_bounds("changed-file-2").is_some());
-    assert!(cx.debug_bounds("changed-file-3").is_some());
-
-    // Select `src/both.rs` (index 3, which is in both Index and Worktree) and switch back to Worktree:
-    // selection stays on `src/both.rs`.
-    let row3 = cx.debug_bounds("changed-file-3").unwrap();
-    cx.simulate_click(row3.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).selected_path()),
-        Some("src/both.rs".to_owned())
-    );
-
-    let worktree_tab = cx.debug_bounds("comparison-0").unwrap();
-    cx.simulate_click(worktree_tab.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).comparison()),
-        Comparison::Worktree
-    );
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).selected_path()),
-        Some("src/both.rs".to_owned())
-    );
-}
-
-/// OWE-898: 우측 패널을 숨기면(`set_visible(false)`) 진행 중인 패치·Checks 조회가 취소돼
-/// 최대 4MiB 패치 버퍼와 검사 결과가 백그라운드에 머물지 않는다. 표시 중인 내용은 유지된다.
-#[gpui::test]
-fn hiding_panel_cancels_patch_and_checks_tasks(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| Panel::unconnected(PathBuf::from("/repo"), cx));
-    // 진행 중인 패치·Checks를 흉내낸다.
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            p.patch_gen = p.patch_gen.wrapping_add(1);
-            p.patch_task = Some(cx.spawn(async move |_, _| {
-                std::future::pending::<()>().await;
-            }));
-            p.checks.generation = p.checks.generation.wrapping_add(1);
-            p.checks.loading = true;
-            p.checks.task = Some(cx.spawn(async move |_, _| {
-                std::future::pending::<()>().await;
-            }));
-        });
-    });
-    cx.run_until_parked();
-    assert!(cx.update(|_, cx| view.read(cx).patch_task.is_some()));
-    assert!(cx.update(|_, cx| view.read(cx).checks.task.is_some()));
-
-    cx.update(|_, cx| view.update(cx, |p, cx| p.set_visible(false, cx)));
-    cx.run_until_parked();
-    assert!(!cx.update(|_, cx| view.read(cx).is_visible()));
-    assert!(
-        cx.update(|_, cx| view.read(cx).patch_task.is_none()),
-        "hidden diff panel must cancel in-flight patch fetch"
-    );
-    assert!(
-        cx.update(|_, cx| view.read(cx).checks.task.is_none()),
-        "hidden diff panel must cancel in-flight checks fetch"
-    );
-    assert!(
-        !cx.update(|_, cx| view.read(cx).checks.loading),
-        "hidden diff panel must clear checks loading flag"
-    );
-}
-
-/// OWE-898: 비포커스 전환(`set_active`)은 살아 있는 감시 루프를 재시작하지 않는다.
-/// 재시작은 진행 중인 `watch` IPC와 새 루프의 조회가 겹쳐 피크를 2배로 만들기 때문이다.
-#[gpui::test]
-fn reactivating_panel_keeps_running_watch_task(cx: &mut gpui::TestAppContext) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct CountingSource {
-        watches: AtomicU64,
-    }
-    impl Source for CountingSource {
-        fn watch(&self, _req: &GitWatchRequest) -> io::Result<GitWatchReply> {
-            self.watches.fetch_add(1, Ordering::SeqCst);
-            Ok(GitWatchReply::Unchanged { pending: false })
-        }
-    }
-
-    cx.update(gpui_component::init);
-    let source = std::sync::Arc::new(CountingSource {
-        watches: AtomicU64::new(0),
-    });
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut p = Panel::unconnected(PathBuf::from("/repo"), cx);
-        p.connect_source(source.clone(), cx);
-        p
-    });
-    cx.run_until_parked();
-    assert!(cx.update(|_, cx| view.read(cx).watch_task.is_some()));
-
-    // 비포커스 후 다시 포커스해도 감시 태스크는 유지된다(재시작 없음).
-    cx.update(|_, cx| view.update(cx, |p, cx| p.set_active(false, cx)));
-    cx.run_until_parked();
-    assert!(cx.update(|_, cx| view.read(cx).watch_task.is_some()));
-    cx.update(|_, cx| view.update(cx, |p, cx| p.set_active(true, cx)));
-    cx.run_until_parked();
-    assert!(
-        cx.update(|_, cx| view.read(cx).watch_task.is_some()),
-        "reactivation must keep the running watch loop instead of restarting it"
-    );
-    assert!(cx.update(|_, cx| view.read(cx).is_active()));
-}
-
 /// OWE-856: 우측 패널 상단 탭은 역할·라벨·선택 상태를 노출한다.
+/// 2026-12-07: 레이아웃 파일(postcard)에 남은 옛 변경 사항·Checks 탭은 파일 탭으로 읽고,
+/// 남은 탭은 옛 순번 그대로 쓴다(옛 앱도 새 파일을 읽는다).
+#[test]
+fn stored_panel_tab_keeps_old_postcard_indices() {
+    #[derive(serde::Serialize)]
+    enum OldTab {
+        Changes,
+        Files,
+        Search,
+        Checks,
+        History,
+    }
+    let read = |old: OldTab| {
+        postcard::from_bytes::<PanelTab>(&postcard::to_allocvec(&old).unwrap()).unwrap()
+    };
+    assert_eq!(read(OldTab::Changes), PanelTab::Files);
+    assert_eq!(read(OldTab::Files), PanelTab::Files);
+    assert_eq!(read(OldTab::Search), PanelTab::Search);
+    assert_eq!(read(OldTab::Checks), PanelTab::Files);
+    assert_eq!(read(OldTab::History), PanelTab::History);
+    for (tab, old) in [
+        (PanelTab::Files, OldTab::Files),
+        (PanelTab::Search, OldTab::Search),
+        (PanelTab::History, OldTab::History),
+    ] {
+        assert_eq!(
+            postcard::to_allocvec(&tab).unwrap(),
+            postcard::to_allocvec(&old).unwrap()
+        );
+    }
+}
+
 #[gpui::test]
 fn panel_tab_buttons_expose_role_label_and_selected(cx: &mut gpui::TestAppContext) {
     let p = cx.update(|cx| crate::ui::palette(cx));
@@ -2727,386 +1701,6 @@ fn panel_tab_buttons_expose_role_label_and_selected(cx: &mut gpui::TestAppContex
     }
 }
 
-/// OWE-856: 변경 파일 행은 목록 항목 역할·이름·위치·선택 상태를 노출한다.
-#[gpui::test]
-fn changed_file_rows_expose_list_item_role_label_and_selection(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let repo = Repo::plain();
-    let (view, cx) = cx.add_window_view(|_, cx| Panel::unconnected(repo.0.clone(), cx));
-    let file = Repo::file(b"main.rs", *b"M ");
-    let mut probe = |selected: Option<usize>, index: usize| {
-        cx.update(|_, cx| {
-            view.update(cx, |panel, cx| {
-                panel.selected = selected;
-                let el = panel.render_file_row_content(index, &file, index + 1, 3, cx);
-                let mut node = gpui::accesskit::Node::new(gpui::Role::Unknown);
-                gpui::Element::write_a11y_info(&el, &mut node);
-                (
-                    gpui::Element::a11y_role(&el),
-                    node.label().map(str::to_owned),
-                    node.position_in_set(),
-                    node.size_of_set(),
-                    node.is_selected(),
-                )
-            })
-        })
-    };
-    let (role, label, pos, total, selected) = probe(Some(0), 0);
-    assert_eq!(role, Some(gpui::Role::ListItem));
-    assert_eq!(label.as_deref(), Some("main.rs, M"));
-    assert_eq!(pos, Some(1));
-    assert_eq!(total, Some(3));
-    assert_eq!(selected, Some(true));
-    let (role, _, pos, _, selected) = probe(None, 1);
-    assert_eq!(role, Some(gpui::Role::ListItem));
-    assert_eq!(pos, Some(2));
-    assert_eq!(selected, Some(false));
-}
-
-fn loading_patch(path: &str) -> (String, Vec<DiffFile>) {
-    let raw = format!(
-        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n"
-    );
-    let files = DiffFile::parse(&raw).unwrap();
-    (raw, files)
-}
-
-/// OWE-1027: 표시 중인 내용과 새 선택을 서로 다른 세대로 취급한다.
-#[gpui::test]
-fn patch_switch_keeps_content_until_result_and_blocks_stale_actions(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-        panel.changes.files = vec![Repo::file(b"old.rs", *b".M"), Repo::file(b"new.rs", *b".M")];
-        panel.loaded = true;
-        panel.selected = Some(0);
-        panel.finish_patch_load(0, Ok(loading_patch("old.rs")), cx);
-        panel
-    });
-    cx.run_until_parked();
-    let generation = cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            p.select(1, cx);
-            // 외부 git IO 대신 아래에서 결과를 직접 전달해 완료 시점을 제어한다.
-            p.patch_task = None;
-            p.patch_gen
-        })
-    });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-viewer").is_some());
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-    assert!(cx.debug_bounds("diff-stage-hunk").is_none());
-    cx.update(|window, cx| {
-        view.update(cx, |p, cx| {
-            assert_eq!(p.selected, Some(1));
-            assert_eq!(p.state.read(cx).files()[0].path().as_ref(), "old.rs");
-            assert!(p.message.is_empty());
-            assert!(p.raw_patch.is_empty());
-            p.stage_hunk(0, cx);
-            assert!(!p.editing.busy);
-            p.begin_patch_comment(
-                gpui_component::diff::DiffLineRange::new(
-                    "old.rs",
-                    gpui_component::diff::DiffSide::Modified,
-                    1,
-                    1,
-                ),
-                window,
-                cx,
-            );
-            assert!(!p.review.has_active_ui());
-            p.finish_patch_load(generation, Ok(loading_patch("new.rs")), cx);
-            assert_eq!(p.state.read(cx).files()[0].path().as_ref(), "new.rs");
-            assert!(!p.patch_pending());
-            assert!(!p.raw_patch.is_empty());
-            assert!(p.message.is_empty());
-        });
-    });
-    cx.executor().advance_clock(PATCH_LOADING_DELAY);
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-}
-
-#[gpui::test]
-fn patch_loading_waits_one_second_and_keeps_previous_diff(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-        panel.changes.files = vec![Repo::file(b"new.rs", *b".M")];
-        panel.loaded = true;
-        panel.finish_patch_load(0, Ok(loading_patch("old.rs")), cx);
-        panel.begin_patch_load(0, cx);
-        panel
-    });
-    cx.run_until_parked();
-    cx.executor().advance_clock(
-        PATCH_LOADING_DELAY
-            .checked_sub(Duration::from_millis(1))
-            .unwrap(),
-    );
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-    cx.executor().advance_clock(Duration::from_millis(1));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-patch-loading").is_some());
-    assert!(cx.debug_bounds("diff-viewer").is_some());
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            assert_eq!(p.message, text::LOADING.get());
-            assert_eq!(p.state.read(cx).files()[0].path().as_ref(), "old.rs");
-            p.finish_patch_load(p.patch_gen, Ok(loading_patch("new.rs")), cx);
-        });
-    });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-}
-
-#[gpui::test]
-fn first_patch_completes_without_loading_flash(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-        panel.changes.files = vec![Repo::file(b"new.rs", *b".M")];
-        panel.loaded = true;
-        panel.begin_patch_load(0, cx);
-        panel
-    });
-    cx.run_until_parked();
-    cx.executor().advance_clock(Duration::from_millis(99));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            assert!(p.state.read(cx).files().is_empty());
-            assert!(p.message.is_empty());
-            p.finish_patch_load(p.patch_gen, Ok(loading_patch("new.rs")), cx);
-        });
-    });
-    cx.executor().advance_clock(PATCH_LOADING_DELAY);
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-    assert!(cx.debug_bounds("diff-viewer").is_some());
-}
-
-#[gpui::test]
-fn patch_loading_ignores_previous_generation_results_and_timers(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-        panel.changes.files = vec![Repo::file(b"new.rs", *b".M")];
-        panel.loaded = true;
-        panel.finish_patch_load(0, Ok(loading_patch("old.rs")), cx);
-        panel.begin_patch_load(0, cx);
-        // 이미 실행 대기 중인 이전 타이머도 취소에 의존하지 않고 세대를 확인한다.
-        panel.patch_loading_task.take().unwrap().detach();
-        panel
-    });
-    cx.run_until_parked();
-    let old_generation = cx.update(|_, cx| view.read(cx).patch_gen);
-    cx.executor().advance_clock(Duration::from_millis(500));
-    cx.run_until_parked();
-    let generation = cx.update(|_, cx| view.update(cx, |p, cx| p.begin_patch_load(0, cx)));
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            p.finish_patch_load(old_generation, Ok(loading_patch("stale.rs")), cx);
-            p.finish_patch_load(old_generation, Err(io::Error::other("stale error")), cx);
-            assert_eq!(p.state.read(cx).files()[0].path().as_ref(), "old.rs");
-            assert!(p.message.is_empty());
-            assert!(p.patch_pending());
-        });
-    });
-    cx.executor().advance_clock(Duration::from_millis(500));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-    cx.executor().advance_clock(Duration::from_millis(500));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-patch-loading").is_some());
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            p.finish_patch_load(generation, Ok(loading_patch("new.rs")), cx);
-            p.finish_patch_load(old_generation, Ok(loading_patch("stale.rs")), cx);
-            assert_eq!(p.state.read(cx).files()[0].path().as_ref(), "new.rs");
-            assert!(p.message.is_empty());
-            assert!(!p.patch_pending());
-        });
-    });
-}
-
-#[gpui::test]
-fn clearing_patch_selection_restores_empty_notice(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-        panel.changes.files = vec![Repo::file(b"new.rs", *b".M")];
-        panel.loaded = true;
-        panel.finish_patch_load(0, Ok(loading_patch("old.rs")), cx);
-        panel.begin_patch_load(0, cx);
-        panel
-    });
-    cx.run_until_parked();
-    cx.update(|_, cx| view.update(cx, Panel::clear_selection));
-    cx.executor().advance_clock(PATCH_LOADING_DELAY);
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let p = view.read(cx);
-        assert!(!p.patch_pending());
-        assert!(p.selected.is_none());
-        assert_eq!(p.message, text::EMPTY.get());
-        assert!(p.state.read(cx).files().is_empty());
-    });
-    assert!(cx.debug_bounds("diff-empty-unselected").is_some());
-    assert!(cx.debug_bounds("diff-viewer").is_none());
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-}
-
-#[gpui::test]
-fn completed_patch_survives_hiding_with_viewed_and_comments_enabled(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-        panel.changes.files = vec![Repo::file(b"old.rs", *b".M")];
-        panel.loaded = true;
-        panel.selected = Some(0);
-        panel.finish_patch_load(0, Ok(loading_patch("old.rs")), cx);
-        panel
-    });
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            p.set_visible(false, cx);
-            assert!(!p.patch_pending());
-            p.set_visible(true, cx);
-        });
-    });
-    cx.run_until_parked();
-    let viewed = cx.debug_bounds("diff-file-viewed").unwrap();
-    cx.simulate_click(viewed.center(), Modifiers::default());
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        view.update(cx, |p, cx| {
-            assert!(!p.patch_pending());
-            assert_eq!(p.state.read(cx).files()[0].path().as_ref(), "old.rs");
-            assert!(!p.raw_patch.is_empty());
-            assert!(p.is_file_viewed(b"old.rs"));
-            p.begin_patch_comment(
-                gpui_component::diff::DiffLineRange::new(
-                    "old.rs",
-                    gpui_component::diff::DiffSide::Modified,
-                    1,
-                    1,
-                ),
-                window,
-                cx,
-            );
-            assert!(p.review.has_active_ui());
-        });
-    });
-}
-
-#[gpui::test]
-fn no_patch_and_error_notices_survive_hiding(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-        panel.changes.files = vec![Repo::file(b"new.rs", *b".M")];
-        panel.loaded = true;
-        panel
-    });
-    for result in [
-        Ok((String::new(), Vec::new())),
-        Err(io::Error::other("patch failure")),
-    ] {
-        cx.update(|_, cx| {
-            view.update(cx, |p, cx| {
-                let generation = p.begin_patch_load(0, cx);
-                let expected = match &result {
-                    Ok(_) => text::NO_PATCH.get().to_owned(),
-                    Err(error) => patch_error_message(error),
-                };
-                p.finish_patch_load(generation, result, cx);
-                p.set_visible(false, cx);
-                p.set_visible(true, cx);
-                assert!(!p.patch_pending());
-                assert_eq!(p.message, expected);
-                assert!(p.state.read(cx).files().is_empty());
-            });
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("diff-empty-patch").is_some());
-        assert!(cx.debug_bounds("diff-viewer").is_none());
-        assert!(cx.debug_bounds("diff-patch-loading").is_none());
-    }
-}
-
-#[gpui::test]
-fn hiding_pending_patch_clears_mismatched_selection_and_ignores_late_work(
-    cx: &mut gpui::TestAppContext,
-) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-        panel.changes.files = vec![Repo::file(b"old.rs", *b".M"), Repo::file(b"new.rs", *b".M")];
-        panel.loaded = true;
-        panel.finish_patch_load(0, Ok(loading_patch("old.rs")), cx);
-        panel.begin_patch_load(1, cx);
-        panel.patch_loading_task.take().unwrap().detach();
-        panel
-    });
-    cx.run_until_parked();
-    let generation = cx.update(|_, cx| view.read(cx).patch_gen);
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            p.set_visible(false, cx);
-            assert!(!p.patch_pending());
-            assert!(p.selected.is_none());
-            assert!(p.state.read(cx).files().is_empty());
-            p.set_visible(true, cx);
-            p.finish_patch_load(generation, Ok(loading_patch("new.rs")), cx);
-        });
-    });
-    cx.executor().advance_clock(PATCH_LOADING_DELAY);
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-empty-unselected").is_some());
-    assert!(cx.debug_bounds("diff-viewer").is_none());
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).message.clone()),
-        text::EMPTY.get()
-    );
-}
-
-#[gpui::test]
-fn hiding_same_file_refresh_keeps_matching_patch(cx: &mut gpui::TestAppContext) {
-    cx.update(gpui_component::init);
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-        panel.changes.files = vec![Repo::file(b"old.rs", *b".M")];
-        panel.loaded = true;
-        panel.selected = Some(0);
-        panel.finish_patch_load(0, Ok(loading_patch("old.rs")), cx);
-        panel.begin_patch_load(0, cx);
-        panel
-    });
-    cx.run_until_parked();
-    cx.executor().advance_clock(PATCH_LOADING_DELAY);
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        view.update(cx, |p, cx| {
-            assert_eq!(p.message, text::LOADING.get());
-            p.set_visible(false, cx);
-            p.set_visible(true, cx);
-            assert!(!p.patch_pending());
-            assert_eq!(p.selected, Some(0));
-            assert_eq!(p.state.read(cx).files()[0].path().as_ref(), "old.rs");
-            assert!(p.message.is_empty());
-        });
-    });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("diff-viewer").is_some());
-    assert!(cx.debug_bounds("diff-patch-loading").is_none());
-}
-
 #[gpui::test]
 fn panel_tab_arrows_move_focus_and_native_space_keeps_selection(cx: &mut gpui::TestAppContext) {
     cx.update(gpui_component::init);
@@ -3122,11 +1716,12 @@ fn panel_tab_arrows_move_focus_and_native_space_keeps_selection(cx: &mut gpui::T
         let focus = view.read(cx).tab_focus[0].clone();
         focus.focus(window, cx);
     });
-    cx.simulate_keystrokes("right");
+    // Left from the first tab wraps to the last one and moves focus with the selection.
+    cx.simulate_keystrokes("left");
     cx.run_until_parked();
     cx.update(|window, cx| {
-        assert_eq!(view.read(cx).tab, PanelTab::Files);
-        assert!(view.read(cx).tab_focus[1].is_focused(window));
+        assert_eq!(view.read(cx).tab, PanelTab::History);
+        assert!(view.read(cx).tab_focus[2].is_focused(window));
     });
     cx.simulate_keystrokes("space");
     cx.simulate_event(gpui::KeyUpEvent {
@@ -3134,20 +1729,14 @@ fn panel_tab_arrows_move_focus_and_native_space_keeps_selection(cx: &mut gpui::T
     });
     cx.run_until_parked();
     cx.update(|window, cx| {
-        assert_eq!(view.read(cx).tab, PanelTab::Files);
-        assert!(view.read(cx).tab_focus[1].is_focused(window));
-        view.update(cx, |p, cx| {
-            p.tab = PanelTab::Checks;
-            cx.notify();
-        });
-        let focus = view.read(cx).tab_focus[4].clone();
-        focus.focus(window, cx);
+        assert_eq!(view.read(cx).tab, PanelTab::History);
+        assert!(view.read(cx).tab_focus[2].is_focused(window));
     });
-    cx.run_until_parked();
+    // Right from the last tab wraps back to the first one.
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
     cx.update(|window, cx| {
-        assert_eq!(view.read(cx).tab, PanelTab::Changes);
+        assert_eq!(view.read(cx).tab, PanelTab::Files);
         assert!(view.read(cx).tab_focus[0].is_focused(window));
     });
 }
@@ -3251,160 +1840,4 @@ fn explorer_link_row_drop_is_rejected_without_bubbling_to_root(cx: &mut gpui::Te
     assert!(!repo.0.join(".git/never-import.txt").exists());
     assert!(!repo.0.join("never-import.txt").exists());
     assert_eq!(std::fs::read_to_string(source).unwrap(), "original");
-}
-
-#[gpui::test]
-fn center_diff_header_wraps_keeping_open_editor_and_close_inside_560px_width(
-    cx: &mut gpui::TestAppContext,
-) {
-    struct CenterHost(Entity<Panel>);
-    impl gpui::Render for CenterHost {
-        fn render(
-            &mut self,
-            window: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
-        ) -> impl gpui::IntoElement {
-            let panel = self.0.clone();
-            let body = panel.update(cx, |p, cx| p.render_center_diff(window, cx));
-            div().w(px(560.)).h(px(600.)).children(body)
-        }
-    }
-
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
-    });
-    let mut panel_handle: Option<Entity<Panel>> = None;
-    let (_, cx) = cx.add_window_view(|_, cx| {
-        let p = cx.new(|cx| {
-            let mut panel = Panel::unconnected(PathBuf::from("/repo"), cx);
-            panel.set_split_center(true);
-            panel.changes.files = vec![Repo::file(
-                b"crates/krill-app-core/src/very/long/path/to/modified_file.rs",
-                *b".M",
-            )];
-            panel.loaded = true;
-            panel.selected = Some(0);
-            panel.finish_patch_load(
-                0,
-                Ok(loading_patch(
-                    "crates/krill-app-core/src/very/long/path/to/modified_file.rs",
-                )),
-                cx,
-            );
-            panel
-        });
-        panel_handle = Some(p.clone());
-        CenterHost(p)
-    });
-    let panel = panel_handle.unwrap();
-    cx.simulate_resize(gpui::size(px(560.), px(600.)));
-    cx.run_until_parked();
-    let open_editor = cx.debug_bounds("diff-open-editor").unwrap();
-    let close = cx.debug_bounds("diff-close").unwrap();
-    assert!(
-        f32::from(open_editor.right()) <= 560.0,
-        "UI-21: diff-open-editor right {} clipped past 560px",
-        f32::from(open_editor.right())
-    );
-    assert!(
-        f32::from(close.right()) <= 560.0,
-        "UI-21: diff-close right {} clipped past 560px",
-        f32::from(close.right())
-    );
-    let _ = panel;
-}
-
-#[gpui::test]
-fn switching_hosts_with_same_repo_path_clears_review_viewed_and_editing_state(
-    cx: &mut gpui::TestAppContext,
-) {
-    cx.update(gpui_component::init);
-    let repo_path = PathBuf::from("/workspace/shared-repo");
-    let (panel, cx) = cx.add_window_view(|window, cx| {
-        let mut p = Panel::unconnected(repo_path.clone(), cx);
-        p.visible = false;
-        p.connect_with(
-            HostTarget::remote("host-a", PathBuf::from("/tmp/host-a.sock")),
-            None,
-            cx,
-        );
-        // Populate review comment draft, viewed-file state, and editing repo state on Host A.
-        let range = gpui_component::diff::DiffLineRange::new(
-            "src/lib.rs",
-            gpui_component::diff::DiffSide::Modified,
-            1,
-            1,
-        );
-        p.begin_comment(range, window, cx);
-        p.viewed.insert(b"src/lib.rs".to_vec());
-        let commit_input = p.ensure_commit_input(window, cx);
-        commit_input.update(cx, |s, cx| s.set_value("host-a draft", window, cx));
-        p.editing.note = "commit draft note".into();
-        p.editing.failure = Some(edit::GitFailure {
-            kind: edit::FailureKind::Commit,
-            error: "hook failed".into(),
-        });
-        p.editing.busy = true;
-        p
-    });
-    cx.run_until_parked();
-
-    panel.read_with(cx, |p, _| {
-        assert!(p.review.has_active_ui());
-        assert!(!p.viewed.is_empty());
-        assert!(p.editing.failure.is_some());
-        assert!(!p.editing.note.is_empty());
-        assert!(p.editing.busy);
-    });
-
-    // Switch from Host A to Host B while keeping the exact same repository path.
-    panel.update(cx, |p, cx| {
-        p.connect_with(
-            HostTarget::remote("host-b", PathBuf::from("/tmp/host-b.sock")),
-            None,
-            cx,
-        );
-        assert_eq!(p.repo, repo_path);
-    });
-    cx.run_until_parked();
-
-    panel.read_with(cx, |p, _| {
-        assert!(
-            !p.review.has_active_ui(),
-            "host switch on identical repo path must clear review comments/draft"
-        );
-        assert!(
-            p.viewed.is_empty(),
-            "host switch on identical repo path must clear viewed-file set"
-        );
-        assert!(
-            p.editing.failure.is_none(),
-            "host switch on identical repo path must clear git recovery banner"
-        );
-        assert!(
-            p.editing.note.is_empty(),
-            "host switch on identical repo path must clear editing note"
-        );
-        assert!(
-            !p.editing.busy,
-            "host switch on identical repo path must reset editing busy state"
-        );
-        assert!(
-            p.editing.pr_dialog.is_none(),
-            "host switch on identical repo path must close PR dialog"
-        );
-    });
-    cx.update(|window, cx| {
-        let draft = panel.update(cx, |p, cx| {
-            p.ensure_commit_input(window, cx)
-                .read(cx)
-                .value()
-                .to_string()
-        });
-        assert!(
-            draft.is_empty(),
-            "host switch on identical repo path must clear commit message draft, got {draft:?}"
-        );
-    });
 }

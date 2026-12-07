@@ -927,12 +927,8 @@ fn gh_check_starred() -> Option<bool> {
     if cfg!(test) || std::env::var_os("KRILL_TEST_OFFLINE").is_some() {
         return None;
     }
-    let exe =
-        crate::pull_request::find_executable("gh", &["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]);
-    let mut cmd = crate::platform::background_command(exe);
-    cmd.args(["api", "--include", STARRED_API])
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut cmd = gh_command();
+    cmd.args(["api", "--include", STARRED_API]);
     let out = crate::settings::child::output(&mut cmd, GH_TIMEOUT, 64 * 1024).ok()?;
     parse_gh_starred_output(out.status.success(), &out.stdout, &out.stderr)
 }
@@ -942,13 +938,28 @@ fn gh(args: &[&str]) -> bool {
     if cfg!(test) || std::env::var_os("KRILL_TEST_OFFLINE").is_some() {
         return false;
     }
-    let exe =
-        crate::pull_request::find_executable("gh", &["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]);
+    let mut cmd = gh_command();
+    cmd.args(args);
+    crate::settings::child::output(&mut cmd, GH_TIMEOUT, 64 * 1024)
+        .is_ok_and(|out| out.status.success())
+}
+
+/// 묻지 않는 `gh` 명령. GUI 앱의 `PATH`에는 Homebrew가 없을 수 있어 기본 설치 폴더도 찾아본다.
+fn gh_command() -> std::process::Command {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).chain(
+        ["/opt/homebrew/bin", "/usr/local/bin"]
+            .into_iter()
+            .map(std::path::PathBuf::from),
+    );
+    let exe = std::env::join_paths(dirs)
+        .ok()
+        .and_then(|path| krill_proto::agent::which("gh", &path))
+        .unwrap_or_else(|| "gh".into());
     let mut cmd = crate::platform::background_command(exe);
-    cmd.args(args)
-        .env("GH_PROMPT_DISABLED", "1")
+    cmd.env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
-    crate::pull_request::execute(&mut cmd, GH_TIMEOUT).is_ok()
+    cmd
 }
 
 /// 메인 창 우상단 카드/토스트(Orca `StarNagCard.tsx` · `StarNagToastHost.tsx` 패리티). 숨김 상태면 `None`.

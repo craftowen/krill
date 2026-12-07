@@ -3723,8 +3723,6 @@ impl Shell {
 
     /// `[Chat | Term]` 모드를 토글한다(OWE-946 / MK-243).
     pub(super) fn toggle_chat_view(&mut self, cx: &mut Context<Self>) {
-        self.diff
-            .update(cx, krill_app_core::diff::Panel::clear_selection);
         let Some(session) = self.active_session_id() else {
             return;
         };

@@ -105,7 +105,6 @@ fn row_menu(
     tree: Option<&TreeMenuMeta>,
     header: Option<&HeaderMenuMeta>,
     agents: &[AgentProfile],
-    pr: Option<&crate::pull_request::Status>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
@@ -260,20 +259,7 @@ fn row_menu(
         if host.is_local() {
             let (pin, edit) = (meta.path.clone(), meta.path.clone());
             let (a, b) = (this.clone(), this.clone());
-            let (creator, create_path) = (this.clone(), meta.path.clone());
             menu = menu
-                .item(
-                    PopupMenuItem::new(
-                        pr.and_then(crate::pull_request::Status::guidance)
-                            .unwrap_or(crate::pull_request::CREATE.get()),
-                    )
-                    .disabled(pr.and_then(crate::pull_request::Status::guidance).is_some())
-                    .on_click(move |_, _, cx| {
-                        creator
-                            .update(cx, |s, cx| s.create_pr(create_path.clone(), cx))
-                            .ok();
-                    }),
-                )
                 .separator()
                 .item(
                     PopupMenuItem::new(text::PIN.get())
@@ -2367,26 +2353,6 @@ impl Sidebar {
             && !card_title
                 .trim()
                 .eq_ignore_ascii_case(branch_subtitle.trim());
-        let pr_badge = props
-            .pr
-            .then(|| {
-                self.prs
-                    .get(path)
-                    .and_then(crate::pull_request::Status::badge)
-            })
-            .flatten()
-            .map(|badge| {
-                div()
-                    .id(("pr-badge", index))
-                    .role(gpui::Role::Status)
-                    .aria_label(badge)
-                    .debug_selector(move || format!("pr-badge-{index}"))
-                    .flex_none()
-                    .text_size(ui::TEXT_XS)
-                    .text_color(p.muted_foreground)
-                    .child(badge)
-            });
-
         let issue_text = props.issue.then(|| self.issue_for(path)).flatten();
         let has_issue_badge = issue_text.is_some();
         let issue_badge = issue_text.map(|iss| {
@@ -2569,7 +2535,6 @@ impl Sidebar {
                                         .children(host_badge)
                                         .children(issue_badge)
                                         .children(ports_badge)
-                                        .children(pr_badge)
                                         .when(has_agent_pill, |d| {
                                             let fold_host = row_host.clone();
                                             d.child(
@@ -2633,8 +2598,7 @@ impl Sidebar {
         let has_badges = checkpoint_visible
             || host_badge.is_some()
             || issue_badge.is_some()
-            || ports_badge.is_some()
-            || pr_badge.is_some();
+            || ports_badge.is_some();
         // 2행 왼쪽: 브랜치가 제목과 다르면 브랜치, 아니면 코멘트를 끌어올린다.
         let line2_comment = (!show_branch_subtitle).then_some(visible_comment).flatten();
         let tail_comment = visible_comment.filter(|_| line2_comment.is_none());
@@ -2800,8 +2764,7 @@ impl Sidebar {
                         .children(checkpoint_pill)
                         .children(host_badge)
                         .children(issue_badge)
-                        .children(ports_badge)
-                        .children(pr_badge),
+                        .children(ports_badge),
                 )
             })
             // 3행: 코멘트 또는 에이전트 상태 요약(1개 세션이면 인라인 요약 줄, 다중 세션이면 알약 바)
@@ -3052,7 +3015,7 @@ impl Sidebar {
             .context_menu(move |menu, window, cx| {
                 // Build menu-only lineage and labels when the menu opens, not
                 // once for every visible row on every scrolling frame.
-                let Ok((folder, session, tree, header, agents, pr)) = this.read_with(cx, |s, _| {
+                let Ok((folder, session, tree, header, agents)) = this.read_with(cx, |s, _| {
                     let (folder, session, tree, header) = match &row {
                         Row::Worktree(path) => {
                             let pinned = s.prefs.get(path).is_some_and(|p| p.pinned);
@@ -3120,11 +3083,7 @@ impl Sidebar {
                         _ => (None, None, None, None),
                     };
                     let agents = s.agents.clone();
-                    let pr = tree
-                        .as_ref()
-                        .and_then(|meta| s.prs.get(&meta.path))
-                        .cloned();
-                    (folder, session, tree, header, agents, pr)
+                    (folder, session, tree, header, agents)
                 }) else {
                     return menu;
                 };
@@ -3137,7 +3096,6 @@ impl Sidebar {
                     tree.as_ref(),
                     header.as_ref(),
                     &agents,
-                    pr.as_ref(),
                     window,
                     cx,
                 )
