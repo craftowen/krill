@@ -59,9 +59,9 @@ pub use theme::{
     VOICE_PILL_JADE, VOICE_PILL_JADE_SOFT, VOICE_PILL_RED, agent_state_color, apply,
     bot_avatar_background, color_mix, git_status_color, hex, hexa, is_dark_palette,
     new_bot_band_fill, palette, palette_for, set_theme_settings, smoked_glass_bevel,
-    smoked_glass_card, smoked_glass_chrome, smoked_glass_header_sheen, smoked_glass_popover,
-    smoked_glass_segment_track, smoked_glass_statusbar, tab_tag_color, terminal_surface,
-    terminal_surface_alpha, terminal_theme, terminal_theme_for_mode, titlebar, transparent,
-    workspace_surface_alpha,
+    smoked_glass_border, smoked_glass_card, smoked_glass_chrome, smoked_glass_header_sheen,
+    smoked_glass_popover, smoked_glass_segment_track, smoked_glass_stage, smoked_glass_statusbar,
+    tab_tag_color, terminal_surface, terminal_surface_alpha, terminal_theme,
+    terminal_theme_for_mode, titlebar, transparent, workspace_surface_alpha,
 };
 pub use theme_swatch::theme_swatch;

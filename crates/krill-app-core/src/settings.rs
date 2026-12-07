@@ -133,6 +133,15 @@ impl<'de> Deserialize<'de> for LanguageChoice {
     }
 }
 
+/// 창 표면 스타일 선택. 기본값은 `Glass`(애플 글래스), 단색 화면을 원하면 `Classic`을 고른다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowStyle {
+    #[default]
+    Glass,
+    Classic,
+}
+
 /// 테마 선택. 기본값은 `Dark`이며, `System`은 적용 시점의 OS 모양을 따른다.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,6 +239,9 @@ pub struct Settings {
     /// 프로그래밍 합자 켜기/끄기(기본 false). 커서·선택 경계에서는 자동으로 분리한다.
     #[serde(default)]
     pub terminal_font_ligatures: bool,
+    /// 창 표면 스타일(`glass` 기본 / `classic` 단색).
+    #[serde(default)]
+    pub window_style: WindowStyle,
     /// 창 배경 흐림(macOS vibrancy / Windows blur). macOS에서는 프로 스튜디오 스모크 글라스 기본값으로 켠다.
     #[serde(default = "default_window_blur")]
     pub window_blur: bool,
@@ -547,6 +559,7 @@ impl Default for Settings {
             terminal_cell_width: DEFAULT_TERMINAL_CELL_WIDTH,
             terminal_scroll_speed: DEFAULT_TERMINAL_SCROLL_SPEED,
             terminal_font_ligatures: false,
+            window_style: WindowStyle::Glass,
             window_blur: default_window_blur(),
             unfocused_pane_veil: DEFAULT_UNFOCUSED_PANE_VEIL,
             terminal_cursor_shape: TerminalCursorShape::Block,
@@ -1872,16 +1885,46 @@ pub fn terminal_opacity_alpha(cx: &App) -> f32 {
     f32::from(terminal_opacity_pct(cx)) / 100.
 }
 
-/// `window_blur`가 켜져 있고 불투명도가 100%일 때 프로 스튜디오 스모크 글라스 기준
-/// 터미널 가독성을 지키는 94% 상한을 적용해 네이티브 창 흐림 효과가 자연스럽게 비치게 한다.
-pub fn effective_terminal_opacity_pct(cx: &App) -> u8 {
-    let pct = terminal_opacity_pct(cx);
-    if window_blur(cx) { pct.min(94) } else { pct }
+/// 창 표면 스타일(`Glass` 기본 / `Classic` 단색). `init` 전이면 `Glass`.
+pub fn window_style(cx: &App) -> WindowStyle {
+    cx.try_global::<Config>()
+        .map_or(WindowStyle::Glass, |c| c.settings.window_style)
 }
 
-/// 크롬(사이드바·타이틀바·패널·상태바·모달)에 스모크 글라스 반투명을 입힐지 여부.
+/// 애플 글래스 스타일이 켜져 있는지 여부.
+pub fn glass_enabled(cx: &App) -> bool {
+    window_style(cx) == WindowStyle::Glass
+}
+
+/// `window_style`과 `window_blur`를 합쳐 실제로 네이티브 창 배경 흐림을 켤지 판별한다.
+#[must_use]
+pub const fn effective_window_blur_for(style: WindowStyle, blur: bool) -> bool {
+    matches!(style, WindowStyle::Glass) || blur
+}
+
+/// 현재 설정에서 네이티브 창 배경 흐림을 켤지 여부.
+pub fn effective_window_blur(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_some_and(|c| effective_window_blur_for(c.settings.window_style, c.settings.window_blur))
+}
+
+/// `window_style`과 `window_blur`를 반영한 실효 터미널 불투명도(`50..=100%`).
+/// 글래스 모드에서는 82% 상한을 적용해 바탕화면 빛이 부드럽게 비치면서 글자 가독성을 지키고,
+/// 클래식 모드에서 창 흐림만 켠 경우 94% 상한을 적용한다.
+pub fn effective_terminal_opacity_pct(cx: &App) -> u8 {
+    let pct = terminal_opacity_pct(cx);
+    if glass_enabled(cx) {
+        pct.min(82)
+    } else if window_blur(cx) {
+        pct.min(94)
+    } else {
+        pct
+    }
+}
+
+/// 크롬(사이드바·타이틀바·패널·상태바·모달)에 글래스 반투명을 입힐지 여부.
 pub fn chrome_translucent(cx: &App) -> bool {
-    window_blur(cx) || effective_terminal_opacity_pct(cx) < 100
+    glass_enabled(cx) || window_blur(cx) || effective_terminal_opacity_pct(cx) < 100
 }
 
 /// `effective_terminal_opacity_pct`의 알파값(`0.5..=1.0`).
@@ -2400,6 +2443,7 @@ struct AppliedAppearanceKey {
     terminal_cell_width_bits: u32,
     terminal_font_ligatures: bool,
     terminal_opacity_pct: u8,
+    window_style: WindowStyle,
     window_blur: bool,
     unfocused_pane_veil_bits: u32,
 }
@@ -2434,12 +2478,16 @@ fn apply(cx: &mut App) {
         terminal_cell_width_bits: s.terminal_cell_width().to_bits(),
         terminal_font_ligatures: s.terminal_font_ligatures,
         terminal_opacity_pct: s.terminal_opacity_pct(),
+        window_style: s.window_style,
         window_blur: s.window_blur,
         unfocused_pane_veil_bits: s.unfocused_pane_veil().to_bits(),
     };
     cx.global_mut::<AppliedAppearance>().0 = Some(next);
     let language_changed = previous.is_none_or(|p| p.language != next.language);
-    let blur_changed = previous.is_none_or(|p| p.window_blur != next.window_blur);
+    let blur_changed = previous.is_none_or(|p| {
+        effective_window_blur_for(p.window_style, p.window_blur)
+            != effective_window_blur_for(next.window_style, next.window_blur)
+    });
     let appearance_changed = previous.is_none_or(|p| p != next);
     if language_changed {
         crate::i18n::set_language(resolved_language, cx);
@@ -2455,7 +2503,8 @@ fn apply(cx: &mut App) {
     };
     crate::ui::apply(mode, cx);
     let rem = px(BASE_REM * s.zoom());
-    let bg_appearance = window_background_appearance(s.window_blur);
+    let bg_appearance =
+        window_background_appearance(effective_window_blur_for(s.window_style, s.window_blur));
     for w in cx.windows() {
         w.update(cx, |_, window, _| {
             window.set_rem_size(rem);
@@ -7397,6 +7446,16 @@ impl SettingsView {
                         .children(swatches),
                 )
         };
+        let window_style_button = |id: &'static str, label: &'static str, style: WindowStyle| {
+            layout::segment(p, id, label, s.window_style == style)
+                .debug_selector(move || id.into())
+                .on_click(move |_, _, cx| {
+                    edit(cx, move |s| {
+                        s.window_style = style;
+                        s.window_blur = matches!(style, WindowStyle::Glass);
+                    });
+                })
+        };
         let mut theme_rows = vec![
             crate::ui::group_row()
                 .child(
@@ -7418,6 +7477,31 @@ impl SettingsView {
                         ]
                         .into_iter()
                         .map(|(id, l, choice)| theme_button(id, l, choice)),
+                    )),
+                ),
+            crate::ui::group_row()
+                .child(search_focus.label(
+                    p,
+                    text::WINDOW_STYLE.get(),
+                    text::WINDOW_STYLE_DESC.get(),
+                ))
+                .child(
+                    layout::controls().child(layout::segmented_control(
+                        p,
+                        [
+                            (
+                                "window-style-glass",
+                                text::WINDOW_STYLE_GLASS.get(),
+                                WindowStyle::Glass,
+                            ),
+                            (
+                                "window-style-classic",
+                                text::WINDOW_STYLE_CLASSIC.get(),
+                                WindowStyle::Classic,
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(id, l, style)| window_style_button(id, l, style)),
                     )),
                 ),
         ];

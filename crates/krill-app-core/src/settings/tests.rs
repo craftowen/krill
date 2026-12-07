@@ -641,6 +641,7 @@ fn terminal_typography_and_visual_settings_defaults_and_clamping() {
     assert!((def.terminal_cell_width - 1.0).abs() < f32::EPSILON);
     assert!((def.terminal_scroll_speed - 1.0).abs() < f32::EPSILON);
     assert!(!def.terminal_font_ligatures);
+    assert_eq!(def.window_style, WindowStyle::Glass);
     assert_eq!(def.window_blur, cfg!(target_os = "macos"));
     assert!((def.unfocused_pane_veil - 0.0).abs() < f32::EPSILON);
 
@@ -746,13 +747,31 @@ fn settings_appearance_tab_exposes_typography_and_visual_controls(cx: &mut TestA
         assert!((terminal_scroll_speed(cx) - 1.25).abs() < 1e-4);
         assert!(terminal_font_ligatures(cx));
         let expected_blur = !cfg!(target_os = "macos");
+        assert_eq!(window_style(cx), WindowStyle::Glass);
         assert_eq!(window_blur(cx), expected_blur);
-        assert_eq!(
-            effective_terminal_opacity_pct(cx),
-            if expected_blur { 94 } else { 100 }
-        );
-        assert_eq!(chrome_translucent(cx), expected_blur);
+        assert_eq!(effective_terminal_opacity_pct(cx), 82);
+        assert!(chrome_translucent(cx));
         assert!((unfocused_pane_veil(cx) - 0.05).abs() < 1e-4);
+    });
+
+    // 창 스타일을 클래식으로 바꾸면 글래스 반투명·창 흐림이 함께 꺼지고, 다시 글래스로 돌아온다.
+    click("window-style-classic", vcx);
+    vcx.update(|_, cx| {
+        assert_eq!(window_style(cx), WindowStyle::Classic);
+        assert!(!glass_enabled(cx));
+        assert!(!window_blur(cx));
+        assert!(!effective_window_blur(cx));
+        assert!(!chrome_translucent(cx));
+        assert_eq!(effective_terminal_opacity_pct(cx), 100);
+    });
+    click("window-style-glass", vcx);
+    vcx.update(|_, cx| {
+        assert_eq!(window_style(cx), WindowStyle::Glass);
+        assert!(glass_enabled(cx));
+        assert!(window_blur(cx));
+        assert!(effective_window_blur(cx));
+        assert!(chrome_translucent(cx));
+        assert_eq!(effective_terminal_opacity_pct(cx), 82);
     });
     fs::remove_dir_all(d).unwrap();
 }

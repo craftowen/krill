@@ -2651,7 +2651,11 @@ impl Render for Panel {
                         .my_1()
                         .rounded(crate::ui::RADIUS_MD)
                         .border_1()
-                        .border_color(p.sidebar_border)
+                        .border_color(crate::ui::smoked_glass_border(
+                            translucent,
+                            is_dark,
+                            p.sidebar_border,
+                        ))
                         .bg(changes_card_bg)
                         .overflow_hidden()
                         .flex()

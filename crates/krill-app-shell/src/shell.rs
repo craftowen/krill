@@ -10062,15 +10062,15 @@ impl Render for Shell {
                 .map(|t| t.root.clone())
         };
         let stage = self.workspace_stage();
-        let window_blur = krill_app_core::settings::window_blur(cx);
         let opacity_pct = krill_app_core::settings::effective_terminal_opacity_pct(cx);
-        let translucent = window_blur || opacity_pct < 100;
+        let translucent = krill_app_core::settings::chrome_translucent(cx);
+        let glass = krill_app_core::settings::glass_enabled(cx);
         let palette_for_stage = krill_app_core::ui::palette(cx);
         let is_dark_stage = krill_app_core::ui::is_dark_palette(palette_for_stage);
         let (surface_bg, tree) = match (stage, root) {
             (pane_frame::WorkspaceStage::CardStage, Some(r)) => {
-                let stage_bg = if opacity_pct >= 84 {
-                    krill_app_core::ui::smoked_glass_chrome(
+                let stage_bg = if glass {
+                    krill_app_core::ui::smoked_glass_stage(
                         palette_for_stage.sidebar,
                         translucent,
                         is_dark_stage,
@@ -11073,7 +11073,11 @@ impl Render for Shell {
                                 .relative()
                                 .bg(krill_app_core::ui::smoked_glass_popover(p, translucent))
                                 .border_1()
-                                .border_color(p.border)
+                                .border_color(krill_app_core::ui::smoked_glass_border(
+                                    translucent,
+                                    is_dark,
+                                    p.border,
+                                ))
                                 .shadow_lg()
                                 .overflow_hidden()
                                 .flex()

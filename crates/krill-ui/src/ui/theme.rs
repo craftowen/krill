@@ -1023,43 +1023,55 @@ pub const fn is_dark_palette(palette: &Palette) -> bool {
     palette.is_dark()
 }
 
-/// 프로 스튜디오 스모크 글라스 크롬 표면(사이드바·타이틀바·우측 패널·카드 무대).
+/// 애플 글래스 크롬 표면(사이드바·타이틀바·우측 패널).
 ///
-/// 창 흐림 또는 반투명이 켜져 있으면 다크 `0.84`·라이트 `0.86` 알파를 입혀 바탕화면 블러를
-/// 절제되게 투과시키며, 불투명 모드에서는 원래 색을 그대로 반환한다.
+/// 글래스 모드에서는 다크 `0.56`·라이트 `0.64` 알파로 macOS 네이티브 바이브런시 바탕화면 빛을
+/// 선명하게 투과시키며, 클래식 불투명 모드에서는 원래 색을 그대로 반환한다.
 #[must_use]
 pub fn smoked_glass_chrome(base: Hsla, translucent: bool, is_dark: bool) -> Hsla {
     if !translucent {
         return base;
     }
-    let alpha = if is_dark { 0.84 } else { 0.86 };
+    let alpha = if is_dark { 0.56 } else { 0.64 };
     base.opacity(alpha)
 }
 
-/// 프로 스튜디오 스모크 글라스 상태 바 표면(하단 훈제 틴트).
+/// 카드 무대 바깥 여백·분할 거터용 맑은 유리 미스트 표면.
+///
+/// 터미널 카드 뒤에 진한 불투명 배경이 이중으로 겹치지 않도록 낮은 알파(`0.28`·`0.36`)를 쓴다.
+#[must_use]
+pub fn smoked_glass_stage(base: Hsla, translucent: bool, is_dark: bool) -> Hsla {
+    if !translucent {
+        return base;
+    }
+    let alpha = if is_dark { 0.28 } else { 0.36 };
+    base.opacity(alpha)
+}
+
+/// 애플 글래스 상태 바 표면(하단 훈제 틴트).
 #[must_use]
 pub fn smoked_glass_statusbar(base: Hsla, translucent: bool, is_dark: bool) -> Hsla {
     if !translucent {
         return base;
     }
     if is_dark {
-        color_mix(hex(0x0000_0000), 0.18, base).opacity(0.88)
+        color_mix(hex(0x0000_0000), 0.20, base).opacity(0.62)
     } else {
-        color_mix(hex(0x00ff_ffff), 0.35, base).opacity(0.88)
+        color_mix(hex(0x00ff_ffff), 0.38, base).opacity(0.68)
     }
 }
 
-/// 상단 통합 헤더(사이드바 헤더·탭 바·우측 패널 헤더)용 미세 유리 광택 그라데이션.
-/// 불투명 모드에서는 투명 배경을 반환해 라이트 테마 헤더를 덮지 않는다.
+/// 상단 통합 헤더(사이드바 헤더·탭 바·우측 패널 헤더)용 브러시드 유리 광택 그라데이션.
+/// 불투명 모드에서는 투명 배경을 반환해 클래식 테마 헤더를 덮지 않는다.
 #[must_use]
 pub fn smoked_glass_header_sheen(translucent: bool, is_dark: bool) -> gpui::Background {
     if !translucent {
         return transparent().into();
     }
     let (top, bottom) = if is_dark {
-        (hexa(0x00ff_ffff, 0.06), hexa(0x00ff_ffff, 0.0))
+        (hexa(0x00ff_ffff, 0.11), hexa(0x00ff_ffff, 0.0))
     } else {
-        (hexa(0x00ff_ffff, 0.55), hexa(0x00ff_ffff, 0.08))
+        (hexa(0x00ff_ffff, 0.62), hexa(0x00ff_ffff, 0.10))
     };
     gpui::linear_gradient(
         180.,
@@ -1068,17 +1080,30 @@ pub fn smoked_glass_header_sheen(translucent: bool, is_dark: bool) -> gpui::Back
     )
 }
 
-/// 창 상단·모달·활성 카드에 얹는 1px 스펙큘러 베벨 하이라이트 선.
-/// 불투명 모드에서는 투명을 반환해 불투명 테마의 색감을 유지한다.
+/// 창 상단·모달·카드에 얹는 1px 스펙큘러 베벨 하이라이트 선.
+/// 불투명 모드에서는 투명을 반환해 클래식 테마의 색감을 유지한다.
 #[must_use]
 pub const fn smoked_glass_bevel(translucent: bool, is_dark: bool) -> Hsla {
     if !translucent {
         return transparent();
     }
     if is_dark {
-        hexa(0x00ff_ffff, 0.14)
+        hexa(0x00ff_ffff, 0.24)
     } else {
-        hexa(0x00ff_ffff, 0.85)
+        hexa(0x00ff_ffff, 0.92)
+    }
+}
+
+/// 글래스 카드·모달·구분선용 스펙큘러 유리 테두리.
+#[must_use]
+pub const fn smoked_glass_border(translucent: bool, is_dark: bool, fallback: Hsla) -> Hsla {
+    if !translucent {
+        return fallback;
+    }
+    if is_dark {
+        hexa(0x00ff_ffff, 0.16)
+    } else {
+        hexa(0x00ff_ffff, 0.65)
     }
 }
 
@@ -1087,28 +1112,28 @@ pub const fn smoked_glass_bevel(translucent: bool, is_dark: bool) -> Hsla {
 pub fn smoked_glass_card(palette: &Palette, translucent: bool) -> Hsla {
     let is_dark = is_dark_palette(palette);
     let lifted = if is_dark {
-        color_mix(palette.foreground, 0.035, palette.sidebar)
+        color_mix(palette.foreground, 0.05, palette.sidebar)
     } else {
-        color_mix(palette.sidebar, 0.2, palette.card)
+        color_mix(palette.sidebar, 0.16, palette.card)
     };
     if translucent {
-        lifted.opacity(if is_dark { 0.78 } else { 0.84 })
+        lifted.opacity(if is_dark { 0.44 } else { 0.66 })
     } else {
         lifted
     }
 }
 
-/// 사이드바 2단/3단 세그먼트 트랙용 훈제 유리 홈 배경.
+/// 사이드바 3단 세그먼트 트랙용 훈제 유리 홈 배경.
 #[must_use]
 pub fn smoked_glass_segment_track(palette: &Palette, translucent: bool) -> Hsla {
     let is_dark = is_dark_palette(palette);
     let recessed = if is_dark {
-        color_mix(hex(0x0000_0000), 0.32, palette.background)
+        color_mix(hex(0x0000_0000), 0.36, palette.background)
     } else {
-        color_mix(palette.foreground, 0.06, palette.sidebar)
+        color_mix(palette.foreground, 0.07, palette.sidebar)
     };
     if translucent {
-        recessed.opacity(0.76)
+        recessed.opacity(if is_dark { 0.48 } else { 0.58 })
     } else {
         recessed
     }
@@ -1120,7 +1145,7 @@ pub fn smoked_glass_popover(palette: &Palette, translucent: bool) -> Hsla {
     if !translucent {
         return palette.popover;
     }
-    let alpha = if is_dark_palette(palette) { 0.92 } else { 0.94 };
+    let alpha = if is_dark_palette(palette) { 0.78 } else { 0.86 };
     palette.popover.opacity(alpha)
 }
 
@@ -2231,25 +2256,31 @@ mod tests {
 
         assert_eq!(smoked_glass_chrome(DARK.sidebar, false, true), DARK.sidebar);
         let dark_chrome = smoked_glass_chrome(DARK.sidebar, true, true);
-        assert!((dark_chrome.a - 0.84).abs() < 1e-4);
+        assert!((dark_chrome.a - 0.56).abs() < 1e-4);
         let light_chrome = smoked_glass_chrome(LIGHT.sidebar, true, false);
-        assert!((light_chrome.a - 0.86).abs() < 1e-4);
+        assert!((light_chrome.a - 0.64).abs() < 1e-4);
+
+        assert_eq!(smoked_glass_stage(DARK.sidebar, false, true), DARK.sidebar);
+        assert!((smoked_glass_stage(DARK.sidebar, true, true).a - 0.28).abs() < 1e-4);
+        assert!((smoked_glass_stage(LIGHT.sidebar, true, false).a - 0.36).abs() < 1e-4);
 
         assert_eq!(
             smoked_glass_statusbar(DARK.sidebar, false, true),
             DARK.sidebar
         );
-        assert!((smoked_glass_statusbar(DARK.sidebar, true, true).a - 0.88).abs() < 1e-4);
+        assert!((smoked_glass_statusbar(DARK.sidebar, true, true).a - 0.62).abs() < 1e-4);
 
         assert_eq!(smoked_glass_popover(&DARK, false), DARK.popover);
-        assert!((smoked_glass_popover(&DARK, true).a - 0.92).abs() < 1e-4);
-        assert!((smoked_glass_popover(&LIGHT, true).a - 0.94).abs() < 1e-4);
+        assert!((smoked_glass_popover(&DARK, true).a - 0.78).abs() < 1e-4);
+        assert!((smoked_glass_popover(&LIGHT, true).a - 0.86).abs() < 1e-4);
 
         assert!(smoked_glass_bevel(false, true).a.abs() < 1e-6);
         assert!(smoked_glass_bevel(false, false).a.abs() < 1e-6);
-        assert!(smoked_glass_bevel(true, true).a > 0.0 && smoked_glass_bevel(true, true).a < 0.3);
-        assert!(smoked_glass_bevel(true, false).a > 0.5);
-        assert!(smoked_glass_card(&DARK, true).a < 1.0);
-        assert!(smoked_glass_segment_track(&DARK, true).a < 1.0);
+        assert!(smoked_glass_bevel(true, true).a > 0.15 && smoked_glass_bevel(true, true).a < 0.35);
+        assert!(smoked_glass_bevel(true, false).a > 0.8);
+        assert_eq!(smoked_glass_border(false, true, DARK.border), DARK.border);
+        assert!(smoked_glass_border(true, true, DARK.border).a > 0.1);
+        assert!(smoked_glass_card(&DARK, true).a < 0.6);
+        assert!(smoked_glass_segment_track(&DARK, true).a < 0.6);
     }
 }
