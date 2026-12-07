@@ -3,7 +3,7 @@
 
 import argparse
 import contextlib
-from ci_evidence import CANDIDATE_BRANCH, Evidence, FailedRun, Pending
+from ci_evidence import CANDIDATE_BRANCH, Evidence, FailedRun, Pending, gh_json
 from macos.identity_paths import keychain_path
 from datetime import datetime, timedelta
 import fcntl
@@ -28,9 +28,16 @@ PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
 VOLUME = Path("/Volumes/krill-build")
 TARGETS = VOLUME / "targets"
 PUBLISH_LOCK = Path("/tmp/krill-publish.lock")
+# 출고 로컬 검사 동안 잡는다. 이 맥의 cargo 래퍼(~/.local/bin/cargo)는 이 잠금이 잡혀 있으면 다른 빌드를 새로
+# 시작하지 않고, 출고 자신의 cargo(KRILL_RELEASE_BUILD=1)만 통과시킨다. 래퍼가 없는 머신에서는 효과가 없다.
+QUIET_BUILDS_LOCK = Path("/tmp/cargo-slots/release.lock")
 DISPATCH_ATTEMPTS = 3
 DISPATCH_RETRY_DELAY = 15
+# `start`가 분리 실행한 실행기의 즉시 실패(잠금·설정 오류)를 기다려 확인하는 초.
+START_GRACE = 5
 AUTHORIZATION = "사용자 지시: 매일 한국시간 자정 dev 전체 검증 후 main·태그·릴리스 자동 배포"
+# `start`가 사용자 출고 지시를 실행기에 넘기는 환경 변수. 보호 ref push 사유로 쓴다.
+REASON_ENV = "KRILL_RELEASE_REASON"
 
 
 class NightlyError(RuntimeError):
@@ -211,13 +218,14 @@ class Release:
         self.state_dir = state_dir
         self.root = Path(config["run_root"])
         self.work = self.root / "repository"
+        reason = os.environ.get(REASON_ENV, "").strip()
         self.env = dict(os.environ, CARGO_TARGET_DIR=config["target_dir"],
-                        KRILL_ALLOW_PROTECTED_PUSH=AUTHORIZATION,
+                        KRILL_ALLOW_PROTECTED_PUSH=reason or AUTHORIZATION, KRILL_RELEASE_BUILD="1",
                         KRILL_UPDATE_KEY_FILE=config["key_file"], RUSTC_WRAPPER="sccache", CARGO_BUILD_JOBS="4")
         # 예약 실행은 유료 VM이나 사람 전용 가드 탈출구를 상속하지 않는다.
         for key in ("KRILL_GCP_PROJECT", "KRILL_WIN_VM_DIR", "KRILL_PUBLISH_FORCE",
                     "KRILL_RELEASE_SIGNING_KEY", "KRILL_RELEASE_ASSET_DIR", "KRILL_PUBLISH_LOCKED",
-                    "KRILL_PUBLICATION_AUDIT_DIR", "KRILL_MOBILE_CLOUD_DIR"):
+                    "KRILL_PUBLICATION_AUDIT_DIR", "KRILL_MOBILE_CLOUD_DIR", REASON_ENV):
             self.env.pop(key, None)
         # 세션에서 직접 돌리면 운영 Krill 상태 폴더와 실제 에이전트 설정 경로를 물려받는다. 검사·테스트가
         # 그 경로에 쓰지 않게 CI와 같은 빈 환경으로 시작한다.
@@ -226,7 +234,10 @@ class Release:
         # 전용 clone에는 저장소 밖 cloud/가 없다. 설치한 체크아웃의 모바일 PWA 배포 도구를 게시 가드에 넘긴다.
         if config.get("mobile_cloud"):
             self.env["KRILL_MOBILE_CLOUD_DIR"] = config["mobile_cloud"]
-        self.state = {"started_at": datetime.now().astimezone().isoformat(), "status": "running"}
+        self.state = {"started_at": datetime.now().astimezone().isoformat(), "status": "running",
+                      "trigger": f"manual: {reason}" if reason else "schedule"}
+        # 실행 id → 다시 돌리기 직전 attempt. 한 실행기 안에서 같은 workflow 실행은 한 번만 다시 돌린다.
+        self.reruns = {}
 
     def update(self, **values):
         self.state.update(values)
@@ -259,17 +270,54 @@ class Release:
         deadline = time.monotonic() + 7200
         evidence = Evidence(self.config["repo"])
         while time.monotonic() < deadline:
-            results = {}
-            try:
-                for workflow in sorted(workflows):
+            # 매번 모든 workflow를 본다. 여러 개가 실패해도 재실행을 한꺼번에 시작한다.
+            results, waiting = {}, []
+            for workflow in sorted(workflows):
+                try:
                     results[workflow] = evidence.proof(workflow, sha, branch, allow_reuse=branch == "main")
-            except Pending as waiting:
-                print(str(waiting), flush=True)
-                time.sleep(30)
-                continue
-            self.update(ci={**self.state.get("ci", {}), branch: results})
-            return results
+                except Pending as pending:
+                    waiting.append(str(pending))
+                except FailedRun as failed:
+                    self.rerun_once(failed.run)
+                    waiting.append(f"rerunning {workflow} run {failed.run['id']}")
+            if not waiting:
+                self.update(ci={**self.state.get("ci", {}), branch: results})
+                return results
+            print("; ".join(waiting), flush=True)
+            time.sleep(30)
         raise NightlyError(f"CI timed out at {sha} ({branch})")
+
+    def rerun_once(self, run):
+        """실패한 workflow 실행 전체를 한 번만 다시 돌린다. 불안정 테스트 하나 때문에 후보를 버리고 사이클을
+        처음부터 다시 돌지 않게 한다. 다시 돌린 실행이 또 실패하면 실제 실패로 보고 멈춘다.
+        --failed는 이전 attempt의 성공 잡이 새 attempt 증거에 없어서 쓰지 않는다."""
+        run_id, attempt = run["id"], run.get("run_attempt", 1)
+        if run_id in self.reruns:
+            if attempt <= self.reruns[run_id]:
+                return  # 재실행 요청이 아직 API에 반영되지 않았다.
+            raise NightlyError(f"run {run_id} failed again after one rerun: {run.get('html_url', '')}")
+        self.run("gh", "run", "rerun", str(run_id), "--repo", self.config["repo"])
+        self.reruns[run_id] = attempt
+        self.update(ci_reruns=sorted(self.reruns))
+        notify(f"Krill 릴리스 CI 실패, 한 번 다시 실행합니다: {run.get('html_url') or run_id}")
+
+    def settle_checks(self, sha):
+        """게시 가드는 이 SHA의 모든 check-run이 성공이어야 통과한다. 진행 중인 workflow 실행은 끝날 때까지 기다리고,
+        실패·취소된 실행은 한 번 다시 돌린다(예: 게시 실패 뒤 재개할 때 이미 dev로 올라간 출고 커밋의 dev push CI)."""
+        deadline = time.monotonic() + 3600
+        endpoint = f"repos/{self.config['repo']}/actions/runs?head_sha={sha}&per_page=100"
+        while time.monotonic() < deadline:
+            runs = [run for page in gh_json(endpoint, paginate=True) for run in page["workflow_runs"]]
+            waiting = [run for run in runs if run["status"] != "completed"]
+            for run in runs:
+                if run["status"] == "completed" and run["conclusion"] not in ("success", "skipped"):
+                    self.rerun_once(run)
+                    waiting.append(run)
+            if not waiting:
+                return
+            print(f"waiting for {len(waiting)} workflow run(s) on {sha[:12]} before publishing", flush=True)
+            time.sleep(30)
+        raise NightlyError(f"workflow runs on {sha} did not finish before publishing")
 
     def write_korean_notes(self, version, published):
         """Release 커밋에 이 버전의 한국어 변경 사항을 넣는다. 번역 실패는 게시를 막지 않는다(앱은 영어로 대신한다)."""
@@ -356,7 +404,8 @@ class Release:
             skip_unchanged()
             return None
         # 출고 재료는 dev 하나다. main은 출고된 커밋만 fast-forward로 따라가므로 dev에 없는 main 커밋은 없어야 한다.
-        if not self.ancestor(main, remote):
+        # main까지 올렸지만 게시·dev 반영 전에 멈춘 후보는 아래에서 이어서 끝낸다.
+        if not self.ancestor(main, remote) and main != pending.get("candidate_head"):
             raise NightlyError(f"origin/main has commits missing from origin/{self.config['branch']}; "
                                "merge main into it first (releases are cut from that branch only)")
         branch = CANDIDATE_BRANCH
@@ -450,14 +499,13 @@ class Release:
         if previous != sha:
             self.git("push", f"--force-with-lease=refs/heads/{branch}:{previous}", "origin", f"HEAD:refs/heads/{branch}")
         if previous == sha:
-            # 새 사이클의 재개 시에만 실패한 전체 workflow를 한 번 재시작한다.
-            # --failed는 이전 attempt의 성공 잡을 생략하므로 전체 증거를 만들지 못한다.
+            # 재개할 때 이미 실패한 workflow는 로컬 검사와 겹치게 지금 다시 돌린다.
             evidence = Evidence(self.config["repo"])
             for workflow in ("ci.yml", "ci-macos.yml", "ci-windows.yml"):
                 try:
                     evidence.proof(workflow, sha, branch)
                 except FailedRun as failed:
-                    self.run("gh", "run", "rerun", str(failed.run["id"]), "--repo", self.config["repo"])
+                    self.rerun_once(failed.run)
                 except Pending:
                     pass
         native_exists = False
@@ -468,7 +516,7 @@ class Release:
             except Pending as waiting:
                 native_exists = waiting.run is not None
             except FailedRun as failed:
-                self.run("gh", "run", "rerun", str(failed.run["id"]), "--repo", self.config["repo"])
+                self.rerun_once(failed.run)
                 native_exists = True
         if not native_exists:
             self.run("gh", "workflow", "run", "release.yml", "--repo", self.config["repo"], "--ref", branch,
@@ -482,8 +530,9 @@ class Release:
         else:
             if receipt.parent.exists():
                 shutil.rmtree(receipt.parent)
-            self.run("/usr/bin/python3", "packaging/release_check.py", "validate", "--head", sha,
-                     "--directory", receipt.parent, "--key-file", self.config["key_file"], timeout=21600)
+            with quiet_builds():
+                self.run("/usr/bin/python3", "packaging/release_check.py", "validate", "--head", sha,
+                         "--directory", receipt.parent, "--key-file", self.config["key_file"], timeout=21600)
         self.update(step="wait-native-builds-and-ci", validation_receipt=str(receipt))
         results = self.wait_ci(sha, branch, {"ci.yml", "ci-macos.yml", "ci-windows.yml", "release.yml"})
         build_id = results["release.yml"]["run_id"]
@@ -510,21 +559,27 @@ class Release:
             raise NightlyError("candidate changed after validation")
         if current_main != sha:
             self.git("push", "origin", "HEAD:refs/heads/main")
-        self.sync_dev(sha)
-        self.wait_ci(sha, "main", {"ci.yml", "ci-macos.yml", "ci-windows.yml"})
-        self.update(step="publish")
-        self.env["KRILL_RELEASE_ASSET_DIR"] = str(verified)
-        self.env["KRILL_PUBLICATION_AUDIT_DIR"] = str(self.root / "publications" / sha)
-        self.env["KRILL_PUBLISH_LOCKED"] = "1"
-        self.run("/bin/bash", "packaging/publish-github.sh", "--repo", self.config["repo"],
-                 "--verified-release", receipt, timeout=7200)
-        verification = json.loads((self.root / "publications" / sha / "public-verification.json").read_text())
-        if verification.get("head") != sha or verification.get("tag") != f"v{version}" or len(verification.get("verified_assets", [])) != 11:
-            raise NightlyError("publication readback is missing or does not match the complete candidate")
-        self.update(publication=verification)
-        (self.state_dir / "pending.json").unlink(missing_ok=True)
-        self.update(status="published", step="done", tag=f"v{version}",
-                    finished_at=datetime.now().astimezone().isoformat())
+        # dev 반영은 게시 뒤에 한다. 먼저 dev로 옮기면 같은 SHA에 dev push CI(Windows 전체 약 20분)가 새로 돌아
+        # 게시 가드가 "check-runs not all green"으로 막혔다(v0.4.21, v0.4.24). 게시가 실패해도 main에 올라간
+        # 출고 커밋은 dev에 넣어 다음 후보가 dev에서 바로 나오게 한다.
+        try:
+            self.wait_ci(sha, "main", {"ci.yml", "ci-macos.yml", "ci-windows.yml"})
+            self.settle_checks(sha)
+            self.update(step="publish")
+            self.env["KRILL_RELEASE_ASSET_DIR"] = str(verified)
+            self.env["KRILL_PUBLICATION_AUDIT_DIR"] = str(self.root / "publications" / sha)
+            self.env["KRILL_PUBLISH_LOCKED"] = "1"
+            self.run("/bin/bash", "packaging/publish-github.sh", "--repo", self.config["repo"],
+                     "--verified-release", receipt, timeout=7200)
+            verification = json.loads((self.root / "publications" / sha / "public-verification.json").read_text())
+            if verification.get("head") != sha or verification.get("tag") != f"v{version}" or len(verification.get("verified_assets", [])) != 11:
+                raise NightlyError("publication readback is missing or does not match the complete candidate")
+            self.update(publication=verification)
+            (self.state_dir / "pending.json").unlink(missing_ok=True)
+            self.update(status="published", step="done", tag=f"v{version}",
+                        finished_at=datetime.now().astimezone().isoformat())
+        finally:
+            self.sync_dev(sha)
 
 
 def notify(text):
@@ -540,12 +595,52 @@ def notify(text):
 
 
 def outcome(state):
+    name = "Krill 수동 릴리스" if str(state.get("trigger")).startswith("manual") else "Krill nightly"
     status = state.get("status")
     if status == "published":
-        return f"Krill nightly 배포 완료: {state.get('tag')}"
+        return f"{name} 배포 완료: {state.get('tag')}"
     if status == "skipped":
-        return f"Krill nightly 건너뜀: {state.get('reason')}"
-    return f"Krill nightly 실패: {state.get('error') or status}\n로그: {state.get('log')}"
+        return f"{name} 건너뜀: {state.get('reason')}"
+    return f"{name} 실패: {state.get('error') or status}\n로그: {state.get('log')}"
+
+
+@contextlib.contextmanager
+def quiet_builds():
+    """출고 로컬 검사 동안 이 맥의 다른 cargo 빌드가 새로 시작하지 않게 한다. 메모리 예산·GUI kill -9 생존·프레임
+    예산 게이트가 다른 에이전트의 빌드 부하 때문에 코드 문제 없이 실패하던 것을 줄인다. 이미 돌고 있는 빌드는
+    끝까지 돈다. 프로세스가 죽으면 잠금도 풀린다."""
+    QUIET_BUILDS_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with QUIET_BUILDS_LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def start(config_path, reason):
+    """수동 출고: 설치된 실행기의 `run`을 터미널·에이전트 세션과 분리된 프로세스로 띄우고 바로 돌아온다.
+
+    예약 실행과 같은 전용 clone·후보 브랜치(캐시가 쌓인 release/nightly)·상태 파일을 쓰므로, 실패 원인을 dev에서
+    고친 뒤 같은 명령을 다시 실행하면 유효한 후보·검사 결과를 이어 쓴다. 진행 상황은 status.json과 로그에 남는다.
+    """
+    if not reason.strip():
+        raise NightlyError("--reason must state the user's release instruction (protected push audit)")
+    state_dir = config_path.parent
+    runner = state_dir / "nightly.py"
+    if not runner.is_file():
+        raise NightlyError("nightly runner is not installed; run `python3 packaging/nightly.py install` first")
+    if run_lock_held(state_dir):
+        raise NightlyError(f"a release run is already in progress; see {state_dir / 'status.json'}")
+    LOGS.mkdir(parents=True, exist_ok=True)
+    launch_log = LOGS / (datetime.now().strftime("%Y%m%d-%H%M%S") + "-start.log")
+    with launch_log.open("ab") as output:
+        child = subprocess.Popen([sys.executable, str(runner), "run", "--config", str(config_path)],
+                                 cwd=state_dir, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                 env=dict(os.environ, **{REASON_ENV: reason.strip()}), start_new_session=True)
+    try:
+        code = child.wait(timeout=START_GRACE)
+    except subprocess.TimeoutExpired:
+        print(f"Release runner started (pid {child.pid}). Status: {state_dir / 'status.json'}; logs: {LOGS}")
+        return child.pid
+    raise NightlyError(f"release runner exited early ({code}); see {launch_log}")
 
 
 def run_release(config, state_dir):
@@ -689,11 +784,12 @@ def install_locked(source, after_release=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "preflight", "dispatch", "run", "status", "uninstall"))
+    parser.add_argument("action", choices=("install", "preflight", "dispatch", "start", "run", "status", "uninstall"))
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--preflight-only", action="store_true", help="dispatch a build-free background probe")
     parser.add_argument("--after-release", help="install: wait for this existing stable version to be published first")
+    parser.add_argument("--reason", default="", help="start: the user's release instruction (protected push reason)")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("nightly received SIGTERM"))
     if args.action == "install":
@@ -710,6 +806,8 @@ def main():
         config = json.loads(args.config.read_text())
         if args.action == "preflight":
             preflight(config)
+        elif args.action == "start":
+            start(args.config, args.reason)
         elif args.action == "dispatch":
             try:
                 dispatch(config, args.config, args.preflight_only)
