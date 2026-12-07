@@ -1041,7 +1041,7 @@ html.keyboard-open .tab-bar,html.keyboard-open .workspace-bottom-bar:not(:focus-
 .bots-items-list,.bot-item-decisions{display:flex;flex-direction:column;gap:10px}
 .bot-item-card,.bot-reply-card,.bot-docs-card,.bot-group-panel{display:flex;flex-direction:column;gap:10px;padding:14px;border-radius:16px;background:var(--group-surface);border:1px solid var(--border)}
 .bot-item-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.bot-owner-chip{min-height:var(--touch-target);padding:0 6px}
+.bot-owner-chip{min-height:var(--touch-target);padding:0 6px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bot-item-form,.bots-redeem-form{display:flex;flex-direction:column;gap:8px;width:100%}
 .bots-redeem-form{flex-direction:row;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--border);align-items:center}
 .bots-redeem-form input{flex:1;min-width:120px}
@@ -1173,7 +1173,7 @@ a.bot-link-chip{min-height:var(--touch-target);min-width:var(--touch-target);pad
 .bot-panel-body .bots-section{gap:8px}
 .bot-panel-body .home-section-heading{margin-top:0;padding:0 2px 4px;align-items:center}
 .bot-switcher-row .bot-seg-badge{flex:none}
-.bot-item-head-right{display:inline-flex;align-items:center;gap:4px;flex:none}
+.bot-item-head-right{display:inline-flex;align-items:center;gap:4px;flex:none;min-width:0;max-width:100%}
 .bot-item-details{display:flex;flex-direction:column;gap:8px;padding-top:6px;border-top:1px solid var(--border)}
 .bot-item-card.waiting{border-left:3px solid var(--status-waiting)}
 .bot-item-card.item-waiting{border-left:3px solid var(--muted-foreground)}

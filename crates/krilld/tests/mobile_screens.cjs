@@ -747,6 +747,7 @@ async function tabBarAndLayoutContracts(){
  assert(!css.includes('.home-fab{'),'MOB-25: orphaned .home-fab rule removed');
  assert(/\.workspace-bottom-bar\{[^}]*\bflex:\s*none\b/.test(css)&&/\.workspace-bottom-bar\{[^}]*\bflex-wrap:\s*nowrap\b/.test(css),'.workspace-bottom-bar stays flex:none and nowrap');
  assert(/\.tab-bar\{[^}]*background:\s*var\(--bg-base\)/.test(css)&&/\.tab-bar\{[^}]*border-top:\s*1px solid var\(--border-subtle\)/.test(css),'.tab-bar uses Orca bgBase + borderSubtle');
+ assert(/\.bot-item-head-right\{[^}]*min-width:0;max-width:100%/.test(css)&&/\.bot-owner-chip\{[^}]*max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap/.test(css),'long bot names truncate in the flex:none item header instead of pushing Details out of the clipped card');
  assert(/\.tab-bar\{[^}]*max\(env\(safe-area-inset-bottom\),16px\)/.test(css),'.tab-bar reserves >=16px safe-area bottom inset');
  assert(!/\.tab-bar\{[^}]*--keyboard-inset/.test(css),'.tab-bar does not subtract --keyboard-inset (hidden when keyboard-open; sub-80px deltas cannot collapse bottom padding)');
  assert(css.includes('html.ios-home-indicator .tab-bar{padding-bottom:max(env(safe-area-inset-bottom),34px)}'),'iOS Face ID standalone PWA reserves 34px bottom safe-area floor on .tab-bar');
