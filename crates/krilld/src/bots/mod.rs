@@ -557,6 +557,148 @@ impl BotsManager {
             .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)
     }
 
+    /// Delivers an owner prompt to a live bot session, or transparently resumes a dormant /
+    /// agent-exited resumable bot session with the prompt (`BOT-2`).
+    ///
+    /// Returns `Ok(Some(new_sid))` when the session was transparently auto-resumed and rebound to
+    /// `new_sid`, or `Ok(None)` when delivered to the already-live `session_id`.
+    pub(crate) fn deliver_or_resume_owner_prompt_in(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        prompt: &str,
+    ) -> Result<Option<SessionId>, runtime::BotStartError> {
+        self.ensure_runtime_rehydrated(registry);
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Err(runtime::BotStartError::Other(
+                "prompt must not be empty".to_owned(),
+            ));
+        }
+        if registry.is_bot_session_live(session_id) {
+            self.runtime
+                .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)?;
+            return Ok(None);
+        }
+        let bot = self
+            .store
+            .get_bot(bot_id)
+            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?
+            .ok_or_else(|| {
+                runtime::BotStartError::Other(format!("bot not found: {}", bot_id.as_str()))
+            })?;
+        match self.runtime.bot_for_session(session_id) {
+            Some(ref owner) if owner == bot_id => {}
+            Some(_) => {
+                return Err(runtime::BotStartError::Other(format!(
+                    "session {} belongs to another bot",
+                    session_id.0
+                )));
+            }
+            None => {
+                return Err(runtime::BotStartError::Other(format!(
+                    "session {} is not bound to bot {}",
+                    session_id.0,
+                    bot_id.as_str()
+                )));
+            }
+        }
+        if bot.paused {
+            return Err(runtime::BotStartError::Refused(
+                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+            ));
+        }
+        let home_lock = (self.runtime.session_kind(session_id) == Some(BotSessionKind::Home))
+            .then(|| self.runtime.home_launch_lock(bot_id));
+        let _home_guard = home_lock.as_ref().map(|m| lock(m));
+        if registry.is_bot_session_live(session_id) {
+            self.runtime
+                .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)?;
+            return Ok(None);
+        }
+        if !registry.is_session_closed(session_id) && registry.is_session_resumable(session_id) {
+            let (new_sid, _pid) = registry
+                .resume_bot_session_with_prompt(session_id, Some(trimmed))
+                .map_err(runtime::BotStartError::Other)?;
+            return Ok(Some(new_sid));
+        }
+        Err(runtime::BotStartError::Other(
+            "bot session is not running; resume or start the session first".to_owned(),
+        ))
+    }
+
+    /// Serializes `/clear` (or `/new`) delivery on a live bot session (`MODEL-2` / `MOB-5`).
+    pub(crate) fn clear_owner_chat_in(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        clear_cmd: &str,
+    ) -> Result<(), runtime::BotStartError> {
+        self.ensure_runtime_rehydrated(registry);
+        self.runtime
+            .clear_owner_chat(registry, &self.store, bot_id, session_id, clear_cmd)
+    }
+
+    /// Opens or resumes a specific bot-bound session (including secondary `Chat` sessions)
+    /// without hijacking `Home` (`BOT-5`).
+    pub(crate) fn open_specific_bot_session_in(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        prompt: Option<&str>,
+    ) -> Result<(SessionId, u32), runtime::BotStartError> {
+        self.ensure_runtime_rehydrated(registry);
+        let bot = self
+            .store
+            .get_bot(bot_id)
+            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?
+            .ok_or_else(|| {
+                runtime::BotStartError::Other(format!("bot not found: {}", bot_id.as_str()))
+            })?;
+        match self.runtime.bot_for_session(session_id) {
+            Some(ref owner) if owner == bot_id => {}
+            Some(_) => {
+                return Err(runtime::BotStartError::Other(format!(
+                    "session {} belongs to another bot",
+                    session_id.0
+                )));
+            }
+            None => {
+                return Err(runtime::BotStartError::Other(format!(
+                    "session {} is not bound to bot {}",
+                    session_id.0,
+                    bot_id.as_str()
+                )));
+            }
+        }
+        let home_lock = (self.runtime.session_kind(session_id) == Some(BotSessionKind::Home))
+            .then(|| self.runtime.home_launch_lock(bot_id));
+        let _home_guard = home_lock.as_ref().map(|m| lock(m));
+        if registry.is_bot_session_live(session_id) {
+            if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+                self.runtime
+                    .deliver_owner_prompt(registry, &self.store, bot_id, session_id, p)?;
+            }
+            return Ok((session_id, registry.session_pid(session_id).unwrap_or(0)));
+        }
+        if bot.paused {
+            return Err(runtime::BotStartError::Refused(
+                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+            ));
+        }
+        if !registry.is_session_closed(session_id) && registry.is_session_resumable(session_id) {
+            return registry
+                .resume_bot_session_with_prompt(session_id, prompt)
+                .map_err(runtime::BotStartError::Other);
+        }
+        Err(runtime::BotStartError::Other(
+            "bot session is not resumable; start a new chat instead".to_owned(),
+        ))
+    }
+
     /// Hook event notification forwarded from [`Registry`] (fast-paths out for non-bot sessions).
     pub fn on_hook_event(&self, registry: &Registry, session_id: SessionId, event: &HookEvent) {
         self.ensure_runtime_rehydrated(registry);
@@ -1592,6 +1734,7 @@ impl BotsManager {
                 // DAEMON-10 / DAEMON-5: When starting a bot's Home chat (no custom cwd) and no
                 // live Home session exists, resume a dormant resumable Home binding and deliver
                 // any initial prompt inside `bot-ready` before releasing `delivery_lock`.
+                let mut failed_dormant_home: Option<SessionId> = None;
                 if cwd.is_none()
                     && bot_opt.as_ref().is_some_and(|b| !b.paused)
                     && self
@@ -1613,6 +1756,7 @@ impl BotsManager {
                             };
                         }
                         Err(reason) => {
+                            failed_dormant_home = Some(dormant_sid);
                             tracing::warn!(
                                 session = dormant_sid.0,
                                 bot_id = %bot_id,
@@ -1648,11 +1792,18 @@ impl BotsManager {
                     None,
                     kind,
                 ) {
-                    Ok((session_id, pid)) => BotRpcResponse::SessionStarted {
-                        bot_id,
-                        session_id,
-                        pid,
-                    },
+                    Ok((session_id, pid)) => {
+                        if kind == BotSessionKind::Home
+                            && let Some(old_home_sid) = failed_dormant_home
+                        {
+                            self.runtime.demote_home_binding(old_home_sid);
+                        }
+                        BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id,
+                            pid,
+                        }
+                    }
                     Err(err) => err.into_rpc_response(),
                 }
             }
@@ -1660,23 +1811,20 @@ impl BotsManager {
                 bot_id,
                 session_id,
                 prompt,
-            } => match self.runtime.deliver_owner_prompt(
-                registry,
-                &self.store,
-                &bot_id,
-                session_id,
-                &prompt,
-            ) {
-                Ok(()) => {
+            } => match self
+                .deliver_or_resume_owner_prompt_in(registry, &bot_id, session_id, &prompt)
+            {
+                Ok(resumed_sid) => {
+                    let target_sid = resumed_sid.unwrap_or(session_id);
                     // DAEMON-21: Match `SendInput` parity by acknowledging retained handoff
                     // and recording prompt history in `session-prompts.json`.
-                    registry.acknowledge_retained_handoff(session_id);
+                    registry.acknowledge_retained_handoff(target_sid);
                     if !prompt.trim().is_empty()
                         && let Some(dir) = registry.state_dir()
                     {
                         krill_proto::git::record_session_prompt(
                             &dir,
-                            session_id,
+                            target_sid,
                             &prompt,
                             crate::status::now_ns(),
                         )

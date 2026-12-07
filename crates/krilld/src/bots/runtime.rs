@@ -1013,8 +1013,19 @@ impl BotRuntime {
         bot_id: Option<&BotId>,
     ) -> Vec<BotSessionSummary> {
         self.backfill_untitled_chats(store, registry);
-        let mut sessions = self.list_sessions(registry, bot_id);
-        if let Ok(bots) = store.list_bots() {
+        let bots_list = store.list_bots().ok();
+        let agent_by_bot: Option<HashMap<BotId, String>> = bots_list.as_ref().map(|bots| {
+            bots.iter()
+                .map(|b| {
+                    (
+                        b.id.clone(),
+                        krill_proto::agent::canonical_id(&b.agent_id).to_owned(),
+                    )
+                })
+                .collect()
+        });
+        let mut sessions = self.list_sessions_with_agents(registry, bot_id, agent_by_bot.as_ref());
+        if let Some(bots) = bots_list {
             let by_id: HashMap<BotId, u64> =
                 bots.into_iter().map(|b| (b.id, b.created_at_ms)).collect();
             sessions.retain(|s| {
@@ -1407,26 +1418,74 @@ impl BotRuntime {
         registry: &Registry,
         bot_id: Option<&BotId>,
     ) -> Vec<BotSessionSummary> {
+        self.list_sessions_with_agents(registry, bot_id, None)
+    }
+
+    fn list_sessions_with_agents(
+        &self,
+        registry: &Registry,
+        bot_id: Option<&BotId>,
+        agent_by_bot: Option<&HashMap<BotId, String>>,
+    ) -> Vec<BotSessionSummary> {
         // Canonical lock order: sessions -> turn_meta (MB-01).
-        let snapshot: Vec<(SessionId, BotSessionBinding, Option<String>)> = {
+        let snapshot: Vec<(SessionId, BotSessionBinding, Option<FailedTurnState>)> = {
             let sessions = lock(&self.inner.sessions);
             let meta_map = lock(&self.inner.turn_meta);
             sessions
                 .iter()
                 .filter(|(_, b)| bot_id.is_none_or(|id| &b.bot_id == id))
                 .map(|(&sid, b)| {
-                    let last_error = meta_map
-                        .get(&sid)
-                        .and_then(|m| m.failed_turn.as_ref())
-                        .and_then(|ft| ft.error_text.clone());
-                    (sid, b.clone(), last_error)
+                    let failed_turn = meta_map.get(&sid).and_then(|m| m.failed_turn.clone());
+                    (sid, b.clone(), failed_turn)
                 })
                 .collect()
         };
+        let mut any_cleared = false;
         let mut out: Vec<BotSessionSummary> = snapshot
             .into_iter()
-            .map(|(session_id, b, last_error)| {
+            .map(|(session_id, b, failed_turn)| {
                 let live = registry.is_bot_session_live(session_id);
+                let last_error = if let Some(ft) = failed_turn {
+                    if live && Self::is_startup_failure(&ft) {
+                        let canonical_agent = agent_by_bot
+                            .and_then(|map| map.get(&b.bot_id).cloned())
+                            .or_else(|| {
+                                registry
+                                    .session_agent_profile(session_id)
+                                    .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
+                            })
+                            .or_else(|| {
+                                registry
+                                    .mobile_session_status(session_id)
+                                    .map(|s| s.agent)
+                                    .filter(|a| !a.is_empty())
+                                    .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
+                            })
+                            .unwrap_or_default();
+                        let err_text = ft.error_text.as_deref().unwrap_or("");
+                        if Self::session_recovered_from_startup_failure_or_state(
+                            registry,
+                            session_id,
+                            &canonical_agent,
+                            err_text,
+                        ) {
+                            let mut meta_map = lock(&self.inner.turn_meta);
+                            if let Some(meta) = meta_map.get_mut(&session_id)
+                                && meta.failed_turn.as_ref() == Some(&ft)
+                            {
+                                meta.failed_turn = None;
+                                any_cleared = true;
+                            }
+                            None
+                        } else {
+                            ft.error_text
+                        }
+                    } else {
+                        ft.error_text
+                    }
+                } else {
+                    None
+                };
                 let pid = registry.session_pid(session_id).unwrap_or(b.pid);
                 let working = live && b.owner_turn_pending;
                 BotSessionSummary {
@@ -1443,6 +1502,9 @@ impl BotRuntime {
                 }
             })
             .collect();
+        if any_cleared {
+            self.inner.persist_bindings();
+        }
         // DAEMON-6: Keep Home sessions ahead of Group/Schedule/Suggestion/External/secondary Chat
         // sessions so Home selection never lets background or secondary sessions hijack Home Chat.
         out.sort_by_key(|a| {
@@ -1452,6 +1514,29 @@ impl BotRuntime {
             )
         });
         out
+    }
+
+    pub(crate) fn session_kind(&self, session_id: SessionId) -> Option<BotSessionKind> {
+        lock(&self.inner.sessions).get(&session_id).map(|b| b.kind)
+    }
+
+    /// Demotes a stale dormant `Home` binding to `BotSessionKind::Chat` after a replacement
+    /// `Home` session was spawned so duplicate `Home` bindings never persist (`BOT-8`).
+    pub(crate) fn demote_home_binding(&self, session_id: SessionId) {
+        let changed = {
+            let mut sessions = lock(&self.inner.sessions);
+            if let Some(binding) = sessions.get_mut(&session_id)
+                && binding.kind == BotSessionKind::Home
+            {
+                binding.kind = BotSessionKind::Chat;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.inner.persist_bindings();
+        }
     }
 
     /// Lists a bot's recent chats active within the last 48 hours (newest first, max 10),
@@ -2140,6 +2225,7 @@ impl BotRuntime {
         }
         // DAEMON-10: Resume a dormant resumable Home binding (preserving history and rebinding
         // `S1 -> S2` through `Registry::resume`) before spawning a duplicate fresh session.
+        let mut failed_dormant_home: Option<SessionId> = None;
         if bot.as_ref().is_some_and(|b| !b.paused)
             && let Some(dormant_sid) =
                 self.dormant_home_session_for_bot_since(registry, bot_id, bot_created_at_ms)
@@ -2151,6 +2237,7 @@ impl BotRuntime {
                     return Ok((resumed_sid, true));
                 }
                 Err(err) => {
+                    failed_dormant_home = Some(dormant_sid);
                     tracing::warn!(
                         bot_id = %bot_id,
                         dormant_session = dormant_sid.0,
@@ -2174,6 +2261,9 @@ impl BotRuntime {
                 BotSessionKind::Home,
             )
             .map_err(|err| err.message())?;
+        if let Some(old_home_sid) = failed_dormant_home {
+            self.demote_home_binding(old_home_sid);
+        }
         drop(home_guard);
         Ok((sid, true))
     }
@@ -2341,6 +2431,11 @@ impl BotRuntime {
             return Err(err);
         }
         if !registry.is_bot_session_live(session_id) {
+            if bot.paused {
+                return Err(BotStartError::Refused(BotSessionRefusal::bot_paused(
+                    &bot.name,
+                )));
+            }
             return Err(BotStartError::Other(
                 "bot session is not running; resume or start the session first".to_owned(),
             ));
@@ -2350,13 +2445,17 @@ impl BotRuntime {
         // mutexes so transcript tail-reads never stall concurrent delivery waiters (MB-01).
         let fresh_memory = store.get_memory(bot_id).ok();
         let turn_now_ms = now_ms();
-        let mut pending_recent_ctx = self.inner.next_recent_chats_context_for_session(
-            store,
-            registry,
-            bot_id,
-            session_id,
-            turn_now_ms,
-        );
+        let mut pending_recent_ctx = if trimmed.starts_with('/') {
+            None
+        } else {
+            self.inner.next_recent_chats_context_for_session(
+                store,
+                registry,
+                bot_id,
+                session_id,
+                turn_now_ms,
+            )
+        };
 
         let _serial = ctrl.as_ref().map(|c| lock(&c.delivery_lock));
 
@@ -2368,6 +2467,16 @@ impl BotRuntime {
             return Err(err);
         }
         if !registry.is_bot_session_live(session_id) {
+            let paused = store
+                .get_bot(bot_id)
+                .ok()
+                .flatten()
+                .map_or(bot.paused, |b| b.paused);
+            if paused {
+                return Err(BotStartError::Refused(BotSessionRefusal::bot_paused(
+                    &bot.name,
+                )));
+            }
             return Err(BotStartError::Other(
                 "bot session is not running; resume or start the session first".to_owned(),
             ));
@@ -2387,7 +2496,9 @@ impl BotRuntime {
             };
             let mut meta_map = lock(&self.inner.turn_meta);
             let meta = meta_map.entry(session_id).or_default();
-            if !is_owner_private_chat_session(binding.kind, binding.link_id.as_deref())
+            if trimmed.starts_with('/')
+                || binding.owner_turn_pending
+                || !is_owner_private_chat_session(binding.kind, binding.link_id.as_deref())
                 || meta.group_key.is_some()
                 || pending_recent_ctx.as_ref().is_some_and(|ctx| {
                     meta.last_recent_chats_key.as_deref() == Some(ctx.key.as_str())
@@ -2476,6 +2587,162 @@ impl BotRuntime {
         );
         self.maybe_title_chat_from_prompt(store, session_id, trimmed, false);
         Ok(())
+    }
+
+    /// Serializes `/clear` (or `/new`) delivery on a live bot session through `ctrl.wait_ready()`
+    /// and `ctrl.delivery_lock`, confirms submission via `deliver_bot_input`, and resets
+    /// per-session pending/failed turn and recent-chats metadata (`MODEL-2` / `MOB-5`).
+    pub fn clear_owner_chat(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        bot_id: &BotId,
+        session_id: SessionId,
+        clear_cmd: &str,
+    ) -> Result<(), BotStartError> {
+        let trimmed = clear_cmd.trim();
+        if trimmed.is_empty() {
+            return Err(BotStartError::Other(
+                "clear command must not be empty".to_owned(),
+            ));
+        }
+        let bot = store
+            .get_bot(bot_id)
+            .map_err(|err| BotStartError::Other(err.to_string()))?
+            .ok_or_else(|| BotStartError::Other(format!("bot not found: {}", bot_id.as_str())))?;
+        let canonical_agent = krill_proto::agent::canonical_id(&bot.agent_id).to_owned();
+        let ctrl = {
+            let sessions = lock(&self.inner.sessions);
+            let Some(binding) = sessions.get(&session_id) else {
+                return Err(BotStartError::Other(format!(
+                    "session {} is not bound to bot {}",
+                    session_id.0,
+                    bot_id.as_str()
+                )));
+            };
+            if &binding.bot_id != bot_id {
+                return Err(BotStartError::Other(format!(
+                    "session {} belongs to another bot",
+                    session_id.0
+                )));
+            }
+            lock(&self.inner.turn_controls).get(&session_id).cloned()
+        };
+
+        if let Some(ref ctrl) = ctrl {
+            ctrl.wait_ready();
+        }
+        if let Some(err) = self
+            .inner
+            .check_startup_failure(registry, session_id, &canonical_agent)
+        {
+            return Err(err);
+        }
+        if !registry.is_bot_session_live(session_id) {
+            if bot.paused {
+                return Err(BotStartError::Refused(BotSessionRefusal::bot_paused(
+                    &bot.name,
+                )));
+            }
+            return Err(BotStartError::Other(
+                "bot session is not running; resume or start the session first".to_owned(),
+            ));
+        }
+
+        let _serial = ctrl.as_ref().map(|c| lock(&c.delivery_lock));
+        if let Some(err) = self
+            .inner
+            .check_startup_failure(registry, session_id, &canonical_agent)
+        {
+            return Err(err);
+        }
+        if !registry.is_bot_session_live(session_id) {
+            let paused = store
+                .get_bot(bot_id)
+                .ok()
+                .flatten()
+                .map_or(bot.paused, |b| b.paused);
+            if paused {
+                return Err(BotStartError::Refused(BotSessionRefusal::bot_paused(
+                    &bot.name,
+                )));
+            }
+            return Err(BotStartError::Other(
+                "bot session is not running; resume or start the session first".to_owned(),
+            ));
+        }
+
+        if let Err(err) = registry.deliver_bot_input(session_id, trimmed.as_bytes(), true) {
+            let msg = err.to_string();
+            if err.kind() == io::ErrorKind::PermissionDenied || msg.contains("auth_required") {
+                return Err(BotStartError::Refused(BotSessionRefusal::auth_required(
+                    &canonical_agent,
+                )));
+            }
+            return Err(BotStartError::Other(msg));
+        }
+
+        {
+            // Canonical lock order: sessions -> turn_meta (MB-01).
+            let mut sessions = lock(&self.inner.sessions);
+            if let Some(binding) = sessions.get_mut(&session_id) {
+                binding.owner_turn_pending = false;
+                binding.explicit_reply_posted = false;
+                binding.last_prompt = None;
+                binding.rate_limit_pause = None;
+            }
+            let mut meta_map = lock(&self.inner.turn_meta);
+            if let Some(meta) = meta_map.get_mut(&session_id) {
+                meta.failed_turn = None;
+                meta.active_turn_seq = None;
+                meta.last_recent_chats_key = None;
+            }
+        }
+        self.inner.persist_bindings();
+        Ok(())
+    }
+
+    fn is_startup_failure(ft: &FailedTurnState) -> bool {
+        ft.turn_seq == 0
+            || ft.error_text.as_deref().is_some_and(|e| {
+                e.contains("auth_required")
+                    || e.contains("timed out waiting")
+                    || e.contains("did not become ready")
+                    || e.contains("blocking/loading screen")
+            })
+    }
+
+    fn session_recovered_from_startup_failure_or_state(
+        registry: &Registry,
+        session_id: SessionId,
+        canonical_agent: &str,
+        err_text: &str,
+    ) -> bool {
+        if !canonical_agent.is_empty()
+            && Self::session_recovered_from_startup_failure(
+                registry,
+                session_id,
+                canonical_agent,
+                err_text,
+            )
+        {
+            return true;
+        }
+        if err_text.contains("auth_required") || !registry.is_bot_session_live(session_id) {
+            return false;
+        }
+        if registry
+            .session_capture(session_id)
+            .is_some_and(|screen| krill_proto::screen::agy::auth_login_screen(&screen))
+        {
+            return false;
+        }
+        registry.mobile_session_status(session_id).is_some_and(|s| {
+            matches!(
+                s.state,
+                krill_proto::control::AgentState::Working | krill_proto::control::AgentState::Done
+            ) && s.turn_error.is_none()
+        })
     }
 
     /// Returns `true` when positive live PTY evidence proves a previously recorded startup failure
@@ -5420,10 +5687,10 @@ impl RuntimeInner {
                         .is_some_and(|e| e.contains("auth_required"))
             })
             .and_then(|ft| ft.error_text.clone())?;
-        // DAEMON-1: Re-probe the live PTY screen so a session that recovered (e.g. user signed in,
-        // cleared a trust dialog, or slow CLI finished rendering its composer) is NOT permanently
-        // bricked by a stale `failed_turn`.
-        if BotRuntime::session_recovered_from_startup_failure(
+        // DAEMON-1 / BOT-4: Re-probe the live PTY screen and agent status so a session that
+        // recovered (e.g. user signed in, cleared a trust dialog, slow CLI finished rendering its
+        // composer, or agent progressed cleanly to Working/Done) is NOT permanently bricked.
+        if BotRuntime::session_recovered_from_startup_failure_or_state(
             registry,
             session_id,
             canonical_agent,
@@ -11996,5 +12263,291 @@ mod tests {
         assert!(err.contains("outside allowed bot directories"), "{err}");
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_2_bot_4_bot_8_mob_4b_model_2_runtime_invariants() {
+        use std::io::Read as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-rt-mobile-bot-fixes-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "MobileFixBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Registry::new(None, Some(&dir));
+        let rt = BotRuntime::with_root(bots_root.clone());
+
+        // 1. BOT-2: Paused bot on non-live session returns `bot_paused` refusal before generic error.
+        let dormant_sid = SessionId(8810);
+        {
+            lock(&rt.inner.sessions).insert(
+                dormant_sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 0,
+                    label: "Home".to_owned(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_500,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+        let patch_paused = |paused: bool| krill_proto::bots::UpdateBotParams {
+            bot_id: bot.id.clone(),
+            name: None,
+            description: None,
+            emoji: krill_proto::bots::FieldPatch::Unchanged,
+            avatar: krill_proto::bots::FieldPatch::Unchanged,
+            agent_id: None,
+            model: krill_proto::bots::FieldPatch::Unchanged,
+            effort: krill_proto::bots::FieldPatch::Unchanged,
+            permission_mode: None,
+            workspace: krill_proto::bots::FieldPatch::Unchanged,
+            paused: Some(paused),
+            first_run_completed: None,
+            notifications: None,
+            schedules: None,
+            look_around: None,
+            memory_tidy: None,
+            mcp_tools: None,
+        };
+        store.update_bot(patch_paused(true), 1_550).unwrap();
+        let paused_err = rt
+            .deliver_owner_prompt(&reg, &store, &bot.id, dormant_sid, "hello")
+            .unwrap_err();
+        assert!(
+            matches!(
+                paused_err,
+                BotStartError::Refused(ref r)
+                    if r.code == krill_proto::bots::BotRefusalCode::BotPaused
+            ),
+            "BOT-2: expected BotPaused refusal, got {paused_err:?}"
+        );
+        // Unpause bot for subsequent checks.
+        store.update_bot(patch_paused(false), 1_560).unwrap();
+
+        // 2. BOT-8: demote_home_binding demotes dormant Home to Chat and persists.
+        fs::create_dir_all(
+            dir.join("sessions")
+                .join(format!("{}.noindex", dormant_sid.0)),
+        )
+        .unwrap();
+        rt.demote_home_binding(dormant_sid);
+        assert_eq!(rt.session_kind(dormant_sid), Some(BotSessionKind::Chat));
+        let bindings_json = fs::read_to_string(bots_root.join("runtime-bindings.json")).unwrap();
+        assert!(
+            bindings_json.contains("\"kind\": \"chat\""),
+            "BOT-8: persisted binding must be demoted to chat: {bindings_json}"
+        );
+        let rt_reloaded = BotRuntime::with_root(bots_root.clone());
+        let (kept, _) = rt_reloaded.rehydrate_from_disk_with_cuts(&store, &reg);
+        assert_eq!(kept, 1);
+        assert_eq!(
+            rt_reloaded.session_kind(dormant_sid),
+            Some(BotSessionKind::Chat)
+        );
+
+        // 3. BOT-4: list_sessions_for_store clears stale startup failed_turn once Working/Done.
+        let live_sid = SessionId(8811);
+        let mut peer = reg
+            .insert_mock_live_session_for_test(live_sid, dir.clone())
+            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+        // Add a second recent chat so recent_chats context would normally be prepended.
+        let sibling_sid = SessionId(8812);
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            sessions.insert(
+                live_sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Home".to_owned(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 2_000,
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            sessions.insert(
+                sibling_sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 0,
+                    label: "Sibling Chat".to_owned(),
+                    label_source: BotChatLabelSource::User,
+                    first_prompt: Some("sibling task".to_owned()),
+                    created_at_ms: now_ms().saturating_sub(5_000),
+                    owner_turn_pending: false,
+                    last_prompt: Some("sibling task".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            let mut meta_map = lock(&rt.inner.turn_meta);
+            meta_map.entry(sibling_sid).or_default().last_activity_at_ms =
+                now_ms().saturating_sub(1_000);
+            lock(&rt.inner.turn_controls).insert(live_sid, SessionTurnControl::new(true));
+        }
+        rt.inner
+            .record_startup_failure(live_sid, "claude session timed out waiting to become ready");
+        // Still Idle with no composer -> last_error stays visible.
+        let before_rec = rt.list_sessions_for_store(&store, &reg, Some(&bot.id));
+        let row_before = before_rec
+            .iter()
+            .find(|s| s.session_id == live_sid)
+            .unwrap();
+        assert!(row_before.last_error.is_some());
+
+        // Agent transitions cleanly to Working -> list_sessions_for_store clears stale failed_turn.
+        reg.set_agent_state_for_test(live_sid, krill_proto::control::AgentState::Working);
+        let after_rec = rt.list_sessions_for_store(&store, &reg, Some(&bot.id));
+        let row_after = after_rec.iter().find(|s| s.session_id == live_sid).unwrap();
+        assert_eq!(
+            row_after.last_error, None,
+            "BOT-4: recovered live session must clear stale startup last_error"
+        );
+        assert!(
+            lock(&rt.inner.turn_meta)
+                .get(&live_sid)
+                .and_then(|m| m.failed_turn.as_ref())
+                .is_none()
+        );
+        reg.set_agent_state_for_test(live_sid, krill_proto::control::AgentState::Done);
+
+        // 4. MOB-4B + MOB-6A + BOT-10: Slash commands & mid-turn steers suppress recent_chats
+        //    prefix without advancing `last_recent_chats_key`, so the next normal idle prompt
+        //    still gets recent-chats context.
+        let stop_bg = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_bg);
+        let collected = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let collected_clone = Arc::clone(&collected);
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                match peer.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        lock(&collected_clone).extend_from_slice(buf.get(..n).unwrap_or_default());
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+
+        // 4a. Slash command `/compact` while idle -> NO recent_chats prefix, key NOT advanced.
+        rt.deliver_owner_prompt(&reg, &store, &bot.id, live_sid, "/compact")
+            .expect("slash command delivery");
+        std::thread::sleep(Duration::from_millis(60));
+        let slash_wire = String::from_utf8_lossy(&lock(&collected)).into_owned();
+        assert!(
+            !slash_wire.contains("Recent chats with your owner") && slash_wire.contains("/compact"),
+            "MOB-4B: slash command must not get recent_chats prefix: {slash_wire:?}"
+        );
+        assert!(
+            lock(&rt.inner.turn_meta)
+                .get(&live_sid)
+                .and_then(|m| m.last_recent_chats_key.as_ref())
+                .is_none(),
+            "slash command must not advance last_recent_chats_key"
+        );
+        lock(&collected).clear();
+
+        // 4b. Mid-turn follow-up (`owner_turn_pending == true`) -> NO recent_chats prefix.
+        rt.deliver_owner_prompt(&reg, &store, &bot.id, live_sid, "steer mid turn")
+            .expect("mid-turn steer delivery");
+        std::thread::sleep(Duration::from_millis(60));
+        let steer_wire = String::from_utf8_lossy(&lock(&collected)).into_owned();
+        assert!(
+            !steer_wire.contains("Recent chats with your owner")
+                && steer_wire.contains("steer mid turn"),
+            "MOB-6A: mid-turn steer must not get recent_chats prefix: {steer_wire:?}"
+        );
+        assert!(
+            lock(&rt.inner.turn_meta)
+                .get(&live_sid)
+                .and_then(|m| m.last_recent_chats_key.as_ref())
+                .is_none(),
+            "mid-turn steer must not advance last_recent_chats_key"
+        );
+        lock(&collected).clear();
+
+        // 5. MODEL-2 + MOB-5: clear_owner_chat delivers `/clear` and resets turn/recent-chat state.
+        rt.inner
+            .record_startup_failure(live_sid, "transient glitch");
+        rt.inner
+            .record_recent_chats_key(live_sid, "some-key".to_owned());
+        rt.clear_owner_chat(&reg, &store, &bot.id, live_sid, "/clear")
+            .expect("clear_owner_chat must succeed on live session");
+        std::thread::sleep(Duration::from_millis(60));
+        let clear_wire = String::from_utf8_lossy(&lock(&collected)).into_owned();
+        assert!(
+            clear_wire.contains("/clear"),
+            "MODEL-2: clear_owner_chat must deliver /clear: {clear_wire:?}"
+        );
+        {
+            let sessions = lock(&rt.inner.sessions);
+            let b = sessions.get(&live_sid).unwrap();
+            assert!(!b.owner_turn_pending);
+            assert_eq!(b.last_prompt, None);
+        }
+        {
+            let meta = lock(&rt.inner.turn_meta);
+            let m = meta.get(&live_sid).unwrap();
+            assert_eq!(m.failed_turn, None);
+            assert_eq!(m.last_recent_chats_key, None);
+        }
+
+        stop_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        fs::remove_dir_all(&dir).ok();
     }
 }

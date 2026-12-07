@@ -610,6 +610,7 @@ impl Adapter for Pi {
     fn resolve_model_selection(
         &self,
         context: &Context,
+        _live: &Live<'_>,
         model: &str,
         effort: Option<&str>,
     ) -> io::Result<ResolvedSelection> {
