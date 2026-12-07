@@ -412,6 +412,7 @@ impl Adapter for OpenCode {
     fn resolve_model_selection(
         &self,
         context: &Context,
+        _live: &Live<'_>,
         model: &str,
         _effort: Option<&str>,
     ) -> io::Result<ResolvedSelection> {

@@ -274,6 +274,7 @@ pub(crate) fn deliver_and_confirm_submit(
 ) -> io::Result<()> {
     let canonical = canonical_agent.unwrap_or("");
     let prompt_str = std::str::from_utf8(bytes).ok();
+    let was_already_working = is_working();
     let agy_baseline = if canonical == "agy"
         && let Some(prompt) = prompt_str
     {
@@ -286,12 +287,13 @@ pub(crate) fn deliver_and_confirm_submit(
     let after_ns = tap.last_input_ns();
 
     if let Some(prompt) = prompt_str {
-        let _ = confirm_submit_or_nudge(
+        let _ = confirm_submit_or_nudge_with_working(
             tap,
             canonical_agent,
             prompt,
             after_ns,
             agy_baseline,
+            was_already_working,
             is_working,
         );
     }
@@ -307,8 +309,28 @@ pub(crate) fn confirm_submit_or_nudge(
     tap: &Tap,
     canonical_agent: Option<&str>,
     prompt: &str,
+    expected_input_ns: u64,
+    agy_baseline: usize,
+    is_working: &dyn Fn() -> bool,
+) -> usize {
+    confirm_submit_or_nudge_with_working(
+        tap,
+        canonical_agent,
+        prompt,
+        expected_input_ns,
+        agy_baseline,
+        false,
+        is_working,
+    )
+}
+
+fn confirm_submit_or_nudge_with_working(
+    tap: &Tap,
+    canonical_agent: Option<&str>,
+    prompt: &str,
     mut expected_input_ns: u64,
     agy_baseline: usize,
+    was_already_working: bool,
     is_working: &dyn Fn() -> bool,
 ) -> usize {
     let canonical = canonical_agent.unwrap_or("");
@@ -328,7 +350,7 @@ pub(crate) fn confirm_submit_or_nudge(
             if tap.last_input_ns() != expected_input_ns {
                 return nudges;
             }
-            if is_working() {
+            if !was_already_working && is_working() {
                 return nudges;
             }
 
@@ -1153,6 +1175,65 @@ mod tests {
             &|| false,
         );
         assert_eq!(nudges_after_user, 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mob_6b_deliver_and_confirm_submit_nudges_followup_when_already_working() -> io::Result<()> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::OwnedFd;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use krill_proto::SessionId;
+        use krill_proto::holder::WinSize;
+        use krill_proto::os::net::UnixStream;
+
+        use crate::{Appearance, Session};
+
+        let look = Arc::new(Appearance::load(PathBuf::new()));
+        let (master, mut terminal) = UnixStream::pair()?;
+        terminal.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let session = Session::start(
+            SessionId(9104),
+            OwnedFd::from(master),
+            WinSize { cols: 80, rows: 24 },
+            look,
+            None,
+        )?;
+        let tap = session.tap();
+
+        let empty_box = format!("\x1b[2J\x1b[HWorking...\r\n{BORDER}\r\n\u{276f} \r\n{BORDER}\r\n");
+        terminal.write_all(empty_box.as_bytes())?;
+        tap.wait_timeout(Duration::from_secs(1), |p| p.end > 0);
+        std::thread::sleep(Duration::from_millis(40));
+
+        let tui = std::thread::spawn(move || -> io::Result<bool> {
+            let mut buf = [0_u8; 512];
+            let n1 = terminal.read(&mut buf)?;
+            let text = String::from_utf8_lossy(&buf[..n1]);
+            assert!(text.contains("steer now"), "got {text:?}");
+            let draft_box = format!(
+                "\x1b[2J\x1b[HWorking...\r\n{BORDER}\r\n\u{276f} steer now\r\n{BORDER}\r\n"
+            );
+            terminal.write_all(draft_box.as_bytes())?;
+
+            // Swallow initial Enter so draft stays stuck while agent is already working.
+            let n2 = terminal.read(&mut buf)?;
+            assert_eq!(&buf[..n2], b"\r");
+
+            // Must receive the automatic nudge Enter despite `is_working() == true`.
+            let n3 = terminal.read(&mut buf)?;
+            assert_eq!(&buf[..n3], b"\r");
+            let cleared_box =
+                format!("\x1b[2J\x1b[HWorking...\r\n{BORDER}\r\n\u{276f} \r\n{BORDER}\r\n");
+            terminal.write_all(cleared_box.as_bytes())?;
+            Ok(true)
+        });
+
+        deliver_and_confirm_submit(&tap, Some("claude"), b"steer now", &|| true)?;
+        assert!(tui.join().unwrap()?);
         Ok(())
     }
 }

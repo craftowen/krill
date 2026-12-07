@@ -986,3 +986,110 @@ fn observe_folds_raw_transcript_model_and_effort_when_footer_is_unavailable() {
     assert_eq!(cold_standalone["model"], "gemini-pro-orchestrator-neon");
     assert!(cold_standalone["effort"].is_null());
 }
+
+#[test]
+fn model_5_has_native_ui_accepts_banner_and_refresh_preserves_cache_and_settle_retries_failure() {
+    let families = parse(MODELS);
+    // Banner-only screen (e.g. while generating and footer/composer scrolled off) must still
+    // prove native Agy UI when verified and not on the OAuth sign-in screen.
+    let banner_only = screen(
+        &["Antigravity CLI 1.4.12", "Generating response..."],
+        (0, 1),
+    );
+    assert!(has_native_ui(&banner_only, &families));
+    let auth_banner = screen(
+        &[
+            "Antigravity CLI 1.4.12",
+            "Log in with Google",
+            "Click here to authenticate",
+        ],
+        (0, 1),
+    );
+    assert!(!has_native_ui(&auth_banner, &families));
+
+    // Transient refresh failure preserves existing cached families instead of wiping them.
+    let (root, context) = fixture("transient-preserve", "1.4.12", "0").unwrap();
+    Agy.settle(&context);
+    let initial = cached(&context);
+    assert!(initial.0.is_some());
+    assert_eq!(initial.1, None);
+    // Break the agy binary to simulate a transient refresh failure.
+    let exe = root.join("home/.local/bin/agy");
+    fs::write(&exe, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    refresh(context.config.clone(), &context.home);
+    let after_transient = cached(&context);
+    assert!(
+        after_transient.0.is_some(),
+        "transient refresh failure must preserve previously cached families"
+    );
+    assert_eq!(
+        after_transient.1, None,
+        "transient failure must not set failure while cached families exist"
+    );
+    fs::remove_dir_all(&root).ok();
+
+    // Explicit settle() must immediately retry a cold cached failure once the binary recovers.
+    let (root2, context2) = fixture("settle-retry", "1.4.12", "0").unwrap();
+    let exe2 = root2.join("home/.local/bin/agy");
+    let good_script = fs::read_to_string(&exe2).unwrap();
+    fs::write(
+        &exe2,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.12; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&exe2, fs::Permissions::from_mode(0o755)).unwrap();
+    Agy.settle(&context2);
+    assert!(cached(&context2).0.is_none());
+    assert!(cached(&context2).1.is_some());
+
+    // Restore working script; explicit settle() must retry without waiting 30s RETRY cooldown.
+    fs::write(&exe2, good_script).unwrap();
+    fs::set_permissions(&exe2, fs::Permissions::from_mode(0o755)).unwrap();
+    Agy.settle(&context2);
+    assert!(
+        cached(&context2).0.is_some(),
+        "explicit settle() must retry immediately after transient cold failure"
+    );
+    assert_eq!(cached(&context2).1, None);
+    fs::remove_dir_all(&root2).ok();
+}
+
+#[test]
+fn model_6_resolve_model_selection_preserves_live_footer_effort_before_default() {
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    let (root, context) = fixture("effort-preserve", "1.4.12", "0").unwrap();
+    Agy.settle(&context);
+
+    let reg = Arc::new(crate::registry::Registry::new(None, Some(&root)));
+    let sid = krill_proto::SessionId(9201);
+    let mut peer = reg
+        .insert_mock_live_session_for_test(sid, root.clone())
+        .unwrap();
+    let footer = "\x1b[2J\x1b[HAntigravity CLI 1.4.12\r\n? for shortcuts    auto  · Gemini 4 Argon · high\r\n";
+    peer.write_all(footer.as_bytes()).unwrap();
+    let tap = reg.session_tap(sid).unwrap();
+    tap.wait_timeout(Duration::from_secs(1), |p| p.end > 0);
+    std::thread::sleep(Duration::from_millis(30));
+
+    let weak = Arc::downgrade(&reg);
+    let live = Live {
+        registry: &weak,
+        dir: Some(&root),
+        session: sid,
+    };
+    let resolved = Agy
+        .resolve_model_selection(&context, &live, "gemini-3.8-flash", None)
+        .expect("resolve_model_selection must succeed");
+    assert_eq!(resolved.model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(
+        resolved.effort.as_deref(),
+        Some("high"),
+        "switching model without explicit effort must preserve live footer effort"
+    );
+
+    drop(peer);
+    fs::remove_dir_all(&root).ok();
+}

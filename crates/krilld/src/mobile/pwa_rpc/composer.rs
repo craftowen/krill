@@ -52,6 +52,7 @@ trait Adapter: Sync {
     fn resolve_model_selection(
         &self,
         context: &Context,
+        live: &Live<'_>,
         model: &str,
         effort: Option<&str>,
     ) -> io::Result<ResolvedSelection>;
@@ -269,7 +270,7 @@ impl Backend {
             .cloned()
     }
 
-    fn clear_pending_model(&self, id: SessionId) {
+    pub(super) fn clear_pending_model(&self, id: SessionId) {
         lock(&self.pending_models).remove(&id);
     }
 
@@ -393,9 +394,9 @@ impl Backend {
         let Some(adapter) = adapter(&context.agent) else {
             return validate_model(&context.models(), model);
         };
-        let resolved = adapter.resolve_model_selection(&context, model, effort)?;
         let id = SessionId(session);
         let live = self.live(session);
+        let resolved = adapter.resolve_model_selection(&context, &live, model, effort)?;
         match adapter.set_model(&context, &live, model, effort) {
             Ok(value) => {
                 if value.get("applied").and_then(Value::as_bool) == Some(true) {
@@ -464,7 +465,12 @@ impl Backend {
         Ok(value)
     }
 
-    pub(super) fn set_composer_effort(&self, session: u64, effort: &str) -> io::Result<Value> {
+    pub(super) fn set_composer_effort(
+        &self,
+        session: u64,
+        effort: &str,
+        model_hint: Option<&str>,
+    ) -> io::Result<Value> {
         ensure_model_change_platform(cfg!(windows))?;
         let context = self.composer_context(session)?;
         let Some(adapter) = adapter(&context.agent) else {
@@ -476,9 +482,49 @@ impl Backend {
         let fallback_model = existing_pending
             .as_ref()
             .and_then(|p| p.model.clone())
+            .or_else(|| {
+                model_hint
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
             .or_else(|| self.transcript_observed_model(session, &context));
-        let resolved =
-            adapter.resolve_effort_selection(&context, &live, fallback_model.as_deref(), effort)?;
+        let resolved = match adapter.resolve_effort_selection(
+            &context,
+            &live,
+            fallback_model.as_deref(),
+            effort,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err)
+                if is_queueable_wait_error(&err)
+                    && self.session_accepts_queued_model(id, adapter, &context, &live) =>
+            {
+                let catalog = adapter.catalog(&context);
+                if catalog_contains_effort(&catalog, effort) {
+                    let queued_sel = ResolvedSelection {
+                        model: None,
+                        label: None,
+                        effort: Some(effort.trim().to_ascii_lowercase()),
+                        clear_effort: false,
+                    };
+                    let queued = self.enqueue_pending_model(id, context, &queued_sel, true);
+                    return Ok(queued_reply(&queued));
+                }
+                let has_items = catalog
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty());
+                if has_items {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Effort is not in this session model's discovered catalog",
+                    ));
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         if existing_pending.is_some()
             && self.session_accepts_queued_model(id, adapter, &context, &live)
         {
@@ -556,6 +602,33 @@ impl Backend {
 
 fn no_current_model() -> io::Error {
     io::Error::other("Wait for an idle chat with an observed current model")
+}
+
+fn catalog_contains_effort(catalog: &Value, effort: &str) -> bool {
+    let trimmed = effort.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return false;
+    }
+    catalog
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("efforts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|efforts| {
+                        efforts.iter().any(|e| {
+                            e.as_str()
+                                .is_some_and(|val| val.eq_ignore_ascii_case(trimmed))
+                        })
+                    })
+            })
+        })
 }
 
 /// Owns a session's active slot in `pending_model_workers`.

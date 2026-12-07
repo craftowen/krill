@@ -272,7 +272,7 @@ test("updates wait for queued RPCs and uncertain mutation results until explicit
   await read;
   await flush();
   assert.equal(h.transport.updateBusy, true);
-  await h.tick(15000);
+  await h.tick(45000);
   await assert.rejects(mutation, /timed out/);
   assert.equal(h.transport.updateBusy, true);
   const count = socket.sent.length;
@@ -3041,4 +3041,29 @@ test("AUDIT-6: transport.close() removes the exact navigator.connection change l
     "close() must remove the exact listener function passed to addEventListener",
   );
   h.transport.close();
+});
+
+test("MOB-3: prompt, bots.chat.open, and bots.suggestions.start use 45s LONG_RPC_ACTIONS deadline", async () => {
+  for (const req of [
+    { action: "prompt", session: 1, text: "hello" },
+    { action: "bots.chat.open", bot_id: "b1" },
+    { action: "bots.suggestions.start", bot_id: "b1", suggestion_id: "s1" },
+  ]) {
+    const h = harness(),
+      { pending, socket } = await h.start(4);
+    h.response(socket, { sessions: [] });
+    await pending;
+    let settled = false;
+    const call = h.transport.rpc(req);
+    call.then(
+      () => { settled = true; },
+      () => { settled = true; },
+    );
+    await flush();
+    await h.tick(16000);
+    assert.equal(settled, false, `${req.action} must survive past 16s`);
+    await h.tick(29000);
+    await assert.rejects(call, /timed out/, `${req.action} times out at 45s`);
+    h.transport.close();
+  }
 });
