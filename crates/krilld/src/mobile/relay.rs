@@ -425,7 +425,11 @@ enum CloseSource {
 }
 
 /// 최소 연결 유지 시간. 이보다 짧게 끊긴 경우 백오프를 200ms로 초기화하지 않아 초당 5회 재연결 폭주를 막는다.
-const MIN_HEALTHY_UPTIME: Duration = Duration::from_secs(15);
+/// 최대 백오프(30초)보다 길어야 한다. 짧으면 같은 키의 데몬 둘이 DO에서 서로를 Host replaced로 밀어낼 때
+/// 30초 버틴 쪽이 다시 200ms로 돌아가 밀어내기가 두 배로 잦아진다(연결마다 `AuthStore` RPC 3번).
+const MIN_HEALTHY_UPTIME: Duration = Duration::from_secs(60);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const _: () = assert!(MIN_HEALTHY_UPTIME.as_secs() > MAX_RETRY_DELAY.as_secs());
 
 #[expect(clippy::too_many_arguments, reason = "내부 감시 루프 컨텍스트 전달")]
 fn supervise_loop(
@@ -521,7 +525,7 @@ fn supervise_loop(
         if stop.wait(delay) {
             return;
         }
-        delay = (delay * 2).min(Duration::from_secs(30));
+        delay = (delay * 2).min(MAX_RETRY_DELAY);
     }
 }
 
