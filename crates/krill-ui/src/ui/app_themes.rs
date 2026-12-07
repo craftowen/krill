@@ -529,3 +529,46 @@ pub const ROSE_PINE: Palette = Palette {
     split_divider_strong: hex(0x00c3_bedb),
     ..DARK
 };
+
+/// 자정 (Midnight). GitHub Primer 다크 색(MIT)을 쓴다. 사이드바·탭 바·카드 무대를 터미널 배경
+/// `#0d1117`과 같은 면으로 맞춰 크롬이 터미널과 한 장으로 보이고, 구분선은 `#21262d` 머리카락 선만 남긴다.
+pub const MIDNIGHT: Palette = Palette {
+    background: hex(0x000d_1117),
+    editor_surface: hex(0x000d_1117),
+    foreground: hex(0x00e6_edf3),
+    card: hex(0x000d_1117),
+    card_foreground: hex(0x00e6_edf3),
+    popover: hex(0x0016_1b22),
+    popover_foreground: hex(0x00e6_edf3),
+    primary: hex(0x00e6_edf3),
+    primary_foreground: hex(0x000d_1117),
+    secondary: hex(0x0016_1b22),
+    secondary_foreground: hex(0x00e6_edf3),
+    muted: hex(0x0016_1b22),
+    muted_foreground: hex(0x008b_949e),
+    accent: hex(0x0021_262d),
+    accent_foreground: hex(0x00e6_edf3),
+    destructive: hex(0x00f8_5149),
+    border: hex(0x0021_262d),
+    input: hex(0x0030_363d),
+    ring: hex(0x006e_7681),
+    sidebar: hex(0x000d_1117),
+    sidebar_foreground: hex(0x00e6_edf3),
+    sidebar_accent: hex(0x0021_262d),
+    sidebar_accent_foreground: hex(0x00e6_edf3),
+    sidebar_border: hex(0x0021_262d),
+    sidebar_ring: hex(0x006e_7681),
+    worktree_sidebar: hex(0x000d_1117),
+    worktree_sidebar_foreground: hex(0x00e6_edf3),
+    worktree_sidebar_accent: hex(0x0021_262d),
+    worktree_sidebar_border: hex(0x0021_262d),
+    success: hex(0x003f_b950),
+    warning: hex(0x00d2_9922),
+    warning_foreground: hex(0x000d_1117),
+    agent_question: hex(0x00db_6d28),
+    unread: hex(0x0058_a6ff),
+    preserve: hex(0x00a5_d6ff),
+    split_divider: hex(0x0048_4f58),
+    split_divider_strong: hex(0x006e_7681),
+    ..DARK
+};

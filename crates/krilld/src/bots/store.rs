@@ -1122,7 +1122,7 @@ impl BotStore {
         }
         let mut offers: Vec<BotOffer> = self.read_json_or_default(BOT_OFFERS_FILE)?;
         let offer = BotOffer {
-            offer_id: format!("offer-{now_ms}-{}", offers.len() + 1),
+            offer_id: format!("offer-{now_ms}-{}", ID_SEQ.fetch_add(1, Ordering::Relaxed)),
             bot_id: bot_id.clone(),
             session_id: session,
             name: name.to_owned(),
@@ -4419,6 +4419,45 @@ mod tests {
         assert_eq!(imported.len(), 2);
         assert_eq!(imported[0].slug.as_str(), "alpha-bot");
         assert_eq!(imported[1].slug.as_str(), "beta-bot");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn bot_offers_keep_unique_ids_past_cap() {
+        let root = temp_dir("offers-and-workspaces");
+        let store = BotStore::new(root.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Scope Bot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        let mut ids = std::collections::HashSet::new();
+        for i in 0..205_u64 {
+            let offer = store
+                .offer_bot(&bot.id, Some(1), &format!("Bot {i}"), "help", 5_000)
+                .unwrap();
+            assert!(ids.insert(offer.offer_id), "duplicate offer_id generated");
+        }
+        let listed = store.list_bot_offers(&bot.id).unwrap();
+        assert_eq!(listed.len(), 200);
+        let stored_ids: std::collections::HashSet<_> =
+            listed.iter().map(|o| o.offer_id.as_str()).collect();
+        assert_eq!(stored_ids.len(), 200);
 
         fs::remove_dir_all(&root).ok();
     }

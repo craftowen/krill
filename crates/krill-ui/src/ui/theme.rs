@@ -11,8 +11,8 @@ use krill_proto::theme::{Rgb, Theme as TerminalTheme};
 use serde::{Deserialize, Serialize};
 
 use super::app_themes::{
-    AMETHYST, CELADON, DUSK, GLACIER, GRAPHITE, LIMESTONE, MOCHA, MOONLIGHT, PEAT, PINE, ROSE_PINE,
-    TOKYO_NIGHT, TRENCH,
+    AMETHYST, CELADON, DUSK, GLACIER, GRAPHITE, LIMESTONE, MIDNIGHT, MOCHA, MOONLIGHT, PEAT, PINE,
+    ROSE_PINE, TOKYO_NIGHT, TRENCH,
 };
 
 /// UI 크롬(사이드바·탭 바·패널·대화상자·상태 바) 기본 산세리프 글꼴.
@@ -755,10 +755,11 @@ pub enum DarkUiTheme {
     Abyss,
     Tidepool,
     Glow,
+    Midnight,
 }
 
 impl DarkUiTheme {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::TokyoNight,
         Self::Mocha,
         Self::RosePine,
@@ -772,6 +773,7 @@ impl DarkUiTheme {
         Self::Abyss,
         Self::Tidepool,
         Self::Glow,
+        Self::Midnight,
     ];
 
     #[must_use]
@@ -790,6 +792,7 @@ impl DarkUiTheme {
             Self::Abyss => &ABYSS,
             Self::Tidepool => &TIDEPOOL,
             Self::Glow => &GLOW,
+            Self::Midnight => &MIDNIGHT,
         }
     }
 
@@ -811,6 +814,7 @@ impl DarkUiTheme {
             Self::Abyss => text::UI_THEME_ABYSS.get(),
             Self::Tidepool => text::UI_THEME_TIDEPOOL.get(),
             Self::Glow => text::UI_THEME_GLOW.get(),
+            Self::Midnight => text::UI_THEME_MIDNIGHT.get(),
         }
     }
 
@@ -831,6 +835,7 @@ impl DarkUiTheme {
             Self::Abyss => super::terminal_themes::KRILL_ABYSS,
             Self::Tidepool => super::terminal_themes::KRILL_TIDEPOOL,
             Self::Glow => super::terminal_themes::KRILL_GLOW,
+            Self::Midnight => super::terminal_themes::GITHUB_DARK,
         }
     }
 }
@@ -1010,6 +1015,113 @@ pub fn workspace_surface_alpha(palette: &Palette, opacity_pct: u8) -> Hsla {
     palette
         .sidebar
         .opacity(f32::from(opacity_pct.clamp(50, 100)) / 100.)
+}
+
+/// 팔레트 배경 명도로 다크/라이트 테마 여부를 판별한다.
+#[must_use]
+pub const fn is_dark_palette(palette: &Palette) -> bool {
+    palette.is_dark()
+}
+
+/// 프로 스튜디오 스모크 글라스 크롬 표면(사이드바·타이틀바·우측 패널·카드 무대).
+///
+/// 창 흐림 또는 반투명이 켜져 있으면 다크 `0.84`·라이트 `0.86` 알파를 입혀 바탕화면 블러를
+/// 절제되게 투과시키며, 불투명 모드에서는 원래 색을 그대로 반환한다.
+#[must_use]
+pub fn smoked_glass_chrome(base: Hsla, translucent: bool, is_dark: bool) -> Hsla {
+    if !translucent {
+        return base;
+    }
+    let alpha = if is_dark { 0.84 } else { 0.86 };
+    base.opacity(alpha)
+}
+
+/// 프로 스튜디오 스모크 글라스 상태 바 표면(하단 훈제 틴트).
+#[must_use]
+pub fn smoked_glass_statusbar(base: Hsla, translucent: bool, is_dark: bool) -> Hsla {
+    if !translucent {
+        return base;
+    }
+    if is_dark {
+        color_mix(hex(0x0000_0000), 0.18, base).opacity(0.88)
+    } else {
+        color_mix(hex(0x00ff_ffff), 0.35, base).opacity(0.88)
+    }
+}
+
+/// 상단 통합 헤더(사이드바 헤더·탭 바·우측 패널 헤더)용 미세 유리 광택 그라데이션.
+/// 불투명 모드에서는 투명 배경을 반환해 라이트 테마 헤더를 덮지 않는다.
+#[must_use]
+pub fn smoked_glass_header_sheen(translucent: bool, is_dark: bool) -> gpui::Background {
+    if !translucent {
+        return transparent().into();
+    }
+    let (top, bottom) = if is_dark {
+        (hexa(0x00ff_ffff, 0.06), hexa(0x00ff_ffff, 0.0))
+    } else {
+        (hexa(0x00ff_ffff, 0.55), hexa(0x00ff_ffff, 0.08))
+    };
+    gpui::linear_gradient(
+        180.,
+        gpui::linear_color_stop(top, 0.),
+        gpui::linear_color_stop(bottom, 1.),
+    )
+}
+
+/// 창 상단·모달·활성 카드에 얹는 1px 스펙큘러 베벨 하이라이트 선.
+/// 불투명 모드에서는 투명을 반환해 불투명 테마의 색감을 유지한다.
+#[must_use]
+pub const fn smoked_glass_bevel(translucent: bool, is_dark: bool) -> Hsla {
+    if !translucent {
+        return transparent();
+    }
+    if is_dark {
+        hexa(0x00ff_ffff, 0.14)
+    } else {
+        hexa(0x00ff_ffff, 0.85)
+    }
+}
+
+/// 우측 인스펙터 카드 등 보조 유리 컨테이너 표면.
+#[must_use]
+pub fn smoked_glass_card(palette: &Palette, translucent: bool) -> Hsla {
+    let is_dark = is_dark_palette(palette);
+    let lifted = if is_dark {
+        color_mix(palette.foreground, 0.035, palette.sidebar)
+    } else {
+        color_mix(palette.sidebar, 0.2, palette.card)
+    };
+    if translucent {
+        lifted.opacity(if is_dark { 0.78 } else { 0.84 })
+    } else {
+        lifted
+    }
+}
+
+/// 사이드바 2단/3단 세그먼트 트랙용 훈제 유리 홈 배경.
+#[must_use]
+pub fn smoked_glass_segment_track(palette: &Palette, translucent: bool) -> Hsla {
+    let is_dark = is_dark_palette(palette);
+    let recessed = if is_dark {
+        color_mix(hex(0x0000_0000), 0.32, palette.background)
+    } else {
+        color_mix(palette.foreground, 0.06, palette.sidebar)
+    };
+    if translucent {
+        recessed.opacity(0.76)
+    } else {
+        recessed
+    }
+}
+
+/// 중앙 모달·Jump 팔레트 등 플로팅 표면의 스모크 글라스 배경.
+#[must_use]
+pub fn smoked_glass_popover(palette: &Palette, translucent: bool) -> Hsla {
+    if !translucent {
+        return palette.popover;
+    }
+    let alpha = if is_dark_palette(palette) { 0.92 } else { 0.94 };
+    palette.popover.opacity(alpha)
 }
 
 /// 터미널 테마 해석에 필요한 설정 값 뷰. `settings::Settings` 등이 구현한다.
@@ -1492,7 +1604,7 @@ mod tests {
                     .map(|t| (t.label(), t.palette(), t.terminal_theme_name())),
             )
             .collect();
-        assert_eq!(themes.len(), 19);
+        assert_eq!(themes.len(), 20);
         for (name, p, term_name) in themes {
             let paired = super::super::builtin_terminal_theme(term_name)
                 .unwrap_or_else(|| panic!("{name} paired terminal theme `{term_name}` missing"));
@@ -2110,5 +2222,34 @@ mod tests {
                 "{doc} must reference docs/STYLEGUIDE.md by default"
             );
         }
+    }
+
+    #[test]
+    fn smoked_glass_helpers_preserve_opaque_and_bound_translucent_alpha() {
+        assert!(is_dark_palette(&DARK));
+        assert!(!is_dark_palette(&LIGHT));
+
+        assert_eq!(smoked_glass_chrome(DARK.sidebar, false, true), DARK.sidebar);
+        let dark_chrome = smoked_glass_chrome(DARK.sidebar, true, true);
+        assert!((dark_chrome.a - 0.84).abs() < 1e-4);
+        let light_chrome = smoked_glass_chrome(LIGHT.sidebar, true, false);
+        assert!((light_chrome.a - 0.86).abs() < 1e-4);
+
+        assert_eq!(
+            smoked_glass_statusbar(DARK.sidebar, false, true),
+            DARK.sidebar
+        );
+        assert!((smoked_glass_statusbar(DARK.sidebar, true, true).a - 0.88).abs() < 1e-4);
+
+        assert_eq!(smoked_glass_popover(&DARK, false), DARK.popover);
+        assert!((smoked_glass_popover(&DARK, true).a - 0.92).abs() < 1e-4);
+        assert!((smoked_glass_popover(&LIGHT, true).a - 0.94).abs() < 1e-4);
+
+        assert!(smoked_glass_bevel(false, true).a.abs() < 1e-6);
+        assert!(smoked_glass_bevel(false, false).a.abs() < 1e-6);
+        assert!(smoked_glass_bevel(true, true).a > 0.0 && smoked_glass_bevel(true, true).a < 0.3);
+        assert!(smoked_glass_bevel(true, false).a > 0.5);
+        assert!(smoked_glass_card(&DARK, true).a < 1.0);
+        assert!(smoked_glass_segment_track(&DARK, true).a < 1.0);
     }
 }

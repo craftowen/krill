@@ -1000,7 +1000,8 @@ html.keyboard-open .tab-bar,html.keyboard-open .workspace-bottom-bar:not(:focus-
 #mobile-app .chat-meta>.chat-msg-more{display:grid;place-items:center;min-width:var(--touch-target);min-height:var(--touch-target);padding:0;border-radius:6px;color:var(--muted-foreground)}
 .chat-actions-sheet{max-width:320px;width:calc(100vw - 32px);padding:12px 12px calc(12px + max(0px, env(safe-area-inset-bottom) - var(--keyboard-inset,0px)));border:1px solid var(--border);border-radius:var(--radius-md);background:var(--surface-panel);color:var(--foreground)}
 .chat-actions-sheet::backdrop{background:rgb(0 0 0 / 55%)}
-.chat-actions-sheet-list{display:flex;flex-direction:column;gap:8px}
+.chat-actions-sheet>.sheet-handle{margin-bottom:14px}
+.chat-actions-sheet-list{position:relative;display:flex;flex-direction:column;gap:8px}
 .bots-list{display:flex;flex-direction:column;gap:14px}
 .bots-section{display:flex;flex-direction:column;gap:8px}
 .bots-offline-hint{margin:4px 4px 0}
@@ -1469,10 +1470,10 @@ html,body{overscroll-behavior:none;touch-action:pan-y}
 @starting-style{.chat-jump-bottom:not([hidden]),.chat-process-toggle:not([hidden]){opacity:0}}
 .sheet[open]::backdrop,dialog.chat-model-sheet[open]::backdrop,.chat-actions-sheet[open]::backdrop{transition:background-color 180ms ease-out}
 @starting-style{.sheet[open]::backdrop,dialog.chat-model-sheet[open]::backdrop,.chat-actions-sheet[open]::backdrop{background-color:transparent}}
-.chat-actions-sheet[open]{transition:opacity 160ms ease-out,scale 180ms cubic-bezier(.22,1,.36,1)}
-@starting-style{.chat-actions-sheet[open]{opacity:0;scale:.96}}
+.chat-actions-sheet[open]{transition:opacity 160ms ease-out}
+@starting-style{.chat-actions-sheet[open]{opacity:0}}
 @media(max-width:599.98px){.sheet[open],dialog.chat-model-sheet[open]{transition:translate 180ms cubic-bezier(.22,1,.36,1),opacity 140ms ease-out}@starting-style{.sheet[open],dialog.chat-model-sheet[open]{translate:0 24px;opacity:0}}}
-@media(min-width:600px){.sheet[open]{transition:opacity 160ms ease-out,scale 180ms cubic-bezier(.22,1,.36,1)}@starting-style{.sheet[open]{opacity:0;scale:.97}}}
+@media(min-width:600px){.sheet[open]{transition:opacity 160ms ease-out}@starting-style{.sheet[open]{opacity:0}}}
 }
 /* Rex식 터미널: 다크에서는 헤더·탭·도크가 터미널과 같은 바탕으로 이어진다. */
 :root{--session-chrome:var(--terminal-bg);--session-hairline:rgba(230,236,243,.07);--session-tab-active:rgba(230,236,243,.09)}

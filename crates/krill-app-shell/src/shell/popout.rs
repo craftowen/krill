@@ -219,6 +219,9 @@ fn options(title: &str, dimensions: gpui::Size<gpui::Pixels>, cx: &App) -> Windo
         ))),
         titlebar: Some(ui::titlebar(title.to_owned())),
         app_owns_titlebar_drag: ui::APP_OWNS_TITLEBAR_DRAG,
+        window_background: krill_app_core::settings::window_background_appearance(
+            krill_app_core::settings::window_blur(cx),
+        ),
         ..Default::default()
     }
 }
@@ -1058,7 +1061,9 @@ impl Shell {
                             });
                             s.apply_accounts_snapshot_for_host(host, snap, cx);
                         }
-                        s.refresh_bots_badge(cx);
+                        if s.role != WindowRole::Floating {
+                            s.refresh_all_bot_hosts(false, cx);
+                        }
                     })
                     .is_ok();
                 if !keep_going {
@@ -1863,6 +1868,8 @@ impl Shell {
         let weak = cx.weak_entity();
         let focus = self.focus.clone();
         let has_session = session.is_some();
+        let translucent = krill_app_core::settings::chrome_translucent(cx);
+        let is_dark = ui::is_dark_palette(p);
         div()
             .id("status-bar")
             .debug_selector(|| "status-bar".into())
@@ -1874,7 +1881,7 @@ impl Shell {
             .items_center()
             .justify_between()
             .overflow_hidden()
-            .bg(p.sidebar)
+            .bg(ui::smoked_glass_statusbar(p.sidebar, translucent, is_dark))
             .border_t_1()
             .border_color(p.border)
             .text_size(ui::TEXT_XS)

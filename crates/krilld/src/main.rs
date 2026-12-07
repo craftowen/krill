@@ -190,8 +190,14 @@ fn main() -> ExitCode {
     // 세션을 다음 krilld에 넘기면 holder 스레드가 알린다. 그 전에는 끝나지 않는다(`done`을 여기서도 쥔다).
     let (done, handed) = mpsc::channel();
     registry.exit_with(done.clone()); // 업그레이드(MK-062)
+    let socket_lock = Arc::new(std::sync::OnceLock::<krilld::ipc::SocketLock>::new());
     if let Some(link) = link {
-        let (r, path, done) = (Arc::clone(&registry), path.clone(), done.clone());
+        let (r, path, done, socket_lock) = (
+            Arc::clone(&registry),
+            path.clone(),
+            done.clone(),
+            Arc::clone(&socket_lock),
+        );
         let reader = thread::Builder::new()
             .name("holder".to_owned())
             .stack_size(256 * 1024)
@@ -199,7 +205,7 @@ fn main() -> ExitCode {
                 krilld::alloc::mobile_thread().ok();
                 let holder = rejoin::holder_pid();
                 r.run_holder(link);
-                rejoin::link_lost(&r, &path, holder, &done);
+                rejoin::link_lost(&r, &path, holder, socket_lock.get(), &done);
             });
         if reader.is_err() {
             return ExitCode::FAILURE; // 답을 나눠 줄 리더가 없으면 holder 요청이 끝나지 않는다
@@ -252,6 +258,7 @@ fn main() -> ExitCode {
             }
         }
     };
+    socket_lock.set(lis.lock_handle()).ok();
     let _error_run = owns_mobile(&path)
         .then(daemon::state_dir)
         .flatten()
@@ -504,6 +511,7 @@ fn main() -> ExitCode {
         })
         .ok();
     handed.recv().ok();
+    krilld::rejoin::park_for_shutdown(&registry);
     bot_scheduler_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(bots) = registry.bots_if_initialized() {
         bots.shutdown();

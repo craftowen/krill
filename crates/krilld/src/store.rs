@@ -820,15 +820,7 @@ fn write_closed(dir: &Path) -> io::Result<()> {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use krill_proto::os::fs::OpenOptionsExt as _;
-    use std::io::Write as _;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)
+    krill_proto::os::write_atomic_0600(path, bytes)
 }
 
 /// [`Store::raw`]가 넘기는 원본 구간 조각.

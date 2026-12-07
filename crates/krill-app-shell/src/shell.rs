@@ -757,6 +757,7 @@ pub struct Shell {
     _sidebar_tabs: Subscription,
     layout: Layout,
     sidebar_collapsed: bool,
+    sidebar_scope: SidebarScope,
     panel_collapsed: bool,
     path: Option<PathBuf>,
     saver: persist::Saver,
@@ -1023,6 +1024,14 @@ pub struct Shell {
     pub(super) pane_renders: HashMap<PaneId, usize>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SidebarScope {
+    #[default]
+    All,
+    Projects,
+    Tools,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowRole {
     Main,
@@ -1197,8 +1206,13 @@ impl Shell {
                 .map(|r| krill_app_core::hosts::HostId::Remote(r.id.clone()))
                 .collect();
             if this.bot_ui.last_observed_remotes != connected_remotes {
+                let newly_connected: Vec<_> = connected_remotes
+                    .iter()
+                    .filter(|h| !this.bot_ui.last_observed_remotes.contains(h))
+                    .cloned()
+                    .collect();
                 this.bot_ui.last_observed_remotes = connected_remotes;
-                this.refresh_bots_badge(cx);
+                this.refresh_bot_hosts_after_sync(&newly_connected, cx);
             }
             let remote_hold_hosts: Vec<krill_app_core::hosts::HostId> = this
                 .account_holds
@@ -1582,6 +1596,7 @@ impl Shell {
             _sidebar_tabs: sidebar_tabs,
             layout,
             sidebar_collapsed,
+            sidebar_scope: SidebarScope::All,
             panel_collapsed,
             layout_loading: path.is_some(),
             restore_session: None,
@@ -4068,7 +4083,7 @@ impl Shell {
                 cx,
             );
             self.refresh_ssh_hosts(cx);
-            self.refresh_bots_badge(cx);
+            self.refresh_bots_for_host(&krill_app_core::hosts::HostId::Local, true, cx);
             self.ensure_voice_shortcut_synced(cx);
             return;
         }
@@ -4167,7 +4182,7 @@ impl Shell {
             }
             self.sync(cx);
             self.refresh_detached(cx);
-            self.refresh_bots_badge(cx);
+            self.refresh_bot_hosts_after_sync(&[krill_app_core::hosts::HostId::Local], cx);
         }
         cx.notify();
     }
@@ -4944,7 +4959,7 @@ impl Shell {
             self.poll_visible_chats(cx);
         }
         if rebound_bot {
-            self.refresh_bots_badge(cx);
+            self.refresh_bots_for_host(&host, true, cx);
         }
         for notice in &input_notices {
             self.show(Some(notice), cx);
@@ -7992,112 +8007,233 @@ impl Shell {
         }
     }
 
+    fn render_sidebar_scope_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use krill_app_core::i18n::catalog::sidebar as sb_text;
+
+        let p = krill_app_core::ui::palette(cx);
+        let translucent = krill_app_core::settings::chrome_translucent(cx);
+        let is_dark = krill_app_core::ui::is_dark_palette(p);
+        let current = self.sidebar_scope;
+        let items = [
+            (
+                SidebarScope::All,
+                "sidebar-scope-all",
+                sb_text::SIDEBAR_SCOPE_ALL.get(),
+            ),
+            (
+                SidebarScope::Projects,
+                "sidebar-scope-projects",
+                sb_text::SIDEBAR_SCOPE_PROJECTS.get(),
+            ),
+            (
+                SidebarScope::Tools,
+                "sidebar-scope-tools",
+                sb_text::SIDEBAR_SCOPE_TOOLS.get(),
+            ),
+        ];
+
+        div()
+            .id("sidebar-scope-switch")
+            .debug_selector(|| "sidebar-scope-switch".into())
+            .flex_none()
+            .mx_2()
+            .mt_1p5()
+            .mb_0p5()
+            .p(px(2.))
+            .rounded(krill_app_core::ui::RADIUS_MD)
+            .border_1()
+            .border_color(p.worktree_sidebar_border)
+            .bg(krill_app_core::ui::smoked_glass_segment_track(
+                p,
+                translucent,
+            ))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .children(items.into_iter().map(|(scope, id, label)| {
+                let active = current == scope;
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .role(gpui::Role::Tab)
+                    .aria_selected(active)
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(22.))
+                    .px_1p5()
+                    .rounded(krill_app_core::ui::RADIUS_SM)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(krill_app_core::ui::TEXT_XS)
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        p.worktree_sidebar_foreground
+                    } else {
+                        p.muted_foreground
+                    })
+                    .when(active, |d| {
+                        d.bg(p.worktree_sidebar_accent).child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(1.))
+                                .bg(krill_app_core::ui::smoked_glass_bevel(translucent, is_dark)),
+                        )
+                    })
+                    .when(!active, |d| {
+                        d.hover(|h| {
+                            h.bg(p.worktree_sidebar_accent.opacity(0.45))
+                                .text_color(p.worktree_sidebar_foreground)
+                        })
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.sidebar_scope != scope {
+                            this.sidebar_scope = scope;
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().truncate().child(label))
+            }))
+    }
+
     fn render_sidebar_header(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = krill_app_core::ui::palette(cx);
+        let translucent = krill_app_core::settings::chrome_translucent(cx);
+        let is_dark = krill_app_core::ui::is_dark_palette(p);
         let can_back = self.can_navigate_back(cx);
         let can_forward = self.can_navigate_forward(cx);
-        let header = div()
-            .id("sidebar-titlebar")
-            .debug_selector(|| "sidebar-titlebar".into())
-            .h(krill_app_core::ui::TITLEBAR_HEIGHT)
-            .w_full()
-            .overflow_hidden()
-            .flex_none()
-            .pl(traffic_light_pad(window))
-            .pr_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .bg(p.worktree_sidebar)
-            .border_b_1()
-            .border_color(p.worktree_sidebar_border)
-            .text_color(p.muted_foreground)
-            .child(
-                div()
-                    .id("titlebar-title")
-                    // K1 OWE-843: 좁은 사이드바·큰 UI 배율에서도 앱 이름을 찌그러뜨리지 않는다.
-                    .flex_none()
-                    .px_1()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(krill_app_core::ui::TEXT_SM)
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(p.worktree_sidebar_foreground)
-                    .child(
-                        krill_app_core::ui::icons::krill_brand_icon(krill_app_core::ui::ICON_MD, p)
+        let header =
+            div()
+                .id("sidebar-titlebar")
+                .debug_selector(|| "sidebar-titlebar".into())
+                .relative()
+                .h(krill_app_core::ui::TITLEBAR_HEIGHT)
+                .w_full()
+                .overflow_hidden()
+                .flex_none()
+                .pl(traffic_light_pad(window))
+                .pr_2()
+                .flex()
+                .items_center()
+                .gap_1()
+                .bg(if translucent {
+                    krill_app_core::ui::transparent()
+                } else {
+                    p.worktree_sidebar
+                })
+                .border_b_1()
+                .border_color(p.worktree_sidebar_border)
+                .text_color(p.muted_foreground)
+                .child(div().absolute().inset_0().bg(
+                    krill_app_core::ui::smoked_glass_header_sheen(translucent, is_dark),
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(krill_app_core::ui::smoked_glass_bevel(translucent, is_dark)),
+                )
+                .child(
+                    div()
+                        .id("titlebar-title")
+                        // K1 OWE-843: 좁은 사이드바·큰 UI 배율에서도 앱 이름을 찌그러뜨리지 않는다.
+                        .flex_none()
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(krill_app_core::ui::TEXT_SM)
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(p.worktree_sidebar_foreground)
+                        .child(
+                            krill_app_core::ui::icons::krill_brand_icon(
+                                krill_app_core::ui::ICON_MD,
+                                p,
+                            )
                             .debug_selector(|| "titlebar-brand-mark".into()),
-                    )
-                    .child(div().truncate().child(text::APP_TITLE.get())),
-            )
-            .child(
-                div().flex_none().block_mouse_except_scroll().child(
-                    krill_app_core::ui::button_with_tooltip(
-                        Button::new("toggle-sidebar")
-                            .icon(IconName::PanelLeft)
-                            .ghost()
-                            .xsmall()
-                            .debug_selector(|| "toggle-sidebar".into())
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                        "toggle-sidebar",
-                        text::TOGGLE_SIDEBAR.get(),
+                        )
+                        .child(div().truncate().child(text::APP_TITLE.get())),
+                )
+                .child(
+                    div().flex_none().block_mouse_except_scroll().child(
+                        krill_app_core::ui::button_with_tooltip(
+                            Button::new("toggle-sidebar")
+                                .icon(IconName::PanelLeft)
+                                .ghost()
+                                .xsmall()
+                                .debug_selector(|| "toggle-sidebar".into())
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                            "toggle-sidebar",
+                            text::TOGGLE_SIDEBAR.get(),
+                        ),
                     ),
-                ),
-            )
-            .child(
-                div()
-                    .id("sidebar-titlebar-drag")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .window_control_area(gpui::WindowControlArea::Drag),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_0p5()
-                    .block_mouse_except_scroll()
-                    .child(krill_app_core::ui::button_with_tooltip(
-                        Button::new("sidebar-history-prev")
-                            .icon(
-                                gpui_component::Icon::default()
-                                    .data(krill_app_core::ui::icons::ARROW_LEFT_SVG),
-                            )
-                            .ghost()
-                            .xsmall()
-                            .disabled(!can_back)
-                            .debug_selector(|| "sidebar-history-prev".into())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.navigate_back(Some(window), cx);
-                            })),
-                        "sidebar-history-prev",
-                        krill_app_core::i18n::catalog::settings::SC_NAV_BACK.get(),
-                    ))
-                    .child(krill_app_core::ui::button_with_tooltip(
-                        Button::new("sidebar-history-next")
-                            .icon(
-                                gpui_component::Icon::default()
-                                    .data(krill_app_core::ui::icons::ARROW_RIGHT_SVG),
-                            )
-                            .ghost()
-                            .xsmall()
-                            .disabled(!can_forward)
-                            .debug_selector(|| "sidebar-history-next".into())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.navigate_forward(Some(window), cx);
-                            })),
-                        "sidebar-history-next",
-                        krill_app_core::i18n::catalog::settings::SC_NAV_FORWARD.get(),
-                    )),
-            );
+                )
+                .child(
+                    div()
+                        .id("sidebar-titlebar-drag")
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .window_control_area(gpui::WindowControlArea::Drag),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .block_mouse_except_scroll()
+                        .child(krill_app_core::ui::button_with_tooltip(
+                            Button::new("sidebar-history-prev")
+                                .icon(
+                                    gpui_component::Icon::default()
+                                        .data(krill_app_core::ui::icons::ARROW_LEFT_SVG),
+                                )
+                                .ghost()
+                                .xsmall()
+                                .disabled(!can_back)
+                                .debug_selector(|| "sidebar-history-prev".into())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.navigate_back(Some(window), cx);
+                                })),
+                            "sidebar-history-prev",
+                            krill_app_core::i18n::catalog::settings::SC_NAV_BACK.get(),
+                        ))
+                        .child(krill_app_core::ui::button_with_tooltip(
+                            Button::new("sidebar-history-next")
+                                .icon(
+                                    gpui_component::Icon::default()
+                                        .data(krill_app_core::ui::icons::ARROW_RIGHT_SVG),
+                                )
+                                .ghost()
+                                .xsmall()
+                                .disabled(!can_forward)
+                                .debug_selector(|| "sidebar-history-next".into())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.navigate_forward(Some(window), cx);
+                                })),
+                            "sidebar-history-next",
+                            krill_app_core::i18n::catalog::settings::SC_NAV_FORWARD.get(),
+                        )),
+                );
         krill_app_core::ui::titlebar_chrome(header, "sidebar-titlebar-chrome", window, cx)
     }
 
@@ -9284,7 +9420,16 @@ impl Shell {
             None => pane.into_any_element(),
         };
         if in_card {
-            pane_frame::render_pane_card(id, focus_state, p, term_bg, pane_el)
+            let translucent = krill_app_core::settings::chrome_translucent(cx);
+            pane_frame::render_pane_card(
+                id,
+                focus_state,
+                is_split,
+                translucent,
+                p,
+                term_bg,
+                pane_el,
+            )
         } else {
             pane_el
         }
@@ -9920,12 +10065,19 @@ impl Render for Shell {
         let window_blur = krill_app_core::settings::window_blur(cx);
         let opacity_pct = krill_app_core::settings::effective_terminal_opacity_pct(cx);
         let translucent = window_blur || opacity_pct < 100;
+        let palette_for_stage = krill_app_core::ui::palette(cx);
+        let is_dark_stage = krill_app_core::ui::is_dark_palette(palette_for_stage);
         let (surface_bg, tree) = match (stage, root) {
             (pane_frame::WorkspaceStage::CardStage, Some(r)) => {
-                let stage_bg = krill_app_core::ui::workspace_surface_alpha(
-                    krill_app_core::ui::palette(cx),
-                    opacity_pct,
-                );
+                let stage_bg = if opacity_pct >= 84 {
+                    krill_app_core::ui::smoked_glass_chrome(
+                        palette_for_stage.sidebar,
+                        translucent,
+                        is_dark_stage,
+                    )
+                } else {
+                    krill_app_core::ui::workspace_surface_alpha(palette_for_stage, opacity_pct)
+                };
                 let rendered = self.render_tree(&r, &mut Vec::new(), window, cx);
                 (stage_bg, pane_frame::render_card_stage(rendered))
             }
@@ -9958,10 +10110,31 @@ impl Render for Shell {
         );
         // Orca's bot page: a chat in a bot's folder gets the bot's own right sidebar,
         // and a group chat page gets the merged BotGroupItemsPanel.
-        let is_bot_page = self.focused_bot_group().is_none() && self.focused_bot().is_some();
+        let is_bot_group_page = self.focused_bot_group().is_some();
+        let is_bot_page = !is_bot_group_page && self.focused_bot().is_some();
         self.sync_bot_files_chrome(is_bot_page, cx);
+        if let Some(view) = &self.bot_ui.panel.view {
+            let upcoming_visible = show_panel
+                && (is_bot_group_page
+                    || (is_bot_page && self.bot_ui.panel.tab == bot_panel::BotPanelTab::Home));
+            if !upcoming_visible && view.read(cx).has_upcoming_poll() {
+                view.update(cx, |v, _| v.pause_upcoming_poll());
+            } else if upcoming_visible && !view.read(cx).has_upcoming_poll() {
+                view.update(
+                    cx,
+                    krill_bots_ui::bots::View::resume_upcoming_poll_if_needed,
+                );
+            }
+        }
         let p = krill_app_core::ui::palette(cx);
+        let is_dark = krill_app_core::ui::is_dark_palette(p);
         let (sidebar_bg, bg, fg) = (p.sidebar, p.background, p.foreground);
+        let worktree_sidebar_bg =
+            krill_app_core::ui::smoked_glass_chrome(p.worktree_sidebar, translucent, is_dark);
+        let panel_column_bg =
+            krill_app_core::ui::smoked_glass_chrome(sidebar_bg, translucent, is_dark);
+        let show_sidebar_tools = self.sidebar_scope != SidebarScope::Projects;
+        let show_sidebar_projects = self.sidebar_scope != SidebarScope::Tools;
         let shell_bg = if translucent {
             krill_app_core::ui::transparent()
         } else {
@@ -10722,24 +10895,32 @@ impl Render for Shell {
                                 .w(px(sidebar_width))
                                 .h_full()
                                 .overflow_hidden()
-                                .bg(p.worktree_sidebar)
+                                .bg(worktree_sidebar_bg)
                                 .text_color(p.worktree_sidebar_foreground)
                                 .flex()
                                 .flex_col()
                                 .child(self.render_sidebar_header(window, cx))
-                                .child(self.render_agents(window, cx))
-                                .child(self.render_bots_section(cx))
-                                .child(self.bots_spinner_overlay())
-                                .child(
-                                    div().flex_1().min_h_0().child(
-                                        self.sidebar
-                                            .clone()
-                                            .cached(gpui::StyleRefinement::default().size_full()),
-                                    ),
-                                )
-                                // 사이드바 스피너는 여기(셸)서 돌려 틱마다 사이드바를 다시 렌더하지 않는다.
-                                .child(self.sidebar.read(cx).spinner_overlay())
-                                .child(self.detached.clone())
+                                .child(self.render_sidebar_scope_bar(cx))
+                                .when(show_sidebar_tools, |d| {
+                                    d.child(self.render_agents(window, cx))
+                                        .child(self.render_bots_section(cx))
+                                        .child(self.bots_spinner_overlay())
+                                })
+                                .when(show_sidebar_projects, |d| {
+                                    d.child(
+                                        div().flex_1().min_h_0().child(
+                                            self.sidebar.clone().cached(
+                                                gpui::StyleRefinement::default().size_full(),
+                                            ),
+                                        ),
+                                    )
+                                    // 사이드바 스피너는 여기(셸)서 돌려 틱마다 사이드바를 다시 렌더하지 않는다.
+                                    .child(self.sidebar.read(cx).spinner_overlay())
+                                    .child(self.detached.clone())
+                                })
+                                .when(!show_sidebar_projects && self.bot_ui.collapsed, |d| {
+                                    d.child(div().flex_1().min_h_0())
+                                })
                                 .child(Self::render_sidebar_footer(cx)),
                         )
                         .child(divider(
@@ -10796,7 +10977,7 @@ impl Render for Shell {
                                 .h_full()
                                 .flex()
                                 .flex_col()
-                                .bg(sidebar_bg)
+                                .bg(panel_column_bg)
                                 .child(
                                     div()
                                         .flex_1()
@@ -10889,13 +11070,17 @@ impl Render for Shell {
                                 .when(dialog_width.is_none(), |d| d.h(modal.height))
                                 .when(dialog_width.is_some(), |d| d.max_h(modal.height))
                                 .rounded(krill_app_core::ui::RADIUS_XL)
-                                .bg(p.background)
+                                .relative()
+                                .bg(krill_app_core::ui::smoked_glass_popover(p, translucent))
                                 .border_1()
                                 .border_color(p.border)
                                 .shadow_lg()
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
+                                .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(
+                                    krill_app_core::ui::smoked_glass_bevel(translucent, is_dark),
+                                ))
                                 .child(view),
                         ),
                 )

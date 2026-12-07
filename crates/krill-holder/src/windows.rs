@@ -299,10 +299,9 @@ impl Holder {
     }
     fn daemon_exited(&mut self, status: i32, uptime: Duration) -> bool {
         let idle = self.sessions.iter().all(|s| s.status.is_some());
-        if (status == i32::from(KRILLD_DUPLICATE)
-            && ((idle && self.listener.is_none()) || self.streak >= 5))
-            || (status == i32::from(KRILLD_FATAL_CONFIG) && idle)
-        {
+        let dup =
+            status == i32::from(KRILLD_DUPLICATE) && (self.listener.is_none() || self.streak >= 5);
+        if self.previous.is_none() && idle && (dup || status == i32::from(KRILLD_FATAL_CONFIG)) {
             (self.daemon, self.listener, self.parked) = (None, None, true);
             return self.idle();
         }
@@ -329,6 +328,7 @@ impl Holder {
             && let Some(path) = self.previous.take()
         {
             self.path = path;
+            self.streak = 0;
         }
         let wait = if self.streak <= 1 {
             0
@@ -489,13 +489,14 @@ impl Holder {
             }
             ToHolder::UpgradeKrilld { path, .. } => {
                 let path = text(path)?;
-                self.previous = Some(if path == self.path {
-                    // The updater moved the old image to <install>.prev; the
-                    // original path now names the new executable, not rollback.
+                // The updater moved the old image to <install>.prev; the original
+                // path now names the new executable. Keep the first rollback target.
+                let prev = if path == self.path {
                     backup_path(&self.path)
                 } else {
                     self.path.clone()
-                });
+                };
+                self.previous.get_or_insert(prev);
                 self.path = path;
                 self.streak = 0;
                 self.upgrading = true;
@@ -1079,6 +1080,22 @@ mod tests {
             "terminated daemon must be reaped for restart"
         );
         drop((h, peer));
+    }
+
+    #[test]
+    fn failed_rollback_resets_streak_for_fresh_budget() {
+        let mut h = holder();
+        h.path = OsString::from("new-krilld.exe");
+        h.previous = Some(OsString::from("old-krilld.exe"));
+        h.failed();
+        assert_eq!(h.streak, 1);
+        h.failed();
+        assert_eq!(h.streak, 2);
+        h.failed();
+        assert_eq!(h.path, OsString::from("old-krilld.exe"));
+        assert!(h.previous.is_none());
+        assert_eq!(h.streak, 0);
+        assert!(!h.parked);
     }
 
     #[test]

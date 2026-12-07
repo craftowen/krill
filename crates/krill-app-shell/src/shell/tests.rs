@@ -17118,3 +17118,35 @@ fn macos_titlebar_double_click_covers_empty_regions_and_ignores_interactive_cont
         "double-clicking in-app Settings modal header must not zoom the main window"
     );
 }
+
+#[gpui::test]
+fn sidebar_scope_switch_filters_projects_and_tools(cx: &mut TestAppContext) {
+    let (_view, cx) = open(cx, state_path("sidebar-scope-switch"));
+    assert!(cx.debug_bounds("sidebar-scope-switch").is_some());
+    assert!(cx.debug_bounds("nav-artifacts").is_some());
+    assert!(cx.debug_bounds("bots-section-header").is_some());
+    assert!(cx.debug_bounds("sidebar-header").is_some());
+
+    let click_scope = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    click_scope("sidebar-scope-projects", cx);
+    assert!(cx.debug_bounds("sidebar-header").is_some());
+    assert!(cx.debug_bounds("nav-artifacts").is_none());
+    assert!(cx.debug_bounds("bots-section-header").is_none());
+
+    click_scope("sidebar-scope-tools", cx);
+    assert!(cx.debug_bounds("nav-artifacts").is_some());
+    assert!(cx.debug_bounds("bots-section-header").is_some());
+    assert!(cx.debug_bounds("sidebar-header").is_none());
+
+    click_scope("sidebar-scope-all", cx);
+    assert!(cx.debug_bounds("nav-artifacts").is_some());
+    assert!(cx.debug_bounds("bots-section-header").is_some());
+    assert!(cx.debug_bounds("sidebar-header").is_some());
+}

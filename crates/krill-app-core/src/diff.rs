@@ -1517,6 +1517,13 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let p = crate::ui::palette(cx);
+        let translucent = crate::settings::chrome_translucent(cx);
+        let is_dark = crate::ui::is_dark_palette(p);
+        let top_bar_bg = if translucent {
+            crate::ui::transparent()
+        } else {
+            p.sidebar
+        };
         let file_count = self.changes.files.len();
         let show_badge = self.repo_error.is_none();
         let changes_active = self.tab == PanelTab::Changes;
@@ -1528,16 +1535,32 @@ impl Panel {
         let top_bar = div()
             .id("diff-panel-top-bar")
             .debug_selector(|| "diff-panel-top-bar".into())
+            .relative()
             .h(crate::ui::TAB_BAR_HEIGHT)
             .px_1p5()
             .flex_none()
             .flex()
             .items_center()
             .justify_between()
-            .bg(p.sidebar)
+            .bg(top_bar_bg)
             .border_b_1()
             .border_color(p.sidebar_border)
             .window_control_area(gpui::WindowControlArea::Drag)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(crate::ui::smoked_glass_header_sheen(translucent, is_dark)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(crate::ui::smoked_glass_bevel(translucent, is_dark)),
+            )
             .child(
                 div()
                     .flex()
@@ -2051,7 +2074,7 @@ impl Panel {
             .items_center()
             .justify_center()
             .gap_2()
-            .bg(p.sidebar)
+            .bg(crate::ui::transparent())
             .child(Icon::new(icon).size(px(22.)).text_color(p.muted_foreground))
             .child(
                 div()
@@ -2396,6 +2419,13 @@ impl Render for Panel {
             window.focus(&focus, cx);
         }
         let p = crate::ui::palette(cx);
+        let translucent = crate::settings::chrome_translucent(cx);
+        let is_dark = crate::ui::is_dark_palette(p);
+        let panel_bg = if translucent {
+            crate::ui::transparent()
+        } else {
+            p.sidebar
+        };
         let top_bar = self.render_top_bar(window, cx);
 
         if self.tab == PanelTab::Files && self.embedded {
@@ -2407,7 +2437,7 @@ impl Render for Panel {
                 .min_h_0()
                 .font_family(crate::ui::FONT_UI)
                 .text_size(crate::ui::TEXT_SM)
-                .bg(p.sidebar)
+                .bg(panel_bg)
                 .text_color(p.sidebar_foreground)
                 .child(self.render_explorer_pane(window, cx));
         }
@@ -2419,7 +2449,7 @@ impl Render for Panel {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .bg(p.sidebar)
+                .bg(panel_bg)
                 .font_family(crate::ui::FONT_UI)
                 .text_size(crate::ui::TEXT_SM)
                 .text_color(p.sidebar_foreground)
@@ -2437,7 +2467,7 @@ impl Render for Panel {
                 .min_h_0()
                 .font_family(crate::ui::FONT_UI)
                 .text_size(crate::ui::TEXT_SM)
-                .bg(p.sidebar)
+                .bg(panel_bg)
                 .text_color(p.sidebar_foreground)
                 .child(top_bar)
                 .child(explorer_pane);
@@ -2453,7 +2483,7 @@ impl Render for Panel {
                 .min_h_0()
                 .font_family(crate::ui::FONT_UI)
                 .text_size(crate::ui::TEXT_SM)
-                .bg(p.sidebar)
+                .bg(panel_bg)
                 .text_color(p.sidebar_foreground)
                 .child(top_bar)
                 .child(search_pane);
@@ -2468,7 +2498,7 @@ impl Render for Panel {
                 .min_h_0()
                 .font_family(crate::ui::FONT_UI)
                 .text_size(crate::ui::TEXT_SM)
-                .bg(p.sidebar)
+                .bg(panel_bg)
                 .text_color(p.sidebar_foreground)
                 .child(top_bar)
                 .child(self.render_checks_tab(window, cx))
@@ -2500,7 +2530,7 @@ impl Render for Panel {
                 .min_h_0()
                 .font_family(crate::ui::FONT_UI)
                 .text_size(crate::ui::TEXT_SM)
-                .bg(p.sidebar)
+                .bg(panel_bg)
                 .text_color(p.sidebar_foreground)
                 .child(top_bar)
                 .child(body)
@@ -2527,7 +2557,7 @@ impl Render for Panel {
                 .min_h_0()
                 .font_family(crate::ui::FONT_UI)
                 .text_size(crate::ui::TEXT_SM)
-                .bg(p.sidebar)
+                .bg(panel_bg)
                 .text_color(p.sidebar_foreground)
                 .child(top_bar)
                 .child(comparison_bar)
@@ -2566,14 +2596,8 @@ impl Render for Panel {
         )
         .track_scroll(&self.scroll)
         .py_1()
-        .map(|l| {
-            // 가운데 diff 모드면 본문이 패널에 없으므로 파일 목록이 남는 높이를 채운다.
-            if self.split_center {
-                l.flex_1().min_h_0()
-            } else {
-                l.h(px(176.)).max_h(gpui::relative(0.35)).flex_shrink_0()
-            }
-        });
+        .flex_1()
+        .min_h_0();
 
         let bottom = if self.split_center {
             (!has_visible_files).then(|| {
@@ -2600,6 +2624,7 @@ impl Render for Panel {
             })
         };
 
+        let changes_card_bg = crate::ui::smoked_glass_card(p, translucent);
         div()
             .size_full()
             .flex()
@@ -2608,11 +2633,41 @@ impl Render for Panel {
             .min_h_0()
             .font_family(crate::ui::FONT_UI)
             .text_size(crate::ui::TEXT_SM)
-            .bg(p.sidebar)
+            .bg(panel_bg)
             .text_color(p.sidebar_foreground)
             .child(top_bar)
             .child(comparison_bar)
-            .when(has_visible_files, |d| d.child(list))
+            .when(has_visible_files, |d| {
+                d.child(
+                    div()
+                        .id("diff-changes-glass-card")
+                        .debug_selector(|| "diff-changes-glass-card".into())
+                        .relative()
+                        .when(self.split_center, |c| c.flex_1().min_h_0())
+                        .when(!self.split_center, |c| {
+                            c.h(px(176.)).max_h(gpui::relative(0.35)).flex_shrink_0()
+                        })
+                        .mx_1p5()
+                        .my_1()
+                        .rounded(crate::ui::RADIUS_MD)
+                        .border_1()
+                        .border_color(p.sidebar_border)
+                        .bg(changes_card_bg)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(1.))
+                                .bg(crate::ui::smoked_glass_bevel(translucent, is_dark)),
+                        )
+                        .child(list),
+                )
+            })
             .child(editor)
             .when(self.changes.limited, |d| {
                 d.child(

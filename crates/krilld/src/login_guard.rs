@@ -32,22 +32,27 @@ pub fn start(registry: &Arc<Registry>) {
         .spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(10));
-                let holder_alive = || {
-                    registry.upgrade().is_some_and(|reg| {
-                        reg.holder()
-                            .is_some_and(crate::holder::Holder::is_connected)
-                    }) && crate::rejoin::holder_pid() == Some(holder)
-                };
-                if replace_stale_holder_with(
-                    &dir,
-                    holder,
-                    unix_seconds(),
-                    Duration::from_secs(2),
-                    holder_alive,
-                    krill_proto::os::bootstrap_dead,
-                    kill,
-                ) {
-                    return;
+                let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let holder_alive = || {
+                        registry.upgrade().is_some_and(|reg| {
+                            reg.holder()
+                                .is_some_and(crate::holder::Holder::is_connected)
+                        }) && crate::rejoin::holder_pid() == Some(holder)
+                    };
+                    replace_stale_holder_with(
+                        &dir,
+                        holder,
+                        unix_seconds(),
+                        Duration::from_secs(2),
+                        holder_alive,
+                        krill_proto::os::bootstrap_dead,
+                        kill,
+                    )
+                }));
+                match step {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(_) => tracing::warn!("login guard panicked; continuing"),
                 }
                 std::thread::sleep(Duration::from_secs(50));
             }

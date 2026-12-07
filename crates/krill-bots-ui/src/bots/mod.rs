@@ -633,8 +633,24 @@ impl View {
         self.pending_switch_bot = None;
         self.panel_switch_dismissed_for = None;
         self.oauth_poll_tasks.clear();
+        self.items.upcoming_poll = None;
         self.import_dialog.picture.cancel_running_generation();
         cx.notify();
+    }
+
+    #[must_use]
+    pub fn has_upcoming_poll(&self) -> bool {
+        self.items.upcoming_poll.is_some()
+    }
+
+    pub fn pause_upcoming_poll(&mut self) {
+        self.items.upcoming_poll = None;
+    }
+
+    pub fn resume_upcoming_poll_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.group_panel.active || self.detail_tab == DetailTab::Items {
+            self.ensure_upcoming_poll(cx);
+        }
     }
 
     pub fn reopen(&mut self, cx: &mut Context<Self>) {
