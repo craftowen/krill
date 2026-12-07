@@ -6870,11 +6870,12 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(otherBtn.hidden, true, "R2M-13: guard entry.composerStatus.agent === chatAgent() hides write-in on mismatch");
       fQ.dispose();
 
-      // R2M-24: Forced refreshStatus(true) triggered by incoming question/permission in applyPollPayload catches rejections.
+      // R2M-24: Forced refreshStatus(true) and coalesced refreshStatus(false) catch rejections cleanly.
       let unhandled = 0;
       const onUnhandled = () => { unhandled++; };
       process.on("unhandledRejection", onUnhandled);
       try {
+        let rejectComposer;
         const fErr = fixture({
           capabilities: { chat_composer: true },
           handler: (req) => {
@@ -6888,14 +6889,20 @@ async function unboundEmptyAndVisibilityTransitions() {
               });
             }
             if (req.action === "chat_composer") {
-              return Promise.reject(Error("composer boom"));
+              return new Promise((_, reject) => {
+                rejectComposer = () => reject(Error("composer boom"));
+              });
             }
             return Promise.resolve({});
           },
         });
         await flush();
+        fErr.update();
+        await flush();
+        rejectComposer?.();
+        await flush();
         await new Promise((r) => setTimeout(r, 20));
-        assert.equal(unhandled, 0, "R2M-24: failing forced refreshStatus in applyPollPayload must not trigger unhandledRejection");
+        assert.equal(unhandled, 0, "R2M-24: failing forced and coalesced refreshStatus must not trigger unhandledRejection");
         fErr.dispose();
       } finally {
         process.off("unhandledRejection", onUnhandled);
