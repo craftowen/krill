@@ -3,7 +3,7 @@
 
 import argparse
 import contextlib
-from ci_evidence import CANDIDATE_BRANCH, Evidence, FailedRun, Pending
+from ci_evidence import CANDIDATE_BRANCH, Evidence, FailedRun, Pending, gh_json
 from macos.identity_paths import keychain_path
 from datetime import datetime, timedelta
 import fcntl
@@ -301,6 +301,24 @@ class Release:
         self.update(ci_reruns=sorted(self.reruns))
         notify(f"Krill 릴리스 CI 실패, 한 번 다시 실행합니다: {run.get('html_url') or run_id}")
 
+    def settle_checks(self, sha):
+        """게시 가드는 이 SHA의 모든 check-run이 성공이어야 통과한다. 진행 중인 workflow 실행은 끝날 때까지 기다리고,
+        실패·취소된 실행은 한 번 다시 돌린다(예: 게시 실패 뒤 재개할 때 이미 dev로 올라간 출고 커밋의 dev push CI)."""
+        deadline = time.monotonic() + 3600
+        endpoint = f"repos/{self.config['repo']}/actions/runs?head_sha={sha}&per_page=100"
+        while time.monotonic() < deadline:
+            runs = [run for page in gh_json(endpoint, paginate=True) for run in page["workflow_runs"]]
+            waiting = [run for run in runs if run["status"] != "completed"]
+            for run in runs:
+                if run["status"] == "completed" and run["conclusion"] not in ("success", "skipped"):
+                    self.rerun_once(run)
+                    waiting.append(run)
+            if not waiting:
+                return
+            print(f"waiting for {len(waiting)} workflow run(s) on {sha[:12]} before publishing", flush=True)
+            time.sleep(30)
+        raise NightlyError(f"workflow runs on {sha} did not finish before publishing")
+
     def write_korean_notes(self, version, published):
         """Release 커밋에 이 버전의 한국어 변경 사항을 넣는다. 번역 실패는 게시를 막지 않는다(앱은 영어로 대신한다)."""
         path = self.work / KOREAN_NOTES
@@ -386,7 +404,8 @@ class Release:
             skip_unchanged()
             return None
         # 출고 재료는 dev 하나다. main은 출고된 커밋만 fast-forward로 따라가므로 dev에 없는 main 커밋은 없어야 한다.
-        if not self.ancestor(main, remote):
+        # main까지 올렸지만 게시·dev 반영 전에 멈춘 후보는 아래에서 이어서 끝낸다.
+        if not self.ancestor(main, remote) and main != pending.get("candidate_head"):
             raise NightlyError(f"origin/main has commits missing from origin/{self.config['branch']}; "
                                "merge main into it first (releases are cut from that branch only)")
         branch = CANDIDATE_BRANCH
@@ -540,21 +559,27 @@ class Release:
             raise NightlyError("candidate changed after validation")
         if current_main != sha:
             self.git("push", "origin", "HEAD:refs/heads/main")
-        self.sync_dev(sha)
-        self.wait_ci(sha, "main", {"ci.yml", "ci-macos.yml", "ci-windows.yml"})
-        self.update(step="publish")
-        self.env["KRILL_RELEASE_ASSET_DIR"] = str(verified)
-        self.env["KRILL_PUBLICATION_AUDIT_DIR"] = str(self.root / "publications" / sha)
-        self.env["KRILL_PUBLISH_LOCKED"] = "1"
-        self.run("/bin/bash", "packaging/publish-github.sh", "--repo", self.config["repo"],
-                 "--verified-release", receipt, timeout=7200)
-        verification = json.loads((self.root / "publications" / sha / "public-verification.json").read_text())
-        if verification.get("head") != sha or verification.get("tag") != f"v{version}" or len(verification.get("verified_assets", [])) != 11:
-            raise NightlyError("publication readback is missing or does not match the complete candidate")
-        self.update(publication=verification)
-        (self.state_dir / "pending.json").unlink(missing_ok=True)
-        self.update(status="published", step="done", tag=f"v{version}",
-                    finished_at=datetime.now().astimezone().isoformat())
+        # dev 반영은 게시 뒤에 한다. 먼저 dev로 옮기면 같은 SHA에 dev push CI(Windows 전체 약 20분)가 새로 돌아
+        # 게시 가드가 "check-runs not all green"으로 막혔다(v0.4.21, v0.4.24). 게시가 실패해도 main에 올라간
+        # 출고 커밋은 dev에 넣어 다음 후보가 dev에서 바로 나오게 한다.
+        try:
+            self.wait_ci(sha, "main", {"ci.yml", "ci-macos.yml", "ci-windows.yml"})
+            self.settle_checks(sha)
+            self.update(step="publish")
+            self.env["KRILL_RELEASE_ASSET_DIR"] = str(verified)
+            self.env["KRILL_PUBLICATION_AUDIT_DIR"] = str(self.root / "publications" / sha)
+            self.env["KRILL_PUBLISH_LOCKED"] = "1"
+            self.run("/bin/bash", "packaging/publish-github.sh", "--repo", self.config["repo"],
+                     "--verified-release", receipt, timeout=7200)
+            verification = json.loads((self.root / "publications" / sha / "public-verification.json").read_text())
+            if verification.get("head") != sha or verification.get("tag") != f"v{version}" or len(verification.get("verified_assets", [])) != 11:
+                raise NightlyError("publication readback is missing or does not match the complete candidate")
+            self.update(publication=verification)
+            (self.state_dir / "pending.json").unlink(missing_ok=True)
+            self.update(status="published", step="done", tag=f"v{version}",
+                        finished_at=datetime.now().astimezone().isoformat())
+        finally:
+            self.sync_dev(sha)
 
 
 def notify(text):

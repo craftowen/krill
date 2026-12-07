@@ -249,6 +249,7 @@ class PublicationTests(unittest.TestCase):
         self.release.prepare = lambda: (SHA, "release/nightly-test", "0.1.2", BASE)
         self.release.run = self.fake_run
         self.release.wait_ci = self.fake_ci
+        self.release.settle_checks = lambda sha: self.calls.append(("settle", sha))
         preflight = patch.object(nightly, "preflight", return_value=PUB)
         preflight.start()
         self.addCleanup(preflight.stop)
@@ -309,12 +310,47 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.downloader.call_count, 1)
         self.assertTrue(all(call.args[3].endswith("-attempt-2") for call in self.downloader.call_args_list))
 
-    def test_promotion_fast_forwards_dev_to_the_release_commit(self):
+    def test_promotion_fast_forwards_dev_to_the_release_commit_after_publication(self):
         self.release.publish()
-        self.assertIn(("git", "push", "origin", f"{SHA}:refs/heads/dev"), self.calls)
-        self.assertLess(self.calls.index(("git", "push", "origin", f"{SHA}:refs/heads/dev")),
-                        self.calls.index(("wait-ci", "main")))
+        dev = self.calls.index(("git", "push", "origin", f"{SHA}:refs/heads/dev"))
+        publish = next(i for i, call in enumerate(self.calls) if "packaging/publish-github.sh" in call)
+        # dev push CI가 같은 SHA에 돌기 전에 게시해야 게시 가드가 진행 중인 check-run에 막히지 않는다.
+        self.assertLess(self.calls.index(("settle", SHA)), publish)
+        self.assertLess(publish, dev)
         self.assertEqual(self.release.state["dev_sync"], "fast-forwarded")
+
+    def test_failed_publication_after_promotion_still_puts_the_release_commit_on_dev(self):
+        self.failure = "packaging/publish-github.sh"
+        with self.assertRaises(nightly.NightlyError):
+            self.release.publish()
+        self.assertTrue(self.promoted())
+        self.assertIn(("git", "push", "origin", f"{SHA}:refs/heads/dev"), self.calls)
+        self.assertNotEqual(self.release.state["status"], "published")
+
+    def settle_release(self, pages):
+        release = nightly.Release(self.config, self.release.state_dir)
+        release.run = self.fake_run
+        reads = patch.object(nightly, "gh_json", side_effect=pages)
+        reads.start()
+        self.addCleanup(reads.stop)
+        sleep = patch.object(nightly.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        return release
+
+    def test_publication_waits_for_every_run_on_the_sha_and_reruns_a_cancelled_one_once(self):
+        def page(*runs):
+            return [{"workflow_runs": [{"id": run_id, "status": status, "conclusion": conclusion, "run_attempt": attempt}
+                                       for run_id, status, conclusion, attempt in runs]}]
+        release = self.settle_release([
+            page((1, "completed", "success", 1), (2, "in_progress", None, 1)),
+            page((1, "completed", "success", 1), (2, "completed", "cancelled", 1)),
+            page((1, "completed", "success", 1), (2, "queued", None, 2)),
+            page((1, "completed", "success", 1), (2, "completed", "success", 2)),
+        ])
+        release.settle_checks(SHA)
+        self.assertEqual([call for call in self.calls if call[:3] == ("gh", "run", "rerun")],
+                         [("gh", "run", "rerun", "2", "--repo", "o/r")])
 
     def test_moved_dev_gets_a_merge_and_a_failed_sync_does_not_block_publication(self):
         self.dev = "d" * 40
@@ -601,6 +637,11 @@ class SnapshotTests(unittest.TestCase):
             with patch.object(nightly, "command", side_effect=local_command):
                 release, (sha, _branch, version, base) = prepare()
                 self.assertEqual(version, "0.1.2")
+                # 게시와 dev 반영 전에 멈춤: 후보가 main에만 올라갔다. dev에 main이 없어도 멈추지 않고 이어 간다.
+                git(release.work, "push", "origin", f"{sha}:refs/heads/main")
+                release, again = prepare()
+                self.assertEqual(again, (sha, nightly.CANDIDATE_BRANCH, "0.1.2", base))
+                self.assertTrue(release.state["resumed"])
                 # 게시 전 멈춤: 후보가 main과 dev에 이미 올라갔다.
                 git(release.work, "push", "origin", f"{sha}:refs/heads/main", f"{sha}:refs/heads/dev")
                 release, again = prepare()
