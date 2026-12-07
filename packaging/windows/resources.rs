@@ -33,6 +33,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     if name == "krill-app" {
         macros.push("KRILL_APP".into());
+        // Windows gives the main thread 1 MiB; GPUI layout/paint recurses per split level, so match
+        // macOS's 8 MiB main-thread stack (40 split levels overflowed a 2 MiB thread).
+        let arg = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+            "-Wl,--stack,8388608"
+        } else {
+            "/STACK:8388608"
+        };
+        println!("cargo:rustc-link-arg-bin=krill-app={arg}");
     }
     let mut header = String::new();
     for definition in macros {

@@ -330,7 +330,7 @@ fn native(output: PathBuf) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(true));
     let status = failed.clone();
     let inject_mismatch = std::env::var_os("KRILL_TERMINAL_VERIFY_INJECT_MISMATCH").is_some();
-    gpui_platform::application().run(move |cx| {
+    gpui_platform::application().with_assets(krill_app::ui::icons::AppAssets).run(move |cx| {
         gpui_component::init(cx);
         let opened = cx.open_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(16.), px(40.)), size(px(1200.), px(760.))))),

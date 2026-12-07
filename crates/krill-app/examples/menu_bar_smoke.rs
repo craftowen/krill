@@ -42,7 +42,7 @@ impl Source for Memory {
 fn main() -> ExitCode {
     let passed = Arc::new(AtomicBool::new(false));
     let result = passed.clone();
-    gpui_platform::application().with_assets(gpui_kit_assets::Assets).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(krill_app::ui::icons::AppAssets).run(move |cx: &mut App| {
         gpui_component::init(cx);
         krill_app::settings::init_at(None, cx);
         cx.set_quit_mode(QuitMode::Explicit);

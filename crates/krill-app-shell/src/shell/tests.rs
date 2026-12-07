@@ -17080,3 +17080,255 @@ fn sidebar_scope_switch_filters_projects_and_tools(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("bots-section-header").is_some());
     assert!(cx.debug_bounds("sidebar-header").is_some());
 }
+
+#[gpui::test]
+fn dashboard_blocks_background_tab_workspace_and_pane_shortcuts(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("modal-shortcut-isolation"));
+    let (tab0, tab1, pane_before) = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let tab0 = s.layout.active();
+            s.change(true, cx, |l| {
+                l.new_tab_after(0);
+                l.split(Axis::Horizontal);
+            });
+            let tab1 = s.layout.active();
+            let pane = s.layout.focused();
+            (tab0, tab1, pane)
+        })
+    });
+    assert_ne!(tab0, tab1);
+    cx.run_until_parked();
+
+    // Open Settings modal: background tab/workspace/pane shortcuts must not mutate Shell state.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.open_settings(krill_app_core::settings::AdminTab::Appearance, None, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("admin-center").is_some());
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(window.focused(cx).is_some());
+        assert_ne!(
+            window.focused(cx),
+            Some(view.read(cx).focus.clone()),
+            "Tab inside admin-center must stay inside modal focus scope"
+        );
+    });
+    // ⌘1~9 in Settings closes Settings and switches tabs (OWE-860); pane focus moves stay blocked.
+    cx.dispatch_action(FocusPaneLeft);
+    cx.run_until_parked();
+    let after_modal = layout_of(&view, cx);
+    assert_eq!(after_modal.active(), tab1);
+    assert_eq!(after_modal.focused(), pane_before);
+
+    // Close Settings and open Dashboard: shortcuts stay blocked behind Dashboard too.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.close_settings(None, cx);
+            s.dashboard(cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(ActivateTab1);
+    cx.dispatch_action(FocusPaneLeft);
+    cx.run_until_parked();
+    let after_dashboard = layout_of(&view, cx);
+    assert_eq!(after_dashboard.active(), tab1);
+    assert_eq!(after_dashboard.focused(), pane_before);
+
+    // Closing Dashboard restores normal ActivateTab1 behavior.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| s.close_dashboard(None, cx));
+    });
+    cx.dispatch_action(ActivateTab1);
+    cx.run_until_parked();
+    assert_eq!(layout_of(&view, cx).active(), tab0);
+}
+
+#[gpui::test]
+fn voice_shortcut_sync_retries_after_error_and_insert_does_not_steal_modal_focus(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (view, cx) = open(cx, state_path("voice-retry-focus"));
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let fail_flag = Arc::clone(&should_fail);
+    let voice_call: krill_app_core::voice::VoiceCall = Arc::new(move |req| match req {
+        krill_proto::voice::VoiceRequest::ConfigGet => {
+            if fail_flag.load(Ordering::SeqCst) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "offline",
+                ))
+            } else {
+                Ok(krill_proto::voice::VoiceReply::Config(
+                    krill_proto::voice::VoiceConfig {
+                        refine_enabled: true,
+                        desktop_shortcut: "Ctrl+Shift+V".into(),
+                        pinned_vocab: Vec::new(),
+                        ignored_vocab: Vec::new(),
+                        auto_vocab: Vec::new(),
+                    },
+                ))
+            }
+        }
+        _ => Err(std::io::Error::other("unused")),
+    });
+
+    let pane = layout_of(&view, cx).active_tab().focused;
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.voice.call = Some(voice_call);
+            s.attach_test(pane, SessionId(91), ours, cx);
+            s.layout.set_session(pane, SessionId(91));
+            s.layout.set_chat_view(pane, true);
+            s.ensure_voice_shortcut_synced(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(
+            !s.voice.shortcut_loaded && !s.voice.shortcut_loading,
+            "failed ConfigGet must not latch shortcut_loaded"
+        );
+        assert_eq!(
+            s.voice.shortcut,
+            krill_proto::voice::DEFAULT_DESKTOP_SHORTCUT
+        );
+    });
+
+    should_fail.store(false, Ordering::SeqCst);
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.ensure_voice_shortcut_synced(cx);
+            s.open_settings(krill_app_core::settings::AdminTab::Appearance, None, cx);
+            let _ = window;
+        });
+    });
+    cx.run_until_parked();
+
+    let key = chat::local_key(SessionId(91));
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            assert!(s.voice.shortcut_loaded);
+            assert_eq!(s.voice.shortcut, "Ctrl+Shift+V");
+            s.insert_voice_text(
+                &voice::VoiceComposerTarget::Chat(key.clone()),
+                "dictated phrase",
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        let s = view.read(cx);
+        let input = &s.chat.inputs[&key].0;
+        assert_eq!(input.read(cx).value().as_str(), "dictated phrase");
+        assert!(
+            !input.read(cx).focus_handle(cx).is_focused(window),
+            "voice insertion must not steal focus away from an open blocking modal"
+        );
+    });
+}
+
+#[gpui::test]
+fn new_group_thread_deduplicates_in_flight_and_fences_tab_switch_on_navigation(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (view, cx) = open(cx, state_path("group-thread-fence"));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = std::sync::Mutex::new(Some((entered_tx, release_rx, cx.executor())));
+    let rpc_calls = Arc::clone(&calls);
+
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
+        krill_proto::bots::BotRpcRequest::NewGroupThread { group_id, .. } => {
+            rpc_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((entered, release, executor)) = gate.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                let wait = async {
+                    release.await.unwrap();
+                };
+                let mut wait = std::pin::pin!(wait);
+                executor
+                    .scheduler_executor()
+                    .scheduler()
+                    .block(None, wait.as_mut(), None);
+            }
+            Ok(krill_proto::bots::BotRpcResponse::GroupView(
+                krill_proto::bots::BotGroupView {
+                    group: krill_proto::bots::BotGroupChat {
+                        id: group_id.clone(),
+                        name: "Group".into(),
+                        bot_ids: Vec::new(),
+                        description: String::new(),
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    },
+                    threads: vec![krill_proto::bots::BotGroupThread {
+                        thread_id: "thr-new".into(),
+                        group_id: group_id.clone(),
+                        title: String::new(),
+                        created_at_ms: 2,
+                        updated_at_ms: 2,
+                    }],
+                    messages: Vec::new(),
+                    active_run: false,
+                },
+            ))
+        }
+        _ => Ok(krill_proto::bots::BotRpcResponse::Ok),
+    });
+
+    let initial_tab = layout_of(&view, cx).active();
+    let mut nav_cx = cx.clone();
+    let nav_view = view.clone();
+    let nav_task = cx.spawn(async move |_| {
+        entered_rx.await.unwrap();
+        nav_cx.update(|_, cx| {
+            nav_view.update(cx, |s, cx| {
+                s.change(true, cx, |l| l.new_tab_after(0));
+            });
+        });
+        release_tx.send(()).unwrap();
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            s.create_and_open_group_thread_on(
+                &krill_app_core::hosts::HostId::Local,
+                "grp-1".into(),
+                window,
+                cx,
+            );
+            s.create_and_open_group_thread_on(
+                &krill_app_core::hosts::HostId::Local,
+                "grp-1".into(),
+                window,
+                cx,
+            );
+            assert!(s.bot_ui.group_chat.create_thread_task.is_some());
+        });
+    });
+    cx.run_until_parked();
+    drop(nav_task);
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let after = layout_of(&view, cx);
+    assert_ne!(after.active(), initial_tab);
+    assert!(
+        after.focused().and_then(|p| after.group_pane(p)).is_none(),
+        "stale NewGroupThread completion must not hijack tab after user navigated away"
+    );
+}

@@ -5710,3 +5710,86 @@ fn bui_14_multi_question_attachment_preserves_newlines(cx: &mut TestAppContext) 
         answers[0]
     );
 }
+
+#[gpui::test]
+fn reload_and_tab_switch_preserve_unsaved_bot_settings_and_ime_preedit(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::EntityInputHandler as _;
+    let mut cfg = BotConfig::new(
+        BotId::new("bot-dirty").unwrap(),
+        "Original Name",
+        "claude",
+        1_700_000_000_000,
+    )
+    .unwrap();
+    cfg.description = "Initial desc".to_owned();
+    let shared_bot = Arc::new(std::sync::Mutex::new(cfg));
+    let rpc_bot = Arc::clone(&shared_bot);
+    let rpc: super::BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![rpc_bot.lock().unwrap().clone()])),
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let (view, vcx) = cx.add_window_view(|_, cx| {
+        let mut v = View::with_rpc(rpc, None, cx);
+        v.reopen(cx);
+        v
+    });
+    vcx.run_until_parked();
+
+    let bot_id = BotId::new("bot-dirty").unwrap();
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.select_bot(bot_id.clone(), cx);
+            v.set_detail_tab(DetailTab::Settings, cx);
+            let snapshot = shared_bot.lock().unwrap().clone();
+            v.ensure_settings_inputs(&snapshot, window, cx);
+            if let Some(name) = v.settings.name_input.clone() {
+                name.update(cx, |s, cx| {
+                    s.set_value("Edited Name".to_owned(), window, cx);
+                });
+            }
+            if let Some(desc) = v.settings.desc_input.clone() {
+                desc.update(cx, |s, cx| {
+                    s.focus(window, cx);
+                    s.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+                });
+            }
+        });
+    });
+
+    // Trigger background reload & tab switch away/back while dirty + IME composing.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.reload(cx);
+            v.set_detail_tab(DetailTab::Items, cx);
+            v.set_detail_tab(DetailTab::Settings, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        let v = view.read(cx);
+        let name = v
+            .settings
+            .name_input
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(name, "Edited Name");
+        let desc = v.settings.desc_input.as_ref().unwrap().clone();
+        let has_preedit = desc.update(cx, |s, cx| s.marked_text_range(window, cx).is_some())
+            || desc.read(cx).value().as_str().contains('ㅎ');
+        assert!(
+            has_preedit,
+            "active IME preedit must survive reload and tab switch"
+        );
+    });
+}

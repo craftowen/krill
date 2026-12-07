@@ -971,6 +971,212 @@ mod tests {
         assert!(SPLIT_HORIZONTAL_SVG.starts_with(b"<svg"));
         assert!(SPLIT_VERTICAL_SVG.starts_with(b"<svg"));
         assert_ne!(SPLIT_HORIZONTAL_SVG, SPLIT_VERTICAL_SVG);
+
+        let all_variants: std::collections::HashMap<String, gpui::SharedString> = IconName::ALL
+            .iter()
+            .map(|icon| (format!("{icon:?}"), icon.path()))
+            .collect();
+        let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates directory");
+        let mut checked_variants = 0usize;
+        let mut checked_paths = 0usize;
+        let mut missing = Vec::new();
+        for crate_name in [
+            "krill-ui",
+            "krill-app-core",
+            "krill-bots-ui",
+            "krill-app-shell",
+            "krill-app",
+        ] {
+            let mut files = Vec::new();
+            collect_rs_files_under(&crates_dir.join(crate_name).join("src"), &mut files);
+            if crate_name == "krill-app" {
+                collect_rs_files_under(&crates_dir.join(crate_name).join("examples"), &mut files);
+            }
+            files.sort();
+            for file in files {
+                let Ok(content) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                if file
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("examples")
+                    && content.contains("gpui_platform::application()")
+                {
+                    assert!(
+                        content.contains(".with_assets(") && content.contains("AppAssets"),
+                        "{}: gpui example must register AppAssets via .with_assets(...)",
+                        file.display()
+                    );
+                }
+                let (variants, paths) = collect_icon_refs_in_source(&content);
+                for variant in variants {
+                    if let Some(path) = all_variants.get(&variant) {
+                        checked_variants += 1;
+                        if !is_bundled_icon_path(path.as_ref())
+                            || !matches!(AppAssets.load(path.as_ref()), Ok(Some(_)))
+                        {
+                            missing
+                                .push(format!("{}: unbundled {variant} ({path})", file.display()));
+                        }
+                    }
+                }
+                for path in paths {
+                    checked_paths += 1;
+                    if !is_bundled_icon_path(&path) || !matches!(AppAssets.load(&path), Ok(Some(_)))
+                    {
+                        missing.push(format!("{}: missing icon asset {path}", file.display()));
+                    }
+                }
+            }
+        }
+        assert!(checked_variants > 0 && checked_paths > 0);
+        assert!(
+            missing.is_empty(),
+            "Missing icon assets:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    fn default_bundled_icon_paths() -> std::collections::HashSet<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/gpui-kit-assets/default-icons.txt");
+        std::fs::read_to_string(path)
+            .expect("vendor/gpui-kit-assets/default-icons.txt")
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn is_bundled_icon_path(path: &str) -> bool {
+        use gpui::AssetSource as _;
+        matches!(AppIcons.load(path), Ok(Some(_))) || default_bundled_icon_paths().contains(path)
+    }
+
+    #[test]
+    fn icon_scanner_catches_unbundled_variant_and_missing_svg_path() {
+        use gpui::AssetSource as _;
+        let unbundled = gpui_kit_assets::IconName::ALL
+            .iter()
+            .find(|icon| !is_bundled_icon_path(icon.path().as_ref()))
+            .expect("at least one gpui_kit_assets icon is outside AppIcons + default-icons");
+        let fake_path = ["icons/", "missing-icon.svg"].concat();
+        let snippet =
+            format!("let _ = Icon::new(KitIconName::{unbundled:?}); let _ = \"{fake_path}\";");
+        let (variants, paths) = collect_icon_refs_in_source(&snippet);
+        assert!(variants.iter().any(|v| v == &format!("{unbundled:?}")));
+        assert!(paths.iter().any(|p| p == &fake_path));
+        assert!(!is_bundled_icon_path(unbundled.path().as_ref()));
+        assert!(!is_bundled_icon_path(&fake_path));
+        assert!(AppAssets.load(&fake_path).is_err());
+    }
+
+    fn collect_rs_files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files_under(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn collect_icon_refs_in_source(src: &str) -> (Vec<String>, Vec<String>) {
+        let bytes = src.as_bytes();
+        let mut variants = Vec::new();
+        let mut paths = Vec::new();
+        let mut code = String::with_capacity(src.len());
+        let mut i = 0;
+        let mut block_depth = 0usize;
+        while i < bytes.len() {
+            if block_depth > 0 {
+                if bytes.get(i..i + 2) == Some(b"/*") {
+                    block_depth += 1;
+                    i += 2;
+                } else if bytes.get(i..i + 2) == Some(b"*/") {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        code.push('\n');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes.get(i..i + 2) == Some(b"//") {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes.get(i..i + 2) == Some(b"/*") {
+                block_depth = 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                let lit_start = i;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if let Some(lit) = src.get(lit_start..i)
+                    && lit.starts_with("icons/")
+                    && std::path::Path::new(lit)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+                {
+                    paths.push(lit.to_owned());
+                }
+                code.push(' ');
+                i = (i + 1).min(bytes.len());
+                continue;
+            }
+            let ch = src.get(i..).and_then(|rest| rest.chars().next()).unwrap();
+            code.push(ch);
+            i += ch.len_utf8();
+        }
+        for prefix in ["KitIconName::", "IconName::", "I::"] {
+            let mut start = 0;
+            while let Some(pos) = code.get(start..).and_then(|rest| rest.find(prefix)) {
+                let idx = start + pos;
+                let prev_ok = idx
+                    .checked_sub(1)
+                    .and_then(|p| code.as_bytes().get(p))
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+                let after = idx + prefix.len();
+                start = after;
+                if !prev_ok {
+                    continue;
+                }
+                let variant: String = code
+                    .get(after..)
+                    .unwrap_or_default()
+                    .chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect();
+                if variant.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    variants.push(variant);
+                }
+            }
+        }
+        (variants, paths)
     }
 }
 
