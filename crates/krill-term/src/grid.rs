@@ -293,7 +293,10 @@ pub fn plan_row(row: &[Cell], theme: &Theme) -> RowPlan {
                 colors: Vec::new(),
             });
         }
-        for (offset, (column, cell)) in (cluster.start..).zip(row[begin..end].iter()).enumerate() {
+        for (offset, (column, cell)) in (cluster.start..cluster.end)
+            .zip(row[begin..end].iter())
+            .enumerate()
+        {
             if is_trailing(offset) {
                 continue;
             }

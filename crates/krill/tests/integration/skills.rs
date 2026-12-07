@@ -196,8 +196,50 @@ fn relative_manual_install_refuses_a_symlink_directory() {
         ])
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "runtime symlink rejection must exit 1 (not usage exit 2)"
+    );
     assert!(String::from_utf8_lossy(&output.stderr).contains("symlink"));
     assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn install_all_targets_skips_symlinked_cursor_root_and_installs_remaining_roots() {
+    use std::os::unix::fs::symlink;
+
+    let home = home("all-targets-symlink");
+    let shared_skills = home.join(".agents/skills");
+    let cursor_dir = home.join(".cursor");
+    fs::create_dir_all(&shared_skills).unwrap();
+    fs::create_dir_all(&cursor_dir).unwrap();
+    symlink(&shared_skills, cursor_dir.join("skills")).unwrap();
+
+    let output = command(&home)
+        .env("KRILL_STATE_DIR", home.join("state"))
+        .args(["skills", "install", "krill", "--target", "all", "--json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "install --target all should succeed across writable roots (stderr={stderr})"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let installed = parsed["installed"].as_array().unwrap();
+    assert!(
+        installed
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| s.contains(".claude/skills"))),
+        "expected writable roots installed: {installed:?}"
+    );
+    assert!(
+        stderr.contains(".cursor/skills"),
+        "expected skip notice: {stderr}"
+    );
     fs::remove_dir_all(home).unwrap();
 }

@@ -9,7 +9,8 @@ use std::process::ExitCode;
 use krill_proto::daemon;
 use krill_proto::orchestration::{
     PortEntry, WorktreeStore, builtin_skills, canonical_skill_name, ensure_agent_desktop_installed,
-    extract_local_urls, install_skill, skill_references,
+    extract_local_urls, install_skill, is_external_skill_conflict, is_unwritable_error,
+    skill_references,
 };
 
 pub fn run_skills(raw: &[OsString]) -> ExitCode {
@@ -73,7 +74,10 @@ fn run_inner(label: &str, raw: &[OsString], f: fn(&[String]) -> io::Result<()>) 
     }
     match f(&args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+        Err(e)
+            if e.get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<UsageError>) =>
+        {
             eprintln!("{label}: {e}");
             ExitCode::from(2)
         }
@@ -246,6 +250,7 @@ fn dispatch_skills(args: &[String]) -> io::Result<()> {
                     "--agent/--target must be claude|codex|opencode|cursor|agy|antigravity|pi|all",
                 ));
             }
+            let explicit_dir = custom_dir.is_some();
             let dirs = if let Some(dir) = custom_dir {
                 vec![dir]
             } else {
@@ -257,9 +262,25 @@ fn dispatch_skills(args: &[String]) -> io::Result<()> {
                 krill_proto::orchestration::skill_directories(&home, &target)
             };
             let mut installed = Vec::new();
+            let mut skipped = None;
             for d in dirs {
-                let path = install_skill(name, &d)?;
-                installed.push(path.to_string_lossy().into_owned());
+                match install_skill(name, &d) {
+                    Ok(path) => installed.push(path.to_string_lossy().into_owned()),
+                    // 여러 루트에 깔 때 남의 심볼릭 링크·쓸 수 없는 루트 하나가 나머지를 막지 않는다.
+                    Err(err)
+                        if !explicit_dir
+                            && (is_external_skill_conflict(&err) || is_unwritable_error(&err)) =>
+                    {
+                        eprintln!("skills: skipped {}: {err}", d.display());
+                        skipped = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if installed.is_empty()
+                && let Some(err) = skipped
+            {
+                return Err(err);
             }
             if json {
                 print_json(&serde_json::json!({
@@ -737,8 +758,20 @@ fn print_json<T: serde::Serialize>(val: &T) -> io::Result<()> {
     Ok(())
 }
 
+/// 사용법 오류(종료 2)를 실행 중 `InvalidInput`(심볼릭 링크 거부 등, 종료 1)과 구분한다.
+#[derive(Debug)]
+struct UsageError(String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
 fn bad_arg(msg: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg.to_string())
+    io::Error::new(io::ErrorKind::InvalidInput, UsageError(msg.to_string()))
 }
 
 #[cfg(test)]
