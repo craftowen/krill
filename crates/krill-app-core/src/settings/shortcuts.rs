@@ -124,7 +124,6 @@ pub(super) const ACTIONS: &[(&str, Message)] = &[
     ("shell::ToggleSidebar", text::SC_SIDEBAR),
     ("shell::FocusSidebar", text::SC_FOCUS_SIDEBAR),
     ("shell::TogglePanel", text::SC_PANEL),
-    ("shell::ToggleChanges", text::SC_CHANGES),
     ("shell::ToggleExplorer", text::SC_EXPLORER),
     ("shell::ToggleSearch", text::SC_WORKSPACE_SEARCH),
     ("shell::ToggleChatView", text::SC_TOGGLE_CHAT),
@@ -201,7 +200,6 @@ pub(super) fn action_category(action: &str) -> Category {
         "shell::ToggleSidebar"
         | "shell::FocusSidebar"
         | "shell::TogglePanel"
-        | "shell::ToggleChanges"
         | "shell::ToggleExplorer"
         | "shell::ToggleSearch"
         | "popout::DashboardPopout" => Category::Panels,

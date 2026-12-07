@@ -23,7 +23,6 @@ mod chat;
 mod chrome_views;
 mod close;
 mod commands;
-mod diff;
 mod external_switch;
 pub(crate) mod files;
 mod fit;
@@ -382,7 +381,6 @@ actions!(
         FocusSidebar,
         TogglePanel,
         ToggleChatView,
-        ToggleChanges,
         ToggleExplorer,
         ToggleSearch,
         Quit,
@@ -572,18 +570,12 @@ pub fn bind_keys(cx: &mut App) {
         krill_app_core::keys::bind("cmd-alt-b", TogglePanel, ctx),
         krill_app_core::keys::bind("cmd-l", TogglePanel, ctx),
         krill_app_core::keys::bind("cmd-shift-j", ToggleChatView, ctx),
-        krill_app_core::keys::bind("cmd-shift-g", ToggleChanges, ctx),
         krill_app_core::keys::bind("cmd-q", Quit, None),
         krill_app_core::keys::bind("cmd-j", Jump, ctx),
         krill_app_core::keys::bind("cmd-shift-p", CommandPalette, ctx),
         krill_app_core::keys::bind("cmd-f", Find, ctx),
         krill_app_core::keys::bind("cmd-g", FindNext, ctx),
-        // OWE-868: ⇧⌘G는 검색 바가 열려 있을 때만 이전 찾기다. 바깥에서는 기존 TogglePanel(우측 패널)을 유지한다.
-        krill_app_core::keys::bind(
-            "cmd-shift-g",
-            FindPrev,
-            Some(krill_app_core::search::CONTEXT),
-        ),
+        krill_app_core::keys::bind("cmd-shift-g", FindPrev, ctx),
         krill_app_core::keys::bind("cmd-c", Copy, ctx),
         krill_app_core::keys::bind("cmd-shift-c", CopyClean, ctx),
         krill_app_core::keys::bind("cmd-alt-l", QuoteChat, ctx),
@@ -833,7 +825,6 @@ pub struct Shell {
     diff: gpui::Entity<krill_app_core::diff::Panel>,
     side_panel_focus: FocusHandle,
     _diff_collapse: Subscription,
-    _diff_send: Subscription,
     /// 어느 칸에도 없는 세션(OWE-492). 칸·탭을 닫아도 세션은 여기 남는다.
     detached: gpui::Entity<detached::Panel>,
     _detached_open: Subscription,
@@ -1467,7 +1458,6 @@ impl Shell {
             .detach();
         let diff = cx.new(|cx| {
             let mut panel = krill_app_core::diff::Panel::unconnected(folder, cx);
-            panel.set_split_center(true);
             panel.set_tab(panel_tab, cx);
             if panel_collapsed {
                 panel.set_visible(false, cx);
@@ -1475,24 +1465,13 @@ impl Shell {
             panel.set_history(history.clone(), cx);
             panel
         });
-        let mut had_center_diff = diff.read(cx).has_center_diff();
-        cx.observe(&diff, move |this, diff, cx| {
-            let d = diff.read(cx);
-            let tab = d.active_tab();
-            let has_center = d.has_center_diff();
+        cx.observe(&diff, |this, diff, cx| {
+            let tab = diff.read(cx).active_tab();
             if this.layout.set_panel_tab(tab) {
                 this.save();
             }
-            if had_center_diff && !has_center {
-                this.files.refocus = true;
-                cx.notify();
-            } else if !had_center_diff && has_center {
-                cx.notify();
-            }
-            had_center_diff = has_center;
         })
         .detach();
-        let diff_send = Self::subscribe_diff(&diff, cx);
         cx.subscribe(&diff, |this, _, e: &krill_app_core::diff::OpenFile, cx| {
             // 단일 클릭 미리보기면 같은 칸을 재사용하고, 고정 열기면 탭을 확정한다(OWE-849).
             let preview = this.diff.update(cx, |d, _| d.take_open_file_preview());
@@ -1656,7 +1635,6 @@ impl Shell {
             diff,
             side_panel_focus: cx.focus_handle(),
             _diff_collapse: diff_collapse,
-            _diff_send: diff_send,
             detached,
             _detached_open: detached_open,
             jump: None,
@@ -3008,8 +2986,7 @@ impl Shell {
     /// Cmd+F: 설정 페이지가 열려 있으면 설정 검색 입력으로 포커스를 옮기고, 파일 탭이 포커스면
     /// 에디터 내장 검색을 열며(OWE-874), 아니면 터미널 검색 바(MK-059)를 열거나 닫는다.
     fn terminal_search_visible(&self, cx: &App) -> bool {
-        !self.diff.read(cx).has_center_diff()
-            && !self.is_active_chat_view_in(cx)
+        !self.is_active_chat_view_in(cx)
             && self.layout.focused().is_some_and(|pane| {
                 self.live.contains_key(&pane) && self.layout.file(pane).is_none()
             })
@@ -3024,9 +3001,6 @@ impl Shell {
             return;
         }
         if self.page_open() {
-            return;
-        }
-        if self.diff.read(cx).has_center_diff() {
             return;
         }
         if let Some(pane) = self.layout.focused()
@@ -6753,14 +6727,6 @@ impl Shell {
             cx.notify();
             return;
         }
-        // 가운데 diff가 터미널을 덮고 있으면 Esc로 닫고, 다른 키는 가려진 터미널로 보내지 않는다.
-        if self.diff.read(cx).has_center_diff() {
-            if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
-                self.close_center_diff(cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
         if e.keystroke.key == "escape"
             && !e.keystroke.modifiers.modified()
             && !window.default_prevented()
@@ -7218,7 +7184,7 @@ impl Shell {
         let default = krill_app_core::settings::terminal_cursor(cx);
         let blink = terminal_focused
             && self.security.is_window_active()
-            && !self.has_workspace_focus_blocker(cx)
+            && !self.has_workspace_focus_blocker()
             && !self.is_active_chat_view_in(cx)
             && self
                 .layout
@@ -7450,8 +7416,6 @@ impl Shell {
                 self.commit_ime(old, None, cx);
             }
             self.sync_search_bar_to_focused(cx);
-            self.diff
-                .update(cx, krill_app_core::diff::Panel::clear_selection);
         } else if self.layout != before {
             // 비활성 탭 닫기 버튼(close-tab-{i}) 등 레이아웃 변경 시 버튼으로 빠져나간 포커스를 활성 칸으로 되돌린다.
             self.files.refocus = true;
@@ -7833,50 +7797,6 @@ impl Shell {
         self.save();
         let visible = !self.panel_collapsed && self.security.is_window_active();
         self.diff.update(cx, |d, cx| d.set_visible(visible, cx));
-        cx.notify();
-    }
-
-    fn toggle_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A bot page or group page has no Changes tab (Orca hides it there).
-        if self.has_blocking_overlay()
-            || self.focused_bot().is_some()
-            || self.focused_bot_group().is_some()
-        {
-            return;
-        }
-        if self.panel_collapsed {
-            self.panel_collapsed = false;
-            self.layout.panel_collapsed = false;
-            let visible = self.security.is_window_active();
-            self.diff.update(cx, |d, cx| {
-                d.set_visible(visible, cx);
-                d.show_changes(window, cx);
-            });
-            let _ = self
-                .layout
-                .set_panel_tab(krill_app_core::diff::PanelTab::Changes);
-            self.save();
-            cx.notify();
-            return;
-        }
-        if self.diff.read(cx).active_tab() == krill_app_core::diff::PanelTab::Changes {
-            self.panel_collapsed = true;
-            self.layout.panel_collapsed = true;
-            self.save();
-            self.diff.update(cx, |d, cx| d.set_visible(false, cx));
-            self.files.refocus = true;
-            window.focus(&self.focus, cx);
-        } else {
-            self.diff.update(cx, |d, cx| {
-                d.show_changes(window, cx);
-            });
-            if self
-                .layout
-                .set_panel_tab(krill_app_core::diff::PanelTab::Changes)
-            {
-                self.save();
-            }
-        }
         cx.notify();
     }
 
@@ -10090,7 +10010,6 @@ impl Render for Shell {
                 self.render_empty_workspace(window, cx),
             ),
         };
-        let center_diff = self.render_center_diff(window, cx);
         let show_panel = !self.panel_collapsed;
         let show_sidebar = !self.sidebar_collapsed;
         // Shrink visible side columns to keep the center pane usable in a small
@@ -10262,10 +10181,6 @@ impl Render for Shell {
                     return;
                 }
                 if this.close_topmost_blocking_overlay(window, cx) {
-                    return;
-                }
-                if this.diff.read(cx).has_center_diff() {
-                    this.close_center_diff(cx);
                     return;
                 }
                 if this.layout.visible().len() == 1 && this.is_tab_unclosable(this.layout.active())
@@ -10693,18 +10608,6 @@ impl Render for Shell {
                 }
                 this.toggle_chat_view_with_focus(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleChanges, window, cx| {
-                if this.has_blocking_overlay() || this.dashboard.is_some() {
-                    return;
-                }
-                if this.search.is_some()
-                    || (this.is_active_chat_view_in(cx) && this.chat_find_is_open(cx))
-                {
-                    this.step_search(krill_proto::search::Direction::Previous, cx);
-                } else {
-                    this.toggle_changes(window, cx);
-                }
-            }))
             .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| {
                 this.toggle_explorer(window, cx);
             }))
@@ -10808,8 +10711,7 @@ impl Render for Shell {
                     cx.notify();
                     return;
                 }
-                if !this.has_workspace_focus_blocker(cx)
-                    && this.handle_voice_shortcut(e, window, cx)
+                if !this.has_workspace_focus_blocker() && this.handle_voice_shortcut(e, window, cx)
                 {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -10837,9 +10739,7 @@ impl Render for Shell {
             .on_key_up(cx.listener(Self::on_key_up))
             .on_modifiers_changed(cx.listener(Self::on_link_modifiers))
             .when(
-                !self.has_blocking_overlay()
-                    && self.dashboard.is_none()
-                    && !self.diff.read(cx).has_center_diff(),
+                !self.has_blocking_overlay() && self.dashboard.is_none(),
                 |d| d.child(input),
             )
             .on_drag_move(
@@ -10948,7 +10848,6 @@ impl Render for Shell {
                                     .bg(surface_bg)
                                     .child(surface_probe)
                                     .child(tree)
-                                    .children(center_diff)
                                     // ⌘F 검색 바: 터미널 영역 기준 우측 정렬 오버레이(OWE-849).
                                     // 창 루트가 아니라 터미널 컨테이너 자식으로 그려 우측 패널
                                     // 너비·접힘과 무관하게 항상 터미널 우측에 붙는다.

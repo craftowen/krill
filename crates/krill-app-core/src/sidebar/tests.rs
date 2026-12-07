@@ -1328,20 +1328,17 @@ fn jump_provider_uses_foreground_when_session_has_a_custom_title() {
 }
 
 #[gpui::test]
-fn pr_badge_renders_and_missing_cli_hides_it_without_external_io(cx: &mut TestAppContext) {
-    use crate::pull_request::Status;
+fn idle_sidebar_does_not_rerender_and_notices_do_not_shift_layout(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let (view, cx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
     let path = PathBuf::from("/repo/feature");
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
             s.snapshot.trees.insert("/repo".into(), vec![path.clone()]);
-            s.prs.insert(path.clone(), Status::Open);
             s.rebuild(cx);
         });
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("pr-badge-1").is_some());
     let renders = cx.update(|_, cx| view.read(cx).renders);
     cx.executor().advance_clock(Duration::from_secs(10));
     cx.run_until_parked();
@@ -1350,7 +1347,6 @@ fn pr_badge_renders_and_missing_cli_hides_it_without_external_io(cx: &mut TestAp
     let list_before = cx.debug_bounds("sidebar-viewport").unwrap();
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
-            s.prs.insert(path.clone(), Status::Missing);
             s.poll_error = Some(("daemon slow".into(), false));
             s.notice = Some("sidebar notice".into());
             s.error = Some("save failed".into());
@@ -1358,15 +1354,10 @@ fn pr_badge_renders_and_missing_cli_hides_it_without_external_io(cx: &mut TestAp
         });
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("pr-badge-1").is_none());
     // 인라인 알림 배너는 제거하고 우하단 토스트로 위임하므로 사이드바 레이아웃 시프트가 발생하지 않는다.
-    assert!(cx.debug_bounds("sidebar-pr-guidance").is_none());
     assert!(cx.debug_bounds("sidebar-preference-error").is_none());
     assert_eq!(cx.debug_bounds("sidebar-header").unwrap(), header_before);
     assert_eq!(cx.debug_bounds("sidebar-viewport").unwrap(), list_before);
-    assert!(cx.update(|_, cx| view.read(cx).pr_guidance().is_some()));
-    cx.update(|_, cx| view.update(cx, Sidebar::dismiss_pr_guidance));
-    assert!(cx.update(|_, cx| view.read(cx).pr_guidance().is_none()));
 }
 
 /// OWE-610(4): 사이드바는 제어 연결을 재사용해 500ms마다 새 UDS 2개를 열지 않으며,
@@ -2510,8 +2501,6 @@ fn orca_card_expansion_agent_counts_and_reveal_focused(cx: &mut TestAppContext) 
                     dirty: Some(12),
                 },
             );
-            s.prs
-                .insert(claude_wt.clone(), crate::pull_request::Status::Open);
             s.comments
                 .insert(claude_wt.clone(), "중첩 코멘트 테스트".into());
             s.collapsed.insert(PathBuf::from("/repo"));
@@ -2529,7 +2518,6 @@ fn orca_card_expansion_agent_counts_and_reveal_focused(cx: &mut TestAppContext) 
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("dirty-badge-3").is_none());
-    assert!(cx.debug_bounds("pr-badge-3").is_some());
 }
 
 #[gpui::test]
@@ -2545,12 +2533,12 @@ fn open_next_unread_reveals_collapsed_host_group_and_folded_card(cx: &mut TestAp
                 sessions: vec![s1],
                 trees: BTreeMap::from([(PathBuf::from("/repo"), vec![wt.clone()])]),
             };
-            s.options.group_by = options::GroupBy::PrStatus;
-            s.prs.insert(wt.clone(), crate::pull_request::Status::Open);
+            s.options.group_by = options::GroupBy::WorkspaceStatus;
             s.unread.insert(SessionId(1));
             s.collapsed_hosts.insert(HostId::Local);
-            s.collapsed_groups
-                .insert(GroupKey::PrStatus(options::PrGroup::Open));
+            s.collapsed_groups.insert(GroupKey::WorkspaceStatus(
+                krill_proto::orchestration::WorkspaceStatus::Todo,
+            ));
             s.collapsed.insert(PathBuf::from("/repo"));
             s.manually_folded_cards.insert(wt.clone());
             s.expanded_cards.clear();
@@ -2559,10 +2547,9 @@ fn open_next_unread_reveals_collapsed_host_group_and_folded_card(cx: &mut TestAp
             s.open_next_unread(cx);
 
             assert!(!s.collapsed_hosts.contains(&HostId::Local));
-            assert!(
-                !s.collapsed_groups
-                    .contains(&GroupKey::PrStatus(options::PrGroup::Open))
-            );
+            assert!(!s.collapsed_groups.contains(&GroupKey::WorkspaceStatus(
+                krill_proto::orchestration::WorkspaceStatus::Todo
+            )));
             assert!(!s.collapsed.contains(Path::new("/repo")));
             assert!(!s.manually_folded_cards.contains(wt.as_path()));
             assert!(s.expanded_cards.contains(wt.as_path()));
@@ -2770,11 +2757,10 @@ fn session_row_hover_card_shows_last_prompt_turn_badge_and_previous_turn(cx: &mu
     fs::remove_dir_all(dir).ok();
 }
 
-/// OWE-731: 그룹화(`Repo` / `WorkspaceStatus` / `PrStatus` / `None`)와 정렬(`Smart` / `Recent` / `Name`)이
+/// OWE-731: 그룹화(`Repo` / `WorkspaceStatus` / `None`)와 정렬(`Smart` / `Recent` / `Name`)이
 /// 워크트리 목록과 그룹 헤더(`Row::GroupHeader`)를 결정론적으로 재구성하며, 핀 고정 워크트리가 그룹 내 최상단에 온다.
 #[gpui::test]
 fn workspace_grouping_and_sorting_modes_order_rows_and_fold_groups(cx: &mut TestAppContext) {
-    use crate::pull_request::Status as PrStatus;
     use krill_proto::orchestration::WorkspaceStatus;
 
     cx.update(gpui_component::init);
@@ -2911,23 +2897,7 @@ fn workspace_grouping_and_sorting_modes_order_rows_and_fold_groups(cx: &mut Test
         vec![wt_idle.clone(), wt_wait.clone(), wt_done.clone()]
     );
 
-    // 5. GroupBy::PrStatus: Merged -> Open -> DraftOrNoPr -> Closed
-    cx.update(|_, cx| {
-        view.update(cx, |s, cx| {
-            s.prs.insert(wt_done.clone(), PrStatus::Merged);
-            s.prs.insert(wt_wait.clone(), PrStatus::Open);
-            s.prs.insert(wt_work.clone(), PrStatus::Draft);
-            s.prs.insert(wt_idle.clone(), PrStatus::Closed);
-            s.set_group_by(GroupBy::PrStatus, cx);
-        });
-    });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("group-header-pr-merged").is_some());
-    assert!(cx.debug_bounds("group-header-pr-open").is_some());
-    assert!(cx.debug_bounds("group-header-pr-draft").is_some());
-    assert!(cx.debug_bounds("group-header-pr-closed").is_some());
-
-    // 6. GroupBy::None: 저장소·그룹 헤더 없이 워크트리만 평면 나열
+    // 5. GroupBy::None: 저장소·그룹 헤더 없이 워크트리만 평면 나열
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
             s.set_group_by(GroupBy::None, cx);
@@ -2943,11 +2913,9 @@ fn workspace_grouping_and_sorting_modes_order_rows_and_fold_groups(cx: &mut Test
 }
 
 /// OWE-731: 가시성 필터(`hide_sleeping` + `always_show_default_branch`, `hide_automation`, `hide_cli`, `repos`, `hosts`)와
-/// 카드 레이아웃(`Detailed` / `Compact`)·표시 속성(`issue`, `pr`, `comment`, `ports`, `branch`, `host`) 토글 및 `sidebar.bin` 영속화.
+/// 카드 레이아웃(`Detailed` / `Compact`)·표시 속성(`issue`, `comment`, `ports`, `branch`, `host`) 토글 및 `sidebar.bin` 영속화.
 #[gpui::test]
 fn workspace_filters_card_properties_compact_layout_and_persistence(cx: &mut TestAppContext) {
-    use crate::pull_request::Status as PrStatus;
-
     let dir = std::env::temp_dir().join(format!("mk-owe731-persist-{}", std::process::id()));
     fs::remove_dir_all(&dir).ok();
     fs::create_dir_all(&dir).unwrap();
@@ -3081,14 +3049,13 @@ fn workspace_filters_card_properties_compact_layout_and_persistence(cx: &mut Tes
     );
     assert!(has_wt(cx, &wt_b));
 
-    // 4. 카드 표시 속성(`issue`, `pr`, `comment`, `ports`, `branch`, `host`) 개별 토글과 `Compact` / `Detailed` 레이아웃
+    // 4. 카드 표시 속성(`issue`, `comment`, `ports`, `branch`, `host`) 개별 토글과 `Compact` / `Detailed` 레이아웃
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
             s.snapshot = Snapshot {
                 sessions: Vec::new(),
                 trees: BTreeMap::from([(repo_a.clone(), vec![wt_active.clone()])]),
             };
-            s.prs.insert(wt_active.clone(), PrStatus::Open);
             s.comments
                 .insert(wt_active.clone(), "카드 속성 검증 코멘트".into());
             s.set_worktree_issue(wt_active.clone(), "OWE-731", cx);
@@ -3104,7 +3071,6 @@ fn workspace_filters_card_properties_compact_layout_and_persistence(cx: &mut Tes
         "worktree-branch-1",
         "worktree-comment-1",
         "issue-badge-1",
-        "pr-badge-1",
         "ports-badge-1",
         "host-badge-1",
     ] {
@@ -3119,7 +3085,6 @@ fn workspace_filters_card_properties_compact_layout_and_persistence(cx: &mut Tes
     // 각 속성을 끄면 해당 요소가 카드에서 사라진다.
     for (prop, selector) in [
         (CardProperty::Issue, "issue-badge-1"),
-        (CardProperty::Pr, "pr-badge-1"),
         (CardProperty::Comment, "worktree-comment-1"),
         (CardProperty::Ports, "ports-badge-1"),
         (CardProperty::Branch, "worktree-branch-1"),
@@ -3143,7 +3108,7 @@ fn workspace_filters_card_properties_compact_layout_and_persistence(cx: &mut Tes
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
             s.set_card_layout(CardLayout::Compact, cx);
-            s.set_group_by(GroupBy::PrStatus, cx);
+            s.set_group_by(GroupBy::WorkspaceStatus, cx);
             s.set_sort_by(SortBy::Recent, cx);
             s.set_card_property(CardProperty::Ports, false, cx);
             s.toggle_hide_automation(cx);
@@ -3157,7 +3122,7 @@ fn workspace_filters_card_properties_compact_layout_and_persistence(cx: &mut Tes
     );
 
     let restored = Sidebar::new_loaded(Some(sidebar_bin));
-    assert_eq!(restored.options().group_by, GroupBy::PrStatus);
+    assert_eq!(restored.options().group_by, GroupBy::WorkspaceStatus);
     assert_eq!(restored.options().sort_by, SortBy::Recent);
     assert_eq!(restored.options().card_layout, CardLayout::Compact);
     assert!(!restored.options().card_properties.ports);
@@ -3919,7 +3884,7 @@ fn delete_worktree_failure_preserves_lineage_and_ssot_respects_cli_changes(
     fs::remove_dir_all(dir).ok();
 }
 
-/// OWE-791: 사이드바 '프로젝트' 헤더의 워크스페이스 옵션·필터 메뉴가 Orca 구성(그룹화 4세그먼트 토글 바,
+/// OWE-791: 사이드바 '프로젝트' 헤더의 워크스페이스 옵션·필터 메뉴가 Orca 구성(그룹화 3세그먼트 토글 바,
 /// 호스트/프로젝트/정렬/카드 레이아웃/속성 표시 접힌 서브메뉴, 스위치 토글 필터 행, 활성 필터 배지·초기화 버튼)으로 동작하고 영속화된다.
 #[gpui::test]
 fn orca_workspace_options_menu_segments_submenus_switches_badge_and_persistence(
@@ -4055,16 +4020,15 @@ fn orca_workspace_options_menu_segments_submenus_switches_badge_and_persistence(
     vcx.simulate_click(projects_trigger.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
 
-    // 3. 그룹화 4세그먼트(`없음`·`상태`·`PR`·`프로젝트`)가 한 줄에 나란히 배치되고 클릭 즉시 반영된다.
+    // 3. 그룹화 3세그먼트(`없음`·`상태`·`프로젝트`)가 한 줄에 나란히 배치되고 클릭 즉시 반영된다.
     let seg_none = vcx.debug_bounds("sidebar-group-by-none").unwrap();
     let seg_status = vcx.debug_bounds("sidebar-group-by-status").unwrap();
-    let seg_pr = vcx.debug_bounds("sidebar-group-by-pr").unwrap();
     let seg_repo = vcx.debug_bounds("sidebar-group-by-repo").unwrap();
+    assert!(vcx.debug_bounds("sidebar-group-by-pr").is_none());
     assert!(
         (f32::from(seg_none.origin.y) - f32::from(seg_status.origin.y)).abs() < 1.0
-            && (f32::from(seg_status.origin.y) - f32::from(seg_pr.origin.y)).abs() < 1.0
-            && (f32::from(seg_pr.origin.y) - f32::from(seg_repo.origin.y)).abs() < 1.0,
-        "all 4 GroupBy segments must render on a single horizontal row"
+            && (f32::from(seg_status.origin.y) - f32::from(seg_repo.origin.y)).abs() < 1.0,
+        "all 3 GroupBy segments must render on a single horizontal row"
     );
 
     vcx.simulate_click(seg_status.center(), gpui::Modifiers::default());
@@ -4650,7 +4614,6 @@ fn owe900_idle_heavy_repo_auto_collapses_and_expand_persists(cx: &mut TestAppCon
 fn owe_846_worktree_card_actions_branch_dedupe_badges_and_virtualized_click(
     cx: &mut TestAppContext,
 ) {
-    use crate::pull_request::Status as PrStatus;
     use gpui::{Modifiers, px, size};
     use krill_proto::orchestration::WorktreeStore;
     use std::cell::RefCell;
@@ -4734,7 +4697,6 @@ fn owe_846_worktree_card_actions_branch_dedupe_badges_and_virtualized_click(
                     dirty: Some(3),
                 },
             );
-            s.prs.insert(wt_feature.clone(), PrStatus::Open);
             s.set_worktree_issue(wt_feature.clone(), "OWE-626", cx);
             // 기본 워크트리(repo)를 핀 고정해 `[기본]` 배지와 `★` 핀 버튼이 겹치지 않는지 확인한다.
             s.toggle_pin(repo.clone(), cx);
@@ -4812,7 +4774,7 @@ fn owe_846_worktree_card_actions_branch_dedupe_badges_and_virtualized_click(
     };
     let repo_branch = selector("worktree-branch", repo_idx);
     let feature_branch = selector("worktree-branch", feature_idx);
-    let feature_pr = selector("pr-badge", feature_idx);
+    let feature_issue = selector("issue-badge", feature_idx);
     let feature_pin = selector("worktree-pin", feature_idx);
     let repo_rename = selector("worktree-rename", repo_idx);
     assert!(
@@ -4823,15 +4785,16 @@ fn owe_846_worktree_card_actions_branch_dedupe_badges_and_virtualized_click(
         vcx.debug_bounds(feature_branch).is_some(),
         "compact layout must keep distinct branch subtitle on feature worktree"
     );
-    let compact_pr = vcx
-        .debug_bounds(feature_pr)
-        .expect("compact pr badge must render");
+    let compact_issue = vcx
+        .debug_bounds(feature_issue)
+        .expect("compact issue badge must render");
     let compact_pin = vcx
         .debug_bounds(feature_pin)
         .expect("compact pin button must render");
     assert!(
-        f32::from(compact_pr.origin.x + compact_pr.size.width) <= f32::from(compact_pin.origin.x),
-        "compact right badges ({compact_pr:?}) must not overlap pinned star ({compact_pin:?})"
+        f32::from(compact_issue.origin.x + compact_issue.size.width)
+            <= f32::from(compact_pin.origin.x),
+        "compact right badges ({compact_issue:?}) must not overlap pinned star ({compact_pin:?})"
     );
 
     // 이름 변경(연필) 버튼 클릭 시 인라인 이름 편집 입력창이 열려야 한다.
@@ -4908,7 +4871,8 @@ fn owe_842_sidebar_persists_expansion_state_and_selected_worktree(cx: &mut TestA
     let repo = PathBuf::from("/repo");
     let wt_a = PathBuf::from("/repo/a");
     let wt_b = PathBuf::from("/repo/b");
-    let group = options::GroupKey::PrStatus(options::PrGroup::Open);
+    let group =
+        options::GroupKey::WorkspaceStatus(krill_proto::orchestration::WorkspaceStatus::InReview);
     let remote = crate::hosts::HostId::Remote("remote-dev".into());
 
     let (view, cx) = cx.add_window_view(|_, _| Sidebar::new_loaded(Some(sidebar_bin.clone())));
@@ -5014,6 +4978,60 @@ fn repo_header_fold_hides_children_and_persists(cx: &mut TestAppContext) {
     fs::remove_dir_all(dir).ok();
 }
 
+/// 2026-12-07: `sidebar.bin`(postcard)에 남은 PR 상태 그룹화는 저장소 그룹화로 읽고, 접힌 PR 그룹 키는
+/// 버리되 나머지 그룹 키는 지킨다. 남은 값은 옛 순번 그대로 쓴다.
+#[test]
+fn stored_pr_grouping_reads_as_repo_and_drops_pr_group_keys() {
+    use krill_proto::orchestration::WorkspaceStatus;
+
+    #[derive(serde::Serialize)]
+    enum OldGroupBy {
+        Repo,
+        WorkspaceStatus,
+        PrStatus,
+        None,
+    }
+    #[derive(serde::Serialize)]
+    enum OldGroupKey {
+        WorkspaceStatus(WorkspaceStatus),
+        PrStatus(u32),
+        Pinned,
+    }
+    #[derive(serde::Deserialize)]
+    struct Keys(#[serde(deserialize_with = "options::deserialize_group_keys")] BTreeSet<GroupKey>);
+
+    let read = |old: OldGroupBy| {
+        postcard::from_bytes::<GroupBy>(&postcard::to_allocvec(&old).unwrap()).unwrap()
+    };
+    assert_eq!(read(OldGroupBy::PrStatus), GroupBy::Repo);
+    assert_eq!(read(OldGroupBy::Repo), GroupBy::Repo);
+    assert_eq!(read(OldGroupBy::WorkspaceStatus), GroupBy::WorkspaceStatus);
+    assert_eq!(read(OldGroupBy::None), GroupBy::None);
+    assert_eq!(
+        postcard::to_allocvec(&GroupBy::None).unwrap(),
+        postcard::to_allocvec(&OldGroupBy::None).unwrap()
+    );
+
+    let old = postcard::to_allocvec(&vec![
+        OldGroupKey::WorkspaceStatus(WorkspaceStatus::InReview),
+        OldGroupKey::PrStatus(1),
+        OldGroupKey::Pinned,
+    ])
+    .unwrap();
+    let Keys(keys) = postcard::from_bytes(&old).unwrap();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            GroupKey::WorkspaceStatus(WorkspaceStatus::InReview),
+            GroupKey::Pinned,
+        ])
+    );
+    assert_eq!(
+        postcard::to_allocvec(&GroupKey::Pinned).unwrap(),
+        postcard::to_allocvec(&OldGroupKey::Pinned).unwrap()
+    );
+}
+
 /// OWE-845: 접힘·펼침·숨김·제거 UI 상태가 `sidebar.bin`에 영속화된다.
 #[gpui::test]
 fn ui_fold_state_round_trips_through_sidebar_bin(cx: &mut TestAppContext) {
@@ -5026,7 +5044,9 @@ fn ui_fold_state_round_trips_through_sidebar_bin(cx: &mut TestAppContext) {
     vcx.update(|_, cx| {
         view.update(cx, |s, cx| {
             s.collapsed.insert(PathBuf::from("/repo/a"));
-            s.collapsed_groups.insert(GroupKey::PrStatus(PrGroup::Open));
+            s.collapsed_groups.insert(GroupKey::WorkspaceStatus(
+                krill_proto::orchestration::WorkspaceStatus::InReview,
+            ));
             s.expanded_cards.insert(PathBuf::from("/repo/b"));
             s.shown_external.insert(PathBuf::from("/repo"));
             s.collapsed_hosts.insert(HostId::Local);
@@ -5040,7 +5060,9 @@ fn ui_fold_state_round_trips_through_sidebar_bin(cx: &mut TestAppContext) {
     assert!(
         restored
             .collapsed_groups
-            .contains(&GroupKey::PrStatus(PrGroup::Open))
+            .contains(&GroupKey::WorkspaceStatus(
+                krill_proto::orchestration::WorkspaceStatus::InReview
+            ))
     );
     assert!(restored.expanded_cards.contains(Path::new("/repo/b")));
     assert!(restored.shown_external.contains(Path::new("/repo")));
@@ -5570,7 +5592,7 @@ fn owe731_grouped_sorted_500_rows_60fps_within_budget(cx: &mut TestAppContext) {
     for (group_by, sort_by) in [
         (GroupBy::Repo, SortBy::Smart),
         (GroupBy::WorkspaceStatus, SortBy::Recent),
-        (GroupBy::PrStatus, SortBy::Name),
+        (GroupBy::WorkspaceStatus, SortBy::Name),
         (GroupBy::None, SortBy::Smart),
     ] {
         let group_start = Instant::now();
@@ -8784,7 +8806,7 @@ fn group_by_repo_omits_duplicate_host_badges_and_non_repo_keeps_them(cx: &mut Te
     );
 
     // Non-Repo groupings retain host badges on worktree cards.
-    for group_by in [GroupBy::WorkspaceStatus, GroupBy::PrStatus, GroupBy::None] {
+    for group_by in [GroupBy::WorkspaceStatus, GroupBy::None] {
         view.update(vcx, |s, cx| s.set_group_by(group_by, cx));
         vcx.run_until_parked();
         view.read_with(vcx, |s, _| {

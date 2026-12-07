@@ -2434,7 +2434,7 @@ fn cmd_g_steps_and_cmd_f_ignores_editor_tab(cx: &mut TestAppContext) {
         })
     );
 
-    // ⇧⌘G(이전)는 바 안에서 이전 찾기로 동작한다(바깥의 우측 패널 전환이 아니다).
+    // ⇧⌘G(이전)는 Cursor를 실어 Previous 요청을 보낸다.
     cx.simulate_keystrokes("cmd-shift-g");
     cx.run_until_parked();
     let (k, b) = ipc::read_frame(&mut theirs).unwrap().unwrap();
@@ -3273,21 +3273,19 @@ fn shell_sidebar_worktree_launches_session_and_tracks_visibility(cx: &mut TestAp
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).sidebar.read(cx).is_visible()));
 
-    // OWE-844: 창이 비포커스되어도 열려 있는 사이드바·Git 패널의 가시성(`is_visible`)과 폴링은 유지되고
-    // 활성 상태(`is_active`)만 분리해 추적한다.
+    // OWE-844: 창이 비포커스되어도 열려 있는 사이드바·오른쪽 패널의 가시성(`is_visible`)은 유지되고
+    // 사이드바의 활성 상태(`is_active`)만 분리해 추적한다.
     cx.update(|_, cx| view.update(cx, |s, cx| s.on_window_active_changed(false, cx)));
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).sidebar.read(cx).is_visible()));
     assert!(!cx.update(|_, cx| view.read(cx).sidebar.read(cx).is_active()));
     assert!(cx.update(|_, cx| view.read(cx).diff.read(cx).is_visible()));
-    assert!(!cx.update(|_, cx| view.read(cx).diff.read(cx).is_active()));
 
     cx.update(|_, cx| view.update(cx, |s, cx| s.on_window_active_changed(true, cx)));
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).sidebar.read(cx).is_visible()));
     assert!(cx.update(|_, cx| view.read(cx).sidebar.read(cx).is_active()));
     assert!(cx.update(|_, cx| view.read(cx).diff.read(cx).is_visible()));
-    assert!(cx.update(|_, cx| view.read(cx).diff.read(cx).is_active()));
 }
 
 /// N10(OWE-596): 재개 시도는 성공하기 전까지 레이아웃의 옛 세션 연결을 지우지 않고,
@@ -4205,9 +4203,7 @@ fn key_up_without_shell_focus_sends_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn toggle_search_routes_to_editor_and_skips_center_diff_over_open_terminal_bar(
-    cx: &mut TestAppContext,
-) {
+fn toggle_search_routes_to_editor_over_open_terminal_bar(cx: &mut TestAppContext) {
     let suffix = format!(
         "{}-{}",
         std::process::id(),
@@ -4216,9 +4212,8 @@ fn toggle_search_routes_to_editor_and_skips_center_diff_over_open_terminal_bar(
             .unwrap()
             .as_nanos()
     );
-    let repo_dir = std::env::temp_dir().join(format!("krill-search-diff-{suffix}"));
+    let repo_dir = std::env::temp_dir().join(format!("krill-search-editor-{suffix}"));
     std::fs::create_dir_all(&repo_dir).unwrap();
-    std::fs::write(repo_dir.join("hello.rs"), "pub fn hello() {}\n").unwrap();
     let code_file = repo_dir.join("target.rs");
     std::fs::write(&code_file, "fn search_target() {}\n").unwrap();
 
@@ -4239,43 +4234,8 @@ fn toggle_search_routes_to_editor_and_skips_center_diff_over_open_terminal_bar(
     cx.run_until_parked();
     assert!(cx.debug_bounds("search-bar").is_some());
 
-    // 2. center diff가 열리면 기존 터미널 검색 바는 가리고 새 ⌘F도 터미널 검색 바를 열지 않는다.
-    let diff_dir = repo_dir.clone();
-    cx.update(|_, cx| {
-        let panel = view.read(cx).diff.clone();
-        panel.update(cx, |p, cx| {
-            p.open_diff_file(diff_dir, "hello.rs", false, cx);
-        });
-    });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("center-diff-view").is_some());
-    assert!(
-        cx.debug_bounds("search-bar").is_none(),
-        "terminal search bar must stay hidden while center diff is open"
-    );
-    cx.update(|window, cx| {
-        view.update(cx, |s, cx| {
-            s.search = None;
-            s.toggle_search(window, cx);
-        });
-    });
-    cx.run_until_parked();
-    assert!(cx.update(|_, cx| view.read(cx).search.is_none()));
-    assert!(cx.debug_bounds("search-bar").is_none());
-
-    // 3. center diff를 닫고 터미널 검색 바를 연 상태에서 에디터 탭으로 전환하면 검색 바가 숨고,
+    // 2. 터미널 검색 바를 연 상태에서 에디터 탭으로 전환하면 검색 바가 숨고,
     // ⌘F는 숨은 터미널 바가 아니라 에디터 내장 검색을 연다.
-    cx.update(|_, cx| {
-        let panel = view.read(cx).diff.clone();
-        panel.update(cx, krill_app_core::diff::Panel::clear_selection);
-    });
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        view.update(cx, |s, cx| s.toggle_search(window, cx));
-    });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("search-bar").is_some());
-
     cx.update(|_, cx| {
         view.update(cx, |s, cx| s.open_file(code_file.clone(), cx));
     });
@@ -4629,41 +4589,24 @@ fn orca_parity_shortcuts_pane_cycle_zoom_clear_select_all_and_tab_numbers(cx: &m
     cx.simulate_keystrokes("cmd-shift-enter");
     assert_eq!(cx.update(|_, cx| view.read(cx).layout.zoomed_pane()), None);
 
-    // Toggle right diff panel via cmd-l and cmd-shift-g (Orca parity: cmd-shift-g switches to Changes tab if another tab is active, and collapses only when Changes is already active).
+    // Toggle the right panel via cmd-l. ⇧⌘G is Find Previous only and no longer toggles the panel
+    // (the Changes tab was removed on 2026-12-07).
     let before_panel = cx.update(|_, cx| view.read(cx).panel_collapsed);
     cx.simulate_keystrokes("cmd-l");
     assert_eq!(
         cx.update(|_, cx| view.read(cx).panel_collapsed),
         !before_panel
     );
+    cx.simulate_keystrokes("cmd-l");
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).panel_collapsed),
+        before_panel
+    );
     cx.simulate_keystrokes("cmd-shift-g");
     assert_eq!(
         cx.update(|_, cx| view.read(cx).panel_collapsed),
         before_panel
     );
-    cx.simulate_keystrokes("cmd-shift-e");
-    assert!(!cx.update(|_, cx| view.read(cx).panel_collapsed));
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).diff.read(cx).active_tab()),
-        krill_app_core::diff::PanelTab::Files
-    );
-    cx.simulate_keystrokes("cmd-shift-g");
-    assert!(
-        !cx.update(|_, cx| view.read(cx).panel_collapsed),
-        "cmd-shift-g from Files tab must switch to Changes without collapsing the panel"
-    );
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).diff.read(cx).active_tab()),
-        krill_app_core::diff::PanelTab::Changes
-    );
-    cx.simulate_keystrokes("cmd-shift-g");
-    assert!(
-        cx.update(|_, cx| view.read(cx).panel_collapsed),
-        "cmd-shift-g when Changes tab is already active must collapse the panel"
-    );
-    if !before_panel {
-        cx.simulate_keystrokes("cmd-shift-g");
-    }
 
     // Create 3 tabs and verify ctrl-2, ctrl-tab, ctrl-shift-tab, ctrl-pagedown, ctrl-pageup switch tabs.
     cx.simulate_keystrokes("cmd-t cmd-t");
@@ -8024,7 +7967,7 @@ fn bot_page_right_sidebar_has_home_connectors_chats_and_files(cx: &mut TestAppCo
     cx.update(|_, cx| {
         let diff = view.read(cx).diff.clone();
         diff.update(cx, |d, cx| {
-            d.set_tab(krill_app_core::diff::PanelTab::Changes, cx);
+            d.set_tab(krill_app_core::diff::PanelTab::Search, cx);
         });
     });
     cx.run_until_parked();
@@ -9367,7 +9310,7 @@ fn owe_842_full_workspace_restoration_scenarios_a_and_b(cx: &mut TestAppContext)
     use krill_app_core::diff::PanelTab;
     use krill_app_core::hosts::HostId;
     use krill_app_core::layout::{SavedFileState, SavedWindowBounds, SavedWindowMode, TabColor};
-    use krill_app_core::sidebar::options::{GroupKey, PrGroup};
+    use krill_app_core::sidebar::options::GroupKey;
     use krill_proto::SessionId;
     use krill_proto::control::{AgentState, AgentStatus, Cold};
     use krill_proto::screen::{Cell, Op, Revision, Seq, encode_update};
@@ -9398,7 +9341,8 @@ fn owe_842_full_workspace_restoration_scenarios_a_and_b(cx: &mut TestAppContext)
     let wt_a = PathBuf::from("/repo/a");
     let wt_b = PathBuf::from("/repo/b");
     let remote_host = HostId::Remote("remote-dev".into());
-    let group_key = GroupKey::PrStatus(PrGroup::Open);
+    let group_key =
+        GroupKey::WorkspaceStatus(krill_proto::orchestration::WorkspaceStatus::InReview);
 
     let snapshot = sidebar::Snapshot {
         sessions: vec![sidebar::Session {
@@ -12639,9 +12583,9 @@ fn reshown_pane_reattaches_published_session_instead_of_creating_again(cx: &mut 
     assert_eq!(close::Creation::published(&creation), Some(SessionId(41)));
 }
 
-/// APP-F01·F05: 포커스된 탭이 원격 호스트인데 그 호스트의 전송이 없으면(시작 중·호스트 제거) Changes 패널은
-/// 같은 절대 경로의 로컬 저장소에 붙지 않는다. 전송이 생겨도 원격 모드를 지키고, 로컬 탭으로 돌아오면
-/// 이 Mac의 저장소에 붙는다.
+/// APP-F01·F05: 포커스된 탭이 원격 호스트인데 그 호스트의 전송이 없으면(시작 중·호스트 제거) 오른쪽 패널은
+/// 같은 절대 경로의 로컬 저장소에 붙지 않는다(파일 탭이 로컬 파일을 읽지 않는다). 전송이 생겨도 원격 모드를
+/// 지키고, 로컬 탭으로 돌아오면 이 Mac의 저장소에 붙는다.
 #[gpui::test]
 fn remote_tab_without_host_target_keeps_diff_panel_off_local_repo(cx: &mut TestAppContext) {
     use std::os::unix::ffi::OsStrExt as _;
@@ -12686,13 +12630,22 @@ fn remote_tab_without_host_target_keeps_diff_panel_off_local_repo(cx: &mut TestA
     cx.run_until_parked();
     let remote =
         |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).diff.read(cx).remote_host());
+    let shows_local_file = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .diff
+                .read(cx)
+                .explorer_rows()
+                .iter()
+                .any(|row| row.name == "tracked.txt")
+        })
+    };
     assert!(
         remote(cx),
         "remote tab without transport must not fall back to the local repo"
     );
-    assert!(cx.debug_bounds("diff-tab-changes").is_some());
-    assert!(cx.debug_bounds("diff-empty-error").is_some());
-    assert!(cx.debug_bounds("changed-file-0").is_none());
+    assert!(cx.debug_bounds("diff-tab-files").is_some());
+    assert!(!shows_local_file(cx));
 
     // 데몬이 늦게 붙어도(시작 레이스) 원격 작업공간을 로컬 저장소로 바꾸지 않는다.
     // holder·krilld 경로가 파일이 아니면 `daemon::connect`가 기동 없이 바로 실패한다.
@@ -12703,7 +12656,7 @@ fn remote_tab_without_host_target_keeps_diff_panel_off_local_repo(cx: &mut TestA
     };
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
-            // `connect_daemon_with_paths`는 활성 작업공간이 로컬일 때만 Changes 패널을 로컬에 붙인다.
+            // `connect_daemon_with_paths`는 활성 작업공간이 로컬일 때만 오른쪽 패널을 로컬에 붙인다.
             assert_eq!(s.active_workspace(cx).host, host);
             s.paths = Some(paths);
             s.sync_diff_workspace(cx);
@@ -12730,7 +12683,7 @@ fn remote_tab_without_host_target_keeps_diff_panel_off_local_repo(cx: &mut TestA
     });
     cx.run_until_parked();
     assert!(remote(cx));
-    assert!(cx.debug_bounds("changed-file-0").is_none());
+    assert!(!shows_local_file(cx));
 
     // 호스트가 제거되면 다시 전송 없는 원격: 여전히 로컬에 붙지 않는다.
     cx.update(|_, cx| {
@@ -12741,7 +12694,7 @@ fn remote_tab_without_host_target_keeps_diff_panel_off_local_repo(cx: &mut TestA
     });
     cx.run_until_parked();
     assert!(remote(cx));
-    assert!(cx.debug_bounds("diff-empty-error").is_some());
+    assert!(!shows_local_file(cx));
 
     // 로컬 탭으로 돌아오면 이 Mac의 저장소에 붙는다.
     cx.update(|_, cx| {
@@ -15100,7 +15053,7 @@ fn round2_shell_bot_dialogs_and_group_composer_shortcuts(cx: &mut TestAppContext
         let s = view.read(cx);
         assert!(s.bot_ui.new_bot.is_some());
         assert!(
-            s.has_workspace_focus_blocker(cx),
+            s.has_workspace_focus_blocker(),
             "NewBot dialog must be counted as a workspace focus blocker (R2A-13)"
         );
         assert!(
@@ -15315,7 +15268,6 @@ fn cli_file_open_uses_local_host_when_remote_tab_focused(cx: &mut TestAppContext
                     relative_path: String::new(),
                     line: None,
                     column: None,
-                    staged: false,
                     focus: false,
                 }],
                 window,
@@ -15345,9 +15297,9 @@ fn tab_close_and_session_switch_modals_block_background_shortcuts_and_close_on_c
         cx.notify();
     });
     cx.run_until_parked();
-    view.read_with(cx, |s, cx| {
+    view.read_with(cx, |s, _| {
         assert!(s.has_dialog_or_viewer_overlay());
-        assert!(s.has_workspace_focus_blocker(cx));
+        assert!(s.has_workspace_focus_blocker());
     });
     // Cmd+D while confirm_close_tab is open must not split the underlying pane.
     cx.simulate_keystrokes("cmd-d");
@@ -15966,7 +15918,7 @@ fn voice_shortcut_respects_chat_mode_group_fallback_and_workspace_blockers(
             );
             s.toggle_jump(window, cx);
             assert!(s.jump.is_some());
-            assert!(s.has_workspace_focus_blocker(cx));
+            assert!(s.has_workspace_focus_blocker());
         });
     });
     cx.run_until_parked();
@@ -15985,7 +15937,7 @@ fn voice_shortcut_respects_chat_mode_group_fallback_and_workspace_blockers(
             s.jump = None;
             s.toggle_quick_open(window, cx);
             assert!(s.files.has_quick_open());
-            assert!(s.has_workspace_focus_blocker(cx));
+            assert!(s.has_workspace_focus_blocker());
         });
     });
     cx.run_until_parked();
@@ -16004,7 +15956,7 @@ fn voice_shortcut_respects_chat_mode_group_fallback_and_workspace_blockers(
             s.files.close_quick_open();
             s.on_dashboard(&super::popout::DashboardPopout, window, cx);
             assert!(s.dashboard.is_some());
-            assert!(s.has_workspace_focus_blocker(cx));
+            assert!(s.has_workspace_focus_blocker());
         });
     });
     cx.run_until_parked();
@@ -16234,43 +16186,21 @@ fn shell10_modal_isolation_palette_modes_mru_switcher_and_panel_persistence(
     });
     cx.run_until_parked();
 
-    // 10d: `toggle_changes` persists panel state and refocuses on collapse; `toggle_explorer`
-    // refocuses on collapse; `toggle_workspace_search` closes Settings before bot/group check.
+    // 10d: `toggle_explorer` persists panel state and refocuses on collapse;
+    // `toggle_workspace_search` closes Settings before bot/group check.
     cx.update(|window, cx| {
         view.update(cx, |s, cx| {
             s.panel_collapsed = true;
             s.layout.panel_collapsed = true;
-            s.toggle_changes(window, cx);
+            s.toggle_explorer(window, cx);
             assert!(!s.panel_collapsed);
             assert!(!s.layout.panel_collapsed);
-            assert_eq!(s.layout.panel_tab(), PanelTab::Changes);
+            assert_eq!(s.layout.panel_tab(), PanelTab::Files);
 
-            // Second toggle_changes collapses, persists, and schedules refocus back to Chat composer.
-            s.toggle_changes(window, cx);
+            // Second toggle_explorer collapses, persists, and schedules refocus back to Chat composer.
+            s.toggle_explorer(window, cx);
             assert!(s.panel_collapsed);
             assert!(s.layout.panel_collapsed);
-            assert!(s.files.refocus);
-        });
-    });
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        let s = view.read(cx);
-        assert!(
-            s.chat.inputs[&chat_key_b]
-                .0
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window),
-            "collapsing Changes panel must return focus to chat composer"
-        );
-    });
-
-    cx.update(|window, cx| {
-        view.update(cx, |s, cx| {
-            s.toggle_explorer(window, cx);
-            assert!(!s.panel_collapsed);
-            s.toggle_explorer(window, cx);
-            assert!(s.panel_collapsed);
             assert!(s.files.refocus);
         });
     });
@@ -16974,11 +16904,11 @@ fn macos_titlebar_double_click_covers_empty_regions_and_ignores_interactive_cont
 
     // 5. Right panel top bar empty space triggers, while its tab/action buttons do NOT.
     let diff_top = cx.debug_bounds("diff-panel-top-bar").unwrap();
-    let diff_checks = cx.debug_bounds("diff-tab-checks").unwrap();
+    let diff_last_tab = cx.debug_bounds("diff-tab-history").unwrap();
     let diff_refresh = cx.debug_bounds("diff-refresh").unwrap();
-    if f32::from(diff_refresh.left() - diff_checks.right()) > 12.0 {
+    if f32::from(diff_refresh.left() - diff_last_tab.right()) > 12.0 {
         let right_empty = gpui::point(
-            (diff_checks.right() + diff_refresh.left()) / 2.,
+            (diff_last_tab.right() + diff_refresh.left()) / 2.,
             diff_top.center().y,
         );
         double_click(cx, right_empty);
@@ -16989,7 +16919,7 @@ fn macos_titlebar_double_click_covers_empty_regions_and_ignores_interactive_cont
         );
     }
     let before_right_btn = count(cx);
-    double_click(cx, diff_checks.center());
+    double_click(cx, diff_last_tab.center());
     double_click(cx, diff_refresh.center());
     assert_eq!(
         count(cx),

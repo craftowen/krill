@@ -46,7 +46,11 @@ pub fn list_git_refs(repo: &Path) -> Vec<String> {
             "refs/tags",
         ]);
     let output =
-        crate::pull_request::execute(&mut command, Duration::from_millis(1500)).unwrap_or_default();
+        crate::settings::child::output(&mut command, Duration::from_millis(1500), 256 * 1024)
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| out.stdout)
+            .unwrap_or_default();
     let text = String::from_utf8_lossy(&output);
     let mut out = Vec::new();
     for line in text.lines() {

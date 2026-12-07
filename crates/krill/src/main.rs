@@ -61,7 +61,7 @@ Sessions:
   krill sessions search <query> [--agent <id>] [--cwd <path>] [--limit <n>] [--json]
   krill search <query> [--agent <id>] [--path <worktree>] [--limit <n>] [--json]
   krill handoff --from <id>
-  krill file open|diff <path>
+  krill file open <path>
   krill history clear
   krill ports
 

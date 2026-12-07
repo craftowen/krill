@@ -37,9 +37,30 @@ pub(super) struct ActiveSelectionQuote {
     pub _anchor: Option<Point<Pixels>>,
 }
 
+/// ANSI CSI 이스케이프 시퀀스(`ESC [ … 끝 바이트`)를 지운다. 다른 ESC는 그 글자만 버린다.
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Formats selected text as a Markdown blockquote (`> line` per line + trailing blank line).
 pub(crate) fn format_selection_quote(text: &str) -> Option<String> {
-    let stripped = krill_app_core::pull_request::checks::strip_ansi_codes(text);
+    let stripped = strip_ansi_codes(text);
     let cleaned = krill_term::select::clean_text(&stripped);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
