@@ -3,6 +3,13 @@
 //! agent profiles (MK-037), hooks (MK-038), worktrees (MK-042/043), git changes (MK-053).
 
 /// 파이프가 일찍 닫혀(`krill doctor | head -1`) `BrokenPipe`가 나도 panic(종료 101)하지 않는다.
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        <std::io::Stdout as std::io::Write>::write_fmt(&mut std::io::stdout(), format_args!($($arg)*))
+            .ok();
+    }};
+}
+
 macro_rules! println {
     () => {{
         <std::io::Stdout as std::io::Write>::write_all(&mut std::io::stdout(), b"\n").ok();
