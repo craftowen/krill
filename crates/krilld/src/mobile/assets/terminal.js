@@ -539,6 +539,40 @@ globalThis.MkTerminalCodec = (() => {
   );
 
   const DEFAULT_KEY_ORDER = Object.freeze(KEYS.map((k) => k.id));
+  // Rex-style key bar: symbols on the keys, arrows live on the joystick.
+  const KEY_GLYPHS = Object.freeze({
+      escape: "esc",
+      tab: "⇥",
+      enter: "⏎",
+      shiftTab: "⇤",
+      space: "␣",
+      delete: "⌦",
+    }),
+    ARROW_KEYS = new Set(["arrowUp", "arrowDown", "arrowLeft", "arrowRight"]),
+    RECENT_MAX = 20,
+    // Memory only: composed text can be a password typed at a prompt.
+    recentInputs = [];
+  let hapticSwitch = null;
+  function haptic() {
+    try {
+      if (globalThis.navigator?.vibrate?.(8)) return;
+      // iOS Safari has no vibrate API; toggling a native switch gives the system tap.
+      if (!hapticSwitch && globalThis.document?.body) {
+        hapticSwitch = document.createElement("label");
+        hapticSwitch.className = "haptic-switch";
+        hapticSwitch.setAttribute("aria-hidden", "true");
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.tabIndex = -1;
+        input.setAttribute("switch", "");
+        hapticSwitch.append(input);
+        document.body.append(hapticSwitch);
+      }
+      hapticSwitch?.click?.();
+    } catch {
+      // demock: allow haptics are best-effort and must never block a key press
+    }
+  }
 
   function encodeKey(bytes, mods = false, app = false) {
     const {
@@ -637,6 +671,45 @@ globalThis.MkTerminalCodec = (() => {
       },
     ],
   ];
+  icons.command = [
+    [
+      "path",
+      {
+        d: "M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3",
+      },
+    ],
+  ];
+  icons.compose = [
+    ["path", { d: "M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" }],
+    [
+      "path",
+      {
+        d: "M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z",
+      },
+    ],
+  ];
+  icons.history = [
+    ["path", { d: "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" }],
+    ["path", { d: "M3 3v5h5" }],
+    ["path", { d: "M12 7v5l4 2" }],
+  ];
+  icons.joystick = [
+    ["circle", { cx: "12", cy: "12", r: "10" }],
+    ["circle", { cx: "12", cy: "12", r: "3" }],
+    ["path", { d: "m10 6.5 2-2 2 2" }],
+    ["path", { d: "m10 17.5 2 2 2-2" }],
+    ["path", { d: "m6.5 10-2 2 2 2" }],
+    ["path", { d: "m17.5 10 2 2-2 2" }],
+  ];
+  icons.file = [
+    [
+      "path",
+      {
+        d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z",
+      },
+    ],
+    ["path", { d: "M14 2v4a2 2 0 0 0 2 2h4" }],
+  ];
   icons.direct = [
     ["path", { d: "m6 17 5-5-5-5" }],
     ["path", { d: "m13 17 5-5-5-5" }],
@@ -692,23 +765,26 @@ globalThis.MkTerminalCodec = (() => {
   }
   const FAMILY =
     'ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, "DejaVu Sans Mono", "Liberation Mono", "Symbols Nerd Font Mono", monospace';
+  // Rex-like dark terminal (GitHub Dark ANSI on a slate base).
+  const BG = "#161a22",
+    FG = "#e6ecf3";
   const PALETTE = [
-    "#15161e",
-    "#f7768e",
-    "#9ece6a",
-    "#e0af68",
-    "#7aa2f7",
-    "#bb9af7",
-    "#7dcfff",
-    "#a9b1d6",
-    "#414868",
-    "#f7768e",
-    "#9ece6a",
-    "#e0af68",
-    "#7aa2f7",
-    "#bb9af7",
-    "#7dcfff",
-    "#c0caf5",
+    "#484f58",
+    "#ff7b72",
+    "#3fb950",
+    "#d29922",
+    "#58a6ff",
+    "#bc8cff",
+    "#39c5cf",
+    "#b1bac4",
+    "#6e7681",
+    "#ffa198",
+    "#56d364",
+    "#e3b341",
+    "#79c0ff",
+    "#d2a8ff",
+    "#56d4dd",
+    "#ffffff",
   ];
   const color = (c, fallback) => {
     if (c == null) return fallback;
@@ -1056,33 +1132,60 @@ globalThis.MkTerminalCodec = (() => {
         this.preedit,
       );
       this.dock = make("footer", "command-dock");
+      // session.js parks the tab pill here on phones, right above the key bar.
+      this.dockSlot = make("div", "dock-slot");
       const accessory = (this.accessory = make("div", "accessory-row"));
-      const keybar = make("div", "keybar");
+      const lead = make("div", "key-group key-lead"),
+        trail = make("div", "key-group key-trail");
+      const keybar = make("div", "keybar key-group");
       keybar.setAttribute("role", "toolbar");
       keybar.setAttribute("aria-label", translate("Terminal keys"));
+      this.menu = make("div", "key-menu");
+      this.menu.setAttribute("role", "menu");
+      this.menu.hidden = true;
+      this.menuButton = button(
+        "accessory-key menu-toggle",
+        "Terminal menu",
+        "command",
+      );
       this.directButton = button(
         "accessory-key direct-toggle",
-        "Direct input",
-        "direct",
+        "Compose input",
+        "compose",
       );
+      this.recentButton = button(
+        "accessory-key recent-input",
+        "Recent input",
+        "history",
+      );
+      for (const b of [this.menuButton, this.recentButton]) {
+        b.setAttribute("aria-haspopup", "menu");
+        b.setAttribute("aria-expanded", "false");
+      }
+      lead.append(this.menuButton, this.directButton);
       this.shiftButton = button("accessory-key shift-toggle", "Shift");
+      this.shiftButton.textContent = "⇧";
       this.shiftButton.dataset.keyId = "shift";
       this.shiftButton.dataset.testid = "terminal-key-shift";
       this.shiftButton.setAttribute("aria-pressed", "false");
 
       this.modifierButtons = { shift: this.shiftButton };
-      for (const [name, label] of [
-        ["ctrl", "Ctrl"],
-        ["alt", "Alt"],
+      for (const [name, label, glyph] of [
+        ["ctrl", "Ctrl", "⌃"],
+        ["alt", "Alt", "⌥"],
       ]) {
         const b = (this.modifierButtons[name] = button(
           `accessory-key ${name}-toggle`,
           label,
         ));
+        b.textContent = glyph;
         b.dataset.keyId = name;
         b.dataset.testid = `terminal-key-${name}`;
         b.setAttribute("aria-pressed", "false");
-        this.listen(b, "pointerdown", (e) => e.preventDefault());
+        this.listen(b, "pointerdown", (e) => {
+          e.preventDefault();
+          haptic();
+        });
         this.listen(b, "click", () => this.toggleModifier(name));
       }
 
@@ -1093,37 +1196,45 @@ globalThis.MkTerminalCodec = (() => {
       for (const id of ids) {
         const key = KEYS.find((k) => k.id === id);
         if (!key || (visible && !visible.includes(id))) continue;
+        // The joystick sends arrows; keep them on the bar only when chosen explicitly.
+        if (!visible && ARROW_KEYS.has(id)) continue;
         const b = button("accessory-key", key.label);
+        if (KEY_GLYPHS[id]) b.textContent = KEY_GLYPHS[id];
         b.dataset.keyId = id;
         b.dataset.testid = `terminal-key-${id}`;
         keys.push(b);
         this.bindKey(b, key);
       }
 
-      this.pasteButton = button("accessory-key paste-key", "Paste", "paste");
+      const menuItem = (cls, label, svg) => {
+        const b = button(`key-menu-item ${cls}`, label);
+        b.prepend(icon(svg));
+        b.setAttribute("role", "menuitem");
+        return b;
+      };
+      this.pasteButton = menuItem("paste-key", "Paste", "paste");
       this.pasteButton.dataset.testid = "terminal-paste";
-      this.fitButton = button(
-        "accessory-key display-mode",
-        "Fit to Phone",
-        "monitor",
-      );
+      this.fitButton = menuItem("display-mode", "Fit to Phone", "monitor");
       this.fitButton.dataset.testid = "terminal-display-mode";
       this.fitButton.setAttribute("aria-pressed", "false");
+      this.menuItems = [this.pasteButton, this.fitButton];
       keybar.append(
-        this.directButton,
-        this.pasteButton,
-        this.fitButton,
-        ...keys,
-        this.shiftButton,
+        this.recentButton,
         this.modifierButtons.ctrl,
         this.modifierButtons.alt,
+        this.shiftButton,
+        ...keys,
       );
+      this.joystick = button("accessory-key joystick", "Arrow keys", "joystick");
+      this.joystick.dataset.testid = "terminal-joystick";
+      this.bindJoystick(this.joystick);
 
       this.live = button(
-        "show-keyboard live-focus-target",
+        "accessory-key show-keyboard live-focus-target",
         "Show keyboard",
         "keyboard",
       );
+      this.live.append(icon("dismiss"));
       const liveCopy = make("span", "live-input-copy");
       this.liveTitle = make("strong", undefined, translate("Live input"));
       this.liveSubtitle = make(
@@ -1134,7 +1245,8 @@ globalThis.MkTerminalCodec = (() => {
       this.liveSubtitle.setAttribute("aria-live", "polite");
       liveCopy.append(this.liveTitle, this.liveSubtitle);
       this.live.append(liveCopy);
-      accessory.append(this.live, keybar);
+      trail.append(this.joystick, this.live);
+      accessory.append(lead, keybar, trail);
       const inputRow = (this.inputRow = make("div", "input-row"));
       this.capture = make("textarea", "live-capture");
       this.capture.rows = 1;
@@ -1179,8 +1291,21 @@ globalThis.MkTerminalCodec = (() => {
           translate(hasFile ? "Choose file" : "Choose image file"),
         );
         images.hidden = files.hidden = true;
-        accessory.append(photo);
         accessory.append(images, files);
+        const pick = (picker) => {
+          picker.value = "";
+          (globalThis.KrillMobile?.updates?.pickFile || ((p) => p.click()))(
+            picker,
+          );
+        };
+        const insertPhoto = menuItem("insert-photo", "Insert photo", "photo");
+        this.listen(insertPhoto, "click", () => pick(images));
+        this.menuItems.push(insertPhoto);
+        if (hasFile) {
+          const insertFile = menuItem("insert-file", "Insert file", "file");
+          this.listen(insertFile, "click", () => pick(files));
+          this.menuItems.push(insertFile);
+        }
         let held = false,
           timer;
         this.listen(photo, "pointerdown", () => {
@@ -1203,10 +1328,7 @@ globalThis.MkTerminalCodec = (() => {
           clearTimeout(timer);
           const picker = held ? files : images;
           held = false;
-          picker.value = "";
-          (globalThis.KrillMobile?.updates?.pickFile || ((p) => p.click()))(
-            picker,
-          );
+          pick(picker);
         });
         this.listen(this.abort.signal, "abort", () => clearTimeout(timer));
         const isImageFile = (file) => {
@@ -1235,12 +1357,8 @@ globalThis.MkTerminalCodec = (() => {
           });
       }
       if (this.options.onEditKeys) {
-        const edit = button(
-          "accessory-key edit-keys",
-          "Edit terminal keys",
-          "edit",
-        );
-        keybar.append(edit);
+        const edit = menuItem("edit-keys", "Edit terminal keys", "edit");
+        this.menuItems.push(edit);
         this.listen(edit, "click", () => this.options.onEditKeys());
       }
       this.question = make("section", "terminal-question");
@@ -1248,7 +1366,31 @@ globalThis.MkTerminalCodec = (() => {
       this.question.setAttribute("aria-label", translate("Choose an answer"));
       this.question.dataset.testid = "terminal-question";
       accessory.append(this.capture);
-      this.dock.append(this.question, accessory, inputRow);
+      // Closed, the menu still holds the ⌘ items so their state stays current.
+      this.menu.append(...this.menuItems);
+      this.dock.append(
+        this.question,
+        this.menu,
+        this.dockSlot,
+        accessory,
+        inputRow,
+      );
+      this.listen(this.menuButton, "click", () =>
+        this.openMenu(this.menuButton, this.menuItems),
+      );
+      this.listen(this.recentButton, "click", () =>
+        this.openMenu(this.recentButton, this.recentItems()),
+      );
+      this.listen(this.menu, "click", (e) => {
+        if (e.target?.closest?.(".key-menu-item") !== null) this.closeMenu();
+      });
+      this.listen(globalThis.document || globalThis, "pointerdown", (e) => {
+        if (
+          !this.menu.hidden &&
+          !e.target?.closest?.(".key-menu,.menu-toggle,.recent-input")
+        )
+          this.closeMenu();
+      });
       this.root.append(this.frame, this.dock);
       this.listen(this.historyButton, "click", () =>
         this.guard(() => this.loadHistory()),
@@ -1321,6 +1463,9 @@ globalThis.MkTerminalCodec = (() => {
       for (const b of [
         this.live,
         this.directButton,
+        this.menuButton,
+        this.recentButton,
+        this.joystick,
         this.pasteButton,
         this.fitButton,
         this.shiftButton,
@@ -1331,6 +1476,7 @@ globalThis.MkTerminalCodec = (() => {
       this.listen(this.fitButton, "click", () =>
         this.guard(() => this.fitToPhone()),
       );
+      this.listen(this.shiftButton, "pointerdown", haptic);
       this.listen(this.shiftButton, "click", () => this.toggleShift());
       this.listen(this.directButton, "click", () =>
         this.setInputMode(this.inputMode === "direct" ? "buffered" : "direct"),
@@ -2275,10 +2421,127 @@ globalThis.MkTerminalCodec = (() => {
       this.repeatToken = (this.repeatToken || 0) + 1;
       this.heldPointer = null;
     }
+    openMenu(anchor, items) {
+      const reopen = this.menu.hidden || this.menuAnchor !== anchor;
+      this.closeMenu();
+      if (!reopen) return;
+      this.menu.replaceChildren(...items);
+      this.menu.dataset.anchor = anchor === this.menuButton ? "lead" : "keys";
+      this.menuAnchor = anchor;
+      anchor.setAttribute("aria-expanded", "true");
+      this.menu.hidden = false;
+    }
+    closeMenu() {
+      if (this.menu.hidden) return;
+      this.menu.hidden = true;
+      if (this.menuAnchor !== this.menuButton)
+        this.menu.replaceChildren(...this.menuItems);
+      this.menuAnchor?.setAttribute("aria-expanded", "false");
+      this.menuAnchor = null;
+    }
+    recentItems() {
+      const recent = recentInputs;
+      if (!recent.length) {
+        const empty = button("key-menu-item recent-empty", "No recent input");
+        empty.disabled = true;
+        return [empty];
+      }
+      return recent.map((text) => {
+        const b = button("key-menu-item recent-item", text);
+        b.setAttribute("role", "menuitem");
+        // Recent input comes back into the composer, never straight to the PTY.
+        this.listen(b, "click", () => {
+          this.closeMenu();
+          this.setInputMode("buffered");
+          this.bufferedVersion = (this.bufferedVersion || 0) + 1;
+          this.command.value = text;
+          drafts.set(this.stateKey, text);
+          this.sizeCommand();
+          this.focus();
+        });
+        return b;
+      });
+    }
+    rememberRecent(text) {
+      const at = recentInputs.indexOf(text);
+      if (at >= 0) recentInputs.splice(at, 1);
+      recentInputs.unshift(text);
+      recentInputs.length = Math.min(recentInputs.length, RECENT_MAX);
+    }
+    bindJoystick(el) {
+      const ARROWS = {
+        up: "arrowUp",
+        down: "arrowDown",
+        left: "arrowLeft",
+        right: "arrowRight",
+      };
+      let origin = null,
+        dir = null,
+        timer = 0;
+      const stop = () => {
+        clearTimeout(timer);
+        timer = 0;
+        origin = dir = null;
+        el.style.setProperty("--jx", "0px");
+        el.style.setProperty("--jy", "0px");
+        delete el.dataset.dir;
+      };
+      const step = (d) => {
+        haptic();
+        this.guard(() => this.sendKey(ARROWS[d]));
+      };
+      const repeat = (d, delay) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (dir !== d || this.disposed) return;
+          step(d);
+          repeat(d, 70);
+        }, delay);
+      };
+      this.listen(el, "pointerdown", (e) => {
+        e.preventDefault();
+        if (e.button !== 0) return;
+        origin = { x: e.clientX ?? 0, y: e.clientY ?? 0 };
+        el.setPointerCapture?.(e.pointerId);
+      });
+      this.listen(el, "pointermove", (e) => {
+        if (!origin) return;
+        const dx = (e.clientX ?? 0) - origin.x,
+          dy = (e.clientY ?? 0) - origin.y,
+          r = Math.hypot(dx, dy),
+          k = r ? Math.min(r, 8) / r : 0;
+        el.style.setProperty("--jx", `${dx * k}px`);
+        el.style.setProperty("--jy", `${dy * k}px`);
+        const d =
+          r < 12
+            ? null
+            : Math.abs(dx) > Math.abs(dy)
+              ? dx > 0
+                ? "right"
+                : "left"
+              : dy > 0
+                ? "down"
+                : "up";
+        if (d === dir) return;
+        dir = d;
+        clearTimeout(timer);
+        if (!d) {
+          delete el.dataset.dir;
+          return;
+        }
+        el.dataset.dir = d;
+        step(d);
+        repeat(d, 350);
+      });
+      for (const event of ["pointerup", "pointercancel", "lostpointercapture"])
+        this.listen(el, event, stop);
+      this.listen(this.abort.signal, "abort", stop);
+    }
     bindKey(el, key) {
       this.listen(el, "pointerdown", (e) => {
         e.preventDefault();
         if (e.button !== 0) return;
+        haptic();
         this.stopRepeat();
         if (!key.repeatable) return;
         this.heldPointer = e.pointerId;
@@ -2586,6 +2849,7 @@ globalThis.MkTerminalCodec = (() => {
         this.guard(async () => {
           try {
             await this.input(bytes + "\r");
+            this.rememberRecent(value);
             if (
               !this.disposed &&
               generation === this.generation &&
@@ -2620,19 +2884,15 @@ globalThis.MkTerminalCodec = (() => {
       this.live.hidden = false;
       this.form.hidden = direct;
       this.inputRow.hidden = direct;
+      // Direct typing goes straight to the PTY; the composer is where photos attach.
       if (this.photo) {
         this.photo.remove();
-        if (direct) this.accessory.append(this.photo);
-        else {
+        if (!direct) {
           this.sendButton.remove();
           this.form.append(this.photo, this.sendButton);
         }
       }
-      this.directButton.title = translate(
-        direct ? "Direct input" : "Buffered input",
-      );
-      this.directButton.setAttribute("aria-label", this.directButton.title);
-      this.directButton.setAttribute("aria-pressed", String(direct));
+      this.directButton.setAttribute("aria-pressed", String(!direct));
       this.updateLiveInput();
       if (!direct) this.sizeCommand();
     }
@@ -3231,7 +3491,7 @@ globalThis.MkTerminalCodec = (() => {
       this.cellWidth = (8 * this.fontSize) / 13;
       this.cellHeight = (18 * this.fontSize) / 13;
 
-      this.ctx.font = `300 ${this.fontSize}px ${FAMILY}`;
+      this.ctx.font = `400 ${this.fontSize}px ${FAMILY}`;
       this.font = null;
       const glyph = this.ctx.measureText?.("M")?.width,
         wide = this.ctx.measureText?.("한")?.width;
@@ -3240,7 +3500,7 @@ globalThis.MkTerminalCodec = (() => {
         st.fontSize = `${this.fontSize}px`;
         st.lineHeight = `${this.cellHeight}px`;
         st.fontFamily = FAMILY;
-        st.fontWeight = "300";
+        st.fontWeight = "400";
         if (glyph > 0) st.letterSpacing = `${this.cellWidth - glyph}px`;
         if (wide > 0)
           st.setProperty("--wide-spacing", `${2 * this.cellWidth - wide}px`);
@@ -3836,7 +4096,10 @@ globalThis.MkTerminalCodec = (() => {
       );
       this.fitButton.setAttribute("aria-label", this.fitButton.title);
       this.fitButton.setAttribute("aria-pressed", String(this.fit));
-      this.fitButton.replaceChildren(icon(this.fit ? "smartphone" : "monitor"));
+      this.fitButton.replaceChildren(
+        icon(this.fit ? "smartphone" : "monitor"),
+        this.fitButton.title,
+      );
     }
     async fitToPhone(enabled = !this.fit, save = true) {
       if (!this.ready) throw Error("Wait for the live terminal to connect");
@@ -4308,7 +4571,7 @@ globalThis.MkTerminalCodec = (() => {
           if (cur.w) s.style.letterSpacing = "var(--wide-spacing)";
           if (cur.fg) s.style.color = cur.fg;
           if (cur.bg) s.style.backgroundColor = cur.bg;
-          if (st & 1) s.style.fontWeight = "500";
+          if (st & 1) s.style.fontWeight = "600";
           if (st & 2) s.style.fontStyle = "italic";
           if (st & 128) s.style.opacity = ".65";
           if (st & 96) {
@@ -4329,12 +4592,12 @@ globalThis.MkTerminalCodec = (() => {
             !styled || f & 256
               ? null
               : f & 4
-                ? color(c.bg, "#1a1b26")
+                ? color(c.bg, BG)
                 : color(c.fg, null),
           bg = !styled
             ? null
             : f & 4
-              ? color(c.fg, "#c0caf5")
+              ? color(c.fg, FG)
               : color(c.bg, null),
           ul = st & 32 ? color(c.underline, null) : null,
           k = `${w ? 1 : 0}|${fg || ""}|${bg || ""}|${ul || ""}|${st}`;
@@ -5068,7 +5331,7 @@ globalThis.MkTerminalCodec = (() => {
       this.cursorKey = cursorKey;
       this.cursorLine = cursor?.line;
       if (moved) this.syncLatest();
-      ctx.fillStyle = "#1a1b26";
+      ctx.fillStyle = BG;
       if (full) ctx.fillRect(0, 0, cssW, cssH);
       else
         for (const y of dirty) if (y < m.lines) ctx.fillRect(0, y * h, cssW, h);
@@ -5085,7 +5348,7 @@ globalThis.MkTerminalCodec = (() => {
           if (!runText) return;
           ctx.fillStyle = runFg;
           ctx.globalAlpha = runFlags & 128 ? 0.65 : 1;
-          const face = `${runFlags & 2 ? "italic " : ""}${runFlags & 1 ? "500" : "300"} ${font}px ${FAMILY}`;
+          const face = `${runFlags & 2 ? "italic " : ""}${runFlags & 1 ? "600" : "400"} ${font}px ${FAMILY}`;
           if (face !== this.font) {
             ctx.font = face;
             this.font = face;
@@ -5112,10 +5375,10 @@ globalThis.MkTerminalCodec = (() => {
             f = c.flags;
           if (f & 16) continue;
           const width = f & 8 ? w * 2 : w;
-          let fg = color(c.fg, "#c0caf5"),
-            bg = color(c.bg, "#1a1b26");
+          let fg = color(c.fg, FG),
+            bg = color(c.bg, BG);
           if (f & 4) [fg, bg] = [bg, fg];
-          if (bg !== "#1a1b26") {
+          if (bg !== BG) {
             ctx.fillStyle = bg;
             ctx.fillRect(x * w, y * h, width, h);
           }
@@ -5127,7 +5390,7 @@ globalThis.MkTerminalCodec = (() => {
             flushRun();
             ctx.fillStyle = fg;
             ctx.globalAlpha = f & 128 ? 0.65 : 1;
-            const face = `${f & 2 ? "italic " : ""}${f & 1 ? "500" : "300"} ${font}px ${FAMILY}`;
+            const face = `${f & 2 ? "italic " : ""}${f & 1 ? "600" : "400"} ${font}px ${FAMILY}`;
             if (face !== this.font) {
               ctx.font = face;
               this.font = face;
@@ -5169,14 +5432,14 @@ globalThis.MkTerminalCodec = (() => {
         flushRun();
       }
       if (cursor && (full || dirty.has(cursor.line))) {
-        ctx.fillStyle = "#c0caf5";
+        ctx.fillStyle = FG;
         const x = cursor.column * w,
           y = cursor.line * h,
           cw = m.rows[cursor.line]?.[cursor.column]?.flags & 8 ? w * 2 : w;
         if (cursor.shape === 2) ctx.fillRect(x, y, Math.max(1, font / 13), h);
         else if (cursor.shape === 1) ctx.fillRect(x, y + h - 2, cw, 2);
         else {
-          ctx.strokeStyle = "#c0caf5";
+          ctx.strokeStyle = FG;
           ctx.strokeRect(x + 0.5, y + 0.5, cw - 1, h - 1);
         }
       }
@@ -5402,8 +5665,10 @@ globalThis.MkTerminalCodec = (() => {
     mount(root, options) {
       const instance = new Terminal(root, options);
       instances.add(instance);
-      return Object.freeze(
-        Object.fromEntries(
+      return Object.freeze({
+        // Slot above the key bar where the session screen may park its tab pill.
+        dockSlot: instance.dockSlot,
+        ...Object.fromEntries(
           [
             "unmount",
             "reconnect",
@@ -5424,7 +5689,7 @@ globalThis.MkTerminalCodec = (() => {
             "text",
           ].map((name) => [name, instance[name].bind(instance)]),
         ),
-      );
+      });
     },
   });
 })();

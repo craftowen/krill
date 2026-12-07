@@ -113,6 +113,7 @@ function fixture(
     viewport = new EventTarget(),
     windowEvents = new EventTarget();
   wide.matches = tablet;
+  const dockSlots = !!options.dockSlot;
   let clock = 0,
     id = 0;
   let resize;
@@ -178,6 +179,10 @@ function fixture(
               });
             },
           };
+          if (dockSlots) {
+            h.dockSlot = new Element("div", undefined, "dock-slot");
+            root.append(h.dockSlot);
+          }
           mounts.push(h);
           options.onStatus({ phase: "connecting" });
           return h;
@@ -1824,6 +1829,44 @@ function testSessionUiUxFixes() {
   f.view.cleanup();
   console.log("PASS ST-1..ST-8 session UI/UX regressions: visibility-before-hide, heading clamp, screen-text autofocus/fallback, summary ARIA, dynamic tab-add, teardown cleanup");
 }
+function testRexDockTabs() {
+  const f = fixture(
+    [
+      { id: 7, state: "Working", branch: null },
+      { id: 8, state: "Waiting", branch: null },
+    ],
+    undefined,
+    false,
+    {},
+    { dockSlot: true },
+  );
+  const tabs = f.root
+    .descendants()
+    .find((n) => String(n.className || "").split(" ").includes("session-tabs"));
+  assert.equal(
+    tabs.parentElement,
+    f.mounts.at(-1).dockSlot,
+    "phone tabs sit in the terminal dock, above the key bar",
+  );
+  assert.equal(tabs.dataset.dock, "true");
+  f.buttons
+    .filter((b) => b.className === "session-tab")
+    .at(-1)
+    .action();
+  assert.equal(
+    tabs.parentElement,
+    f.mounts.at(-1).dockSlot,
+    "the pill follows the newly shown terminal",
+  );
+  f.wide.matches = true;
+  f.wide.dispatchEvent(new Event("change"));
+  assert.notEqual(tabs.parentElement, f.mounts.at(-1).dockSlot);
+  assert.equal(tabs.dataset.dock, undefined, "wide screens keep the top tab bar");
+  f.wide.matches = false;
+  f.wide.dispatchEvent(new Event("change"));
+  assert.equal(tabs.parentElement, f.mounts.at(-1).dockSlot);
+  console.log("PASS Rex dock tabs: phone pill above the key bar, follows tabs, wide keeps the top bar");
+}
 function testTabSwitchKeepsScreen() {
   const f = fixture([
     { id: 7, state: "Working", branch: null },
@@ -1982,6 +2025,7 @@ async function main() {
   testImeDefersSnapshotUpdates();
   testSessionBackSkipsSessionHistory();
   testTabSwitchKeepsScreen();
+  testRexDockTabs();
   testSessionUiUxFixes();
   {
     const f = fixture([

@@ -3504,7 +3504,7 @@ async function v0334MobileFixesRegressions(){
  const lightBlock=css.match(/:root\[data-theme=light\]\{([^}]*)\}/)?.[1]||'';
  const mediaLightBlock=css.match(/@media\(prefers-color-scheme:light\)\{:root:not\(\[data-theme=dark\]\):not\(\[data-theme=light\]\)\{([^}]*)\}\}/)?.[1]||'';
  assert(!lightBlock.includes('--terminal-muted:')&&!mediaLightBlock.includes('--terminal-muted:'),'MOB-09: Light theme does not darken --terminal-muted over always-dark --terminal-bg');
- assert(ratio('#a9b1d6','#1a1b26')>=4.5,'MOB-09: terminal-muted contrast >= 4.5:1');
+ assert(ratio('#8b949e','#161a22')>=4.5,'MOB-09: terminal-muted contrast >= 4.5:1');
  const lightWorking=lightBlock.match(/--status-working:(#[0-9a-fA-F]{6})/)?.[1];
  const lightWaiting=lightBlock.match(/--status-waiting:(#[0-9a-fA-F]{6})/)?.[1];
  assert(lightWorking&&lightWaiting,'MOB-24: Light status tokens defined');

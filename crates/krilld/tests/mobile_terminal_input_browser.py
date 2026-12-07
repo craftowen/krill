@@ -86,11 +86,14 @@ globalThis.handle=null;mountCase();
             assert evaluate('document.querySelector(".command-input").value') == 'keep this draft'
             browser('fill', '.command-input', '')
             browser('click', '.direct-toggle')
+            browser('click', '.menu-toggle')
             browser('click', '.display-mode')
+            assert evaluate('document.querySelector(".key-menu").hidden'), 'choosing a ⌘ item closes the menu'
             assert evaluate('document.querySelector(".display-mode").disabled')
             assert evaluate('socket.sent.filter(a=>a[4]===0x17).at(-1)[5]') == 1
             evaluate('socket.frame(0x2c,MkTerminalCodec.v(0));true')
             wait('document.querySelector(".display-mode").ariaPressed==="true"')
+            browser('click', '.menu-toggle')
             browser('click', '.display-mode')
             assert evaluate('[...socket.sent.filter(a=>a[4]===0x17).at(-1).slice(5)]') == [0, 2, 0]
             evaluate('socket.frame(0x2c,MkTerminalCodec.v(0));true')
@@ -120,10 +123,10 @@ globalThis.handle=null;mountCase();
             browser('set', 'viewport', '390', '844')
             evaluate('mountCase(7);true')
             wait('document.querySelector(".terminal-mount").dataset.phase==="ready"')
-            expected = ['escape', 'tab', 'enter', 'shiftTab', 'space', 'backspace',
-                        'delete', 'arrowUp', 'arrowDown', 'arrowLeft', 'arrowRight']
-            assert evaluate('[...document.querySelector(".keybar").children].slice(3,14).map(n=>n.dataset.keyId)') == expected
-            assert evaluate('document.querySelector(".direct-toggle svg path").getAttribute("d")') == 'm6 17 5-5-5-5'
+            expected = ['escape', 'tab', 'enter', 'shiftTab', 'space', 'backspace', 'delete']
+            assert evaluate('[...document.querySelector(".keybar").children].slice(4,11).map(n=>n.dataset.keyId)') == expected
+            assert evaluate('!!document.querySelector(".joystick") && !document.querySelector(".keybar [data-key-id^=arrow]")')
+            assert evaluate('document.querySelector(".direct-toggle svg path").getAttribute("d")') == 'M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7'
             browser('click', '.live-focus-target')
             browser('keyboard', 'type', 'hello')
             wait('document.querySelector(".live-input-copy small").textContent==="hello"')
