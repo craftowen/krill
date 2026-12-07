@@ -281,7 +281,11 @@ def main():
                 browser('screenshot',str(evidence/'live-grid.png'))
                 for key_id, encoded in [('escape','1b'),('tab','09'),('enter','0d'),('shiftTab','1b5b5a'),('space','20'),('backspace','7f'),('delete','1b5b337e'),('arrowUp','1b5b41'),('arrowDown','1b5b42'),('arrowLeft','1b5b44'),('arrowRight','1b5b43'),('ctrlC','03'),('ctrlD','04'),('ctrlL','0c'),('ctrlZ','1a'),('ctrlR','12'),('ctrlA','01'),('ctrlE','05'),('ctrlW','17'),('ctrlU','15')]:
                     selector = f'.keybar [data-key-id="{key_id}"]'
-                    evaluate(f'document.querySelector({json.dumps(selector)}).click();true')
+                    if key_id.startswith('arrow'):
+                        # Arrows moved from the key bar to the joystick; send them the same way it does.
+                        evaluate(f'KrillMobile.activeTerminal.sendKey({json.dumps(key_id)});true')
+                    else:
+                        evaluate(f'document.querySelector({json.dumps(selector)}).click();true')
                     wait(f'document.querySelector(".terminal-grid").getAttribute("aria-label").includes("KEYS:{encoded}")')
                 evaluate('KrillMobile.activeTerminal.fitToPhone();true')
                 wait('document.querySelector(".display-mode").getAttribute("aria-pressed")==="true"')
