@@ -3067,3 +3067,75 @@ test("MOB-3: prompt, bots.chat.open, and bots.suggestions.start use 45s LONG_RPC
     h.transport.close();
   }
 });
+
+test("navigator.connection change while connecting aborts stale attempt and reconnects without throwing", async () => {
+  const h = harness();
+  h.transport.connect();
+  await flush();
+  assert.equal(h.sockets.length, 1);
+  const first = h.sockets[0];
+  h.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(first.closed, true, "stale connecting socket is closed on network change");
+  assert.equal(h.sockets.length, 2, "network change opens a fresh socket immediately");
+  await h.advance(h.sockets[1]);
+  h.response(h.sockets[1], { sessions: [] });
+  await flush();
+  assert.equal(h.transport.ready, true);
+  h.transport.close();
+});
+
+test("navigator.connection change while disconnected or mid-RPC resumes without throwing", async () => {
+  // 1) Disconnected and waiting in retry backoff
+  const h1 = harness();
+  h1.transport.connect();
+  await flush();
+  h1.sockets[0].emit("close", {});
+  await flush();
+  assert.equal(h1.transport.ready, false);
+  const before = h1.sockets.length;
+  h1.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(h1.sockets.length, before + 1, "disconnected transport reconnects immediately on network change");
+  await h1.advance(h1.sockets.at(-1));
+  h1.response(h1.sockets.at(-1), { sessions: [] });
+  await flush();
+  assert.equal(h1.transport.ready, true);
+  h1.transport.close();
+
+  // 2) Connected with an in-flight RPC
+  const h2 = harness(),
+    { pending, socket } = await h2.start(4);
+  h2.transport.setActive(false);
+  h2.response(socket, { sessions: [] });
+  await pending;
+  const inflight = h2.transport.rpc({ action: "git" });
+  inflight.catch(() => {});
+  await flush();
+  const countBefore = h2.sockets.length;
+  h2.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(socket.closed, true, "in-flight RPC socket is replaced on network change");
+  assert.equal(h2.sockets.length, countBefore + 1, "new socket opened for network change during RPC");
+  await h2.advance(h2.sockets.at(-1));
+  h2.response(h2.sockets.at(-1), { sessions: [] });
+  await flush();
+  assert.equal(h2.transport.ready, true);
+  h2.transport.close();
+});
+
+test("navigator.connection change probes a connected socket even without an active feed", async () => {
+  const h = harness(),
+    { pending, socket } = await h.start(4);
+  h.transport.setActive(false);
+  h.response(socket, { sessions: [] });
+  await pending;
+  await flush();
+  const sent = socket.sent.length;
+  h.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(socket.sent.length, sent + 1, "probe sent immediately even when armed === 0");
+  await h.tick(8000);
+  assert.equal(h.transport.ready, false, "unanswered probe drops dead socket");
+  h.transport.close();
+});

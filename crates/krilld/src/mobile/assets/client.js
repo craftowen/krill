@@ -1882,9 +1882,9 @@
       }
       globalThis.document?.addEventListener?.("visibilitychange", visibility);
       // 다른 요청이 진행 중이면 그 요청의 마감이 이미 연결을 확인한다.
-      function probe() {
+      function probe(force = !1) {
         const current = generation;
-        if (connected && armed > 0 && !globalThis.document?.hidden && !pendingRpc)
+        if (connected && (force || armed > 0) && !globalThis.document?.hidden && !pendingRpc)
           return refresh(!0).catch((e) => {
             connected && current === generation && options.onError?.(e);
           });
@@ -1895,7 +1895,7 @@
           resume("network");
           return;
         }
-        probe();
+        probe(!0);
       }
       globalThis.navigator?.connection?.addEventListener?.("change", onConnectionChange);
       // 숨은 탭은 갱신하지 않고(복귀 시 resume이 즉시 갱신), 라이브 터미널이 열려 있으면 화면 스트림이 주가 되므로 간격을 늘린다.
@@ -2647,6 +2647,51 @@
         reconnect(false);
         return true;
       }
+      function resume(stale) {
+        if (!connected) {
+          // An attempt started before the background may be stuck on a dead path; the 1013 wait still holds.
+          if (stale && connecting && !authBlocked) {
+            reconnect(!1);
+            return;
+          }
+          ((retryDelay = 1e3), connect());
+          return;
+        }
+        // A changed network leaves the socket on the old path, so it is replaced at once. After a long
+        // background an open socket is asked once with the probe deadline instead of being dropped.
+        if (stale === "network" || !socket || socket.readyState > 1) {
+          reconnect(!1);
+          return;
+        }
+        // The idle spare socket is the first to lose its NAT mapping, so a long background replaces it.
+        (stale ||
+          !warm ||
+          warm.socket.readyState === 2 ||
+          warm.socket.readyState === 3 ||
+          warm.socket.closed) &&
+          (clearWarm(!0), warmTerminal());
+        const current = generation;
+        if (stale) {
+          // The probe may queue behind an earlier request, so liveness is judged by any inbound frame.
+          const since = received;
+          clearTimeout(resumeTimer);
+          resumeTimer = setTimeout(() => {
+            if (
+              connected &&
+              current === generation &&
+              received === since &&
+              !globalThis.document?.hidden
+            ) {
+              const error = transportClosed("Disconnected. Reconnecting\u2026");
+              error.diagnosticReason = "timeout";
+              disconnect(error);
+            }
+          }, PROBE_DEADLINE);
+        }
+        refresh(!!stale).catch((e) => {
+          connected && current === generation && options.onError?.(e);
+        });
+      }
       return {
         connect,
         rpc,
@@ -2699,51 +2744,7 @@
         prewarmTerminal() {
           warmTerminal(!0);
         },
-        resume(stale) {
-          if (!connected) {
-            // An attempt started before the background may be stuck on a dead path; the 1013 wait still holds.
-            if (stale && connecting && !authBlocked) {
-              reconnect(!1);
-              return;
-            }
-            ((retryDelay = 1e3), connect());
-            return;
-          }
-          // A changed network leaves the socket on the old path, so it is replaced at once. After a long
-          // background an open socket is asked once with the probe deadline instead of being dropped.
-          if (stale === "network" || !socket || socket.readyState > 1) {
-            reconnect(!1);
-            return;
-          }
-          // The idle spare socket is the first to lose its NAT mapping, so a long background replaces it.
-          (stale ||
-            !warm ||
-            warm.socket.readyState === 2 ||
-            warm.socket.readyState === 3 ||
-            warm.socket.closed) &&
-            (clearWarm(!0), warmTerminal());
-          const current = generation;
-          if (stale) {
-            // The probe may queue behind an earlier request, so liveness is judged by any inbound frame.
-            const since = received;
-            clearTimeout(resumeTimer);
-            resumeTimer = setTimeout(() => {
-              if (
-                connected &&
-                current === generation &&
-                received === since &&
-                !globalThis.document?.hidden
-              ) {
-                const error = transportClosed("Disconnected. Reconnecting\u2026");
-                error.diagnosticReason = "timeout";
-                disconnect(error);
-              }
-            }, PROBE_DEADLINE);
-          }
-          refresh(!!stale).catch((e) => {
-            connected && current === generation && options.onError?.(e);
-          });
-        },
+        resume,
         onRouteChange(fn) {
           routeListeners.add(fn);
           return () => routeListeners.delete(fn);
