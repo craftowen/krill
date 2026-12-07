@@ -556,7 +556,7 @@ fn default_dark_theme_ignores_light_os_appearance_and_explicit_modes_work(cx: &m
     cx.update(|cx| {
         assert_eq!(current(cx).theme, ThemeChoice::Dark);
         assert_eq!(cx.theme().mode, ThemeMode::Dark);
-        assert_eq!(crate::ui::palette(cx), &crate::ui::GRAPHITE);
+        assert_eq!(crate::ui::palette(cx), &crate::ui::MIDNIGHT);
     });
     for appearance in [
         gpui::WindowAppearance::Light,
@@ -566,7 +566,7 @@ fn default_dark_theme_ignores_light_os_appearance_and_explicit_modes_work(cx: &m
         cx.run_until_parked();
         cx.update(|cx| {
             assert_eq!(cx.theme().mode, ThemeMode::Dark);
-            assert_eq!(crate::ui::palette(cx), &crate::ui::GRAPHITE);
+            assert_eq!(crate::ui::palette(cx), &crate::ui::MIDNIGHT);
         });
     }
 
@@ -596,7 +596,7 @@ fn default_dark_theme_ignores_light_os_appearance_and_explicit_modes_work(cx: &m
     cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(cx.theme().mode, ThemeMode::Dark);
-        assert_eq!(crate::ui::palette(cx), &crate::ui::GRAPHITE);
+        assert_eq!(crate::ui::palette(cx), &crate::ui::MIDNIGHT);
     });
     let saved_system =
         Settings::parse(&fs::read_to_string(d.join(SETTINGS_FILE)).unwrap()).unwrap();
@@ -9326,7 +9326,7 @@ fn terminal_themes_toml_roundtrip_and_mode_resolution() {
     let mut s = Settings::default();
     assert_eq!(
         s.terminal_theme_dark,
-        crate::ui::terminal_themes::KRILL_GRAPHITE
+        crate::ui::terminal_themes::GITHUB_DARK
     );
     assert_eq!(
         s.terminal_theme_light,
@@ -9334,11 +9334,10 @@ fn terminal_themes_toml_roundtrip_and_mode_resolution() {
     );
     assert!(s.terminal_use_separate_light_theme);
     assert!(s.terminal_custom_themes.is_empty());
-    // 기본값은 기본 앱 테마의 짝이다: 다크 → 흑연 터미널, 라이트 → Builtin Tango Light.
+    // 기본값은 기본 앱 테마의 짝이다: 다크 → GitHub Dark, 라이트 → Builtin Tango Light.
     assert_eq!(
         Some(crate::ui::terminal_theme_for_mode(ThemeMode::Dark, &s)),
-        crate::ui::builtin_terminal_theme(crate::ui::terminal_themes::KRILL_GRAPHITE)
-            .map(|b| b.theme)
+        crate::ui::builtin_terminal_theme(crate::ui::terminal_themes::GITHUB_DARK).map(|b| b.theme)
     );
     assert_eq!(
         crate::ui::terminal_theme_for_mode(ThemeMode::Light, &s),
@@ -10111,10 +10110,10 @@ fn ui_theme_menus_switch_palette_and_follow_paired_terminal_theme(cx: &mut TestA
     };
 
     vcx.update(|_, cx| {
-        assert_eq!(current(cx).ui_theme_dark, DarkUiTheme::Graphite);
-        assert_eq!(crate::ui::palette(cx), &crate::ui::GRAPHITE);
+        assert_eq!(current(cx).ui_theme_dark, DarkUiTheme::Midnight);
+        assert_eq!(crate::ui::palette(cx), &crate::ui::MIDNIGHT);
     });
-    choose(vcx, "dark", 12);
+    choose(vcx, "dark", 13);
     vcx.update(|_, cx| {
         let s = current(cx);
         assert_eq!(s.ui_theme_dark, DarkUiTheme::Glow);
@@ -10131,7 +10130,7 @@ fn ui_theme_menus_switch_palette_and_follow_paired_terminal_theme(cx: &mut TestA
     // 사용자가 고른 터미널 테마는 앱 테마를 바꿔도 그대로 둔다.
     vcx.update(|_, cx| edit(cx, |s| s.terminal_theme_dark = "Dracula".to_owned()));
     vcx.run_until_parked();
-    choose(vcx, "dark", 10);
+    choose(vcx, "dark", 11);
     vcx.update(|_, cx| {
         let s = current(cx);
         assert_eq!(s.ui_theme_dark, DarkUiTheme::Abyss);
@@ -10193,9 +10192,9 @@ fn appearance_swatch_board_follows_theme_mode_and_keeps_color_area(cx: &mut Test
             assert!(chip.right() <= preview.right(), "{chip:?} {preview:?}");
         }
     }
-    // 기본 다크 테마 흑연은 ALL의 다섯째(4)다.
-    assert!(vcx.debug_bounds("ui-theme-swatch-dark-4-check").is_some());
-    assert!(vcx.debug_bounds("ui-theme-swatch-dark-0-check").is_none());
+    // 기본 다크 테마 자정은 ALL의 첫째(0)다.
+    assert!(vcx.debug_bounds("ui-theme-swatch-dark-0-check").is_some());
+    assert!(vcx.debug_bounds("ui-theme-swatch-dark-5-check").is_none());
 
     // 넓으면 7열.
     vcx.simulate_resize(size(px(1400.), px(2400.)));
@@ -10250,7 +10249,7 @@ fn appearance_imported_terminal_theme_shows_name_and_keeps_app_theme(cx: &mut Te
         let s = current(cx);
         assert_eq!(s.terminal_theme_dark, "custom:warp:dune");
         assert_eq!(s.unpaired_terminal_theme(ThemeMode::Dark), Some("Dune"));
-        assert_eq!(s.ui_theme_dark, DarkUiTheme::Graphite);
+        assert_eq!(s.ui_theme_dark, DarkUiTheme::Midnight);
     });
     assert!(vcx.debug_bounds("ui-theme-dark-terminal").is_some());
     let at = vcx.debug_bounds("ui-theme-dark-match").unwrap().center();
@@ -10536,15 +10535,15 @@ fn quick_command_duplicates_edit_and_remove_the_row_that_was_pressed(cx: &mut Te
     fs::remove_dir_all(d).ok();
 }
 
-/// 앱 테마 키가 없으면 새 기본값 흑연·클래식을 쓰고, 저장된 선택값은 계속 읽는다.
+/// 앱 테마 키가 없으면 새 기본값 자정·클래식을 쓰고, 저장된 선택값은 계속 읽는다.
 #[test]
 fn settings_without_ui_theme_keys_use_default_themes() {
     let s = Settings::parse("theme = \"light\"").unwrap();
-    assert_eq!(s.ui_theme_dark, DarkUiTheme::Graphite);
+    assert_eq!(s.ui_theme_dark, DarkUiTheme::Midnight);
     assert_eq!(s.ui_theme_light, LightUiTheme::Classic);
     assert_eq!(
         s.terminal_theme_dark,
-        crate::ui::terminal_themes::KRILL_GRAPHITE
+        crate::ui::terminal_themes::GITHUB_DARK
     );
     assert_eq!(
         s.terminal_theme_light,

@@ -1249,6 +1249,8 @@
       tabs.append(add);
     }
     screen.append(tabs);
+    // Set once `wide` exists; until then the tab bar stays in the header slot.
+    let tabsPlaceable = false;
     const panels = el("div", undefined, "session-panels"),
       primaryPane = el("section", undefined, "terminal-pane primary-pane"),
       chatMount = el("div", undefined, "terminal-mount");
@@ -1357,6 +1359,7 @@
           syncSummary();
         }
       }
+      placeTabs();
     }
     function setViewMode(next) {
       if (disposed || (next === "chat" && !M.chat?.mount)) return;
@@ -1709,6 +1712,21 @@
       }, retryDelay);
       retryDelay = Math.min(retryDelay * 2, 65000);
     }
+    // Rex-style phones: the tab pill sits in the terminal dock, right above the key bar.
+    function placeTabs() {
+      if (disposed || !tabsPlaceable) return;
+      const slot =
+        viewMode === "term" && !splitSession && !wide.matches
+          ? handle?.dockSlot
+          : null;
+      if (slot) {
+        if (tabs.parentElement !== slot) slot.append(tabs);
+        tabs.dataset.dock = "true";
+      } else {
+        if (tabs.parentElement !== screen) screen.insertBefore(tabs, panels);
+        delete tabs.dataset.dock;
+      }
+    }
     function attach() {
       if (disposed) return;
       cancelRetry();
@@ -1727,6 +1745,7 @@
         terminalMessage = "Reconnecting…";
         owner.handle.reconnect();
         syncSummary();
+        placeTabs();
         return;
       }
       if (owner?.id === target.id && !parked.has(target.id)) {
@@ -1756,6 +1775,7 @@
         );
         if (viewMode !== "chat" && activePane === 0) M.activeTerminal = handle;
         syncSummary();
+        placeTabs();
         return;
       }
       const self = (owner = {
@@ -1843,6 +1863,7 @@
       });
       handle.setInputActive?.(activePane === 0);
       if (viewMode !== "chat" && activePane === 0) M.activeTerminal = handle;
+      placeTabs();
     }
 
     const wide = globalThis.matchMedia?.("(min-width:1000px)") || {
@@ -1877,6 +1898,7 @@
       splitSession = null;
       activePane = 0;
     }
+    tabsPlaceable = true;
     const splitButton = button(
       t("Split terminal"),
       chooseSplit,
@@ -2225,6 +2247,7 @@
       if (!handle && viewMode === "term") attach();
       activate(0);
       persistSplit();
+      placeTabs();
       draw();
     }
     function syncSplit() {
@@ -2240,6 +2263,7 @@
         return;
       }
       panels.classList.toggle("is-split", !!splitSession);
+      placeTabs();
       if (!splitSession) {
         primaryPane.hidden = false;
         return;

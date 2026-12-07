@@ -1332,6 +1332,9 @@
           "set_effort",
           "bots.models",
           "bots.look_around",
+          "prompt",
+          "bots.chat.open",
+          "bots.suggestions.start",
         ]),
         rpcDeadline = (request, probe) =>
           probe

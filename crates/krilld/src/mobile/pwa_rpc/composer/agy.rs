@@ -221,8 +221,9 @@ fn refresh(config: Option<PathBuf>, home: &Path) {
                 slot.attempted = None;
                 return;
             }
-            slot.families = None;
-            slot.failure = Some(reason);
+            if slot.families.is_none() {
+                slot.failure = Some(reason);
+            }
         }
     }
 }
@@ -907,7 +908,8 @@ fn has_native_ui(screen: &Screen, families: &[Family]) -> bool {
         && (composer(screen, None)
             || krill_proto::screen::agy::composer_draft_text(screen).is_some()
             || footer_with(screen, Some(families)).is_some()
-            || krill_proto::screen::prompt::detect(&screen.rows).is_some())
+            || krill_proto::screen::prompt::detect(&screen.rows).is_some()
+            || native::has_banner(screen, "Antigravity CLI "))
 }
 
 impl Adapter for Agy {
@@ -963,6 +965,7 @@ impl Adapter for Agy {
     fn resolve_model_selection(
         &self,
         context: &Context,
+        live: &Live<'_>,
         model: &str,
         effort: Option<&str>,
     ) -> io::Result<ResolvedSelection> {
@@ -984,7 +987,13 @@ impl Adapter for Agy {
             .ok_or_else(|| invalid("Model is not in this session's discovered catalog"))?;
         let level = match target_effort {
             Some(effort) => family.level(Some(effort)),
-            None => family.levels.first(),
+            None => live
+                .screen()
+                .as_ref()
+                .and_then(|screen| footer_with(screen, Some(&families)))
+                .and_then(|(_, eff)| eff)
+                .and_then(|eff| family.level(Some(&eff)))
+                .or_else(|| family.levels.first()),
         }
         .ok_or_else(|| invalid("Effort is not in this session model's discovered catalog"))?;
         Ok(ResolvedSelection {
@@ -1020,9 +1029,14 @@ impl Adapter for Agy {
                         &to_listed_models(&families),
                     );
                     let target = folded.as_ref().map_or(model, |(fam, _)| fam.as_str());
-                    families
-                        .iter()
-                        .find(|family| family.id == target || family.label == target)
+                    families.iter().find(|family| {
+                        family.id == target
+                            || family.label == target
+                            || family
+                                .levels
+                                .iter()
+                                .any(|l| l.id == model || l.label == model)
+                    })
                 })
             })
             .ok_or_else(no_current_model)?;
@@ -1188,6 +1202,16 @@ impl Adapter for Agy {
     }
 
     fn settle(&self, context: &Context) {
+        {
+            let mut cache = lock(&CACHE);
+            if let Some(slot) = cache.get_mut(&context.config)
+                && slot.families.is_none()
+                && slot.failure.is_some()
+            {
+                slot.failure = None;
+                slot.attempted = None;
+            }
+        }
         let started = Instant::now();
         while started.elapsed() < SETTLE {
             let (families, failure) = cached(context);

@@ -2639,6 +2639,7 @@ const hostChanged = Boolean(prevHostSig && prevHostSig !== lastHostSig);
 if (!targets.length) {
 ++loadSeq;
 loading = false;
+failure = null;
 clearActiveGroup();
 const hasRecoverableHost = filteredHosts().some((h) => !h.connection?.blocked);
 if (!hasRecoverableHost || !hydrateHubFromCache()) {
@@ -2806,7 +2807,7 @@ await loadGroup(matchedGroup.id, activeThreadId, activeGroupHost).catch(() => {}
 } else if (activeGroupId) {
 clearActiveGroup();
 }
-} else if (reset || hostChanged) {
+} else if (hostChanged) {
 bots = [];
 items = [];
 requests = [];
@@ -3024,7 +3025,9 @@ const openItems = items.filter((i) => i.owner_bot_id === bot.id && (i._hostId ??
 const pendingAccess = requests.filter((r) => r.bot_id === bot.id && (r._hostId ?? null) === botHost && r.status === "pending");
 const needsCount = openItems + pendingAccess.length;
 const botErrors = statuses.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === botHost && s.enabled && s.state === "error").length;
-const liveSessions = botSessions.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === botHost && s.live);
+const botAllSessions = botSessions.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === botHost);
+const sessionErrors = botAllSessions.filter((s) => Boolean(s.last_error));
+const liveSessions = botAllSessions.filter((s) => s.live);
 const workingCount = liveSessions.filter((s) => s.working).length;
 const avKey = bot._hostId ? `${bot._hostId}:${bot.id}` : bot.id;
 const avInfo = avatars.get(avKey);
@@ -3076,7 +3079,7 @@ entry.avatarNode = avatar;
 entry.avatarSig = avSig;
 }
 const dotKind = !bot.paused
-? (botErrors > 0 ? "blocked" : needsCount > 0 ? "waiting" : workingCount > 0 ? "working" : null)
+? (botErrors > 0 || sessionErrors.length > 0 ? "blocked" : needsCount > 0 ? "waiting" : workingCount > 0 ? "working" : null)
 : null;
 if (dotKind) {
 const dotCls = `orca-bot-dot ${dotKind}`;
@@ -3105,6 +3108,9 @@ if (bot.paused) {
 previewText = t("Paused");
 } else if (botErrors > 0) {
 previewText = t("Connector error");
+previewTone = " is-error";
+} else if (sessionErrors.length > 0) {
+previewText = sessionErrors[0].last_error || t("Error");
 previewTone = " is-error";
 } else if (pendingAccess.length > 0) {
 const sender = pendingAccess[0].sender_name || pendingAccess[0].sender_id || t("Someone");
@@ -3666,12 +3672,49 @@ if (!ctx.signal.aborted && !loading && ready()) load(false);
 }, 300);
 detailSnapRefreshTimer?.unref?.();
 }
+function isBotSessionExited(wantSid) {
+if (!Number.isSafeInteger(wantSid) || wantSid <= 0) return false;
+const s = botSessions.find((x) => Number(x.session_id) === wantSid);
+if (s && !s.live) return true;
+const existing = ctx.state.sessions?.get?.(wantSid);
+if (existing) {
+if (existing.exited || existing.agent_exited) return true;
+if (!existing._synthetic) return false;
+}
+const nonTruncSnap = Boolean(
+ctx.state.snapshot && ctx.state.snapshot.truncated !== true,
+);
+if (nonTruncSnap && (!s || !s.live) && (!existing || existing._synthetic)) {
+return true;
+}
+return false;
+}
 function ensureBotSessionEntry(wantSid) {
 if (!Number.isSafeInteger(wantSid) || wantSid <= 0) return;
 const s = botSessions.find((x) => Number(x.session_id) === wantSid);
 const existing = ctx.state.sessions?.get?.(wantSid);
 if (existing && !existing._synthetic) {
-if (s?.last_error) existing.last_error = s.last_error;
+if (s) existing.last_error = s.last_error || null;
+const botDead = Boolean((s && !s.live) || existing.agent_exited);
+if (botDead) {
+if (!existing.exited && s && !s.live && !existing.agent_exited) {
+existing._botDead = true;
+}
+existing.exited = true;
+existing.state = "Exited";
+} else if (s && s.live) {
+if (existing._botDead) {
+delete existing._botDead;
+existing.exited = false;
+existing.state = s.working ? "Working" : "Done";
+} else if (
+!existing.exited &&
+s.working &&
+(existing.state === "Done" || existing.state === "Unknown")
+) {
+existing.state = "Working";
+}
+}
 lastKnownBotSessions.set(wantSid, existing);
 return;
 }
@@ -3684,18 +3727,26 @@ Number(lastKnown.id) === wantSid &&
 !existing,
 );
 if (lastKnown && Number(lastKnown.id) === wantSid) {
-const exited = droppedFromSnapshot || (s ? !s.live : !!lastKnown.exited);
+const exited =
+droppedFromSnapshot ||
+Boolean(lastKnown.agent_exited) ||
+(s ? !s.live : !!lastKnown.exited);
 ctx.state.sessions?.set?.(wantSid, {
 ...lastKnown,
 state: exited ? "Exited" : s ? (s.working ? "Working" : "Done") : lastKnown.state,
 exited,
-last_error: s?.last_error || lastKnown.last_error || null,
+last_error: s ? (s.last_error || null) : (lastKnown.last_error || null),
 });
 if (droppedFromSnapshot && ready()) scheduleDetailSnapRefresh();
 return;
 }
 const normAgent = M.agentKey?.(bot?.agent_id) || bot?.agent_id || "";
-const isExited = s ? !s.live : false;
+const nonTruncSnapMissing = Boolean(
+ctx.state.snapshot &&
+ctx.state.snapshot.truncated !== true &&
+(!existing || existing._synthetic),
+);
+const isExited = s ? !s.live : nonTruncSnapMissing;
 if (!existing) {
 const key = `bot:${botId}`;
 const synth = {
@@ -3709,12 +3760,145 @@ groupKey: key,
 _synthetic: true,
 };
 ctx.state.sessions?.set?.(wantSid, synth);
-} else if (existing._synthetic && s) {
-existing.state = isExited ? "Exited" : s.working ? "Working" : "Done";
+} else if (existing._synthetic) {
+existing.state = isExited ? "Exited" : s?.working ? "Working" : "Done";
 existing.exited = isExited;
-existing.last_error = s.last_error || null;
+if (s) existing.last_error = s.last_error || null;
 if (normAgent && !existing.agent) existing.agent = normAgent;
 }
+}
+function getBotModelMeta() {
+if (!bot) return null;
+const canon = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
+const rawModel = String(bot.model || "").trim();
+let eff = String(bot.effort || "").trim().toLowerCase();
+const cached = botModelCatalogs.get(canon) || [];
+if (canon && rawModel && !cached.length && !botModelCatalogPending.has(canon) && ready()) {
+botModelCatalogPending.add(canon);
+rpcHost(ctx, null, { action: "bots.models", agent_id: canon })
+.then((res) => {
+const listItems = Array.isArray(res?.models) ? res.models : [];
+if (listItems.length) {
+botModelCatalogs.set(canon, listItems);
+if (!ctx.signal.aborted) chatHandle?.update?.();
+}
+})
+.catch(() => {})
+.finally(() => botModelCatalogPending.delete(canon));
+}
+if (!rawModel) return { agent: canon, model: "", label: "", effort: eff || null };
+const matchedId = resolveBotModelChoiceId(canon, rawModel, eff, cached);
+const matched = cached.find((m) => m?.id === matchedId);
+let label = "";
+if (matched?.label) {
+label = eff ? stripEffortLabelSuffix(matched.label) : matched.label;
+if (!eff && canon === "agy") {
+const parsed = stripAgyEffortSuffix(matched.id);
+if (parsed.effort) {
+label = stripEffortLabelSuffix(matched.label);
+eff = parsed.effort;
+}
+}
+} else if (canon === "agy") {
+const parsed = stripAgyEffortSuffix(rawModel);
+label = formatBotModelSlug(parsed.family);
+if (!eff && parsed.effort) eff = parsed.effort;
+} else {
+label = formatBotModelSlug(rawModel);
+}
+return { agent: canon, model: rawModel, label, effort: eff || null };
+}
+async function loadBotModels() {
+if (!bot) return { supported: false, items: [] };
+const canon = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
+if (!canon) return { supported: false, items: [] };
+const res = await rpcHost(ctx, null, { action: "bots.models", agent_id: canon });
+const rawList = Array.isArray(res?.models) ? res.models : [];
+if (rawList.length) botModelCatalogs.set(canon, rawList);
+const defaultEfforts =
+canon === "claude"
+? ["low", "medium", "high", "max"]
+: ["codex", "grok", "pi", "omp"].includes(canon)
+? ["low", "medium", "high", "xhigh"]
+: [];
+const rawModel = String(bot.model || "").trim();
+const rawEff = String(bot.effort || "").trim().toLowerCase();
+let items = [];
+let currentId = rawModel || null;
+let currentEff = rawEff || null;
+if (canon === "agy") {
+const byFamily = new Map();
+for (const m of rawList) {
+if (!m?.id) continue;
+const parsed = stripAgyEffortSuffix(m.id);
+const fam = parsed.family || m.id;
+let entry = byFamily.get(fam);
+if (!entry) {
+entry = {
+id: fam,
+label: stripEffortLabelSuffix(m.label || formatBotModelSlug(fam)),
+efforts: Array.isArray(m.efforts) ? [...m.efforts] : [],
+};
+byFamily.set(fam, entry);
+}
+if (parsed.effort && !entry.efforts.includes(parsed.effort)) {
+entry.efforts.push(parsed.effort);
+}
+}
+items = [...byFamily.values()];
+if (rawModel) {
+const parsedCur = stripAgyEffortSuffix(rawModel);
+currentId = parsedCur.family || rawModel;
+if (!currentEff && parsedCur.effort) currentEff = parsedCur.effort;
+}
+} else {
+items = rawList
+.filter((m) => typeof m?.id === "string" && m.id)
+.map((m) => ({
+id: m.id,
+label: m.label || formatBotModelSlug(m.id),
+efforts: Array.isArray(m.efforts) && m.efforts.length ? m.efforts : defaultEfforts,
+}));
+}
+return {
+agent: canon,
+supported: items.length > 0,
+current: currentId,
+effort: currentEff,
+items,
+};
+}
+async function onPickBotModel({ model, effort }) {
+if (!bot) return { applied: false, reason: t("Bot not found") };
+const canon = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
+const cached = botModelCatalogs.get(canon) || [];
+let nextModel = String(model ?? bot.model ?? "").trim();
+let nextEffort =
+effort !== undefined
+? String(effort || "").trim().toLowerCase()
+: String(bot.effort || "").trim().toLowerCase();
+if (canon === "agy" && nextModel && nextEffort) {
+const fam = stripAgyEffortSuffix(nextModel).family;
+const resolved = resolveBotModelChoiceId("agy", fam, nextEffort, cached);
+if (resolved) nextModel = resolved;
+}
+const res = await ctx.rpc({
+action: "bots.update",
+bot_id: botId,
+agent_id: canon || bot.agent_id,
+...(nextModel ? { model: nextModel } : { clear_model: true }),
+...(nextEffort ? { effort: nextEffort } : { clear_effort: true }),
+});
+if (res?.bot) bot = res.bot;
+const meta = getBotModelMeta();
+refreshHost(ctx, null).catch(() => {});
+load(true).catch(() => {});
+return {
+applied: true,
+model: canon === "agy" ? stripAgyEffortSuffix(meta?.model || nextModel).family : meta?.model || nextModel,
+label: meta?.label || formatBotModelSlug(nextModel),
+effort: meta?.effort || nextEffort || null,
+};
 }
 const lastKnownBotSessions = new Map();
 const botModelCatalogs = new Map();
@@ -3797,7 +3981,7 @@ renderChatEmptyState();
 }
 return;
 }
-chatRefusal = null;
+if (!isBotSessionExited(wantSid)) chatRefusal = null;
 ensureBotSessionEntry(wantSid);
 if (chatMountedSid === wantSid && chatHandle) {
 chatHandle.setVisible?.(true);
@@ -3815,6 +3999,24 @@ sessionId: wantSid,
 agentIcon: M.agentIcon,
 visible: true,
 botSession: true,
+isSessionExited: () => isBotSessionExited(wantSid),
+getBotModel: () => getBotModelMeta(),
+loadBotModels: () => loadBotModels(),
+onPickBotModel: (picked) => onPickBotModel(picked),
+onSessionSwitch: (newSid) => {
+const next = Number(newSid);
+if (!Number.isSafeInteger(next) || next <= 0 || next === Number(activeSessionId)) return;
+activeSessionId = next;
+chatRefusal = null;
+const bucket = botsCacheBucket(ctx, activeHostId());
+bucket.activeSessions.set(botId, next);
+saveBotsSeed(bucket);
+refreshHost(ctx, null).catch(() => {});
+if (!ctx.signal.aborted) {
+draw();
+load(true).catch(() => {});
+}
+},
 getQuestion: () => botLiveQuestion(wantSid),
 onAnswerQuestion: async (token, selected) => {
 const isMulti = Boolean(token?.multi_select) && Array.isArray(selected);
@@ -3838,13 +4040,27 @@ chatHandle?.pollNow?.();
 chatHandle?.refreshStatus?.(true)?.catch?.(() => {});
 }
 },
-onSendExited: async (text) => startOrOpenBotChat(text),
+onSendExited: async (text) => startOrOpenBotChat(text, { sessionId: wantSid }),
 onSwitchTerm: () => openBotTerminalSession(ctx, t, wantSid, null),
 });
 chatHandle?.setQuestion?.(botLiveQuestion(wantSid));
 }
-async function startOrOpenBotChat(promptText) {
-if (chatStarting || !ready()) return;
+async function startOrOpenBotChat(promptText, startOpts = {}) {
+if (!ready()) {
+throw Object.assign(Error(t("Reconnect to desktop first")), {
+definitive: true,
+});
+}
+if (chatStarting) {
+throw Object.assign(Error(t("Starting chat…")), {
+definitive: true,
+});
+}
+const resumeSid = Number(startOpts?.sessionId);
+const hasResumeSid =
+!startOpts?.forceNew &&
+Number.isSafeInteger(resumeSid) &&
+resumeSid > 0;
 chatStarting = true;
 chatRefusal = null;
 draw();
@@ -3852,11 +4068,14 @@ try {
 const res = await ctx.rpc({
 action: "bots.chat.open",
 bot_id: botId,
+...(hasResumeSid ? { session_id: resumeSid } : {}),
 ...(promptText ? { prompt: promptText } : {}),
 });
 if (ctx.signal.aborted) return;
 const sid = Number(res?.session_id);
-if (!Number.isSafeInteger(sid) || sid <= 0) throw Error(t("Could not open bot chat"));
+if (!Number.isSafeInteger(sid) || sid <= 0) {
+throw Object.assign(Error(t("Could not open bot chat")), { definitive: true });
+}
 if (promptText && ctx.state) {
 ctx.state.chatCache ||= new Map();
 let ce = ctx.state.chatCache.get(sid);
@@ -3904,7 +4123,12 @@ if (ctx.signal.aborted) return;
 const refusal = readBotRefusal(error);
 const msg = refusal ? mobileBotRefusalText(refusal, t) : safeMsg(error, t);
 chatRefusal = msg;
-throw Object.assign(Error(msg), { data: error?.data });
+throw Object.assign(Error(msg), {
+...(error?.definitive || refusal ? { definitive: true } : {}),
+...(error?.transport ? { transport: true } : {}),
+...(error?.code !== undefined ? { code: error.code } : {}),
+...(error?.data !== undefined ? { data: error.data } : {}),
+});
 } finally {
 chatStarting = false;
 if (!ctx.signal.aborted) draw();
@@ -3962,8 +4186,8 @@ input.addEventListener("input", () => ctx.state.drafts?.set?.(draftKey, input.va
 const sendPrompt = async () => {
 const text = input.value.trim();
 if (text) firstChatVoice?.onSend?.(text);
-await startOrOpenBotChat(text || undefined);
-if (!ctx.signal.aborted) {
+const nextSid = Number(await startOrOpenBotChat(text || undefined));
+if (!ctx.signal.aborted && Number.isSafeInteger(nextSid) && nextSid > 0) {
 input.value = "";
 ctx.state.drafts?.delete?.(draftKey);
 }
@@ -4015,6 +4239,7 @@ if (!ctx.signal.aborted) draw();
 }
 async function load(force = false) {
 if (!ready()) {
+failure = null;
 draw();
 return;
 }
@@ -4331,19 +4556,15 @@ const modelSelect = el("select");
 modelSelect.setAttribute("aria-label", t("Model"));
 const effortSelect = el("select");
 effortSelect.setAttribute("aria-label", t("Effort"));
-const EFFORT_LABEL = {
-"": "Default",
-low: "Low",
-medium: "Medium",
-high: "High",
-xhigh: "Extra high",
-max: "Max",
-};
+const EFFORT_LABEL = BOT_EFFORT_LABEL;
 const fillEfforts = (agentId, selected) => {
+const canon = agentId === "antigravity" ? "agy" : agentId;
 const levels =
-agentId === "claude"
+canon === "claude"
 ? ["", "low", "medium", "high", "max"]
-: ["codex", "grok", "pi", "omp"].includes(agentId)
+: canon === "agy"
+? ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+: ["codex", "grok", "pi", "omp"].includes(canon)
 ? ["", "low", "medium", "high", "xhigh"]
 : ["", "low", "medium", "high", "xhigh", "max"];
 effortSelect.replaceChildren();
@@ -4518,7 +4739,13 @@ const needs = isCurrent
 : allItems.filter(
 (i) => i.owner_bot_id === b.id && i.status === "needs_you" && !isActivelySnoozed(i, now),
 ).length;
-const working = allBotSessions.some((s) => s.bot_id === b.id && s.live && s.working);
+const bSessions = allBotSessions.filter((s) => s.bot_id === b.id);
+const bLive = bSessions.filter((s) => s.live);
+const working = bLive.some((s) => s.working);
+const hasErr =
+!b.paused &&
+(bSessions.some((s) => Boolean(s.last_error)) ||
+(isCurrent && statuses.some((st) => st.enabled && st.state === "error")));
 const row = button(
 "",
 () => {
@@ -4533,9 +4760,18 @@ const av = renderAvatar(el, b, avatars.get(b.id));
 av.classList.add("bot-avatar-sm");
 const copy = el("span", undefined, "device-sheet-copy");
 copy.append(el("strong", b.name));
+const subStatus = b.paused
+? "Paused"
+: hasErr
+? "Error"
+: working
+? "Working"
+: bLive.length > 0
+? "Active"
+: "Inactive";
 const sub = [
 refusalAgentLabel(b.agent_id, t),
-t(b.paused ? "Paused" : working ? "Working" : "Active"),
+t(subStatus),
 needs > 0 ? t("{0} needs you", needs) : null,
 ]
 .filter(Boolean)
@@ -4612,6 +4848,8 @@ action: () => openSessionsListSheet(),
 const stopSessionAction = guardedAction(async () => {
 await ctx.rpc({ action: "bots.sessions.stop", bot_id: botId, session_id: sid });
 ctx.toast?.(t("Session stopped"));
+await refreshHost(ctx, null).catch(() => {});
+ctx.syncTabBar?.();
 await load(true);
 });
 actions.push({
@@ -4660,6 +4898,8 @@ async () => {
 await ctx.rpc({ action: "bots.sessions.stop", bot_id: botId, session_id: sid });
 ctx.toast?.(t("Session stopped"));
 if (!sheetSignal?.aborted) ctx.closeSheet?.();
+await refreshHost(ctx, null).catch(() => {});
+ctx.syncTabBar?.();
 await load(true);
 },
 () => [stopBtn],
@@ -4708,13 +4948,28 @@ body.append(actionsGrp);
 function openBotMoreSheet() {
 const live = liveBotSessions();
 const activeSess = currentLiveSession(live);
+const curSid = Number(activeSessionId);
+const hasActiveSid = Number.isSafeInteger(curSid) && curSid > 0;
+const activeExited = hasActiveSid && isBotSessionExited(curSid);
 const workingTarget =
 (activeSess?.working ? activeSess : null) || live.find((s) => s.working) || null;
 const actions = [];
-if (activeSess) {
+if (bot && !bot.paused) {
+actions.push({
+label: t("New Chat"),
+action: () => startOrOpenBotChat(undefined, { forceNew: true }),
+});
+}
+if (activeExited && !bot?.paused) {
+actions.push({
+label: t("Resume chat"),
+action: () => startOrOpenBotChat(undefined, { sessionId: curSid }),
+});
+}
+if (hasActiveSid) {
 actions.push({
 label: t("Open in terminal"),
-action: () => openBotTerminalSession(ctx, t, Number(activeSess.session_id), null),
+action: () => openBotTerminalSession(ctx, t, curSid, null),
 });
 }
 if (workingTarget) {
@@ -4728,6 +4983,8 @@ bot_id: botId,
 session_id: Number(workingTarget.session_id),
 });
 ctx.toast?.(t("Session stopped"));
+await refreshHost(ctx, null).catch(() => {});
+ctx.syncTabBar?.();
 await load(true);
 }),
 });
@@ -5201,19 +5458,43 @@ avatarNode.classList.add("bot-avatar-xs");
 headerAvatarSlot.replaceChildren(avatarNode);
 if (h1) h1.textContent = bot?.name || botId;
 headerTitleBtn.setAttribute("aria-label", `${bot?.name || botId} · ${t("Switch bot")}`);
-const metaTone = !ready() || !bot || bot.paused
+const curSid = Number(activeSessionId);
+const hasCurSid = Number.isSafeInteger(curSid) && curSid > 0;
+if (hasCurSid) ensureBotSessionEntry(curSid);
+const curBotSess =
+(hasCurSid && live.find((s) => Number(s.session_id) === curSid)) ||
+(hasCurSid && botSessions.find((s) => Number(s.session_id) === curSid)) ||
+null;
+const curSnapSess = hasCurSid ? ctx.state.sessions?.get?.(curSid) || null : null;
+const hasConnectorErr = statuses.some((st) => st.enabled && st.state === "error");
+const hasSessionErr = Boolean(
+curBotSess?.last_error || curSnapSess?.last_error || curSnapSess?.turn_error,
+);
+const hasErr = Boolean(bot && !bot.paused && (hasSessionErr || hasConnectorErr));
+const metaTone =
+!ready() || !bot || bot.paused
 ? "unknown"
+: hasErr
+? "blocked"
 : working
 ? "working"
-: "connected";
+: live.length > 0
+? "connected"
+: "unknown";
+const statusWord = bot?.paused
+? "Paused"
+: hasErr
+? "Error"
+: working
+? "Working"
+: live.length > 0
+? "Active"
+: "Inactive";
 headerMetaDot.className = `status-dot ${metaTone} bot-header-meta-dot`;
 headerSub.textContent = !ready()
 ? t("Not connected")
 : bot
-? [
-refusalAgentLabel(bot.agent_id, t),
-t(bot.paused ? "Paused" : working ? "Working" : "Active"),
-]
+? [refusalAgentLabel(bot.agent_id, t), t(statusWord)]
 .filter(Boolean)
 .join(" · ")
 : loaded
@@ -5261,6 +5542,7 @@ screenNodes.push(sessionTabBar);
 const noticeNodes = [];
 if (!ready()) noticeNodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
 if (failure) noticeNodes.push(el("p", failure, "account-error"));
+if (chatRefusal && hasCurSid) noticeNodes.push(el("p", chatRefusal, "account-error"));
 if (noticeNodes.length) {
 sync(statusNotice, noticeNodes);
 screenNodes.push(statusNotice);
@@ -5309,8 +5591,6 @@ lastDetailSnapSig = nextSnapSig;
 scheduleDetailSnapRefresh();
 }
 draw();
-ensureBotSessionEntry(Number(activeSessionId));
-chatHandle?.update?.();
 },
 cleanup() {
 clearTimeout(detailSnapRefreshTimer);
