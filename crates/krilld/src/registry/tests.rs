@@ -4569,7 +4569,20 @@ fn resuming_dormant_bot_session_after_reboot_rebinds_and_preserves_bot_identity(
     };
     assert_eq!(after_sessions.len(), 1);
     assert_eq!(after_sessions[0].session_id, new_sid);
-    assert!(after_sessions[0].live);
+    // `live` folds three conditions. Name the one that broke: this has failed only on
+    // macos-15 CI and has not reproduced locally under load.
+    let agent_state = reg.status.get(new_sid).state;
+    let (exited, closed) = {
+        let st = lock(&reg.state);
+        (
+            st.exited.get(&new_sid).copied(),
+            st.sessions.get(&new_sid).map(|e| e.session.is_closed()),
+        )
+    };
+    assert!(
+        after_sessions[0].live,
+        "resumed session not live: exited={exited:?} closed={closed:?} agent={agent_state:?}"
+    );
     assert_eq!(
         after_sessions[0].link_id.as_deref(),
         Some(link.id.as_str()),
