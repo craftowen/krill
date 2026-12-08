@@ -37,13 +37,12 @@ impl fmt::Debug for Key {
 }
 
 impl Key {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     pub(super) fn load(
         root: &Path,
         existing: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<Arc<Self>> {
-        if cfg!(test)
-            || krill_log::is_test_process()
+        if krill_log::is_test_process()
             || !crate::usage::accounts::agy_native::backend::is_real_home_for_state_path(root)
         {
             return Self::load_from_file(
@@ -59,6 +58,14 @@ impl Key {
         Self::load_with_keychain(&account, existing, |spec| {
             crate::keychain_key::load_or_create_default(spec)
         })
+    }
+
+    #[cfg(all(target_os = "macos", test))]
+    pub(super) fn load(
+        root: &Path,
+        existing: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<Arc<Self>> {
+        Self::load_from_file(root, existing, |k| Ok(k.to_vec()), |b| Self::from_slice(&b))
     }
 
     /// 헤드리스 Linux VM에는 키체인이 없다. 키를 상태 디렉터리의 0600 파일에 둔다(디스크 권한만큼만 보호된다).

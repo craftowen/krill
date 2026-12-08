@@ -1835,8 +1835,9 @@ fn stream_download(cmd: &mut std::process::Command, path: &Path) -> Result<(), E
             .ok_or_else(|| io::Error::other("download stdout unavailable"))?;
         #[cfg(unix)]
         {
-            let flags = rustix::fs::fcntl_getfl(&stdout)?;
-            rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK)?;
+            let flags = rustix::fs::fcntl_getfl(&stdout).map_err(io::Error::from)?;
+            rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK)
+                .map_err(io::Error::from)?;
         }
         let stderr = child
             .stderr
