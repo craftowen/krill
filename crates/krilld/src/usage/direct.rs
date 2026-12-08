@@ -2006,6 +2006,15 @@ pub(crate) mod agy {
         let launched = std::thread::Builder::new()
             .name("agy-usage".into())
             .spawn(move || {
+                if host
+                    && let Err(err) =
+                        accounts::agy_native::restore_selected_if_drifted(&job.0, state.as_deref())
+                {
+                    tracing::debug!(
+                        error = %err,
+                        "Antigravity drift restore before usage read failed"
+                    );
+                }
                 run_agy_job(
                     &job,
                     host,

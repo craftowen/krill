@@ -35,6 +35,7 @@ pub(crate) use backend::{antigravity_token_file_path, is_antigravity_file_storag
 pub(crate) use service::{
     AntigravityAccountService, AntigravityUsageReadFinish, migrate_legacy_agy_profiles_once,
     prepare_antigravity_account_for_handoff, prepare_antigravity_account_for_launch,
+    restore_selected_if_drifted, schedule_restore_selected_if_drifted,
 };
 use store::AntigravityAccountStore as _;
 pub(crate) use store::{StoredAntigravityAccount, vault_path};
