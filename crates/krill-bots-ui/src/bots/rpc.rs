@@ -300,9 +300,27 @@ fn is_idempotent_read(req: &BotRpcRequest) -> bool {
         )
 }
 
+/// RPCs whose daemon handler may wake or start a bot session (or deliver to an external
+/// channel) before it replies, so they share `SendBotChatPrompt`'s longer budget (`FLOW-10`).
+fn wakes_session(req: &BotRpcRequest) -> bool {
+    matches!(
+        req,
+        BotRpcRequest::SendBotChatPrompt { .. }
+            | BotRpcRequest::AnswerBotItem { .. }
+            | BotRpcRequest::AnswerBotItemWithOptions { .. }
+            | BotRpcRequest::SendGroupMessage { .. }
+            | BotRpcRequest::SendGroupMessageWithAudience { .. }
+            | BotRpcRequest::StartBotSession { .. }
+            | BotRpcRequest::StartSuggestion { .. }
+            | BotRpcRequest::RunScheduleNow { .. }
+            | BotRpcRequest::DecideAccessRequest { .. }
+            | BotRpcRequest::RedeemPairingCode { .. }
+    )
+}
+
 fn read_timeout_for(req: &BotRpcRequest) -> Duration {
     let inner = unwrap_capabilities(req);
-    if matches!(inner, BotRpcRequest::SendBotChatPrompt { .. }) {
+    if wakes_session(inner) {
         return BOT_RPC_PROMPT_TIMEOUT;
     }
     if !is_idempotent_read(inner) {
@@ -1672,6 +1690,35 @@ mod tests {
         };
         assert!(!is_idempotent_read(&wrapped_prompt));
         assert_eq!(read_timeout_for(&wrapped_prompt), BOT_RPC_PROMPT_TIMEOUT);
+    }
+
+    #[test]
+    fn session_waking_rpcs_use_prompt_timeout() {
+        let bot_id = BotId::new("bot-1").unwrap();
+        let answer = BotRpcRequest::AnswerBotItem {
+            item_id: "i".into(),
+            answer_text: Some("go".into()),
+            option_index: None,
+            decision_id: None,
+            request_id: None,
+        };
+        assert_eq!(read_timeout_for(&answer), BOT_RPC_PROMPT_TIMEOUT);
+        let start = BotRpcRequest::StartBotSession {
+            bot_id: bot_id.clone(),
+            cwd: None,
+            prompt: None,
+        };
+        assert_eq!(read_timeout_for(&start), BOT_RPC_PROMPT_TIMEOUT);
+        let wrapped = BotRpcRequest::WithCapabilities {
+            capabilities: vec!["items.waiting".into()],
+            request: Box::new(answer),
+        };
+        assert_eq!(read_timeout_for(&wrapped), BOT_RPC_PROMPT_TIMEOUT);
+        let mark = BotRpcRequest::MarkBotItemsOpened {
+            bot_id,
+            up_to_event_id: None,
+        };
+        assert_eq!(read_timeout_for(&mark), BOT_RPC_READ_TIMEOUT);
     }
 
     #[test]

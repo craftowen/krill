@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use gpui::{AnyElement, App, Context, FontWeight, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, Context, FontWeight, Pixels, SharedString, Task, Window, div, prelude::*, px,
+};
 use gpui_component::button::Button;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::popover::Popover;
@@ -589,7 +591,7 @@ pub fn render_computer_picker<E: 'static>(
         .items_center()
         .gap_1p5()
         .child(host_icon(setup.host_is_local, p))
-        .child(div().truncate().child(setup.host_label.clone()));
+        .child(div().min_w_0().truncate().child(setup.host_label.clone()));
     if setup.hosts.len() < 2 {
         return div()
             .id(host_id_sel.clone())
@@ -669,6 +671,22 @@ pub fn render_computer_picker<E: 'static>(
     }
 }
 
+/// Room a dialog popover may take in this window: the viewport minus a `SPACE_4` margin on each
+/// side, and at most `POPOVER_MAX_HEIGHT_FRACTION` of its height since the popover opens next
+/// to its trigger rather than at the top (DESK-26/27).
+pub(super) fn popover_max_size(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+    let margin = ui::SPACE_4 * 2.;
+    gpui::size(
+        (viewport.width - margin).max(px(0.)),
+        ((viewport.height - margin) * POPOVER_MAX_HEIGHT_FRACTION).max(px(MIN_POPOVER_HEIGHT)),
+    )
+}
+
+/// Share of the usable window height a trigger-anchored popover may fill.
+const POPOVER_MAX_HEIGHT_FRACTION: f32 = 0.6;
+/// Below this the popover scrolls rather than shrinking further.
+const MIN_POPOVER_HEIGHT: f32 = 160.;
+
 /// Renders Orca `BotAgentLaunchPicker` (trigger + Popover with Agent / Model / Effort / Permission + chat default hint & reset link).
 pub fn render_agent_launch_picker<E: 'static>(
     prefix: &'static str,
@@ -701,9 +719,18 @@ pub fn render_agent_launch_picker<E: 'static>(
             ui::ICON_SM,
             p.foreground,
         ))
-        .child(div().truncate().child(runtime_label.clone()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .max_w(gpui::relative(0.6))
+                .min_w_0()
+                .truncate()
+                .child(runtime_label.clone()),
+        )
         .children(detail.as_ref().map(|d| {
             div()
+                .flex_1()
+                .min_w_0()
                 .truncate()
                 .text_size(ui::TEXT_XS)
                 .text_color(p.muted_foreground)
@@ -751,13 +778,14 @@ pub fn render_agent_launch_picker<E: 'static>(
             }
         }))
         .trigger(PopoverTrigger(trigger, false))
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
+            let max = popover_max_size(window.viewport_size());
             entity.update(cx, |this, cx| {
                 let palette = ui::palette(cx);
                 let Some(s) = lens(this) else {
                     return div().into_any_element();
                 };
-                render_agent_popover_body(prefix, s, lens, palette, cx)
+                render_agent_popover_body(prefix, s, lens, max, palette, cx)
             })
         });
 
@@ -860,6 +888,7 @@ fn render_agent_popover_body<E: 'static>(
     prefix: &'static str,
     setup: &BotAgentSetup,
     lens: fn(&mut E) -> Option<&mut BotAgentSetup>,
+    max: gpui::Size<Pixels>,
     p: &ui::Palette,
     cx: &mut Context<E>,
 ) -> AnyElement {
@@ -912,7 +941,7 @@ fn render_agent_popover_body<E: 'static>(
                     ui::ICON_XS,
                     p.foreground,
                 ))
-                .child(div().flex_1().truncate().child(label)),
+                .child(div().flex_1().min_w_0().truncate().child(label)),
         );
     }
 
@@ -972,9 +1001,9 @@ fn render_agent_popover_body<E: 'static>(
                         s.set_model(Some(mid.clone()), cx);
                     }
                 }))
-                .child(div().flex_1().truncate().child(m.label))
+                .child(div().flex_1().min_w_0().truncate().child(m.label))
                 .when(checked, |d| {
-                    d.child(Icon::new(IconName::Check).size(px(ui::ICON_XS)))
+                    d.child(Icon::new(IconName::Check).size(px(ui::ICON_XS)).flex_none())
                 }),
         );
     }
@@ -1087,6 +1116,9 @@ fn render_agent_popover_body<E: 'static>(
         .id(SharedString::from(format!("{prefix}-agent-popover-body")))
         .debug_selector(move || format!("{prefix}-agent-popover-body"))
         .w(px(396.))
+        .max_w(max.width)
+        .max_h(max.height)
+        .overflow_y_scroll()
         .p_2p5()
         .bg(p.popover)
         .text_color(p.popover_foreground)

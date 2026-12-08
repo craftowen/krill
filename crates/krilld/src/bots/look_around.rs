@@ -522,11 +522,15 @@ pub fn run_look_around_tracked(
     let previous = store.load_suggestions(bot_id).unwrap_or_default();
     let mut existing_dismissed: HashMap<String, BotSuggestion> = HashMap::new();
     let mut existing_active: HashMap<String, BotSuggestion> = HashMap::new();
+    let mut existing_manual_active: Vec<BotSuggestion> = Vec::new();
     for s in previous {
         let key = suggestion_stable_key(&s.title, &s.why, s.source);
         if s.dismissed {
             existing_dismissed.insert(key, s);
         } else {
+            if s.id.starts_with("sugg-bot-") {
+                existing_manual_active.push(s.clone());
+            }
             existing_active.entry(key).or_insert(s);
         }
     }
@@ -731,6 +735,26 @@ pub fn run_look_around_tracked(
         }
     }
 
+    // Retain bot-authored proactive suggestions (`krill bot suggest`) across periodic refreshes
+    // until dismissed or past cooldown (`FLOW-7`).
+    for manual in existing_manual_active {
+        if active.len() >= cap {
+            break;
+        }
+        let key = suggestion_stable_key(&manual.title, &manual.why, manual.source);
+        let suppressed_by_state = scheduler_state
+            .and_then(|st| {
+                st.suggestion_dismissed_at(bot_id, &manual.title, &manual.why, manual.source)
+            })
+            .is_some_and(|ts| now_ms.saturating_sub(ts) < SUGGESTION_DISMISS_COOLDOWN_MS);
+        let already_present = active
+            .iter()
+            .any(|s| suggestion_stable_key(&s.title, &s.why, s.source) == key);
+        if !suppressed_by_state && !already_present {
+            active.push(manual);
+        }
+    }
+
     // Also retain recently dismissed entries (bounded to prevent unbounded growth).
     for (_, mut extra) in existing_dismissed {
         if preserved_dismissed.len() >= 30 {
@@ -749,6 +773,73 @@ pub fn run_look_around_tracked(
         state.record_look_around(bot_id, now_ms).ok();
     }
     Ok(active)
+}
+
+/// Persists a proactive Up Next suggestion proposed by a bot (`krill bot suggest`, `FLOW-7`).
+pub fn create_suggestion(
+    store: &BotStore,
+    bot_id: &BotId,
+    title: &str,
+    why: &str,
+    ask: &str,
+    link: Option<&str>,
+    now_ms: u64,
+) -> io::Result<BotSuggestion> {
+    if store.get_bot(bot_id)?.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("bot not found: {}", bot_id.as_str()),
+        ));
+    }
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 200 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "suggestion title must be non-empty (up to 200 characters)",
+        ));
+    }
+    let why = why.trim();
+    let ask = ask.trim();
+    if why.chars().count() > 1_000 || ask.chars().count() > 1_000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "suggestion why/ask must be up to 1000 characters",
+        ));
+    }
+    let link = link
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut list = store.load_suggestions(bot_id).unwrap_or_default();
+    let key = suggestion_stable_key(title, why, None);
+    if let Some(existing) = list
+        .iter()
+        .find(|s| !s.dismissed && suggestion_stable_key(&s.title, &s.why, s.source) == key)
+    {
+        return Ok(existing.clone());
+    }
+    let seq = SUGG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let suggestion = BotSuggestion {
+        id: format!("sugg-bot-{now_ms}-{seq}"),
+        bot_id: bot_id.clone(),
+        title: title.to_owned(),
+        why: why.to_owned(),
+        ask: if ask.is_empty() {
+            format!("Act on suggestion: {title}")
+        } else {
+            ask.to_owned()
+        },
+        link,
+        source: None,
+        dismissed: false,
+        created_at_ms: now_ms,
+    };
+    list.insert(0, suggestion.clone());
+    if list.len() > 50 {
+        list.truncate(50);
+    }
+    store.save_suggestions(bot_id, &list)?;
+    Ok(suggestion)
 }
 
 /// Lists persisted Look Around suggestions across one or all bots.
@@ -829,10 +920,27 @@ pub fn preview_start_suggestion(
             format!("suggestion not found: {suggestion_id}"),
         ));
     };
-    let mut prompt = format!(
-        "Owner acted on your Up Next suggestion:\nTitle: {}\nReason: {}\nAction: {}",
-        entry.title, entry.why, entry.ask
-    );
+    // FLOW-16: Reject already-dismissed/started suggestions so double-clicks cannot spawn
+    // duplicate Suggestion sessions.
+    if entry.dismissed {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("suggestion already dismissed or started: {suggestion_id}"),
+        ));
+    }
+    // FLOW-16: For `Unblock #N` suggestions generated from `NeedsYou` items, give the bot
+    // bot-appropriate instructions instead of repeating the owner-directed card copy.
+    let mut prompt = if entry.title.starts_with("Unblock #") {
+        format!(
+            "Owner opened your Up Next suggestion to unblock an item waiting on them:\nTitle: {}\nReason: {}\nAction: Summarize the pending decision clearly for your owner with concrete options and a recommendation so they can reply on the item.",
+            entry.title, entry.why
+        )
+    } else {
+        format!(
+            "Owner acted on your Up Next suggestion:\nTitle: {}\nReason: {}\nAction: {}",
+            entry.title, entry.why, entry.ask
+        )
+    };
     if let Some(link) = &entry.link {
         prompt.push_str("\nReference: ");
         prompt.push_str(link);
@@ -2520,5 +2628,66 @@ mod tests {
                 "invalid timezone '{invalid}' must not schedule at UTC"
             );
         }
+    }
+
+    /// FLOW-7 / FLOW-16: a bot-authored suggestion is deduped, survives a Look Around refresh,
+    /// and cannot be started again once dismissed.
+    #[test]
+    fn bot_suggestions_persist_across_refresh_and_dismissed_ones_cannot_start() {
+        let root = temp_dir("bot-sugg");
+        let store = BotStore::new(root.clone());
+        let items = BotItemsStore::new(root.join("bot-items.db"));
+        let sched = SchedulerStateStore::new(root.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Suggester".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let made = create_suggestion(
+            &store,
+            &bot.id,
+            "Bump deps",
+            "3 advisories",
+            "",
+            None,
+            2_000,
+        )
+        .unwrap();
+        assert!(made.id.starts_with("sugg-bot-"));
+        assert_eq!(made.ask, "Act on suggestion: Bump deps");
+        let again = create_suggestion(
+            &store,
+            &bot.id,
+            "Bump deps",
+            "3 advisories",
+            "x",
+            None,
+            2_100,
+        )
+        .unwrap();
+        assert_eq!(again.id, made.id);
+        assert!(create_suggestion(&store, &bot.id, " ", "why", "", None, 2_200).is_err());
+
+        let refreshed =
+            run_look_around_tracked(&store, &items, Some(&sched), &bot.id, 3_000).unwrap();
+        assert!(refreshed.iter().any(|s| s.id == made.id));
+
+        assert!(preview_start_suggestion(&store, &bot.id, &made.id).is_ok());
+        dismiss_suggestion(&store, &sched, &bot.id, &made.id, 4_000).unwrap();
+        assert!(preview_start_suggestion(&store, &bot.id, &made.id).is_err());
+        fs::remove_dir_all(&root).ok();
     }
 }

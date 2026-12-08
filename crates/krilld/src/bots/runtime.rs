@@ -505,6 +505,14 @@ impl BotRuntime {
         lock(&self.inner.sessions).contains_key(&session_id)
     }
 
+    /// Returns the `(group_id, thread_id)` a group-chat bot session is bound to, if any.
+    #[must_use]
+    pub(crate) fn group_key_for_session(&self, session_id: SessionId) -> Option<(String, String)> {
+        lock(&self.inner.turn_meta)
+            .get(&session_id)
+            .and_then(|meta| meta.group_key.clone())
+    }
+
     /// Returns the [`BotId`] currently owning `session_id`, if any.
     #[must_use]
     pub fn bot_for_session(&self, session_id: SessionId) -> Option<BotId> {
@@ -2212,6 +2220,12 @@ impl BotRuntime {
         now_ms: u64,
     ) -> Result<(SessionId, bool), String> {
         let bot = store.get_bot(bot_id).ok().flatten();
+        // FLOW-12: Always honor `bot.paused` before waking or injecting into a live session.
+        if let Some(ref b) = bot
+            && b.paused
+        {
+            return Err(format!("bot {} is paused", b.name));
+        }
         let bot_created_at_ms = bot.as_ref().map_or(0, |b| b.created_at_ms);
         // DAEMON-2: Serialize Home lookup/resume/spawn per bot so concurrent triggers
         // (pollers, mail, item answers, UI) never spawn duplicate live Home sessions.

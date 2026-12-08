@@ -19,6 +19,7 @@ use krill_proto::bots::{
     TidyEvery, UpdateBotParams,
 };
 
+use crate::i18n::catalog::bot_settings_ux as ux;
 use crate::i18n::catalog::bots as text;
 use crate::i18n::catalog::chat as chat_text;
 use crate::ui;
@@ -68,6 +69,21 @@ pub(super) fn when_label(at_ms: u64) -> String {
         .unwrap_or_default();
     let clock = crate::local_time::format_clock(epoch).unwrap_or_default();
     format!("{day} {clock}")
+}
+
+/// Whether a tidy-up's review may call it "last night's": it ran before 9 AM today (local
+/// `YYYY-MM-DD` days), not on some earlier morning.
+pub(super) fn ran_last_night(run_day: &str, run_hour: u32, today: &str) -> bool {
+    run_hour < 9 && !run_day.is_empty() && run_day == today
+}
+
+/// The line under an off Memory upkeep switch: why it went off, or what turning it on does.
+pub(super) fn tidy_off_line(auto_disabled: bool) -> &'static str {
+    if auto_disabled {
+        text::SV_TIDY_TURNED_OFF.get()
+    } else {
+        text::SV_TIDY_ON_DESC.get()
+    }
 }
 
 /// What the last tidy-up changed, read from its History row (Orca's `BotTidyUpReview` run).
@@ -342,6 +358,8 @@ impl View {
         );
         let effort_options = effort_options_for_model(runtime_canon, current.as_deref());
         let supports_effort = effort_options.len() > 1;
+        // The agent's own list is still on its way: show it on the trigger (DESK-20).
+        let models_loading = self.settings.models_loading_for.as_deref() == Some(runtime_canon);
         let this = cx.weak_entity();
         let bot_id_model = bot.id.clone();
         let model_button = Button::new("bot-settings-agent-model")
@@ -350,7 +368,13 @@ impl View {
             .small()
             .w_full()
             .dropdown_caret(true)
-            .label(model_label)
+            .loading(models_loading)
+            .accessibility_label(if models_loading {
+                text::MODELS_LOADING.get().to_owned()
+            } else {
+                model_label.clone()
+            })
+            .child(div().min_w_0().truncate().child(model_label))
             .dropdown_menu(move |mut menu, _, _| {
                 let pick = |choice: Option<String>| {
                     let this = this.clone();
@@ -674,9 +698,10 @@ impl View {
             Some(ui::icons::FOLDER_SVG),
             text::SV_FOLDER.get(),
         )
-        .detail(shown);
+        .detail(shown)
+        .wrap_detail();
         if let Some(path) = path {
-            folder = folder.end(
+            folder = folder.tooltip(path.display().to_string()).end(
                 Button::new("bot-settings-copy-path")
                     .debug_selector(|| "bot-settings-copy-path".into())
                     .ghost()
@@ -781,24 +806,57 @@ impl View {
                         _ => return,
                     }
                     let typed = ent.read(cx).value().trim().to_owned();
-                    let Some(bot) = this.selected_bot().cloned() else {
-                        return;
-                    };
-                    if typed != bot.look_around.focus {
-                        this.settings.look_focus_synced = Some(typed.clone());
-                        let mut look = bot.look_around.clone();
-                        look.focus = typed;
-                        this.patch_bot(
-                            UpdateBotParams {
-                                look_around: Some(look),
-                                ..patch(&bot)
-                            },
-                            cx,
-                        );
-                    }
+                    this.commit_look_focus(typed, cx);
                 }),
             );
         self.settings.look_focus_input = Some(input);
+    }
+
+    /// Saves a typed Look for that differs from the bot's (Enter, blur, or leaving the page).
+    fn commit_look_focus(&mut self, typed: String, cx: &mut Context<Self>) {
+        let Some(bot) = self.selected_bot().cloned() else {
+            return;
+        };
+        if typed != bot.look_around.focus {
+            self.settings.look_focus_synced = Some(typed.clone());
+            let mut look = bot.look_around.clone();
+            look.focus = typed;
+            self.patch_bot(
+                UpdateBotParams {
+                    look_around: Some(look),
+                    ..patch(&bot)
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Look around's field is dropped with the page; save what it holds first (DESK-13).
+    pub(super) fn flush_look_focus_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.settings.look_focus_input.as_ref() else {
+            return;
+        };
+        let typed = input.read(cx).value().trim().to_owned();
+        self.commit_look_focus(typed, cx);
+    }
+
+    /// Copy that names the bot's computer: "this computer" here, the host's name when the bot
+    /// runs on a paired server (DESK-19).
+    fn host_copy(&self, local: crate::i18n::Message, remote: crate::i18n::Message) -> String {
+        if self.host.is_local() {
+            local.get().to_owned()
+        } else {
+            remote.format(&[("host", &computer_name(self))])
+        }
+    }
+
+    /// A disabled run button's reason while the bot is paused.
+    fn paused_tooltip(button: Button, paused: bool) -> Button {
+        if paused {
+            button.tooltip(ux::PAUSED_RUN_TOOLTIP.get())
+        } else {
+            button
+        }
     }
 
     fn render_look_around_page(
@@ -945,16 +1003,19 @@ impl View {
             },
         );
         let look_bot = bot.id.clone();
-        let look_now = ui::secondary(
-            "bot-look-around-now",
-            if running {
-                text::SV_LOOKING.get()
-            } else {
-                text::SV_LOOK_NOW.get()
-            },
+        // Reserve the wider of both labels so the row never shifts (STYLEGUIDE §7.3).
+        let look_now = Self::paused_tooltip(
+            ui::button_with_reserved_label(
+                "bot-look-around-now",
+                text::SV_LOOK_NOW.get(),
+                text::SV_LOOKING.get(),
+                running,
+            )
+            .outline()
+            .small(),
+            bot.paused,
         )
         .debug_selector(|| "bot-look-around-now".into())
-        .small()
         .disabled(running || bot.paused)
         .on_click(cx.listener(move |this, _, _, cx| {
             this.look_now(look_bot.clone(), cx);
@@ -1003,10 +1064,18 @@ impl View {
             )
             .child(Self::settings_form_row(
                 text::SV_LAST_LOOKED.get(),
-                vec![last_line.into(), text::SV_WHILE_RUNNING.get().into()],
+                vec![
+                    last_line.into(),
+                    self.host_copy(text::SV_WHILE_RUNNING, ux::WHILE_RUNNING_HOST)
+                        .into(),
+                ],
                 Some(look_now.into_any_element()),
                 p,
-            ));
+            ))
+            // "Look now" failures used to vanish: keep the reason in view (DESK-13).
+            .children(self.items.look_error.clone().map(|err| {
+                ui::error_banner(p, err).debug_selector(|| "bot-look-around-error".into())
+            }));
         Self::settings_screen("bot-settings-look-around-page").child(section)
     }
 
@@ -1037,15 +1106,17 @@ impl View {
         let last = self.last_tidy_run();
         let line = if tidy.enabled {
             let every = match self.settings_extras(&bot.id).tidy_every {
-                TidyEvery::Night => text::SV_TIDY_NIGHT_LINE.get(),
-                TidyEvery::Week => text::SV_TIDY_WEEK_LINE.get(),
+                TidyEvery::Night => {
+                    self.host_copy(text::SV_TIDY_NIGHT_LINE, ux::TIDY_NIGHT_LINE_HOST)
+                }
+                TidyEvery::Week => self.host_copy(text::SV_TIDY_WEEK_LINE, ux::TIDY_WEEK_LINE_HOST),
             };
             match status.last_run_ms {
                 Some(at) => format!(
                     "{every} · {}",
                     text::SV_LAST_TIDIED_WHEN.format(&[("when", &when_label(at))])
                 ),
-                None => every.to_owned(),
+                None => every,
             }
         } else {
             text::SV_OFF.get().to_owned()
@@ -1088,16 +1159,13 @@ impl View {
             p,
         );
         let mut section = div().w_full().flex().flex_col().gap_4().child(header);
-        if status.auto_disabled || !tidy.enabled {
+        // "Turned off after failures" only while it is still off (DESK-13).
+        if !tidy.enabled {
             section = section.child(
                 div()
                     .text_size(ui::TEXT_SM)
                     .text_color(p.muted_foreground)
-                    .child(if status.auto_disabled {
-                        text::SV_TIDY_TURNED_OFF.get()
-                    } else {
-                        text::SV_TIDY_ON_DESC.get()
-                    }),
+                    .child(tidy_off_line(status.auto_disabled)),
             );
         }
         if tidy.enabled {
@@ -1140,6 +1208,9 @@ impl View {
                         div()
                             .id("bot-tidy-up-review")
                             .debug_selector(|| "bot-tidy-up-review".into())
+                            .role(gpui::Role::Link)
+                            .tab_index(0)
+                            .focus_visible(|d| d.text_color(p.foreground))
                             .underline()
                             .cursor_pointer()
                             .hover(|d| d.text_color(p.foreground))
@@ -1157,16 +1228,18 @@ impl View {
                 },
             };
             let tidy_bot = bot.id.clone();
-            let tidy_now = ui::secondary(
-                "bot-tidy-up-now",
-                if running {
-                    text::SV_TIDYING.get()
-                } else {
-                    text::SV_TIDY_NOW.get()
-                },
+            let tidy_now = Self::paused_tooltip(
+                ui::button_with_reserved_label(
+                    "bot-tidy-up-now",
+                    text::SV_TIDY_NOW.get(),
+                    text::SV_TIDYING.get(),
+                    running,
+                )
+                .outline()
+                .small(),
+                bot.paused,
             )
             .debug_selector(|| "bot-tidy-up-now".into())
-            .small()
             .disabled(running || bot.paused)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.run_memory_tidy(tidy_bot.clone(), cx);
@@ -1206,14 +1279,19 @@ impl View {
                                         .filter(|_| !status.auto_disabled && last.is_none()),
                                     gpui::ParentElement::child,
                                 )
-                                .child(text::SV_WHILE_RUNNING.get()),
+                                .child(
+                                    self.host_copy(text::SV_WHILE_RUNNING, ux::WHILE_RUNNING_HOST),
+                                ),
                         ),
                 )
                 .child(div().flex_none().child(tidy_now));
             section = section
                 .child(Self::settings_form_row(
                     text::SV_HOW_OFTEN.get(),
-                    vec![text::SV_TIDY_EVERY_DESC.get().into()],
+                    vec![
+                        self.host_copy(text::SV_TIDY_EVERY_DESC, ux::TIDY_EVERY_DESC_HOST)
+                            .into(),
+                    ],
                     Some(every.into_any_element()),
                     p,
                 ))
@@ -1235,10 +1313,17 @@ impl View {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let hour = crate::local_time::format_clock(i64::try_from(run.at_ms / 1_000).unwrap_or(0))
+        let epoch = |ms: u64| i64::try_from(ms / 1_000).unwrap_or(0);
+        let hour = crate::local_time::format_clock(epoch(run.at_ms))
             .and_then(|c| c.split(':').next().and_then(|h| h.parse::<u32>().ok()))
             .unwrap_or(12);
-        let title = if hour < 9 {
+        let day = |ms: u64| {
+            crate::local_time::format_timestamp(epoch(ms))
+                .map(|s| s.chars().take(10).collect::<String>())
+                .unwrap_or_default()
+        };
+        // "Last night's" only for this morning's early run, not any old pre-9 AM one (DESK-20).
+        let title = if ran_last_night(&day(run.at_ms), hour, &day(super::now_unix_ms())) {
             text::SV_TIDY_REVIEW_TITLE_NIGHT.get()
         } else {
             text::SV_TIDY_REVIEW_TITLE.get()
@@ -1331,7 +1416,7 @@ impl View {
                             .small()
                             .icon(IconName::Undo2)
                             .label(text::SV_TIDY_UNDO_ALL.get())
-                            .disabled(run.undone || !run.undoable)
+                            .disabled(run.undone || !run.undoable || self.soul_memory.tidy_running)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.undo_memory_tidy(undo_bot.clone(), cx);
                             })),
@@ -1561,9 +1646,12 @@ impl View {
             text::SV_WHO_CONTROL_MANY.format(&[("name", &bot.name)])
         };
         let chip = |id: SharedString, face: AnyElement, label: String| {
+            // Long names truncate inside the chip so Remove (×) stays reachable (DESK-15).
             div()
                 .id(id)
                 .h(px(28.))
+                .max_w_full()
+                .min_w_0()
                 .pl_1()
                 .pr(px(10.))
                 .flex()
@@ -1574,8 +1662,8 @@ impl View {
                 .border_color(p.border)
                 .text_size(ui::TEXT_MD)
                 .text_color(p.foreground)
-                .child(face)
-                .child(label)
+                .child(div().flex_none().child(face))
+                .child(div().min_w_0().truncate().child(label))
         };
         let face = |s: String| {
             div()
@@ -1646,8 +1734,10 @@ impl View {
         }
         let mut advice: Vec<AnyElement> = Vec::new();
         let fix = |icon: &'static [u8], title: String, detail: String, action: AnyElement| {
+            // Wraps the action under the text in a narrow panel instead of crushing it (DESK-15).
             div()
                 .flex()
+                .flex_wrap()
                 .items_start()
                 .gap(px(10.))
                 .child(
@@ -1660,7 +1750,7 @@ impl View {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(140.))
                         .child(
                             div()
                                 .text_size(ui::TEXT_MD)
@@ -1981,6 +2071,10 @@ impl View {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        // Every configured tool gets a row with its own on/off switch, so managing one no
+        // longer takes opening "Add a tool" (DESK-14).
+        let tools: Vec<_> = bot.mcp_tools.iter().collect();
+        let busy = self.tools.busy;
         let row = |id: SharedString,
                    icon: AnyElement,
                    dashed_icon: bool,
@@ -2055,14 +2149,31 @@ impl View {
                 .endpoint_url
                 .clone()
                 .or_else(|| (!t.command.is_empty()).then(|| t.command.join(" ")));
+            let ent = cx.entity();
+            let (toggle_bot, toggle_tool) = (bot.id.clone(), t.id.clone());
             card = card
-                .child(row(
-                    SharedString::from(format!("bot-tool-{i}")),
-                    wrench(),
-                    false,
-                    t.name.clone().into(),
-                    detail,
-                ))
+                .child(
+                    row(
+                        SharedString::from(format!("bot-tool-{i}")),
+                        wrench(),
+                        false,
+                        t.name.clone().into(),
+                        detail,
+                    )
+                    .child(div().flex_none().child(row_switch(
+                        p,
+                        SharedString::from(format!("bot-tool-toggle-{i}")),
+                        format!("{} ({})", t.name, text::ENABLE_LABEL.get()),
+                        t.enabled,
+                        busy,
+                        move |on, _, cx| {
+                            let (bid, tid) = (toggle_bot.clone(), toggle_tool.clone());
+                            ent.update(cx, |this, cx| {
+                                this.set_mcp_tool_enabled(bid, &tid, on, cx);
+                            });
+                        },
+                    ))),
+                )
                 .child(div().h(px(1.)).bg(p.border));
         }
         let adding = self.settings.tools_adding;
@@ -2082,6 +2193,9 @@ impl View {
                 None,
             )
             .debug_selector(|| "bot-tool-add".into())
+            .role(gpui::Role::Button)
+            .tab_index(0)
+            .focus_visible(|d| d.border_1().border_color(p.ring))
             .cursor_pointer()
             .hover(|d| d.bg(p.accent.opacity(0.4)))
             .on_click(cx.listener(|this, _, _, cx| {

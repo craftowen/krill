@@ -173,7 +173,7 @@ impl Shell {
             .tab_index(0)
             .focus_visible(|d| d.border_1().border_color(p.ring))
             .aria_label(display_title.clone())
-            .aria_expanded(open)
+            .when(foldable, |d| d.aria_expanded(open))
             .group(group.clone())
             // Orca: `h-6 gap-1.5 rounded-md (6px) pr-0.5 pl-1 text-xs (12px) text-muted-foreground`.
             .h(px(24.))

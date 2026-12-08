@@ -745,7 +745,8 @@ pub(crate) fn format_item_detail_with_advice(
                 .ok();
             }
             for dec in &ev.decisions {
-                writeln!(out, "      question: {}", dec.question).ok();
+                let multi = if dec.multi { " (multi-select)" } else { "" };
+                writeln!(out, "      question: {}{multi}", dec.question).ok();
                 for (i, opt) in dec.options.iter().enumerate() {
                     let rec = if dec.recommended == Some(i) {
                         " (recommended)"

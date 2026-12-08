@@ -1215,6 +1215,19 @@ a.bot-link-chip{min-height:var(--touch-target);min-width:var(--touch-target);pad
 .bot-reply-fold>.bot-reply-card{border:0;border-top:1px solid var(--border);border-radius:0}
 .bot-group-promoted-head{display:flex;align-items:center;gap:8px;padding-bottom:6px;border-bottom:1px solid var(--border)}
 .bot-group-messages.promoted{max-height:46svh;min-height:140px}
+.bot-group-panel.is-group-route{flex:1 1 auto;min-height:0}
+.bot-group-messages.promoted.is-group-route{flex:1 1 auto;max-height:none;min-height:180px}
+.bot-group-msg-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.bot-group-msg-time{font-size:var(--font-meta);flex:none}
+.bot-group-load-earlier{align-self:center;margin:4px 0}
+.bot-decision-open-form{display:flex;gap:8px;align-items:center}
+.bot-decision-open-form input{flex:1 1 auto;min-width:0;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--surface-base);color:var(--foreground);font-size:calc(16px * var(--ui-scale,1))}
+.bot-decision-send-anyway{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px}
+.bot-offer-strip{display:flex;flex-direction:column;gap:6px;padding:6px 12px;border-bottom:1px solid var(--border);background:var(--group-surface)}
+.bot-offer-strip .bot-offer-row{padding:4px 0;border:0}
+.bot-doc-trunc-banner{margin:0}
+.bot-docs-error{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px}
+.bot-docs-error p{margin:0}
 .bot-automation-row{flex-wrap:wrap;align-items:flex-start}
 @media(max-width:360px){#mobile-app .bot-seg-tab{padding:4px;font-size:clamp(10.5px,calc(11px * var(--ui-scale,1)),12.5px)}.bot-rail-item{min-width:50px}}
 @media(orientation:landscape) and (max-height:500px){#mobile-app .bot-workspace.screen>.page-header.bot-session-header{min-height:44px;height:auto;padding:0 6px}#mobile-app .bot-header-title-btn{min-height:var(--touch-target);height:auto}.bot-session-tabbar{min-height:46px}#mobile-app .bot-tab-press,#mobile-app .bot-tab-side-cell{min-height:var(--touch-target)}.bot-needs-strip{min-height:48px;padding:2px 12px}}

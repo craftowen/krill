@@ -685,6 +685,77 @@ fn bot_fold_mark_priority_matches_orca() {
     assert_eq!(bot_fold_mark(true, false, None), None);
 }
 
+#[test]
+fn bot_row_name_keeps_room_and_bare_agent_titles_never_show() {
+    use super::rows::{bot_name_min_width, is_bare_agent_title};
+    // DESK-1: a long name keeps 64px next to the host pill; a short one reserves no slack.
+    assert!((bot_name_min_width("AI오웬 서버 봇 이름이 아주 김") - 64.).abs() < f32::EPSILON);
+    assert!(bot_name_min_width("Al") < 20.);
+    assert!(bot_name_min_width("봇") > bot_name_min_width("b"));
+    // DESK-11: every agent's bare name is a non-title, the same list for both activity lines.
+    for bare in [
+        "agy",
+        "Claude",
+        "codex",
+        "opencode",
+        "opencode2",
+        "pi",
+        "cursor",
+        "gemini",
+    ] {
+        assert!(is_bare_agent_title(bare), "{bare}");
+    }
+    assert!(!is_bare_agent_title("Fix the login page"));
+}
+
+#[test]
+fn collapsed_preview_fits_faces_beside_only_the_edges_shown() {
+    use super::header::compute_collapsed_track_window as track;
+    // 240pt sidebar: 152px for the track. Five faces fit outright.
+    let all = track(5, 0, 152.);
+    assert!(!all.overflow);
+    assert_eq!((all.first_full, all.end_full), (0, 5));
+    // Six overflow: the start keeps room for the right edge only.
+    let start = track(6, 0, 152.);
+    assert_eq!((start.before, start.end_full, start.after), (0, 3, 3));
+    // The middle shows both edges, so fewer whole faces.
+    let mid = track(6, 1, 152.);
+    assert_eq!(
+        (mid.before, mid.first_full, mid.end_full, mid.after),
+        (1, 1, 2, 4)
+    );
+    // The end clamps to the last page, left edge only.
+    let end = track(6, 99, 152.);
+    assert_eq!(
+        (end.offset, end.end_full, end.after, end.before),
+        (3, 6, 0, 3)
+    );
+    // However narrow, one face shows.
+    let tiny = track(6, 0, 20.);
+    assert_eq!(tiny.end_full - tiny.first_full, 1);
+    assert_eq!(track(0, 0, 152.).end_visible, 0);
+}
+
+#[test]
+fn bot_panel_tabs_step_and_chats_age_by_activity() {
+    use crate::shell::bot_panel::{
+        BotPanelTab, chat_activity_secs, chat_allows_rerun_or_takeover, compact_panel_tabs,
+    };
+    // DESK-8: arrows wrap along Home / Connectors / Chats / Files; narrow panels go icon-only.
+    assert_eq!(BotPanelTab::Home.step(1), BotPanelTab::Connectors);
+    assert_eq!(BotPanelTab::Home.step(-1), BotPanelTab::Files);
+    assert_eq!(BotPanelTab::Files.step(1), BotPanelTab::Home);
+    assert!(compact_panel_tabs(240.));
+    assert!(!compact_panel_tabs(320.));
+    // DESK-24: the last activity wins over creation, as in the sidebar.
+    assert_eq!(chat_activity_secs(Some(5_000_000_000), 1_000), 5);
+    assert_eq!(chat_activity_secs(Some(0), 7_000), 7);
+    assert_eq!(chat_activity_secs(None, 7_000), 7);
+    assert!(chat_allows_rerun_or_takeover(false, false));
+    assert!(!chat_allows_rerun_or_takeover(true, false));
+    assert!(!chat_allows_rerun_or_takeover(false, true));
+}
+
 #[gpui::test]
 fn working_bot_row_shows_one_spinner_at_row_end_and_aligns_with_group_row(cx: &mut TestAppContext) {
     use krill_proto::bots::{
@@ -2037,6 +2108,10 @@ fn s2_07_08_11_15_bot_section_errors_delete_cleanup_offline_dialogs_and_up_next(
             "S2-07 action `{action}` must surface RPC error via notice"
         );
     }
+    // DESK-30: a failed delete keeps the bot in the sidebar.
+    view.read_with(cx, |s, _| {
+        assert!(s.sidebar_bots.iter().any(|b| b.id == zed_id));
+    });
 
     // S2-08: delete_bot_keep_folder_on clears panel state and closes open tabs for the deleted bot.
     let ok_rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(|req| match req {
@@ -2808,7 +2883,8 @@ fn bot_attention_facts_and_lifecycle_panel_reset_dedup_and_group_rename_rollback
                 ..Default::default()
             };
             s.bot_ui.panel.stale = false;
-            s.delete_bot_keep_folder_on(&HostId::Local, zed_id, cx);
+            // DESK-30: the cleanup runs once `DeleteBot` succeeds; S2-08 covers that path.
+            s.cleanup_deleted_bot_on(&HostId::Local, &zed_id, cx);
             assert!(s.bot_ui.panel.shown.is_none());
             assert!(s.bot_ui.panel.settings.is_none());
             assert!(s.bot_ui.panel.pending_draft.is_none());

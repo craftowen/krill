@@ -230,6 +230,114 @@ const BOT_PAGE_DEFAULT_LIMIT: usize = 50;
 const BOT_PAGE_MAX_LIMIT: usize = 100;
 const BOT_TEXT_DOC_MAX_BYTES: usize = 256 * 1024;
 const MOBILE_FRAME_HEADROOM: usize = 32;
+const BOT_STATE_FILES: &[&str] = &[
+    "bots.json",
+    "bot-items.db",
+    "bot-items.db-wal",
+    "access_requests.json",
+    "groups.json",
+    "group-threads.json",
+    "group-messages.json",
+    "group-turns.json",
+    "group-meta.json",
+    "suggestions.json",
+    "offers.json",
+    "scheduler-state.json",
+    "bot-settings.json",
+    "runtime-bindings.json",
+];
+const BOT_STATE_SMALL_CONTENT_FILES: &[&str] = &["groups.json", "suggestions.json", "offers.json"];
+const BOT_STATE_CONTENT_HASH_MAX_BYTES: u64 = 64 * 1024;
+
+fn parse_external_source(raw: &str) -> io::Result<krill_proto::bots::ExternalSource> {
+    let trimmed = validate_bot_token(raw, 32)?;
+    match trimmed.to_ascii_lowercase().as_str() {
+        "telegram" => Ok(krill_proto::bots::ExternalSource::Telegram),
+        "slack" => Ok(krill_proto::bots::ExternalSource::Slack),
+        "discord" => Ok(krill_proto::bots::ExternalSource::Discord),
+        "google" => Ok(krill_proto::bots::ExternalSource::Google),
+        "github" | "git_hub" => Ok(krill_proto::bots::ExternalSource::GitHub),
+        "linear" => Ok(krill_proto::bots::ExternalSource::Linear),
+        "composio" => Ok(krill_proto::bots::ExternalSource::Composio),
+        _ => Err(invalid()),
+    }
+}
+
+fn hash_path_metadata(ctx: &mut ring::digest::Context, path: &Path, hash_small_content: bool) {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(meta) => {
+            ctx.update(&[1]);
+            ctx.update(&meta.len().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                ctx.update(&dur.as_secs().to_le_bytes());
+                ctx.update(&dur.subsec_nanos().to_le_bytes());
+            }
+            #[cfg(unix)]
+            {
+                ctx.update(&meta.dev().to_le_bytes());
+                ctx.update(&meta.ino().to_le_bytes());
+                ctx.update(&meta.ctime().to_le_bytes());
+                ctx.update(&meta.ctime_nsec().to_le_bytes());
+            }
+            if hash_small_content
+                && meta.len() <= BOT_STATE_CONTENT_HASH_MAX_BYTES
+                && let Ok(bytes) = fs::read(path)
+            {
+                ctx.update(&(bytes.len() as u64).to_le_bytes());
+                ctx.update(&bytes);
+            }
+        }
+        Err(_) => {
+            ctx.update(&[0]);
+        }
+    }
+}
+
+fn format_group_room_payload(room: krill_proto::bots::BotGroupRoomView) -> io::Result<Value> {
+    let active_run =
+        !room.active_turns.is_empty() || room.messages.iter().any(|msg| msg.in_progress);
+    let mut room_val = to_value(room)?;
+    if let Some(obj) = room_val.as_object_mut() {
+        obj.insert("active_run".to_owned(), Value::Bool(active_run));
+    }
+    bound_group_view_payload(json!({"group": room_val}))
+}
+
+fn resolve_force_new_chat_cwd(
+    store: &crate::bots::store::BotStore,
+    bot: &krill_proto::bots::BotConfig,
+) -> String {
+    bot.workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty() && Path::new(w).is_dir())
+        .map_or_else(
+            || store.bot_home(bot).to_string_lossy().into_owned(),
+            str::to_owned,
+        )
+}
+
+fn resolve_chat_open_cwd(
+    store: &crate::bots::store::BotStore,
+    bot_id: &krill_proto::bots::BotId,
+    explicit_cwd: Option<String>,
+    force_new: bool,
+) -> io::Result<Option<String>> {
+    if !force_new || explicit_cwd.is_some() {
+        return Ok(explicit_cwd);
+    }
+    let bot = store.get_bot(bot_id)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("bot not found: {}", bot_id.as_str()),
+        )
+    })?;
+    Ok(Some(resolve_force_new_chat_cwd(store, &bot)))
+}
 
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -998,6 +1106,12 @@ enum Action {
         #[serde(default)]
         skills: Vec<String>,
     },
+    #[serde(rename = "bots.delete")]
+    BotsDelete {
+        bot_id: String,
+        #[serde(default)]
+        delete_home: bool,
+    },
     #[serde(rename = "bots.chat.open")]
     BotsChatOpen {
         bot_id: String,
@@ -1007,6 +1121,19 @@ enum Action {
         prompt: Option<String>,
         #[serde(default)]
         session_id: Option<u64>,
+        #[serde(default)]
+        force_new: bool,
+    },
+    #[serde(rename = "bots.chat.rename")]
+    BotsChatRename {
+        bot_id: String,
+        session_id: u64,
+        title: String,
+    },
+    #[serde(rename = "bots.chat.regenerate_title")]
+    BotsChatRegenerateTitle {
+        bot_id: String,
+        session_id: u64,
     },
     #[serde(rename = "bots.items")]
     BotsItems {
@@ -1073,6 +1200,26 @@ enum Action {
         decision_id: Option<String>,
         #[serde(default)]
         request_id: Option<String>,
+        #[serde(default)]
+        skip_remaining: bool,
+    },
+    #[serde(rename = "bots.items.mark_opened")]
+    BotsItemsMarkOpened {
+        bot_id: String,
+        #[serde(default)]
+        up_to_event_id: Option<String>,
+    },
+    #[serde(rename = "bots.offers.list")]
+    BotsOffersList {
+        bot_id: String,
+        #[serde(default)]
+        include_resolved: bool,
+    },
+    #[serde(rename = "bots.offers.resolve")]
+    BotsOffersResolve {
+        offer_id: String,
+        #[serde(default)]
+        created: Option<String>,
     },
     #[serde(rename = "bots.item.link")]
     BotsItemLink {
@@ -1108,6 +1255,16 @@ enum Action {
     },
     #[serde(rename = "bots.connectors.status")]
     BotsConnectorsStatus {
+        #[serde(default)]
+        bot_id: Option<String>,
+    },
+    #[serde(rename = "bots.connectors.test")]
+    BotsConnectorsTest {
+        bot_id: String,
+        source: String,
+    },
+    #[serde(rename = "bots.connectors.reload")]
+    BotsConnectorsReload {
         #[serde(default)]
         bot_id: Option<String>,
     },
@@ -2795,11 +2952,27 @@ impl Backend {
                     _ => Err(invalid()),
                 }
             }
+            Action::BotsDelete {
+                bot_id,
+                delete_home,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::DeleteBot {
+                    bot_id,
+                    delete_home,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Deleted { .. }
+                    | krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"deleted": true})),
+                    _ => Err(invalid()),
+                }
+            }
             Action::BotsChatOpen {
                 bot_id,
                 cwd,
                 prompt,
                 session_id,
+                force_new,
             } => {
                 self.ensure_bots_active()?;
                 let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
@@ -2834,9 +3007,16 @@ impl Backend {
                         "pid": pid,
                     }));
                 }
+                let effective_cwd = if force_new && cwd.is_none() {
+                    let registry = self.registry.upgrade().ok_or_else(invalid)?;
+                    let mgr = registry.bots().map_err(io::Error::other)?;
+                    resolve_chat_open_cwd(mgr.store(), &bot_id, None, true)?
+                } else {
+                    cwd
+                };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::StartBotSession {
                     bot_id,
-                    cwd,
+                    cwd: effective_cwd,
                     prompt,
                 })? {
                     krill_proto::bots::BotRpcResponse::SessionStarted {
@@ -2848,6 +3028,51 @@ impl Backend {
                         "session_id": session_id.0,
                         "pid": pid,
                     })),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsChatRename {
+                bot_id,
+                session_id,
+                title,
+            } => {
+                self.ensure_bots_active()?;
+                if session_id == 0 {
+                    return Err(invalid());
+                }
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let title = validate_bot_text(
+                    title.trim(),
+                    krill_proto::bots::BOT_ITEM_TITLE_MAX_BYTES,
+                    false,
+                    false,
+                )?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::RenameBotChat {
+                    bot_id,
+                    session_id: SessionId(session_id),
+                    title,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Text(new_title) => {
+                        Ok(json!({"ok": true, "title": new_title}))
+                    }
+                    krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"ok": true})),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsChatRegenerateTitle { bot_id, session_id } => {
+                self.ensure_bots_active()?;
+                if session_id == 0 {
+                    return Err(invalid());
+                }
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::RegenerateBotChatTitle {
+                    bot_id,
+                    session_id: SessionId(session_id),
+                })? {
+                    krill_proto::bots::BotRpcResponse::Text(new_title) => {
+                        Ok(json!({"ok": true, "title": new_title}))
+                    }
+                    krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"ok": true})),
                     _ => Err(invalid()),
                 }
             }
@@ -3074,6 +3299,7 @@ impl Backend {
                 option_index,
                 decision_id,
                 request_id,
+                skip_remaining,
             } => {
                 self.ensure_bots_active()?;
                 let item_id = validate_bot_token(&item_id, 128)?;
@@ -3088,16 +3314,73 @@ impl Backend {
                 }
                 let decision_id = validate_opt_bot_token(decision_id.as_deref(), 128)?;
                 let request_id = validate_opt_bot_token(request_id.as_deref(), 128)?;
-                match self.bot_rpc(krill_proto::bots::BotRpcRequest::AnswerBotItem {
-                    item_id,
-                    answer_text,
-                    option_index,
-                    decision_id,
-                    request_id,
-                })? {
+                let req = if skip_remaining {
+                    krill_proto::bots::BotRpcRequest::AnswerBotItemWithOptions {
+                        item_id,
+                        answer_text,
+                        option_index,
+                        decision_id,
+                        request_id,
+                        skip_remaining: true,
+                    }
+                } else {
+                    krill_proto::bots::BotRpcRequest::AnswerBotItem {
+                        item_id,
+                        answer_text,
+                        option_index,
+                        decision_id,
+                        request_id,
+                    }
+                };
+                match self.bot_rpc(req)? {
                     krill_proto::bots::BotRpcResponse::Item(item) => {
                         Ok(json!({"item": to_value(*item)?}))
                     }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsItemsMarkOpened {
+                bot_id,
+                up_to_event_id,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let up_to_event_id = validate_opt_bot_token(up_to_event_id.as_deref(), 128)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::MarkBotItemsOpened {
+                    bot_id,
+                    up_to_event_id,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"ok": true})),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsOffersList {
+                bot_id,
+                include_resolved,
+            } => {
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                if self.bots_inactive()? {
+                    return Ok(json!({"offers": []}));
+                }
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ListBotOffers { bot_id })? {
+                    krill_proto::bots::BotRpcResponse::BotOffers(mut offers) => {
+                        if !include_resolved {
+                            offers.retain(|o| o.created.is_none() && !o.dismissed);
+                        }
+                        Ok(json!({"offers": to_value(offers)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsOffersResolve { offer_id, created } => {
+                self.ensure_bots_active()?;
+                let offer_id = validate_bot_token(&offer_id, 128)?;
+                let created = parse_opt_bot_id(created.as_deref())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ResolveBotOffer {
+                    offer_id,
+                    created,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"resolved": true})),
                     _ => Err(invalid()),
                 }
             }
@@ -3215,6 +3498,30 @@ impl Backend {
                     _ => Err(invalid()),
                 }
             }
+            Action::BotsConnectorsTest { bot_id, source } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let source = parse_external_source(&source)?;
+                match self
+                    .bot_rpc(krill_proto::bots::BotRpcRequest::TestConnector { bot_id, source })?
+                {
+                    krill_proto::bots::BotRpcResponse::ConnectorTest(result) => {
+                        Ok(to_value(result)?)
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsConnectorsReload { bot_id } => {
+                self.ensure_bots_active()?;
+                let bot_id = parse_opt_bot_id(bot_id.as_deref())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ReloadConnectors { bot_id })? {
+                    krill_proto::bots::BotRpcResponse::ConnectorStatuses(statuses) => {
+                        Ok(json!({"ok": true, "statuses": to_value(statuses)?}))
+                    }
+                    krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"ok": true})),
+                    _ => Err(invalid()),
+                }
+            }
             Action::ChatSubscribe { session, offset } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
                 let snapshot = registry.resolve_chat_transcript(SessionId(session));
@@ -3301,29 +3608,16 @@ impl Backend {
                     None => None,
                 };
                 self.ensure_bots_active()?;
-                if before_message_id.is_some() {
-                    match self.bot_rpc(krill_proto::bots::BotRpcRequest::ReadGroupRoom {
-                        group_id,
-                        thread_id,
-                        before_message_id,
-                        limit,
-                    })? {
-                        krill_proto::bots::BotRpcResponse::GroupRoom(room) => {
-                            bound_group_view_payload(json!({"group": to_value(room)?}))
-                        }
-                        _ => Err(invalid()),
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ReadGroupRoom {
+                    group_id,
+                    thread_id,
+                    before_message_id,
+                    limit,
+                })? {
+                    krill_proto::bots::BotRpcResponse::GroupRoom(room) => {
+                        format_group_room_payload(room)
                     }
-                } else {
-                    match self.bot_rpc(krill_proto::bots::BotRpcRequest::ReadGroup {
-                        group_id,
-                        thread_id,
-                        limit,
-                    })? {
-                        krill_proto::bots::BotRpcResponse::GroupView(view) => {
-                            bound_group_view_payload(json!({"group": to_value(view)?}))
-                        }
-                        _ => Err(invalid()),
-                    }
+                    _ => Err(invalid()),
                 }
             }
             Action::BotsGroupsSend {
@@ -3925,30 +4219,104 @@ impl Backend {
                 "needs_you": 0,
                 "pending_access": 0,
                 "live_sessions": 0,
+                "rev": "0",
             }));
         }
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let mgr = registry.bots().map_err(io::Error::other)?;
         mgr.ensure_runtime_rehydrated(&registry);
-        let count = mgr.store().list_bots()?.len();
-        let needs_you = mgr.items().count_needs_you(unix_ms())?;
-        let pending_access = mgr
-            .store()
-            .list_access_requests(None)?
+        let ts = unix_ms();
+        let bots = mgr.store().list_bots()?;
+        let count = bots.len();
+        let needs_you = mgr.items().count_needs_you(ts)?;
+        let access_requests = mgr.store().list_access_requests(None)?;
+        let pending_access = access_requests
             .iter()
             .filter(|req| req.status == krill_proto::bots::BotAccessRequestStatus::Pending)
             .count();
-        let live_sessions = mgr
+        let sessions = mgr
             .runtime()
-            .list_sessions_for_store(mgr.store(), &registry, None)
-            .into_iter()
-            .filter(|s| s.live)
-            .count();
+            .list_sessions_for_store(mgr.store(), &registry, None);
+        let live_sessions = sessions.iter().filter(|s| s.live).count();
+        let statuses = mgr.connector_statuses(None);
+        let latest_items = mgr
+            .items()
+            .list_items_page_filtered_opts(None, None, true, true, Some(1), None, ts, false)
+            .ok();
+
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let bots_root = mgr.store().root();
+        for file in BOT_STATE_FILES {
+            ctx.update(file.as_bytes());
+            ctx.update(&[0]);
+            let hash_small = BOT_STATE_SMALL_CONTENT_FILES.contains(file);
+            hash_path_metadata(&mut ctx, &bots_root.join(file), hash_small);
+        }
+        ctx.update(&(count as u64).to_le_bytes());
+        ctx.update(&(needs_you as u64).to_le_bytes());
+        ctx.update(&(pending_access as u64).to_le_bytes());
+        ctx.update(&(live_sessions as u64).to_le_bytes());
+        for bot in &bots {
+            ctx.update(bot.id.as_str().as_bytes());
+            ctx.update(&bot.updated_at_ms.to_le_bytes());
+            ctx.update(&[u8::from(bot.paused)]);
+            ctx.update(&(bot.schedules.len() as u64).to_le_bytes());
+        }
+        for req in &access_requests {
+            ctx.update(req.token.as_bytes());
+            let status_tag: u8 = match req.status {
+                krill_proto::bots::BotAccessRequestStatus::Pending => 0,
+                krill_proto::bots::BotAccessRequestStatus::Approved => 1,
+                krill_proto::bots::BotAccessRequestStatus::Declined => 2,
+            };
+            ctx.update(&[status_tag]);
+            ctx.update(&req.decided_at.unwrap_or(0).to_le_bytes());
+        }
+        for session in &sessions {
+            ctx.update(&session.session_id.0.to_le_bytes());
+            ctx.update(&[u8::from(session.live), u8::from(session.working)]);
+            ctx.update(session.label.as_bytes());
+            ctx.update(&[0]);
+            if let Some(err) = &session.last_error {
+                ctx.update(err.as_bytes());
+            }
+            ctx.update(&[0]);
+        }
+        for st in &statuses {
+            ctx.update(st.bot_id.as_str().as_bytes());
+            ctx.update(st.source.as_str().as_bytes());
+            let state_tag: u8 = match st.state {
+                krill_proto::bots::ConnectorHealthState::Disabled => 0,
+                krill_proto::bots::ConnectorHealthState::Disconnected => 1,
+                krill_proto::bots::ConnectorHealthState::Connecting => 2,
+                krill_proto::bots::ConnectorHealthState::Connected => 3,
+                krill_proto::bots::ConnectorHealthState::Error => 4,
+            };
+            // `last_sync_ms` is left out on purpose: connectors bump it on every poll, which
+            // would change `rev` (and re-fetch every bot screen) at poll cadence.
+            ctx.update(&[u8::from(st.enabled), u8::from(st.connected), state_tag]);
+            if let Some(err) = &st.last_error {
+                ctx.update(err.as_bytes());
+            }
+            ctx.update(&[0]);
+        }
+        if let Some(page) = latest_items {
+            ctx.update(&(page.total_count as u64).to_le_bytes());
+            if let Some(item) = page.items.first() {
+                ctx.update(item.uid.as_bytes());
+                ctx.update(item.status.as_str().as_bytes());
+                ctx.update(&item.version.to_le_bytes());
+                ctx.update(&item.updated_at_ms.to_le_bytes());
+                ctx.update(&item.last_activity_at_ms.to_le_bytes());
+            }
+        }
+        let rev: String = hex(ctx.finish().as_ref()).chars().take(16).collect();
         Ok(json!({
             "count": count,
             "needs_you": needs_you,
             "pending_access": pending_access,
             "live_sessions": live_sessions,
+            "rev": rev,
         }))
     }
 
@@ -3976,6 +4344,7 @@ impl Backend {
                     "all_items",
                     "requests",
                     "suggestions",
+                    "offers",
                     "groups",
                     "bots",
                 ] {
@@ -4239,6 +4608,7 @@ impl Backend {
                     "items_next_cursor": null,
                     "statuses": [],
                     "suggestions": [],
+                    "offers": [],
                     "requests": [],
                     "upcoming": null,
                     "sessions": [],
@@ -4275,6 +4645,16 @@ impl Backend {
         } else {
             Vec::new()
         };
+        let offers: Vec<_> = if bot.is_some() {
+            mgr.store()
+                .list_bot_offers(&bot_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|offer| offer.created.is_none() && !offer.dismissed)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let requests: Vec<_> = mgr
             .store()
             .list_access_requests(Some(&bot_id))?
@@ -4297,6 +4677,7 @@ impl Backend {
             "items_next_cursor": items_page.next_cursor,
             "statuses": to_value(statuses)?,
             "suggestions": to_value(suggestions)?,
+            "offers": to_value(offers)?,
             "requests": to_value(requests)?,
             "upcoming": upcoming.as_ref().map(serde_json::to_value).transpose().map_err(|_| invalid())?,
             "sessions": to_value(sessions)?,
@@ -4941,12 +5322,11 @@ impl Backend {
                 "agents.toml",
                 "agent-launches",
                 "bots",
-                "bots/bots.json",
-                "bots/bot-items.db",
-                "bots/bot-items.db-wal",
-                "bots/access_requests.json",
             ] {
                 paths.push(dir.join(name));
+            }
+            for name in BOT_STATE_FILES {
+                paths.push(dir.join("bots").join(name));
             }
             // Use the actual signed rules names as well as user/profile metadata.
             paths.push(dir.join(krill_proto::agent::rules::PUBLIC_KEY_FILE_NAME));
@@ -8264,7 +8644,7 @@ mod revision_tests {
         assert_eq!(snap_empty["ok"], true, "{snap_empty}");
         assert_eq!(
             snap_empty["data"]["bots"],
-            json!({"count": 0, "needs_you": 0, "pending_access": 0, "live_sessions": 0})
+            json!({"count": 0, "needs_you": 0, "pending_access": 0, "live_sessions": 0, "rev": "0"})
         );
         let empty_bots: Value =
             serde_json::from_str(&backend.request(r#"{"action":"bots.list"}"#)).unwrap();
@@ -8402,10 +8782,13 @@ mod revision_tests {
         let snap_active: Value =
             serde_json::from_str(&backend.request(r#"{"action":"snapshot"}"#)).unwrap();
         assert_eq!(snap_active["ok"], true, "{snap_active}");
-        assert_eq!(
-            snap_active["data"]["bots"],
-            json!({"count": 1, "needs_you": 1, "pending_access": 1, "live_sessions": 0})
-        );
+        assert_eq!(snap_active["data"]["bots"]["count"], 1);
+        assert_eq!(snap_active["data"]["bots"]["needs_you"], 1);
+        assert_eq!(snap_active["data"]["bots"]["pending_access"], 1);
+        assert_eq!(snap_active["data"]["bots"]["live_sessions"], 0);
+        let active_rev = snap_active["data"]["bots"]["rev"].as_str().unwrap_or("");
+        assert_eq!(active_rev.len(), 16, "{snap_active}");
+        assert_ne!(active_rev, "0");
 
         // 1. bots.list
         let list_resp: Value =
@@ -11750,5 +12133,763 @@ value = "{}"
 
         drop(reg);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mobile_bot_ux_rpcs_skip_remaining_offers_force_new_groups_and_rev() {
+        use crate::bots::runtime::{BotChatLabelSource, BotSessionBinding};
+        use krill_proto::bots::{
+            BotGroupChat, BotGroupMessage, BotGroupReplyAudience, BotGroupRoomView,
+            BotGroupTurnInfo, BotId, BotItemDecision, BotItemStatus, BotRpcRequest, BotRpcResponse,
+            BotSessionKind, CreateBotItemParams, CreateBotParams, MemorySnapshot,
+            UpdateBotItemParams,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "mk-pwa-bot-ux-rpc-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        registry.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "bot-ux-test".into(),
+                instance_id: 1,
+            },
+        );
+
+        // Lazy-inactive check: read-only bots.offers.list returns [] without initializing BotsManager;
+        // all new write actions fail with "no bots configured".
+        let empty_offers: Value = serde_json::from_str(
+            &backend.request(r#"{"action":"bots.offers.list","bot_id":"b1"}"#),
+        )
+        .unwrap();
+        assert_eq!(empty_offers, json!({"ok": true, "data": {"offers": []}}));
+        for inactive_write in [
+            r#"{"action":"bots.offers.resolve","offer_id":"off-1"}"#,
+            r#"{"action":"bots.items.mark_opened","bot_id":"b1"}"#,
+            r#"{"action":"bots.delete","bot_id":"b1"}"#,
+            r#"{"action":"bots.chat.rename","bot_id":"b1","session_id":7,"title":"Renamed"}"#,
+            r#"{"action":"bots.chat.regenerate_title","bot_id":"b1","session_id":7}"#,
+            r#"{"action":"bots.connectors.test","bot_id":"b1","source":"telegram"}"#,
+            r#"{"action":"bots.connectors.reload"}"#,
+        ] {
+            let res: Value = serde_json::from_str(&backend.request(inactive_write)).unwrap();
+            assert_eq!(res["ok"], false, "{inactive_write}");
+            assert_eq!(
+                res["error"], "no bots configured",
+                "{inactive_write}: {res}"
+            );
+        }
+        assert!(registry.bots_if_initialized().is_none());
+
+        // Seed two bots.
+        let mgr = registry.bots().unwrap();
+        let make_bot = |name: &str, workspace: Option<String>| match mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: name.to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "test bot".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(bot) => *bot,
+            other => panic!("expected Bot, got {other:?}"),
+        };
+        let bot1 = make_bot("Alpha", None);
+        let ws_dir = dir.join("custom-ws");
+        fs::create_dir_all(&ws_dir).unwrap();
+        let bot2 = make_bot("Beta", Some(ws_dir.to_string_lossy().into_owned()));
+
+        // 1. skip_remaining routing on multi-question item.
+        let item_uid = match mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateItem(Box::new(CreateBotItemParams {
+                bot_id: bot1.id.clone(),
+                title: "Multi-question deploy".into(),
+                description: Some("Need two answers".into()),
+                done_means: None,
+                status: Some(BotItemStatus::NeedsYou),
+                links: Vec::new(),
+                waiting_reason: None,
+            })),
+        ) {
+            BotRpcResponse::Item(item) => item.uid,
+            other => panic!("expected Item, got {other:?}"),
+        };
+        let updated = mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::UpdateItem(Box::new(UpdateBotItemParams {
+                item_id: item_uid.clone(),
+                title: None,
+                description: None,
+                done_means: None,
+                status: Some(BotItemStatus::NeedsYou),
+                comment: Some("Please choose both".into()),
+                decisions: vec![
+                    BotItemDecision {
+                        question: "Target env?".into(),
+                        options: vec!["Staging".into(), "Prod".into()],
+                        recommended: Some(0),
+                        multi: false,
+                    },
+                    BotItemDecision {
+                        question: "Run migrations?".into(),
+                        options: vec!["Yes".into(), "No".into()],
+                        recommended: Some(0),
+                        multi: false,
+                    },
+                ],
+                close_note: None,
+                snoozed_until_ms: krill_proto::bots::FieldPatch::Unchanged,
+                waiting_reason: None,
+            })),
+        );
+        assert!(matches!(updated, BotRpcResponse::Item(_)), "{updated:?}");
+        // Without skip_remaining: answering Q1 keeps item in needs_you.
+        let ans_partial: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.item.answer",
+                    "item_id": item_uid,
+                    "answer_text": "Target env? → Staging",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ans_partial["ok"], true, "{ans_partial}");
+        assert_eq!(ans_partial["data"]["item"]["status"], "needs_you");
+
+        // With skip_remaining: true -> routes to AnswerBotItemWithOptions and transitions to working.
+        let ans_skip: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.item.answer",
+                    "item_id": item_uid,
+                    "answer_text": "Target env? → Prod",
+                    "skip_remaining": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ans_skip["ok"], true, "{ans_skip}");
+        assert_eq!(ans_skip["data"]["item"]["status"], "working");
+
+        // 2. Offers: list filtering, workspace bundle inclusion, resolve (dismiss + accept).
+        let offer1 = mgr
+            .store()
+            .offer_bot(&bot1.id, None, "Gamma", "Track release notes", unix_ms())
+            .unwrap();
+        let offer2 = mgr
+            .store()
+            .offer_bot(&bot1.id, None, "Delta", "Watch CI", unix_ms() + 1)
+            .unwrap();
+        let offers_pending: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.offers.list", "bot_id": bot1.id.as_str()}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(offers_pending["ok"], true, "{offers_pending}");
+        assert_eq!(
+            offers_pending["data"]["offers"].as_array().unwrap().len(),
+            2
+        );
+
+        let ws_with_offers: Value =
+            serde_json::from_str(&backend.request(
+                &json!({"action": "bots.workspace", "bot_id": bot1.id.as_str()}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(ws_with_offers["ok"], true, "{ws_with_offers}");
+        assert_eq!(
+            ws_with_offers["data"]["offers"].as_array().unwrap().len(),
+            2
+        );
+
+        let resolve_dismiss: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.offers.resolve", "offer_id": offer1.offer_id}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(
+            resolve_dismiss,
+            json!({"ok": true, "data": {"resolved": true}})
+        );
+
+        let resolve_created: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.offers.resolve",
+                    "offer_id": offer2.offer_id,
+                    "created": bot2.id.as_str(),
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_created,
+            json!({"ok": true, "data": {"resolved": true}})
+        );
+
+        let offers_after_pending: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.offers.list", "bot_id": bot1.id.as_str()}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(
+            offers_after_pending["data"]["offers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let offers_after_all: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.offers.list",
+                    "bot_id": bot1.id.as_str(),
+                    "include_resolved": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            offers_after_all["data"]["offers"].as_array().unwrap().len(),
+            2
+        );
+        let ws_after_resolve: Value =
+            serde_json::from_str(&backend.request(
+                &json!({"action": "bots.workspace", "bot_id": bot1.id.as_str()}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            ws_after_resolve["data"]["offers"].as_array().unwrap().len(),
+            0
+        );
+
+        // 3. force_new cwd resolution skips dormant Home by passing explicit cwd.
+        assert_eq!(
+            resolve_chat_open_cwd(mgr.store(), &bot1.id, None, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_chat_open_cwd(mgr.store(), &bot1.id, None, true).unwrap(),
+            Some(mgr.store().bot_home(&bot1).to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            resolve_chat_open_cwd(mgr.store(), &bot2.id, None, true).unwrap(),
+            Some(ws_dir.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            resolve_chat_open_cwd(mgr.store(), &bot1.id, Some("/custom/dir".into()), true).unwrap(),
+            Some("/custom/dir".into())
+        );
+        let missing_force_new: Value =
+            serde_json::from_str(&backend.request(
+                r#"{"action":"bots.chat.open","bot_id":"nonexistent-bot","force_new":true}"#,
+            ))
+            .unwrap();
+        assert_eq!(missing_force_new["ok"], false, "{missing_force_new}");
+
+        // 4. bots.items.mark_opened
+        let mark_opened: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.items.mark_opened", "bot_id": bot1.id.as_str()}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(mark_opened, json!({"ok": true, "data": {"ok": true}}));
+
+        // 5. bots.chat.rename, bots.chat.regenerate_title, bots.delete
+        let chat_sid = SessionId(9501);
+        crate::session::lock(mgr.runtime().sessions_for_test()).insert(
+            chat_sid,
+            BotSessionBinding {
+                bot_id: bot1.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Chat,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: std::process::id(),
+                label: "Initial".to_owned(),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: Some("Investigate mobile sync latency".to_owned()),
+                created_at_ms: unix_ms(),
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        let renamed: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.chat.rename",
+                    "bot_id": bot1.id.as_str(),
+                    "session_id": chat_sid.0,
+                    "title": "Sync Audit",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            renamed,
+            json!({"ok": true, "data": {"ok": true, "title": "Sync Audit"}})
+        );
+        let regen: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.chat.regenerate_title",
+                    "bot_id": bot1.id.as_str(),
+                    "session_id": chat_sid.0,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(regen["ok"], true, "{regen}");
+        assert_eq!(regen["data"]["ok"], true);
+        assert!(
+            regen["data"]["title"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "{regen}"
+        );
+
+        // 6. bots.groups.read always returns ReadGroupRoom fields + active_run compat bool.
+        let grp_created: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.groups.create",
+                    "name": "Ops Room",
+                    "bot_ids": [bot1.id.as_str()],
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(grp_created["ok"], true, "{grp_created}");
+        let grp_id = grp_created["data"]["group"]["id"].as_str().unwrap();
+        let grp_read: Value = serde_json::from_str(
+            &backend
+                .request(&json!({"action": "bots.groups.read", "group_id": grp_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(grp_read["ok"], true, "{grp_read}");
+        let room = &grp_read["data"]["group"];
+        assert!(room.get("group").is_some(), "{grp_read}");
+        assert!(room.get("threads").is_some(), "{grp_read}");
+        assert!(room.get("messages").is_some(), "{grp_read}");
+        assert!(room.get("has_earlier").is_some(), "{grp_read}");
+        assert!(room.get("active_turns").is_some(), "{grp_read}");
+        assert!(room.get("reply_audience").is_some(), "{grp_read}");
+        assert!(room.get("active_thread_id").is_some(), "{grp_read}");
+        assert_eq!(room["active_run"], false, "{grp_read}");
+
+        // Direct unit check of format_group_room_payload active_run derivation.
+        let base_room = BotGroupRoomView {
+            group: BotGroupChat {
+                id: "g1".into(),
+                name: "Room".into(),
+                description: String::new(),
+                bot_ids: vec![BotId::new("b1").unwrap()],
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            reply_audience: BotGroupReplyAudience::Mentions,
+            threads: Vec::new(),
+            active_thread_id: Some("t1".into()),
+            messages: Vec::new(),
+            has_earlier: false,
+            active_turns: Vec::new(),
+        };
+        assert_eq!(
+            format_group_room_payload(base_room.clone()).unwrap()["group"]["active_run"],
+            false
+        );
+        let mut with_turn = base_room.clone();
+        with_turn.active_turns.push(BotGroupTurnInfo {
+            group_id: "g1".into(),
+            thread_id: "t1".into(),
+            bot_id: BotId::new("b1").unwrap(),
+            session_id: SessionId(1),
+            message_id: "m1".into(),
+            started_at_ms: 1,
+        });
+        assert_eq!(
+            format_group_room_payload(with_turn).unwrap()["group"]["active_run"],
+            true
+        );
+        let mut with_in_progress = base_room;
+        with_in_progress.messages.push(BotGroupMessage {
+            message_id: "m2".into(),
+            group_id: "g1".into(),
+            thread_id: "t1".into(),
+            sender_id: "b1".into(),
+            sender_name: "Alpha".into(),
+            body: "working".into(),
+            mentions: Vec::new(),
+            created_at_ms: 1,
+            in_progress: true,
+        });
+        assert_eq!(
+            format_group_room_payload(with_in_progress).unwrap()["group"]["active_run"],
+            true
+        );
+
+        // 7. bots.connectors.test & bots.connectors.reload
+        let conn_test: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.connectors.test",
+                    "bot_id": bot1.id.as_str(),
+                    "source": "telegram",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(conn_test["ok"], true, "{conn_test}");
+        assert_eq!(conn_test["data"]["source"], "telegram");
+        assert!(conn_test["data"]["ok"].is_boolean());
+        assert!(conn_test["data"]["detail"].is_string());
+
+        let conn_reload: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.connectors.reload", "bot_id": bot1.id.as_str()}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(conn_reload["ok"], true, "{conn_reload}");
+        assert_eq!(conn_reload["data"]["ok"], true);
+        assert!(conn_reload["data"]["statuses"].is_array());
+
+        // 8. MOB-7: snapshot_paths includes groups/suggestions/offers and rev changes when they change.
+        let paths = backend.snapshot_paths(&Value::Null);
+        assert!(paths.iter().any(|p| p.ends_with("bots/groups.json")));
+        assert!(paths.iter().any(|p| p.ends_with("bots/suggestions.json")));
+        assert!(paths.iter().any(|p| p.ends_with("bots/offers.json")));
+
+        let snap1: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"snapshot"}"#)).unwrap();
+        let rev1 = snap1["data"]["bots"]["rev"].as_str().unwrap().to_owned();
+        assert_eq!(rev1.len(), 16);
+
+        // Mutating offers.json must invalidate snapshot cache and change rev.
+        let _offer3 = mgr
+            .store()
+            .offer_bot(&bot1.id, None, "Epsilon", "Monitor queues", unix_ms() + 2)
+            .unwrap();
+        let snap2: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"snapshot"}"#)).unwrap();
+        let rev2 = snap2["data"]["bots"]["rev"].as_str().unwrap().to_owned();
+        assert_ne!(rev2, rev1, "offers.json mutation must change bots.rev");
+
+        // Mutating groups.json must invalidate snapshot cache and change rev.
+        let _grp2: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.groups.create",
+                    "name": "Triage Room 2",
+                    "bot_ids": [bot1.id.as_str()],
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        let snap3: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"snapshot"}"#)).unwrap();
+        let rev3 = snap3["data"]["bots"]["rev"].as_str().unwrap().to_owned();
+        assert_ne!(rev3, rev2, "groups.json mutation must change bots.rev");
+
+        // Delete bot2 and confirm it's removed.
+        let deleted: Value = serde_json::from_str(
+            &backend
+                .request(&json!({"action": "bots.delete", "bot_id": bot2.id.as_str()}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(deleted, json!({"ok": true, "data": {"deleted": true}}));
+        assert!(mgr.store().get_bot(&bot2.id).unwrap().is_none());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mobile_bot_ux_rpc_actions_deserialization_and_role_classification() {
+        use krill_proto::bots::{BotId, BotRpcRequest, ExternalSource};
+
+        // 1. Deserialize every new and updated action with defaults and explicit fields.
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.item.answer","item_id":"item-1","option_index":0}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsItemAnswer { skip_remaining, .. } => assert!(!skip_remaining),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.item.answer","item_id":"item-1","option_index":0,"skip_remaining":true}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsItemAnswer { skip_remaining, .. } => assert!(skip_remaining),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(r#"{"action":"bots.chat.open","bot_id":"b1"}"#)
+            .unwrap()
+        {
+            Action::BotsChatOpen { force_new, .. } => assert!(!force_new),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.chat.open","bot_id":"b1","force_new":true}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsChatOpen { force_new, .. } => assert!(force_new),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(r#"{"action":"bots.offers.list","bot_id":"b1"}"#)
+            .unwrap()
+        {
+            Action::BotsOffersList {
+                bot_id,
+                include_resolved,
+            } => {
+                assert_eq!(bot_id, "b1");
+                assert!(!include_resolved);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.offers.list","bot_id":"b1","include_resolved":true}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsOffersList {
+                include_resolved, ..
+            } => assert!(include_resolved),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.offers.resolve","offer_id":"off-1"}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsOffersResolve { offer_id, created } => {
+                assert_eq!(offer_id, "off-1");
+                assert!(created.is_none());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.offers.resolve","offer_id":"off-1","created":"b2"}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsOffersResolve { created, .. } => {
+                assert_eq!(created.as_deref(), Some("b2"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(r#"{"action":"bots.items.mark_opened","bot_id":"b1"}"#)
+            .unwrap()
+        {
+            Action::BotsItemsMarkOpened {
+                bot_id,
+                up_to_event_id,
+            } => {
+                assert_eq!(bot_id, "b1");
+                assert!(up_to_event_id.is_none());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.items.mark_opened","bot_id":"b1","up_to_event_id":"ev-42"}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsItemsMarkOpened { up_to_event_id, .. } => {
+                assert_eq!(up_to_event_id.as_deref(), Some("ev-42"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(r#"{"action":"bots.delete","bot_id":"b1"}"#).unwrap() {
+            Action::BotsDelete {
+                bot_id,
+                delete_home,
+            } => {
+                assert_eq!(bot_id, "b1");
+                assert!(!delete_home);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.delete","bot_id":"b1","delete_home":true}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsDelete { delete_home, .. } => assert!(delete_home),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.chat.rename","bot_id":"b1","session_id":9,"title":"Release"}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsChatRename {
+                bot_id,
+                session_id,
+                title,
+            } => {
+                assert_eq!(bot_id, "b1");
+                assert_eq!(session_id, 9);
+                assert_eq!(title, "Release");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.chat.regenerate_title","bot_id":"b1","session_id":9}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsChatRegenerateTitle { bot_id, session_id } => {
+                assert_eq!(bot_id, "b1");
+                assert_eq!(session_id, 9);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(
+            r#"{"action":"bots.connectors.test","bot_id":"b1","source":"telegram"}"#,
+        )
+        .unwrap()
+        {
+            Action::BotsConnectorsTest { bot_id, source } => {
+                assert_eq!(bot_id, "b1");
+                assert_eq!(source, "telegram");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(r#"{"action":"bots.connectors.reload"}"#).unwrap() {
+            Action::BotsConnectorsReload { bot_id } => assert!(bot_id.is_none()),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<Action>(r#"{"action":"bots.connectors.reload","bot_id":"b1"}"#)
+            .unwrap()
+        {
+            Action::BotsConnectorsReload { bot_id } => assert_eq!(bot_id.as_deref(), Some("b1")),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        // Unknown fields must still be rejected by deny_unknown_fields.
+        assert!(
+            serde_json::from_str::<Action>(
+                r#"{"action":"bots.offers.list","bot_id":"b1","extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<Action>(
+                r#"{"action":"bots.delete","bot_id":"b1","extra":true}"#
+            )
+            .is_err()
+        );
+
+        // ExternalSource parsing accepts both serde snake_case and canonical as_str().
+        assert_eq!(
+            parse_external_source("telegram").unwrap(),
+            ExternalSource::Telegram
+        );
+        assert_eq!(
+            parse_external_source("github").unwrap(),
+            ExternalSource::GitHub
+        );
+        assert_eq!(
+            parse_external_source("git_hub").unwrap(),
+            ExternalSource::GitHub
+        );
+        assert!(parse_external_source("unknown").is_err());
+
+        // 2. Observer / read-only role classification of every mapped BotRpcRequest.
+        let bid = BotId::new("b1").unwrap();
+        assert!(
+            BotRpcRequest::ListBotOffers {
+                bot_id: bid.clone()
+            }
+            .is_read_only()
+        );
+        assert!(
+            BotRpcRequest::ReadGroupRoom {
+                group_id: "g1".into(),
+                thread_id: None,
+                before_message_id: None,
+                limit: None,
+            }
+            .is_read_only()
+        );
+        for write_req in [
+            BotRpcRequest::AnswerBotItemWithOptions {
+                item_id: "i1".into(),
+                answer_text: Some("yes".into()),
+                option_index: None,
+                decision_id: None,
+                request_id: None,
+                skip_remaining: true,
+            },
+            BotRpcRequest::ResolveBotOffer {
+                offer_id: "off-1".into(),
+                created: None,
+            },
+            BotRpcRequest::StartBotSession {
+                bot_id: bid.clone(),
+                cwd: Some("/tmp".into()),
+                prompt: None,
+            },
+            BotRpcRequest::MarkBotItemsOpened {
+                bot_id: bid.clone(),
+                up_to_event_id: None,
+            },
+            BotRpcRequest::DeleteBot {
+                bot_id: bid.clone(),
+                delete_home: false,
+            },
+            BotRpcRequest::RenameBotChat {
+                bot_id: bid.clone(),
+                session_id: SessionId(1),
+                title: "Title".into(),
+            },
+            BotRpcRequest::RegenerateBotChatTitle {
+                bot_id: bid.clone(),
+                session_id: SessionId(1),
+            },
+            BotRpcRequest::TestConnector {
+                bot_id: bid.clone(),
+                source: ExternalSource::Telegram,
+            },
+            BotRpcRequest::ReloadConnectors {
+                bot_id: Some(bid.clone()),
+            },
+        ] {
+            assert!(
+                !write_req.is_read_only(),
+                "write RPC must not be classified read-only for Observer: {write_req:?}"
+            );
+        }
     }
 }

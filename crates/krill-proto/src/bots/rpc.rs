@@ -954,6 +954,16 @@ pub enum BotRpcRequest {
         #[serde(default)]
         exclude_session_id: Option<SessionId>,
     },
+    /// Persists a proactive Up Next suggestion created by a bot (`FLOW-7`).
+    /// Appended at end for N-1 postcard safety.
+    CreateSuggestion {
+        bot_id: BotId,
+        title: String,
+        why: String,
+        ask: String,
+        #[serde(default)]
+        link: Option<String>,
+    },
 }
 
 impl BotRpcRequest {
@@ -1605,6 +1615,20 @@ impl fmt::Debug for BotRpcRequest {
                 .field("bot_id", bot_id)
                 .field("exclude_session_id", exclude_session_id)
                 .finish(),
+            Self::CreateSuggestion {
+                bot_id,
+                title,
+                why,
+                ask,
+                link,
+            } => f
+                .debug_struct("CreateSuggestion")
+                .field("bot_id", bot_id)
+                .field("title", title)
+                .field("why", why)
+                .field("ask", ask)
+                .field("link", link)
+                .finish(),
         }
     }
 }
@@ -1974,6 +1998,71 @@ fn item_has_waiting_meta(item: &BotItem) -> bool {
     item.waiting_reason.is_some() || item.waiting_since_ms.is_some()
 }
 
+/// Per-item multi-select decision flags carried as a second trailing extension after the
+/// waiting meta: `(event_id, indices of decisions with multi == true)` (`ITEM-7`).
+///
+/// [`BotItemDecision`]'s frozen v0.3.17 postcard layout drops `multi`, so the binary wire
+/// restores it from this trailer. N-1 decoders ignore bytes after the waiting meta.
+type ItemMultiMeta = Vec<(u64, Vec<u32>)>;
+
+fn item_multi_meta(item: &BotItem) -> ItemMultiMeta {
+    item.events
+        .iter()
+        .filter_map(|ev| {
+            let idx: Vec<u32> = ev
+                .decisions
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.multi)
+                .filter_map(|(i, _)| u32::try_from(i).ok())
+                .collect();
+            (!idx.is_empty()).then_some((ev.id, idx))
+        })
+        .collect()
+}
+
+fn item_has_multi_meta(item: &BotItem) -> bool {
+    item.events
+        .iter()
+        .any(|ev| ev.decisions.iter().any(|d| d.multi))
+}
+
+fn append_multi_meta(body: &mut Vec<u8>, item: &BotItem) -> Result<(), crate::ipc::Error> {
+    body.extend(postcard::to_stdvec(&item_multi_meta(item)).map_err(crate::ipc::Error::Codec)?);
+    Ok(())
+}
+
+fn decode_multi_meta<'a>(
+    tail: &'a [u8],
+    item: &mut BotItem,
+) -> Result<&'a [u8], crate::ipc::Error> {
+    let (meta, next) =
+        postcard::take_from_bytes::<ItemMultiMeta>(tail).map_err(crate::ipc::Error::Codec)?;
+    for (event_id, indices) in meta {
+        if let Some(ev) = item.events.iter_mut().find(|ev| ev.id == event_id) {
+            for idx in indices {
+                if let Some(d) = usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| ev.decisions.get_mut(i))
+                {
+                    d.multi = true;
+                }
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// Indices of `decisions` whose `multi` flag must ride the `UpdateItem` request trailer.
+fn decision_multi_indices(decisions: &[BotItemDecision]) -> Vec<u32> {
+    decisions
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.multi)
+        .filter_map(|(i, _)| u32::try_from(i).ok())
+        .collect()
+}
+
 fn append_waiting_meta(body: &mut Vec<u8>, item: &BotItem) -> Result<(), crate::ipc::Error> {
     body.extend(
         postcard::to_stdvec(&(&item.waiting_reason, item.waiting_since_ms))
@@ -2062,17 +2151,39 @@ impl BotRpcResponse {
     pub(crate) fn encode_wire_body(&self) -> Result<Vec<u8>, crate::ipc::Error> {
         let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
         match self {
-            Self::Item(item) if item_has_waiting_meta(item) => {
+            Self::Item(item) if item_has_waiting_meta(item) || item_has_multi_meta(item) => {
                 append_waiting_meta(&mut body, item)?;
+                if item_has_multi_meta(item) {
+                    append_multi_meta(&mut body, item)?;
+                }
             }
-            Self::Items(items) if items.iter().any(item_has_waiting_meta) => {
+            Self::Items(items)
+                if items
+                    .iter()
+                    .any(|i| item_has_waiting_meta(i) || item_has_multi_meta(i)) =>
+            {
                 for item in items {
                     append_waiting_meta(&mut body, item)?;
                 }
+                if items.iter().any(item_has_multi_meta) {
+                    for item in items {
+                        append_multi_meta(&mut body, item)?;
+                    }
+                }
             }
-            Self::ItemsPage(page) if page.items.iter().any(item_has_waiting_meta) => {
+            Self::ItemsPage(page)
+                if page
+                    .items
+                    .iter()
+                    .any(|i| item_has_waiting_meta(i) || item_has_multi_meta(i)) =>
+            {
                 for item in &page.items {
                     append_waiting_meta(&mut body, item)?;
+                }
+                if page.items.iter().any(item_has_multi_meta) {
+                    for item in &page.items {
+                        append_multi_meta(&mut body, item)?;
+                    }
                 }
             }
             Self::BotSessions(sessions) if sessions.iter().any(session_has_v045_meta) => {
@@ -2109,16 +2220,29 @@ impl BotRpcResponse {
             if !tail.is_empty() {
                 match &mut resp {
                     Self::Item(item) => {
-                        let _ = decode_waiting_meta(tail, item)?;
+                        let rest = decode_waiting_meta(tail, item)?;
+                        if !rest.is_empty() {
+                            let _ = decode_multi_meta(rest, item)?;
+                        }
                     }
                     Self::Items(items) => {
-                        for item in items {
+                        for item in items.iter_mut() {
                             tail = decode_waiting_meta(tail, item)?;
+                        }
+                        if !tail.is_empty() {
+                            for item in items.iter_mut() {
+                                tail = decode_multi_meta(tail, item)?;
+                            }
                         }
                     }
                     Self::ItemsPage(page) => {
                         for item in &mut page.items {
                             tail = decode_waiting_meta(tail, item)?;
+                        }
+                        if !tail.is_empty() {
+                            for item in &mut page.items {
+                                tail = decode_multi_meta(tail, item)?;
+                            }
                         }
                     }
                     Self::BotSessions(sessions) => {
@@ -2182,11 +2306,17 @@ impl BotRpcRequest {
                         .map_err(crate::ipc::Error::Codec)?,
                 );
             }
-            Self::UpdateItem(params) if params.waiting_reason.is_some() => {
+            Self::UpdateItem(params)
+                if params.waiting_reason.is_some() || params.decisions.iter().any(|d| d.multi) =>
+            {
                 body.extend(
                     postcard::to_stdvec(&params.waiting_reason)
                         .map_err(crate::ipc::Error::Codec)?,
                 );
+                let multi = decision_multi_indices(&params.decisions);
+                if !multi.is_empty() {
+                    body.extend(postcard::to_stdvec(&multi).map_err(crate::ipc::Error::Codec)?);
+                }
             }
             _ => {}
         }
@@ -2229,8 +2359,15 @@ impl BotRpcRequest {
             let (mut req, tail) =
                 postcard::take_from_bytes::<Self>(body).map_err(crate::ipc::Error::Codec)?;
             if !tail.is_empty() {
-                let (waiting_reason, rest) = postcard::take_from_bytes::<Option<String>>(tail)
+                let (waiting_reason, mut rest) = postcard::take_from_bytes::<Option<String>>(tail)
                     .map_err(crate::ipc::Error::Codec)?;
+                let mut multi: Vec<u32> = Vec::new();
+                if !rest.is_empty() && matches!(req, Self::UpdateItem(_)) {
+                    let (indices, after) = postcard::take_from_bytes::<Vec<u32>>(rest)
+                        .map_err(crate::ipc::Error::Codec)?;
+                    multi = indices;
+                    rest = after;
+                }
                 if !rest.is_empty() {
                     return Err(crate::ipc::Error::Codec(
                         postcard::Error::DeserializeBadEncoding,
@@ -2238,7 +2375,17 @@ impl BotRpcRequest {
                 }
                 match &mut req {
                     Self::CreateItem(params) => params.waiting_reason = waiting_reason,
-                    Self::UpdateItem(params) => params.waiting_reason = waiting_reason,
+                    Self::UpdateItem(params) => {
+                        params.waiting_reason = waiting_reason;
+                        for idx in multi {
+                            if let Some(d) = usize::try_from(idx)
+                                .ok()
+                                .and_then(|i| params.decisions.get_mut(i))
+                            {
+                                d.multi = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }

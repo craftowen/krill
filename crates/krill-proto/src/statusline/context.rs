@@ -13,6 +13,8 @@ pub struct SessionContext {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_size: Option<u64>,
     pub recorded_at: u64,
 }
 
@@ -86,8 +88,15 @@ pub fn record(state: &Path, profile: &Path, payload: &Value) -> io::Result<()> {
             .pointer("/context_window/used_percentage")
             .and_then(Value::as_f64)
             .filter(|n| n.is_finite() && (0.0..=100.0).contains(n)),
+        context_window_size: payload
+            .pointer("/context_window/context_window_size")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0),
     };
-    if observation.model.is_none() && observation.percent.is_none() && observation.effort.is_none()
+    if observation.model.is_none()
+        && observation.percent.is_none()
+        && observation.effort.is_none()
+        && observation.context_window_size.is_none()
     {
         return Ok(());
     }
@@ -129,12 +138,13 @@ mod tests {
         let profile = dir.join("profile");
         std::fs::create_dir_all(&profile).unwrap();
         let scope = ProfileScope::from_profile(&profile).unwrap();
-        let payload = serde_json::json!({"session_id":"context-a", "model":{"id":"observed-claude"}, "effort":{"level":"xhigh"}, "context_window":{"used_percentage":37.5}, "transcript":"private conversation", "cwd":"private path"});
+        let payload = serde_json::json!({"session_id":"context-a", "model":{"id":"observed-claude"}, "effort":{"level":"xhigh"}, "context_window":{"used_percentage":37.5, "context_window_size":1_000_000}, "transcript":"private conversation", "cwd":"private path"});
         record(&dir, &profile, &payload).unwrap();
         let observed = read(&dir, &profile, "context-a").unwrap();
         assert_eq!(observed.model.as_deref(), Some("observed-claude"));
         assert_eq!(observed.effort.as_deref(), Some("xhigh"));
         assert_eq!(observed.percent, Some(37.5));
+        assert_eq!(observed.context_window_size, Some(1_000_000));
         assert!(read(&dir, &profile, "context-b").is_none());
         assert!(read(&dir, &profile, "../context-a").is_none());
         let text = std::fs::read_to_string(path(&dir, &scope, "context-a").unwrap()).unwrap();

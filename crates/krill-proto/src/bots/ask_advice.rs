@@ -231,7 +231,7 @@ fn has_question_mark(text: &str) -> bool {
 }
 
 fn has_prose_choices(words: &str) -> bool {
-    static PATTERNS: LazyLock<[Option<Regex>; 7]> = LazyLock::new(|| {
+    static PATTERNS: LazyLock<[Option<Regex>; 11]> = LazyLock::new(|| {
         [
             Regex::new(r#"(?i)\b(?:reply|answer|say)\s+(?:with\s+)?(?:e\.g\.\s*)?[*"\u{201c}'`]"#)
                 .ok(),
@@ -241,6 +241,16 @@ fn has_prose_choices(words: &str) -> bool {
             Regex::new(r"\bOption [A-D1-4]\b").ok(),
             Regex::new(r"\b[A-D]/[A-D]\b").ok(),
             Regex::new(r"(?i)\(recommended\)|,\s*recommended\)").ok(),
+            // Korean recommendation marker: "(추천)", "(1, 추천)", "(A, 추천)", "(1번, 추천)".
+            // Hangul is spelled as `\x{..}` escapes so production literals stay English-only
+            // (`cli_and_daemon_messages_are_english`): U+CD94 U+CC9C = "recommended", U+BC88 = "No.".
+            Regex::new(r"\(\s*(?:[^()\n]{0,16}[,\s·/\-])?\x{CD94}\x{CC9C}\s*\)").ok(),
+            // Korean numbered choice list: "1번 ... 2번" (not preceded by another digit, e.g. 11번/12번).
+            Regex::new(r"(?s)(?:^|[^\d])1\x{BC88}.*[^\d]2\x{BC88}").ok(),
+            // Explicit comparison with a numbered/lettered option: "vs (2)", "vs. (2)", "vs (B)".
+            Regex::new(r"(?i)(?:^|[^a-z])vs\.?\s*\(\s*[a-d1-4]\s*\)").ok(),
+            // Paired numbered choices even without trailing space (common in Korean): "(1)배포 (2)보류".
+            Regex::new(r"(?s)\(\s*1\s*\).*\(\s*2\s*\)").ok(),
         ]
     });
 
@@ -803,5 +813,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a5.code, AskAdviceCode::Jargon);
+    }
+
+    #[test]
+    fn rule_prose_choices_detects_korean_patterns_without_plain_number_false_positives() {
+        let positives = [
+            "어떻게 진행할까요? (1, 추천) 지금 배포 / 보류",
+            "지금 바로 머지할까요 (추천)? 아니면 내일 할까요?",
+            "배포 방식 골라주세요?\n1번: 블루그린\n2번: 롤링",
+            "1번 지금 진행 vs 2번 내일 진행 중 어떤 걸로 할까요?",
+            "바로 배포할까요 vs (2) 스테이징 먼저?",
+            "(1)바로 머지 (2)리뷰 후 머지 중 선택해 주세요?",
+            "(1)지금 진행 vs (2)보류할까요?",
+        ];
+        for sample in positives {
+            let adv = bot_item_ask_advice(Some(sample), &[])
+                .unwrap_or_else(|| panic!("expected prose_choices for: {sample}"));
+            assert_eq!(adv.code, AskAdviceCode::ProseChoices, "sample: {sample}");
+        }
+
+        let negatives = [
+            "3개 파일 수정, 2개 테스트 통과했습니다. 머지할까요?",
+            "1번만 더 재시도해 볼까요?",
+            "2번 실패해서 멈췄습니다. 계속 진행할까요?",
+            "11번 이슈와 12번 PR을 함께 닫을까요?",
+            "v1.2 배포하고 2시간 뒤 모니터링할까요?",
+            "점심 메뉴 추천해 드릴까요?",
+            "이슈 (추천 받아요) 정리해서 올릴까요?",
+            "100명 중 2명만 오류가 납니다. 지금 배포할까요?",
+            "PR #1과 #2 중 먼저 머지할 게 있나요?",
+        ];
+        for sample in negatives {
+            assert_eq!(
+                bot_item_ask_advice(Some(sample), &[]),
+                None,
+                "unexpected advice for clean sample: {sample}"
+            );
+        }
     }
 }

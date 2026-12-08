@@ -368,6 +368,11 @@ impl Shell {
             BotDialogRequest::NewBot { template, purpose } => {
                 let hosts = self.new_bot_hosts(cx);
                 if hosts.is_empty() {
+                    // DESK-11: New bot (and a template's Use) with no daemon to make it on says
+                    // so instead of doing nothing.
+                    self.bot_ui.back_to_templates = false;
+                    self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+                    cx.notify();
                     return;
                 }
                 // Dialogs open over the workspace like Orca's; the Bots modal makes room.
@@ -547,8 +552,22 @@ impl Shell {
         }
         // BOTS-2 / CHAT-1: Never attempt to start a paused bot when no live Home session exists.
         if bot.is_some_and(|b| b.paused) {
+            let home_sid = bot.and_then(bot_home_session_record).map(|s| s.session_id);
             self.clear_pending_draft_for(host, &bot_id);
             self.notice = Some(text::OPEN_CHAT_PAUSED_TOOLTIP.get().to_owned());
+            // DESK-6: the paused bot's page still opens, without starting a session: a tab
+            // already holding its Home Chat comes forward (the right panel follows it), else
+            // its Bots page opens, where Resume and settings live.
+            let home_tab =
+                home_sid.and_then(|sid| self.tab_pane_for_machine_session(host, sid, cx));
+            if let Some((tab, pane)) = home_tab {
+                self.change(true, cx, |l| {
+                    l.activate(tab);
+                    l.focus(pane);
+                });
+            } else {
+                self.open_bot_on(host, Some(bot_id), None, cx);
+            }
             cx.notify();
             return;
         }
@@ -1214,7 +1233,11 @@ impl Shell {
             return;
         };
         let host_owned = host.clone();
-        self.cleanup_deleted_bot_on(&host_owned, &bot_id, cx);
+        self.bot_ui.delete = None;
+        cx.notify();
+        // DESK-30: clean up sidebar state and close open tabs only after `DeleteBot` succeeds so
+        // an RPC failure never discards the user's open tabs.
+        let done_id = bot_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1229,9 +1252,14 @@ impl Shell {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Err(err) = res {
-                    this.notice = Some(err);
-                    cx.notify();
+                match res {
+                    Ok(_) => {
+                        this.cleanup_deleted_bot_on(&host_owned, &done_id, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(err);
+                        cx.notify();
+                    }
                 }
                 this.refresh_bots_for_host(&host_owned, true, cx);
             })
@@ -1532,7 +1560,8 @@ impl Shell {
                     .when(i > 0, |d| d.ml(px(-6.)))
                     .rounded(ui::RADIUS_SM)
                     .border_2()
-                    .border_color(p.sidebar)
+                    // DESK-30: match worktree sidebar surface.
+                    .border_color(p.worktree_sidebar)
                     .child(avatar::render(&face, None, id, px(24.), ui::RADIUS_SM, p)),
             );
         }

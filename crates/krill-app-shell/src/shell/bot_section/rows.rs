@@ -35,8 +35,11 @@ pub(in crate::shell) fn render_remote_host_badge(
     div()
         .id(SharedString::from(elem_id))
         .debug_selector(move || dbg_sel.clone())
-        .flex_none()
-        .max_w(px(84.))
+        // DESK-1: the pill gives way before the bot's name does (down to its server glyph).
+        .min_w(REMOTE_BADGE_MIN_WIDTH)
+        .flex_shrink_1()
+        .max_w(REMOTE_BADGE_MAX_WIDTH)
+        .overflow_hidden()
         .px_1()
         .rounded(ui::RADIUS_XS)
         .bg(p.worktree_sidebar_accent)
@@ -49,12 +52,43 @@ pub(in crate::shell) fn render_remote_host_badge(
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
         })
-        .child(ui::icons::svg_box(
+        .child(div().flex_none().child(ui::icons::svg_box(
             ui::icons::SERVER_SVG,
             10.,
             p.muted_foreground,
-        ))
+        )))
         .child(div().min_w_0().truncate().child(host_label))
+}
+
+/// The remote host pill's widest and narrowest (server glyph + its padding) widths.
+const REMOTE_BADGE_MAX_WIDTH: gpui::Pixels = px(64.);
+const REMOTE_BADGE_MIN_WIDTH: gpui::Pixels = px(18.);
+/// The bot name keeps at least this much of a crowded title row (DESK-1).
+const BOT_NAME_MIN_WIDTH: f32 = 64.;
+
+/// How much of the title row the bot's name keeps before anything else shrinks it: its own
+/// rough width up to [`BOT_NAME_MIN_WIDTH`], so a short name never reserves empty space and a
+/// long one is never crushed to two letters next to the host pill and the fold strip.
+pub(super) fn bot_name_min_width(name: &str) -> f32 {
+    let estimate: f32 = name
+        .chars()
+        .map(|c| if is_wide_char(c) { 12. } else { 6.5 })
+        .sum();
+    estimate.min(BOT_NAME_MIN_WIDTH)
+}
+
+/// CJK / Hangul / full-width glyphs, drawn about twice as wide as Latin ones.
+const fn is_wide_char(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x3FFFD)
 }
 
 /// Orca `--color-worktree-sidebar-divider`: 15% foreground mixed over `--worktree-sidebar-border`.
@@ -164,32 +198,37 @@ fn ms_of_ns(ns: u64) -> u64 {
 }
 
 fn meaningful_worker_title(session: Option<&krill_app_core::sidebar::Session>) -> Option<String> {
-    const BARE_AGENTS: &[&str] = &[
-        "agy",
-        "claude",
-        "claude code",
-        "codex",
-        "opencode",
-        "opencode2",
-        "pi",
-        "cursor",
-        "gemini",
-        "shell",
-        "zsh",
-        "bash",
-    ];
     let session = session?;
     let title = session.status.title.as_deref()?.trim();
     if title.is_empty() {
         return None;
     }
     let agent = session.status.agent.trim();
-    if BARE_AGENTS.iter().any(|g| title.eq_ignore_ascii_case(g))
-        || (!agent.is_empty() && title.eq_ignore_ascii_case(agent))
-    {
+    if is_bare_agent_title(title) || (!agent.is_empty() && title.eq_ignore_ascii_case(agent)) {
         return None;
     }
     Some(title.to_owned())
+}
+
+/// Terminal titles that only name the agent or the shell, never what it is doing.
+const BARE_AGENTS: &[&str] = &[
+    "agy",
+    "claude",
+    "claude code",
+    "codex",
+    "opencode",
+    "opencode2",
+    "pi",
+    "cursor",
+    "gemini",
+    "shell",
+    "zsh",
+    "bash",
+];
+
+pub(super) fn is_bare_agent_title(title: &str) -> bool {
+    let title = title.trim();
+    BARE_AGENTS.iter().any(|g| title.eq_ignore_ascii_case(g))
 }
 
 fn sort_and_dedup_workers(workers: &mut Vec<WorkerFacts>) {
@@ -696,7 +735,8 @@ impl Shell {
                     .into_any_element()
             }
             None => div()
-                .min_w_0()
+                .min_w(px(bot_name_min_width(&bot.name)))
+                .flex_shrink_1()
                 .truncate()
                 .text_size(ui::TEXT_MD)
                 .line_height(px(20.))
@@ -934,15 +974,20 @@ impl Shell {
                 .items_center()
                 .whitespace_nowrap()
                 .when(facts.unread, |d| d.text_color(p.foreground))
+                // DESK-1: a long chat title takes at most about half the line, so what the bot
+                // is doing stays readable with an ellipsis on both.
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(gpui::relative(0.55))
+                        .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.foreground)
                         .child(place),
                 )
-                .child(" · ")
-                .child(div().min_w_0().truncate().child(words))
+                .child(div().flex_none().child(" · "))
+                .child(div().flex_1().min_w_0().truncate().child(words))
         } else {
             div()
                 .flex_1()
@@ -1777,6 +1822,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.open_bot_home_on(host, bot_id.clone(), None, cx);
+        // DESK-6: toggle the right panel only once the bot's page is (or is about to be) on
+        // screen; never flip the panel of an unrelated tab when opening the bot failed.
+        let key = (host.clone(), bot_id.clone());
+        let on_screen = self
+            .focused_bot()
+            .is_some_and(|b| &b.host == host && &b.id == bot_id);
+        if !on_screen && !self.bot_ui.opening.contains(&key) {
+            cx.notify();
+            return;
+        }
         if self.panel_collapsed {
             self.toggle_panel(cx);
         }
@@ -1901,9 +1956,11 @@ pub(super) fn line_words(line: &RowLine) -> (Option<String>, String) {
 /// or the bot.
 fn status_text(session: &krill_app_core::sidebar::Session, bot_name: &str) -> Option<String> {
     let title = session.status.title.as_deref()?.trim();
-    let generic = ["claude", "claude code", "codex", "shell", "zsh", "bash"];
+    let agent = session.status.agent.trim();
+    // DESK-11: the same bare-agent list as `meaningful_worker_title` (agy, opencode, pi, ...).
     (!title.is_empty()
-        && !generic.iter().any(|g| title.eq_ignore_ascii_case(g))
+        && !is_bare_agent_title(title)
+        && (agent.is_empty() || !title.eq_ignore_ascii_case(agent))
         && title != bot_name.trim())
     .then(|| title.to_owned())
 }

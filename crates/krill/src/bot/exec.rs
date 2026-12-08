@@ -17,11 +17,12 @@ use krill_proto::bots::catalog::{
 use krill_proto::bots::home::append_memory_fact;
 use krill_proto::bots::package::{BotPackageExportOptions, import_bot_zip};
 use krill_proto::bots::{
-    BotConfig, BotId, BotItem, BotItemLink, BotItemStatus, BotItemsPage, BotMcpAuthKind,
-    BotMcpToolConfig, BotRpcRequest, BotRpcResponse, BotScheduleConfig, BotSlug,
-    CreateBotItemParams, CreateBotParams, CreateBotV2Params, FieldPatch, GoogleServicesConfig,
-    MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams, UpdateBotItemParams, UpdateBotParams,
-    bot_item_ask_advice, validate_bot_slug,
+    AskAdvice, AskAdviceCode, BotConfig, BotId, BotItem, BotItemDecision, BotItemLink,
+    BotItemStatus, BotItemsPage, BotMcpAuthKind, BotMcpToolConfig, BotRpcRequest, BotRpcResponse,
+    BotScheduleConfig, BotSlug, CreateBotItemParams, CreateBotParams, CreateBotV2Params,
+    FieldPatch, GoogleServicesConfig, MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams,
+    UpdateBotItemParams, UpdateBotParams, bot_item_ask_advice, bot_item_ask_advice_without,
+    validate_bot_slug,
 };
 
 use super::format;
@@ -541,17 +542,25 @@ where
             text,
             json,
         } => {
+            let text = read_text_source(&text, stdin)?;
+            if text.trim().is_empty() {
+                return Err(CliError::usage("items comment requires non-empty text"));
+            }
             let (_, qualified) = qualify_item_id(client, bot.as_deref(), &item_id)?;
             let author = author.unwrap_or_else(|| "owner".to_owned());
             let resp = client.call(BotRpcRequest::AddItemComment {
                 item_id: qualified,
                 author,
-                text,
+                text: text.clone(),
             })?;
             let BotRpcResponse::Item(item) = resp else {
                 return Err(CliError::fail("unexpected reply for AddItemComment"));
             };
-            format::format_item_detail(&item, json)
+            let advice = (item.status == BotItemStatus::NeedsYou)
+                .then(|| bot_item_ask_advice(Some(&text), &[]))
+                .flatten()
+                .filter(|a| a.code == AskAdviceCode::ProseChoices);
+            format::format_item_detail_with_advice(&item, advice.as_ref(), json)
         }
         BotCommand::ItemsSnooze {
             bot,
@@ -939,27 +948,45 @@ where
             json,
         } => {
             let bot_id = resolve_bot_id(client, &bot)?;
-            let mut desc_parts = Vec::new();
-            if !why.trim().is_empty() {
-                desc_parts.push(format!("Why: {}", why.trim()));
+            // FLOW-7: an Up Next suggestion card, not a Planned item.
+            match client.call(BotRpcRequest::CreateSuggestion {
+                bot_id: bot_id.clone(),
+                title: title.clone(),
+                why: why.clone(),
+                ask: ask.clone(),
+                link: link.clone(),
+            }) {
+                Ok(BotRpcResponse::Suggestions(suggestions)) => {
+                    format::format_suggestions(Some(&bot_id), &suggestions, json)
+                }
+                Ok(_) => Err(CliError::fail("unexpected reply for CreateSuggestion")),
+                Err(err) if is_old_daemon_rejection(&err) => {
+                    // An older krilld has no `CreateSuggestion`; keep the old Planned item.
+                    let mut desc_parts = Vec::new();
+                    if !why.trim().is_empty() {
+                        desc_parts.push(format!("Why: {}", why.trim()));
+                    }
+                    if !ask.trim().is_empty() {
+                        desc_parts.push(format!("Ask: {}", ask.trim()));
+                    }
+                    let links = link.into_iter().map(BotItemLink::Url).collect();
+                    let resp =
+                        client.call(BotRpcRequest::CreateItem(Box::new(CreateBotItemParams {
+                            bot_id,
+                            title,
+                            description: (!desc_parts.is_empty()).then(|| desc_parts.join("\n")),
+                            done_means: None,
+                            status: Some(BotItemStatus::Planned),
+                            links,
+                            waiting_reason: None,
+                        })))?;
+                    let BotRpcResponse::Item(item) = resp else {
+                        return Err(CliError::fail("unexpected reply for CreateItem"));
+                    };
+                    format::format_item_detail(&item, json)
+                }
+                Err(err) => Err(err),
             }
-            if !ask.trim().is_empty() {
-                desc_parts.push(format!("Ask: {}", ask.trim()));
-            }
-            let links = link.into_iter().map(BotItemLink::Url).collect();
-            let resp = client.call(BotRpcRequest::CreateItem(Box::new(CreateBotItemParams {
-                bot_id,
-                title,
-                description: (!desc_parts.is_empty()).then(|| desc_parts.join("\n")),
-                done_means: None,
-                status: Some(BotItemStatus::Planned),
-                links,
-                waiting_reason: None,
-            })))?;
-            let BotRpcResponse::Item(item) = resp else {
-                return Err(CliError::fail("unexpected reply for CreateItem"));
-            };
-            format::format_item_detail(&item, json)
         }
         BotCommand::Offer {
             bot,
@@ -1975,21 +2002,141 @@ fn qualify_item_id(
     Ok((Some(bot_id), trimmed.to_owned()))
 }
 
+fn resolve_optional_comment(
+    comment: Option<String>,
+    comment_file: Option<&str>,
+) -> Result<(Option<String>, bool), CliError> {
+    if let Some(path) = comment_file {
+        let file_text =
+            fs::read_to_string(path).map_err(|e| CliError::fail(format!("read '{path}': {e}")))?;
+        if file_text.trim().is_empty() {
+            return Err(CliError::usage(format!("comment file '{path}' is empty")));
+        }
+        let merged = match comment {
+            Some(note) if !note.trim().is_empty() => format!("{file_text}\n\n{note}"),
+            _ => file_text,
+        };
+        Ok((Some(merged), true))
+    } else {
+        Ok((comment, false))
+    }
+}
+
+fn compute_items_ask_advice(
+    status: Option<BotItemStatus>,
+    comment: Option<&str>,
+    comment_from_file: bool,
+    decisions: &[BotItemDecision],
+) -> Option<AskAdvice> {
+    let run_linter = |c: Option<&str>, ds: &[BotItemDecision]| {
+        if comment_from_file {
+            bot_item_ask_advice_without(c, ds, AskAdviceCode::LongContext)
+        } else {
+            bot_item_ask_advice(c, ds)
+        }
+    };
+    if !decisions.is_empty() {
+        return run_linter(comment, decisions);
+    }
+    if status == Some(BotItemStatus::NeedsYou) {
+        let no_structured_tip = "Posted. Tip: Pass --ask \"<question>?\" with --option values so your owner sees quick-reply buttons. Set Needs you again if you rewrite it.";
+        if comment.is_none_or(|c| c.trim().is_empty()) {
+            return Some(AskAdvice {
+                code: AskAdviceCode::NoQuestion,
+                tip: no_structured_tip.to_owned(),
+            });
+        }
+        return run_linter(comment, &[]).or_else(|| {
+            Some(AskAdvice {
+                code: AskAdviceCode::ProseChoices,
+                tip: no_structured_tip.to_owned(),
+            })
+        });
+    }
+    None
+}
+
+/// An older `krilld` answers a request variant or trailer it cannot decode with `bad request`.
+fn is_old_daemon_rejection(err: &CliError) -> bool {
+    err.message == "bad request"
+}
+
+/// Sends `UpdateItem`. An N-1 `krilld` rejects the multi-select trailer (`--multi`), so retry
+/// once without it rather than failing the whole update.
+fn call_update_item(
+    client: &mut dyn BotClient,
+    params: UpdateBotItemParams,
+) -> Result<BotRpcResponse, CliError> {
+    let legacy = params.decisions.iter().any(|d| d.multi).then(|| {
+        let mut legacy = params.clone();
+        for decision in &mut legacy.decisions {
+            decision.multi = false;
+        }
+        legacy
+    });
+    match client.call(BotRpcRequest::UpdateItem(Box::new(params))) {
+        Err(err) if is_old_daemon_rejection(&err) => match legacy {
+            Some(legacy) => client.call(BotRpcRequest::UpdateItem(Box::new(legacy))),
+            None => Err(err),
+        },
+        other => other,
+    }
+}
+
 fn exec_items_add(args: ItemsAddArgs, client: &mut dyn BotClient) -> Result<String, CliError> {
+    let (comment, comment_from_file) =
+        resolve_optional_comment(args.comment, args.comment_file.as_deref())?;
+    let advice = compute_items_ask_advice(
+        args.status,
+        comment.as_deref(),
+        comment_from_file,
+        &args.decisions,
+    );
+    let needs_followup = !args.decisions.is_empty() || comment.is_some();
+    let defer_needs_you = needs_followup && args.status == Some(BotItemStatus::NeedsYou);
+    let create_status = if defer_needs_you { None } else { args.status };
+
     let bot_id = resolve_bot_id(client, &args.bot)?;
     let resp = client.call(BotRpcRequest::CreateItem(Box::new(CreateBotItemParams {
         bot_id,
         title: args.title,
         description: args.body,
         done_means: args.done_means,
-        status: args.status,
+        status: create_status,
         links: args.links,
         waiting_reason: args.waiting_reason,
     })))?;
-    let BotRpcResponse::Item(item) = resp else {
+    let BotRpcResponse::Item(created) = resp else {
         return Err(CliError::fail("unexpected reply for CreateItem"));
     };
-    format::format_item_detail(&item, args.json)
+    let item = if needs_followup {
+        let update_resp = call_update_item(
+            client,
+            UpdateBotItemParams {
+                item_id: created.uid,
+                title: None,
+                description: None,
+                done_means: None,
+                status: if defer_needs_you {
+                    Some(BotItemStatus::NeedsYou)
+                } else {
+                    None
+                },
+                comment,
+                decisions: args.decisions,
+                close_note: None,
+                snoozed_until_ms: FieldPatch::Unchanged,
+                waiting_reason: None,
+            },
+        )?;
+        let BotRpcResponse::Item(updated) = update_resp else {
+            return Err(CliError::fail("unexpected reply for UpdateItem"));
+        };
+        updated
+    } else {
+        created
+    };
+    format::format_item_detail_with_advice(&item, advice.as_ref(), args.json)
 }
 
 fn exec_items_update(
@@ -2004,26 +2151,30 @@ fn exec_items_update(
     } else {
         FieldPatch::Unchanged
     };
-    let advice = if !args.decisions.is_empty()
-        || (args.status == Some(BotItemStatus::NeedsYou) && args.comment.is_some())
-    {
-        bot_item_ask_advice(args.comment.as_deref(), &args.decisions)
-    } else {
-        None
-    };
+    let (comment, comment_from_file) =
+        resolve_optional_comment(args.comment, args.comment_file.as_deref())?;
+    let advice = compute_items_ask_advice(
+        args.status,
+        comment.as_deref(),
+        comment_from_file,
+        &args.decisions,
+    );
     let (_, qualified) = qualify_item_id(client, args.bot.as_deref(), &args.item_id)?;
-    let resp = client.call(BotRpcRequest::UpdateItem(Box::new(UpdateBotItemParams {
-        item_id: qualified,
-        title: args.title,
-        description: args.body,
-        done_means: args.done_means,
-        status: args.status,
-        comment: args.comment,
-        decisions: args.decisions,
-        close_note: args.close_note,
-        snoozed_until_ms,
-        waiting_reason: args.waiting_reason,
-    })))?;
+    let resp = call_update_item(
+        client,
+        UpdateBotItemParams {
+            item_id: qualified,
+            title: args.title,
+            description: args.body,
+            done_means: args.done_means,
+            status: args.status,
+            comment,
+            decisions: args.decisions,
+            close_note: args.close_note,
+            snoozed_until_ms,
+            waiting_reason: args.waiting_reason,
+        },
+    )?;
     let BotRpcResponse::Item(item) = resp else {
         return Err(CliError::fail("unexpected reply for UpdateItem"));
     };

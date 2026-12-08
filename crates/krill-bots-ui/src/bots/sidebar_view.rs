@@ -313,7 +313,6 @@ pub const PREVIEW_FACE_SIZE: f32 = 20.;
 pub const PREVIEW_FACE_GAP: f32 = 4.;
 pub const PREVIEW_FACE_STEP: f32 = PREVIEW_FACE_SIZE + PREVIEW_FACE_GAP;
 pub const PREVIEW_TRACK_INSET: f32 = 4.;
-pub const PREVIEW_EDGE_WIDTH: f32 = 14.;
 pub const PREVIEW_TRACK_HEIGHT: f32 = PREVIEW_FACE_SIZE + PREVIEW_TRACK_INSET * 2.;
 
 /// Visible slice of collapsed bot faces and left/right overflow counts (`#47622`, `#47884`).
@@ -336,78 +335,6 @@ pub struct CollapsedTrackWindow {
     pub end_full: usize,
     /// Paging step when clicking a left/right `BotPreviewEdge` control.
     pub page_step: usize,
-}
-
-/// Computes the collapsed preview track window for `total` bots inside `available_px` width.
-#[must_use]
-pub fn compute_collapsed_track(
-    total: usize,
-    requested_offset: usize,
-    available_px: f32,
-) -> CollapsedTrackWindow {
-    if total == 0 {
-        return CollapsedTrackWindow {
-            offset: 0,
-            max_offset: 0,
-            overflow: false,
-            before: 0,
-            after: 0,
-            first_visible: 0,
-            end_visible: 0,
-            first_full: 0,
-            end_full: 0,
-            page_step: 1,
-        };
-    }
-    let total_f = f32::from(u16::try_from(total).unwrap_or(u16::MAX));
-    let total_width = total_f * PREVIEW_FACE_STEP + PREVIEW_TRACK_INSET;
-    let width = available_px.max(PREVIEW_FACE_STEP + PREVIEW_TRACK_INSET * 2.);
-    if total_width <= width {
-        return CollapsedTrackWindow {
-            offset: 0,
-            max_offset: 0,
-            overflow: false,
-            before: 0,
-            after: 0,
-            first_visible: 0,
-            end_visible: total,
-            first_full: 0,
-            end_full: total,
-            page_step: total.max(1),
-        };
-    }
-    // Reserve room for at least one edge button when overflowing; when scrolled mid-track,
-    // both left and right edges appear.
-    let usable = (width - PREVIEW_TRACK_INSET - PREVIEW_EDGE_WIDTH * 2.).max(PREVIEW_FACE_STEP);
-    let mut full_slots = 1usize;
-    while full_slots < total
-        && f32::from(u16::try_from(full_slots + 1).unwrap_or(u16::MAX)) * PREVIEW_FACE_STEP
-            <= usable
-    {
-        full_slots += 1;
-    }
-    let max_offset = total.saturating_sub(full_slots);
-    let offset = requested_offset.min(max_offset);
-    let first_full = offset;
-    let end_full = (offset + full_slots).min(total);
-    let before = first_full;
-    let after = total.saturating_sub(end_full);
-    // Include 1 partially-clipped peek face on each overflowing edge (#47884) whose pip is suppressed.
-    let first_visible = first_full.saturating_sub(usize::from(before > 0));
-    let end_visible = (end_full + usize::from(after > 0)).min(total);
-    let page_step = full_slots.saturating_sub(1).max(1);
-    CollapsedTrackWindow {
-        offset,
-        max_offset,
-        overflow: true,
-        before,
-        after,
-        first_visible,
-        end_visible,
-        first_full,
-        end_full,
-        page_step,
-    }
 }
 
 /// Strips block markers and simple inline markdown for `BotHoverLatestLine` (Orca `BotRowActivityLine.tsx`).
@@ -718,28 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_track_window_virtualizes_and_clips_edges() {
-        // Fits comfortably: no overflow, no edges.
-        let fit = compute_collapsed_track(3, 0, 160.);
-        assert!(!fit.overflow);
-        assert_eq!((fit.before, fit.after), (0, 0));
-        assert_eq!((fit.first_full, fit.end_full), (0, 3));
-
-        // Overflows: right edge hides trailing bots and peeks 1 clipped avatar.
-        let start = compute_collapsed_track(8, 0, 140.);
-        assert!(start.overflow);
-        assert_eq!(start.before, 0);
-        assert!(start.after > 0);
-        assert_eq!(start.first_visible, 0);
-        assert_eq!(start.end_visible, start.end_full + 1);
-
-        // Mid-scroll: both left and right edges active, both peek 1 clipped avatar.
-        let mid = compute_collapsed_track(8, 2, 140.);
-        assert_eq!(mid.before, 2);
-        assert!(mid.after > 0);
-        assert_eq!(mid.first_visible, 1);
-        assert_eq!(mid.end_visible, mid.end_full + 1);
-
+    fn preview_signal_ranks_attention_unread_working_quiet() {
         // Priority ranking: attention -> unread -> working -> quiet.
         assert!(
             PreviewSignal::rank(Some(PreviewSignal::Attention))

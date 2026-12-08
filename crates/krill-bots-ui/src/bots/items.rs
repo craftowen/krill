@@ -213,6 +213,10 @@ pub(super) struct ItemsState {
     pub(super) attachments: BTreeMap<String, Vec<PathBuf>>,
     /// Home: the waiting ask whose "Replying to" mark was hidden, per item.
     pub(super) reply_hidden: BTreeMap<String, u64>,
+    /// Home: the open item's scroll position, so "Show question" can bring the ask into view.
+    pub(super) item_scroll: gpui::ScrollHandle,
+    /// Home: options toggled on a waiting multi-select question, per (item, ask, line).
+    pub(super) multi_picks: BTreeMap<(String, u64, usize), std::collections::BTreeSet<usize>>,
     /// Home: each bot session's agent state, from the shell (its waiting chats are asks).
     pub(super) session_states: BTreeMap<SessionId, krill_proto::control::AgentState>,
     /// Home: worker sessions currently being stopped via `StopBotSession` (prevents duplicate clicks).
@@ -569,7 +573,7 @@ impl View {
                                 cx,
                             );
                         } else {
-                            this.submit_item_comment(
+                            this.submit_modal_item_comment(
                                 uid_owned.clone(),
                                 &body,
                                 Some(input_clone.clone()),
@@ -1009,34 +1013,33 @@ impl View {
                         }
                         this.emit_badge(cx);
                     }
-                    Ok(_) => {
-                        this.error =
-                            Some(SharedString::from(super::rpc::unexpected_response_error()));
-                        // Keep draft text & attachments intact on failure so Modal (which does
-                        // not render `failed_comments`) and Panel Retry never lose user input (`BOTS-20`).
-                        this.record_failed_comment(
-                            &uid_for_clear,
-                            body_for_retry,
-                            false,
-                            None,
-                            None,
-                            None,
-                            false,
-                            cx,
-                        );
-                    }
-                    Err(err) => {
+                    other => {
+                        let err = match other {
+                            Err(err) => err,
+                            Ok(_) => super::rpc::unexpected_response_error(),
+                        };
                         this.error = Some(SharedString::from(err));
-                        this.record_failed_comment(
+                        // ITEM-12: Panel moves the whole comment (attachment list included) into
+                        // one Retry card and empties the box, so Retry never duplicates files and
+                        // they never leak into the next comment. Modal (no Retry cards) keeps the
+                        // draft and attachments in place (`BOTS-20`).
+                        if this.take_failed_draft(
                             &uid_for_clear,
-                            body_for_retry,
-                            false,
-                            None,
-                            None,
-                            None,
-                            false,
+                            clear_input,
+                            clear_attachments,
                             cx,
-                        );
+                        ) {
+                            this.record_failed_comment(
+                                &uid_for_clear,
+                                body_for_retry,
+                                false,
+                                None,
+                                None,
+                                None,
+                                false,
+                                cx,
+                            );
+                        }
                     }
                 }
                 cx.notify();
@@ -1346,12 +1349,25 @@ impl View {
                     }
                     Err(err) => {
                         this.error = Some(SharedString::from(err));
-                        // Orca #47485 + BOT-35: only restore into the comment textarea when this
-                        // submission actually originated from the comment textarea (never overwrite
-                        // an unrelated draft on quick-reply chips or Retry clicks).
+                        // Orca #47485 + BOT-35 + ITEM-12: Panel moves a typed answer (and its
+                        // attachments) into one Retry card and empties the box; Modal keeps the
+                        // typed draft in the box instead. Quick-reply chips and Retry clicks never
+                        // touch an unrelated draft.
                         if let Some(words) = text_for_recover.filter(|w| !w.is_empty()) {
-                            if has_typed_text && clear_textarea.is_some() {
-                                this.restore_comment_draft(&uid_for_clear, &words, cx);
+                            let from_box = has_typed_text && clear_textarea.is_some();
+                            let to_card = if from_box {
+                                this.take_failed_draft(
+                                    &uid_for_clear,
+                                    clear_textarea,
+                                    clear_attachments,
+                                    cx,
+                                )
+                            } else {
+                                this.mode == super::Mode::Panel
+                            };
+                            if !to_card {
+                                cx.notify();
+                                return;
                             }
                             this.record_failed_comment(
                                 &uid_for_clear,
@@ -1428,28 +1444,27 @@ impl View {
         cx.notify();
     }
 
-    /// Restores a refused answer or recovered draft into the item's comment box (`#47485`).
-    pub(super) fn restore_comment_draft(
+    /// A send failed: in Panel the Retry card takes over the draft, so empty the box (and drop
+    /// the attachments already listed in the card's body) and return `true`; in Modal (no Retry
+    /// cards) leave the draft and attachments in place and return `false` (`ITEM-12`).
+    pub(super) fn take_failed_draft(
         &mut self,
         item_uid: &str,
-        text: &str,
+        clear_input: Option<Entity<TextareaState>>,
+        clear_attachments: bool,
         cx: &mut Context<Self>,
-    ) {
-        let Some(input) = self.items.comment_inputs.get(item_uid).cloned() else {
-            return;
-        };
-        let Some(handle) = self.window_handle else {
-            return;
-        };
-        let text = text.to_owned();
-        drop(handle.update(cx, |_, window, cx| {
-            input.update(cx, |state, cx| {
-                if state.value().trim().is_empty() {
-                    state.set_value(text, window, cx);
-                }
-                state.focus(window, cx);
-            });
-        }));
+    ) -> bool {
+        if self.mode != super::Mode::Panel {
+            return false;
+        }
+        if clear_attachments {
+            self.items.attachments.remove(item_uid);
+        }
+        if let Some(inp) = clear_input {
+            let mut slot = Some(inp);
+            clear_textarea_on_window(&mut slot, self.window_handle, cx);
+        }
+        true
     }
 
     #[expect(clippy::too_many_arguments, reason = "failed comment recovery fields")]
@@ -1754,6 +1769,7 @@ impl View {
         let uid_edit = uid.clone();
         let uid_edit_save = uid.clone();
         let uid_comment = uid.clone();
+        let needs_reply = item.status == BotItemStatus::NeedsYou;
         let uid_link = uid.clone();
         let uid_expand = uid.clone();
 
@@ -2395,13 +2411,18 @@ impl View {
                             .child(
                                 ui::secondary(
                                     SharedString::from(format!("bots-item-comment-btn-{uid_c}")),
-                                    text::ADD_COMMENT_BTN.get(),
+                                    // ITEM-2: on a NeedsYou item the comment box answers it.
+                                    if needs_reply {
+                                        crate::i18n::catalog::bot_item_ux::REPLY_BTN.get()
+                                    } else {
+                                        text::ADD_COMMENT_BTN.get()
+                                    },
                                 )
                                 .disabled(self.items.busy)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         let body = inp_read.read(cx).value().to_string();
-                                        this.submit_item_comment(
+                                        this.submit_modal_item_comment(
                                             uid_c.clone(),
                                             &body,
                                             Some(inp_read.clone()),

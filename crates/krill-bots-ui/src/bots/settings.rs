@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gpui::{App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
-use gpui_component::input::{Input, InputState};
+use gpui_component::button::ButtonVariants as _;
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Disableable as _, Sizable as _};
 use krill_proto::agent::Permission;
 use krill_proto::bots::{
@@ -14,6 +15,7 @@ use krill_proto::bots::{
     FieldPatch, UpdateBotExtrasParams, UpdateBotParams,
 };
 
+use crate::i18n::catalog::bot_settings_ux as ux;
 use crate::i18n::catalog::bots as text;
 use crate::ui;
 
@@ -23,6 +25,24 @@ use super::rpc::{
     expect_variant, unexpected_response_error,
 };
 use super::{View, clear_input_on_window, now_unix_ms, opt_input_composing};
+
+/// Whether a runtime shows among the agent choices: the bot's current one always, the others
+/// only when installed (an empty list means the host could not tell, so all show).
+pub(super) fn runtime_listed(id: &str, is_current: bool, enabled: &[&str]) -> bool {
+    is_current || enabled.is_empty() || enabled.contains(&id)
+}
+
+/// Two-click confirm: `true` when `key` was already armed (act now, and disarm), otherwise
+/// arms `key` and returns `false`.
+pub(super) fn arm_or_confirm(slot: &mut Option<String>, key: &str) -> bool {
+    if slot.as_deref() == Some(key) {
+        *slot = None;
+        true
+    } else {
+        *slot = Some(key.to_owned());
+        false
+    }
+}
 
 #[derive(Default)]
 #[expect(
@@ -99,6 +119,12 @@ pub(super) struct SettingsState {
     pub(super) inline_name_sub: Option<gpui::Subscription>,
     /// Serialized queue of settings patches / member removals so rapid clicks never drop updates.
     pub(super) patch_queue: std::collections::VecDeque<super::settings_root::PendingPatch>,
+    /// Redraws the Modal effort pills while the model is typed (DESK-17).
+    pub(super) model_input_sub: Option<gpui::Subscription>,
+    /// The schedule whose Remove was clicked once and waits for the confirming click.
+    pub(super) sched_delete_armed: Option<String>,
+    /// The topic row clicked once over unsaved topic edits; a second click discards them.
+    pub(super) topic_discard_armed: Option<String>,
 }
 
 impl SettingsState {
@@ -120,6 +146,8 @@ impl SettingsState {
         self.inline_name_bot_id = None;
         self.inline_name_input = None;
         self.inline_name_sub = None;
+        self.sched_delete_armed = None;
+        self.topic_discard_armed = None;
     }
 
     pub(super) fn has_dirty_edits(&self, app: &App) -> bool {
@@ -264,9 +292,19 @@ impl View {
             }));
         }
         if self.settings.model_input.is_none() {
-            self.settings.model_input = Some(cx.new(|cx| {
+            let input = cx.new(|cx| {
                 InputState::new(window, cx).placeholder(text::FIELD_MODEL_PLACEHOLDER.get())
-            }));
+            });
+            // Typing a model changes which efforts it supports: redraw the pills as it changes.
+            self.settings.model_input_sub =
+                Some(
+                    cx.subscribe_in(&input, window, |_, _, ev: &InputEvent, _, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    }),
+                );
+            self.settings.model_input = Some(input);
         }
         if self.settings.workspace_input.is_none() {
             self.settings.workspace_input = Some(cx.new(|cx| {
@@ -745,6 +783,20 @@ impl View {
         self.persist_schedules(bot_id, next, false, cx);
     }
 
+    /// Remove with a confirming second click: the first click arms this schedule's button.
+    pub(super) fn remove_schedule_confirmed(
+        &mut self,
+        bot_id: BotId,
+        schedule_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if arm_or_confirm(&mut self.settings.sched_delete_armed, schedule_id) {
+            self.remove_schedule(bot_id, schedule_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub fn remove_schedule(&mut self, bot_id: BotId, schedule_id: &str, cx: &mut Context<Self>) {
         let mut next = self.settings.schedules.clone();
         next.retain(|s| s.id != schedule_id);
@@ -883,11 +935,17 @@ impl View {
         let bot_id_clear_avatar = bot.id.clone();
         let bot_id_sched_add = bot.id.clone();
 
-        let mut runtime_pills = div().flex().flex_wrap().items_center().gap_1p5();
-        let active_runtime = krill_proto::agent::canonical_id(&self.settings.agent_id);
+        // Orca #47382, as the panel's Agent page: only enabled/installed agents (and the
+        // bot's current one), inside one segmented track (DESK-20).
+        let active_runtime = krill_proto::agent::canonical_id(&self.settings.agent_id).to_owned();
+        let enabled_runtimes = super::pickers::available_runtimes(self.host.is_local(), cx);
+        let mut runtime_items = Vec::new();
         for rt in BOT_RUNTIMES {
             let is_active = active_runtime == rt.id;
-            runtime_pills = runtime_pills.child(
+            if !runtime_listed(rt.id, is_active, &enabled_runtimes) {
+                continue;
+            }
+            runtime_items.push(
                 ui::segment(
                     p,
                     format!("bots-settings-rt-{}", rt.id),
@@ -909,6 +967,7 @@ impl View {
                 })),
             );
         }
+        let runtime_pills = ui::segmented_control(p, runtime_items);
 
         let current_model = self
             .settings
@@ -1307,9 +1366,11 @@ impl View {
                     ui::button_with_reserved_label(
                         "bots-settings-save",
                         text::SETTINGS_SAVE_BTN.get(),
-                        text::SAVED.get(),
-                        false,
+                        text::SV_SAVING.get(),
+                        self.settings.saving,
                     )
+                    .primary()
+                    .small()
                     .debug_selector(|| "bots-settings-save".into())
                     .disabled(self.settings.saving)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1335,6 +1396,7 @@ impl View {
                 let bid_toggle = bot.id.clone();
                 let bid_del = bot.id.clone();
                 let aria_lbl = format!("{} ({})", sched.name, text::ENABLE_LABEL.get());
+                let armed_del = self.settings.sched_delete_armed.as_deref() == Some(&sched.id);
                 sched_list = sched_list.child(
                     div()
                         .w_full()
@@ -1401,14 +1463,20 @@ impl View {
                                     .aria_label(aria_lbl)
                                 })
                                 .child(
-                                    ui::ghost(
+                                    ui::danger_confirm(
                                         format!("bots-sched-del-{idx}"),
                                         text::CUSTOM_MCP_REMOVE_BTN.get(),
+                                        ux::SCHEDULE_REMOVE_CONFIRM.get(),
+                                        armed_del,
                                     )
                                     .disabled(self.settings.saving)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            this.remove_schedule(bid_del.clone(), &sid_del, cx);
+                                            this.remove_schedule_confirmed(
+                                                bid_del.clone(),
+                                                &sid_del,
+                                                cx,
+                                            );
                                         },
                                     )),
                                 ),
@@ -1446,12 +1514,13 @@ impl View {
                             .children(self.settings.sched_name_input.as_ref().map(|i| {
                                 div().flex_1().min_w(px(160.)).child(Input::new(i).small())
                             }))
-                            .children(
-                                self.settings
-                                    .sched_cron_input
-                                    .as_ref()
-                                    .map(|i| div().w(px(160.)).child(Input::new(i).small())),
-                            ),
+                            .children(self.settings.sched_cron_input.as_ref().map(|i| {
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.))
+                                    .max_w_full()
+                                    .child(Input::new(i).small())
+                            })),
                     )
                     .child(
                         div()
@@ -1611,5 +1680,73 @@ mod tests {
                 "stale completion from previous host must not mutate current host bots"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod settings_ux_tests {
+    use super::super::settings_pages::ran_last_night;
+    use super::super::settings_root::remote_host_name;
+    use super::super::soul_memory::SoulMemoryState;
+    use super::{arm_or_confirm, runtime_listed};
+    use crate::hosts::HostId;
+
+    #[test]
+    fn second_click_confirms_and_a_different_target_rearms() {
+        let mut slot = None;
+        assert!(!arm_or_confirm(&mut slot, "a"));
+        assert_eq!(slot.as_deref(), Some("a"));
+        assert!(
+            !arm_or_confirm(&mut slot, "b"),
+            "another row arms, not confirms"
+        );
+        assert!(arm_or_confirm(&mut slot, "b"));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn runtime_list_hides_uninstalled_but_keeps_current_and_unknown() {
+        assert!(runtime_listed("codex", false, &["claude", "codex"]));
+        assert!(!runtime_listed("grok", false, &["claude", "codex"]));
+        assert!(runtime_listed("grok", true, &["claude"]));
+        assert!(runtime_listed("grok", false, &[]));
+    }
+
+    #[test]
+    fn last_night_title_only_for_this_mornings_early_run() {
+        assert!(ran_last_night("2026-12-08", 3, "2026-12-08"));
+        assert!(!ran_last_night("2026-12-01", 3, "2026-12-08"));
+        assert!(!ran_last_night("2026-12-08", 14, "2026-12-08"));
+        assert!(!ran_last_night("", 3, ""));
+    }
+
+    #[test]
+    fn remote_host_falls_back_to_its_id() {
+        let host = HostId::Remote("srv-1".to_owned());
+        let named = vec![(host.clone(), "Studio".to_owned(), ())];
+        assert_eq!(remote_host_name(&named, &host), "Studio");
+        let blank = vec![(host.clone(), " ".to_owned(), ())];
+        assert_eq!(remote_host_name(&blank, &host), "srv-1");
+        assert_eq!(remote_host_name::<()>(&[], &host), "srv-1");
+    }
+
+    #[test]
+    fn topic_save_blocked_while_the_named_topic_never_loaded() {
+        let mut s = SoulMemoryState {
+            selected_topic: Some("people".to_owned()),
+            ..SoulMemoryState::default()
+        };
+        assert!(
+            s.topic_save_blocked("people"),
+            "failed load must not overwrite"
+        );
+        assert!(
+            !s.topic_save_blocked("new-topic"),
+            "a new name saves a new file"
+        );
+        s.topic_loaded_name = Some("people".to_owned());
+        assert!(!s.topic_save_blocked(" people "));
+        s.topic_loading = true;
+        assert!(s.topic_save_blocked("new-topic"));
     }
 }

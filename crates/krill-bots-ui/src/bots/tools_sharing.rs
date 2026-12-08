@@ -354,7 +354,7 @@ impl View {
             .iter()
             .filter(|((bid, tid), st)| {
                 bid == &selected
-                    && matches!(st.status.as_str(), "pending" | "authorizing" | "started")
+                    && oauth_status_pending(&st.status)
                     && !self
                         .oauth_poll_tasks
                         .contains_key(&(bid.clone(), tid.clone()))
@@ -424,6 +424,39 @@ impl View {
             .and_then(|t| t.secret_ref.clone());
         next.retain(|t| t.id != tool_id);
         self.save_mcp_tools_inner(bot_id, next, None, orphan_secret, Vec::new(), cx);
+    }
+
+    /// Turns one configured tool on or off from Settings › Tools (DESK-14).
+    pub(super) fn set_mcp_tool_enabled(
+        &mut self,
+        bot_id: BotId,
+        tool_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tools.busy {
+            return;
+        }
+        let Some(mut tools) = self
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .map(|b| b.mcp_tools.clone())
+        else {
+            return;
+        };
+        let Some(slot) = tools.iter_mut().find(|t| t.id == tool_id) else {
+            return;
+        };
+        if slot.enabled == enabled {
+            return;
+        }
+        slot.enabled = enabled;
+        if !enabled {
+            self.oauth_poll_tasks
+                .remove(&(bot_id.clone(), tool_id.to_owned()));
+        }
+        self.save_mcp_tools(bot_id, tools, None, Vec::new(), cx);
     }
 
     fn save_mcp_tools_inner(
@@ -712,8 +745,7 @@ impl View {
                                     Some(SharedString::from(text::ERR_INVALID_OAUTH_URL.get()));
                             }
                         }
-                        let should_poll =
-                            matches!(st.status.as_str(), "pending" | "authorizing" | "started");
+                        let should_poll = oauth_status_pending(&st.status);
                         this.tools
                             .mcp_oauth_states
                             .insert((bot_id.clone(), tool_id.clone()), st);
@@ -868,8 +900,7 @@ impl View {
                 let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
                 match res {
                     Ok(BotRpcResponse::McpOAuth(st)) => {
-                        let keep_polling =
-                            matches!(st.status.as_str(), "pending" | "authorizing" | "started");
+                        let keep_polling = oauth_status_pending(&st.status);
                         if same_bot && let Some(err) = &st.error {
                             this.error = Some(SharedString::from(err.clone()));
                         }
@@ -886,12 +917,16 @@ impl View {
                         }
                     }
                     Ok(_) => {
+                        // A dead entry would make `resume_pending_mcp_oauth_polls` skip this
+                        // tool forever; let the next visit or Check status poll again (DESK-14).
+                        this.oauth_poll_tasks.remove(&(bot_id, tool_id));
                         if same_bot {
                             this.error =
                                 Some(SharedString::from(super::rpc::unexpected_response_error()));
                         }
                     }
                     Err(err) => {
+                        this.oauth_poll_tasks.remove(&(bot_id, tool_id));
                         if same_bot {
                             this.error = Some(SharedString::from(err));
                         }
@@ -1413,7 +1448,13 @@ impl View {
                         text::TOOL_RELAY_TOOLS_COUNT.format(&[("n", &bot_tool_count.to_string())]),
                     )
                     .when_some(relay.endpoint_url.clone(), |d, url| {
-                        d.child(ui::badge(p, ui::BadgeTone::Neutral, url))
+                        d.child(
+                            ui::badge(p, ui::BadgeTone::Neutral, url)
+                                .flex_shrink(1.)
+                                .min_w_0()
+                                .max_w_full()
+                                .truncate(),
+                        )
                     }),
             )
             .when_some(relay.last_error.clone(), |d, err| {
@@ -1479,9 +1520,16 @@ impl View {
             let clear_secret_ref = configured.and_then(|t| t.secret_ref.clone());
 
             curated_list = curated_list.child(
-                ui::card(p)
+                div()
                     .id(SharedString::from(format!("bots-mcp-app-{app_id}")))
                     .debug_selector(move || format!("bots-mcp-app-{app_id}"))
+                    .w_full()
+                    .min_w_0()
+                    .p_2()
+                    .rounded(ui::RADIUS_SM)
+                    .bg(p.muted.opacity(0.35))
+                    .border_1()
+                    .border_color(p.border)
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -1620,6 +1668,9 @@ impl View {
                                 },
                             );
                             let oauth_err = oauth_state.as_ref().and_then(|s| s.error.clone());
+                            let oauth_pending = oauth_state
+                                .as_ref()
+                                .is_some_and(|s| oauth_status_pending(&s.status));
                             d.child(
                                 div()
                                     .flex()
@@ -1672,6 +1723,8 @@ impl View {
                                                     )),
                                                     text::MCP_OAUTH_CANCEL_BTN.get(),
                                                 )
+                                                // Nothing to cancel unless a sign-in is under way.
+                                                .disabled(busy || !oauth_pending)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.cancel_mcp_oauth(
                                                         bot_oauth_cancel.clone(),
@@ -1694,10 +1747,15 @@ impl View {
                                 div()
                                     .w_full()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_1p5()
                                     .children(secret_input.as_ref().map(|i| {
-                                        div().flex_1().min_w_0().child(Input::new(i).small())
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(120.))
+                                            .max_w_full()
+                                            .child(Input::new(i).small())
                                     }))
                                     .child(
                                         ui::secondary(
@@ -1968,19 +2026,29 @@ impl View {
                         .flex()
                         .flex_wrap()
                         .gap_1p5()
-                        .children(
-                            self.tools.custom_name.as_ref().map(|i| {
-                                div().flex_1().min_w(px(150.)).child(Input::new(i).small())
-                            }),
-                        )
+                        .children(self.tools.custom_name.as_ref().map(|i| {
+                            div()
+                                .flex_1()
+                                .min_w(px(120.))
+                                .max_w_full()
+                                .child(Input::new(i).small())
+                        }))
                         .when(!self.tools.custom_is_stdio, |d| {
                             d.children(self.tools.custom_url.as_ref().map(|i| {
-                                div().flex_1().min_w(px(200.)).child(Input::new(i).small())
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.))
+                                    .max_w_full()
+                                    .child(Input::new(i).small())
                             }))
                         })
                         .when(self.tools.custom_is_stdio, |d| {
                             d.children(self.tools.custom_cmd.as_ref().map(|i| {
-                                div().flex_1().min_w(px(220.)).child(Input::new(i).small())
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.))
+                                    .max_w_full()
+                                    .child(Input::new(i).small())
                             }))
                         }),
                 )
@@ -1991,16 +2059,25 @@ impl View {
                         .flex_wrap()
                         .items_center()
                         .gap_1p5()
-                        .children(
-                            self.tools.custom_header.as_ref().map(|i| {
-                                div().flex_1().min_w(px(150.)).child(Input::new(i).small())
-                            }),
-                        )
-                        .children(
-                            self.tools.custom_secret.as_ref().map(|i| {
-                                div().flex_1().min_w(px(180.)).child(Input::new(i).small())
-                            }),
-                        )
+                        // A stdio server takes no HTTP header or bearer secret (DESK-14).
+                        .when(!self.tools.custom_is_stdio, |d| {
+                            d.children(self.tools.custom_header.as_ref().map(|i| {
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.))
+                                    .max_w_full()
+                                    .child(Input::new(i).small())
+                            }))
+                            .children(
+                                self.tools.custom_secret.as_ref().map(|i| {
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(120.))
+                                        .max_w_full()
+                                        .child(Input::new(i).small())
+                                }),
+                            )
+                        })
                         .child(
                             ui::secondary("bots-custom-mcp-add", text::CUSTOM_MCP_ADD_BTN.get())
                                 .debug_selector(|| "bots-custom-mcp-add".into())
@@ -2041,13 +2118,13 @@ impl View {
                                         .custom_header
                                         .as_ref()
                                         .map(|i| i.read(cx).value().trim().to_owned())
-                                        .filter(|s| !s.is_empty());
+                                        .filter(|s| !s.is_empty() && !is_stdio);
                                     let secret = this
                                         .tools
                                         .custom_secret
                                         .as_ref()
                                         .map(|i| i.read(cx).value().trim().to_owned())
-                                        .filter(|s| !s.is_empty());
+                                        .filter(|s| !s.is_empty() && !is_stdio);
 
                                     let mut next = this
                                         .bots
@@ -2066,7 +2143,7 @@ impl View {
                                         name,
                                         endpoint_url: (!is_stdio).then_some(url),
                                         command: if is_stdio {
-                                            cmd_str.split_whitespace().map(str::to_owned).collect()
+                                            split_command_line(&cmd_str)
                                         } else {
                                             Vec::new()
                                         },
@@ -2188,9 +2265,116 @@ impl View {
 
         ToolsCards {
             relay: relay_card.into_any_element(),
+            // One card per section: the apps sit on muted rows, not cards nested in a card.
             curated: ui::card(p).child(curated_list).into_any_element(),
             custom: custom_card.into_any_element(),
             sharing: sharing_card.into_any_element(),
+        }
+    }
+}
+
+/// An OAuth sign-in krilld is still waiting on (polling continues and Cancel applies).
+pub(super) fn oauth_status_pending(status: &str) -> bool {
+    matches!(status, "pending" | "authorizing" | "started")
+}
+
+/// Splits a stdio server's command line like a POSIX shell's words: single quotes keep
+/// everything literal, double quotes keep spaces (a backslash escapes `"`, `\` and `$`), and a
+/// bare backslash escapes the next character. An unclosed quote runs to the end.
+pub(super) fn split_command_line(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' if matches!(chars.peek(), Some('"' | '\\' | '$')) => {
+                            if let Some(escaped) = chars.next() {
+                                word.push(escaped);
+                            }
+                        }
+                        _ => word.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(escaped) = chars.next() {
+                    word.push(escaped);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::{oauth_status_pending, split_command_line};
+
+    #[test]
+    fn split_command_line_keeps_quoted_paths_with_spaces_together() {
+        assert_eq!(
+            split_command_line(r#"npx -y "@scope/server" --root "/Users/me/My Docs" 'a b'"#),
+            vec![
+                "npx",
+                "-y",
+                "@scope/server",
+                "--root",
+                "/Users/me/My Docs",
+                "a b"
+            ]
+        );
+        assert_eq!(
+            split_command_line(r"node /tmp/my\ server.js  --flag"),
+            vec!["node", "/tmp/my server.js", "--flag"]
+        );
+        assert_eq!(
+            split_command_line(r#"echo "say \"hi\"""#),
+            vec!["echo", r#"say "hi""#]
+        );
+        assert_eq!(split_command_line(r#"run "" x"#), vec!["run", "", "x"]);
+        assert_eq!(split_command_line("   "), Vec::<String>::new());
+        assert_eq!(
+            split_command_line("cmd 'unclosed arg"),
+            vec!["cmd", "unclosed arg"]
+        );
+    }
+
+    #[test]
+    fn oauth_cancel_applies_only_while_sign_in_is_pending() {
+        for pending in ["pending", "authorizing", "started"] {
+            assert!(oauth_status_pending(pending), "{pending}");
+        }
+        for done in ["connected", "failed", "cancelled", "disconnected", ""] {
+            assert!(!oauth_status_pending(done), "{done}");
         }
     }
 }

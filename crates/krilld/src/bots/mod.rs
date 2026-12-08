@@ -85,6 +85,7 @@ pub struct BotsManager {
     active_cron_sessions: Mutex<HashMap<(BotId, String), SessionId>>,
     in_flight_composio: Mutex<HashSet<BotId>>,
     in_flight_schedules: Mutex<HashSet<(BotId, String)>>,
+    in_flight_suggestions: Mutex<HashSet<(BotId, String)>>,
     runtime_rehydrated: OnceLock<()>,
     boot_reconciled: OnceLock<()>,
     google_endpoints: GoogleEndpoints,
@@ -157,6 +158,7 @@ impl BotsManager {
             active_cron_sessions: Mutex::new(HashMap::new()),
             in_flight_composio: Mutex::new(HashSet::new()),
             in_flight_schedules: Mutex::new(HashSet::new()),
+            in_flight_suggestions: Mutex::new(HashSet::new()),
             runtime_rehydrated: OnceLock::new(),
             boot_reconciled: OnceLock::new(),
             google_endpoints,
@@ -569,6 +571,19 @@ impl BotsManager {
         session_id: SessionId,
         prompt: &str,
     ) -> Result<Option<SessionId>, runtime::BotStartError> {
+        self.deliver_or_resume_owner_prompt_with_pid_in(registry, bot_id, session_id, prompt)
+            .map(|resumed| resumed.map(|(sid, _pid)| sid))
+    }
+
+    /// Same as [`Self::deliver_or_resume_owner_prompt_in`], but also returns the resumed
+    /// session's pid so RPC callers can report the rebind (`FLOW-4`).
+    pub(crate) fn deliver_or_resume_owner_prompt_with_pid_in(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        prompt: &str,
+    ) -> Result<Option<(SessionId, u32)>, runtime::BotStartError> {
         self.ensure_runtime_rehydrated(registry);
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
@@ -618,10 +633,10 @@ impl BotsManager {
             return Ok(None);
         }
         if !registry.is_session_closed(session_id) && registry.is_session_resumable(session_id) {
-            let (new_sid, _pid) = registry
+            let (new_sid, pid) = registry
                 .resume_bot_session_with_prompt(session_id, Some(trimmed))
                 .map_err(runtime::BotStartError::Other)?;
-            return Ok(Some(new_sid));
+            return Ok(Some((new_sid, pid)));
         }
         Err(runtime::BotStartError::Other(
             "bot session is not running; resume or start the session first".to_owned(),
@@ -883,6 +898,9 @@ impl BotsManager {
         if let Some(connectors) = self.connectors.get() {
             connectors.rebind_session(old, new);
         }
+        // FLOW-11: offer cards and items asked from `old` follow the chat to `new`.
+        self.store.rebind_offer_session(old.0, new.0).ok();
+        self.items.rebind_chat_session(old, new).ok();
         for sid in lock(&self.active_cron_sessions).values_mut() {
             if *sid == old {
                 *sid = new;
@@ -1850,10 +1868,10 @@ impl BotsManager {
                 session_id,
                 prompt,
             } => match self
-                .deliver_or_resume_owner_prompt_in(registry, &bot_id, session_id, &prompt)
+                .deliver_or_resume_owner_prompt_with_pid_in(registry, &bot_id, session_id, &prompt)
             {
-                Ok(resumed_sid) => {
-                    let target_sid = resumed_sid.unwrap_or(session_id);
+                Ok(resumed) => {
+                    let target_sid = resumed.map_or(session_id, |(sid, _)| sid);
                     // DAEMON-21: Match `SendInput` parity by acknowledging retained handoff
                     // and recording prompt history in `session-prompts.json`.
                     registry.acknowledge_retained_handoff(target_sid);
@@ -1868,16 +1886,17 @@ impl BotsManager {
                         )
                         .ok();
                     }
-                    if let Some(new_sid) = resumed_sid
-                        && new_sid != session_id
-                    {
-                        BotRpcResponse::SessionStarted {
-                            bot_id,
-                            session_id: new_sid,
-                            pid: registry.session_pid(new_sid).unwrap_or(0),
+                    // FLOW-4: a dormant chat that auto-resumed into a new session reports the
+                    // rebind so the client polls the new session instead of the dead one.
+                    match resumed {
+                        Some((new_sid, pid)) if new_sid != session_id => {
+                            BotRpcResponse::SessionStarted {
+                                bot_id,
+                                session_id: new_sid,
+                                pid,
+                            }
                         }
-                    } else {
-                        BotRpcResponse::Ok
+                        _ => BotRpcResponse::Ok,
                     }
                 }
                 Err(err) => err.into_rpc_response(),
@@ -2186,6 +2205,24 @@ impl BotsManager {
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
+            BotRpcRequest::CreateSuggestion {
+                bot_id,
+                title,
+                why,
+                ask,
+                link,
+            } => match look_around::create_suggestion(
+                &self.store,
+                &bot_id,
+                &title,
+                &why,
+                &ask,
+                link.as_deref(),
+                ts,
+            ) {
+                Ok(suggestion) => BotRpcResponse::Suggestions(vec![suggestion]),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            },
             BotRpcRequest::ListSuggestions {
                 bot_id,
                 include_dismissed,
@@ -2213,38 +2250,17 @@ impl BotsManager {
                 bot_id,
                 suggestion_id,
             } => {
-                match look_around::preview_start_suggestion(&self.store, &bot_id, &suggestion_id) {
-                    Ok((_sugg, prompt)) => match self.runtime.start_bot_session_with_kind(
-                        registry,
-                        &self.store,
-                        &self.secrets,
-                        &self.tool_relay,
-                        &self.composio_base_url,
-                        &bot_id,
-                        None,
-                        Some(&prompt),
-                        None,
-                        BotSessionKind::Suggestion,
-                    ) {
-                        Ok((session_id, pid)) => {
-                            look_around::dismiss_suggestion(
-                                &self.store,
-                                &self.scheduler_state,
-                                &bot_id,
-                                &suggestion_id,
-                                ts,
-                            )
-                            .ok();
-                            BotRpcResponse::SessionStarted {
-                                bot_id,
-                                session_id,
-                                pid,
-                            }
-                        }
-                        Err(err) => err.into_rpc_response(),
-                    },
-                    Err(err) => BotRpcResponse::Error(err.to_string()),
+                // FLOW-16: a second Start while the first is still spawning must not open a
+                // duplicate session (the suggestion is only dismissed once the session starts).
+                let key = (bot_id.clone(), suggestion_id.clone());
+                if !lock(&self.in_flight_suggestions).insert(key.clone()) {
+                    return BotRpcResponse::Error(format!(
+                        "suggestion is already starting: {suggestion_id}"
+                    ));
                 }
+                let resp = self.start_suggestion(registry, bot_id, &suggestion_id, ts);
+                lock(&self.in_flight_suggestions).remove(&key);
+                resp
             }
             BotRpcRequest::MarkUpNextSeen { bot_id } => {
                 match look_around::mark_up_next_seen(&self.scheduler_state, bot_id.as_ref(), ts) {
@@ -2345,8 +2361,12 @@ impl BotsManager {
                 if let Some((ref bot_id, _)) = caller_bot {
                     params.item_id = qualify_bot_item_id(bot_id, &params.item_id);
                 }
-                match self.items.update_item(&params, &default_actor, ts) {
-                    Ok(item) => BotRpcResponse::Item(Box::new(item)),
+                let allow_wake = !self.item_bot_paused(&params.item_id);
+                match self
+                    .items
+                    .update_item_with_outcome(&params, &default_actor, allow_wake, ts)
+                {
+                    Ok(outcome) => self.finish_owner_reply_on_item(registry, outcome, ts),
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
@@ -2359,31 +2379,40 @@ impl BotsManager {
                     Some((bot_id, _)) => qualify_bot_item_id(bot_id, &item_id),
                     None => item_id,
                 };
-                let actor = match caller_bot {
-                    Some((bot_id, sid)) => BotItemActor::Bot {
+                // FLOW-14: only an existing bot's id (optionally `bot:`-prefixed) is a bot
+                // author; any other slug-shaped name is an owner device label.
+                let author_bot = || {
+                    BotId::new(author.trim().trim_start_matches("bot:"))
+                        .ok()
+                        .filter(|bid| self.store.get_bot(bid).ok().flatten().is_some())
+                };
+                let actor = if let Some((bot_id, sid)) = caller_bot {
+                    BotItemActor::Bot {
                         bot_id,
                         session_id: Some(sid),
-                    },
-                    None => {
-                        if author.eq_ignore_ascii_case("owner") || author.trim().is_empty() {
-                            BotItemActor::Owner { device: None }
-                        } else if let Ok(bid) = BotId::new(&author) {
-                            BotItemActor::Bot {
-                                bot_id: bid,
-                                session_id: None,
-                            }
-                        } else {
-                            BotItemActor::Owner {
-                                device: Some(author),
-                            }
-                        }
+                    }
+                } else if author.eq_ignore_ascii_case("owner") || author.trim().is_empty() {
+                    BotItemActor::Owner { device: None }
+                } else if let Some(bid) = author_bot() {
+                    BotItemActor::Bot {
+                        bot_id: bid,
+                        session_id: None,
+                    }
+                } else {
+                    BotItemActor::Owner {
+                        device: Some(author),
                     }
                 };
-                match self
-                    .items
-                    .add_comment(&effective_id, &actor, &text, &[], ts)
-                {
-                    Ok(item) => BotRpcResponse::Item(Box::new(item)),
+                let allow_wake = !self.item_bot_paused(&effective_id);
+                match self.items.add_comment_with_outcome(
+                    &effective_id,
+                    &actor,
+                    &text,
+                    &[],
+                    allow_wake,
+                    ts,
+                ) {
+                    Ok(outcome) => self.finish_owner_reply_on_item(registry, outcome, ts),
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
@@ -2771,6 +2800,11 @@ impl BotsManager {
             BotRpcRequest::DecideAccessRequest { token, approve } => {
                 match self.store.decide_access_request(&token, approve, ts) {
                     Ok(decided) => {
+                        // FLOW-13: connectors start lazily; make sure the approval notice can
+                        // be sent even when this is the first connector work since boot.
+                        if approve && self.connectors.get().is_none() {
+                            self.reconcile_enabled_workers();
+                        }
                         if let Some(mgr) = self.connectors.get() {
                             if decided.status == BotAccessRequestStatus::Approved {
                                 mgr.on_access_approved(&decided);
@@ -2786,6 +2820,9 @@ impl BotsManager {
             BotRpcRequest::RedeemPairingCode { code } => {
                 match self.store.redeem_pairing_code(&code, ts) {
                     Ok(decided) => {
+                        if self.connectors.get().is_none() {
+                            self.reconcile_enabled_workers();
+                        }
                         if let Some(mgr) = self.connectors.get()
                             && decided.status == BotAccessRequestStatus::Approved
                         {
@@ -2832,7 +2869,11 @@ impl BotsManager {
                     }
                     Err(err) => return BotRpcResponse::Error(err.to_string()),
                 };
-                let sources_synced = self.sync_bot_sources(&bot, source, ts);
+                let (sources_synced, failures) = self.sync_bot_sources(&bot, source, ts);
+                // FLOW-18: a sync where nothing succeeded is an error, not an empty success.
+                if sources_synced.is_empty() && !failures.is_empty() {
+                    return BotRpcResponse::Error(format!("sync failed: {}", failures.join("; ")));
+                }
                 BotRpcResponse::SyncTriggered {
                     bot_id,
                     sources_synced,
@@ -3299,57 +3340,17 @@ impl BotsManager {
         ts: u64,
     ) -> BotRpcResponse {
         let mut dispatched_bots = Vec::new();
-        let mut failures = Vec::new();
         for target in &plan.target_bots {
-            let registered = std::cell::Cell::new(None::<(SessionId, u64)>);
-            let mut on_bound = |sid: SessionId, turn_seq: u64| {
-                if registered.get().is_some() {
-                    return;
-                }
-                self.groups
-                    .record_turn_started_seq(
-                        &plan.group.id,
-                        &plan.thread.thread_id,
-                        target,
-                        sid,
-                        Some(turn_seq),
-                        ts,
-                    )
-                    .ok();
-                registered.set(Some((sid, turn_seq)));
-            };
-            let mut on_rollback = |sid: SessionId, turn_seq: u64| {
-                if registered.get() == Some((sid, turn_seq)) {
-                    registered.set(None);
-                    self.groups
-                        .on_bot_turn_finished_seq(&target.id, sid, Some(turn_seq), "", ts)
-                        .ok();
-                }
-            };
-            match self.runtime.deliver_group_turn_with_hooks(
+            match self.deliver_group_target(
                 registry,
-                &self.store,
-                &self.secrets,
-                &self.tool_relay,
-                &self.composio_base_url,
-                &target.id,
                 &plan.group.id,
                 &plan.thread.thread_id,
+                target,
                 &plan.prompt_for_bot,
                 ts,
-                Some(&mut on_bound),
-                Some(&mut on_rollback),
             ) {
-                Ok((sid, turn_seq, _)) => {
-                    if registered.get().is_none() {
-                        on_bound(sid, turn_seq);
-                    }
-                    dispatched_bots.push(target.id.clone());
-                }
+                Ok(()) => dispatched_bots.push(target.id.clone()),
                 Err(err) => {
-                    if let Some((sid, turn_seq)) = registered.get() {
-                        on_rollback(sid, turn_seq);
-                    }
                     tracing::warn!(
                         group = %plan.group.id,
                         bot = %target.id.as_str(),
@@ -3364,19 +3365,72 @@ impl BotsManager {
                             ts,
                         )
                         .ok();
-                    failures.push(format!("{}: {err}", target.id.as_str()));
                 }
             }
         }
-        if !plan.target_bots.is_empty() && dispatched_bots.is_empty() {
-            return BotRpcResponse::Error(format!(
-                "group dispatch failed: {}",
-                failures.join("; ")
-            ));
-        }
+        // FLOW-17: the message and per-bot failure notes are already in the room, so report the
+        // post (with no dispatched bots) instead of an error that makes clients send it again.
         BotRpcResponse::GroupMessagePosted {
             message: plan.posted_message,
             dispatched_bots,
+        }
+    }
+
+    /// Delivers `prompt` to `target`'s session for one group thread and registers the group turn
+    /// so the bot's reply is relayed into the room.
+    fn deliver_group_target(
+        &self,
+        registry: &Registry,
+        group_id: &str,
+        thread_id: &str,
+        target: &BotConfig,
+        prompt: &str,
+        ts: u64,
+    ) -> Result<(), String> {
+        let registered = std::cell::Cell::new(None::<(SessionId, u64)>);
+        let mut on_bound = |sid: SessionId, turn_seq: u64| {
+            if registered.get().is_some() {
+                return;
+            }
+            self.groups
+                .record_turn_started_seq(group_id, thread_id, target, sid, Some(turn_seq), ts)
+                .ok();
+            registered.set(Some((sid, turn_seq)));
+        };
+        let mut on_rollback = |sid: SessionId, turn_seq: u64| {
+            if registered.get() == Some((sid, turn_seq)) {
+                registered.set(None);
+                self.groups
+                    .on_bot_turn_finished_seq(&target.id, sid, Some(turn_seq), "", ts)
+                    .ok();
+            }
+        };
+        match self.runtime.deliver_group_turn_with_hooks(
+            registry,
+            &self.store,
+            &self.secrets,
+            &self.tool_relay,
+            &self.composio_base_url,
+            &target.id,
+            group_id,
+            thread_id,
+            prompt,
+            ts,
+            Some(&mut on_bound),
+            Some(&mut on_rollback),
+        ) {
+            Ok((sid, turn_seq, _)) => {
+                if registered.get().is_none() {
+                    on_bound(sid, turn_seq);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if let Some((sid, turn_seq)) = registered.get() {
+                    on_rollback(sid, turn_seq);
+                }
+                Err(err)
+            }
         }
     }
 
@@ -3499,8 +3553,9 @@ impl BotsManager {
         bot: &BotConfig,
         filter: Option<ExternalSource>,
         ts: u64,
-    ) -> Vec<ExternalSource> {
+    ) -> (Vec<ExternalSource>, Vec<String>) {
         let mut synced = Vec::new();
+        let mut failures = Vec::new();
         let want = |src: ExternalSource, enabled: bool| -> bool {
             match filter {
                 Some(target) => target == src,
@@ -3510,36 +3565,39 @@ impl BotsManager {
 
         if want(ExternalSource::Google, bot.connectors.google.enabled) {
             let st = self.google_checker().sync_bot_now(bot, ts);
-            if st.last_error.is_some() {
+            if let Some(err) = &st.last_error {
                 tracing::warn!(
                     bot_id = %bot.id,
                     category = ?st.error_category,
                     "manual Google sync failed"
                 );
+                failures.push(format!("Google: {err}"));
             } else {
                 synced.push(ExternalSource::Google);
             }
         }
         if want(ExternalSource::GitHub, bot.connectors.github.enabled) {
             let st = self.tracker_poller().sync_github_now(bot, ts);
-            if st.last_error.is_some() {
+            if let Some(err) = &st.last_error {
                 tracing::warn!(
                     bot_id = %bot.id,
                     category = ?st.error_category,
                     "manual GitHub sync failed"
                 );
+                failures.push(format!("GitHub: {err}"));
             } else {
                 synced.push(ExternalSource::GitHub);
             }
         }
         if want(ExternalSource::Linear, bot.connectors.linear.enabled) {
             let st = self.tracker_poller().sync_linear_now(bot, ts);
-            if st.last_error.is_some() {
+            if let Some(err) = &st.last_error {
                 tracing::warn!(
                     bot_id = %bot.id,
                     category = ?st.error_category,
                     "manual Linear sync failed"
                 );
+                failures.push(format!("Linear: {err}"));
             } else {
                 synced.push(ExternalSource::Linear);
             }
@@ -3554,19 +3612,20 @@ impl BotsManager {
                 ts,
             );
             let ok = st.last_error.is_none();
-            if !ok {
+            if let Some(err) = &st.last_error {
                 tracing::warn!(
                     bot_id = %bot.id,
                     category = ?st.error_category,
                     "manual Composio sync failed"
                 );
+                failures.push(format!("Composio: {err}"));
             }
             lock(&self.composio_statuses).insert(bot.id.clone(), st);
             if ok {
                 synced.push(ExternalSource::Composio);
             }
         }
-        synced
+        (synced, failures)
     }
 
     fn collect_connector_statuses(&self, bot_id: Option<&BotId>) -> Vec<BotConnectorStatus> {
@@ -3633,6 +3692,16 @@ impl BotsManager {
         actor: &BotItemActor,
         ts: u64,
     ) -> BotRpcResponse {
+        // FLOW-1: refuse before mutating so a paused bot never leaves an answered item stuck in
+        // `Working` with nobody woken.
+        if let Ok(Some(item)) = self.items.get_item(item_id)
+            && let Ok(Some(bot)) = self.store.get_bot(&item.owner_bot_id)
+            && bot.paused
+        {
+            return BotRpcResponse::SessionRefused(Box::new(
+                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+            ));
+        }
         match self.items.answer_item_with_options(
             item_id,
             answer_text,
@@ -3643,65 +3712,146 @@ impl BotsManager {
             ts,
             skip_remaining,
         ) {
-            Ok(outcome) => {
-                if outcome.should_wake_bot
-                    && let Ok(Some(bot)) = self.store.get_bot(&outcome.item.owner_bot_id)
-                    && !bot.paused
-                {
-                    let wake_prompt = format!(
-                        "[Owner answered item #{}: {}]\nDecision: {}",
-                        outcome.item.number, outcome.item.title, outcome.answer_summary
-                    );
-                    // Deliver to the originating live group/linked session when still alive
-                    // before falling back to private Home (`BOT-17`), and log failures.
-                    let delivered_origin = if let Some(origin_sid) = outcome.origin_session_id
-                        && registry.is_bot_session_live(origin_sid)
-                        && self.runtime.session_belongs_to_bot(origin_sid, &bot.id)
-                    {
-                        if self
-                            .runtime
-                            .deliver_turn(registry, &self.store, origin_sid, &bot.id, &wake_prompt)
-                            .is_ok()
-                        {
-                            true
-                        } else {
-                            tracing::warn!(
-                                bot_id = %bot.id,
-                                item_uid = %outcome.item.uid,
-                                session = origin_sid.0,
-                                "failed to deliver item answer wake prompt to originating session; falling back"
-                            );
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if !delivered_origin
-                        && self
-                            .runtime
-                            .deliver_or_wake_bot(
-                                registry,
-                                &self.store,
-                                &self.secrets,
-                                &self.tool_relay,
-                                &self.composio_base_url,
-                                &bot.id,
-                                &wake_prompt,
-                                ts,
-                            )
-                            .is_err()
-                    {
-                        tracing::warn!(
-                            bot_id = %bot.id,
-                            item_uid = %outcome.item.uid,
-                            "failed to deliver item answer wake prompt"
-                        );
-                    }
-                }
-                BotRpcResponse::Item(Box::new(outcome.item))
-            }
+            Ok(outcome) => self.finish_owner_reply_on_item(registry, outcome, ts),
             Err(err) => BotRpcResponse::Error(err.to_string()),
         }
+    }
+
+    fn start_suggestion(
+        &self,
+        registry: &Registry,
+        bot_id: BotId,
+        suggestion_id: &str,
+        ts: u64,
+    ) -> BotRpcResponse {
+        match look_around::preview_start_suggestion(&self.store, &bot_id, suggestion_id) {
+            Ok((_sugg, prompt)) => match self.runtime.start_bot_session_with_kind(
+                registry,
+                &self.store,
+                &self.secrets,
+                &self.tool_relay,
+                &self.composio_base_url,
+                &bot_id,
+                None,
+                Some(&prompt),
+                None,
+                BotSessionKind::Suggestion,
+            ) {
+                Ok((session_id, pid)) => {
+                    look_around::dismiss_suggestion(
+                        &self.store,
+                        &self.scheduler_state,
+                        &bot_id,
+                        suggestion_id,
+                        ts,
+                    )
+                    .ok();
+                    BotRpcResponse::SessionStarted {
+                        bot_id,
+                        session_id,
+                        pid,
+                    }
+                }
+                Err(err) => err.into_rpc_response(),
+            },
+            Err(err) => BotRpcResponse::Error(err.to_string()),
+        }
+    }
+
+    /// `true` when `item_id` belongs to a paused bot, so an owner comment must stay a plain
+    /// comment instead of answering a `NeedsYou` item nobody can be woken for (`FLOW-1`).
+    fn item_bot_paused(&self, item_id: &str) -> bool {
+        self.items
+            .get_item(item_id)
+            .ok()
+            .flatten()
+            .and_then(|item| self.store.get_bot(&item.owner_bot_id).ok().flatten())
+            .is_some_and(|bot| bot.paused)
+    }
+
+    /// Wakes the bot after an owner answer or comment settled a `NeedsYou` item (`FLOW-1`,
+    /// `FLOW-2`). The answer is already saved, so a failed wake is logged rather than turned into
+    /// an error the client would retry.
+    fn finish_owner_reply_on_item(
+        &self,
+        registry: &Registry,
+        outcome: items::AnswerItemOutcome,
+        ts: u64,
+    ) -> BotRpcResponse {
+        if outcome.should_wake_bot
+            && self
+                .wake_bot_for_item_answer(registry, &outcome, ts)
+                .is_err()
+        {
+            tracing::warn!(
+                bot_id = %outcome.item.owner_bot_id,
+                item_uid = %outcome.item.uid,
+                "failed to deliver item answer wake prompt"
+            );
+        }
+        BotRpcResponse::Item(Box::new(outcome.item))
+    }
+
+    /// Delivers the owner's answer to the session that asked: its group thread (`FLOW-5`), the
+    /// live session, or a dormant non-Home chat resumed in place (`FLOW-8`), falling back to the
+    /// bot's Home session.
+    fn wake_bot_for_item_answer(
+        &self,
+        registry: &Registry,
+        outcome: &items::AnswerItemOutcome,
+        ts: u64,
+    ) -> Result<(), String> {
+        let bot = self
+            .store
+            .get_bot(&outcome.item.owner_bot_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("bot not found: {}", outcome.item.owner_bot_id.as_str()))?;
+        let wake_prompt = format!(
+            "[Owner answered item #{}: {}]\nDecision: {}",
+            outcome.item.number, outcome.item.title, outcome.answer_summary
+        );
+        if let Some(origin) = outcome.origin_session_id
+            && self.runtime.session_belongs_to_bot(origin, &bot.id)
+        {
+            let delivered = if let Some((group_id, thread_id)) =
+                self.runtime.group_key_for_session(origin)
+            {
+                self.deliver_group_target(registry, &group_id, &thread_id, &bot, &wake_prompt, ts)
+            } else if registry.is_bot_session_live(origin) {
+                self.runtime
+                    .deliver_turn(registry, &self.store, origin, &bot.id, &wake_prompt)
+            } else if self.runtime.session_kind(origin) != Some(BotSessionKind::Home)
+                && !registry.is_session_closed(origin)
+                && registry.is_session_resumable(origin)
+            {
+                registry
+                    .resume_bot_session_with_prompt(origin, Some(&wake_prompt))
+                    .map(|_| ())
+            } else {
+                Err("originating session is gone".to_owned())
+            };
+            if delivered.is_ok() {
+                return Ok(());
+            }
+            tracing::warn!(
+                bot_id = %bot.id,
+                item_uid = %outcome.item.uid,
+                session = origin.0,
+                "item answer could not reach the originating session; waking Home"
+            );
+        }
+        self.runtime
+            .deliver_or_wake_bot(
+                registry,
+                &self.store,
+                &self.secrets,
+                &self.tool_relay,
+                &self.composio_base_url,
+                &bot.id,
+                &wake_prompt,
+                ts,
+            )
+            .map(|_| ())
     }
 }
 
@@ -3790,6 +3940,14 @@ fn authorize_bot_session_rpc(
             }
         }
 
+        // A bot may only propose Up Next suggestions for itself (`FLOW-7`).
+        BotRpcRequest::CreateSuggestion { bot_id, .. } => {
+            if bot_id == caller_bot {
+                Ok(())
+            } else {
+                deny("cannot create suggestions for another bot")
+            }
+        }
         // Self-scoped read: only a bot's owner-private non-group session (`Home`/`Chat`,
         // unlinked, no `group_key`) may inspect its own recent owner-private chats.
         BotRpcRequest::ListBotRecentChats { bot_id, .. } => {
@@ -4450,9 +4608,17 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .or_else(|| arguments.get("note"))
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
-                let created = mgr
+                // FLOW-18: item + optional ask land in one transaction (no orphan `NeedsYou`).
+                let ask_comment = ask_decision.as_ref().map(|decision| {
+                    arguments
+                        .get("comment")
+                        .or_else(|| arguments.get("context"))
+                        .and_then(Value::as_str)
+                        .map_or_else(|| decision.question.clone(), ToOwned::to_owned)
+                });
+                let item = mgr
                     .items
-                    .create_item(
+                    .create_item_with_ask(
                         &CreateBotItemParams {
                             bot_id: ctx.bot_id.clone(),
                             title,
@@ -4468,38 +4634,12 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                             links: Vec::new(),
                             waiting_reason,
                         },
+                        ask_comment.as_deref(),
+                        ask_decision.as_slice(),
                         &actor,
                         ts,
                     )
                     .map_err(|e| e.to_string())?;
-                let item = if let Some(decision) = ask_decision {
-                    let comment = arguments
-                        .get("comment")
-                        .or_else(|| arguments.get("context"))
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .or_else(|| Some(decision.question.clone()));
-                    mgr.items
-                        .update_item(
-                            &UpdateBotItemParams {
-                                item_id: created.uid,
-                                title: None,
-                                description: None,
-                                done_means: None,
-                                status: None,
-                                comment,
-                                decisions: vec![decision],
-                                close_note: None,
-                                snoozed_until_ms: FieldPatch::Unchanged,
-                                waiting_reason: None,
-                            },
-                            &actor,
-                            ts,
-                        )
-                        .map_err(|e| e.to_string())?
-                } else {
-                    created
-                };
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -4832,35 +4972,34 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let uid = if let Some(raw_eid) = existing_id {
+                let ask_comment = arguments
+                    .get("comment")
+                    .or_else(|| arguments.get("context"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(question.clone());
+                // FLOW-18: one write per call; `decisions` alone moves an item to `NeedsYou`.
+                let asked = if let Some(raw_eid) = existing_id {
                     let eid = qualify_bot_item_id(&ctx.bot_id, raw_eid);
                     ensure_bot_owns_item(&mgr.items, &ctx.bot_id, &eid)?;
-                    let cur = mgr
-                        .items
-                        .get_item(&eid)
+                    mgr.items
+                        .update_item(
+                            &UpdateBotItemParams {
+                                item_id: eid,
+                                title: None,
+                                description: None,
+                                done_means: None,
+                                status: None,
+                                comment: Some(ask_comment),
+                                decisions: vec![decision],
+                                close_note: None,
+                                snoozed_until_ms: FieldPatch::Unchanged,
+                                waiting_reason: None,
+                            },
+                            &actor,
+                            ts,
+                        )
                         .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("bot item not found: {raw_eid}"))?;
-                    if cur.status != BotItemStatus::NeedsYou {
-                        mgr.items
-                            .update_item(
-                                &UpdateBotItemParams {
-                                    item_id: cur.uid.clone(),
-                                    title: None,
-                                    description: None,
-                                    done_means: None,
-                                    status: Some(BotItemStatus::NeedsYou),
-                                    comment: None,
-                                    decisions: Vec::new(),
-                                    close_note: None,
-                                    snoozed_until_ms: FieldPatch::Unchanged,
-                                    waiting_reason: None,
-                                },
-                                &actor,
-                                ts,
-                            )
-                            .map_err(|e| e.to_string())?;
-                    }
-                    cur.uid
                 } else {
                     let title = arguments
                         .get("title")
@@ -4882,9 +5021,8 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                             },
                             items::clamp_item_title,
                         );
-                    let created = mgr
-                        .items
-                        .create_item(
+                    mgr.items
+                        .create_item_with_ask(
                             &CreateBotItemParams {
                                 bot_id: ctx.bot_id.clone(),
                                 title,
@@ -4897,37 +5035,13 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                                 links: Vec::new(),
                                 waiting_reason: None,
                             },
+                            Some(&ask_comment),
+                            &[decision],
                             &actor,
                             ts,
                         )
-                        .map_err(|e| e.to_string())?;
-                    created.uid
+                        .map_err(|e| e.to_string())?
                 };
-                let ask_comment = arguments
-                    .get("comment")
-                    .or_else(|| arguments.get("context"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .unwrap_or(question);
-                let asked = mgr
-                    .items
-                    .update_item(
-                        &UpdateBotItemParams {
-                            item_id: uid,
-                            title: None,
-                            description: None,
-                            done_means: None,
-                            status: None,
-                            comment: Some(ask_comment),
-                            decisions: vec![decision],
-                            close_note: None,
-                            snoozed_until_ms: FieldPatch::Unchanged,
-                            waiting_reason: None,
-                        },
-                        &actor,
-                        ts,
-                    )
-                    .map_err(|e| e.to_string())?;
                 reg.notify_orch();
                 let raw = serde_json::to_string(&asked).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -8613,19 +8727,18 @@ mod tests {
             panic!("expected created bot");
         };
 
-        // Trigger Linear sync with no API key configured: must NOT report Linear in `sources_synced`.
-        let BotRpcResponse::SyncTriggered { sources_synced, .. } = mgr.handle_rpc(
+        // Trigger Linear sync with no API key configured: must NOT report Linear as synced, and
+        // a sync where nothing succeeded surfaces the source's error (FLOW-18).
+        let resp = mgr.handle_rpc(
             &reg,
             BotRpcRequest::TriggerSyncNow {
                 bot_id: bot.id,
                 source: Some(ExternalSource::Linear),
             },
-        ) else {
-            panic!("expected SyncTriggered response");
-        };
+        );
         assert!(
-            sources_synced.is_empty(),
-            "failed sync must not be reported as synced: {sources_synced:?}"
+            matches!(&resp, BotRpcResponse::Error(msg) if msg.starts_with("sync failed: Linear: ")),
+            "failed sync must be reported as an error: {resp:?}"
         );
 
         mgr.shutdown();
@@ -9879,6 +9992,164 @@ mod tests {
         mgr.shutdown();
         drop(reg);
         reader_worker.join().ok();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    /// FLOW-1 / FLOW-2 / FLOW-14 / FLOW-7 through the RPC surface. Tests have no holder, so wakes
+    /// fail and are only logged; a paused bot refuses an answer before anything is written.
+    #[test]
+    fn owner_answers_and_comments_settle_needs_you_and_paused_bots_refuse_before_writing() {
+        let state = temp_state("answer-wake");
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Wake Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+        let new_item = |title: &str| {
+            let BotRpcResponse::Item(item) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateItem(Box::new(CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: title.to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                })),
+            ) else {
+                panic!("expected Item");
+            };
+            item
+        };
+
+        // A free answer on a NeedsYou item with no `owed` decision still settles it.
+        let asked = new_item("Pick a window");
+        let BotRpcResponse::Item(answered) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::AnswerBotItem {
+                item_id: asked.uid.clone(),
+                answer_text: Some("Tonight".to_owned()),
+                option_index: None,
+                decision_id: None,
+                request_id: None,
+            },
+        ) else {
+            panic!("expected Item");
+        };
+        assert_eq!(answered.status, BotItemStatus::Working);
+
+        // An owner comment on NeedsYou answers it; a slug-like author that is not a bot stays an
+        // owner device (FLOW-14).
+        let commented = new_item("Comment answer");
+        let BotRpcResponse::Item(after) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::AddItemComment {
+                item_id: commented.uid.clone(),
+                author: "owen".to_owned(),
+                text: "Go with B".to_owned(),
+            },
+        ) else {
+            panic!("expected Item");
+        };
+        assert_eq!(after.status, BotItemStatus::Working);
+        let reply = after.events.iter().find(|e| e.text == "Go with B").unwrap();
+        assert_eq!(
+            reply.actor,
+            BotItemActor::Owner {
+                device: Some("owen".to_owned())
+            }
+        );
+
+        // Paused bot: answers are refused before writing; comments stay plain comments.
+        mgr.store
+            .update_bot(
+                UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                },
+                2_000,
+            )
+            .unwrap();
+        let paused_item = new_item("Paused ask");
+        let before = mgr.items.get_item(&paused_item.uid).unwrap().unwrap();
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::AnswerBotItem {
+                    item_id: paused_item.uid.clone(),
+                    answer_text: Some("Yes".to_owned()),
+                    option_index: None,
+                    decision_id: None,
+                    request_id: None,
+                },
+            ),
+            BotRpcResponse::SessionRefused(_)
+        ));
+        assert_eq!(
+            mgr.items.get_item(&paused_item.uid).unwrap().unwrap(),
+            before
+        );
+        let BotRpcResponse::Item(plain) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::AddItemComment {
+                item_id: paused_item.uid.clone(),
+                author: "owner".to_owned(),
+                text: "noted".to_owned(),
+            },
+        ) else {
+            panic!("expected Item");
+        };
+        assert_eq!(plain.status, BotItemStatus::NeedsYou);
+        assert!(!plain.events.iter().any(|e| e.text == "status -> working"));
+
+        // FLOW-7: CreateSuggestion persists an Up Next card listed by ListSuggestions.
+        let BotRpcResponse::Suggestions(created) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateSuggestion {
+                bot_id: bot.id.clone(),
+                title: "Bump deps".to_owned(),
+                why: "3 advisories".to_owned(),
+                ask: "Open a PR".to_owned(),
+                link: None,
+            },
+        ) else {
+            panic!("expected Suggestions");
+        };
+        assert_eq!(created.len(), 1);
+        let listed = look_around::list_suggestions(&mgr.store, Some(&bot.id), false).unwrap();
+        assert!(listed.iter().any(|s| s.id == created[0].id));
+
         fs::remove_dir_all(&state).ok();
     }
 }

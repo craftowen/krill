@@ -1141,11 +1141,17 @@ impl NewBot {
                         .child(label),
                     open,
                 ))
-                .content(move |_, _, cx| {
+                .content(move |_, window, cx| {
+                    let max = super::pickers::popover_max_size(window.viewport_size());
                     entity.update(cx, |this, cx| {
                         let palette = ui::palette(cx);
                         div()
+                            .id(SharedString::from(format!("{id}-popover-body")))
+                            .debug_selector(move || format!("{id}-popover-body"))
                             .w(px(288.))
+                            .max_w(max.width)
+                            .max_h(max.height)
+                            .overflow_y_scroll()
                             .p_2()
                             .bg(palette.popover)
                             .text_color(palette.popover_foreground)
@@ -1391,7 +1397,19 @@ impl NewBot {
                                 .text_color(p.muted_foreground)
                                 .child(label),
                         )
-                        .child(Textarea::new(inp).appearance(false))
+                        .child(
+                            // Same field chrome as the purpose box, so these read as editable
+                            // inputs rather than plain text (DESK-27).
+                            div()
+                                .rounded(ui::RADIUS_SM)
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.background)
+                                .px_3()
+                                .py_2()
+                                .text_size(ui::TEXT_SM)
+                                .child(Textarea::new(inp).appearance(false)),
+                        )
                 })
             };
         let has_any = self.watches.is_some()
@@ -1777,6 +1795,12 @@ impl Render for NewBot {
             )
             .child(
                 div()
+                    .id("new-bot-header")
+                    .debug_selector(|| "new-bot-header".into())
+                    // Clear the absolutely positioned Close button so a long origin never runs
+                    // under it (DESK-27).
+                    .pr_8()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_1()

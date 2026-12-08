@@ -49,8 +49,14 @@ enum GroupListRow {
         shown: usize,
         more: usize,
     },
+    /// Closed-only or remote items are still loading: no "No items" flash yet (DESK-28).
+    Loading,
     Empty,
 }
+
+/// Row anchor of [`GroupListRow::Loading`]; distinct from the empty note's so the list
+/// re-measures the row when loading finishes.
+const GROUP_LOADING_ANCHOR: &str = "\u{0}group-items-loading";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GroupCacheKey {
@@ -69,6 +75,7 @@ struct GroupCacheKey {
     live_working_sessions: Vec<krill_proto::SessionId>,
     minute_bucket: u64,
     language: crate::i18n::Language,
+    loading: bool,
 }
 
 pub(super) struct GroupListCache {
@@ -561,6 +568,7 @@ impl View {
             live_working_sessions,
             minute_bucket: now / 60_000,
             language: crate::i18n::language(),
+            loading: self.group_panel.closed_loading_key.is_some(),
         };
         if self.group_panel.list_cache.key.as_ref() == Some(&next_key) {
             return;
@@ -723,8 +731,13 @@ impl View {
             }
         }
         if shown_count == 0 && group_needs.is_empty() {
-            rows.push(GroupListRow::Empty);
-            row_keys.push(RowAnchor::HomeNote);
+            if self.group_panel.closed_loading_key.is_some() {
+                rows.push(GroupListRow::Loading);
+                row_keys.push(RowAnchor::Need(GROUP_LOADING_ANCHOR.to_owned()));
+            } else {
+                rows.push(GroupListRow::Empty);
+                row_keys.push(RowAnchor::HomeNote);
+            }
         }
 
         let owner_index: HashMap<BotId, usize> = self
@@ -915,6 +928,26 @@ impl View {
                     )
                     .into_any_element()
             }
+            GroupListRow::Loading => div()
+                .pt_3()
+                .child(
+                    div()
+                        .id("bot-group-items-loading")
+                        .debug_selector(|| "bot-group-items-loading".into())
+                        .role(gpui::Role::Status)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .px_6()
+                        .py_10()
+                        .text_center()
+                        .text_size(ui::TEXT_SM)
+                        .text_color(p.muted_foreground)
+                        .child(ui::status::working_spinner(ui::ICON_LG, p.muted_foreground))
+                        .child(text::GRP_LOADING.get()),
+                )
+                .into_any_element(),
             GroupListRow::Empty => div()
                 .pt_3()
                 .child(Self::render_group_items_empty(
