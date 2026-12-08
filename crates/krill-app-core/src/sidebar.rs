@@ -323,6 +323,12 @@ impl RemotePollPacing {
         due.checked_duration_since(now).filter(|d| !d.is_zero())
     }
 
+    fn clear_slow_cooldown(&mut self) {
+        if self.consecutive_failures == 0 {
+            self.next_poll_at = None;
+        }
+    }
+
     fn record(&mut self, ok: bool, elapsed: Duration, now: std::time::Instant) {
         if ok {
             self.consecutive_failures = 0;
@@ -1122,6 +1128,7 @@ pub struct Sidebar {
     worktree_sessions_index: Vec<(HostId, PathBuf, usize)>,
     worktree_sessions_counts: Option<(usize, usize)>,
     remote_poll_pacing: BTreeMap<String, RemotePollPacing>,
+    forced_remote_hosts: BTreeSet<String>,
     hovered_worktree: Option<(HostId, PathBuf)>,
     editing: Option<(PathBuf, Entity<InputState>)>,
     edit_subscription: Option<Subscription>,
@@ -1463,6 +1470,7 @@ impl Sidebar {
             worktree_sessions_index: Vec::new(),
             worktree_sessions_counts: None,
             remote_poll_pacing: BTreeMap::new(),
+            forced_remote_hosts: BTreeSet::new(),
             editing: None,
             edit_subscription: None,
             creating: None,
@@ -2053,7 +2061,8 @@ impl Sidebar {
                         if replaced || reconnected {
                             s.remote_poll_pacing.remove(&spec.id);
                         }
-                        if (entry.source.is_none() || replaced) && s.visible {
+                        let force_host = s.forced_remote_hosts.contains(&spec.id);
+                        if (entry.source.is_none() || replaced) && (s.visible || force_host) {
                             entry.source = next_target.map(|target| {
                                 let src = status_source(target);
                                 if cx.background_executor().is_test() {
@@ -2078,6 +2087,8 @@ impl Sidebar {
                     .retain(|(id, _)| s.remote_hosts.iter().any(|entry| entry.id == *id));
                 s.remote_poll_pacing
                     .retain(|id, _| s.remote_hosts.iter().any(|entry| entry.id == *id));
+                s.forced_remote_hosts
+                    .retain(|id| s.remote_hosts.iter().any(|entry| entry.id == *id));
                 s.remote_orchestration.retain(|host, _| {
                     s.remote_hosts
                         .iter()
@@ -2094,7 +2105,8 @@ impl Sidebar {
                 if new_source {
                     s.remote_task = None;
                 }
-                s.start_remote_polling(cx);
+                let force_once = !s.forced_remote_hosts.is_empty();
+                s.spawn_remote_polling(force_once, cx);
             })
             .ok();
         })
@@ -2267,10 +2279,14 @@ impl Sidebar {
             let mut forced = force_once;
             loop {
                 let now = bg.now();
-                let Ok(Some((sources, due_wait))) = this.read_with(cx, |s, _| {
-                    if (!s.is_visible() && !forced) || s.remote_hosts.is_empty() {
+                let Ok(Some((sources, due_wait))) = this.update(cx, |s, _| {
+                    if (!s.is_visible() && !forced && s.forced_remote_hosts.is_empty())
+                        || s.remote_hosts.is_empty()
+                    {
                         return None;
                     }
+                    let forced_hosts = std::mem::take(&mut s.forced_remote_hosts);
+                    let visible = s.is_visible();
                     let interval = s.poll_interval();
                     let mut due = Vec::new();
                     let mut min_wait: Option<Duration> = None;
@@ -2278,14 +2294,19 @@ impl Sidebar {
                         let Some(source) = r.source.clone() else {
                             continue;
                         };
-                        if let Some(wait) = s
-                            .remote_poll_pacing
-                            .get(&r.id)
-                            .and_then(|pacing| pacing.remaining(now))
+                        let host_forced = forced_hosts.contains(&r.id);
+                        if !(visible || host_forced || (forced && forced_hosts.is_empty())) {
+                            continue;
+                        }
+                        if !host_forced
+                            && let Some(wait) = s
+                                .remote_poll_pacing
+                                .get(&r.id)
+                                .and_then(|pacing| pacing.remaining(now))
                         {
                             min_wait = Some(min_wait.map_or(wait, |m| m.min(wait)));
                         } else {
-                            due.push((r.id.clone(), source));
+                            due.push((r.id.clone(), source, host_forced || forced));
                         }
                     }
                     if due.is_empty() && min_wait.is_none() {
@@ -2313,7 +2334,7 @@ impl Sidebar {
                     continue;
                 }
                 let mut tasks = Vec::with_capacity(sources.len());
-                for (id, source) in sources {
+                for (id, source, forget) in sources {
                     let bg = bg.clone();
                     let this = this.clone();
                     tasks.push(cx.spawn(async move |cx| {
@@ -2322,6 +2343,9 @@ impl Sidebar {
                         let clock = bg.clone();
                         let (id, source, res, histories, mut closed, poll_elapsed, completed_at) =
                             bg.spawn(async move {
+                                if forget {
+                                    source.forget_snapshot();
+                                }
                                 let res = source.poll_snapshot().await;
                                 let histories = source.prompt_histories();
                                 let closed = source.closed_sessions();
@@ -2473,11 +2497,26 @@ impl Sidebar {
                 for t in tasks {
                     t.await;
                 }
-                let next_delay = this.update(cx, |s, _| {
-                    if (!s.is_visible() && !forced) || s.remote_hosts.is_empty() {
+                let next_delay = this.update(cx, |s, cx| {
+                    if s.remote_hosts.is_empty() {
                         return None;
                     }
                     if !s.is_visible() {
+                        let has_manager = s.remote_manager.is_some();
+                        for r in &mut s.remote_hosts {
+                            let source = if has_manager {
+                                r.source.take()
+                            } else {
+                                r.source.clone()
+                            };
+                            if let Some(source) = source {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        source.set_visible(false);
+                                    })
+                                    .detach();
+                            }
+                        }
                         return None;
                     }
                     let interval = s.poll_interval();
@@ -4431,11 +4470,40 @@ impl Sidebar {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        for pacing in self.remote_poll_pacing.values_mut() {
+            pacing.clear_slow_cooldown();
+        }
+        for r in &self.remote_hosts {
+            if self
+                .remote_poll_pacing
+                .get(&r.id)
+                .is_none_or(|p| p.consecutive_failures == 0)
+            {
+                self.forced_remote_hosts.insert(r.id.clone());
+            }
+        }
         self.disk.poll_generation = self.disk.poll_generation.wrapping_add(1);
         self.task = None;
         self.remote_task = None;
         self.spawn_local_polling(true, cx);
         self.spawn_remote_polling(true, cx);
+    }
+
+    /// 특정 호스트의 스냅샷 캐시와 느린 폴링 쿨다운을 비우고 즉시 갱신한다(새 세션 생성·닫기 직후).
+    pub fn refresh_host(&mut self, host: &HostId, cx: &mut Context<Self>) {
+        match host {
+            HostId::Local => {
+                self.disk.poll_generation = self.disk.poll_generation.wrapping_add(1);
+                self.task = None;
+                self.spawn_local_polling(true, cx);
+            }
+            HostId::Remote(id) => {
+                self.remote_poll_pacing.remove(id);
+                self.forced_remote_hosts.insert(id.clone());
+                self.remote_task = None;
+                self.spawn_remote_polling(true, cx);
+            }
+        }
     }
 
     pub fn new_worktree(&mut self, repo: PathBuf, window: &mut Window, cx: &mut Context<Self>) {

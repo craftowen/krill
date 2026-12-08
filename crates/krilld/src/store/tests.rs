@@ -1592,3 +1592,36 @@ fn write_cleared_preserves_prior_baseline_on_atomic_failure() {
     assert_eq!(super::read_cleared(&session_dir), Some(50_000));
     fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn gc_caps_closed_session_count_while_preserving_live_ancestors_and_closed_markers() {
+    let root = tmp("gc-max-closed");
+    let store = Store::open(
+        &root,
+        Limits {
+            max_closed_sessions: 2,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    for id in 1..=5 {
+        let mut rec = store.recorder(SessionId(id), SIZE).unwrap();
+        rec.append(format!("session-{id}\r\n").as_bytes());
+        rec.seal();
+    }
+    // Session 1 is an ancestor of live Session 5; Session 2 was explicitly closed.
+    store.inherit_history(SessionId(5), SessionId(1)).unwrap();
+    store.mark_closed(SessionId(2));
+
+    store.gc(&[SessionId(5)], SystemTime::now()).unwrap();
+
+    // Live session 5 and its resumed ancestor 1 must survive; newest 2 closed sessions (4, 3) survive;
+    // oldest excess closed session 2 is discarded while its explicit closed marker stays remembered.
+    assert!(store.session_dir(SessionId(5)).exists());
+    assert!(store.session_dir(SessionId(1)).exists());
+    assert!(store.session_dir(SessionId(4)).exists());
+    assert!(store.session_dir(SessionId(3)).exists());
+    assert!(!store.session_dir(SessionId(2)).exists());
+    assert!(store.is_closed(SessionId(2)));
+    fs::remove_dir_all(&root).ok();
+}

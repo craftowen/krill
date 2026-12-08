@@ -73,8 +73,8 @@ fn connect_error(e: daemon::Error) -> io::Error {
     }
 }
 
-/// 붙은 제어 연결과 협상한 feature 비트.
-fn reconnect(target: &HostTarget, need: u64) -> io::Result<(UnixStream, u64)> {
+/// 붙은 제어 연결.
+fn reconnect_conn(target: &HostTarget, need: u64) -> io::Result<daemon::Connection> {
     let c = target.connect(&hello()).map_err(connect_error)?;
     if c.negotiated.features & need != need {
         return Err(io::Error::new(
@@ -82,6 +82,12 @@ fn reconnect(target: &HostTarget, need: u64) -> io::Result<(UnixStream, u64)> {
             "krilld does not support screen streaming",
         ));
     }
+    Ok(c)
+}
+
+/// 붙은 제어 연결과 협상한 feature 비트.
+fn reconnect(target: &HostTarget, need: u64) -> io::Result<(UnixStream, u64)> {
+    let c = reconnect_conn(target, need)?;
     Ok((c.stream, c.negotiated.features))
 }
 
@@ -292,9 +298,34 @@ pub fn ensure_session_in(
     ensure_session_inner(&target.into(), want, create, true, false).map(|(found, _)| found)
 }
 
-/// 이미 열린 제어 소켓에서 미리 확인한 [`AgentLaunch`] 결과.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreloadedLaunch(pub Option<AgentLaunch>);
+/// 이미 열린 제어 소켓에서 미리 확인한 [`AgentLaunch`] 결과와 이어 붙일 수 있는 연결.
+#[derive(Debug)]
+pub struct PreloadedLaunch {
+    pub launch: Option<AgentLaunch>,
+    conn: Option<daemon::Connection>,
+}
+
+impl PreloadedLaunch {
+    #[must_use]
+    pub fn new(launch: Option<AgentLaunch>) -> Self {
+        Self { launch, conn: None }
+    }
+
+    fn with_connection(launch: Option<AgentLaunch>, conn: daemon::Connection) -> Self {
+        Self {
+            launch,
+            conn: Some(conn),
+        }
+    }
+}
+
+impl PartialEq for PreloadedLaunch {
+    fn eq(&self, other: &Self) -> bool {
+        self.launch == other.launch
+    }
+}
+
+impl Eq for PreloadedLaunch {}
 
 /// [`ensure_session_in`]과 같되 이미 열린 제어 소켓에서 [`AgentLaunch`]까지 함께 확인해,
 /// 직후 [`attach_with_launch`]가 별도 제어 소켓을 다시 열지 않게 한다.
@@ -373,28 +404,66 @@ pub fn resolve_observed_session_in(
     session: SessionId,
     create: &Create,
 ) -> io::Result<Found> {
-    let target = target.into();
+    resolve_observed_session_inner(&target.into(), session, create, false).map(|(found, _)| found)
+}
+
+/// [`resolve_observed_session_in`]과 같되 열린 제어 연결에서 [`AgentLaunch`]까지 미리 읽고 연결을 유지한다.
+///
+/// # Errors
+/// krilld 연결·프레임 읽기가 실패했거나 데몬이 세션 닫힘을 확정했다.
+pub fn resolve_observed_session_with_launch(
+    target: impl Into<HostTarget>,
+    session: SessionId,
+    create: &Create,
+) -> io::Result<(Found, Option<PreloadedLaunch>)> {
+    resolve_observed_session_inner(&target.into(), session, create, true)
+}
+
+fn resolve_observed_session_inner(
+    target: &HostTarget,
+    session: SessionId,
+    create: &Create,
+    preload_launch: bool,
+) -> io::Result<(Found, Option<PreloadedLaunch>)> {
     let _upgrade = creating();
-    let (mut s, features) = reconnect(&target, FEAT_CONTROL)?;
-    s.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
-    if let Some(woken) = hibernation::wake(&mut |req| call(&mut s, req), features, session, create)?
-    {
-        return Ok(Found::Live(woken, true));
+    let mut conn = reconnect_conn(target, FEAT_CONTROL)?;
+    let features = conn.negotiated.features;
+    conn.stream.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
+    if let Some(woken) = hibernation::wake(
+        &mut |req| call(&mut conn.stream, req),
+        features,
+        session,
+        create,
+    )? {
+        let launch = preload_launch
+            .then(|| preload_agent_launch(conn, woken, false))
+            .flatten();
+        return Ok((Found::Live(woken, true), launch));
     }
-    let (found, effective_id) =
-        known_session(&target, &mut s, features, session, false, Some(create))?;
+    let (found, effective_id) = known_session(
+        target,
+        &mut conn.stream,
+        features,
+        session,
+        false,
+        Some(create),
+    )?;
     if let Some(found) = found {
-        return Ok(found);
+        let launch = match (&found, preload_launch) {
+            (Found::Live(live_id, _), true) => preload_agent_launch(conn, *live_id, false),
+            _ => None,
+        };
+        return Ok((found, launch));
     }
     let mut cold_no_session = false;
     if features & FEAT_COLD != 0 {
         match call(
-            &mut s,
+            &mut conn.stream,
             &Request::Cold {
                 session: effective_id,
             },
         )? {
-            Reply::Cold(cold) => return Ok(Found::Cold(effective_id, cold)),
+            Reply::Cold(cold) => return Ok((Found::Cold(effective_id, cold), None)),
             Reply::Failed(krill_proto::control::Failure::NoSession) => {
                 cold_no_session = true;
             }
@@ -403,16 +472,19 @@ pub fn resolve_observed_session_in(
         }
     }
     if features & krill_proto::control::FEAT_SIDEBAR != 0 {
-        match call(&mut s, &Request::Sidebar)? {
+        match call(&mut conn.stream, &Request::Sidebar)? {
             Reply::Sidebar(data) if data.closed_sessions.contains(effective_id) => Err(
                 failure_to_io_error(krill_proto::control::Failure::NoSession),
             ),
-            Reply::Sidebar(_) => Ok(Found::Cold(
-                effective_id,
-                Cold {
-                    screen: Vec::new(),
-                    history: Vec::new(),
-                },
+            Reply::Sidebar(_) => Ok((
+                Found::Cold(
+                    effective_id,
+                    Cold {
+                        screen: Vec::new(),
+                        history: Vec::new(),
+                    },
+                ),
+                None,
             )),
             Reply::Failed(failure) => Err(failure_to_io_error(failure)),
             _ => Err(io::ErrorKind::InvalidData.into()),
@@ -422,12 +494,15 @@ pub fn resolve_observed_session_in(
             krill_proto::control::Failure::NoSession,
         ))
     } else {
-        Ok(Found::Cold(
-            effective_id,
-            Cold {
-                screen: Vec::new(),
-                history: Vec::new(),
-            },
+        Ok((
+            Found::Cold(
+                effective_id,
+                Cold {
+                    screen: Vec::new(),
+                    history: Vec::new(),
+                },
+            ),
+            None,
         ))
     }
 }
@@ -449,19 +524,16 @@ pub fn ensure_live_session_in(
 }
 
 fn preload_agent_launch(
-    s: &mut UnixStream,
-    features: u64,
+    mut conn: daemon::Connection,
     session: SessionId,
     fresh_non_agent: bool,
 ) -> Option<PreloadedLaunch> {
-    if fresh_non_agent {
-        return Some(PreloadedLaunch(None));
+    let features = conn.negotiated.features;
+    if fresh_non_agent || features & (FEAT_CONTROL | FEAT_AGENTS) != FEAT_CONTROL | FEAT_AGENTS {
+        return Some(PreloadedLaunch::with_connection(None, conn));
     }
-    if features & (FEAT_CONTROL | FEAT_AGENTS) != FEAT_CONTROL | FEAT_AGENTS {
-        return None;
-    }
-    match call(s, &Request::AgentLaunch { session }).ok()? {
-        Reply::AgentLaunch(launch) => Some(PreloadedLaunch(launch)),
+    match call(&mut conn.stream, &Request::AgentLaunch { session }).ok()? {
+        Reply::AgentLaunch(launch) => Some(PreloadedLaunch::with_connection(launch, conn)),
         _ => None,
     }
 }
@@ -505,25 +577,30 @@ fn ensure_session_attempt(
 ) -> io::Result<(Found, Option<PreloadedLaunch>)> {
     prepare_status_hook(target, &create.program);
     let _upgrade = creating();
-    let (mut s, features) = reconnect(target, FEAT_CONTROL)?;
-    s.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
+    let mut conn = reconnect_conn(target, FEAT_CONTROL)?;
+    let features = conn.negotiated.features;
+    conn.stream.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
     let mut effective_want = want;
     if let Some(id) = want {
         if let Some(session) =
-            hibernation::wake(&mut |req| call(&mut s, req), features, id, create)?
+            hibernation::wake(&mut |req| call(&mut conn.stream, req), features, id, create)?
         {
             let launch = preload_launch
-                .then(|| preload_agent_launch(&mut s, features, session, false))
+                .then(|| preload_agent_launch(conn, session, false))
                 .flatten();
             return Ok((Found::Live(session, true), launch));
         }
-        let (found, effective_id) =
-            known_session(target, &mut s, features, id, allow_cold, Some(create))?;
+        let (found, effective_id) = known_session(
+            target,
+            &mut conn.stream,
+            features,
+            id,
+            allow_cold,
+            Some(create),
+        )?;
         if let Some(found) = found {
             let launch = match (&found, preload_launch) {
-                (Found::Live(session, _), true) => {
-                    preload_agent_launch(&mut s, features, *session, false)
-                }
+                (Found::Live(session, _), true) => preload_agent_launch(conn, *session, false),
                 _ => None,
             };
             return Ok((found, launch));
@@ -554,10 +631,10 @@ fn ensure_session_attempt(
     };
     let fresh_non_agent = matches!(&req, Request::Create(_))
         && matches!(create.program, Program::Login | Program::Custom { .. });
-    match call(&mut s, &req)? {
+    match call(&mut conn.stream, &req)? {
         Reply::Created { session, .. } | Reply::Resumed { session, .. } => {
             let launch = preload_launch
-                .then(|| preload_agent_launch(&mut s, features, session, fresh_non_agent))
+                .then(|| preload_agent_launch(conn, session, fresh_non_agent))
                 .flatten();
             Ok((Found::Live(session, true), launch))
         }
@@ -675,8 +752,9 @@ fn resume_session_inner(
 ) -> io::Result<(SessionId, Option<PreloadedLaunch>)> {
     prepare_status_hook(target, &create.program);
     let _upgrade = creating();
-    let (mut s, features) = reconnect(target, FEAT_CONTROL)?;
-    s.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
+    let mut conn = reconnect_conn(target, FEAT_CONTROL)?;
+    let features = conn.negotiated.features;
+    conn.stream.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
     if create.account.is_some() && features & krill_proto::usage::FEAT_ACCOUNT_POLICY == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -692,10 +770,10 @@ fn resume_session_inner(
     };
     let fresh_non_agent = matches!(&req, Request::Create(_))
         && matches!(create.program, Program::Login | Program::Custom { .. });
-    match call(&mut s, &req)? {
+    match call(&mut conn.stream, &req)? {
         Reply::Created { session, .. } | Reply::Resumed { session, .. } => {
             let launch = preload_launch
-                .then(|| preload_agent_launch(&mut s, features, session, fresh_non_agent))
+                .then(|| preload_agent_launch(conn, session, fresh_non_agent))
                 .flatten();
             Ok((session, launch))
         }
@@ -899,7 +977,8 @@ pub fn attach(
     attach_with_launch(target, session, known, None)
 }
 
-/// [`attach`]와 같되 이미 확인한 [`AgentLaunch`]가 있으면 추가 제어 소켓 연결을 생략한다.
+/// [`attach`]와 같되 이미 확인한 [`AgentLaunch`]와 제어 소켓이 있으면 같은 연결에서 바로 [`Attach`]를 시도하고,
+/// 구버전 데몬이 제어 루프 뒤 소켓을 닫으면 새 화면 연결로 투명하게 폴백한다.
 pub fn attach_with_launch(
     target: impl Into<HostTarget>,
     session: SessionId,
@@ -907,15 +986,44 @@ pub fn attach_with_launch(
     preloaded_launch: Option<PreloadedLaunch>,
 ) -> io::Result<Linked> {
     let target = target.into();
-    let launch = match preloaded_launch {
-        Some(PreloadedLaunch(launch)) => launch,
-        None => match agent_call(&target, &Request::AgentLaunch { session })? {
-            Some(Reply::AgentLaunch(launch)) => launch,
-            None => None,
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        },
+    let (launch, reused_conn) = match preloaded_launch {
+        Some(PreloadedLaunch { launch, conn }) => (launch, conn),
+        None => (
+            match agent_call(&target, &Request::AgentLaunch { session })? {
+                Some(Reply::AgentLaunch(launch)) => launch,
+                None => None,
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            },
+            None,
+        ),
     };
+    if let Some(conn) = reused_conn
+        && conn.negotiated.features & FEAT_SCREEN != 0
+    {
+        match attach_on_connection(&target, conn, session, known, launch.clone()) {
+            Ok(linked) => return Ok(linked),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
     let c = target.connect(&hello()).map_err(connect_error)?;
+    attach_on_connection(&target, c, session, known, launch)
+}
+
+fn attach_on_connection(
+    target: &HostTarget,
+    c: daemon::Connection,
+    session: SessionId,
+    known: Option<Known>,
+    launch: Option<AgentLaunch>,
+) -> io::Result<Linked> {
     if c.negotiated.features & FEAT_SCREEN == 0 {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -938,7 +1046,7 @@ pub fn attach_with_launch(
     }
     krill_proto::screen::Attached::decode(k, &b)?;
     s.set_read_timeout(None).ok();
-    let writer = Writer::spawn_for(s.try_clone()?, Some(target))?;
+    let writer = Writer::spawn_for(s.try_clone()?, Some(target.clone()))?;
     Ok(Linked {
         reader: s,
         writer,

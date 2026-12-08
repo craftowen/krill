@@ -5746,11 +5746,8 @@ impl Shell {
                                 let (resolved, preloaded) = if !allow_cold_resume
                                     && let Some(want_id) = want
                                 {
-                                    (
-                                        pane::resolve_observed_session_in(&p, want_id, &launch)
-                                            .inspect_err(|e| report("restore", e))?,
-                                        None,
-                                    )
+                                    pane::resolve_observed_session_with_launch(&p, want_id, &launch)
+                                        .inspect_err(|e| report("restore", e))?
                                 } else {
                                     pane::ensure_session_with_launch(&p, want, &launch)
                                         .inspect_err(|e| {
@@ -6039,15 +6036,16 @@ impl Shell {
                 self.reconcile_workspace_sessions(cx);
             }
             // 새 탭은 예약한 ID로 칸에 먼저 묶여 `fresh`가 아니다. 탭 이름은 사이드바 스냅샷에서 오므로
-            // 모르는 세션이면 접혀 있어도 한 번 읽는다.
-            if self.layout.host(pane).is_local()
-                && self
-                    .sidebar
-                    .read(cx)
-                    .session_on(&krill_app_core::hosts::HostId::Local, session)
-                    .is_none()
+            // 로컬·원격 모두 모르는 세션이면 접혀 있어도 해당 호스트를 즉시 한 번 읽는다.
+            let pane_host = self.layout.host(pane).clone();
+            if self
+                .sidebar
+                .read(cx)
+                .session_on(&pane_host, session)
+                .is_none()
             {
-                self.sidebar.update(cx, sidebar::Sidebar::refresh);
+                self.sidebar
+                    .update(cx, |s, cx| s.refresh_host(&pane_host, cx));
             }
             linked.map(|l| (session, l))
         });

@@ -1469,6 +1469,30 @@ impl Registry {
                         body = b;
                         break;
                     }
+                    Some((screen::kind::ATTACH, raw)) if n.features & FEAT_SCREEN != 0 => {
+                        drop(control_slot);
+                        drop(remote_fs_conn);
+                        drop(clients);
+                        let attach = Attach::decode(screen::kind::ATTACH, &raw)?;
+                        let tap = self.tap(&peer, attach.session);
+                        if tap.is_some() && role != Role::Observer {
+                            self.acknowledge_retained_handoff(attach.session);
+                        }
+                        let frame_min = if mobile {
+                            attach::MOBILE_FRAME_MIN
+                        } else {
+                            attach::FRAME_MIN
+                        };
+                        return attach::run_as(
+                            s,
+                            attach,
+                            hello.instance_id,
+                            n.features,
+                            tap,
+                            role,
+                            frame_min,
+                        );
+                    }
                     Some((roles::kind::ROLE, b)) if n.features & FEAT_ROLES != 0 => {
                         let ack = if let roles::Request::Set(next) =
                             roles::Request::decode(roles::kind::ROLE, &b)?

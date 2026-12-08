@@ -401,10 +401,30 @@ pub(crate) fn login_in(state: Option<&Path>) -> Launch {
     login
 }
 
+fn zshenv_is_current(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            return false;
+        }
+    }
+    std::fs::read(path).is_ok_and(|cur| cur == ZSH_ACCOUNT_SYNC_ENV.as_bytes())
+}
+
 fn write_zsh_sync_env(state: &Path) -> Option<PathBuf> {
     use krill_proto::os::fs::DirBuilderExt as _;
     let zdotdir = state.join("shell").join("zsh");
     let zshenv = zdotdir.join(".zshenv");
+    if zshenv_is_current(&zshenv) {
+        return Some(zdotdir);
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

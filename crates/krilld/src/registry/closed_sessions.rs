@@ -118,7 +118,9 @@ impl ClosedLedger {
                 (None, ClosedSessionRanges::default(), true)
             }
         };
-        scan_legacy_closed_markers(root, &mut ranges);
+        if on_disk.is_none() && !corrupt {
+            scan_legacy_closed_markers(root, &mut ranges);
+        }
         for &id in live_or_kept {
             ranges.remove(id);
         }
@@ -257,6 +259,12 @@ mod tests {
                 "closed session {id} lost under concurrent record_closed"
             );
         }
+        // Once closed-sessions.json exists on disk, startup skips legacy directory scans.
+        let legacy_only = dir.join("sessions/999.noindex");
+        fs::create_dir_all(&legacy_only).unwrap();
+        fs::write(legacy_only.join("closed"), b"").unwrap();
+        let reopened = ClosedLedger::open(Some(&dir), &[]);
+        assert!(!reopened.contains(SessionId(999)));
         fs::remove_dir_all(&dir).ok();
     }
 }

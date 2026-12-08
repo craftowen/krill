@@ -2951,7 +2951,7 @@ fn fresh_create_and_attach_with_launch_reuse_control_socket_without_extra_roundt
     };
     let (found, preloaded) = ensure_session_with_launch(&target, None, &login_create).unwrap();
     assert!(matches!(found, Found::Live(SessionId(77), true)));
-    assert_eq!(preloaded, Some(PreloadedLaunch(None)));
+    assert_eq!(preloaded, Some(PreloadedLaunch::new(None)));
     let linked = attach_with_launch(&target, SessionId(77), None, preloaded).unwrap();
     assert_eq!(linked.launch, None);
     drop(linked);
@@ -2968,13 +2968,113 @@ fn fresh_create_and_attach_with_launch_reuse_control_socket_without_extra_roundt
     assert!(matches!(found, Found::Live(SessionId(78), true)));
     assert_eq!(
         preloaded,
-        Some(PreloadedLaunch(Some(expected_agent.clone())))
+        Some(PreloadedLaunch::new(Some(expected_agent.clone())))
     );
     let linked = attach_with_launch(&target, SessionId(78), None, preloaded).unwrap();
     assert_eq!(linked.launch, Some(expected_agent));
     drop(linked);
     release.send(()).unwrap();
 
+    server.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fresh_create_and_attach_with_launch_share_single_connection_when_supported() {
+    use krill_proto::os::net::UnixListener;
+    use krill_proto::screen::Attached;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("mk-single-conn-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("s.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+    let (release, keep_open) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        accepted_bg.fetch_add(1, Ordering::SeqCst);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .write_all(
+                &ipc::ServerHello {
+                    proto_min: ipc::PROTO_MIN,
+                    proto_max: ipc::PROTO_MAX,
+                    features: FEAT_SCREEN | FEAT_CONTROL | FEAT_AGENTS,
+                    build: "test".into(),
+                    instance_id: 21,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        let (kind, body) = read(&mut stream).unwrap();
+        ipc::ClientHello::decode(kind, &body).unwrap();
+
+        let (kind, body) = read(&mut stream).unwrap();
+        assert!(matches!(
+            Request::decode(kind, &body).unwrap(),
+            Request::Create(Create {
+                program: Program::Login,
+                ..
+            })
+        ));
+        stream
+            .write_all(
+                &Reply::Created {
+                    session: SessionId(91),
+                    pid: 2001,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+
+        // Same stream transitions directly to ATTACH without a second accept/handshake.
+        let (kind, body) = read(&mut stream).unwrap();
+        assert_eq!(
+            Attach::decode(kind, &body).unwrap(),
+            Attach {
+                session: SessionId(91),
+                stream: Stream::Screen { known: None },
+            }
+        );
+        stream
+            .write_all(
+                &Attached {
+                    seq: Seq(0),
+                    revision: Revision(0),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        keep_open.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
+
+    let target = HostTarget::remote("single-conn-fixture", socket);
+    let login_create = Create {
+        cwd: Vec::new(),
+        cols: 80,
+        rows: 24,
+        program: Program::Login,
+        account: None,
+    };
+    let (found, preloaded) = ensure_session_with_launch(&target, None, &login_create).unwrap();
+    assert!(matches!(found, Found::Live(SessionId(91), true)));
+    let linked = attach_with_launch(&target, SessionId(91), None, preloaded).unwrap();
+    assert_eq!(linked.instance, 21);
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "Create + Attach must share 1 connection without a second handshake"
+    );
+    drop(linked);
+    release.send(()).unwrap();
     server.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
