@@ -1545,6 +1545,21 @@ impl BotsManager {
                 let prev_agent = prev_bot
                     .as_ref()
                     .map(|b| krill_proto::agent::canonical_id(&b.agent_id).to_owned());
+                let prev_workspace = prev_bot
+                    .as_ref()
+                    .and_then(|b| b.workspace.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let krill_proto::bots::FieldPatch::Set(ref raw_ws) = params.workspace {
+                    let trimmed = raw_ws.trim();
+                    if trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+                        return BotRpcResponse::Error(
+                            "linked project path must not contain control characters or exceed 4096 bytes"
+                                .to_owned(),
+                        );
+                    }
+                }
                 let effective_agent = params
                     .agent_id
                     .as_deref()
@@ -1617,10 +1632,19 @@ impl BotsManager {
                 match self.store.update_bot(*params, ts) {
                     Ok(bot) => {
                         let next_agent = krill_proto::agent::canonical_id(&bot.agent_id);
-                        if prev_agent.as_deref().is_some_and(|prev| prev != next_agent) {
-                            // Main provider changed: retire old-provider live sessions, cron
-                            // sessions, and external link session bindings via unified cleanup
-                            // (`DAEMON-11`) so the next turn launches cleanly on the new runtime.
+                        let next_workspace = bot
+                            .workspace
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let agent_switched =
+                            prev_agent.as_deref().is_some_and(|prev| prev != next_agent);
+                        let workspace_switched = prev_workspace.as_deref() != next_workspace;
+                        if agent_switched || workspace_switched {
+                            // Main provider or linked project changed: retire old live sessions,
+                            // cron sessions, and external link session bindings via unified
+                            // cleanup (`DAEMON-11`) so the next turn launches cleanly on the new
+                            // runtime / working directory.
                             if let Ok(stopped) = self.runtime.reset_chat(
                                 registry,
                                 &self.store,
@@ -9426,6 +9450,103 @@ mod tests {
             !lock(&mgr.in_flight_schedules).contains(&key),
             "in_flight_schedules guard must be released when RunScheduleNow returns an error"
         );
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn update_bot_workspace_trims_clears_and_rejects_control_chars() {
+        let suffix = std::process::id();
+        let state = std::env::temp_dir().join(format!("krill-bot-linked-proj-{suffix}"));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "LinkedProj".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected created bot");
+        };
+        assert_eq!(bot.workspace, None);
+
+        // Set workspace with surrounding spaces -> trimmed and persisted.
+        let make_update = |ws: FieldPatch<String>| {
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: None,
+                model: FieldPatch::Unchanged,
+                effort: FieldPatch::Unchanged,
+                permission_mode: None,
+                workspace: ws,
+                paused: None,
+                first_run_completed: None,
+                notifications: None,
+                schedules: None,
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            }))
+        };
+
+        let BotRpcResponse::Bot(linked) = mgr.handle_rpc(
+            &reg,
+            make_update(FieldPatch::Set("  /tmp/yuntalk  ".to_owned())),
+        ) else {
+            panic!("expected linked bot");
+        };
+        assert_eq!(linked.workspace.as_deref(), Some("/tmp/yuntalk"));
+
+        // Control characters in workspace path are rejected cleanly.
+        let bad = mgr.handle_rpc(
+            &reg,
+            make_update(FieldPatch::Set("/tmp/bad\npath".to_owned())),
+        );
+        assert!(
+            matches!(bad, BotRpcResponse::Error(_)),
+            "expected error for control char path, got {bad:?}"
+        );
+
+        // Blank string normalizes to None (unlinked).
+        let BotRpcResponse::Bot(blank) =
+            mgr.handle_rpc(&reg, make_update(FieldPatch::Set("   ".to_owned())))
+        else {
+            panic!("expected unlinked bot");
+        };
+        assert_eq!(blank.workspace, None);
+
+        // Set again then explicitly Clear.
+        let BotRpcResponse::Bot(relinked) =
+            mgr.handle_rpc(&reg, make_update(FieldPatch::Set("/tmp/krill".to_owned())))
+        else {
+            panic!("expected relinked bot");
+        };
+        assert_eq!(relinked.workspace.as_deref(), Some("/tmp/krill"));
+
+        let BotRpcResponse::Bot(cleared) = mgr.handle_rpc(&reg, make_update(FieldPatch::Clear))
+        else {
+            panic!("expected cleared bot");
+        };
+        assert_eq!(cleared.workspace, None);
 
         mgr.shutdown();
         fs::remove_dir_all(&state).ok();

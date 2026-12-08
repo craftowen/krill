@@ -2032,11 +2032,31 @@ function openCreateBotSheet(ctx, t, reload, targetHosts = [], opts = {}) {
 const { el, button } = ctx;
 let pickedHostId = targetHosts[0]?.id || null;
 const agentsFor = (hid) => (targetHosts.find((h) => h.id === hid)?.snapshot?.agents || ctx.state.snapshot?.agents || []);
+const reposFor = (hid) => (targetHosts.find((h) => h.id === hid)?.snapshot?.repositories || ctx.state.snapshot?.repositories || []).filter((r) => r && !r.removed && r.path);
 ctx.sheet(t("New Bot"), [], t("Create an autonomous bot with its own workspace and soul."), (body, sheetSignal) => {
 const hostSelect = el("select");
 hostSelect.setAttribute("aria-label", t("Desktop"));
 const agentSelect = el("select");
 agentSelect.setAttribute("aria-label", t("Agent"));
+const projectSelect = el("select");
+projectSelect.setAttribute("aria-label", t("Linked project"));
+const fillProjects = (hid) => {
+const repos = reposFor(hid);
+const prev = projectSelect.value;
+projectSelect.replaceChildren();
+const noneOpt = el("option", t("None (own folder)"));
+noneOpt.value = "";
+projectSelect.append(noneOpt);
+const seen = new Set([""]);
+for (const r of repos) {
+if (!r.path || seen.has(r.path)) continue;
+seen.add(r.path);
+const opt = el("option", r.label || r.path.split(/[\\/]/).filter(Boolean).pop() || r.path);
+opt.value = r.path;
+projectSelect.append(opt);
+}
+projectSelect.value = seen.has(prev) ? prev : "";
+};
 const fillAgents = (hid) => {
 const rawAgents = agentsFor(hid);
 const agentChoices = rawAgents.length
@@ -2058,6 +2078,7 @@ const defaultChoice = agentChoices.find((a) => a.installed !== false) || agentCh
 agentSelect.value = agentChoices.some((a) => a.id === prev) ? prev : defaultChoice.id;
 };
 fillAgents(pickedHostId);
+fillProjects(pickedHostId);
 if (targetHosts.length > 1) {
 for (const h of targetHosts) {
 const opt = el("option", h.name);
@@ -2068,6 +2089,7 @@ hostSelect.value = pickedHostId;
 hostSelect.addEventListener("change", () => {
 pickedHostId = hostSelect.value || null;
 fillAgents(pickedHostId);
+fillProjects(pickedHostId);
 });
 }
 const nameInput = el("input");
@@ -2130,6 +2152,7 @@ agent_id: agentSelect.value || "claude",
 description: descInput.value.trim(),
 ...(emojiInput.value.trim() ? { emoji: emojiInput.value.trim() } : {}),
 ...(tplSelect.value ? { template_id: tplSelect.value } : {}),
+...(projectSelect.value ? { workspace: projectSelect.value } : {}),
 });
 if (!sheetSignal?.aborted) ctx.closeSheet?.();
 ctx.toast?.(t("Bot created"));
@@ -2156,6 +2179,8 @@ el("label", t("Name"), "sheet-field-label"),
 nameInput,
 el("label", t("Agent"), "sheet-field-label"),
 agentSelect,
+el("label", t("Linked project"), "sheet-field-label"),
+projectSelect,
 el("label", t("Description"), "sheet-field-label"),
 descInput,
 el("label", t("Emoji"), "sheet-field-label"),
@@ -4720,6 +4745,79 @@ saveBtn,
 body.append(form);
 });
 }
+function linkedProjectLabel(ws, repos, t) {
+const clean = String(ws || "").trim();
+if (!clean) return t("None");
+const norm = (p) => String(p || "").trim().replace(/[\\/]+$/, "");
+const match = repos.find((r) => r?.path && norm(r.path) === norm(clean));
+if (match?.label) return match.label;
+return clean.split(/[\\/]/).filter(Boolean).pop() || clean;
+}
+function openEditProjectSheet() {
+if (!bot) return;
+const repos = (ctx.state.snapshot?.repositories || []).filter((r) => r && !r.removed && r.path);
+const curWs = String(bot.workspace || "").trim();
+const norm = (p) => String(p || "").trim().replace(/[\\/]+$/, "");
+ctx.sheet(
+t("Linked project"),
+[],
+t("Optional. Without one, the bot runs in its own folder."),
+(body, sheetSignal) => {
+const projSelect = el("select");
+projSelect.setAttribute("aria-label", t("Linked project"));
+const noneOpt = el("option", t("None (own folder)"));
+noneOpt.value = "";
+projSelect.append(noneOpt);
+const seen = new Set([""]);
+let matchedVal = "";
+for (const r of repos) {
+if (!r.path || seen.has(r.path)) continue;
+seen.add(r.path);
+const opt = el("option", r.label || r.path.split(/[\\/]/).filter(Boolean).pop() || r.path);
+opt.value = r.path;
+projSelect.append(opt);
+if (curWs && !matchedVal && norm(r.path) === norm(curWs)) matchedVal = r.path;
+}
+if (curWs && !matchedVal) {
+const curOpt = el("option", linkedProjectLabel(curWs, repos, t));
+curOpt.value = curWs;
+projSelect.append(curOpt);
+matchedVal = curWs;
+}
+projSelect.value = matchedVal;
+const save = guardedAction(
+async () => {
+const nextWs = projSelect.value || "";
+const res = await ctx.rpc({
+action: "bots.update",
+bot_id: botId,
+...(nextWs ? { workspace: nextWs } : { clear_workspace: true }),
+});
+if (res?.bot) bot = res.bot;
+if (!sheetSignal?.aborted) ctx.closeSheet?.();
+ctx.toast?.(t("Saved"));
+await refreshHost(ctx, null).catch(() => {});
+await load(true);
+},
+() => [saveBtn],
+() => !ready(),
+);
+const saveBtn = button(t("Save"), save, "primary");
+saveBtn.disabled = !ready();
+const form = el("form", undefined, "bot-item-form");
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+ctx.act(save);
+});
+form.append(
+el("label", t("Linked project"), "sheet-field-label"),
+projSelect,
+saveBtn,
+);
+body.append(form);
+},
+);
+}
 function openBotSwitcherSheet() {
 const now = Date.now();
 const botsList = sortBotsForDisplay(
@@ -5398,6 +5496,18 @@ const agentBtn = button(t("Agent"), openEditAgentSheet, "secondary small");
 agentBtn.disabled = !ready();
 agentRow.append(agentMain, agentBtn);
 cfgGroup.append(agentRow);
+// Linked Project
+const projRow = el("div", undefined, "bots-row");
+const projMain = el("div", undefined, "bots-row-main");
+const activeRepos = (ctx.state.snapshot?.repositories || []).filter((r) => r && !r.removed && r.path);
+projMain.append(
+el("strong", t("Linked project")),
+el("small", linkedProjectLabel(bot.workspace, activeRepos, t), "muted"),
+);
+const projBtn = button(t("Project"), openEditProjectSheet, "secondary small");
+projBtn.disabled = !ready();
+projRow.append(projMain, projBtn);
+cfgGroup.append(projRow);
 cfgSec.append(cfgGroup);
 nodes.push(cfgSec);
 }

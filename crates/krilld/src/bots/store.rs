@@ -692,7 +692,14 @@ impl BotStore {
         if let Some(perm) = params.permission_mode {
             bot.permission_mode = perm;
         }
-        params.workspace.apply(&mut bot.workspace);
+        match params.workspace {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Clear => bot.workspace = None,
+            FieldPatch::Set(raw) => {
+                let trimmed = raw.trim();
+                bot.workspace = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+        }
         if let Some(paused) = params.paused {
             bot.paused = paused;
         }

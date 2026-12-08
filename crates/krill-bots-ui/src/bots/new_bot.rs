@@ -11,6 +11,7 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
 #[cfg(test)]
@@ -85,6 +86,8 @@ pub fn unique_name(base: &str, taken: &[String]) -> String {
 pub struct NewBot {
     focus: FocusHandle,
     setup: BotAgentSetup,
+    projects_by_host: std::collections::HashMap<HostId, Vec<super::ProjectChoice>>,
+    selected_workspaces: std::collections::HashMap<HostId, String>,
     taken_names: Vec<String>,
     pub picture: PictureState,
     pub(super) name: Entity<InputState>,
@@ -282,6 +285,8 @@ impl NewBot {
         let mut me = Self {
             focus: cx.focus_handle(),
             setup,
+            projects_by_host: std::collections::HashMap::new(),
+            selected_workspaces: std::collections::HashMap::new(),
             taken_names,
             picture,
             name,
@@ -384,6 +389,131 @@ impl NewBot {
     pub fn set_purpose(&mut self, purpose: String, window: &mut Window, cx: &mut Context<Self>) {
         self.purpose
             .update(cx, |s, cx| s.set_value(purpose, window, cx));
+    }
+
+    pub fn set_projects_by_host(
+        &mut self,
+        projects: std::collections::HashMap<HostId, Vec<super::ProjectChoice>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_by_host = projects;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_selected_workspace_for_test(
+        &mut self,
+        workspace: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match workspace {
+            Some(ws) => {
+                self.selected_workspaces
+                    .insert(self.setup.host_id.clone(), ws);
+            }
+            None => {
+                self.selected_workspaces.remove(&self.setup.host_id);
+            }
+        }
+        cx.notify();
+    }
+
+    fn selected_workspace(&self) -> Option<String> {
+        self.selected_workspaces
+            .get(&self.setup.host_id)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn render_project_picker(&self, p: &ui::Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let host_id = self.setup.host_id.clone();
+        let projects = self
+            .projects_by_host
+            .get(&host_id)
+            .map_or(&[][..], Vec::as_slice);
+        let current_ws = self.selected_workspace();
+        if projects.is_empty() && current_ws.is_none() {
+            return None;
+        }
+        let (current_idx, choices) = super::settings_root::linked_project_choices(
+            projects,
+            current_ws.as_deref(),
+            text::NB_PROJECT_NONE.get(),
+        );
+        let shown = choices.get(current_idx).map_or_else(
+            || text::NB_PROJECT_NONE.get().into(),
+            |(_, label)| label.clone(),
+        );
+        let this = cx.weak_entity();
+        let picker = Button::new("new-bot-project")
+            .debug_selector(|| "new-bot-project".into())
+            .outline()
+            .small()
+            .w_full()
+            .dropdown_caret(true)
+            .accessibility_label(text::NB_PROJECT.get())
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(ui::icons::svg_icon(
+                        ui::icons::FOLDER_GIT_2_SVG,
+                        ui::ICON_SM,
+                        p.muted_foreground,
+                    ))
+                    .child(div().truncate().child(shown)),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for (idx, (path, label)) in choices.iter().enumerate() {
+                    let this = this.clone();
+                    let host_id = host_id.clone();
+                    let path = path.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(idx == current_idx)
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |me, cx| {
+                                    match &path {
+                                        Some(ws) => {
+                                            me.selected_workspaces
+                                                .insert(host_id.clone(), ws.clone());
+                                        }
+                                        None => {
+                                            me.selected_workspaces.remove(&host_id);
+                                        }
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                menu
+            });
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(ui::TEXT_XS)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .child(text::NB_PROJECT.get()),
+                )
+                .child(picker)
+                .child(
+                    div()
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.muted_foreground)
+                        .child(text::NB_PROJECT_HELP.get()),
+                ),
+        )
     }
 
     #[cfg(test)]
@@ -661,7 +791,7 @@ impl NewBot {
                 model: self.setup.model.clone(),
                 effort: self.setup.effort.clone(),
                 permission_mode: self.setup.permission_mode,
-                workspace: None,
+                workspace: self.selected_workspace(),
                 template_id: template.map(|t| t.id.to_owned()),
                 initial_soul,
             },
@@ -1565,6 +1695,7 @@ impl Render for NewBot {
                     .child(identity_box),
             )
             .child(runs_on)
+            .children(self.render_project_picker(p, cx))
             .when_some(self.template, |d, tpl| {
                 d.children(self.render_takes_over(p))
                     .child(self.render_template_parts(tpl, p, cx))

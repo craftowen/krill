@@ -5793,3 +5793,110 @@ fn reload_and_tab_switch_preserve_unsaved_bot_settings_and_ime_preedit(
         );
     });
 }
+
+#[test]
+fn linked_project_choices_disambiguates_duplicates_and_preserves_custom_workspace() {
+    let projects = vec![
+        super::ProjectChoice {
+            path: "/work/a/app".into(),
+            name: "app".into(),
+        },
+        super::ProjectChoice {
+            path: "/work/b/app".into(),
+            name: "app".into(),
+        },
+        super::ProjectChoice {
+            path: "/work/yuntalk".into(),
+            name: "yuntalk".into(),
+        },
+    ];
+
+    let (idx_none, choices_none) =
+        super::settings_root::linked_project_choices(&projects, None, "None");
+    assert_eq!(idx_none, 0);
+    assert_eq!(choices_none.len(), 4);
+    assert_eq!(choices_none[0], (None, "None".into()));
+    assert_eq!(
+        choices_none[1],
+        (Some("/work/a/app".into()), "app (a)".into())
+    );
+    assert_eq!(
+        choices_none[2],
+        (Some("/work/b/app".into()), "app (b)".into())
+    );
+    assert_eq!(
+        choices_none[3],
+        (Some("/work/yuntalk".into()), "yuntalk".into())
+    );
+
+    let (idx_match, _) =
+        super::settings_root::linked_project_choices(&projects, Some("/work/yuntalk"), "None");
+    assert_eq!(idx_match, 3);
+
+    let (idx_custom, choices_custom) =
+        super::settings_root::linked_project_choices(&projects, Some("/custom/repo"), "None");
+    assert_eq!(idx_custom, 4);
+    assert_eq!(
+        choices_custom[4],
+        (Some("/custom/repo".into()), "repo".into())
+    );
+}
+
+#[gpui::test]
+fn new_bot_submits_linked_project_scoped_to_host(cx: &mut TestAppContext) {
+    use super::new_bot::{HostChoice, NewBot};
+    use crate::hosts::HostId;
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let rpc = make_mock_rpc(state.clone());
+    let host = HostId::Remote("iroh:studio".into());
+    let mut projects_by_host = std::collections::HashMap::new();
+    projects_by_host.insert(
+        host.clone(),
+        vec![super::ProjectChoice {
+            path: "/Users/me/yuntalk".into(),
+            name: "yuntalk".into(),
+        }],
+    );
+
+    let (dialog, vcx) = cx.add_window_view(|window, cx| {
+        let mut d = NewBot::new(
+            vec![HostChoice {
+                id: host.clone(),
+                label: "Studio".into(),
+                rpc,
+            }],
+            Vec::new(),
+            None,
+            window,
+            cx,
+        );
+        d.set_projects_by_host(projects_by_host, cx);
+        d
+    });
+
+    vcx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.name
+                .update(cx, |s, cx| s.set_value("YuntalkBot", window, cx));
+            d.set_selected_workspace_for_test(Some("/Users/me/yuntalk".into()), cx);
+            d.submit(cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let created = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .find_map(|r| match r {
+            BotRpcRequest::CreateBotV2(p) => Some(p.base.workspace.clone()),
+            _ => None,
+        })
+        .expect("CreateBotV2 request sent");
+    assert_eq!(created.as_deref(), Some("/Users/me/yuntalk"));
+}

@@ -322,15 +322,22 @@ impl Shell {
             }
             target
         };
+        let projects = self.project_choices_on(host, cx);
         if let Some(view) = &self.bot_ui.panel.view
             && view.read(cx).host() == host
         {
             #[cfg(not(test))]
             if view.read(cx).target() == target.as_ref() {
-                return Some(view.clone());
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_available_projects(projects, cx));
+                return Some(view);
             }
             #[cfg(test)]
-            return Some(view.clone());
+            {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_available_projects(projects, cx));
+                return Some(view);
+            }
         }
         if let Some(prev) = &self.bot_ui.panel.view {
             // Flush unsaved SOUL edits before swapping panel views across hosts (`BOT-41`).
@@ -347,6 +354,7 @@ impl Shell {
                     krill_bots_ui::bots::View::with_rpc_on_host(host_owned.clone(), rpc, None, cx)
                         .into_panel();
                 v.set_host_target(host_owned, None, host_choices, cx);
+                v.set_available_projects(projects, cx);
                 v
             })
         };
@@ -363,6 +371,7 @@ impl Shell {
                 )
                 .into_panel();
                 v.set_host_target(host_owned, target, host_choices, cx);
+                v.set_available_projects(projects, cx);
                 v
             })
         };

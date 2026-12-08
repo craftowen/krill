@@ -292,6 +292,23 @@ impl Shell {
         Self::bot_folder_on(&bot.host, bot)
     }
 
+    /// Active projects registered on `host`, ready for bot linked-project pickers.
+    pub(super) fn project_choices_on(
+        &self,
+        host: &HostId,
+        cx: &App,
+    ) -> Vec<krill_bots_ui::bots::ProjectChoice> {
+        self.sidebar
+            .read(cx)
+            .projects_on(host)
+            .into_iter()
+            .map(|(path, name)| krill_bots_ui::bots::ProjectChoice {
+                path: path.to_string_lossy().into_owned(),
+                name,
+            })
+            .collect()
+    }
+
     /// Computers New bot offers: this one and every connected remote host, launch host first.
     fn new_bot_hosts(&self, cx: &App) -> Vec<new_bot::HostChoice> {
         let mut hosts: Vec<new_bot::HostChoice> = self
@@ -356,8 +373,16 @@ impl Shell {
                 // Dialogs open over the workspace like Orca's; the Bots modal makes room.
                 self.close_settings(Some(window), cx);
                 let taken: Vec<String> = self.sidebar_bots.iter().map(|b| b.name.clone()).collect();
+                let projects_by_host: std::collections::HashMap<
+                    HostId,
+                    Vec<krill_bots_ui::bots::ProjectChoice>,
+                > = hosts
+                    .iter()
+                    .map(|h| (h.id.clone(), self.project_choices_on(&h.id, cx)))
+                    .collect();
                 let dialog = cx.new(|cx| {
                     let mut d = new_bot::NewBot::new(hosts, taken, template, window, cx);
+                    d.set_projects_by_host(projects_by_host, cx);
                     if let Some(purpose) = purpose {
                         d.set_purpose(purpose, window, cx);
                     }

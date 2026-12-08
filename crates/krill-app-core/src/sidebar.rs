@@ -1813,6 +1813,27 @@ impl Sidebar {
         !self.snapshot_for(host).trees.is_empty()
     }
 
+    /// Active (non-removed, non-bot-home) projects registered on `host`, sorted by display name.
+    #[must_use]
+    pub fn projects_on(&self, host: &HostId) -> Vec<(PathBuf, String)> {
+        let mut out: Vec<(PathBuf, String)> = self
+            .snapshot_for(host)
+            .trees
+            .keys()
+            .filter(|path| {
+                (!host.is_local() || !self.removed_projects.contains(*path))
+                    && !options::is_bot_home(path)
+            })
+            .map(|path| (path.clone(), self.project_header_name_on(host, path)))
+            .collect();
+        out.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out
+    }
+
     #[must_use]
     pub fn is_session_closed_on(&self, host: &HostId, id: SessionId) -> bool {
         if !self.host_connected(host) {

@@ -3212,3 +3212,29 @@ fn bot_items_update_surfaces_ask_advice_in_text_and_json() {
     let clean_val: serde_json::Value = serde_json::from_str(&clean_out).unwrap();
     assert!(clean_val.get("advice").is_none());
 }
+
+#[test]
+fn parse_bot_new_and_update_accept_project_flag_aliases() {
+    let created = parse_command(
+        &s(&["new", "YuntalkDev", "--project", "/work/yuntalk"]),
+        None,
+    )
+    .unwrap();
+    let BotCommand::New(args) = created else {
+        panic!("expected BotCommand::New");
+    };
+    assert_eq!(args.folder.as_deref(), Some("/work/yuntalk"));
+
+    let updated =
+        parse_command(&s(&["update", "bot-1", "--project", "/work/krill"]), None).unwrap();
+    let BotCommand::Update(up) = updated else {
+        panic!("expected BotCommand::Update");
+    };
+    assert_eq!(up.workspace, FieldPatch::Set("/work/krill".to_owned()));
+
+    let cleared = parse_command(&s(&["update", "bot-1", "--clear-project"]), None).unwrap();
+    let BotCommand::Update(clr) = cleared else {
+        panic!("expected BotCommand::Update");
+    };
+    assert_eq!(clr.workspace, FieldPatch::Clear);
+}

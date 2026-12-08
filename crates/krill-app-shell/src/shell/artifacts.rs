@@ -187,14 +187,17 @@ impl Shell {
         });
         let target = self.target_for_host(&host);
         let host_choices = self.bots_modal_host_choices(Some(&host), cx);
+        let projects = self.project_choices_on(&host, cx);
         if let Some(Modal::Bots(view)) = &self.modal {
             view.update(cx, |v, cx| {
                 v.set_host_target(host.clone(), target.clone(), host_choices, cx);
+                v.set_available_projects(projects, cx);
             });
         } else {
             let view = if let Some(cached) = self.bots_cache.clone() {
                 cached.update(cx, |v, cx| {
                     v.set_host_target(host.clone(), target.clone(), host_choices, cx);
+                    v.set_available_projects(projects, cx);
                     v.reopen(cx);
                 });
                 cached
@@ -218,6 +221,7 @@ impl Shell {
                         cx,
                     );
                     v.set_host_target(host.clone(), target.clone(), host_choices, cx);
+                    v.set_available_projects(projects, cx);
                     v
                 });
                 #[cfg(test)]
@@ -256,6 +260,7 @@ impl Shell {
                             cx,
                         );
                     v.set_host_target(host.clone(), target.clone(), host_choices, cx);
+                    v.set_available_projects(projects, cx);
                     v
                 });
                 Self::subscribe_bots_view(&created, true, cx);

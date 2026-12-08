@@ -255,6 +255,70 @@ pub(super) fn patch(bot: &BotConfig) -> UpdateBotParams {
     }
 }
 
+pub(super) fn linked_project_choices(
+    projects: &[super::ProjectChoice],
+    current_workspace: Option<&str>,
+    none_label: &str,
+) -> (usize, Vec<(Option<String>, SharedString)>) {
+    let mut name_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for proj in projects {
+        *name_counts.entry(proj.name.to_lowercase()).or_insert(0) += 1;
+    }
+
+    let mut choices: Vec<(Option<String>, SharedString)> =
+        Vec::with_capacity(projects.len().saturating_add(2));
+    choices.push((None, SharedString::from(none_label.to_owned())));
+
+    let current_trimmed = current_workspace.map(str::trim).filter(|s| !s.is_empty());
+    let mut selected_idx = 0usize;
+
+    for proj in projects {
+        let label = if name_counts
+            .get(&proj.name.to_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            let parent = std::path::Path::new(&proj.path)
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty());
+            match parent {
+                Some(dir) => format!("{} ({dir})", proj.name),
+                None => proj.name.clone(),
+            }
+        } else {
+            proj.name.clone()
+        };
+        if let Some(cur) = current_trimmed
+            && selected_idx == 0
+            && krill_proto::path::equivalent(
+                std::path::Path::new(&proj.path),
+                std::path::Path::new(cur),
+            )
+        {
+            selected_idx = choices.len();
+        }
+        choices.push((Some(proj.path.clone()), SharedString::from(label)));
+    }
+
+    if let Some(cur) = current_trimmed
+        && selected_idx == 0
+    {
+        let fallback_label = std::path::Path::new(cur)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cur.to_owned());
+        selected_idx = choices.len();
+        choices.push((Some(cur.to_owned()), SharedString::from(fallback_label)));
+    }
+
+    (selected_idx, choices)
+}
+
 /// A count, or "None" (Orca's `countValue`).
 pub(super) fn count(n: usize) -> String {
     if n == 0 {
@@ -450,6 +514,12 @@ impl View {
         let prev_agent = prev_bot
             .as_ref()
             .map(|b| krill_proto::agent::canonical_id(&b.agent_id).to_owned());
+        let prev_workspace = prev_bot
+            .as_ref()
+            .and_then(|b| b.workspace.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         self.patch_task = Some(cx.spawn(async move |this, cx| {
             let up_bot = req_bot.clone();
             let (res, upcoming) = cx
@@ -485,6 +555,12 @@ impl View {
                             let provider_changed = prev_agent
                                 .as_deref()
                                 .is_some_and(|prev| prev != next_agent.as_str());
+                            let next_workspace = confirmed
+                                .workspace
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let workspace_changed = prev_workspace.as_deref() != next_workspace;
                             if let Some(next_for_bot) =
                                 this.settings.patch_queue.iter_mut().find(|p| {
                                     p.req_host() == &req_host && p.bot_id() == &confirmed.id
@@ -502,8 +578,8 @@ impl View {
                                 this.settings.sync_from_bot(&merged);
                                 this.soul_memory.sync_config_from_bot(&merged);
                             }
-                            if provider_changed {
-                                if same_bot {
+                            if provider_changed || workspace_changed {
+                                if provider_changed && same_bot {
                                     this.settings.agent_models = None;
                                     this.settings.models_loading_for = None;
                                     this.settings.models_task = None;
@@ -519,8 +595,8 @@ impl View {
                                         this.items.upcoming = Some(up);
                                     }
                                 }
-                                if provider_changed {
-                                    if same_bot {
+                                if provider_changed || workspace_changed {
+                                    if provider_changed && same_bot {
                                         this.ensure_agent_models(&next_agent, cx);
                                     }
                                     this.emit_sessions_changed(cx);
@@ -1471,6 +1547,78 @@ impl View {
             )),
         ];
 
+        let project = {
+            let (current_idx, choices) = linked_project_choices(
+                &self.available_projects,
+                bot.workspace.as_deref(),
+                text::SV_NONE.get(),
+            );
+            let menu_choices: Vec<(usize, SharedString)> = choices
+                .iter()
+                .enumerate()
+                .map(|(i, (_, label))| (i, label.clone()))
+                .collect();
+            let paths: Vec<Option<String>> = choices.into_iter().map(|(p, _)| p).collect();
+            let project_bot = bot.clone();
+            let ent = cx.entity();
+            vec![
+                Row::new(
+                    "bot-settings-linked-project",
+                    Some(ui::icons::FOLDER_GIT_2_SVG),
+                    text::SV_LINKED_PROJECT.get(),
+                )
+                .detail(text::SV_LINKED_PROJECT_DESC.get())
+                .wrap_detail()
+                .end(row_select(
+                    "bot-settings-linked-project-select",
+                    text::SV_LINKED_PROJECT.get(),
+                    current_idx,
+                    menu_choices,
+                    |b| b.debug_selector(|| "bot-settings-linked-project-select".into()),
+                    move |idx, _, cx| {
+                        let Some(next_path) = paths.get(idx).cloned() else {
+                            return;
+                        };
+                        let cur = project_bot
+                            .workspace
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let unchanged = match (cur, next_path.as_deref()) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => krill_proto::path::equivalent(
+                                std::path::Path::new(a),
+                                std::path::Path::new(b),
+                            ),
+                            _ => false,
+                        };
+                        if unchanged {
+                            return;
+                        }
+                        let workspace = match next_path {
+                            Some(path) => FieldPatch::Set(path),
+                            None => FieldPatch::Clear,
+                        };
+                        let bot_for_patch = project_bot.clone();
+                        ent.update(cx, |this, cx| {
+                            let target = this
+                                .bots
+                                .iter()
+                                .find(|b| b.id == bot_for_patch.id)
+                                .unwrap_or(&bot_for_patch);
+                            this.patch_bot(
+                                UpdateBotParams {
+                                    workspace,
+                                    ..patch(target)
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                )),
+            ]
+        };
+
         let look = &bot.look_around;
         let tidy = bot.memory_tidy;
         let extras = self.settings_extras(&bot.id);
@@ -1696,6 +1844,12 @@ impl View {
             .child(Self::root_group(
                 Some(text::SV_AGENT_GROUP.get()),
                 agent,
+                p,
+                cx,
+            ))
+            .child(Self::root_group(
+                Some(text::SV_PROJECT_GROUP.get()),
+                project,
                 p,
                 cx,
             ))
