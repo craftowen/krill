@@ -2732,9 +2732,13 @@ fn import_dialog_supports_picture_picker_runs_on_copy_update_and_filter_threshol
 fn new_bot_import_nudge_opens_import_and_dismisses_cleanly(cx: &mut TestAppContext) {
     use super::new_bot::{Event, HostChoice, NewBot};
     use crate::hosts::HostId;
+    let temp_state =
+        std::env::temp_dir().join(format!("krill-bots-nudge-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_state);
+    std::fs::create_dir_all(&temp_state).unwrap();
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::settings::init_at(None, cx);
+        crate::settings::init_at(Some(temp_state.clone()), cx);
         crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
         crate::settings::edit(cx, |s| s.bot_import_nudge_dismissed = false);
     });
@@ -2793,6 +2797,7 @@ fn new_bot_import_nudge_opens_import_and_dismisses_cleanly(cx: &mut TestAppConte
         assert!(crate::settings::current(cx).bot_import_nudge_dismissed);
         crate::settings::edit(cx, |s| s.bot_import_nudge_dismissed = false);
     });
+    let _ = std::fs::remove_dir_all(&temp_state);
 }
 
 #[gpui::test]
