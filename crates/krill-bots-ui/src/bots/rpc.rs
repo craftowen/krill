@@ -178,8 +178,18 @@ const BOT_RPC_FAST_READ_TIMEOUT: Duration = Duration::from_secs(8);
 const BOT_RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum idle persistent control connections kept per host target.
 const MAX_IDLE_CONNS_PER_HOST: usize = 2;
+const REMOTE_MAX_IDLE_CONNS_PER_HOST: usize = 1;
 /// Drop pooled idle bot connections after this duration so stale remote streams don't linger.
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+const REMOTE_POOL_IDLE_TTL: Duration = Duration::from_secs(10);
+
+fn pool_limits(allow_local_launch: bool) -> (usize, Duration) {
+    if allow_local_launch {
+        (MAX_IDLE_CONNS_PER_HOST, POOL_IDLE_TTL)
+    } else {
+        (REMOTE_MAX_IDLE_CONNS_PER_HOST, REMOTE_POOL_IDLE_TTL)
+    }
+}
 /// Pipeline read-only frames in one `write_all` only when total encoded payload stays small,
 /// preventing socket send-buffer deadlocks on large bodies.
 const MAX_PIPELINE_WRITE_BYTES: usize = 16 * 1024;
@@ -226,12 +236,18 @@ pub fn invalidate_host_connections(host: &HostId) {
 
 fn checkout_pooled_conn(target: &HostTarget) -> Option<PooledConn> {
     let key = PoolKey::of(target);
+    let (_, ttl) = pool_limits(key.allow_local_launch);
     let epoch = target.transport_epoch();
     let now = Instant::now();
     let mut pool = connection_pool().lock().ok()?;
+    pool.retain(|k, q| {
+        let (_, k_ttl) = pool_limits(k.allow_local_launch);
+        q.retain(|c| now.saturating_duration_since(c.idle_since) < k_ttl);
+        !q.is_empty()
+    });
     let queue = pool.get_mut(&key)?;
     while let Some(conn) = queue.pop_front() {
-        if conn.epoch == epoch && now.saturating_duration_since(conn.idle_since) < POOL_IDLE_TTL {
+        if conn.epoch == epoch && now.saturating_duration_since(conn.idle_since) < ttl {
             if queue.is_empty() {
                 pool.remove(&key);
             }
@@ -247,15 +263,14 @@ fn return_pooled_conn(target: &HostTarget, stream: UnixStream, epoch: u64) {
         return;
     }
     let key = PoolKey::of(target);
+    let (max_idle, ttl) = pool_limits(key.allow_local_launch);
     let Ok(mut pool) = connection_pool().lock() else {
         return;
     };
     let now = Instant::now();
     let queue = pool.entry(key).or_default();
-    queue.retain(|c| {
-        c.epoch == epoch && now.saturating_duration_since(c.idle_since) < POOL_IDLE_TTL
-    });
-    while queue.len() >= MAX_IDLE_CONNS_PER_HOST {
+    queue.retain(|c| c.epoch == epoch && now.saturating_duration_since(c.idle_since) < ttl);
+    while queue.len() >= max_idle {
         queue.pop_back();
     }
     queue.push_front(PooledConn {

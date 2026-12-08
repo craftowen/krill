@@ -11785,6 +11785,89 @@ fn settled_fresh_local_session_immediately_refreshes_and_focuses_sidebar(cx: &mu
 }
 
 #[gpui::test]
+fn settled_fresh_remote_session_immediately_refreshes_remote_host_sidebar(cx: &mut TestAppContext) {
+    struct DynamicRemoteSource(std::sync::Mutex<sidebar::Snapshot>);
+    impl sidebar::Source for DynamicRemoteSource {
+        fn fetch(&self) -> std::io::Result<sidebar::Snapshot> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    let remote_host = krill_app_core::hosts::HostId::Remote("macmini".into());
+    let initial = sidebar::Snapshot {
+        sessions: vec![sidebar::Session {
+            id: SessionId(10),
+            status: krill_proto::control::AgentStatus::UNKNOWN,
+            worktree: Some("/remote/wt".into()),
+            cwd: Some("/remote/wt".into()),
+            account: None,
+        }],
+        trees: [(PathBuf::from("/remote"), vec![PathBuf::from("/remote/wt")])].into(),
+    };
+    let source = std::sync::Arc::new(DynamicRemoteSource(std::sync::Mutex::new(initial)));
+    let (view, cx) = open(cx, state_path("settled-remote-refreshes-sidebar"));
+    let src_for_sidebar: std::sync::Arc<dyn sidebar::Source> = source.clone();
+    view.update(cx, |s, cx| {
+        s.sidebar.update(cx, |sb, cx| {
+            sb.set_remote_host_source(
+                "macmini",
+                "Mac mini",
+                krill_app_core::hosts::HostStatus::Connected,
+                src_for_sidebar,
+                cx,
+            );
+            sb.set_visible(false, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    source.0.lock().unwrap().sessions.push(sidebar::Session {
+        id: SessionId(11),
+        status: krill_proto::control::AgentStatus::UNKNOWN,
+        worktree: Some("/remote/wt".into()),
+        cwd: Some("/remote/wt".into()),
+        account: None,
+    });
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let reader = ours.try_clone().unwrap();
+    let writer = pane::Writer::spawn(ours).unwrap();
+    view.update(cx, |s, cx| {
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_host(pane, remote_host.clone());
+        s.live
+            .entry(pane)
+            .or_insert_with(|| Live::new(Task::ready(())));
+        let next = s.settled(
+            pane,
+            Ok(Got::Live {
+                session: SessionId(11),
+                linked: Ok(pane::Linked {
+                    reader,
+                    writer,
+                    instance: 1,
+                    launch: None,
+                    features: krill_proto::input::FEAT_INPUT,
+                    search: false,
+                }),
+                prior_cold: None,
+            }),
+            cx,
+        );
+        assert!(matches!(next, Next::Read(_)));
+    });
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |s, cx| {
+            s.sidebar
+                .read(cx)
+                .session_on(&remote_host, SessionId(11))
+                .is_some()
+        }),
+        "fresh remote session settling on a pane must immediately refresh remote sidebar metadata"
+    );
+}
+
+#[gpui::test]
 fn alt_drag_block_selection_and_copy_clean_strip_tui_decorations(cx: &mut TestAppContext) {
     use krill_proto::screen::{Cell, Op, Revision, Seq, encode_update};
     let (view, cx) = open(cx, state_path("block-and-clean-copy"));

@@ -8126,6 +8126,94 @@ fn remote_poll_pacing_backs_off_failures_and_sluggish_polls_and_reconnect_resets
 }
 
 #[gpui::test]
+fn refresh_host_bypasses_remote_slow_cooldown_and_forgets_cached_snapshot(cx: &mut TestAppContext) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CachedRemoteSource {
+        polls: AtomicUsize,
+        forgets: AtomicUsize,
+        snapshot: Mutex<Snapshot>,
+    }
+    impl Source for CachedRemoteSource {
+        fn fetch(&self) -> io::Result<Snapshot> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.snapshot.lock().unwrap().clone())
+        }
+        fn forget_snapshot(&self) {
+            self.forgets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let remote = Arc::new(CachedRemoteSource {
+        polls: AtomicUsize::new(0),
+        forgets: AtomicUsize::new(0),
+        snapshot: Mutex::new(Snapshot {
+            sessions: vec![session(10, AgentState::Done, Some("/remote/wt"))],
+            trees: BTreeMap::from([(PathBuf::from("/remote"), vec![PathBuf::from("/remote/wt")])]),
+        }),
+    });
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    view.update(vcx, |s, cx| {
+        s.set_remote_host_source(
+            "macmini",
+            "Mac mini",
+            HostStatus::Connected,
+            Arc::clone(&remote) as Arc<dyn Source>,
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    assert_eq!(remote.polls.load(Ordering::SeqCst), 1);
+
+    // Simulate a sluggish 3s remote poll that imposes a 6s RemotePollPacing cooldown.
+    let now = vcx.executor().now();
+    view.update(vcx, |s, _| {
+        s.remote_poll_pacing
+            .entry("macmini".into())
+            .or_default()
+            .record(true, Duration::from_secs(3), now);
+        assert_eq!(
+            s.remote_poll_pacing["macmini"].remaining(now),
+            Some(Duration::from_secs(6))
+        );
+    });
+
+    // Add a new session on the remote host and call refresh_host (even while sidebar is hidden).
+    *remote.snapshot.lock().unwrap() = Snapshot {
+        sessions: vec![
+            session(10, AgentState::Done, Some("/remote/wt")),
+            session(11, AgentState::Working, Some("/remote/wt")),
+        ],
+        trees: BTreeMap::from([(PathBuf::from("/remote"), vec![PathBuf::from("/remote/wt")])]),
+    };
+    view.update(vcx, |s, cx| {
+        s.set_visible(false, cx);
+        s.refresh_host(&HostId::Remote("macmini".into()), cx);
+    });
+    vcx.run_until_parked();
+
+    assert_eq!(
+        remote.forgets.load(Ordering::SeqCst),
+        1,
+        "refresh_host must invalidate CachedSnapshot TTL"
+    );
+    assert_eq!(
+        remote.polls.load(Ordering::SeqCst),
+        2,
+        "refresh_host must bypass sluggish RemotePollPacing cooldown even when sidebar is hidden"
+    );
+    view.read_with(vcx, |s, _| {
+        assert!(
+            s.session_on(&HostId::Remote("macmini".into()), SessionId(11))
+                .is_some(),
+            "new remote session metadata must be visible immediately after refresh_host"
+        );
+    });
+}
+
+#[gpui::test]
 fn worktree_rename_ignores_enter_and_escape_during_ime_composition(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let wt = PathBuf::from("/repo/wt-ime");

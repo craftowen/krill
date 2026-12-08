@@ -5839,3 +5839,92 @@ fn idle_control_keepalive_releases_admission_permit_between_requests() {
     thread_b.join().unwrap();
     drop(held);
 }
+
+#[test]
+fn control_connection_transitions_directly_to_screen_attach_stream() {
+    use krill_proto::holder::VERSION;
+    use krill_proto::screen::{Attached, Stream};
+
+    let (a, b) = UnixStream::pair().unwrap();
+    let peer = Link::new(OwnedFd::from(b));
+    for message in [
+        FromHolder::Hello {
+            version: VERSION,
+            holder_pid: 1,
+            inbox: false,
+        },
+        FromHolder::Ready,
+    ] {
+        peer.send(&message.encode().unwrap(), &[]).unwrap();
+    }
+    let (holder, _link, _, _) = Holder::connect(OwnedFd::from(a)).unwrap();
+    let pty = rustix_openpty::openpty(None, None).unwrap();
+    let _user = pty.user;
+    let reg = Arc::new(Registry::new(
+        Some((
+            holder,
+            vec![Kept {
+                id: SessionId(7),
+                pid: std::process::id(),
+                status: None,
+                size: None,
+                master: pty.controller,
+            }],
+        )),
+        None,
+    ));
+
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let reg_bg = Arc::clone(&reg);
+    let thread = std::thread::spawn(move || {
+        let hello = ServerHello {
+            proto_min: ipc::PROTO_MIN,
+            proto_max: ipc::PROTO_MAX,
+            features: ipc::FEATURES,
+            build: "test".into(),
+            instance_id: 42,
+        };
+        reg_bg.serve(server, &hello).ok();
+    });
+
+    let (kind, body) = ipc::read_frame(&mut client).unwrap().unwrap();
+    ServerHello::decode(kind, &body).unwrap();
+    let ch = krill_proto::daemon::client_hello(ipc::ClientRole::App, "single-stream-test");
+    client.write_all(&ch.encode().unwrap()).unwrap();
+
+    // First run a control request, then upgrade the exact same stream into screen::Attach.
+    client.write_all(&Request::List.encode().unwrap()).unwrap();
+    let (rk, rb) = ipc::read_frame(&mut client).unwrap().unwrap();
+    assert!(matches!(
+        Reply::decode(rk, &rb).unwrap(),
+        Reply::Sessions(list) if list.len() == 1 && list[0].session == SessionId(7)
+    ));
+
+    client
+        .write_all(
+            &Attach {
+                session: SessionId(7),
+                stream: Stream::Screen { known: None },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let (ak, ab) = ipc::read_frame(&mut client).unwrap().unwrap();
+    Attached::decode(ak, &ab).expect("control stream must transition cleanly to Attached");
+    let mut saw_update = false;
+    for _ in 0..8 {
+        let (uk, _ub) = ipc::read_frame(&mut client).unwrap().unwrap();
+        if uk == screen::kind::UPDATE {
+            saw_update = true;
+            break;
+        }
+    }
+    assert!(saw_update, "attached stream must deliver screen UPDATE");
+
+    drop(client);
+    thread.join().unwrap();
+}

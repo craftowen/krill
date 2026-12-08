@@ -248,11 +248,11 @@ impl Shell {
                 .await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.workspace_closing.remove(&(host, session));
+                    this.workspace_closing.remove(&(host.clone(), session));
                     this.notice = Some(error.to_string());
                 }
                 this.refresh_detached(cx);
-                this.sidebar.update(cx, sidebar::Sidebar::refresh);
+                this.sidebar.update(cx, |s, cx| s.refresh_host(&host, cx));
                 cx.notify();
             })
             .ok();

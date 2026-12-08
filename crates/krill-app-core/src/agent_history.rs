@@ -42,7 +42,17 @@ fn should_reconnect_ipc(err: &io::Error) -> bool {
 }
 
 const MAX_IDLE_CONNS_PER_KEY: usize = 4;
+const REMOTE_MAX_IDLE_CONNS: usize = 1;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+const REMOTE_POOL_IDLE_TTL: Duration = Duration::from_secs(10);
+
+fn pool_idle_ttl(allow_local_launch: bool) -> Duration {
+    if allow_local_launch {
+        POOL_IDLE_TTL
+    } else {
+        REMOTE_POOL_IDLE_TTL
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PoolChannel {
@@ -92,12 +102,18 @@ pub fn invalidate_host_connections(host: &HostId) {
 
 fn checkout_pooled_conn(target: &HostTarget, channel: PoolChannel) -> Option<PooledConn> {
     let key = PoolKey::of(target, channel);
+    let ttl = pool_idle_ttl(key.allow_local_launch);
     let epoch = target.transport_epoch();
     let now = Instant::now();
     let mut pool = connection_pool().lock().ok()?;
+    pool.retain(|k, q| {
+        let k_ttl = pool_idle_ttl(k.allow_local_launch);
+        q.retain(|c| now.saturating_duration_since(c.idle_since) < k_ttl);
+        !q.is_empty()
+    });
     let queue = pool.get_mut(&key)?;
     while let Some(item) = queue.pop_front() {
-        if item.epoch == epoch && now.saturating_duration_since(item.idle_since) < POOL_IDLE_TTL {
+        if item.epoch == epoch && now.saturating_duration_since(item.idle_since) < ttl {
             if queue.is_empty() {
                 pool.remove(&key);
             }
@@ -118,15 +134,23 @@ fn return_pooled_conn(
         return;
     }
     let key = PoolKey::of(target, channel);
+    let ttl = pool_idle_ttl(key.allow_local_launch);
+    let max_idle = if key.allow_local_launch {
+        MAX_IDLE_CONNS_PER_KEY
+    } else {
+        REMOTE_MAX_IDLE_CONNS
+    };
     let Ok(mut pool) = connection_pool().lock() else {
         return;
     };
     let now = Instant::now();
+    // 원격 SSH 터널(OpenSSH 기본 MaxSessions 10)의 유휴 슬롯을 History·Workflow가 함께 점유하지 않게 한다.
+    if !key.allow_local_launch {
+        pool.retain(|k, _| k.host != key.host || k.channel == channel);
+    }
     let queue = pool.entry(key).or_default();
-    queue.retain(|c| {
-        c.epoch == epoch && now.saturating_duration_since(c.idle_since) < POOL_IDLE_TTL
-    });
-    while queue.len() >= MAX_IDLE_CONNS_PER_KEY {
+    queue.retain(|c| c.epoch == epoch && now.saturating_duration_since(c.idle_since) < ttl);
+    while queue.len() >= max_idle {
         queue.pop_back();
     }
     queue.push_front(PooledConn {

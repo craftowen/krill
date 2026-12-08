@@ -82,6 +82,8 @@ pub struct Limits {
     pub total_bytes: u64,
     /// 닫힌 세션 보존 기간(마지막 쓰기 기준).
     pub keep_closed: Duration,
+    /// 닫힌 세션 디렉터리 최대 보존 개수(최신 `SessionId` 우선). 단명 세션 대량 생성 시 `sessions/` 디렉터리 비대화를 막는다.
+    pub max_closed_sessions: usize,
     /// 토큰 버킷 지속 속도(바이트/분).
     pub rate_per_min: u64,
     /// 토큰 버킷 버스트.
@@ -95,6 +97,7 @@ impl Default for Limits {
             session_bytes: 32_000_000,
             total_bytes: 1_000_000_000,
             keep_closed: Duration::from_hours(7 * 24),
+            max_closed_sessions: 2_000,
             rate_per_min: 8_000_000,
             burst: 32_000_000,
         }
@@ -670,6 +673,7 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             result => result?,
         };
+        let mut session_dirs = Vec::new();
         for entry in entries {
             let dir = match entry {
                 Ok(entry) => entry.path(),
@@ -683,6 +687,22 @@ impl Store {
                 .and_then(|n| n.to_str()?.strip_suffix(".noindex")?.parse().ok())
                 .map(SessionId);
             let Some(id) = id else { continue };
+            session_dirs.push((id, dir));
+        }
+        // 최신 세션부터 훑어 닫힌 세션 보존 개수 상한을 넘는 오래된 디렉터리는 세그먼트 stat 없이 바로 걷는다.
+        session_dirs.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        let mut kept_closed = 0usize;
+        for (id, dir) in session_dirs {
+            let is_live = live.contains(&id);
+            if !is_live && kept_closed >= self.limits.max_closed_sessions {
+                if dir.join(CLOSED_FILE).is_file() {
+                    lock(&self.closed).insert(id);
+                }
+                if let Err(e) = self.discard(&dir, generation) {
+                    tracing::warn!(kind = ?e.kind(), "history gc could not discard a session");
+                }
+                continue;
+            }
             let segs = match segments(&dir) {
                 Ok(segs) => segs,
                 Err(e) => {
@@ -709,7 +729,6 @@ impl Store {
                 };
                 stats.push((modified, meta.len(), path));
             }
-            let is_live = live.contains(&id);
             let newest = stats.iter().map(|s| s.0).max();
             let age = newest.map_or(Duration::MAX, |t| now.duration_since(t).unwrap_or_default());
             // 세그먼트가 하나도 없는 죽은 세션 디렉터리도 걷는다. 살아 있는 세션의 빈 디렉터리는 둔다.
@@ -721,6 +740,9 @@ impl Store {
                     tracing::warn!(kind = ?e.kind(), "history gc could not discard a session");
                 }
                 continue;
+            }
+            if !is_live {
+                kept_closed = kept_closed.saturating_add(1);
             }
             total += stats.iter().map(|s| s.1).sum::<u64>();
             if is_live {
