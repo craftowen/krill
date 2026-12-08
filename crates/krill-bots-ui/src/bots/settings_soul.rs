@@ -18,6 +18,7 @@ use krill_proto::bots::{
     count_memory_lines, parse_memory_facts,
 };
 
+use crate::i18n::catalog::bot_settings_ux as ux;
 use crate::i18n::catalog::bots as text;
 use crate::ui;
 
@@ -153,6 +154,9 @@ impl View {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
+                .role(gpui::Role::Tab)
+                .tab_index(0)
+                .focus_visible(|d| d.border_1().border_color(p.ring))
                 .h(px(24.))
                 .px(px(10.))
                 .flex()
@@ -324,15 +328,20 @@ impl View {
             .flex()
             .items_center()
             .justify_between()
+            .gap_2()
             .border_t_1()
             .border_color(p.border.opacity(0.6))
             .text_size(ui::TEXT_XS)
             .text_color(p.muted_foreground)
             .child(
-                text::SV_SOUL_STATS
-                    .format(&[("lines", &lines.to_string()), ("words", &words.to_string())]),
+                div().flex_none().child(
+                    text::SV_SOUL_STATS
+                        .format(&[("lines", &lines.to_string()), ("words", &words.to_string())]),
+                ),
             )
-            .when(!editing, |d| d.child(text::SV_SOUL_HINT.get()));
+            .when(!editing, |d| {
+                d.child(div().min_w_0().truncate().child(text::SV_SOUL_HINT.get()))
+            });
         let card = div()
             .id("bot-soul-card")
             .debug_selector(|| "bot-soul-card".into())
@@ -439,6 +448,9 @@ impl View {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
+                .role(gpui::Role::Tab)
+                .tab_index(0)
+                .focus_visible(|d| d.border_1().border_color(p.ring))
                 .flex_1()
                 .h(px(24.))
                 .flex()
@@ -691,11 +703,15 @@ impl View {
             let edit_text_btn = fact.text.clone();
             let forget_text = fact.text.clone();
             let forget_bot = bot.id.clone();
+            let armed = self.soul_memory.armed_forget.as_deref() == Some(fact.text.as_str());
             card = card.child(
                 div()
                     .id(SharedString::from(format!("bot-memory-fact-{i}")))
                     .group(group.clone())
                     .relative()
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .focus_visible(|d| d.border_1().border_color(p.ring))
                     .px_3()
                     .py_2()
                     .hover(|d| d.bg(p.accent.opacity(0.5)))
@@ -731,8 +747,10 @@ impl View {
                             .rounded(ui::RADIUS_SM)
                             .bg(p.sidebar.opacity(0.9))
                             .pl(px(6.))
-                            .invisible()
-                            .group_hover(group, gpui::Styled::visible)
+                            // An armed Forget stays on screen until confirmed or moved off.
+                            .when(!armed, |d| {
+                                d.invisible().group_hover(group, gpui::Styled::visible)
+                            })
                             .child(
                                 Button::new(SharedString::from(format!("bot-fact-edit-{i}")))
                                     .debug_selector(move || format!("bot-fact-edit-{i}"))
@@ -750,28 +768,51 @@ impl View {
                                         this.start_fact_edit(i, &edit_text_btn, window, cx);
                                     })),
                             )
-                            .child(
-                                Button::new(SharedString::from(format!("bot-fact-forget-{i}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(
-                                        Icon::default()
-                                            .data(ui::icons::TRASH_SVG)
-                                            .size(px(ui::ICON_XS)),
-                                    )
-                                    .text_color(p.destructive)
-                                    .tooltip(text::SV_FORGET.get())
-                                    .accessibility_label(text::SV_FORGET.get())
-                                    .disabled(self.soul_memory.busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
+                            .child({
+                                // Two clicks to forget, as the modal's list (DESK-16).
+                                let forget =
+                                    Button::new(SharedString::from(format!("bot-fact-forget-{i}")))
+                                        .debug_selector(move || format!("bot-fact-forget-{i}"))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(
+                                            Icon::default()
+                                                .data(ui::icons::TRASH_SVG)
+                                                .size(px(ui::ICON_XS)),
+                                        )
+                                        .text_color(p.destructive)
+                                        .tooltip(if armed {
+                                            text::FORGET_CONFIRM.get()
+                                        } else {
+                                            text::SV_FORGET.get()
+                                        })
+                                        .accessibility_label(if armed {
+                                            text::FORGET_CONFIRM.get()
+                                        } else {
+                                            text::SV_FORGET.get()
+                                        })
+                                        .disabled(self.soul_memory.busy);
+                                let forget = if armed {
+                                    forget.label(text::FORGET_CONFIRM.get())
+                                } else {
+                                    forget
+                                };
+                                forget.on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.soul_memory.armed_forget.as_deref()
+                                        == Some(forget_text.as_str())
+                                    {
                                         this.forget_memory_fact(
                                             forget_bot.clone(),
                                             forget_text.clone(),
                                             cx,
                                         );
-                                    })),
-                            ),
+                                    } else {
+                                        this.soul_memory.armed_forget = Some(forget_text.clone());
+                                        cx.notify();
+                                    }
+                                }))
+                            }),
                     ),
             );
         }
@@ -900,6 +941,7 @@ impl View {
                 .child(div().flex_none().child(sign))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .child(l.trim().trim_start_matches(['-', '*']).trim().to_owned()),
                 )
@@ -920,6 +962,9 @@ impl View {
                         "bot-history-toggle-{}",
                         e.entry_id
                     )))
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .focus_visible(|d| d.border_1().border_color(p.ring))
                     .w_full()
                     .flex()
                     .items_start()
@@ -1063,15 +1108,28 @@ impl View {
             };
             row.detail(text::SV_TOPIC_BYTES.format(&[("n", &t.bytes.to_string())]))
                 .end(
+                    // Opens in place below, so a disclosure chevron (not "external").
                     Icon::new(if open {
                         IconName::ChevronDown
                     } else {
-                        IconName::ExternalLink
+                        IconName::ChevronRight
                     })
                     .size(px(ui::ICON_MD))
                     .text_color(p.muted_foreground),
                 )
                 .opens(Open::run(move |this, _, cx| {
+                    // Switching or collapsing over unsaved topic edits asks for a second
+                    // click instead of silently dropping them (DESK-16).
+                    if this.soul_memory.has_unsaved_topic_edits(cx)
+                        && !super::settings::arm_or_confirm(
+                            &mut this.settings.topic_discard_armed,
+                            &topic,
+                        )
+                    {
+                        cx.notify();
+                        return;
+                    }
+                    this.settings.topic_discard_armed = None;
                     if this.settings.topic_open.as_deref() == Some(topic.as_str()) {
                         this.settings.topic_open = None;
                         this.soul_memory.selected_topic = None;
@@ -1127,6 +1185,21 @@ impl View {
                     .text_color(p.muted_foreground)
                     .child(text::SV_TOPIC_FILE.format(&[("topic", &topic)])),
             );
+            if self.settings.topic_discard_armed.is_some() {
+                panel = panel.child(
+                    div()
+                        .debug_selector(|| "bot-memory-topic-discard-hint".into())
+                        .px_3()
+                        .py_2()
+                        .rounded(ui::RADIUS_SM)
+                        .border_1()
+                        .border_color(p.warning.opacity(0.4))
+                        .bg(p.warning.opacity(0.1))
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.foreground)
+                        .child(ux::TOPIC_DISCARD_HINT.format(&[("topic", &topic)])),
+                );
+            }
             if loading {
                 panel = panel.child(
                     div()
@@ -1141,6 +1214,8 @@ impl View {
                         .child(text::TOPIC_LOADING.get()),
                 );
             } else if let Some(err) = load_error.filter(|_| !loaded_matches) {
+                let retry_bot = bot.id.clone();
+                let retry_topic = topic.clone();
                 panel = panel.child(
                     div()
                         .debug_selector(|| "bot-memory-topic-error".into())
@@ -1150,9 +1225,22 @@ impl View {
                         .border_1()
                         .border_color(p.destructive.opacity(0.35))
                         .bg(p.destructive.opacity(0.08))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .text_size(ui::TEXT_XS)
                         .text_color(p.destructive)
-                        .child(err),
+                        .child(div().flex_1().min_w(px(120.)).child(err))
+                        .child(
+                            ui::secondary("bot-memory-topic-retry", text::RETRY.get())
+                                .debug_selector(|| "bot-memory-topic-retry".into())
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_memory_topic(retry_bot.clone(), &retry_topic, cx);
+                                })),
+                        ),
                 );
             } else if let Some(input) = &self.soul_memory.topic_content_input {
                 let read = input.clone();
@@ -1192,12 +1280,14 @@ impl View {
                 let ent = cx.entity();
                 let (bid_t, sid_t) = (bot.id.clone(), sched.id.clone());
                 let (bid_d, sid_d) = (bot.id.clone(), sched.id.clone());
+                let armed_del = self.settings.sched_delete_armed.as_deref() == Some(&sched.id);
                 Row::new(
                     SharedString::from(format!("bot-schedule-{idx}")),
                     Some(ui::icons::CALENDAR_CLOCK_SVG),
                     sched.name.clone(),
                 )
                 .detail(format!("{} · {}", sched.cron, sched.prompt))
+                .wrap_detail()
                 .end(
                     div()
                         .flex()
@@ -1216,22 +1306,39 @@ impl View {
                                 });
                             },
                         ))
-                        .child(
-                            Button::new(SharedString::from(format!("bots-sched-del-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(
-                                    Icon::default()
-                                        .data(ui::icons::TRASH_SVG)
-                                        .size(px(ui::ICON_XS)),
-                                )
-                                .tooltip(text::SV_REMOVE.get())
-                                .accessibility_label(text::SV_REMOVE.get())
-                                .disabled(saving)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_schedule(bid_d.clone(), &sid_d, cx);
-                                })),
-                        ),
+                        .child({
+                            // Destructive and two-step: the first click arms it (DESK-20).
+                            let del =
+                                Button::new(SharedString::from(format!("bots-sched-del-{idx}")))
+                                    .debug_selector(move || format!("bots-sched-del-{idx}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(
+                                        Icon::default()
+                                            .data(ui::icons::TRASH_SVG)
+                                            .size(px(ui::ICON_XS)),
+                                    )
+                                    .text_color(p.destructive)
+                                    .tooltip(if armed_del {
+                                        ux::SCHEDULE_REMOVE_CONFIRM.get()
+                                    } else {
+                                        text::SV_REMOVE.get()
+                                    })
+                                    .accessibility_label(if armed_del {
+                                        ux::SCHEDULE_REMOVE_CONFIRM.get()
+                                    } else {
+                                        text::SV_REMOVE.get()
+                                    })
+                                    .disabled(saving);
+                            let del = if armed_del {
+                                del.label(ux::SCHEDULE_REMOVE_CONFIRM.get())
+                            } else {
+                                del
+                            };
+                            del.on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_schedule_confirmed(bid_d.clone(), &sid_d, cx);
+                            }))
+                        }),
                 )
             })
             .collect();
@@ -1264,12 +1371,13 @@ impl View {
                             .as_ref()
                             .map(|i| div().flex_1().min_w(px(140.)).child(Input::new(i).small())),
                     )
-                    .children(
-                        self.settings
-                            .sched_cron_input
-                            .as_ref()
-                            .map(|i| div().w(px(140.)).child(Input::new(i).small())),
-                    ),
+                    .children(self.settings.sched_cron_input.as_ref().map(|i| {
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .max_w_full()
+                            .child(Input::new(i).small())
+                    })),
             )
             .children(
                 self.settings

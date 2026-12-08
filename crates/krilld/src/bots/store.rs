@@ -1108,10 +1108,15 @@ impl BotStore {
         now_ms: u64,
     ) -> io::Result<BotOffer> {
         let (name, purpose) = (name.trim(), purpose.trim());
-        if name.is_empty() || name.chars().count() > 64 || purpose.chars().count() > 2_000 {
+        // FLOW-15: Require both non-empty name and non-empty purpose.
+        if name.is_empty()
+            || name.chars().count() > 64
+            || purpose.is_empty()
+            || purpose.chars().count() > 2_000
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a proposal needs a name (up to 64 characters) and a purpose (up to 2000)",
+                "a proposal needs a non-empty name (up to 64 characters) and purpose (up to 2000)",
             ));
         }
         let _guard = lock(&self.io_lock);
@@ -1128,6 +1133,18 @@ impl BotStore {
             ));
         }
         let mut offers: Vec<BotOffer> = self.read_json_or_default(BOT_OFFERS_FILE)?;
+        // FLOW-15: Reject duplicate pending offers proposing the same bot name.
+        if offers
+            .iter()
+            .any(|o| !o.dismissed && o.created.is_none() && o.name.eq_ignore_ascii_case(name))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "There is already a pending proposal for a bot named {name}; wait for your owner to answer it."
+                ),
+            ));
+        }
         let offer = BotOffer {
             offer_id: format!("offer-{now_ms}-{}", ID_SEQ.fetch_add(1, Ordering::Relaxed)),
             bot_id: bot_id.clone(),
@@ -1160,9 +1177,37 @@ impl BotStore {
             .iter_mut()
             .find(|o| o.offer_id == offer_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such bot proposal"))?;
+        // FLOW-15: Reject re-resolving an already resolved/dismissed offer.
+        if offer.dismissed || offer.created.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("bot proposal '{}' is already resolved", offer.offer_id),
+            ));
+        }
         offer.dismissed = created.is_none();
         offer.created = created;
         self.write_json(BOT_OFFERS_FILE, &offers)
+    }
+
+    /// Rebinds `offers.json` `session_id` entries from `old_session` to `new_session` (`FLOW-11`).
+    pub fn rebind_offer_session(&self, old_session: u64, new_session: u64) -> io::Result<usize> {
+        let _guard = lock(&self.io_lock);
+        let path = self.root.join(BOT_OFFERS_FILE);
+        if !path.exists() {
+            return Ok(0);
+        }
+        let mut offers: Vec<BotOffer> = self.read_json_or_default(BOT_OFFERS_FILE)?;
+        let mut rebound = 0_usize;
+        for offer in &mut offers {
+            if offer.session_id == Some(old_session) {
+                offer.session_id = Some(new_session);
+                rebound += 1;
+            }
+        }
+        if rebound > 0 {
+            self.write_json(BOT_OFFERS_FILE, &offers)?;
+        }
+        Ok(rebound)
     }
 
     /// Records the `MEMORY.md` edit a bot's turn in chat `session` made itself (Orca's turn memory receipt).
@@ -3285,6 +3330,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!((offer.name.as_str(), offer.session_id), ("Ledger", Some(7)));
+        // FLOW-15: no empty purpose and no second pending card for the same name.
+        assert!(
+            store
+                .offer_bot(&shop.id, Some(7), "Other", " ", 3_100)
+                .is_err()
+        );
+        let dup = store.offer_bot(&shop.id, Some(7), "ledger", "Again", 3_200);
+        assert_eq!(dup.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        // FLOW-11: the card follows its chat when the session is rebound.
+        assert_eq!(store.rebind_offer_session(7, 8).unwrap(), 1);
+        let offer = BotOffer {
+            session_id: Some(8),
+            ..offer
+        };
         let listed = store.list_bot_offers(&shop.id).unwrap();
         assert_eq!(listed, vec![offer.clone()]);
         let ledger = store.create_bot(params("Ledger"), 4_000).unwrap();
@@ -3294,6 +3353,8 @@ mod tests {
         let answered = &store.list_bot_offers(&shop.id).unwrap()[0];
         assert_eq!(answered.created.as_ref(), Some(&ledger.id));
         assert!(!answered.dismissed);
+        // FLOW-15: an answered card cannot be answered again.
+        assert!(store.resolve_bot_offer(&offer.offer_id, None).is_err());
         assert!(store.list_bot_offers(&ledger.id).unwrap().is_empty());
         assert!(store.resolve_bot_offer("missing", None).is_err());
     }

@@ -11,7 +11,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::{Icon, Sizable as _};
+use gpui_component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use krill_proto::bots::{
     BotConfig, BotItem, BotItemActor, BotItemDecision, BotItemEvent, BotItemEventKind,
@@ -23,7 +23,7 @@ use super::home::{
 };
 use super::home_time::activity_timestamp;
 use super::{OpenSession, View, avatar, now_unix_ms};
-use crate::i18n::catalog::{bot_home as hm, bots as text};
+use crate::i18n::catalog::{bot_home as hm, bot_item_ux as bi, bots as text};
 use crate::ui;
 
 const STATUSES: [BotItemStatus; 6] = BotItemStatus::ALL;
@@ -54,36 +54,40 @@ pub(super) fn waiting_question(item: &BotItem) -> Option<&BotItemEvent> {
     if !item.status.is_open() {
         return None;
     }
+    // Mirrors krilld's `active_decision_event` (ITEM-4): a decision-less `-> needs_you` keeps
+    // the ask written just before it, even when the bot wrote them in separate calls
+    // (different timestamps), and clears it otherwise.
     let mut current: Option<&BotItemEvent> = None;
-    for (idx, event) in item.events.iter().enumerate() {
+    let mut prev_had_decisions = false;
+    for event in &item.events {
         if event.kind == BotItemEventKind::Status {
             let to = event_status(event);
-            if matches!(to, Some(BotItemStatus::Done | BotItemStatus::Canceled)) {
-                current = None;
-            } else if !matches!(event.actor, BotItemActor::Owner { .. })
-                && to == Some(BotItemStatus::NeedsYou)
+            if matches!(to, Some(BotItemStatus::Done | BotItemStatus::Canceled))
+                || is_skip_remaining_event(event)
             {
-                if event.decisions.is_empty() {
-                    let same_write_ask = current.is_some_and(|ask| {
-                        item.events[..idx]
-                            .iter()
-                            .rev()
-                            .find(|e| e.kind == BotItemEventKind::Commented)
-                            .is_some_and(|c| {
-                                c.id == ask.id && c.created_at_ms == event.created_at_ms
-                            })
-                    });
-                    if !same_write_ask {
-                        current = None;
-                    }
-                } else {
-                    current = Some(event);
-                }
+                current = None;
+                prev_had_decisions = false;
+                continue;
             }
-            continue;
+            if to == Some(BotItemStatus::NeedsYou) {
+                if !event.decisions.is_empty() {
+                    if !matches!(event.actor, BotItemActor::Owner { .. }) {
+                        current = Some(event);
+                    }
+                    prev_had_decisions = true;
+                } else if !prev_had_decisions {
+                    current = None;
+                }
+                continue;
+            }
         }
-        if !matches!(event.actor, BotItemActor::Owner { .. }) && !event.decisions.is_empty() {
-            current = Some(event);
+        if event.decisions.is_empty() {
+            prev_had_decisions = false;
+        } else {
+            if !matches!(event.actor, BotItemActor::Owner { .. }) {
+                current = Some(event);
+            }
+            prev_had_decisions = true;
         }
     }
     let ask = current?;
@@ -91,6 +95,24 @@ pub(super) fn waiting_question(item: &BotItem) -> Option<&BotItemEvent> {
     let has_open = answered.iter().any(Option::is_none);
     let has_answered = answered.iter().any(Option::is_some);
     (has_open && (item.status == BotItemStatus::NeedsYou || has_answered)).then_some(ask)
+}
+
+/// krilld's `status -> working: skipped remaining`, written when "send anyway" resolved an ask
+/// with lines left unanswered: it closes that ask for good, across restarts.
+fn is_skip_remaining_event(event: &BotItemEvent) -> bool {
+    event.kind == BotItemEventKind::Status
+        && event_status(event) == Some(BotItemStatus::Working)
+        && event_waiting_reason(event).is_some_and(|r| r.contains("skipped"))
+}
+
+/// Whether a later `skipped remaining` status closed the ask `ask_id` (ITEM-9).
+pub(super) fn ask_skipped_in_events(item: &BotItem, ask_id: u64) -> bool {
+    item.events
+        .iter()
+        .skip_while(|e| e.id != ask_id)
+        .skip(1)
+        .take_while(|e| e.decisions.is_empty())
+        .any(is_skip_remaining_event)
 }
 
 /// The status a `status -> x` (or `status -> waiting: <reason>`) event moved to.
@@ -127,16 +149,312 @@ pub(super) fn active_wait_event_id(item: &BotItem) -> Option<u64> {
 /// Orca's `BotItemClampedText` clamps by measuring; Krill guesses from the text instead.
 /// ponytail: length heuristic, measure the laid-out height if long one-line text clamps wrong.
 fn clamps(text: &str) -> bool {
-    text.chars().count() > 180 || text.lines().count() > 3
+    display_units(text) > 180 || text.lines().count() > 3
 }
 
 /// Orca `BotItemCommentCard` clamps settled comments at 8 lines (`152px`), while showing the
 /// agent's asking comment whole while it waits on an open question (`d6cc2684` / `#47076`).
 fn clamps_comment(text: &str) -> bool {
-    text.chars().count() > 480 || text.lines().count() > 8
+    display_units(text) > 480 || text.lines().count() > 8
+}
+
+/// Rough laid-out width in Latin-character units: Hangul, CJK and full-width forms take about
+/// two (ITEM-14), so a Korean paragraph clamps near where an English one of the same height does.
+fn display_units(text: &str) -> usize {
+    text.chars()
+        .map(|c| {
+            let wide = matches!(u32::from(c),
+                0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+                | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6);
+            if wide { 2 } else { 1 }
+        })
+        .sum()
+}
+
+/// A numbered choice a bot wrote as plain text on a `NeedsYou` item without structured decisions
+/// (`(1, recommended) A vs (2) B`, `1. A\n2. B`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FallbackChoice {
+    pub number: usize,
+    pub label: String,
+    pub recommended: bool,
+}
+
+/// Longest label a parsed choice may have; longer means it is prose, not a choice.
+const FALLBACK_CHOICE_MAX_CHARS: usize = 160;
+
+/// Conservatively reads 2 to 5 explicitly numbered choices out of a bot's comment (ITEM-2):
+/// numbered lines (`1. A` / `1) A` / `(1) A`) first, else inline markers (`(1) A (2) B`,
+/// `(1, recommended) A vs (2) B`). Numbers must run 1, 2, … in order; anything else (or a label
+/// that is empty or reads like a paragraph) yields no choices.
+pub(super) fn extract_fallback_choices(text: &str) -> Vec<FallbackChoice> {
+    let lines = line_choices(text);
+    if (2..=5).contains(&lines.len()) {
+        return lines;
+    }
+    let inline = inline_choices(text);
+    if (2..=5).contains(&inline.len()) {
+        return inline;
+    }
+    Vec::new()
+}
+
+/// A `(n)` / `(n, tag)` marker: its number, tag, and where it ends.
+fn paren_marker(s: &str) -> Option<(usize, Option<&str>, usize)> {
+    let rest = s.strip_prefix('(').or_else(|| s.strip_prefix('（'))?;
+    let digit = rest.chars().next().filter(char::is_ascii_digit)?;
+    let n = usize::try_from(digit.to_digit(10)?).ok()?;
+    let after = rest.get(1..)?;
+    let close = after.find([')', '）'])?;
+    let inner = after.get(..close)?;
+    let close_len = after.get(close..)?.chars().next().map_or(1, char::len_utf8);
+    let tag = match inner.trim_start().strip_prefix([',', '，', ':']) {
+        Some(tag) => Some(tag.trim()),
+        None if inner.trim().is_empty() => None,
+        None => return None,
+    };
+    if tag.is_some_and(|t| t.chars().count() > 20) {
+        return None;
+    }
+    let end = s.len() - after.len() + close + close_len;
+    Some((n, tag, end))
+}
+
+fn tag_is_recommended(tag: &str) -> bool {
+    let lower = tag.to_lowercase();
+    crate::i18n::CHOICE_RECOMMENDED_MARKERS
+        .iter()
+        .any(|m| lower.contains(m))
+}
+
+/// Strips a `(recommended)` style tag from a label, reporting whether it had one.
+fn strip_recommended_tag(label: &str) -> (String, bool) {
+    let mut out = label.to_owned();
+    let mut found = false;
+    for open in ['(', '（', '['] {
+        while let Some(start) = out.find(open) {
+            let close_ch = match open {
+                '(' => ')',
+                '（' => '）',
+                _ => ']',
+            };
+            let Some(len) = out.get(start..).and_then(|rest| rest.find(close_ch)) else {
+                break;
+            };
+            let Some(inner) = out.get(start + open.len_utf8()..start + len) else {
+                break;
+            };
+            if !tag_is_recommended(inner) {
+                break;
+            }
+            found = true;
+            out.replace_range(start..start + len + close_ch.len_utf8(), "");
+        }
+    }
+    (out.split_whitespace().collect::<Vec<_>>().join(" "), found)
+}
+
+/// Trims a label: Markdown emphasis, trailing joiners (`vs`, `or`), sentence punctuation.
+fn clean_choice_label(raw: &str, last: bool) -> String {
+    let mut s = raw.replace("**", "").replace("__", "").replace('`', "");
+    loop {
+        let before = s.len();
+        let t = s
+            .trim()
+            .trim_end_matches([',', ';', '/', '|', '·', '.', '。', '?', '？', ':'])
+            .trim_end()
+            .to_owned();
+        s = t;
+        for joiner in crate::i18n::CHOICE_JOINERS {
+            if let Some(head) = s.strip_suffix(joiner)
+                && (head.is_empty() || head.ends_with(char::is_whitespace))
+            {
+                s = head.trim_end().to_owned();
+            }
+        }
+        if last {
+            let lower = s.to_lowercase();
+            for tail in crate::i18n::CHOICE_TRAILERS {
+                let cut = s.len().saturating_sub(tail.len());
+                if lower.len() == s.len() && lower.ends_with(tail) && s.is_char_boundary(cut) {
+                    s.truncate(cut);
+                    s = s.trim_end().to_owned();
+                    break;
+                }
+            }
+        }
+        if s.len() == before {
+            break;
+        }
+    }
+    s.trim().to_owned()
+}
+
+fn finish_choices(raw: Vec<(usize, Option<&str>, String)>) -> Vec<FallbackChoice> {
+    let mut out = Vec::new();
+    let count = raw.len();
+    for (i, (number, tag, label)) in raw.into_iter().enumerate() {
+        let cleaned = clean_choice_label(&label, i + 1 == count);
+        let (label, tagged) = strip_recommended_tag(&cleaned);
+        let label = clean_choice_label(&label, false);
+        if label.is_empty() || label.chars().count() > FALLBACK_CHOICE_MAX_CHARS {
+            return Vec::new();
+        }
+        out.push(FallbackChoice {
+            number,
+            label,
+            recommended: tagged || tag.is_some_and(tag_is_recommended),
+        });
+    }
+    if out.iter().filter(|c| c.recommended).count() > 1 {
+        for c in &mut out {
+            c.recommended = false;
+        }
+    }
+    out
+}
+
+/// `1. A` / `1) A` / `(1) A` / `- (1) A` lines, numbered from 1 without gaps.
+fn line_choices(text: &str) -> Vec<FallbackChoice> {
+    let mut raw: Vec<(usize, Option<&str>, String)> = Vec::new();
+    for line in text.lines() {
+        let t = line
+            .trim_start()
+            .trim_start_matches(['-', '*', '+'])
+            .trim_start()
+            .trim_start_matches("**");
+        let parsed = paren_marker(t)
+            .and_then(|(n, tag, end)| Some((n, tag, t.get(end..)?)))
+            .or_else(|| numbered_line(t));
+        match parsed {
+            Some((n, tag, rest)) if n == raw.len() + 1 => {
+                raw.push((n, tag, rest.trim_start_matches("**").trim().to_owned()));
+            }
+            Some((1, tag, rest)) if raw.len() < 2 => {
+                raw = vec![(1, tag, rest.trim().to_owned())];
+            }
+            Some(_) if raw.len() >= 2 => break,
+            Some(_) => raw.clear(),
+            None => {}
+        }
+    }
+    if raw.len() < 2 {
+        return Vec::new();
+    }
+    finish_choices(raw)
+}
+
+/// `1. A` / `1) A`: the number and the rest (`1.5 GB` is not a choice).
+fn numbered_line(t: &str) -> Option<(usize, Option<&str>, &str)> {
+    let digit = t.chars().next().filter(char::is_ascii_digit)?;
+    let n = usize::try_from(digit.to_digit(10)?).ok()?;
+    let rest = t.get(1..)?.strip_prefix(['.', ')', '）'])?;
+    rest.starts_with(char::is_whitespace)
+        .then_some((n, None, rest))
+}
+
+/// `(1) A (2) B` / `(1, recommended) A vs (2) B` inside running text; the last label ends at
+/// the end of its sentence or line.
+fn inline_choices(text: &str) -> Vec<FallbackChoice> {
+    let mut markers: Vec<(usize, usize, usize, Option<&str>)> = Vec::new();
+    for (at, ch) in text.char_indices() {
+        if !matches!(ch, '(' | '（') {
+            continue;
+        }
+        if let Some((n, tag, len)) = text.get(at..).and_then(paren_marker)
+            && n == markers.len() + 1
+        {
+            markers.push((at, at + len, n, tag));
+        }
+    }
+    if markers.len() < 2 {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    for (i, &(_, end, n, tag)) in markers.iter().enumerate() {
+        let next = markers.get(i + 1);
+        let label = if let Some(&(next_start, ..)) = next {
+            text.get(end..next_start)
+        } else {
+            text.get(end..)
+                .and_then(|tail| tail.get(..sentence_end(tail)))
+        };
+        let Some(label) = label.map(str::to_owned) else {
+            return Vec::new();
+        };
+        if label.contains('\n') && next.is_some() {
+            return Vec::new();
+        }
+        raw.push((n, tag, label));
+    }
+    finish_choices(raw)
+}
+
+/// Byte offset where the first sentence of `s` ends: a newline, or `.`/`?`/`!`/`。` followed by
+/// whitespace or the end (so `v0.4.26` stays whole).
+fn sentence_end(s: &str) -> usize {
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\n' {
+            return i;
+        }
+        if matches!(c, '.' | '?' | '!' | '。' | '？' | '！')
+            && chars.peek().is_none_or(|&(_, next)| next.is_whitespace())
+        {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// The bot comment a decision-less `NeedsYou` item asks with: the latest non-owner comment
+/// (ITEM-2). `None` while a structured question waits or the item does not need you.
+pub(super) fn fallback_ask_event<'a>(
+    item: &'a BotItem,
+    skipped: &std::collections::BTreeSet<(String, u64)>,
+) -> Option<&'a BotItemEvent> {
+    if item.status != BotItemStatus::NeedsYou
+        || waiting_question_with_skipped(item, skipped).is_some()
+    {
+        return None;
+    }
+    item.events.iter().rev().find(|e| {
+        e.kind == BotItemEventKind::Commented
+            && e.decisions.is_empty()
+            && !matches!(e.actor, BotItemActor::Owner { .. })
+            && !e.text.trim().is_empty()
+    })
+}
+
+/// A `NeedsYou` item no structured question covers: the comment box answers it (ITEM-2).
+pub(super) fn needs_reply_without_ask(
+    item: &BotItem,
+    skipped: &std::collections::BTreeSet<(String, u64)>,
+) -> bool {
+    item.status == BotItemStatus::NeedsYou && waiting_question_with_skipped(item, skipped).is_none()
 }
 
 impl View {
+    /// The Modal item card's comment box: answers a `NeedsYou` item (ITEM-2), else comments.
+    pub(super) fn submit_modal_item_comment(
+        &mut self,
+        uid: String,
+        body: &str,
+        input: Option<gpui::Entity<TextareaState>>,
+        cx: &mut Context<Self>,
+    ) {
+        let needs_you = self
+            .items
+            .items
+            .iter()
+            .any(|i| i.uid == uid && i.status == BotItemStatus::NeedsYou);
+        if needs_you {
+            self.answer_item_decision_for(uid, Some(body.to_owned()), None, None, input, cx);
+        } else {
+            self.submit_item_comment(uid, body, input, cx);
+        }
+    }
+
     /// A comment from the box: the waiting question's answer while it needs you, else a comment.
     pub(super) fn send_item_comment(
         &mut self,
@@ -191,27 +509,15 @@ impl View {
                 );
                 let reply_hidden = self.items.reply_hidden.get(&uid) == Some(&ask.id);
                 if reply_hidden {
-                    if state.kept.iter().any(Option::is_some) {
-                        self.send_held_answers_with_attachments(
-                            uid,
-                            &key,
-                            &ask.decisions,
-                            state.kept,
-                            None,
-                            Some(combined_body),
-                            input,
-                            has_files,
-                            cx,
-                        );
-                    } else {
-                        self.submit_item_comment_with_attachments(
-                            uid,
-                            &combined_body,
-                            input,
-                            has_files,
-                            cx,
-                        );
-                    }
+                    // ITEM-9: with "Replying to" dismissed the box writes a side comment only;
+                    // picks held on the step card stay held for their own Send.
+                    self.submit_item_comment_with_attachments(
+                        uid,
+                        &combined_body,
+                        input,
+                        has_files,
+                        cx,
+                    );
                 } else {
                     // Keep attachment blocks out of `answers_text` (which collapses whitespace on
                     // each answer line) by passing them as `extra_comment` after formatted answers.
@@ -252,6 +558,20 @@ impl View {
                         cx,
                     );
                 }
+            }
+            // ITEM-2: a NeedsYou item without a structured question still waits on you, so the
+            // reply answers it (`NeedsYou -> Working`, wakes the bot) instead of a bare comment.
+            (Some(item), None) if item.status == BotItemStatus::NeedsYou => {
+                self.answer_item_decision_with_cleanup(
+                    uid,
+                    Some(combined_body),
+                    None,
+                    None,
+                    input,
+                    has_files,
+                    None,
+                    cx,
+                );
             }
             (_, None) => {
                 self.submit_item_comment_with_attachments(
@@ -333,12 +653,18 @@ impl View {
         }
         content = content.child(self.render_item_fields(bot, item, p, cx));
         content = content.child(self.render_activity(bot, item, now, p, cx));
+        // ITEM-2: a NeedsYou item with no structured question gets a decision card between
+        // Activity and the comment box.
+        if let Some(card) = self.render_fallback_card(bot, item, p, cx) {
+            content = content.child(card);
+        }
         let scroller = div()
             .id("bot-item-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .child(content);
+            .track_scroll(&self.items.item_scroll)
+            .child(content.pb_3());
         let wait_modal = self.render_wait_ask(p, window, cx);
         let snooze_modal = self.render_snooze_pick(p, window, cx);
         div()
@@ -485,6 +811,7 @@ impl View {
             || (item.status != BotItemStatus::NeedsYou && waiting_note(item).is_some());
         let current_wait = waiting_note(item).unwrap_or_default().to_owned();
         let title_text = item.title.clone();
+        let title_tip: SharedString = format!("#{} {}", item.number, item.title).into();
         let status_label = if is_waiting {
             hm::STATUS_WAITING.get()
         } else {
@@ -494,6 +821,8 @@ impl View {
             .debug_selector(|| "bot-item-status".into())
             .ghost()
             .xsmall()
+            // ITEM-11: no second write while one is on its way.
+            .disabled(self.items.busy)
             .child(
                 div()
                     .flex()
@@ -519,8 +848,14 @@ impl View {
                         let title = title_text.clone();
                         let wait_init = current_wait.clone();
                         let disabled = current == BotItemStatus::NeedsYou;
+                        // ITEM-18: say why Waiting is off while the item needs you.
+                        let label = if disabled {
+                            bi::WAITING_NEEDS_YOU_DISABLED.get()
+                        } else {
+                            text::HM_WAITING_ITEM.get()
+                        };
                         menu = menu.item(
-                            PopupMenuItem::new(text::HM_WAITING_ITEM.get())
+                            PopupMenuItem::new(label)
                                 .checked(is_waiting)
                                 .disabled(disabled)
                                 .on_click(move |_, _, cx| {
@@ -585,13 +920,19 @@ impl View {
             .pt_1()
             .pb_2p5()
             .child(
+                // ITEM-14: the clamped title shows whole on hover.
                 div()
+                    .id("bot-item-title")
+                    .debug_selector(|| "bot-item-title".into())
                     .line_clamp(2)
                     .text_size(ui::TEXT_HEADING)
                     .line_height(px(21.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
-                    .child(title),
+                    .child(title)
+                    .tooltip(move |w, cx| {
+                        ui::tooltip_view("bot-item-title-tip", title_tip.clone(), w, cx)
+                    }),
             )
             .child(
                 div()
@@ -720,6 +1061,195 @@ impl View {
             })
     }
 
+    /// ITEM-2: the decision card of a `NeedsYou` item whose bot asked in plain text (no structured
+    /// decisions): numbered choices it wrote become chips that answer at once, otherwise quick
+    /// actions (Proceed, Mark done, Snooze); either way "Type your own answer" goes to the box,
+    /// whose reply answers the item and resumes the bot.
+    fn render_fallback_card(
+        &self,
+        bot: &BotConfig,
+        item: &BotItem,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !needs_reply_without_ask(item, &self.items.skipped_asks) {
+            return None;
+        }
+        let choices = fallback_ask_event(item, &self.items.skipped_asks)
+            .map(|e| extract_fallback_choices(&e.text))
+            .unwrap_or_default();
+        let busy = self.items.busy;
+        let (title, body) = if choices.is_empty() {
+            (
+                bi::NEEDS_REPLY_TITLE.get(),
+                bi::NEEDS_REPLY_BODY.format(&[("bot", &bot.name)]),
+            )
+        } else {
+            (
+                bi::PICK_CHOICE_TITLE.get(),
+                bi::PICK_CHOICE_BODY.format(&[("bot", &bot.name)]),
+            )
+        };
+        let mut chips = div().mt_1().flex().flex_wrap().gap_2();
+        for choice in &choices {
+            let n = choice.number;
+            let uid = item.uid.clone();
+            let answer =
+                bi::CHOICE_ANSWER.format(&[("n", &n.to_string()), ("choice", &choice.label)]);
+            chips = chips.child(
+                reply_chip(
+                    format!("bot-item-fallback-choice-{n}").into(),
+                    format!("{n}. {}", choice.label),
+                    choice.recommended,
+                    false,
+                    busy,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.answer_item_decision_for(
+                        uid.clone(),
+                        Some(answer.clone()),
+                        None,
+                        None,
+                        None,
+                        cx,
+                    );
+                })),
+            );
+        }
+        if choices.is_empty() {
+            let uid = item.uid.clone();
+            chips = chips.child(
+                reply_chip(
+                    "bot-item-fallback-proceed".into(),
+                    bi::QUICK_PROCEED.get().to_owned(),
+                    false,
+                    false,
+                    busy,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.answer_item_decision_for(
+                        uid.clone(),
+                        Some(bi::QUICK_PROCEED_SEND.get().to_owned()),
+                        None,
+                        None,
+                        None,
+                        cx,
+                    );
+                })),
+            );
+            let (bot_id, uid) = (bot.id.clone(), item.uid.clone());
+            chips = chips.child(
+                reply_chip(
+                    "bot-item-fallback-done".into(),
+                    bi::QUICK_MARK_DONE.get().to_owned(),
+                    false,
+                    false,
+                    busy,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.items.busy {
+                        this.update_item_status(
+                            bot_id.clone(),
+                            uid.clone(),
+                            BotItemStatus::Done,
+                            cx,
+                        );
+                    }
+                })),
+            );
+            let (bot_id, uid) = (bot.id.clone(), item.uid.clone());
+            chips = chips.child(
+                reply_chip(
+                    "bot-item-fallback-snooze".into(),
+                    bi::QUICK_SNOOZE.get().to_owned(),
+                    false,
+                    false,
+                    busy,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_snooze_pick_in(bot_id.clone(), vec![uid.clone()], window, cx);
+                })),
+            );
+        }
+        let input = self.items.comment_inputs.get(&item.uid).cloned();
+        chips = chips.child(
+            div()
+                .id("bot-item-fallback-type")
+                .debug_selector(|| "bot-item-fallback-type".into())
+                .role(gpui::Role::Button)
+                .tab_index(0)
+                .focus_visible(|c| c.border_color(p.ring))
+                .min_h(px(32.))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded(px(16.))
+                .border_1()
+                .border_color(p.border)
+                .px(px(14.))
+                .py(px(6.))
+                .text_size(ui::TEXT_MD)
+                .line_height(px(18.))
+                .text_color(p.muted_foreground)
+                .cursor_pointer()
+                .hover(|c| c.bg(p.foreground.opacity(0.05)))
+                .child(Icon::new(IconName::Pencil).size(px(12.)))
+                .child(bi::TYPE_OWN_ANSWER.get())
+                .on_click(move |_, window, cx| {
+                    if let Some(input) = &input {
+                        input.update(cx, |i, cx| i.focus(window, cx));
+                    }
+                }),
+        );
+        Some(
+            div()
+                .debug_selector(|| "bot-item-fallback-card".into())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded(ui::RADIUS_LG)
+                .border_1()
+                .border_color(p.agent_question.opacity(0.45))
+                .bg(p.agent_question.opacity(0.06))
+                .px_3()
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(p.agent_question),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(ui::TEXT_MD)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.foreground)
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl_4()
+                        .text_size(ui::TEXT_SM)
+                        .line_height(px(18.))
+                        .text_color(p.muted_foreground)
+                        .child(body),
+                )
+                .child(chips),
+        )
+    }
+
     /// Orca's Activity: a rail of events, comments as cards, the waiting question with its
     /// quick replies, plus wait card (`#47308`/`#47309`) and failed comment retry (`#47485`).
     fn render_activity(
@@ -731,27 +1261,9 @@ impl View {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let waiting = waiting_question_with_skipped(item, &self.items.skipped_asks).map(|e| e.id);
+        let fallback = fallback_ask_event(item, &self.items.skipped_asks).map(|e| e.id);
         let latest_ask = latest_ask_id(item);
         let hidden_wait_event = active_wait_event_id(item);
-        let mut list = div()
-            .debug_selector(|| "bot-item-activity".into())
-            .relative()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .absolute()
-                    .top(px(10.))
-                    .bottom(px(10.))
-                    .left(px(9.5))
-                    .w(px(1.))
-                    .bg(p.foreground.opacity(0.12)),
-            );
-        let comments = item
-            .events
-            .iter()
-            .filter(|e| e.kind == BotItemEventKind::Commented || !e.decisions.is_empty())
-            .count();
         let all = self.items.events_all.contains(&item.uid);
         let skip = if all {
             0
@@ -760,6 +1272,38 @@ impl View {
                 .len()
                 .saturating_sub(super::home_item_parts::ACTIVITY_PAGE)
         };
+        let wait_note = waiting_note(item);
+        let failed_count = self
+            .items
+            .failed_comments
+            .get(&item.uid)
+            .map_or(0, Vec::len);
+        let visible_rows = item
+            .events
+            .iter()
+            .skip(skip)
+            .filter(|e| hidden_wait_event != Some(e.id))
+            .count()
+            + usize::from(wait_note.is_some())
+            + failed_count;
+        // ITEM-16: the rail joins rows, so it shows only once there are two to join.
+        let mut list = div()
+            .debug_selector(|| "bot-item-activity".into())
+            .relative()
+            .flex()
+            .flex_col()
+            .when(visible_rows >= 2, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "bot-item-activity-rail".into())
+                        .absolute()
+                        .top(px(10.))
+                        .bottom(px(10.))
+                        .left(px(9.5))
+                        .w(px(1.))
+                        .bg(p.foreground.opacity(0.12)),
+                )
+            });
         for event in item.events.iter().skip(skip) {
             if hidden_wait_event == Some(event.id) {
                 continue;
@@ -772,24 +1316,19 @@ impl View {
                 let skipped = self
                     .items
                     .skipped_asks
-                    .contains(&(item.uid.clone(), event.id));
+                    .contains(&(item.uid.clone(), event.id))
+                    || (!event.decisions.is_empty() && ask_skipped_in_events(item, event.id));
+                // The fallback ask (ITEM-2) reads like a waiting question: whole, tagged.
+                let asking = waiting == Some(event.id) || fallback == Some(event.id);
                 list = list.child(self.render_comment_card(
-                    bot,
-                    item,
-                    event,
-                    waiting == Some(event.id),
-                    superseded,
-                    skipped,
-                    now,
-                    p,
-                    cx,
+                    bot, item, event, asking, superseded, skipped, now, p, cx,
                 ));
             } else {
                 list = list.child(self.render_event_row(bot, item, event, now, p, cx));
             }
         }
         // Orca `#47308`/`#47309`: BotItemWaitCard at the bottom of Activity when Waiting.
-        if let Some(wait_text) = waiting_note(item) {
+        if let Some(wait_text) = wait_note {
             let (bot_id, uid, title, wait_owned) = (
                 bot.id.clone(),
                 item.uid.clone(),
@@ -1031,7 +1570,8 @@ impl View {
                 )
             })
             .child(list);
-        if comments == 0 {
+        // ITEM-16: "No comments yet" only when Activity shows nothing at all.
+        if visible_rows == 0 {
             section = section.child(
                 div()
                     .pt_0p5()
@@ -1052,6 +1592,21 @@ impl View {
         }
     }
 
+    /// Who did it, as the subject of an Activity line: Korean adds its subject particle
+    /// (`크릴이 이 항목을 추가함`, `내가 내용을 수정함`), English reads the name as is.
+    pub(super) fn actor_subject(bot: &BotConfig, actor: &BotItemActor) -> String {
+        if crate::i18n::language() != crate::i18n::Language::Ko {
+            return Self::actor_name(bot, actor);
+        }
+        match actor {
+            BotItemActor::Owner { .. } => bi::HM_YOU_SUBJECT.get().to_owned(),
+            _ => crate::i18n::with_ko_particle(
+                &Self::actor_name(bot, actor),
+                crate::i18n::KoParticle::IGa,
+            ),
+        }
+    }
+
     /// One event on the rail: its glyph, who did what, and when.
     fn render_event_row(
         &self,
@@ -1066,7 +1621,7 @@ impl View {
             div()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.foreground)
-                .child(Self::actor_name(bot, &event.actor))
+                .child(Self::actor_subject(bot, &event.actor))
                 .into_any_element()
         };
         let time_for = |at_ms: u64| {
@@ -1210,7 +1765,11 @@ impl View {
                     Some(glyph(IconName::AlarmClock)),
                     until.map_or_else(
                         || text::HM_ACT_SNOOZED_BARE.get().to_owned(),
-                        |ms| text::HM_ACT_SNOOZED.format(&[("when", &activity_timestamp(ms, now))]),
+                        // ITEM-19: a future time reads like the header's snooze line.
+                        |ms| {
+                            text::HM_ACT_SNOOZED
+                                .format(&[("when", &super::home_time::snooze_time(ms, now))])
+                        },
                     ),
                     None,
                 )
@@ -1240,15 +1799,30 @@ impl View {
             ),
             BotItemEventKind::Commented => (None, String::new(), None),
         };
-        let bold = |s: String| {
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.foreground)
-                .child(s)
+        // ITEM-5: one wrapping text run (as `inline_worker` does), so a long status reason wraps
+        // inside the row instead of running past the panel's right edge.
+        let emphasis = HighlightStyle {
+            color: Some(p.foreground),
+            font_weight: Some(FontWeight::MEDIUM),
+            ..HighlightStyle::default()
         };
+        let who = Self::actor_subject(bot, &event.actor);
+        let mut full = who.clone();
+        let mut highlights = vec![(0..who.len(), emphasis)];
+        if !verb.is_empty() {
+            full.push(' ');
+            full.push_str(&verb);
+        }
+        if let Some(object) = object.filter(|o| !o.is_empty()) {
+            full.push(' ');
+            let start = full.len();
+            full.push_str(&object);
+            highlights.push((start..full.len(), emphasis));
+        }
         div()
             .relative()
             .min_w_0()
+            .max_w_full()
             .flex()
             .items_start()
             .gap_2()
@@ -1269,14 +1843,10 @@ impl View {
             )
             .child(
                 div()
+                    .debug_selector(move || format!("bot-item-event-text-{}", event.id))
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_1()
-                    .child(bold(Self::actor_name(bot, &event.actor)))
-                    .child(verb)
-                    .children(object.map(bold)),
+                    .child(StyledText::new(full).with_highlights(highlights)),
             )
             .child(time())
     }
@@ -1403,6 +1973,8 @@ impl View {
                     let q = super::home_item_parts::question_line(&decision.question);
                     questions = questions.child(
                         div()
+                            .min_w_0()
+                            .max_w_full()
                             .flex()
                             .flex_wrap()
                             .text_size(ui::TEXT_SM)
@@ -1411,6 +1983,7 @@ impl View {
                             .child(format!("{q} → "))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_color(p.foreground.opacity(0.82))
                                     .child(words.to_owned()),
                             ),
@@ -1419,6 +1992,8 @@ impl View {
                     let q = super::home_item_parts::question_line(&decision.question);
                     questions = questions.child(
                         div()
+                            .min_w_0()
+                            .max_w_full()
                             .flex()
                             .flex_wrap()
                             .text_size(ui::TEXT_SM)
@@ -1481,7 +2056,17 @@ impl View {
         let add_to_chat = quote_source.map(|src| {
             let input = self.items.comment_inputs.get(&item.uid).cloned();
             let snippet: String = src.lines().take(3).collect::<Vec<_>>().join("\n> ");
+            // ITEM-15: shown over the timestamp while the card is hovered, so it reserves no
+            // width. Visibility (not `display`) toggles: gpui skips prepaint for `display: none`,
+            // and a hover flipping it before paint panics.
             div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .flex()
+                .items_center()
+                .bg(p.muted)
                 .invisible()
                 .group_hover(card_group.clone(), gpui::Styled::visible)
                 .child(
@@ -1492,8 +2077,8 @@ impl View {
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Quote).size(px(12.)))
-                    .tooltip(hm::ADD_TO_CHAT.get())
-                    .accessibility_label(hm::ADD_TO_CHAT.get())
+                    .tooltip(bi::QUOTE_IN_COMMENT.get())
+                    .accessibility_label(bi::QUOTE_IN_COMMENT.get())
                     .on_click(move |_, window, cx| {
                         if let Some(input) = &input {
                             input.update(cx, |s, cx| {
@@ -1553,18 +2138,18 @@ impl View {
                             .child(
                                 div()
                                     .when(!has_needs_you_tag, gpui::Styled::ml_auto)
+                                    .relative()
                                     .flex_none()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .children(add_to_chat)
                                     .child(
                                         div()
                                             .whitespace_nowrap()
                                             .text_size(ui::TEXT_XS)
                                             .text_color(p.muted_foreground)
                                             .child(activity_timestamp(event.created_at_ms, now)),
-                                    ),
+                                    )
+                                    .children(add_to_chat),
                             ),
                     )
                     .child(body),
@@ -1603,10 +2188,93 @@ impl View {
         if !waiting || decision.options.is_empty() {
             return line;
         }
-        let chip = |id: SharedString| {
+        let busy = self.items.busy;
+        let event_id = event.id;
+        let multi_key = (item.uid.clone(), event_id, d);
+        let picks = self
+            .items
+            .multi_picks
+            .get(&multi_key)
+            .cloned()
+            .unwrap_or_default();
+        let mut replies = div().mt(px(10.)).flex().flex_wrap().gap_2();
+        for (o, option) in decision.options.iter().enumerate() {
+            let recommended = decision.recommended == Some(o);
+            let uid = item.uid.clone();
+            let id: SharedString = format!("bot-item-reply-{event_id}-{d}-{o}").into();
+            let picked = decision.multi && picks.contains(&o);
+            let chip = reply_chip(id, option.clone(), recommended, picked, busy, p);
+            replies = replies.child(if decision.multi {
+                // ITEM-7: a multi-select question toggles picks, then sends them together.
+                let key = multi_key.clone();
+                chip.aria_selected(picked)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.items.busy {
+                            return;
+                        }
+                        let set = this.items.multi_picks.entry(key.clone()).or_default();
+                        if !set.remove(&o) {
+                            set.insert(o);
+                        }
+                        cx.notify();
+                    }))
+            } else {
+                chip.on_click(cx.listener(move |this, _, _, cx| {
+                    this.answer_item_decision_for(
+                        uid.clone(),
+                        None,
+                        u32::try_from(o).ok(),
+                        Some(format!("{event_id}:{d}")),
+                        None,
+                        cx,
+                    );
+                }))
+            });
+        }
+        if decision.multi {
+            let chosen: Vec<String> = decision
+                .options
+                .iter()
+                .enumerate()
+                .filter(|(o, _)| picks.contains(o))
+                .map(|(_, label)| label.clone())
+                .collect();
+            let can_send = !chosen.is_empty() && !busy;
+            let (uid, key) = (item.uid.clone(), multi_key.clone());
+            replies = replies.child(
+                multi_send_chip(
+                    format!("bot-item-multi-send-{event_id}-{d}").into(),
+                    can_send,
+                    busy,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !can_send || this.items.busy {
+                        return;
+                    }
+                    this.items.multi_picks.remove(&key);
+                    this.answer_item_decision_for(
+                        uid.clone(),
+                        Some(chosen.join(", ")),
+                        None,
+                        Some(format!("{event_id}:{d}")),
+                        None,
+                        cx,
+                    );
+                })),
+            );
+        }
+        let input = self.items.comment_inputs.get(&item.uid).cloned();
+        let uid = item.uid.clone();
+        replies = replies.child(
             div()
-                .id(id.clone())
-                .debug_selector(move || id.to_string())
+                .id(SharedString::from(format!(
+                    "bot-item-type-answer-{event_id}-{d}"
+                )))
+                .debug_selector(move || format!("bot-item-type-answer-{event_id}-{d}"))
+                .role(gpui::Role::Button)
+                .tab_index(0)
+                .focus_visible(|c| c.border_color(p.ring))
                 .min_h(px(32.))
                 .max_w_full()
                 .rounded(px(16.))
@@ -1616,53 +2284,6 @@ impl View {
                 .text_size(ui::TEXT_MD)
                 .line_height(px(18.))
                 .cursor_pointer()
-        };
-        let event_id = event.id;
-        let mut replies = div().mt(px(10.)).flex().flex_wrap().gap_2();
-        for (o, option) in decision.options.iter().enumerate() {
-            let recommended = decision.recommended == Some(o);
-            let uid = item.uid.clone();
-            let id: SharedString = format!("bot-item-reply-{event_id}-{d}-{o}").into();
-            replies = replies.child(
-                chip(id)
-                    .when(recommended, |c| {
-                        c.border_color(p.foreground)
-                            .bg(p.foreground)
-                            .text_color(p.background)
-                            .hover(|c| c.bg(p.foreground.opacity(0.9)))
-                    })
-                    .when(!recommended, |c| {
-                        c.border_color(p.border)
-                            .text_color(p.foreground)
-                            .hover(|c| c.bg(p.foreground.opacity(0.05)))
-                    })
-                    .child(option.clone())
-                    .when(recommended, |c| {
-                        c.child(
-                            div()
-                                .ml(px(5.))
-                                .text_size(ui::TEXT_XS)
-                                .opacity(0.7)
-                                .child(text::HM_RECOMMENDED.get()),
-                        )
-                        .flex()
-                        .items_center()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.answer_item_decision_for(
-                            uid.clone(),
-                            None,
-                            u32::try_from(o).ok(),
-                            Some(format!("{event_id}:{d}")),
-                            None,
-                            cx,
-                        );
-                    })),
-            );
-        }
-        let input = self.items.comment_inputs.get(&item.uid).cloned();
-        replies = replies.child(
-            chip(format!("bot-item-type-answer-{}-{d}", event.id).into())
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -1671,12 +2292,24 @@ impl View {
                 .hover(|c| c.bg(p.foreground.opacity(0.05)))
                 .child(Icon::new(IconName::Pencil).size(px(12.)))
                 .child(text::HM_TYPE_ANSWER.get())
-                .on_click(move |_, window, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // ITEM-8: typing an answer brings a dismissed "Replying to" back.
+                    this.items.reply_hidden.remove(&uid);
                     if let Some(input) = &input {
                         input.update(cx, |i, cx| i.focus(window, cx));
                     }
-                }),
+                    cx.notify();
+                })),
         );
+        if decision.multi {
+            line = line.child(
+                div()
+                    .mt_1()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .child(bi::MULTI_HINT.get()),
+            );
+        }
         line = line.child(replies);
         line
     }
@@ -1715,11 +2348,19 @@ impl View {
                 )
             })
             .filter(|q| !q.is_empty());
+        // ITEM-2: a NeedsYou item no structured question covers still waits on a reply.
+        let needs_reply = needs_reply_without_ask(item, &self.items.skipped_asks);
+        let hidden_ask = waiting
+            .as_ref()
+            .filter(|w| self.items.reply_hidden.get(&uid) == Some(&w.id))
+            .map(|w| w.id);
         let placeholder = match &waiting {
+            Some(_) if hidden_ask.is_some() => hm::ADD_COMMENT.get().to_owned(),
             Some(w) if w.decisions.iter().any(|d| !d.options.is_empty()) => {
                 hm::REPLY_OR_PICK.get().to_owned()
             }
             Some(_) => hm::REPLY_TO.format(&[("name", &bot.name)]),
+            None if needs_reply => hm::REPLY_TO.format(&[("name", &bot.name)]),
             None => hm::ADD_COMMENT.get().to_owned(),
         };
         let value = input
@@ -1744,7 +2385,8 @@ impl View {
             .cloned()
             .unwrap_or_default();
         let empty = value.trim().is_empty() && files.is_empty();
-        let replying = quote.is_some();
+        let busy = self.items.busy;
+        let replying = quote.is_some() || needs_reply;
         let pill = !replying
             && files.is_empty()
             && mentions.is_empty()
@@ -1884,11 +2526,15 @@ impl View {
                                     cx,
                                 )
                             })
-                            .on_click(move |_, window, cx| {
+                            // "Show question" scrolls the ask (at Activity's end) into view, then
+                            // returns to the box (ITEM-8).
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.items.item_scroll.scroll_to_bottom();
                                 if let Some(i) = &focus {
                                     i.update(cx, |s, cx| s.focus(window, cx));
                                 }
-                            }),
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Button::new("bot-item-replying-hide")
@@ -1901,6 +2547,45 @@ impl View {
                                 cx.notify();
                             })),
                     ),
+            );
+        } else if hidden_ask.is_some() {
+            // ITEM-8: a dismissed "Replying to" can come back without reopening the item.
+            let (show_uid, focus) = (uid.clone(), input.clone());
+            boxed = boxed.child(
+                div()
+                    .id("bot-item-reply-restore")
+                    .debug_selector(|| "bot-item-reply-restore".into())
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .focus_visible(|d| d.border_1().border_color(p.ring))
+                    .mx_1()
+                    .my_0p5()
+                    .h(px(24.))
+                    .self_start()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px(px(10.))
+                    .rounded(ui::RADIUS_SM)
+                    .cursor_pointer()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .hover(|d| d.bg(p.foreground.opacity(0.06)).text_color(p.foreground))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(p.agent_question),
+                    )
+                    .child(bi::REPLY_TO_QUESTION.get())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.items.reply_hidden.remove(&show_uid);
+                        if let Some(i) = &focus {
+                            i.update(cx, |s, cx| s.focus(window, cx));
+                        }
+                        cx.notify();
+                    })),
             );
         }
         if !files.is_empty() {
@@ -2000,36 +2685,48 @@ impl View {
                     .child(Textarea::new(&i).appearance(false))
             }));
         }
+        let send_label = if busy {
+            bi::SENDING.get()
+        } else if replying || (waiting.is_some() && hidden_ask.is_none()) {
+            bi::REPLY_BTN.get()
+        } else {
+            text::HM_COMMENT.get()
+        };
+        let inert = empty || busy;
         let send_btn = div()
             .id("bot-item-comment-send")
             .debug_selector(|| "bot-item-comment-send".into())
             .role(gpui::Role::Button)
             .tab_index(0)
             .focus_visible(|d| d.border_1().border_color(p.ring))
-            .aria_label(text::HM_COMMENT.get())
+            .aria_label(send_label)
             .size(px(28.))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
             .rounded_full()
-            .bg(if empty {
+            .bg(if inert {
                 p.foreground.opacity(0.35)
             } else {
                 p.foreground
             })
-            .when(!empty, |d| {
+            .when(!inert, |d| {
                 d.cursor_pointer()
                     .hover(|d| d.bg(p.foreground.opacity(0.9)))
             })
             .child(
-                Icon::new(IconName::ArrowUp)
-                    .size(px(15.))
-                    .text_color(p.background),
+                Icon::new(if busy {
+                    IconName::LoaderCircle
+                } else {
+                    IconName::ArrowUp
+                })
+                .size(px(15.))
+                .text_color(p.background),
             )
-            .tooltip(|w, cx| ui::tooltip_view("bot-item-send-tip", text::HM_COMMENT.get(), w, cx))
+            .tooltip(move |w, cx| ui::tooltip_view("bot-item-send-tip", send_label, w, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if empty {
+                if empty || this.items.busy {
                     return;
                 }
                 let Some(input) = send_input.clone() else {
@@ -2065,6 +2762,587 @@ impl View {
     }
 }
 
+/// A quick-reply chip shared by single, stepped and fallback questions (ITEM-11/20): a
+/// focusable button (Enter / Space activate it), the recommended option filled with the same
+/// trailing badge everywhere, a held or toggled pick tinted with a check, long labels wrapping
+/// inside the chip, and dimmed while an answer is on its way.
+pub(super) fn reply_chip(
+    id: SharedString,
+    label: String,
+    recommended: bool,
+    picked: bool,
+    busy: bool,
+    p: &ui::Palette,
+) -> gpui::Stateful<gpui::Div> {
+    let selector = id.clone();
+    let filled = recommended && !picked;
+    div()
+        .id(id)
+        .debug_selector(move || selector.to_string())
+        .role(gpui::Role::Button)
+        .tab_index(0)
+        .focus_visible(|c| c.border_color(p.ring))
+        .aria_label(SharedString::from(label.clone()))
+        .min_h(px(32.))
+        .max_w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .rounded(px(16.))
+        .border_1()
+        .px(px(14.))
+        .py(px(6.))
+        .text_size(ui::TEXT_MD)
+        .line_height(px(18.))
+        .when(picked, |c| {
+            c.border_color(p.foreground.opacity(0.28))
+                .bg(p.foreground.opacity(0.08))
+                .text_color(p.foreground)
+        })
+        .when(filled, |c| {
+            c.border_color(p.foreground)
+                .bg(p.foreground)
+                .text_color(p.background)
+        })
+        .when(!picked && !filled, |c| {
+            c.border_color(p.border).text_color(p.foreground)
+        })
+        .when(busy, |c| c.opacity(0.5))
+        .when(!busy, |c| {
+            c.cursor_pointer().hover(move |c| {
+                if filled {
+                    c.bg(p.foreground.opacity(0.9))
+                } else {
+                    c.bg(p.foreground.opacity(0.05))
+                }
+            })
+        })
+        .when(picked, |c| {
+            c.child(Icon::new(IconName::Check).size(px(12.)).flex_none())
+        })
+        .child(div().min_w_0().child(label))
+        .when(recommended, |c| {
+            c.child(
+                div()
+                    .flex_none()
+                    .text_size(ui::TEXT_XS)
+                    .opacity(0.7)
+                    .child(text::HM_RECOMMENDED.get()),
+            )
+        })
+}
+
+/// "Send selected" after a multi-select question's toggled chips (ITEM-7).
+pub(super) fn multi_send_chip(
+    id: SharedString,
+    can_send: bool,
+    busy: bool,
+    p: &ui::Palette,
+) -> gpui::Stateful<gpui::Div> {
+    let selector = id.clone();
+    div()
+        .id(id)
+        .debug_selector(move || selector.to_string())
+        .role(gpui::Role::Button)
+        .tab_index(0)
+        .focus_visible(|c| c.border_color(p.ring))
+        .aria_label(bi::MULTI_SEND.get())
+        .min_h(px(32.))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .rounded(px(16.))
+        .border_1()
+        .px(px(14.))
+        .py(px(6.))
+        .text_size(ui::TEXT_MD)
+        .line_height(px(18.))
+        .font_weight(FontWeight::MEDIUM)
+        .border_color(p.foreground)
+        .bg(p.foreground)
+        .text_color(p.background)
+        .when(!can_send, |c| c.opacity(0.4))
+        .when(can_send, |c| {
+            c.cursor_pointer()
+                .hover(|c| c.bg(p.foreground.opacity(0.9)))
+        })
+        .child(Icon::new(IconName::Check).size(px(12.)))
+        .child(if busy {
+            bi::SENDING.get()
+        } else {
+            bi::MULTI_SEND.get()
+        })
+}
+
 fn body_has_words(event: &BotItemEvent) -> bool {
     event.kind == BotItemEventKind::Commented && !event.text.trim().is_empty()
+}
+
+#[cfg(test)]
+mod needs_you_fallback_tests {
+    use krill_proto::bots::{
+        BotId, BotItem, BotItemActor, BotItemDecision, BotItemEvent, BotItemEventKind,
+        BotItemStatus,
+    };
+
+    use super::{
+        FallbackChoice, ask_skipped_in_events, display_units, extract_fallback_choices,
+        fallback_ask_event, needs_reply_without_ask, waiting_question,
+    };
+
+    fn bot() -> BotItemActor {
+        BotItemActor::Bot {
+            bot_id: BotId::new("bot-1").unwrap(),
+            session_id: None,
+        }
+    }
+
+    fn ev(
+        id: u64,
+        kind: BotItemEventKind,
+        actor: BotItemActor,
+        text: &str,
+        at: u64,
+    ) -> BotItemEvent {
+        BotItemEvent {
+            id,
+            item_uid: "it".to_owned(),
+            kind,
+            actor,
+            text: text.to_owned(),
+            decisions: Vec::new(),
+            created_at_ms: at,
+        }
+    }
+
+    fn ask(id: u64, at: u64, options: &[&str]) -> BotItemEvent {
+        let mut e = ev(id, BotItemEventKind::Commented, bot(), "Which way?", at);
+        e.decisions = vec![BotItemDecision {
+            question: "Ship now?".to_owned(),
+            options: options.iter().map(|o| (*o).to_owned()).collect(),
+            recommended: Some(0),
+            multi: false,
+        }];
+        e
+    }
+
+    fn item(status: BotItemStatus, events: Vec<BotItemEvent>) -> BotItem {
+        BotItem {
+            uid: "it".to_owned(),
+            number: 44,
+            owner_bot_id: BotId::new("bot-1").unwrap(),
+            title: "Release".to_owned(),
+            description: None,
+            done_means: None,
+            status,
+            close_note: None,
+            links: Vec::new(),
+            events,
+            snoozed_until_ms: None,
+            version: 1,
+            last_activity_at_ms: 0,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            closed_at_ms: None,
+            waiting_reason: None,
+            waiting_since_ms: None,
+        }
+    }
+
+    fn labels(choices: &[FallbackChoice]) -> Vec<(&str, bool)> {
+        choices
+            .iter()
+            .map(|c| (c.label.as_str(), c.recommended))
+            .collect()
+    }
+
+    #[test]
+    fn screenshot_44_inline_choices_parse_with_recommended_tag() {
+        let text = "08:55 KST 재점검: GitHub Actions는 정상화됐으나 main(20c9c8f9) ci.yml 2건이 \
+                    여전히 queued 고착. 오웬에게 (1, 추천) 새 SHA로 v0.4.26 즉시 출고 vs (2) GitHub \
+                    큐 만료 대기 후 v0.4.25 게시 결정 요청.";
+        let choices = extract_fallback_choices(text);
+        assert_eq!(
+            labels(&choices),
+            vec![
+                ("새 SHA로 v0.4.26 즉시 출고", true),
+                ("GitHub 큐 만료 대기 후 v0.4.25 게시", false),
+            ]
+        );
+        assert_eq!(choices[1].number, 2);
+    }
+
+    #[test]
+    fn numbered_lines_parse_and_prose_does_not() {
+        let text = "Pick one:\n1. Rebase onto dev (recommended)\n2) Merge main into the branch\n3. **Abort** the release\nThanks!";
+        assert_eq!(
+            labels(&extract_fallback_choices(text)),
+            vec![
+                ("Rebase onto dev", true),
+                ("Merge main into the branch", false),
+                ("Abort the release", false),
+            ]
+        );
+        assert_eq!(
+            labels(&extract_fallback_choices("(1) dev (2) main")),
+            vec![("dev", false), ("main", false)]
+        );
+        // One option, out-of-order numbers, versions and plain prose are not choices.
+        assert!(extract_fallback_choices("(1) only one thing").is_empty());
+        assert!(extract_fallback_choices("(2) b then (1) a").is_empty());
+        assert!(extract_fallback_choices("Bumped to v1.2.3 and 1.5 GB freed.").is_empty());
+        assert!(extract_fallback_choices("Should I ship it now or wait?").is_empty());
+        let six = "1. a\n2. b\n3. c\n4. d\n5. e\n6. f";
+        assert_eq!(extract_fallback_choices(six).len(), 0);
+    }
+
+    #[test]
+    fn fallback_applies_only_to_needs_you_without_structured_ask() {
+        let skipped = std::collections::BTreeSet::new();
+        let plain = item(
+            BotItemStatus::NeedsYou,
+            vec![
+                ev(1, BotItemEventKind::Made, bot(), "made", 1),
+                ev(2, BotItemEventKind::Commented, bot(), "(1) A vs (2) B?", 2),
+                ev(3, BotItemEventKind::Status, bot(), "status -> needs_you", 3),
+            ],
+        );
+        assert!(needs_reply_without_ask(&plain, &skipped));
+        assert_eq!(fallback_ask_event(&plain, &skipped).map(|e| e.id), Some(2));
+
+        let structured = item(
+            BotItemStatus::NeedsYou,
+            vec![
+                ask(1, 1, &["now", "later"]),
+                ev(2, BotItemEventKind::Status, bot(), "status -> needs_you", 1),
+            ],
+        );
+        assert!(!needs_reply_without_ask(&structured, &skipped));
+        assert!(fallback_ask_event(&structured, &skipped).is_none());
+
+        let working = item(BotItemStatus::Working, plain.events.clone());
+        assert!(!needs_reply_without_ask(&working, &skipped));
+    }
+
+    #[test]
+    fn item_4_separate_status_write_keeps_the_prior_ask() {
+        // The ask and `-> needs_you` came from two CLI calls, milliseconds apart.
+        let it = item(
+            BotItemStatus::NeedsYou,
+            vec![
+                ask(1, 1_000, &["now", "later"]),
+                ev(
+                    2,
+                    BotItemEventKind::Status,
+                    bot(),
+                    "status -> needs_you",
+                    1_007,
+                ),
+            ],
+        );
+        assert_eq!(waiting_question(&it).map(|e| e.id), Some(1));
+
+        // A plain bot comment in between means the needs_you is about something else.
+        let it = item(
+            BotItemStatus::NeedsYou,
+            vec![
+                ask(1, 1_000, &["now", "later"]),
+                ev(2, BotItemEventKind::Commented, bot(), "Also FYI", 1_005),
+                ev(
+                    3,
+                    BotItemEventKind::Status,
+                    bot(),
+                    "status -> needs_you",
+                    1_007,
+                ),
+            ],
+        );
+        assert!(waiting_question(&it).is_none());
+    }
+
+    #[test]
+    fn item_7_bare_single_answer_settles_the_question() {
+        let owner = BotItemActor::Owner { device: None };
+        let it = item(
+            BotItemStatus::Working,
+            vec![
+                ask(1, 1_000, &["now", "later"]),
+                ev(
+                    2,
+                    BotItemEventKind::Status,
+                    bot(),
+                    "status -> needs_you",
+                    1_000,
+                ),
+                ev(
+                    3,
+                    BotItemEventKind::Commented,
+                    owner.clone(),
+                    "Ship it tonight",
+                    2_000,
+                ),
+                ev(
+                    4,
+                    BotItemEventKind::Status,
+                    owner.clone(),
+                    "status -> working",
+                    2_000,
+                ),
+            ],
+        );
+        let answered = super::super::home_item_parts::answered_lines(&it, &it.events[0]);
+        assert_eq!(answered, vec![Some("Ship it tonight".to_owned())]);
+        assert!(waiting_question(&it).is_none());
+
+        // A quick reply stored as the bare option also counts.
+        let it = item(
+            BotItemStatus::Working,
+            vec![
+                ask(1, 1_000, &["now", "later"]),
+                ev(2, BotItemEventKind::Commented, owner, "later", 2_000),
+            ],
+        );
+        let answered = super::super::home_item_parts::answered_lines(&it, &it.events[0]);
+        assert_eq!(answered, vec![Some("later".to_owned())]);
+    }
+
+    #[test]
+    fn item_9_skipped_remaining_status_closes_the_ask() {
+        let owner = BotItemActor::Owner { device: None };
+        let mut multi = ask(1, 1_000, &["a", "b"]);
+        multi.decisions.push(BotItemDecision {
+            question: "Second?".to_owned(),
+            options: vec!["x".to_owned()],
+            recommended: None,
+            multi: false,
+        });
+        let it = item(
+            BotItemStatus::Working,
+            vec![
+                multi,
+                ev(
+                    2,
+                    BotItemEventKind::Commented,
+                    owner.clone(),
+                    "Ship now? → a",
+                    2_000,
+                ),
+                ev(
+                    3,
+                    BotItemEventKind::Status,
+                    owner,
+                    "status -> working: skipped remaining",
+                    2_000,
+                ),
+            ],
+        );
+        assert!(waiting_question(&it).is_none());
+        assert!(ask_skipped_in_events(&it, 1));
+    }
+
+    #[test]
+    fn item_14_cjk_counts_double_for_clamping() {
+        assert_eq!(display_units("abc"), 3);
+        assert_eq!(display_units("확인 필요"), 9);
+        assert!(super::clamps(&"가".repeat(100)));
+        assert!(!super::clamps(&"a".repeat(100)));
+    }
+
+    /// Records every item RPC the view sends; replies like krilld (answer -> Working).
+    #[derive(Default)]
+    struct Sent {
+        answers: Vec<String>,
+        comments: Vec<String>,
+    }
+
+    fn mount(
+        start: BotItem,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<super::View>,
+        &mut gpui::VisualTestContext,
+        std::sync::Arc<std::sync::Mutex<Sent>>,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        use krill_proto::bots::{BotConfig, BotRpcRequest, BotRpcResponse};
+
+        let bot_id = BotId::new("bot-1").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "Krill", "agy", 1_700_000_000_000).unwrap();
+        let sent = Arc::new(Mutex::new(Sent::default()));
+        let current = Arc::new(Mutex::new(start));
+        let (sent_rpc, item_rpc) = (sent.clone(), current.clone());
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot.clone()])),
+            BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(vec![
+                item_rpc.lock().unwrap().clone(),
+            ])),
+            BotRpcRequest::AnswerBotItem {
+                answer_text: Some(text),
+                ..
+            } => {
+                sent_rpc.lock().unwrap().answers.push(text.clone());
+                let mut it = item_rpc.lock().unwrap();
+                it.status = BotItemStatus::Working;
+                Ok(BotRpcResponse::Item(Box::new(it.clone())))
+            }
+            BotRpcRequest::AddItemComment { text, .. } => {
+                sent_rpc.lock().unwrap().comments.push(text.clone());
+                Ok(BotRpcResponse::Item(Box::new(
+                    item_rpc.lock().unwrap().clone(),
+                )))
+            }
+            BotRpcRequest::ListBotSessions { .. } => Ok(BotRpcResponse::BotSessions(vec![])),
+            BotRpcRequest::ConnectorStatus { .. } => Ok(BotRpcResponse::ConnectorStatuses(vec![])),
+            BotRpcRequest::ListAccessRequests { .. } => Ok(BotRpcResponse::AccessRequests(vec![])),
+            BotRpcRequest::GetBotUpcoming { .. } => Ok(BotRpcResponse::Upcoming(
+                krill_proto::bots::BotUpcoming::default(),
+            )),
+            BotRpcRequest::GetSoul { .. } | BotRpcRequest::GetMemory { .. } => {
+                Ok(BotRpcResponse::Text(String::new()))
+            }
+            BotRpcRequest::ListMemoryTopics { .. } => Ok(BotRpcResponse::MemoryTopics(vec![])),
+            BotRpcRequest::ListSuggestions { .. } => Ok(BotRpcResponse::Suggestions(vec![])),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| super::View::with_rpc(rpc, None, cx).into_panel());
+        vcx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(900.)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&bot_id, super::super::DetailTab::Items, cx);
+                v.open_home_item("it".to_owned(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        (view, vcx, sent)
+    }
+
+    /// The screenshot's #44: a `NeedsYou` item whose bot wrote `(1, 추천) … vs (2) …` in a plain
+    /// comment gets a choice card, and a chip answers the item (waking the bot), never a comment.
+    #[gpui::test]
+    fn item_2_prose_choices_become_chips_that_answer(cx: &mut gpui::TestAppContext) {
+        use gpui::Modifiers;
+
+        let start = item(
+            BotItemStatus::NeedsYou,
+            vec![ev(
+                1,
+                BotItemEventKind::Commented,
+                bot(),
+                "오웬에게 (1, 추천) 새 SHA로 v0.4.26 즉시 출고 vs (2) GitHub 큐 만료 대기 후 \
+                 v0.4.25 게시 결정 요청.",
+                1_000,
+            )],
+        );
+        let (_view, vcx, sent) = mount(start, cx);
+        assert!(vcx.debug_bounds("bot-item-fallback-card").is_some());
+        assert!(vcx.debug_bounds("bot-item-fallback-choice-2").is_some());
+        let chip = vcx
+            .debug_bounds("bot-item-fallback-choice-1")
+            .expect("first choice chip");
+        vcx.simulate_click(chip.center(), Modifiers::default());
+        vcx.run_until_parked();
+        let sent = sent.lock().unwrap();
+        assert!(
+            sent.comments.is_empty(),
+            "a choice must not be a plain comment"
+        );
+        assert_eq!(sent.answers.len(), 1);
+        assert!(sent.answers[0].contains("새 SHA로 v0.4.26 즉시 출고"));
+        // Answered: the item moved to Working, so the card is gone.
+        drop(sent);
+        assert!(vcx.debug_bounds("bot-item-fallback-card").is_none());
+    }
+
+    /// ITEM-2: a free-form reply from the box on a decision-less `NeedsYou` item answers it.
+    #[gpui::test]
+    fn item_2_box_reply_answers_a_freeform_needs_you(cx: &mut gpui::TestAppContext) {
+        let start = item(
+            BotItemStatus::NeedsYou,
+            vec![ev(
+                1,
+                BotItemEventKind::Commented,
+                bot(),
+                "Should I ship it now or wait for the queue?",
+                1_000,
+            )],
+        );
+        let (view, vcx, sent) = mount(start, cx);
+        assert!(vcx.debug_bounds("bot-item-fallback-proceed").is_some());
+        assert!(vcx.debug_bounds("bot-item-fallback-choice-1").is_none());
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.send_item_comment("it".to_owned(), "Wait for the queue", None, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.answers, vec!["Wait for the queue"]);
+        assert!(sent.comments.is_empty());
+    }
+
+    /// ITEM-7: a multi-select question toggles chips, then sends the picks as one answer.
+    #[gpui::test]
+    fn item_7_multi_select_sends_the_toggled_picks(cx: &mut gpui::TestAppContext) {
+        use gpui::Modifiers;
+
+        let mut multi = ask(1, 1_000, &["Slack", "Email", "Changelog"]);
+        multi.decisions[0].multi = true;
+        let (_view, vcx, sent) = mount(item(BotItemStatus::NeedsYou, vec![multi]), cx);
+        for selector in ["bot-item-reply-1-0-0", "bot-item-reply-1-0-2"] {
+            let chip = vcx.debug_bounds(selector).expect("option chip");
+            vcx.simulate_click(chip.center(), Modifiers::default());
+            vcx.run_until_parked();
+        }
+        assert!(
+            sent.lock().unwrap().answers.is_empty(),
+            "toggling holds picks"
+        );
+        let send = vcx
+            .debug_bounds("bot-item-multi-send-1-0")
+            .expect("send selection");
+        vcx.simulate_click(send.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(sent.lock().unwrap().answers, vec!["Slack, Changelog"]);
+    }
+
+    /// ITEM-7: a multi-select line inside a several-question ask toggles picks, and "Send
+    /// selection" holds them as that line's answer (sending once every line has one).
+    #[gpui::test]
+    fn item_7_multi_select_step_line_holds_the_picks(cx: &mut gpui::TestAppContext) {
+        use gpui::Modifiers;
+
+        let mut several = ask(1, 1_000, &["a", "b"]);
+        several.decisions.push(BotItemDecision {
+            question: "Notify?".to_owned(),
+            options: vec!["Slack".to_owned(), "Email".to_owned(), "None".to_owned()],
+            recommended: None,
+            multi: true,
+        });
+        let (_view, vcx, sent) = mount(item(BotItemStatus::NeedsYou, vec![several]), cx);
+        let click = |vcx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let at = vcx.debug_bounds(selector).expect(selector);
+            vcx.simulate_click(at.center(), Modifiers::default());
+            vcx.run_until_parked();
+        };
+        click(vcx, "bot-item-step-reply-0-0");
+        click(vcx, "bot-item-step-reply-1-0");
+        click(vcx, "bot-item-step-reply-1-1");
+        assert!(
+            sent.lock().unwrap().answers.is_empty(),
+            "toggling holds picks"
+        );
+        click(vcx, "bot-item-step-multi-send-1-1");
+        assert_eq!(
+            sent.lock().unwrap().answers,
+            vec!["Ship now? → a\nNotify? → Slack, Email"]
+        );
+    }
 }

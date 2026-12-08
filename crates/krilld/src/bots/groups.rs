@@ -533,14 +533,16 @@ impl GroupCoordinator {
                 None => effective_audience(data.audiences.get(&group.id), &group.bot_ids),
             }
         };
-        let sender_bot_id = member_bots
-            .iter()
-            .find(|b| {
-                sender_name == b.id.as_str()
-                    || sender_name == format!("bot:{}", b.id.as_str())
-                    || sender_name == format!("bot:{}", b.slug.as_str())
-            })
-            .map(|b| b.id.clone());
+        let sender_bot = member_bots.iter().find(|b| {
+            sender_name == b.id.as_str()
+                || sender_name == format!("bot:{}", b.id.as_str())
+                || sender_name == format!("bot:{}", b.slug.as_str())
+        });
+        let sender_bot_id = sender_bot.map(|b| b.id.clone());
+        // FLOW-17: Preserve bot display name on bot-authored group messages instead of raw bot_id.
+        let posted_sender_id =
+            sender_bot.map_or_else(|| sender_name.clone(), |b| b.id.as_str().to_owned());
+        let posted_sender_name = sender_bot.map_or_else(|| sender_name.clone(), |b| b.name.clone());
         let target_ids: Vec<BotId> = match resolved_audience {
             BotGroupReplyAudience::All => member_bots
                 .iter()
@@ -625,8 +627,8 @@ impl GroupCoordinator {
             message_id: format!("gmsg-{now_ms}-{seq}"),
             group_id: group.id.clone(),
             thread_id: thread.thread_id.clone(),
-            sender_id: sender_name.clone(),
-            sender_name: sender_name.clone(),
+            sender_id: posted_sender_id,
+            sender_name: posted_sender_name,
             body: trimmed_text.to_owned(),
             mentions: mentioned_ids,
             created_at_ms: now_ms,

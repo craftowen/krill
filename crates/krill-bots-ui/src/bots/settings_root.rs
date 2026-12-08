@@ -114,6 +114,7 @@ pub(super) struct Row {
     value: Option<SharedString>,
     end: Option<AnyElement>,
     open: Option<Open>,
+    tooltip: Option<SharedString>,
 }
 
 impl Row {
@@ -132,6 +133,7 @@ impl Row {
             value: None,
             end: None,
             open: None,
+            tooltip: None,
         }
     }
 
@@ -165,6 +167,12 @@ impl Row {
 
     pub(super) fn opens(mut self, open: Open) -> Self {
         self.open = Some(open);
+        self
+    }
+
+    /// A hover tooltip on the whole row (such as a path its detail line shortens).
+    pub(super) fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
         self
     }
 
@@ -354,7 +362,8 @@ pub(super) fn stale_label(stale: BotItemsStale) -> String {
     )
 }
 
-/// The bot's computer as Settings names it: this Mac, or the paired host's label.
+/// The bot's computer as Settings names it: this Mac, or the paired host's label (its id when
+/// the host list does not know it yet).
 pub(super) fn computer_name(view: &View) -> String {
     if view.host.is_local() {
         text::HOST_LOCAL
@@ -362,11 +371,22 @@ pub(super) fn computer_name(view: &View) -> String {
             .get()
             .to_owned()
     } else {
-        view.available_hosts
-            .iter()
-            .find(|(id, _, _)| id == &view.host)
-            .map_or_else(|| "?".to_owned(), |(_, label, _)| label.clone())
+        remote_host_name(&view.available_hosts, &view.host)
     }
+}
+
+/// A remote host's label from the host list, else its id, else "?" (DESK-19).
+pub(super) fn remote_host_name<T>(
+    hosts: &[(crate::hosts::HostId, String, T)],
+    host: &crate::hosts::HostId,
+) -> String {
+    hosts
+        .iter()
+        .find(|(id, _, _)| id == host)
+        .map(|(_, label, _)| label.clone())
+        .filter(|label| !label.trim().is_empty())
+        .or_else(|| host.remote_id().map(str::to_owned))
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// A settings mutation queued behind an in-flight `patch_task` so rapid toggles serialize
@@ -1015,12 +1035,12 @@ impl View {
     }
 
     pub(super) fn open_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
-        if self.settings.page == SettingsPage::Soul && page != SettingsPage::Soul {
-            self.flush_unsaved_soul_edits(cx);
-        }
+        self.flush_settings_page_edits(page, cx);
         self.settings.page = page;
         self.settings.memory_history_tab = false;
         self.settings.tidy_review = false;
+        self.settings.sched_delete_armed = None;
+        self.settings.topic_discard_armed = None;
         self.soul_memory.armed_forget = None;
         self.error = None;
         if page == SettingsPage::LookAround
@@ -1028,7 +1048,23 @@ impl View {
         {
             self.refresh_bot_suggestions(bot_id, cx);
         }
+        // Tools shows the relay's live servers and resumes OAuth polls (DESK-14).
+        if page == SettingsPage::Tools {
+            self.refresh_tool_relay_status(cx);
+        }
         cx.notify();
+    }
+
+    /// Saves what the page being left still holds (a typed Look for, an inline rename, a
+    /// SOUL.md draft) before its inputs are dropped, so Back never loses an edit (DESK-13).
+    pub(super) fn flush_settings_page_edits(&mut self, next: SettingsPage, cx: &mut Context<Self>) {
+        if self.settings.page == SettingsPage::Soul && next != SettingsPage::Soul {
+            self.flush_unsaved_soul_edits(cx);
+        }
+        if self.settings.page == SettingsPage::LookAround && next != SettingsPage::LookAround {
+            self.flush_look_focus_edit(cx);
+        }
+        self.commit_inline_name_edit(cx);
     }
 
     fn render_settings_row(
@@ -1047,6 +1083,7 @@ impl View {
             value,
             end,
             open,
+            tooltip,
         } = row;
         let has_detail = detail.is_some();
         let has_value = value.is_some();
@@ -1100,11 +1137,9 @@ impl View {
             div()
                 .ml_auto()
                 .min_w_0()
-                .h(px(16.))
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .truncate()
                 .text_size(ui::TEXT_SM)
-                .line_height(px(16.))
+                .line_height(relative(1.33))
                 .text_color(p.muted_foreground)
                 .child(v)
         });
@@ -1137,6 +1172,10 @@ impl View {
             .flex()
             .items_center()
             .gap(px(10.))
+            .when_some(tooltip, |d, tip| {
+                let tip_id = format!("{id}-tip");
+                d.tooltip(move |w, cx| ui::tooltip_view(tip_id.clone(), tip.clone(), w, cx))
+            })
             .aria_label(title);
         let click = |open: Open| {
             cx.listener(
@@ -1359,7 +1398,7 @@ impl View {
         cx.notify();
     }
 
-    fn commit_inline_name_edit(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn commit_inline_name_edit(&mut self, cx: &mut Context<Self>) {
         if !self.settings.inline_name_editing {
             return;
         }
@@ -1672,6 +1711,14 @@ impl View {
                 },
                 cx,
             )),
+            // Krill's own schedules: reachable even before the first one exists (DESK-12).
+            Row::new(
+                "bot-settings-schedules",
+                Some(ui::icons::CALENDAR_CLOCK_SVG),
+                text::SV_SCHEDULES.get(),
+            )
+            .value(Some(count(bot.schedules.len())))
+            .opens(Open::Page(SettingsPage::Schedules)),
         ];
 
         let stale_bot = bot.clone();

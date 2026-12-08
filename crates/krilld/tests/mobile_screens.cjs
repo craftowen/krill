@@ -5468,7 +5468,8 @@ async function mobileBotAndModelSweepRegressions(){
  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
  const effSel=eaBody.descendants().filter(n=>n.tagName==='SELECT')[2];
  const effVals=effSel.children.map(o=>o.value);
- assert(effVals.includes('none')&&effVals.includes('minimal')&&effVals.includes('ultra'),'MOB-11: agy effort select includes none, minimal, ultra');
+ // MOB-13: agy efforts follow the selected family's catalog (gemini-4-carbon only ships -high here).
+ assert.deepEqual(effVals,['','high'],'MOB-13: agy effort select offers only the family efforts from the catalog');
  // MOB-10 + MOB-6D: refresh loads live working session -> syncs s.working onto Done session -> bots.sessions.stop calls syncTabBar.
  workspaceSessions=[{session_id:501,bot_id:'b1',live:true,working:true,kind:'home',label:'Home'}];
  f.state.sessions.set(501,{id:501,agent:'agy',state:'Done',exited:false});
@@ -5654,5 +5655,101 @@ async function botLinkedProjectRegressions(){
  }
  console.log('PASS botLinkedProjectRegressions: mobile create + settings linked project & ko i18n');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function botUxFinishRegressions(){
+ // Core complaint: a needs_you item must always offer a way to answer, and answering must call bots.item.answer.
+ const now=Date.now();
+ const botsList=[{id:'b1',slug:'krill',name:'Krill',agent_id:'claude',schedules:[]}];
+ const itemsList=[
+  {uid:'it-fallback',owner_bot_id:'b1',title:'Release decision',status:'needs_you',events:[
+   {id:40,kind:'commented',actor:{bot:{bot_id:'b1'}},text:'CI still queued. 오웬에게 (1, 추천) 새 SHA로 v0.4.26 즉시 출고 vs (2) GitHub 큐 만료 대기 후 v0.4.25 게시',decisions:[],created_at_ms:now-5000},
+  ]},
+  {uid:'it-open',owner_bot_id:'b1',title:'Two questions',status:'needs_you',events:[
+   {id:50,kind:'commented',actor:{bot:{bot_id:'b1'}},text:'Two questions',decisions:[
+    {question:'Target env?',options:['Staging','Prod'],recommended:0,multi:false},
+    {question:'Release note title?',options:[],multi:false},
+   ],created_at_ms:now-9000},
+   {id:51,kind:'commented',actor:{owner:{device:'mac'}},text:'Target env? → Staging',decisions:[],created_at_ms:now-8000},
+  ]},
+ ];
+ let soulTruncated=true;
+ const f=fixture('bots',{
+  route:{botId:'b1'},
+  state:{snapshot:{capabilities:{bots:true}}},
+  rpc:req=>{
+   if(req.action==='bots.list')return {bots:botsList};
+   if(req.action==='bots.items')return {items:itemsList};
+   if(req.action==='bots.offers.list')return {offers:[{offer_id:'off-1',bot_id:'b1',name:'Deploy Bot',purpose:'Ship releases',created:null,dismissed:false}]};
+   if(req.action==='bots.soul.get')return {content:'half soul',truncated:soulTruncated};
+   if(req.action==='bots.memory.get')return {content:'memory'};
+   if(req.action==='bots.sessions.list')return {sessions:[]};
+   if(req.action==='bots.groups.list')return {groups:[]};
+   if(req.action==='bots.access.list')return {requests:[]};
+   if(req.action==='bots.connectors.status')return {statuses:[]};
+   if(req.action==='bots.suggestions.list')return {suggestions:[]};
+   return {ok:true};
+  },
+ });
+ f.ctx.closeSheet=()=>{};
+ await f.flush();
+ await f.find('.bot-panel-btn').action();
+ const panel=f.ctx.el('div');
+ f.sheets.at(-1)[3](panel,new AbortController().signal);
+ await f.flush();
+ assert(f.calls.some(c=>c.action==='bots.items.mark_opened'&&c.bot_id==='b1'&&c.up_to_event_id==='51'),'MOB-7/FLOW-9: opening Work marks bot items opened');
+
+ // MOB-4: text-only needs_you is auto-expanded and its numbered choices become buttons that answer the item.
+ const fbCard=panel.descendants().find(n=>n.dataset?.item==='it-fallback');
+ assert.equal(fbCard.querySelector('.bot-item-details').hidden,false,'MOB-4: text-only needs_you reply box is visible without tapping Details');
+ const choiceBtns=fbCard.querySelector('.bot-fallback-choices').querySelectorAll('button');
+ assert.deepEqual(choiceBtns.map(b=>b.getAttribute('aria-label')),['새 SHA로 v0.4.26 즉시 출고','GitHub 큐 만료 대기 후 v0.4.25 게시']);
+ assert(choiceBtns[0].textContent.includes('Recommended')&&!choiceBtns[1].textContent.includes('Recommended'),'(1, 추천) marks only the first choice recommended');
+ f.calls.length=0;
+ await choiceBtns[0].action();
+ assert(f.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='it-fallback'&&c.answer_text==='새 SHA로 v0.4.26 즉시 출고'),'fallback choice answers through bots.item.answer');
+ assert(!f.calls.some(c=>c.action==='bots.item.update'),'fallback choice never posts a plain comment');
+
+ // MOB-2: open-ended decision gets its own input with decision_id; partial answers offer Send anyway (skip_remaining).
+ const openCard=panel.descendants().find(n=>n.dataset?.item==='it-open');
+ const openForm=openCard.querySelector('.bot-decision-open-form');
+ assert(openForm,'MOB-2: open-ended decision renders an inline input');
+ const openInput=openForm.querySelector('input');
+ assert.equal(openInput.dataset.autofocus,'false');
+ openInput.value='Krill 0.4.26';
+ f.calls.length=0;
+ await openForm.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Send').action();
+ assert(f.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='it-open'&&c.decision_id==='50:1'&&c.answer_text==='Release note title? → Krill 0.4.26'),'open-ended answer carries its decision_id');
+ const anyway=openCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Send anyway');
+ assert(anyway,'MOB-2: partially answered multi-question shows Send anyway');
+ f.calls.length=0;
+ await anyway.action();
+ assert(f.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='it-open'&&c.skip_remaining===true&&c.answer_text==='Target env? → Staging'),'Send anyway resolves the ask with skip_remaining');
+ // MOB-2: free text in the card box targets an open decision instead of closing the whole ask.
+ const cardArea=openCard.querySelector('textarea');
+ cardArea.value='Use the short title';
+ f.calls.length=0;
+ await openCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Send answer').action();
+ assert(f.calls.some(c=>c.action==='bots.item.answer'&&c.decision_id==='50:1'&&c.answer_text==='Release note title? → Use the short title'),'free text keeps earlier answers by targeting the open decision');
+
+ // MOB-3: pending offers render and can be dismissed.
+ assert(panel.textContent.includes('Deploy Bot')&&panel.textContent.includes('Ship releases'),'MOB-3: pending bot offer shown in Work tab');
+ f.calls.length=0;
+ await panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Not now').action();
+ assert(f.calls.some(c=>c.action==='bots.offers.resolve'&&c.offer_id==='off-1'&&c.created===undefined),'Not now dismisses the offer');
+
+ // MOB-1: truncated SOUL.md is read-only and cannot be saved.
+ await panel.descendants().find(n=>n.dataset?.botTab==='settings').action();
+ await f.flush();
+ const soulArea=panel.querySelectorAll('textarea').find(n=>n.getAttribute('aria-label')==='Soul');
+ assert.equal(soulArea.readOnly,true,'MOB-1: truncated SOUL.md is read-only');
+ assert.equal(panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Save Soul').disabled,true,'MOB-1: Save Soul disabled when truncated');
+ assert.equal(panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Save Memory').disabled,false,'untruncated MEMORY.md stays editable');
+ // Settings: profile first, Delete Bot last (after Soul & Memory).
+ const labels=panel.descendants().filter(n=>n.tagName==='STRONG'||n.tagName==='H2').map(n=>n.textContent);
+ assert(labels.indexOf('Bot profile')<labels.indexOf('Bot status'),'Bot profile row leads Settings');
+ assert(labels.indexOf('Delete Bot')>labels.indexOf('Soul & Memory'),'Delete Bot sits at the end of Settings');
+ assert.equal(labels.filter(l=>l==='Linked project').length,1,'Linked project row appears once');
+ f.abort.abort();
+ console.log('PASS bot UX finish regressions: MOB-1/2/3/4/7 needs-you answers, fallback choices, send anyway, offers, truncated docs, settings order');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

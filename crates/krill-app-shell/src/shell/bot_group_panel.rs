@@ -368,9 +368,16 @@ impl Shell {
                                             .flex()
                                             .items_center()
                                             .gap_2()
-                                            .child(div().flex_1().truncate().child(name.clone()))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
                                                     .text_size(ui::TEXT_XS)
                                                     .text_color(p.muted_foreground)
                                                     .child(count.clone()),
@@ -637,7 +644,7 @@ impl Shell {
                         .separator()
                         .item(
                             PopupMenuItem::new(text::GRP_DELETE_MENU.get())
-                                .icon(IconName::Delete)
+                                .icon(Icon::default().data(ui::icons::TRASH_SVG))
                                 .on_click(move |_, _, cx| {
                                     t3.update(cx, |s, cx| {
                                         s.bot_ui.delete_group = Some((h3.clone(), g3.clone()));

@@ -3159,10 +3159,11 @@ function syncAgent() {
 const context = scope(),
 agent = chatAgent(),
 exitedBot = Boolean(botSession && isSessionExited()),
-botMeta = exitedBot ? opts.getBotModel?.() || null : null,
+botMeta = botSession ? opts.getBotModel?.() || null : null,
 status = matchesChatAgent(entry.composerStatus?.agent) ? entry.composerStatus : null,
 currentEntryModel = entry.model?.agent === agent && entry.model.scope === context ? entry.model : null,
 currentModel = currentEntryModel?.label || null,
+useBotFallback = !currentModel && !status?.model_label && !status?.model,
 observedModel =
 currentModel ||
 status?.model_label ||
@@ -3173,7 +3174,7 @@ null,
 observedEffort =
 currentEntryModel?.effort ||
 status?.effort ||
-botMeta?.effort ||
+(useBotFallback ? botMeta?.effort : null) ||
 null,
 effortKey = String(observedEffort || "").toLowerCase(),
 hasEffort = Boolean(observedEffort && (EFFORT_SHORT.has(effortKey) || EFFORT_LABELS.has(effortKey))),

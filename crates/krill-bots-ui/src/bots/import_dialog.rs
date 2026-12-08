@@ -30,6 +30,7 @@ use super::picture_picker::PictureState;
 use super::rpc::{BotRpcCall, call_checked, unexpected_response_error};
 use super::{OpenBotHome, View, avatar};
 use crate::hosts::HostId;
+use crate::i18n::catalog::bot_misc_ux as misc_text;
 use crate::i18n::catalog::import_bot as text;
 use crate::ui;
 
@@ -62,6 +63,9 @@ pub(super) struct ImportDialog {
     /// The name as typed; `None` follows the pick (or stays blank for previously imported sources).
     pub name_input: Option<gpui::Entity<InputState>>,
     pub typed: Option<String>,
+    /// The name field's live text while an IME composition (e.g. a Korean syllable) is still
+    /// marked; preedit does not emit `InputEvent::Change`, so `typed` alone would lag behind.
+    pub composing_name: Option<String>,
     pub reply_input: Option<gpui::Entity<TextareaState>>,
     pub filter_input: Option<gpui::Entity<InputState>>,
     pub clear_filter_pending: bool,
@@ -91,6 +95,7 @@ impl ImportDialog {
             picked: None,
             name_input: None,
             typed: None,
+            composing_name: None,
             reply_input: None,
             filter_input: None,
             clear_filter_pending: false,
@@ -177,6 +182,33 @@ pub(super) fn export_kickoff(
         out.push_str(reply.trim());
     }
     out
+}
+
+/// Longest bot name the footer CTA interpolates before eliding (`Create “…”` / `Update …`), so
+/// a 64-byte name never pushes the button past the 448px dialog edge (DESK-18).
+const CTA_NAME_MAX_CHARS: usize = 20;
+
+/// The name as the footer button shows it: trimmed and elided past [`CTA_NAME_MAX_CHARS`].
+fn cta_name(name: &str) -> String {
+    let name = name.trim();
+    if name.chars().count() <= CTA_NAME_MAX_CHARS {
+        return name.to_owned();
+    }
+    let mut out: String = name.chars().take(CTA_NAME_MAX_CHARS - 1).collect();
+    out.truncate(out.trim_end().len());
+    out.push('…');
+    out
+}
+
+/// The bots dialog frame (`shell.rs`) draws a 1px border on each side inside `page_modal_size`.
+const IMPORT_FRAME_BORDER: Pixels = px(2.);
+
+/// The import view's height cap: Orca's 760px, but never taller than the window's modal frame,
+/// so the footer stays on screen and the body scrolls instead (DESK-2).
+pub(super) fn import_view_max_height(viewport: gpui::Size<Pixels>) -> Pixels {
+    (ui::page_modal_size(viewport).height - IMPORT_FRAME_BORDER)
+        .min(px(760.))
+        .max(px(0.))
 }
 
 fn initial(name: &str) -> String {
@@ -268,6 +300,18 @@ impl View {
             None => (self.rpc.clone(), self.host.clone()),
         };
         let is_local = host_id.is_local();
+        if self
+            .import_dialog
+            .scan_host
+            .as_ref()
+            .is_some_and(|prev| *prev != host_id)
+        {
+            // A pick, a typed name or the bot list from the previous computer mean nothing here.
+            self.import_dialog.picked = None;
+            self.import_dialog.typed = None;
+            self.import_dialog.composing_name = None;
+            self.import_dialog.host_bots.clear();
+        }
         self.import_dialog.scan_host = Some(host_id.clone());
         self.import_dialog.scanning = true;
         self.import_dialog.scanned = false;
@@ -418,6 +462,9 @@ impl View {
     }
 
     fn import_name(&self, cx: &gpui::App) -> String {
+        if let Some(live) = &self.import_dialog.composing_name {
+            return live.clone();
+        }
         if let Some(t) = &self.import_dialog.typed {
             return t.clone();
         }
@@ -453,12 +500,23 @@ impl View {
                             secondary: false,
                             shift: false,
                         } if !crate::jump::entity_input_is_composing(inp, window, cx) => {
-                            this.submit_import_or_update(cx);
+                            this.submit_import_in(window, cx);
                         }
                         _ => {}
                     },
                 );
             self.import_dialog.subs.push(sub);
+            // IME preedit only notifies the input: mirror its live text so the CTA label and
+            // enabled state follow a marked Korean syllable before it is committed (DESK-2).
+            let observe = cx.observe_in(&input, window, |this, inp, window, cx| {
+                let composing = crate::jump::entity_input_is_composing(&inp, window, cx);
+                let next = composing.then(|| inp.read(cx).value().to_string());
+                if next != this.import_dialog.composing_name {
+                    this.import_dialog.composing_name = next;
+                    cx.notify();
+                }
+            });
+            self.import_dialog.subs.push(observe);
             input.update(cx, |s, cx| s.focus(window, cx));
             self.import_dialog.name_input = Some(input);
         }
@@ -535,7 +593,13 @@ impl View {
         if let Some(filter) = self.import_dialog.filter_input.clone() {
             crate::i18n::sync_input_placeholder(&filter, text::FILTER.get(), window, cx);
         }
-        if self.import_dialog.typed.is_some() {
+        if self.import_dialog.typed.is_some() || self.import_dialog.composing_name.is_some() {
+            return;
+        }
+        // Never overwrite a marked (uncommitted) IME syllable with the pick's name.
+        if let Some(input) = self.import_dialog.name_input.clone()
+            && crate::jump::entity_input_is_composing(&input, window, cx)
+        {
             return;
         }
         let target = self.import_name(cx);
@@ -546,6 +610,22 @@ impl View {
             // Setting value emits Change; stay un-typed so it continues tracking the selection.
             self.import_dialog.typed = None;
         }
+    }
+
+    /// Submit from the UI (button or Enter): commits a marked IME syllable in the name field
+    /// first so `Create` uses what the user sees, like `GroupDialog::submit_in`.
+    pub(super) fn submit_import_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.import_dialog.name_input.clone() {
+            let was_composing = self.import_dialog.composing_name.take().is_some()
+                || crate::jump::entity_input_is_composing(&input, window, cx);
+            input.update(cx, |s, cx| {
+                gpui::EntityInputHandler::unmark_text(s, window, cx);
+            });
+            if was_composing {
+                self.import_dialog.typed = Some(input.read(cx).value().to_string());
+            }
+        }
+        self.submit_import_or_update(cx);
     }
 
     pub(super) fn submit_import_or_update(&mut self, cx: &mut Context<Self>) {
@@ -598,6 +678,10 @@ impl View {
     /// new bot initialized with the export folder + reply kickoff.
     pub(super) fn create_imported_bot(&mut self, cx: &mut Context<Self>) {
         if self.import_dialog.creating {
+            return;
+        }
+        // A chosen photo still decoding would silently fall back to the mascot (DESK-2).
+        if self.import_dialog.picture.is_reading() {
             return;
         }
         let name = self.import_name(cx).trim().to_owned();
@@ -873,6 +957,7 @@ impl View {
             }
             None => (self.host.is_local(), false, true),
         };
+        let picture_reading = self.import_dialog.picture.is_reading();
         let missing: Option<String> = if exporting && !setup_local {
             Some(text::EXPORT_NOT_ON_SERVER.get().to_owned())
         } else if exporting && export_path.is_none() {
@@ -881,6 +966,12 @@ impl View {
             None
         } else if trimmed.is_empty() && again.is_none() {
             Some(text::NAME_IT.get().to_owned())
+        } else if picture_reading && again.is_none() {
+            Some(
+                crate::i18n::catalog::bots::NB_VAL_PICTURE_LOADING
+                    .get()
+                    .to_owned(),
+            )
         } else {
             None
         };
@@ -892,7 +983,11 @@ impl View {
             } else {
                 pick_opt.is_some()
             };
-        let can_create = ready && !self.import_dialog.creating && !setup_blocked && has_agents;
+        let can_create = ready
+            && !self.import_dialog.creating
+            && !setup_blocked
+            && has_agents
+            && !picture_reading;
 
         let (old_initial, old_label) = if exporting {
             match &export_path {
@@ -1024,6 +1119,24 @@ impl View {
         );
 
         let name_input = self.import_dialog.name_input.clone();
+        let intake_error = self.import_dialog.picture.intake_error().map(|err| {
+            div()
+                .id("bot-import-picture-error")
+                .debug_selector(|| "bot-import-picture-error".into())
+                .role(gpui::Role::Alert)
+                .mt_1()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(ui::TEXT_XS)
+                .text_color(p.destructive)
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .size(px(ui::ICON_MD))
+                        .text_color(p.destructive),
+                )
+                .child(err.message())
+        });
         let name_field = div()
             .flex()
             .flex_col()
@@ -1033,6 +1146,7 @@ impl View {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(Input::new(&i).large())
             }))
+            .children(intake_error)
             .child(suggestion_row);
 
         let body: AnyElement = if exporting {
@@ -1116,17 +1230,21 @@ impl View {
                 let bot_name = bot.name;
                 ui::primary(
                     "bot-import-update",
-                    text::UPDATE_BOT.format(&[("bot", &bot_name)]),
+                    text::UPDATE_BOT.format(&[("bot", &cta_name(&bot_name))]),
                 )
                 .debug_selector(|| "bot-import-update".into())
                 .small()
+                .flex_none()
+                .when(cta_name(&bot_name) != bot_name.trim(), |b| {
+                    b.tooltip(text::UPDATE_BOT.format(&[("bot", &bot_name)]))
+                })
                 .disabled(self.import_dialog.creating || setup_blocked)
-                .on_click(cx.listener(|this, _, _, cx| this.submit_import_or_update(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.submit_import_in(window, cx)))
             } else {
                 let idle_label = if trimmed.is_empty() {
                     text::CREATE.get().to_owned()
                 } else {
-                    text::CREATE_NAMED.format(&[("name", &trimmed)])
+                    text::CREATE_NAMED.format(&[("name", &cta_name(&trimmed))])
                 };
                 ui::button_with_reserved_label(
                     "bot-import-create",
@@ -1137,8 +1255,12 @@ impl View {
                 .primary()
                 .debug_selector(|| "bot-import-create".into())
                 .small()
+                .flex_none()
+                .when(cta_name(&trimmed) != trimmed, |b| {
+                    b.tooltip(text::CREATE_NAMED.format(&[("name", &trimmed)]))
+                })
                 .disabled(!can_create)
-                .on_click(cx.listener(|this, _, _, cx| this.submit_import_or_update(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.submit_import_in(window, cx)))
             });
 
         div()
@@ -1146,7 +1268,7 @@ impl View {
             .debug_selector(|| "bots-import-view".into())
             .relative()
             .w_full()
-            .max_h(px(760.))
+            .max_h(import_view_max_height(window.viewport_size()))
             .flex()
             .flex_col()
             .gap_4()
@@ -1600,7 +1722,25 @@ impl View {
                 Some(i),
             ));
         }
-        if !chosen {
+        if chosen {
+            // Keep the picker reachable after the first chip: the export folder often comes
+            // after a loose file, or needs extra files next to it (DESK-2).
+            drop_list = drop_list.child(
+                div()
+                    .id("bot-import-add-more")
+                    .debug_selector(|| "bot-import-add-more".into())
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .self_start()
+                    .cursor_pointer()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .hover(|d| d.text_color(p.foreground))
+                    .focus_visible(|d| d.text_color(p.foreground).underline())
+                    .child(misc_text::IMPORT_ADD_MORE.get())
+                    .on_click(cx.listener(|_, _, _, cx| Self::pick_export_folder(cx))),
+            );
+        } else {
             drop_list = drop_list.child(
                 div()
                     .rounded(ui::RADIUS_LG)
@@ -1776,6 +1916,9 @@ mod tests {
         vcx.run_until_parked();
         vcx.simulate_keystrokes("tab");
         vcx.run_until_parked();
+        // DESK-2: with a folder chosen, the picker stays reachable as a compact link.
+        assert!(vcx.debug_bounds("bot-import-add-more").is_some());
+        assert!(vcx.debug_bounds("bot-import-choose-folder").is_none());
         vcx.update(|_, cx| {
             assert_eq!(
                 view.read(cx).import_name(cx),
@@ -1898,8 +2041,12 @@ mod tests {
 
         // Switch import host to Studio (2 candidates): scan_import_host must clear filter_input
         // and show both remote candidates.
+        let old_bot = BotConfig::new(BotId::new("old-local").unwrap(), "Old", "claude", 1).unwrap();
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
+                v.import_dialog.picked = Some("Hermes:default:/fake/Alpha11".to_owned());
+                v.import_dialog.typed = Some("Typed on local".to_owned());
+                v.import_dialog.host_bots = vec![old_bot.clone()];
                 let setup = v.import_dialog.runs_on.as_mut().unwrap();
                 setup.host_id = remote_host.clone();
                 setup.host_is_local = false;
@@ -1908,6 +2055,18 @@ mod tests {
             });
         });
         vcx.run_until_parked();
+        vcx.read_entity(&view, |v, _| {
+            // DESK-18: the previous host's pick, typed name and bot list are dropped.
+            assert_ne!(
+                v.import_dialog.picked.as_deref(),
+                Some("Hermes:default:/fake/Alpha11")
+            );
+            assert_ne!(v.import_dialog.typed.as_deref(), Some("Typed on local"));
+            assert!(
+                !v.import_dialog.host_bots.iter().any(|b| b.id == old_bot.id),
+                "host switch must not keep the previous host's bots"
+            );
+        });
         vcx.read_entity(&view, |v, cx| {
             assert!(
                 v.import_dialog
@@ -2273,5 +2432,184 @@ mod tests {
             1,
             "Escape must emit Close after host target change clears import_dialog.creating"
         );
+    }
+
+    #[test]
+    fn cta_name_elides_long_bot_names_only() {
+        assert_eq!(cta_name("  Sage  "), "Sage");
+        let exact: String = "a".repeat(CTA_NAME_MAX_CHARS);
+        assert_eq!(cta_name(&exact), exact);
+        let long = "Research desk for the quarterly planning group";
+        let shown = cta_name(long);
+        assert!(shown.ends_with('…'), "{shown}");
+        assert!(shown.chars().count() <= CTA_NAME_MAX_CHARS, "{shown}");
+        // Multi-byte names are cut on char boundaries.
+        let ko = "가".repeat(40);
+        assert_eq!(cta_name(&ko).chars().count(), CTA_NAME_MAX_CHARS);
+    }
+
+    #[test]
+    fn import_view_height_never_exceeds_the_window_modal_frame() {
+        for (w, h) in [(900., 600.), (1200., 700.), (1400., 1200.), (500., 300.)] {
+            let viewport = gpui::size(px(w), px(h));
+            let max = import_view_max_height(viewport);
+            assert!(max <= px(760.), "{w}x{h}: {max:?}");
+            assert!(
+                max <= ui::page_modal_size(viewport).height - IMPORT_FRAME_BORDER,
+                "{w}x{h}: {max:?} must fit inside the bordered modal frame (DESK-2)"
+            );
+        }
+        // Short windows (< ~824px) get less than Orca's 760px so the footer stays visible.
+        assert!(import_view_max_height(gpui::size(px(900.), px(700.))) < px(760.));
+    }
+
+    /// DESK-2/18: a marked Korean syllable in the name field counts as the name before it is
+    /// committed (Create instead of Update, never overwritten by the pick sync), submitting
+    /// commits it, and a still-decoding picture blocks Create.
+    #[gpui::test]
+    fn import_name_follows_ime_preedit_and_picture_reading_blocks_create(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let existing = BotConfig::new(
+            BotId::new("existing-bot").unwrap(),
+            "Existing",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let created = BotConfig::new(
+            BotId::new("imported-bot").unwrap(),
+            "Imported",
+            "claude",
+            1_700_000_000_001,
+        )
+        .unwrap();
+        let candidate = ExternalBotCandidate {
+            app: ExternalBotSourceApp::Hermes,
+            agent: "default".to_owned(),
+            name: "Imported".to_owned(),
+            path: "/fake/hermes-ime".to_owned(),
+            soul_preview: None,
+        };
+        let imported_src = (candidate.path.clone(), existing.id.clone());
+        let creates = Arc::new(AtomicUsize::new(0));
+
+        let candidate_rpc = candidate.clone();
+        let existing_rpc = existing.clone();
+        let created_rpc = created.clone();
+        let imported_src_rpc = imported_src.clone();
+        let creates_rpc = creates.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![existing_rpc.clone()])),
+            BotRpcRequest::ImportExternalBots { .. } => Ok(BotRpcResponse::ImportedExternalBots {
+                candidates: vec![candidate_rpc.clone()],
+                imported: vec![created_rpc.clone()],
+            }),
+            BotRpcRequest::ListImportedSources => Ok(BotRpcResponse::ImportedSources(vec![
+                imported_src_rpc.clone(),
+            ])),
+            BotRpcRequest::CreateBotV2(_) | BotRpcRequest::ImportExternalBotCopy { .. } => {
+                creates_rpc.fetch_add(1, Ordering::SeqCst);
+                Ok(BotRpcResponse::Bot(Box::new(created_rpc.clone())))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let events: Arc<Mutex<Vec<OpenBotHome>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sub = Arc::clone(&events);
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            let mut v = View::with_rpc(rpc.clone(), None, cx);
+            v.bots = vec![existing.clone()];
+            v.screen = super::super::Screen::Import;
+            v.import_dialog.runs_on = Some(BotAgentSetup::from_hosts(
+                vec![HostChoice {
+                    id: HostId::Local,
+                    label: "Local".into(),
+                    rpc: rpc.clone(),
+                }],
+                View::import_runs_on_mut,
+                cx,
+            ));
+            v
+        });
+        vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &OpenBotHome, _| {
+                events_sub.lock().unwrap().push(ev.clone());
+            })
+            .detach();
+        });
+        vcx.simulate_resize(gpui::size(px(900.), px(780.)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.import_dialog.picked = Some(pick_key(&candidate));
+                v.import_dialog.typed = None;
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        // Re-importing an unchanged pick offers "Update <bot>".
+        assert!(vcx.debug_bounds("bot-import-update").is_some());
+
+        let input = vcx.update(|_, cx| view.read(cx).import_dialog.name_input.clone().unwrap());
+        vcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                    s, None, "새", None, window, cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(view.read(cx).import_name(cx), "새");
+            assert_eq!(
+                input.read(cx).value().as_ref(),
+                "새",
+                "re-render must not overwrite the marked syllable with the pick's name"
+            );
+        });
+        assert!(vcx.debug_bounds("bot-import-create").is_some());
+        assert!(vcx.debug_bounds("bot-import-update").is_none());
+
+        // A picture still decoding blocks Create (it would silently fall back to the mascot).
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.import_dialog.picture.set_reading_for_test(true);
+                v.submit_import_in(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(creates.load(Ordering::SeqCst), 0);
+        assert!(events.lock().unwrap().is_empty());
+        vcx.update(|window, cx| {
+            let v = view.read(cx);
+            assert_eq!(
+                v.import_dialog.typed.as_deref(),
+                Some("새"),
+                "submit commits"
+            );
+            assert!(!crate::jump::entity_input_is_composing(&input, window, cx));
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.import_dialog.picture.set_reading_for_test(false);
+                v.submit_import_in(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
+        let got = events.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].bot_id, created.id);
+        assert!(!got[0].as_draft, "a new name creates, it does not update");
     }
 }

@@ -403,7 +403,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn group_hover_card(
+    pub(super) fn group_hover_card(
         &self,
         summary: &SidebarGroup,
         facts: &GroupFacts,
@@ -1044,22 +1044,30 @@ impl Shell {
         };
         let host_owned = host.clone();
         self.bot_ui.delete_group = None;
-        self.sidebar_groups
-            .retain(|s| !(s.host == host_owned && s.group.id == group_id));
-        if let Some(entry) = self.bot_ui.hosts.get_mut(&host_owned) {
-            entry.groups.retain(|s| s.group.id != group_id);
-        }
-        self.close_panes_for_group(&host_owned, &group_id, cx);
         cx.notify();
+        // DESK-30: keep sidebar state and open group tabs intact until `DeleteGroup` succeeds
+        // so a transient RPC failure never destroys the user's open tabs.
+        let gid_done = group_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { call_checked(&rpc, &BotRpcRequest::DeleteGroup { group_id }) })
                 .await;
             this.update(cx, |this, cx| {
-                if let Err(err) = res {
-                    this.notice = Some(err);
-                    cx.notify();
+                match res {
+                    Ok(_) => {
+                        this.sidebar_groups
+                            .retain(|s| !(s.host == host_owned && s.group.id == gid_done));
+                        if let Some(entry) = this.bot_ui.hosts.get_mut(&host_owned) {
+                            entry.groups.retain(|s| s.group.id != gid_done);
+                        }
+                        this.close_panes_for_group(&host_owned, &gid_done, cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.notice = Some(err);
+                        cx.notify();
+                    }
                 }
                 this.refresh_bots_for_host(&host_owned, true, cx);
             })

@@ -69,12 +69,15 @@ Items Inbox:
   items [<bot>] [ls [--status planned|working|waiting|needs_you|done|canceled] [--all]
                     [--include-snoozed] [--limit <N>] [--cursor <c> | --page <N>]
                  | show <item-id>
-                 | add <title> [--body <text>] [--done-means <text>] [--status <st>] [--note <text>] [--link <kind:target>...]
+                 | add <title> [--body <text>] [--done-means <text>] [--status <st>] [--note <text>]
+                       [--comment <c> | --comment-file <path>]
+                       [--ask <q> | --question <q> [--option <opt>... [--recommended <idx>] [--multi]]]
+                       [--link <kind:target>...]
                  | update <item-id> [--status <st>] [--note <text>] [--title <t>] [--body <b>] [--done-means <d>]
-                          [--comment <c>] [--close-note <n>] [--snooze <until>|--unsnooze]
-                          [--ask <q> | --question <q> [--option <opt>... [--recommended <idx>]]]
+                          [--comment <c> | --comment-file <path>] [--close-note <n>] [--snooze <until>|--unsnooze]
+                          [--ask <q> | --question <q> [--option <opt>... [--recommended <idx>] [--multi]]]
                  | answer <item-id> [--text <str> | --option <idx>] [--decision-id <id>] [--request-id <id>]
-                 | comment <item-id> <text> [--author <name>]
+                 | comment <item-id> (<text> | --text <text> | --text-file <path>) [--author <name>]
                  | snooze <item-id> <until> | unsnooze <item-id>
                  | link <item-id> (<dispatch|pr|url|file> <target> | <kind>:<target>)
                  | done <item-id> [--note <text>] | cancel <item-id> [--note <text>]] [--json]

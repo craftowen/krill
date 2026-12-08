@@ -102,6 +102,29 @@ impl BotPanelTab {
             Self::Files => "bot-panel-tab-files",
         }
     }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Home => 0,
+            Self::Connectors => 1,
+            Self::Chats => 2,
+            Self::Files => 3,
+        }
+    }
+
+    /// The tab `delta` places along the tab list, wrapping at either end (arrow keys).
+    pub(super) fn step(self, delta: isize) -> Self {
+        let n = Self::ALL.len().cast_signed();
+        let at = (self.index().cast_signed() + delta).rem_euclid(n);
+        Self::ALL[at.cast_unsigned()]
+    }
+}
+
+/// At or below this panel width the tab list shows icons only (DESK-8).
+const COMPACT_TABS_WIDTH: f32 = 260.;
+
+pub(super) fn compact_panel_tabs(width: f32) -> bool {
+    width <= COMPACT_TABS_WIDTH
 }
 
 /// At or below this width the header says the short "Next 8:00 PM" (Orca `@max-[284px]`).
@@ -139,6 +162,8 @@ pub(super) struct BotPanel {
     pub home_chrome: HomeChrome,
     /// A draft for this bot's Home Chat composer, put in once its chat is on screen.
     pub pending_draft: Option<(HostId, BotId, String)>,
+    /// One focus handle per tab, so arrow keys move focus along the tab list (DESK-8).
+    pub tab_focus: Vec<gpui::FocusHandle>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -151,6 +176,22 @@ pub(super) struct HomeChrome {
     pub settings_subpage: Option<&'static str>,
     pub group_filter: krill_bots_ui::bots::GroupItemsFilter,
     pub group_filter_counts: (Vec<(BotId, usize)>, usize),
+}
+
+/// Prefer the session's live activity timestamp (`since_unix_ns`) over its creation timestamp
+/// (`created_at_ms`), matching the left sidebar's `ChatFacts.at_ms` (DESK-24).
+pub(super) fn chat_activity_secs(since_unix_ns: Option<u64>, created_at_ms: u64) -> u64 {
+    let at_ms = since_unix_ns
+        .map(|ns| ns / 1_000_000)
+        .filter(|&at| at > 0)
+        .unwrap_or(created_at_ms);
+    at_ms / 1000
+}
+
+/// Right-panel `Rerun` and `Take over workspace` only apply to non-Home chats of unpaused bots
+/// (DESK-24).
+pub(super) const fn chat_allows_rerun_or_takeover(is_home: bool, bot_paused: bool) -> bool {
+    !is_home && !bot_paused
 }
 
 /// How a bot chat is named: Home Chat for the Home Chat (krilld lists it first), else its own
@@ -430,6 +471,13 @@ impl Shell {
     }
 
     fn set_bot_panel_tab(&mut self, tab: BotPanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        // DESK-8: Home again from inside Settings or an open item goes back to Home's root.
+        if tab == BotPanelTab::Home && self.bot_ui.panel.tab == BotPanelTab::Home {
+            self.bot_ui.panel.settings = None;
+            if let Some(view) = &self.bot_ui.panel.view {
+                view.update(cx, krill_bots_ui::bots::View::close_home_item);
+            }
+        }
         self.bot_ui.panel.tab = tab;
         match tab {
             BotPanelTab::Files => self.diff.update(cx, |d, cx| d.show_files(window, cx)),
@@ -500,6 +548,8 @@ impl Shell {
             .is_some_and(|(h, id, _)| h != &host || id != &bot.id);
         if switched_bot {
             self.bot_ui.panel.older_chats_limit = 0;
+            // DESK-8: another bot opens on its Home, never inside the last bot's settings.
+            self.bot_ui.panel.settings = None;
             if !self.bot_ui.panel.chat_query.is_empty() {
                 self.bot_ui.panel.chat_query.clear();
                 if let Some((input, _)) = &self.bot_ui.panel.chat_search {
@@ -634,6 +684,10 @@ impl Shell {
                 }
             }
         };
+        if self.bot_ui.panel.tab_focus.len() != BotPanelTab::ALL.len() {
+            self.bot_ui.panel.tab_focus =
+                BotPanelTab::ALL.iter().map(|_| cx.focus_handle()).collect();
+        }
         div()
             .id("bot-panel")
             .debug_selector(|| "bot-panel".into())
@@ -647,7 +701,7 @@ impl Shell {
             .font_family(ui::FONT_UI)
             .text_size(ui::TEXT_SM)
             .text_color(p.sidebar_foreground)
-            .child(self.render_bot_panel_tabs(bot, p, window, cx))
+            .child(self.render_bot_panel_tabs(bot, compact_panel_tabs(width), p, window, cx))
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
@@ -657,11 +711,13 @@ impl Shell {
     fn render_bot_panel_tabs(
         &self,
         bot: &SidebarBot,
+        compact: bool,
         p: &ui::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let current = self.bot_ui.panel.tab;
+        let handles = self.bot_ui.panel.tab_focus.clone();
         let mut tabs = div()
             .id("bot-panel-tabs")
             .role(gpui::Role::TabList)
@@ -699,6 +755,7 @@ impl Shell {
             } else {
                 p.muted_foreground
             };
+            let key_handles = handles.clone();
             tabs = tabs.child(
                 div()
                     .id(selector)
@@ -706,13 +763,17 @@ impl Shell {
                     .role(gpui::Role::Tab)
                     .aria_label(tab.label())
                     .aria_selected(active)
+                    .when_some(
+                        handles.get(tab.index()),
+                        gpui::InteractiveElement::track_focus,
+                    )
                     .tab_index(0)
                     .tab_stop(active)
                     .block_mouse_except_scroll()
                     .focus_visible(|d| d.border_1().border_color(p.ring))
                     .relative()
                     .h(px(26.))
-                    .px_1p5()
+                    .map(|d| if compact { d.px_1() } else { d.px_1p5() })
                     .min_w_0()
                     .flex_shrink_1()
                     .rounded(ui::RADIUS_SM)
@@ -733,11 +794,35 @@ impl Shell {
                             .flex_none()
                             .text_color(fg),
                     )
-                    .child(div().min_w_0().truncate().child(tab.label()))
+                    // DESK-8: a narrow panel shows icons only (the tooltip names each tab).
+                    .when(!compact, |d| {
+                        d.child(div().min_w_0().truncate().child(tab.label()))
+                    })
                     .children(badge)
                     .tooltip(move |window, cx| {
                         gpui_component::tooltip::Tooltip::new(tab.label()).build(window, cx)
                     })
+                    .on_key_down(
+                        cx.listener(move |this, e: &gpui::KeyDownEvent, window, cx| {
+                            if e.keystroke.modifiers.modified() {
+                                return;
+                            }
+                            let next = match e.keystroke.key.as_str() {
+                                "left" => tab.step(-1),
+                                "right" => tab.step(1),
+                                "home" => BotPanelTab::Home,
+                                "end" => BotPanelTab::Files,
+                                "enter" | "space" => tab,
+                                _ => return,
+                            };
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.set_bot_panel_tab(next, window, cx);
+                            if let Some(h) = key_handles.get(next.index()) {
+                                window.focus(h, cx);
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_bot_panel_tab(tab, window, cx);
                     })),
@@ -1069,11 +1154,12 @@ impl Shell {
             _ => None,
         };
         let crumb = |id: &'static str, label: SharedString| {
+            // DESK-9: crumbs give way (with an ellipsis) before the current page's title does.
             div()
                 .id(id)
                 .debug_selector(move || id.into())
-                .flex_none()
                 .min_w_0()
+                .flex_shrink_1()
                 .truncate()
                 .px_1()
                 .rounded(ui::RADIUS_XS)
@@ -1098,7 +1184,11 @@ impl Shell {
             .flex_col()
             .child(
                 div()
+                    .id("bot-settings-crumbs")
+                    .debug_selector(|| "bot-settings-crumbs".into())
                     .flex_none()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(px(44.))
                     .pl(px(6.))
                     .pr(px(10.))
@@ -1169,15 +1259,20 @@ impl Shell {
                             .child(sep())
                             .child(
                                 div()
-                                    .flex_none()
-                                    .whitespace_nowrap()
+                                    .debug_selector(|| "bot-settings-crumb-page".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.sidebar_foreground)
                                     .child(sub),
                             ),
                         None => d.child(
                             div()
-                                .flex_none()
+                                .debug_selector(|| "bot-settings-crumb-page".into())
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.sidebar_foreground)
                                 .child(text::SV_SETTINGS.get()),
@@ -1220,6 +1315,7 @@ impl Shell {
         let session = s.session_id;
         let live = s.live;
         let home = super::bot_section::is_bot_home_session_record(bot, s.session_id);
+        let allow_rerun_or_takeover = chat_allows_rerun_or_takeover(home, bot.paused);
         let can_regenerate =
             !home && s.kind == krill_proto::bots::BotSessionKind::Chat && s.link_id.is_none();
         let id = SharedString::from(format!("bot-panel-chat-{}", s.session_id.0));
@@ -1270,8 +1366,8 @@ impl Shell {
                 } else {
                     menu
                 };
-                let menu = menu
-                    .item(
+                let menu = if allow_rerun_or_takeover {
+                    menu.item(
                         PopupMenuItem::new(text::CHAT_RUN_AGAIN_BTN.get())
                             .icon(IconName::Redo)
                             .on_click(action(|bot_id, session_id| {
@@ -1284,7 +1380,10 @@ impl Shell {
                             .on_click(action(|bot_id, session_id| {
                                 BotRpcRequest::TakeOverWorkspace { bot_id, session_id }
                             })),
-                    );
+                    )
+                } else {
+                    menu
+                };
                 // Orca `#47339`: Rename, Regenerate title, and Delete chat for non-Home chats.
                 if home {
                     menu
@@ -1373,7 +1472,13 @@ impl Shell {
         } else {
             s.link_id.clone().unwrap_or_default().into()
         };
-        let age = ui::format_short_time_ago_secs(s.created_at_ms / 1000, now);
+        let since_unix_ns = self
+            .sidebar
+            .read(cx)
+            .session_on(&bot.host, s.session_id)
+            .map(|x| x.status.since_unix_ns);
+        let age =
+            ui::format_short_time_ago_secs(chat_activity_secs(since_unix_ns, s.created_at_ms), now);
         let status_dot: Option<AnyElement> = if is_waiting || waiting_workers > 0 {
             Some(
                 div()
@@ -1458,7 +1563,7 @@ impl Shell {
             .tab_index(0)
             .focus_visible(|d| d.border_1().border_color(p.ring))
             .aria_label(title.clone())
-            .aria_expanded(open)
+            .when(foldable, |d| d.aria_expanded(open))
             .relative()
             .w_full()
             .min_w_0()
@@ -2248,6 +2353,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.bot_rpc_on(host).is_none() {
+            // DESK-11: say why nothing happened.
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         }
         if self
@@ -2302,6 +2410,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(rpc) = self.bot_rpc_on(host) else {
+            // DESK-11: Stop / Run again / Take over with the daemon away say so.
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
             return;
         };
         let host_owned = host.clone();

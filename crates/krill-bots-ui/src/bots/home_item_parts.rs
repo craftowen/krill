@@ -189,9 +189,14 @@ pub(super) fn answers_text(decisions: &[BotItemDecision], answers: &[Option<Stri
 }
 
 /// Per line of the waiting ask, what the owner's comments after it answered.
+///
+/// A single question answered through `AnswerBotItem` is stored as the bare reply (no
+/// `Question →` prefix), so for one-line asks an owner comment also counts when it is exactly
+/// one of the options or krilld moved the item `-> working` in the same write (ITEM-7).
 pub(super) fn answered_lines(item: &BotItem, ask: &BotItemEvent) -> Vec<Option<String>> {
     let mut answered = vec![None; ask.decisions.len()];
-    for e in item.events.iter().filter(|e| {
+    let single = ask.decisions.len() == 1;
+    for (idx, e) in item.events.iter().enumerate().filter(|(_, e)| {
         e.id > ask.id
             && e.kind == BotItemEventKind::Commented
             && matches!(e.actor, BotItemActor::Owner { .. })
@@ -204,8 +209,36 @@ pub(super) fn answered_lines(item: &BotItem, ask: &BotItemEvent) -> Vec<Option<S
                 *slot = words;
             }
         }
+        if single && answered[0].is_none() {
+            let words = e.text.trim();
+            let options = &ask.decisions[0].options;
+            let is_option = |w: &str| options.iter().any(|o| o.trim() == w);
+            // A quick reply (or a multi-select's picks joined by ", ").
+            let picked = is_option(words) || words.split(", ").all(is_option);
+            let resolved = item.events.get(idx + 1).is_some_and(|next| {
+                next.kind == BotItemEventKind::Status
+                    && matches!(next.actor, BotItemActor::Owner { .. })
+                    && next.created_at_ms == e.created_at_ms
+                    && next.text.trim_end().ends_with("-> working")
+            });
+            if !words.is_empty() && (picked || resolved) {
+                answered[0] = Some(words.to_owned());
+            }
+        }
     }
     answered
+}
+
+/// "changed {field}": Korean attaches the object particle to the field (`제목을 바꿈`).
+fn changed_field_label(field: &str) -> String {
+    if crate::i18n::language() == crate::i18n::Language::Ko {
+        crate::i18n::catalog::bot_item_ux::CHANGED_FIELD.format(&[(
+            "field",
+            &crate::i18n::with_ko_particle(field, crate::i18n::KoParticle::EulReul),
+        )])
+    } else {
+        hm::CHANGED_FIELD.format(&[("field", field)])
+    }
 }
 
 /// The edit's changed fields, before and after (krilld writes `{"fields": {...}}`).
@@ -883,7 +916,7 @@ impl View {
                             .gap_0p5()
                             .cursor_pointer()
                             .hover(|d| d.text_color(p.foreground))
-                            .child(hm::CHANGED_FIELD.format(&[("field", field_name(&name))]))
+                            .child(changed_field_label(field_name(&name)))
                             .child(
                                 Icon::new(if open {
                                     IconName::ChevronDown
@@ -1018,11 +1051,18 @@ impl View {
                     div()
                         .id(("bot-item-answer-line", i))
                         .debug_selector(move || format!("bot-item-answer-line-{i}"))
+                        .min_w_0()
+                        .max_w_full()
                         .text_size(ui::TEXT_MD)
                         .line_height(px(19.))
                         .text_color(p.muted_foreground)
                         .child(format!("{q} → "))
-                        .child(div().text_color(p.foreground.opacity(0.72)).child(words))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_color(p.foreground.opacity(0.72))
+                                .child(words),
+                        )
                         .when(reopens, |d| {
                             d.child(format!(" · {}", hm::NOT_SENT_YET.get()))
                                 .cursor_pointer()
@@ -1104,79 +1144,105 @@ impl View {
                 ),
         );
         let picked = held(current);
+        let step_id = ask.id;
+        // ITEM-7: a multi-select line toggles picks first, then "Send selected" holds them as
+        // one answer ("A, B") like a single pick would.
+        let multi_key = (item.uid.clone(), step_id, current);
+        let multi_picks = if decision.multi {
+            self.items
+                .multi_picks
+                .get(&multi_key)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeSet::new()
+        };
         let mut replies = div().mt(px(10.)).flex().flex_wrap().gap_2();
         for (o, option) in decision.options.iter().enumerate() {
-            let is_picked = picked.as_deref() == Some(option.as_str());
-            let filled = decision.recommended == Some(o) && picked.is_none();
+            let is_picked = if decision.multi {
+                multi_picks.contains(&o)
+            } else {
+                picked.as_deref() == Some(option.as_str())
+            };
             let (k, words, uid) = (key.clone(), option.clone(), item.uid.clone());
             let decisions = ask.decisions.clone();
             let lines_now = lines.clone();
             let kept_now = kept.clone();
+            let toggle_key = multi_key.clone();
+            let multi = decision.multi;
             replies = replies.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "bot-item-step-reply-{}-{current}-{o}",
-                        ask.id
-                    )))
-                    .debug_selector(move || format!("bot-item-step-reply-{current}-{o}"))
-                    .min_h(px(32.))
-                    .max_w_full()
-                    .rounded(px(16.))
-                    .border_1()
-                    .px(px(14.))
-                    .py(px(6.))
-                    .text_size(ui::TEXT_MD)
-                    .line_height(px(18.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .when(is_picked, |c| {
-                        c.border_color(p.foreground.opacity(0.28))
-                            .bg(p.foreground.opacity(0.08))
-                            .text_color(p.foreground)
-                    })
-                    .when(filled, |c| {
-                        c.border_color(p.foreground)
-                            .bg(p.foreground)
-                            .text_color(p.background)
-                    })
-                    .when(!is_picked && !filled, |c| {
-                        c.border_color(p.border)
-                            .text_color(p.foreground)
-                            .hover(|c| c.bg(p.foreground.opacity(0.05)))
-                    })
-                    .when(is_picked, |c| {
-                        c.child(Icon::new(IconName::Check).size(px(12.)))
-                    })
-                    .when(decision.recommended == Some(o), |c| {
-                        c.child(div().text_size(ui::TEXT_2XS).opacity(0.8).child("★"))
-                    })
-                    .child(option.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let mut next_held = kept_now.clone();
-                        next_held.resize(decisions.len(), None);
-                        next_held[current] = Some(words.clone());
-                        // Quick reply answers the line; when every open line has a pick, send all.
-                        let all_open_answered = lines_now.iter().all(|&i| next_held[i].is_some());
-                        if all_open_answered {
-                            this.send_held_answers(
-                                uid.clone(),
-                                &k,
-                                &decisions,
-                                next_held,
-                                None,
-                                None,
-                                None,
-                                cx,
-                            );
-                        } else {
-                            let steps = this.items.ask_steps.entry(k.clone()).or_default();
-                            steps.held = next_held;
-                            steps.chosen = None;
-                            cx.notify();
+                super::home_item::reply_chip(
+                    SharedString::from(format!("bot-item-step-reply-{step_id}-{current}-{o}")),
+                    option.clone(),
+                    decision.recommended == Some(o),
+                    is_picked,
+                    self.items.busy,
+                    p,
+                )
+                .debug_selector(move || format!("bot-item-step-reply-{current}-{o}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.items.busy {
+                        return;
+                    }
+                    if multi {
+                        let set = this
+                            .items
+                            .multi_picks
+                            .entry(toggle_key.clone())
+                            .or_default();
+                        if !set.remove(&o) {
+                            set.insert(o);
                         }
-                    })),
+                        cx.notify();
+                        return;
+                    }
+                    this.hold_step_answer(
+                        uid.clone(),
+                        &k,
+                        &decisions,
+                        &lines_now,
+                        kept_now.clone(),
+                        current,
+                        words.clone(),
+                        cx,
+                    );
+                })),
+            );
+        }
+        if decision.multi {
+            let chosen: Vec<String> = decision
+                .options
+                .iter()
+                .enumerate()
+                .filter(|(o, _)| multi_picks.contains(o))
+                .map(|(_, label)| label.clone())
+                .collect();
+            let can_send = !chosen.is_empty() && !self.items.busy;
+            let (k, uid, decisions) = (key.clone(), item.uid.clone(), ask.decisions.clone());
+            let (lines_now, kept_now, picks_key) = (lines.clone(), kept.clone(), multi_key);
+            replies = replies.child(
+                super::home_item::multi_send_chip(
+                    SharedString::from(format!("bot-item-step-multi-send-{step_id}-{current}")),
+                    can_send,
+                    self.items.busy,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !can_send || this.items.busy {
+                        return;
+                    }
+                    this.items.multi_picks.remove(&picks_key);
+                    this.hold_step_answer(
+                        uid.clone(),
+                        &k,
+                        &decisions,
+                        &lines_now,
+                        kept_now.clone(),
+                        current,
+                        chosen.join(", "),
+                        cx,
+                    );
+                })),
             );
         }
         out = out.child(replies);
@@ -1235,6 +1301,40 @@ impl View {
             );
         }
         out
+    }
+
+    /// A quick reply answers the current step line; once every open line has an answer, all of
+    /// them post together, else the card moves on to the next open line.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one step line's answer over the ask's shared state"
+    )]
+    fn hold_step_answer(
+        &mut self,
+        uid: String,
+        key: &(String, u64),
+        decisions: &[BotItemDecision],
+        lines: &[usize],
+        mut held: Vec<Option<String>>,
+        current: usize,
+        words: String,
+        cx: &mut Context<Self>,
+    ) {
+        held.resize(decisions.len(), None);
+        if let Some(slot) = held.get_mut(current) {
+            *slot = Some(words);
+        }
+        if lines
+            .iter()
+            .all(|&i| held.get(i).is_some_and(Option::is_some))
+        {
+            self.send_held_answers(uid, key, decisions, held, None, None, None, cx);
+        } else {
+            let steps = self.items.ask_steps.entry(key.clone()).or_default();
+            steps.held = held;
+            steps.chosen = None;
+            cx.notify();
+        }
     }
 
     /// Posts the answers held for an ask (and `typed` for its current line, or a trailing plain
@@ -2268,10 +2368,12 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Superseded older ask (#47869), Wait card (#47308/#47309), failed comment (#47485),
+        // Superseded older ask (#47869), failed comment (#47485),
         // full-width link chips, and send button render cleanly; unwired dictate control is omitted (UI-15).
         assert!(vcx.debug_bounds("bot-item-ask-replaced-1").is_some());
-        assert!(vcx.debug_bounds("bot-item-wait-card").is_some());
+        // ITEM-10: a legacy `waiting:` note on a NeedsYou item shows no Wait card (the
+        // question waits instead; Waiting items keep theirs, see `home.rs` tests).
+        assert!(vcx.debug_bounds("bot-item-wait-card").is_none());
         assert!(vcx.debug_bounds("bot-item-failed-comment-1").is_some());
         assert!(vcx.debug_bounds("bot-item-link-chips").is_some());
         assert!(vcx.debug_bounds("bot-item-comment-dictate").is_none());

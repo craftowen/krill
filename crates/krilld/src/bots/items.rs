@@ -303,6 +303,7 @@ impl BotItemsStore {
                     "SELECT COUNT(*) FROM items i{where_clause} AND EXISTS (\
                         SELECT 1 FROM item_events e \
                         WHERE e.item_uid = i.uid \
+                        AND e.actor_json NOT LIKE '{{\"owner\":%' \
                         AND e.id > COALESCE((SELECT last_seen_event_id FROM items_seen s WHERE s.bot_id = i.owner_bot_id), 0)\
                     )"
                 );
@@ -416,10 +417,33 @@ impl BotItemsStore {
         actor: &BotItemActor,
         now_ms: u64,
     ) -> io::Result<BotItem> {
+        self.create_item_with_ask(params_in, None, &[], actor, now_ms)
+    }
+
+    /// Atomically creates an item and optionally attaches an initial comment/decision ask in one
+    /// SQLite transaction (`FLOW-18`), avoiding orphan `NeedsYou` items or double version bumps.
+    pub fn create_item_with_ask(
+        &self,
+        params_in: &CreateBotItemParams,
+        ask_comment: Option<&str>,
+        decisions: &[BotItemDecision],
+        actor: &BotItemActor,
+        now_ms: u64,
+    ) -> io::Result<BotItem> {
         let title = validate_title(&params_in.title)?;
         let description = validate_optional_description(params_in.description.as_deref())?;
         let done_means = validate_optional_description(params_in.done_means.as_deref())?;
-        let status = params_in.status.unwrap_or(BotItemStatus::Planned);
+        let validated_comment = ask_comment
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_comment)
+            .transpose()?;
+        let has_decisions = !decisions.is_empty();
+        let status = params_in.status.unwrap_or(if has_decisions {
+            BotItemStatus::NeedsYou
+        } else {
+            BotItemStatus::Planned
+        });
         let (waiting_reason, waiting_since_ms) = if status == BotItemStatus::Waiting {
             let raw = params_in.waiting_reason.as_deref().ok_or_else(|| {
                 io::Error::new(
@@ -448,9 +472,8 @@ impl BotItemsStore {
                     |row| row.get(0),
                 )
                 .map_err(sql_err)?;
-            let initial_mail_state = if status == BotItemStatus::NeedsYou
-                && matches!(actor, BotItemActor::Bot { .. })
-            {
+            // FLOW-1: Any transition into `NeedsYou` sets `mail_state = 'owed'` regardless of actor.
+            let initial_mail_state = if status == BotItemStatus::NeedsYou {
                 Some("owed")
             } else {
                 None
@@ -497,6 +520,49 @@ impl BotItemsStore {
                 now_ms,
             )?;
 
+            if let Some(comment) = validated_comment.as_deref() {
+                insert_event(
+                    &tx,
+                    &uid,
+                    BotItemEventKind::Commented,
+                    actor,
+                    comment,
+                    decisions,
+                    now_ms,
+                )?;
+                let row_id = tx.last_insert_rowid();
+                if status == BotItemStatus::NeedsYou {
+                    tx.execute(
+                        "UPDATE items SET question_event = ?1 WHERE uid = ?2",
+                        params![row_id.to_string(), uid],
+                    )
+                    .map_err(sql_err)?;
+                }
+            } else if has_decisions {
+                let prompt_text = decisions
+                    .first()
+                    .map(|d| d.question.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("decision requested");
+                insert_event(
+                    &tx,
+                    &uid,
+                    BotItemEventKind::Commented,
+                    actor,
+                    prompt_text,
+                    decisions,
+                    now_ms,
+                )?;
+                let row_id = tx.last_insert_rowid();
+                if status == BotItemStatus::NeedsYou {
+                    tx.execute(
+                        "UPDATE items SET question_event = ?1 WHERE uid = ?2",
+                        params![row_id.to_string(), uid],
+                    )
+                    .map_err(sql_err)?;
+                }
+            }
+
             tx.commit().map_err(sql_err)?;
             load_item_by_uid(conn, &uid)?
                 .ok_or_else(|| io::Error::other("created bot item vanished"))
@@ -510,6 +576,19 @@ impl BotItemsStore {
         actor: &BotItemActor,
         now_ms: u64,
     ) -> io::Result<BotItem> {
+        self.update_item_with_outcome(params_in, actor, false, now_ms)
+            .map(|o| o.item)
+    }
+
+    /// Updates an item and returns [`AnswerItemOutcome`] indicating whether an owner comment on a
+    /// `NeedsYou` item auto-transitioned it to `Working` and should wake the bot (`FLOW-2`).
+    pub fn update_item_with_outcome(
+        &self,
+        params_in: &UpdateBotItemParams,
+        actor: &BotItemActor,
+        allow_needs_you_wake: bool,
+        now_ms: u64,
+    ) -> io::Result<AnswerItemOutcome> {
         if let Some(ref comment) = params_in.comment {
             validate_comment(comment)?;
         }
@@ -588,7 +667,46 @@ impl BotItemsStore {
             }
 
             let prev_status = item.status;
-            let status_changed = params_in.status.filter(|&s| s != prev_status);
+            let has_decisions = !params_in.decisions.is_empty();
+            let trimmed_comment = params_in
+                .comment
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let owner_comment =
+                trimmed_comment.is_some() && matches!(actor, BotItemActor::Owner { .. });
+            // FLOW-2: Owner comment on a `NeedsYou` item without unanswered multi-question
+            // decisions auto-transitions to `Working` and wakes the bot.
+            let owner_comment_answers_needs_you = allow_needs_you_wake
+                && owner_comment
+                && params_in.status.is_none()
+                && !has_decisions
+                && prev_status == BotItemStatus::NeedsYou
+                && !has_unanswered_multi_decisions(&item.events);
+            let origin_session_id = if owner_comment_answers_needs_you {
+                let chat_id: Option<String> = tx
+                    .query_row(
+                        "SELECT chat_id FROM items WHERE uid = ?1",
+                        params![uid],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+                    .flatten();
+                let active_ask = active_decision_event(&item.events);
+                resolve_origin_session_id(chat_id.as_deref(), active_ask, &item.events)
+            } else {
+                None
+            };
+            // ITEM-3: Non-empty `decisions` with no explicit status auto-transitions to `NeedsYou`.
+            let requested_status = params_in.status.or(if has_decisions {
+                Some(BotItemStatus::NeedsYou)
+            } else if owner_comment_answers_needs_you {
+                Some(BotItemStatus::Working)
+            } else {
+                None
+            });
+            let status_changed = requested_status.filter(|&s| s != prev_status);
             let effective_status = status_changed.unwrap_or(prev_status);
             if !effective_status.is_open()
                 && matches!(params_in.snoozed_until_ms, FieldPatch::Set(_))
@@ -599,8 +717,8 @@ impl BotItemsStore {
                 ));
             }
 
-            let wants_waiting = params_in.status == Some(BotItemStatus::Waiting)
-                || (params_in.status.is_none()
+            let wants_waiting = requested_status == Some(BotItemStatus::Waiting)
+                || (requested_status.is_none()
                     && prev_status == BotItemStatus::Waiting
                     && params_in.waiting_reason.is_some());
             let mut waiting_status_event: Option<String> = None;
@@ -643,13 +761,6 @@ impl BotItemsStore {
             }
 
             let prev_snooze = item.snoozed_until_ms;
-            let trimmed_comment = params_in
-                .comment
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let owner_comment =
-                trimmed_comment.is_some() && matches!(actor, BotItemActor::Owner { .. });
             let auto_unsnooze_on_status = status_changed.is_some_and(|s| {
                 matches!(
                     s,
@@ -686,18 +797,19 @@ impl BotItemsStore {
             item.updated_at_ms = now_ms;
             item.last_activity_at_ms = now_ms;
 
-            let has_decisions = !params_in.decisions.is_empty();
-            let next_mail_state: Option<&str> = match status_changed {
-                Some(BotItemStatus::NeedsYou)
-                    if matches!(actor, BotItemActor::Bot { .. }) || has_decisions =>
-                {
-                    Some("owed")
+            // FLOW-1 & FLOW-2: Any transition into `NeedsYou` sets `mail_state = 'owed'`
+            // regardless of actor; owner comment resolving `NeedsYou` sets `mail_state = 'answered'`.
+            let next_mail_state: Option<&str> = if owner_comment_answers_needs_you {
+                Some("answered")
+            } else {
+                match status_changed {
+                    Some(BotItemStatus::NeedsYou) => Some("owed"),
+                    Some(s) if !s.is_open() => Some("closed"),
+                    None if effective_status == BotItemStatus::NeedsYou && has_decisions => {
+                        Some("owed")
+                    }
+                    _ => None,
                 }
-                Some(s) if !s.is_open() => Some("closed"),
-                None if effective_status == BotItemStatus::NeedsYou && has_decisions => {
-                    Some("owed")
-                }
-                _ => None,
             };
 
             tx.execute(
@@ -751,7 +863,9 @@ impl BotItemsStore {
                     &[],
                     now_ms,
                 )?;
-            } else if let Some(new_status) = status_changed {
+            } else if let Some(new_status) = status_changed
+                && !owner_comment_answers_needs_you
+            {
                 let status_decisions: &[BotItemDecision] = if trimmed_comment.is_some() {
                     &[]
                 } else {
@@ -785,21 +899,39 @@ impl BotItemsStore {
                     &params_in.decisions,
                     now_ms,
                 )?;
-                if item.status == BotItemStatus::NeedsYou
+                let comment_row_id = tx.last_insert_rowid();
+                // FLOW-2: Update `others_last_event_id` for non-bot comments in `update_item`.
+                if !matches!(actor, BotItemActor::Bot { .. }) {
+                    tx.execute(
+                        "UPDATE items SET others_last_event_id = ?1 WHERE uid = ?2",
+                        params![comment_row_id, uid],
+                    )
+                    .map_err(sql_err)?;
+                }
+                if owner_comment_answers_needs_you {
+                    insert_event(
+                        &tx,
+                        &uid,
+                        BotItemEventKind::Status,
+                        actor,
+                        "status -> working",
+                        &[],
+                        now_ms,
+                    )?;
+                } else if item.status == BotItemStatus::NeedsYou
                     && (status_changed == Some(BotItemStatus::NeedsYou) || has_decisions)
                 {
-                    let row_id = tx.last_insert_rowid();
                     if status_changed.is_none() && has_decisions {
                         tx.execute(
                             "UPDATE items SET question_event = ?1, \
                              mail_state = COALESCE(mail_state, 'owed') WHERE uid = ?2",
-                            params![row_id.to_string(), uid],
+                            params![comment_row_id.to_string(), uid],
                         )
                         .map_err(sql_err)?;
                     } else {
                         tx.execute(
                             "UPDATE items SET question_event = ?1 WHERE uid = ?2",
-                            params![row_id.to_string(), uid],
+                            params![comment_row_id.to_string(), uid],
                         )
                         .map_err(sql_err)?;
                     }
@@ -836,8 +968,14 @@ impl BotItemsStore {
             }
 
             tx.commit().map_err(sql_err)?;
-            load_item_by_uid(conn, &uid)?
-                .ok_or_else(|| io::Error::other("updated bot item vanished"))
+            let updated = load_item_by_uid(conn, &uid)?
+                .ok_or_else(|| io::Error::other("updated bot item vanished"))?;
+            Ok(AnswerItemOutcome {
+                item: updated,
+                should_wake_bot: owner_comment_answers_needs_you,
+                answer_summary: trimmed_comment.unwrap_or("").to_owned(),
+                origin_session_id,
+            })
         })
     }
 
@@ -850,6 +988,22 @@ impl BotItemsStore {
         decisions: &[BotItemDecision],
         now_ms: u64,
     ) -> io::Result<BotItem> {
+        self.add_comment_with_outcome(item_id, actor, text, decisions, false, now_ms)
+            .map(|o| o.item)
+    }
+
+    /// Appends a comment event and returns [`AnswerItemOutcome`] indicating whether an owner
+    /// comment on a `NeedsYou` item auto-transitioned it to `Working` and should wake the bot
+    /// (`FLOW-2`).
+    pub fn add_comment_with_outcome(
+        &self,
+        item_id: &str,
+        actor: &BotItemActor,
+        text: &str,
+        decisions: &[BotItemDecision],
+        allow_needs_you_wake: bool,
+        now_ms: u64,
+    ) -> io::Result<AnswerItemOutcome> {
         let cleaned = validate_comment(text)?;
         self.with_conn(|conn| {
             let tx = conn
@@ -861,6 +1015,32 @@ impl BotItemsStore {
                     format!("bot item not found: {item_id}"),
                 )
             })?;
+            let existing = load_item_by_uid(&tx, &uid)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bot item not found: {item_id}"),
+                )
+            })?;
+            let owner_answers_needs_you = allow_needs_you_wake
+                && matches!(actor, BotItemActor::Owner { .. })
+                && decisions.is_empty()
+                && existing.status == BotItemStatus::NeedsYou
+                && !has_unanswered_multi_decisions(&existing.events);
+            let origin_session_id = if owner_answers_needs_you {
+                let chat_id: Option<String> = tx
+                    .query_row(
+                        "SELECT chat_id FROM items WHERE uid = ?1",
+                        params![uid],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+                    .flatten();
+                let active_ask = active_decision_event(&existing.events);
+                resolve_origin_session_id(chat_id.as_deref(), active_ask, &existing.events)
+            } else {
+                None
+            };
             let was_snoozed: Option<i64> = tx
                 .query_row(
                     "SELECT snoozed_until_ms FROM items WHERE uid = ?1",
@@ -878,6 +1058,17 @@ impl BotItemsStore {
                 now_ms,
             )?;
             let event_row_id = tx.last_insert_rowid();
+            if owner_answers_needs_you {
+                insert_event(
+                    &tx,
+                    &uid,
+                    BotItemEventKind::Status,
+                    actor,
+                    "status -> working",
+                    &[],
+                    now_ms,
+                )?;
+            }
             let auto_unsnooze =
                 was_snoozed.is_some() && matches!(actor, BotItemActor::Owner { .. });
             if auto_unsnooze {
@@ -890,6 +1081,18 @@ impl BotItemsStore {
                     &[],
                     now_ms,
                 )?;
+            }
+            if owner_answers_needs_you {
+                tx.execute(
+                    "UPDATE items SET status = 'working', snoozed_until_ms = NULL, \
+                     mail_state = 'answered', version = version + 1, \
+                     last_activity_at_ms = ?1, updated_at_ms = ?1, \
+                     others_last_event_id = ?2 \
+                     WHERE uid = ?3",
+                    params![u64_to_i64(now_ms), event_row_id, uid],
+                )
+                .map_err(sql_err)?;
+            } else if auto_unsnooze {
                 tx.execute(
                     "UPDATE items SET snoozed_until_ms = NULL, version = version + 1, \
                      last_activity_at_ms = ?1, updated_at_ms = ?1, \
@@ -919,8 +1122,14 @@ impl BotItemsStore {
                 .map_err(sql_err)?;
             }
             tx.commit().map_err(sql_err)?;
-            load_item_by_uid(conn, &uid)?
-                .ok_or_else(|| io::Error::other("commented bot item vanished"))
+            let updated = load_item_by_uid(conn, &uid)?
+                .ok_or_else(|| io::Error::other("commented bot item vanished"))?;
+            Ok(AnswerItemOutcome {
+                item: updated,
+                should_wake_bot: owner_answers_needs_you,
+                answer_summary: cleaned,
+                origin_session_id,
+            })
         })
     }
 
@@ -1025,22 +1234,8 @@ impl BotItemsStore {
             let active_ask = (item.status == BotItemStatus::NeedsYou)
                 .then(|| active_decision_event(&item.events))
                 .flatten();
-            let origin_session_id = chat_id
-                .as_deref()
-                .and_then(|raw| raw.trim().parse::<u64>().ok())
-                .map(krill_proto::SessionId)
-                .or_else(|| {
-                    active_ask.and_then(|ev| match ev.actor {
-                        BotItemActor::Bot { session_id, .. } => session_id,
-                        BotItemActor::Owner { .. } | BotItemActor::System { .. } => None,
-                    })
-                })
-                .or_else(|| {
-                    item.events.iter().rev().find_map(|ev| match ev.actor {
-                        BotItemActor::Bot { session_id, .. } => session_id,
-                        BotItemActor::Owner { .. } | BotItemActor::System { .. } => None,
-                    })
-                });
+            let origin_session_id =
+                resolve_origin_session_id(chat_id.as_deref(), active_ask, &item.events);
             let multi_ask = active_ask.filter(|ev| ev.decisions.len() > 1);
             let mut collected_multi = multi_ask
                 .map(|ask_ev| collect_decision_answers(&ask_ev.decisions, &item.events, ask_ev.id));
@@ -1130,15 +1325,38 @@ impl BotItemsStore {
                         // Freeform prose answer with no explicit decision target resolves the item.
                         (raw_summary.clone(), true, raw_summary)
                     }
+                } else if let Some(single_dec) = active_ask
+                    .filter(|ev| ev.decisions.len() == 1)
+                    .and_then(|ev| ev.decisions.first())
+                {
+                    // ITEM-7: Store single-question owner replies in `{question} → {answer}`
+                    // format so UIs can render settled `question → answer` consistently while
+                    // keeping `answer_summary` concise for the bot wake prompt.
+                    let q_line = decision_question_line(&single_dec.question);
+                    let stored_text = if q_line.is_empty() || raw_summary.contains(" → ") {
+                        raw_summary.clone()
+                    } else {
+                        let prefixed = format!("{q_line} → {raw_summary}");
+                        clamp_utf8_bytes(&prefixed, BOT_ITEM_COMMENT_MAX_BYTES).to_owned()
+                    };
+                    (stored_text, true, raw_summary)
                 } else {
                     (raw_summary.clone(), true, raw_summary)
                 };
 
+            let skipped_some = skip_remaining
+                && collected_multi
+                    .as_ref()
+                    .is_some_and(|c| c.iter().any(Option::is_none));
             let answer_id = req_id_trimmed.unwrap_or_else(|| {
                 let seq = ITEM_UID_SEQ.fetch_add(1, Ordering::Relaxed);
                 format!("ans-{now_ms}-{seq}")
             });
-            let should_wake_bot = all_decisions_answered && mail_state.as_deref() == Some("owed");
+            // FLOW-1: Wake the bot whenever all decisions are answered on a `NeedsYou` item
+            // (or any item with `mail_state = 'owed'`), regardless of who moved it to `NeedsYou`.
+            let should_wake_bot = all_decisions_answered
+                && (mail_state.as_deref() == Some("owed")
+                    || item.status == BotItemStatus::NeedsYou);
             let next_mail_state: Option<&str> = if all_decisions_answered {
                 Some("answered")
             } else {
@@ -1156,12 +1374,19 @@ impl BotItemsStore {
             )?;
             let comment_row_id = tx.last_insert_rowid();
             let next_status = if item.status == BotItemStatus::NeedsYou && all_decisions_answered {
+                // ITEM-9: Persist skip_remaining completion in the Status event so restarts
+                // never resurrect skipped multi-question prompts.
+                let status_text = if skipped_some {
+                    "status -> working: skipped remaining"
+                } else {
+                    "status -> working"
+                };
                 insert_event(
                     &tx,
                     &uid,
                     BotItemEventKind::Status,
                     actor,
-                    "status -> working",
+                    status_text,
                     &[],
                     now_ms,
                 )?;
@@ -1381,6 +1606,26 @@ impl BotItemsStore {
             tx.commit().map_err(sql_err)?;
             load_item_by_uid(conn, &uid)?
                 .ok_or_else(|| io::Error::other("linked bot item vanished"))
+        })
+    }
+
+    /// Rebinds `items.chat_id` from `old` to `new` when a bot session resumes (`FLOW-11`).
+    pub fn rebind_chat_session(
+        &self,
+        old: krill_proto::SessionId,
+        new: krill_proto::SessionId,
+    ) -> io::Result<usize> {
+        if !self.db_path.exists() && !self.is_open() {
+            return Ok(0);
+        }
+        self.with_conn(|conn| {
+            let updated = conn
+                .execute(
+                    "UPDATE items SET chat_id = ?1 WHERE chat_id = ?2",
+                    params![new.0.to_string(), old.0.to_string()],
+                )
+                .map_err(sql_err)?;
+            Ok(updated)
         })
     }
 
@@ -1737,13 +1982,50 @@ fn decision_question_line(question: &str) -> String {
         .to_owned()
 }
 
+fn resolve_origin_session_id(
+    chat_id: Option<&str>,
+    active_ask: Option<&BotItemEvent>,
+    events: &[BotItemEvent],
+) -> Option<krill_proto::SessionId> {
+    chat_id
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(krill_proto::SessionId)
+        .or_else(|| {
+            active_ask.and_then(|ev| match ev.actor {
+                BotItemActor::Bot { session_id, .. } => session_id,
+                BotItemActor::Owner { .. } | BotItemActor::System { .. } => None,
+            })
+        })
+        .or_else(|| {
+            events.iter().rev().find_map(|ev| match ev.actor {
+                BotItemActor::Bot { session_id, .. } => session_id,
+                BotItemActor::Owner { .. } | BotItemActor::System { .. } => None,
+            })
+        })
+}
+
+fn has_unanswered_multi_decisions(events: &[BotItemEvent]) -> bool {
+    let Some(ask_ev) = active_decision_event(events) else {
+        return false;
+    };
+    if ask_ev.decisions.len() <= 1 {
+        return false;
+    }
+    collect_decision_answers(&ask_ev.decisions, events, ask_ev.id)
+        .iter()
+        .any(Option::is_none)
+}
+
 fn active_decision_event(events: &[BotItemEvent]) -> Option<&BotItemEvent> {
     let mut current: Option<&BotItemEvent> = None;
     let mut prev_had_decisions = false;
     for ev in events {
         if ev.kind == BotItemEventKind::Status {
             let lower = ev.text.to_ascii_lowercase();
-            if lower.contains("-> done") || lower.contains("-> canceled") {
+            if lower.contains("-> done")
+                || lower.contains("-> canceled")
+                || (lower.contains("-> working") && lower.contains("skipped"))
+            {
                 current = None;
                 prev_had_decisions = false;
                 continue;
@@ -3776,6 +4058,12 @@ mod tests {
         assert_eq!(outcome.item.status, BotItemStatus::Working);
         assert!(outcome.should_wake_bot);
         assert_eq!(outcome.origin_session_id, Some(krill_proto::SessionId(777)));
+        // ITEM-9: the skip is persisted, so a reload never resurrects the unanswered Q2.
+        assert!(outcome.item.events.iter().any(|e| {
+            e.kind == BotItemEventKind::Status && e.text == "status -> working: skipped remaining"
+        }));
+        let reloaded = store.get_item(&item.uid).unwrap().unwrap();
+        assert!(active_decision_event(&reloaded.events).is_none());
 
         fs::remove_dir_all(&dir).ok();
     }
@@ -4044,6 +4332,205 @@ mod tests {
         assert_eq!(updated.title, "Updated after lock");
         assert_eq!(updated.status, BotItemStatus::Done);
 
+        store.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn needs_you_item(store: &BotItemsStore, bot: &BotId, actor: &BotItemActor) -> BotItem {
+        store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.clone(),
+                    title: "Pick a deploy window".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                actor,
+                1_000,
+            )
+            .unwrap()
+    }
+
+    fn mail_state(store: &BotItemsStore, uid: &str) -> Option<String> {
+        store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT mail_state FROM items WHERE uid = ?1",
+                    params![uid],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)
+            })
+            .unwrap()
+    }
+
+    /// FLOW-1 / FLOW-2: an owner comment answers a `NeedsYou` item (Working + `answered` + wake)
+    /// only when the caller opts in; any actor's `NeedsYou` sets `owed`.
+    #[test]
+    fn owner_comment_answers_needs_you_only_when_opted_in() {
+        let (dir, db) = temp_db("owner-reply");
+        let store = BotItemsStore::new(db);
+        let bot = BotId::new("bot-reply").unwrap();
+        let owner = BotItemActor::Owner { device: None };
+        let system = BotItemActor::System {
+            reason: "tracker".to_owned(),
+        };
+
+        // A tracker/system-created `NeedsYou` item still owes the owner an answer.
+        let item = needs_you_item(&store, &bot, &system);
+        assert_eq!(mail_state(&store, &item.uid).as_deref(), Some("owed"));
+
+        // Plain `add_comment` stays a comment, and the owner's own words are never "unseen"
+        // for the owner (FLOW-19).
+        store.mark_items_opened(&bot, None, 1_050).unwrap();
+        let plain = store
+            .add_comment(&item.uid, &owner, "thinking", &[], 1_100)
+            .unwrap();
+        assert_eq!(plain.status, BotItemStatus::NeedsYou);
+        let page = store
+            .list_items_page(Some(&bot), true, true, None, None, 1_150)
+            .unwrap();
+        assert_eq!(page.unseen_count, 0);
+
+        let answered = store
+            .add_comment_with_outcome(&item.uid, &owner, "Tonight at 9", &[], true, 1_200)
+            .unwrap();
+        assert!(answered.should_wake_bot);
+        assert_eq!(answered.answer_summary, "Tonight at 9");
+        assert_eq!(answered.item.status, BotItemStatus::Working);
+        assert_eq!(mail_state(&store, &item.uid).as_deref(), Some("answered"));
+
+        // A later ask on the same item owes the owner again.
+        let item = needs_you_item(&store, &bot, &system);
+
+        // `UpdateItem { comment }` from the owner behaves the same; a bot comment never answers.
+        let bot_actor = BotItemActor::Bot {
+            bot_id: bot.clone(),
+            session_id: None,
+        };
+        let update = |comment: &str| UpdateBotItemParams {
+            item_id: item.uid.clone(),
+            title: None,
+            description: None,
+            done_means: None,
+            status: None,
+            comment: Some(comment.to_owned()),
+            decisions: Vec::new(),
+            close_note: None,
+            snoozed_until_ms: FieldPatch::Unchanged,
+            waiting_reason: None,
+        };
+        let by_bot = store
+            .update_item_with_outcome(&update("still waiting"), &bot_actor, true, 1_400)
+            .unwrap();
+        assert!(!by_bot.should_wake_bot);
+        assert_eq!(by_bot.item.status, BotItemStatus::NeedsYou);
+        let by_owner = store
+            .update_item_with_outcome(&update("Go ahead"), &owner, true, 1_500)
+            .unwrap();
+        assert!(by_owner.should_wake_bot);
+        assert_eq!(by_owner.item.status, BotItemStatus::Working);
+
+        // An unanswered multi-question ask is not settled by a free comment.
+        let multi = needs_you_item(&store, &bot, &bot_actor);
+        let decision = |q: &str| BotItemDecision {
+            question: q.to_owned(),
+            options: vec!["A".to_owned(), "B".to_owned()],
+            recommended: None,
+            multi: false,
+        };
+        store
+            .add_comment(
+                &multi.uid,
+                &bot_actor,
+                "Two questions",
+                &[decision("First?"), decision("Second?")],
+                1_600,
+            )
+            .unwrap();
+        let partial = store
+            .add_comment_with_outcome(&multi.uid, &owner, "hmm", &[], true, 1_700)
+            .unwrap();
+        assert!(!partial.should_wake_bot);
+        assert_eq!(partial.item.status, BotItemStatus::NeedsYou);
+
+        store.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// FLOW-11: items asked from a chat follow that chat when its session is rebound.
+    #[test]
+    fn rebind_chat_session_moves_item_chat_id() {
+        let (dir, db) = temp_db("rebind-chat");
+        let store = BotItemsStore::new(db);
+        let bot = BotId::new("bot-rebind").unwrap();
+        let owner = BotItemActor::Owner { device: None };
+        let item = needs_you_item(&store, &bot, &owner);
+        store
+            .set_mail_metadata(&item.uid, Some("41"), None, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .rebind_chat_session(krill_proto::SessionId(41), krill_proto::SessionId(42))
+                .unwrap(),
+            1
+        );
+        let chat_id: Option<String> = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT chat_id FROM items WHERE uid = ?1",
+                    params![item.uid],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)
+            })
+            .unwrap();
+        assert_eq!(chat_id.as_deref(), Some("42"));
+        store.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// FLOW-18: an item and its ask are created in one write with `NeedsYou` + `owed`.
+    #[test]
+    fn create_item_with_ask_is_one_needs_you_write() {
+        let (dir, db) = temp_db("create-ask");
+        let store = BotItemsStore::new(db);
+        let bot = BotId::new("bot-ask").unwrap();
+        let actor = BotItemActor::Bot {
+            bot_id: bot.clone(),
+            session_id: Some(krill_proto::SessionId(7)),
+        };
+        let item = store
+            .create_item_with_ask(
+                &CreateBotItemParams {
+                    bot_id: bot.clone(),
+                    title: "Ship?".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: None,
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                Some("Context first"),
+                &[BotItemDecision {
+                    question: "Ship today?".to_owned(),
+                    options: vec!["Yes".to_owned(), "No".to_owned()],
+                    recommended: Some(0),
+                    multi: true,
+                }],
+                &actor,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(item.status, BotItemStatus::NeedsYou);
+        assert_eq!(item.version, 1);
+        assert_eq!(mail_state(&store, &item.uid).as_deref(), Some("owed"));
+        let ask = item.events.last().unwrap();
+        assert_eq!(ask.text, "Context first");
+        assert!(ask.decisions[0].multi);
         store.shutdown();
         fs::remove_dir_all(&dir).ok();
     }

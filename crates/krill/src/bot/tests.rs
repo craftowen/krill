@@ -3238,3 +3238,500 @@ fn parse_bot_new_and_update_accept_project_flag_aliases() {
     };
     assert_eq!(clr.workspace, FieldPatch::Clear);
 }
+
+#[test]
+fn bot_items_update_defaults_status_to_needs_you_routes_note_and_supports_multi() {
+    let bot = sample_bot();
+    let item = sample_item();
+    let mut empty = Cursor::new(Vec::<u8>::new());
+
+    // 2a + 2c: --ask without --status sets status=NeedsYou and --multi sets decision.multi=true.
+    let cmd = parse_command(
+        &s(&[
+            "items",
+            "bot-pr-1",
+            "update",
+            "42",
+            "--ask",
+            "Which targets?",
+            "--option",
+            "macOS",
+            "--option",
+            "Windows",
+            "--multi",
+            "--ask",
+            "Release now?",
+            "--option",
+            "Yes",
+            "--option",
+            "Later",
+            "--recommended",
+            "0",
+        ]),
+        None,
+    )
+    .unwrap();
+    let BotCommand::ItemsUpdate(ref upd) = cmd else {
+        panic!("expected ItemsUpdate");
+    };
+    assert_eq!(upd.status, Some(BotItemStatus::NeedsYou));
+    assert_eq!(upd.decisions.len(), 2);
+    assert!(upd.decisions[0].multi);
+    assert!(!upd.decisions[1].multi);
+    assert_eq!(upd.decisions[1].recommended, Some(0));
+
+    let mut client = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::Item(Box::new(item.clone())),
+    ]);
+    execute_online(cmd, &mut client, &mut empty, 0, |_| None).unwrap();
+    assert!(matches!(
+        client.recorded.get(1),
+        Some(BotRpcRequest::UpdateItem(p))
+            if p.status == Some(BotItemStatus::NeedsYou)
+                && p.decisions.len() == 2
+                && p.decisions[0].multi
+                && !p.decisions[1].multi
+    ));
+
+    // --multi without preceding --ask fails with usage error.
+    let err =
+        parse_command(&s(&["items", "update", "42", "--multi"]), Some("bot-pr-1")).unwrap_err();
+    assert!(err.message.contains("--multi requires a preceding --ask"));
+
+    // 2b: --status needs-you --note routes note into comment instead of waiting_reason.
+    let note_only = parse_command(
+        &s(&[
+            "items",
+            "bot-pr-1",
+            "update",
+            "42",
+            "--status",
+            "needs-you",
+            "--note",
+            "Should we roll out today?",
+        ]),
+        None,
+    )
+    .unwrap();
+    let BotCommand::ItemsUpdate(upd_note) = note_only else {
+        panic!("expected ItemsUpdate");
+    };
+    assert_eq!(upd_note.waiting_reason, None);
+    assert_eq!(
+        upd_note.comment.as_deref(),
+        Some("Should we roll out today?")
+    );
+
+    // 2b: --status needs-you with both --comment and --note joins them into comment.
+    let joined = parse_command(
+        &s(&[
+            "items",
+            "bot-pr-1",
+            "update",
+            "42",
+            "--status",
+            "needs-you",
+            "--comment",
+            "CI is green.",
+            "--note",
+            "Ready to merge?",
+        ]),
+        None,
+    )
+    .unwrap();
+    let BotCommand::ItemsUpdate(upd_joined) = joined else {
+        panic!("expected ItemsUpdate");
+    };
+    assert_eq!(upd_joined.waiting_reason, None);
+    assert_eq!(
+        upd_joined.comment.as_deref(),
+        Some("CI is green.\n\nReady to merge?")
+    );
+}
+
+#[test]
+fn bot_items_add_with_decisions_creates_then_updates_with_needs_you() {
+    let bot = sample_bot();
+    let mut created = sample_item();
+    created.uid = "item-new-99".to_owned();
+    created.number = 99;
+    created.title = "Release v0.5".to_owned();
+    created.status = BotItemStatus::Planned;
+
+    let mut final_item = created.clone();
+    final_item.status = BotItemStatus::NeedsYou;
+
+    let mut client = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot)),
+        BotRpcResponse::Item(Box::new(created)),
+        BotRpcResponse::Item(Box::new(final_item)),
+    ]);
+    let mut empty = Cursor::new(Vec::<u8>::new());
+    let out = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "add",
+                "Release v0.5",
+                "--ask",
+                "Which channels?",
+                "--option",
+                "Nightly",
+                "--option",
+                "Stable",
+                "--recommended",
+                "0",
+                "--multi",
+                "--comment",
+                "All tests pass.",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut client,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+
+    assert!(out.contains("#99 [needs_you] Release v0.5"), "{out}");
+    assert!(!out.contains("Posted. Tip:"), "{out}");
+    assert_eq!(client.recorded.len(), 3);
+    assert!(matches!(
+        client.recorded.get(1),
+        Some(BotRpcRequest::CreateItem(p)) if p.title == "Release v0.5" && p.status.is_none()
+    ));
+    assert!(matches!(
+        client.recorded.get(2),
+        Some(BotRpcRequest::UpdateItem(p))
+            if p.item_id == "item-new-99"
+                && p.status == Some(BotItemStatus::NeedsYou)
+                && p.comment.as_deref() == Some("All tests pass.")
+                && p.decisions.len() == 1
+                && p.decisions[0].multi
+                && p.decisions[0].recommended == Some(0)
+    ));
+}
+
+#[test]
+fn bot_items_comment_file_and_text_file_suppress_long_context_and_validate() {
+    let dir = temp_dir("comment-file");
+    let ctx_path = dir.join("context.md");
+    let long_ctx = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7";
+    fs::write(&ctx_path, long_ctx).unwrap();
+    let ctx_str = ctx_path.to_string_lossy().to_string();
+
+    // Mutually exclusive --comment and --comment-file rejected.
+    assert!(
+        parse_command(
+            &s(&[
+                "items",
+                "update",
+                "42",
+                "--comment",
+                "inline",
+                "--comment-file",
+                &ctx_str,
+            ]),
+            Some("bot-pr-1"),
+        )
+        .is_err()
+    );
+
+    let bot = sample_bot();
+    let item = sample_item();
+    let mut empty = Cursor::new(Vec::<u8>::new());
+
+    // Long context via --comment-file does NOT emit LongContext advice.
+    let mut client = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::Item(Box::new(item.clone())),
+    ]);
+    let out = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "update",
+                "42",
+                "--ask",
+                "Deploy now?",
+                "--option",
+                "Yes",
+                "--option",
+                "No",
+                "--comment-file",
+                &ctx_str,
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut client,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(!out.contains("Posted. Tip:"), "{out}");
+    assert!(matches!(
+        client.recorded.get(1),
+        Some(BotRpcRequest::UpdateItem(p)) if p.comment.as_deref() == Some(long_ctx)
+    ));
+
+    // --text-file on `items comment` reads file contents and emits ProseChoices on NeedsYou.
+    let prose_path = dir.join("comment.md");
+    fs::write(&prose_path, "(1, 추천) 지금 배포 vs (2) 내일 배포").unwrap();
+    let prose_str = prose_path.to_string_lossy().to_string();
+    let mut client_comment = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot)),
+        BotRpcResponse::Item(Box::new(item)),
+    ]);
+    let comment_out = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "comment",
+                "42",
+                "--text-file",
+                &prose_str,
+                "--json",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut client_comment,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    let comment_val: serde_json::Value = serde_json::from_str(&comment_out).unwrap();
+    assert_eq!(comment_val["advice"]["code"], "prose_choices");
+    assert!(matches!(
+        client_comment.recorded.get(1),
+        Some(BotRpcRequest::AddItemComment { text, .. })
+            if text == "(1, 추천) 지금 배포 vs (2) 내일 배포"
+    ));
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn bot_items_advice_fires_on_needs_you_without_decisions_and_prose_choice_comments() {
+    let bot = sample_bot();
+    let needs_you_item = sample_item();
+    let mut working_item = sample_item();
+    working_item.status = BotItemStatus::Working;
+    let mut empty = Cursor::new(Vec::<u8>::new());
+
+    // 3c: `items update --status needs-you` with NO decisions and NO comment -> tip mentions --ask/--option.
+    let mut c1 = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::Item(Box::new(needs_you_item.clone())),
+    ]);
+    let out1 = execute_online(
+        parse_command(
+            &s(&["items", "bot-pr-1", "update", "42", "--status", "needs-you"]),
+            None,
+        )
+        .unwrap(),
+        &mut c1,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(out1.contains("Posted. Tip:"), "{out1}");
+    assert!(out1.contains("--ask"), "{out1}");
+    assert!(out1.contains("--option"), "{out1}");
+
+    // 3c: `items update --status needs-you --comment "Ship now?"` without decisions -> still tips --ask/--option.
+    let mut c2 = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::Item(Box::new(needs_you_item.clone())),
+    ]);
+    let out2 = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "update",
+                "42",
+                "--status",
+                "needs-you",
+                "--comment",
+                "Ship now?",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c2,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(out2.contains("Posted. Tip:"), "{out2}");
+    assert!(out2.contains("--ask"), "{out2}");
+    assert!(out2.contains("--option"), "{out2}");
+
+    // 3c: `items comment` on NeedsYou with plain non-choice comment -> NO advice.
+    let mut c3 = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::Item(Box::new(needs_you_item)),
+    ]);
+    let out3 = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "comment",
+                "42",
+                "Uploaded benchmark logs.",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c3,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(!out3.contains("Posted. Tip:"), "{out3}");
+
+    // 3c: `items comment` on Working item even with prose choices -> NO advice.
+    let mut c4 = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot)),
+        BotRpcResponse::Item(Box::new(working_item)),
+    ]);
+    let out4 = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "comment",
+                "42",
+                "1번 진행, 2번 보류 참고용 메모",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c4,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(!out4.contains("Posted. Tip:"), "{out4}");
+}
+
+/// FLOW-7: `krill bot suggest --title` creates an Up Next suggestion card; an older krilld that
+/// cannot decode `CreateSuggestion` (`bad request`) falls back to the old Planned item.
+#[test]
+fn suggest_creates_up_next_suggestion_with_old_daemon_fallback() {
+    let bot = sample_bot();
+    let mut empty = Cursor::new(Vec::<u8>::new());
+    let cmd = || {
+        parse_command(
+            &s(&[
+                "suggest",
+                "bot-pr-1",
+                "--title",
+                "Bump deps",
+                "--why",
+                "3 advisories",
+                "--ask",
+                "Open a PR",
+            ]),
+            None,
+        )
+        .unwrap()
+    };
+    let suggestion = BotSuggestion {
+        id: "sugg-bot-1-0".to_owned(),
+        bot_id: bot.id.clone(),
+        title: "Bump deps".to_owned(),
+        why: "3 advisories".to_owned(),
+        ask: "Open a PR".to_owned(),
+        link: None,
+        source: None,
+        dismissed: false,
+        created_at_ms: 1,
+    };
+    let mut client = MockClient::new([
+        BotRpcResponse::Bot(Box::new(bot.clone())),
+        BotRpcResponse::Suggestions(vec![suggestion]),
+    ]);
+    let out = execute_online(cmd(), &mut client, &mut empty, 0, |_| None).unwrap();
+    assert!(out.contains("Bump deps"), "{out}");
+    assert!(matches!(
+        client.recorded.get(1),
+        Some(BotRpcRequest::CreateSuggestion { title, why, ask, link: None, .. })
+            if title == "Bump deps" && why == "3 advisories" && ask == "Open a PR"
+    ));
+    assert_eq!(client.recorded.len(), 2);
+
+    let mut old = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(bot))),
+        Err(CliError::fail("bad request")),
+        Ok(BotRpcResponse::Item(Box::new(sample_item()))),
+    ]);
+    execute_online(cmd(), &mut old, &mut empty, 0, |_| None).unwrap();
+    assert!(matches!(
+        old.recorded.get(2),
+        Some(BotRpcRequest::CreateItem(p))
+            if p.status == Some(BotItemStatus::Planned)
+                && p.description.as_deref() == Some("Why: 3 advisories\nAsk: Open a PR")
+    ));
+
+    // Any other failure is reported, not papered over with a Planned item.
+    let mut denied = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Err(CliError::fail("permission denied")),
+    ]);
+    assert!(execute_online(cmd(), &mut denied, &mut empty, 0, |_| None).is_err());
+    assert_eq!(denied.recorded.len(), 2);
+}
+
+/// Board #24: an N-1 krilld rejects the `UpdateItem` multi trailer, so `--multi` retries once
+/// without it; updates without `--multi` are never retried.
+#[test]
+fn items_update_multi_retries_without_trailer_on_old_daemon() {
+    let mut empty = Cursor::new(Vec::<u8>::new());
+    let cmd = |multi: bool| {
+        let mut args = vec![
+            "items", "bot-pr-1", "update", "42", "--ask", "Targets?", "--option", "mac",
+            "--option", "win",
+        ];
+        if multi {
+            args.push("--multi");
+        }
+        parse_command(&s(&args), None).unwrap()
+    };
+    let mut client = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Err(CliError::fail("bad request")),
+        Ok(BotRpcResponse::Item(Box::new(sample_item()))),
+    ]);
+    execute_online(cmd(true), &mut client, &mut empty, 0, |_| None).unwrap();
+    let multi_of = |req: Option<&BotRpcRequest>| -> Vec<bool> {
+        match req {
+            Some(BotRpcRequest::UpdateItem(p)) => p.decisions.iter().map(|d| d.multi).collect(),
+            other => panic!("expected UpdateItem, got {other:?}"),
+        }
+    };
+    assert_eq!(multi_of(client.recorded.get(1)), vec![true]);
+    assert_eq!(multi_of(client.recorded.get(2)), vec![false]);
+
+    let mut plain = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Err(CliError::fail("bad request")),
+    ]);
+    assert!(execute_online(cmd(false), &mut plain, &mut empty, 0, |_| None).is_err());
+    assert_eq!(plain.recorded.len(), 2);
+}

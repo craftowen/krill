@@ -17,7 +17,7 @@ use krill_proto::bots::{
 use super::avatar;
 use crate::i18n::{
     self, Language, bot_skill_ko, bot_template_event_ko, bot_template_ko, bot_template_schedule_ko,
-    catalog::bots as text,
+    catalog::bot_misc_ux as misc_text, catalog::bots as text,
 };
 use crate::ui;
 
@@ -263,6 +263,8 @@ pub struct Templates {
     selected: Option<&'static str>,
     /// Narrow windows show one template's details in place of the list.
     detail_only: bool,
+    /// Whether the last frame was too narrow for list and detail side by side.
+    narrow: bool,
     list_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
 }
@@ -320,6 +322,7 @@ impl Templates {
             category: None,
             selected: BUILTIN_BOT_TEMPLATES.first().map(|t| t.id),
             detail_only: false,
+            narrow: false,
             list_scroll: ScrollHandle::new(),
             _subs: subs,
         }
@@ -397,6 +400,15 @@ impl Templates {
         cx.notify();
     }
 
+    /// Whether the narrow layout currently shows one template's details instead of the list.
+    fn showing_detail_only(&self) -> bool {
+        self.narrow
+            && self.detail_only
+            && self
+                .selected_template()
+                .is_some_and(|t| self.visible().iter().any(|v| v.id == t.id))
+    }
+
     fn selected_template(&self) -> Option<&'static BotTemplate> {
         let id = self.selected?;
         BUILTIN_BOT_TEMPLATES.iter().find(|t| t.id == id)
@@ -424,8 +436,12 @@ impl Templates {
         match e.keystroke.key.as_str() {
             "escape" => {
                 cx.stop_propagation();
-                // Orca: Esc clears the search first, then closes.
-                if self.query.is_empty() {
+                // Narrow detail: Esc goes back to the list first (the search behind it is hidden,
+                // DESK-21). Otherwise Orca: Esc clears the search first, then closes.
+                if self.showing_detail_only() {
+                    self.detail_only = false;
+                    cx.notify();
+                } else if self.query.is_empty() {
                     cx.emit(Event::Close);
                 } else {
                     self.search.update(cx, |s, cx| s.set_value("", window, cx));
@@ -452,8 +468,11 @@ impl Templates {
         {
             return;
         }
+        // Only when the dialog itself holds focus: a focused chip, row button or the close
+        // button handles its own Enter and must not also launch the selected template (DESK-21).
         if event.keystroke.key == "enter"
             && !self.search.read(cx).focus_handle(cx).is_focused(window)
+            && self.focus.is_focused(window)
         {
             cx.stop_propagation();
             self.use_selected(cx);
@@ -573,6 +592,7 @@ impl Templates {
                             .gap_1p5()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
                                     .text_size(ui::TEXT_LG)
                                     .font_weight(FontWeight::MEDIUM)
@@ -589,6 +609,7 @@ impl Templates {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .text_size(ui::TEXT_SM)
                             .text_color(p.muted_foreground)
@@ -706,6 +727,7 @@ impl Templates {
     fn render_detail(
         tpl: &'static BotTemplate,
         narrow: bool,
+        category: Option<BotTemplateCategory>,
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -747,8 +769,9 @@ impl Templates {
                     .gap_5()
                     .when(narrow, |d| {
                         d.child(
-                            ui::ghost("bot-tpl-back", text::CAT_ALL.get())
+                            ui::ghost("bot-tpl-back", narrow_back_label(category))
                                 .icon(IconName::ArrowLeft)
+                                .debug_selector(|| "bot-tpl-back".into())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.detail_only = false;
                                     cx.notify();
@@ -915,6 +938,12 @@ impl Templates {
     }
 }
 
+/// The narrow detail's back button names where it goes: the chosen category, or "Back" to the
+/// full list (it used to always say "All", DESK-21).
+fn narrow_back_label(category: Option<BotTemplateCategory>) -> &'static str {
+    category.map_or_else(|| misc_text::TPL_BACK.get(), category_label)
+}
+
 /// Position of `visible[at]` among the list's children (category headers included).
 fn list_child_index(visible: &[&BotTemplate], at: usize) -> usize {
     let mut child = 0;
@@ -1046,10 +1075,16 @@ impl Render for Templates {
         let viewport = window.viewport_size();
         let width = px(WIDTH).min((viewport.width - ui::SPACE_4 * 2.).max(px(0.)));
         let narrow = width < px(SPLIT_MIN_WIDTH);
+        self.narrow = narrow;
         let selected = self
             .selected_template()
             .filter(|t| self.visible().iter().any(|v| v.id == t.id));
         let show_detail_only = narrow && self.detail_only && selected.is_some();
+        // Narrow detail does not draw the search: keep keys (Esc back, Enter use) reaching the
+        // dialog instead of a field that is gone (DESK-21).
+        if show_detail_only && self.search.read(cx).focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
 
         let left = div()
             .flex_1()
@@ -1080,12 +1115,12 @@ impl Render for Templates {
 
         let body = div().flex_1().min_h_0().flex();
         let body = if show_detail_only {
-            body.children(selected.map(|t| Self::render_detail(t, true, p, cx)))
+            body.children(selected.map(|t| Self::render_detail(t, true, self.category, p, cx)))
         } else if narrow {
             body.child(left)
         } else {
             body.child(left)
-                .children(selected.map(|t| Self::render_detail(t, false, p, cx)))
+                .children(selected.map(|t| Self::render_detail(t, false, self.category, p, cx)))
         };
 
         let card = div()
@@ -1297,5 +1332,110 @@ mod tests {
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         assert!(*closed.lock().unwrap());
+    }
+
+    #[gpui::test]
+    fn narrow_escape_returns_to_list_before_closing(cx: &mut gpui::TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(Templates::new);
+        let closed = Arc::new(Mutex::new(false));
+        let closed_cap = closed.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &Event, _| {
+                if matches!(ev, Event::Close) {
+                    *closed_cap.lock().unwrap() = true;
+                }
+            })
+            .detach();
+        });
+        vcx.simulate_resize(gpui::size(px(700.), px(700.)));
+        vcx.run_until_parked();
+
+        let second = BUILTIN_BOT_TEMPLATES[1].id;
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.select(second, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(view.read(cx).showing_detail_only()));
+        assert!(vcx.debug_bounds("bot-tpl-back").is_some());
+        assert!(vcx.debug_bounds("bot-tpl-list").is_none());
+
+        // First Esc pops the narrow detail back to the list instead of closing (DESK-21).
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            !*closed.lock().unwrap(),
+            "Esc in narrow detail must not close"
+        );
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(!v.showing_detail_only());
+            assert_eq!(v.selected, Some(second), "selection survives going back");
+        });
+        assert!(vcx.debug_bounds("bot-tpl-list").is_some());
+
+        // Then Esc closes as before.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(*closed.lock().unwrap());
+    }
+
+    /// DESK-21: Enter on a focused category chip picks that category (gpui clicks a focused
+    /// element on Enter) and never launches the selected template.
+    #[gpui::test]
+    fn enter_on_a_focused_category_chip_selects_it_without_launching(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(Templates::new);
+        let used = Arc::new(Mutex::new(false));
+        let used_cap = used.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &Event, _| {
+                if matches!(ev, Event::Use(_)) {
+                    *used_cap.lock().unwrap() = true;
+                }
+            })
+            .detach();
+        });
+        vcx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        vcx.run_until_parked();
+        // Search -> "All" chip -> first category chip (what Tab does in the app).
+        vcx.update(|window, cx| {
+            window.focus_next(cx);
+            window.focus_next(cx);
+        });
+        vcx.run_until_parked();
+        // Key down, then key up: gpui clicks the focused chip on release.
+        vcx.simulate_keystrokes("enter");
+        vcx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        vcx.run_until_parked();
+        assert!(!*used.lock().unwrap(), "Enter on a chip must not launch");
+        vcx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).category,
+                BotTemplateCategory::ALL.first().copied()
+            );
+        });
+    }
+
+    #[test]
+    fn narrow_back_label_names_the_category() {
+        assert_eq!(narrow_back_label(None), misc_text::TPL_BACK.get());
+        assert_eq!(
+            narrow_back_label(Some(BotTemplateCategory::Ops)),
+            category_label(BotTemplateCategory::Ops)
+        );
+        assert_ne!(narrow_back_label(None), text::CAT_ALL.get());
     }
 }

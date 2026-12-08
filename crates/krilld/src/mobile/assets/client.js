@@ -1318,6 +1318,7 @@
             "repo_icons.read",
             "bots.soul.get",
             "bots.memory.get",
+            "bots.offers.list",
             "voice.status",
             "voice.config_get",
             "voice.warm",
@@ -1335,6 +1336,11 @@
           "prompt",
           "bots.chat.open",
           "bots.suggestions.start",
+          "bots.item.answer",
+          "bots.groups.send",
+          "bots.schedule.run",
+          "bots.connectors.test",
+          "bots.connectors.reload",
         ]),
         rpcDeadline = (request, probe) =>
           probe

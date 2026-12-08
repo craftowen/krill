@@ -1165,7 +1165,8 @@ fn builtin_tools_schema() -> Value {
                     "ask": { "type": "string", "description": "Optional owner question (sets status to needs_you if omitted)." },
                     "question": { "type": "string", "description": "Alias for ask." },
                     "options": { "type": "array", "items": { "type": "string" } },
-                    "recommended": { "type": "integer" }
+                    "recommended": { "type": "integer" },
+                    "multi": { "type": "boolean", "description": "Set true to let the owner pick multiple options." }
                 },
                 "required": ["title"]
             }
@@ -1188,6 +1189,7 @@ fn builtin_tools_schema() -> Value {
                     "question": { "type": "string", "description": "Alias for ask." },
                     "options": { "type": "array", "items": { "type": "string" } },
                     "recommended": { "type": "integer" },
+                    "multi": { "type": "boolean", "description": "Set true to let the owner pick multiple options." },
                     "close_note": { "type": "string" }
                 },
                 "required": ["item_id"]
@@ -1200,12 +1202,11 @@ fn builtin_tools_schema() -> Value {
         },
         {
             "name": "memory_update",
-            "description": "Update this bot's MEMORY.md (deletions blocked unless allow_deletions=true).",
+            "description": "Update this bot's MEMORY.md by adding or updating facts without deleting existing lines. To remove or replace an existing fact, call memory_forget first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "content": { "type": "string" },
-                    "allow_deletions": { "type": "boolean" }
+                    "content": { "type": "string" }
                 },
                 "required": ["content"]
             }
@@ -1278,6 +1279,7 @@ fn builtin_tools_schema() -> Value {
                     "context": { "type": "string" },
                     "options": { "type": "array", "items": { "type": "string" } },
                     "recommended": { "type": "integer" },
+                    "multi": { "type": "boolean", "description": "Set true to allow selecting multiple options." },
                     "done_means": { "type": "string" }
                 },
                 "required": ["question"]

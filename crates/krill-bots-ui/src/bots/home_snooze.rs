@@ -199,6 +199,28 @@ impl View {
         self.open_snooze_pick(bot_id, uids, cx);
     }
 
+    /// Snoozes the dialog's items until the custom day and time picked (the Snooze button, or
+    /// Enter on the calendar, ITEM-18).
+    pub(super) fn submit_custom_snooze(&mut self, cx: &mut Context<Self>) {
+        if self.items.busy {
+            return;
+        }
+        let Some(pick) = self.items.snooze_pick.as_ref() else {
+            return;
+        };
+        let fresh_now = super::now_unix_ms();
+        let (fresh_first, fresh_last) = day_range_local(fresh_now);
+        let fresh_day = pick.day.clamp(fresh_first, fresh_last);
+        let Some(fresh_slot) = slot_on_local(fresh_day, pick.minutes, fresh_now) else {
+            cx.notify();
+            return;
+        };
+        let fresh_until = at_local(fresh_day, fresh_slot);
+        let (bot_id, uids) = (pick.bot_id.clone(), pick.uids.clone());
+        self.items.snooze_pick = None;
+        self.snooze_items(bot_id, &uids, Some(fresh_until), cx);
+    }
+
     /// Opens the Snooze until dialog for these items.
     pub(super) fn open_snooze_pick(
         &mut self,
@@ -489,6 +511,14 @@ impl View {
                         cx.notify();
                         return;
                     }
+                    // ITEM-18: Enter on the calendar snoozes until the picked day.
+                    if ev.keystroke.key == "enter"
+                        && this.items.snooze_pick.as_ref().is_some_and(|p| p.picking)
+                    {
+                        cx.stop_propagation();
+                        this.submit_custom_snooze(cx);
+                        return;
+                    }
                     let delta = match ev.keystroke.key.as_str() {
                         "left" => -1,
                         "right" => 1,
@@ -685,7 +715,6 @@ impl View {
                         menu
                     }),
             );
-        let (bot_id, uids) = (pick.bot_id.clone(), pick.uids.clone());
         let footer = div()
             .flex()
             .items_center()
@@ -713,23 +742,7 @@ impl View {
                     .small()
                     .disabled(until.is_none() || self.items.busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.items.busy {
-                            return;
-                        }
-                        let Some(pick) = this.items.snooze_pick.as_ref() else {
-                            return;
-                        };
-                        let fresh_now = super::now_unix_ms();
-                        let (fresh_first, fresh_last) = day_range_local(fresh_now);
-                        let fresh_day = pick.day.clamp(fresh_first, fresh_last);
-                        let Some(fresh_slot) = slot_on_local(fresh_day, pick.minutes, fresh_now)
-                        else {
-                            cx.notify();
-                            return;
-                        };
-                        let fresh_until = at_local(fresh_day, fresh_slot);
-                        this.items.snooze_pick = None;
-                        this.snooze_items(bot_id.clone(), &uids, Some(fresh_until), cx);
+                        this.submit_custom_snooze(cx);
                     })),
             );
         div()

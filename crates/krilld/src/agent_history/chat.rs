@@ -2934,6 +2934,11 @@ pub(crate) fn model_context_window_tokens(model: &str) -> u64 {
         || lower.ends_with(":1m")
         || lower.contains("1m-context")
         || lower.contains("1m context")
+        || lower.contains("opus-4-7")
+        || lower.contains("opus-4.7")
+        || lower.contains("opus 4.7")
+        || lower.contains("opus-5")
+        || lower.contains("opus 5")
     {
         return 1_000_000;
     }
@@ -3103,7 +3108,8 @@ fn fill_missing_usage_model(usage: &mut ContextUsageSnapshot, observed_model: Op
 }
 
 /// A turn cannot read more than its window, so usage past a model-name guess proves a larger
-/// window. Claude transcripts name `claude-opus-5-5` even when the account runs it at 1M.
+/// window. Claude transcripts name a bare model (e.g. `claude-sonnet-4-5`) even when the
+/// account runs it at 1M.
 fn widen_overflowed_window(usage: &mut ContextUsageSnapshot) {
     let used = usage.used_tokens();
     if usage.context_window_tokens != 0 && used > usage.context_window_tokens {
@@ -7926,15 +7932,31 @@ mod performance_tests {
         assert_eq!(usage.percent(), Some(42));
         assert_eq!(usage.model, "claude-sonnet-4-5-20250929");
         assert!(usage.captured_at_ms > 0);
-        // 1M model lookup.
+        // 1M model lookup (explicit `[1m]` and Opus 4.7 / Opus 5.x defaults).
         assert_eq!(
             model_context_window_tokens("claude-opus-4-6[1m]"),
             1_000_000
         );
-        // A bare Claude model name past 200k is running on a 1M window (224k/200k regression).
-        let overflow = extract_context_usage_from_record(
+        assert_eq!(model_context_window_tokens("claude-opus-5-5"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-opus-4-7"), 1_000_000);
+        assert_eq!(model_context_window_tokens("opus-5"), 1_000_000);
+        assert_eq!(model_context_window_tokens("Opus 5"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-opus-4-5"), 200_000);
+        assert_eq!(model_context_window_tokens("claude-haiku-4-5"), 200_000);
+        // Opus 5.5 below 200k usage reports a 1M context window immediately (e.g. 52k/1M = 5%).
+        let opus55 = extract_context_usage_from_record(
             VaultAgent::Claude,
             &serde_json::json!({"message": {"model": "claude-opus-5-5", "usage": {
+                "input_tokens": 2_000, "cache_creation_input_tokens": 10_000,
+                "cache_read_input_tokens": 40_000, "output_tokens": 100}}}),
+        )
+        .expect("opus 5.5 usage");
+        assert_eq!(opus55.context_window_tokens, 1_000_000);
+        assert_eq!(opus55.percent(), Some(5));
+        // A bare 200k-default Claude model name past 200k is running on a 1M window (224k/200k regression).
+        let overflow = extract_context_usage_from_record(
+            VaultAgent::Claude,
+            &serde_json::json!({"message": {"model": "claude-sonnet-4-5", "usage": {
                 "input_tokens": 2, "cache_creation_input_tokens": 4_000,
                 "cache_read_input_tokens": 220_000, "output_tokens": 10}}}),
         )

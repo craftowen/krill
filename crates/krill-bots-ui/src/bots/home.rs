@@ -46,6 +46,10 @@ pub(super) const WAITING_NOTE_PREFIX: &str = "waiting:";
 
 /// What an open `Waiting` item is waiting on, if any.
 pub(super) fn waiting_note(item: &BotItem) -> Option<&str> {
+    // ITEM-10: a NeedsYou item shows its question, never a legacy Waiting card.
+    if item.status == BotItemStatus::NeedsYou {
+        return None;
+    }
     if item.status == BotItemStatus::Waiting {
         return item
             .waiting_reason
@@ -829,6 +833,9 @@ impl View {
 
     /// Opens an item in Home's place.
     pub fn open_home_item(&mut self, uid: String, cx: &mut Context<Self>) {
+        // ITEM-8: reopening an item brings its "Replying to" mark back.
+        self.items.reply_hidden.remove(&uid);
+        self.items.item_scroll = gpui::ScrollHandle::new();
         self.items.open_uid = Some(uid);
         self.items.desc_open = false;
         self.items.open_comments.clear();
@@ -838,7 +845,7 @@ impl View {
         cx.notify();
     }
 
-    pub(super) fn close_home_item(&mut self, cx: &mut Context<Self>) {
+    pub fn close_home_item(&mut self, cx: &mut Context<Self>) {
         self.items.open_uid = None;
         cx.notify();
     }
@@ -951,7 +958,13 @@ impl View {
                 continue;
             }
             let live = self.item_live(item);
-            let bucket = home_bucket_of(item, live, stale_days, now);
+            // ITEM-13: "Needs you only" lists every unsnoozed NeedsYou item in the open Needs you
+            // group, including ones gone Stale (folded by default and otherwise hidden).
+            let bucket = if filter_on {
+                HomeBucket::NeedsYou
+            } else {
+                home_bucket_of(item, live, stale_days, now)
+            };
             grouped_indices[bucket as usize].push(idx);
         }
         for (i, indices) in grouped_indices.iter_mut().enumerate() {
@@ -1016,7 +1029,13 @@ impl View {
             && needs.is_empty()
             && grouped_indices[HomeBucket::NeedsYou as usize].is_empty()
             && grouped_indices[HomeBucket::Working as usize].is_empty()
-            && grouped_indices[HomeBucket::Waiting as usize].is_empty();
+            && grouped_indices[HomeBucket::Waiting as usize].is_empty()
+            && !grouped_indices[HomeBucket::Stale as usize]
+                .iter()
+                .any(|&idx| {
+                    let it = &self.items.items[idx];
+                    it.status == BotItemStatus::NeedsYou && !is_snoozed(it, now)
+                });
         if all_clear {
             rows.push(HomeRow::AllClear);
             row_keys.push(RowAnchor::AllClear);

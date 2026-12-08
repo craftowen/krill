@@ -5,15 +5,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::{
-    AnyElement, Context, Entity, Focusable as _, FontWeight, KeyDownEvent, ScrollHandle,
-    SharedString, Subscription, Task, Window, div, point, prelude::*, px,
+    AnyElement, Bounds, Context, Entity, Focusable as _, FontWeight, KeyDownEvent, MouseDownEvent,
+    Pixels, Point, ScrollHandle, SharedString, Subscription, Task, Window, canvas, div, point,
+    prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
 use krill_app_core::hosts::HostId;
-use krill_app_core::i18n::catalog::{bots as text, chat as ctext};
+use krill_app_core::i18n::catalog::{bots as text, chat as ctext, jump as jtext};
 use krill_app_core::layout::{GroupPaneTarget, PaneId};
 use krill_app_core::ui;
 use krill_bots_ui::bots::{SidebarBot, avatar, group_faces, rpc::call_checked};
@@ -32,6 +33,8 @@ use super::Shell;
 const ROOM_PAGE_LIMIT: u32 = 80;
 const EVERYONE_HANDLE: &str = "@everyone";
 const TURN_COLLAPSE_LINE_LIMIT: usize = 8;
+/// Threads shown inline in the group subheader before the rest move into an overflow menu.
+const GROUP_THREAD_STRIP_MAX: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GroupApprovalAction {
@@ -142,8 +145,13 @@ pub(super) struct RoomState {
     pub composer: Option<(Entity<TextareaState>, [Subscription; 2])>,
     pub draft: String,
     pub mention_selected: usize,
-    pub mention_dismissed_at: Option<usize>,
+    /// `@` byte position and the query typed after it when the `@mention` popup was dismissed
+    /// (`DESK-3`): editing the query or leaving the token clears it so the popup reopens.
+    pub mention_dismissed_at: Option<(usize, String)>,
     pub mention_scroll: ScrollHandle,
+    /// Last painted bounds of the composer card, so mouse-downs inside it never dismiss the
+    /// `@mention` popup anchored above it (`DESK-3`).
+    pub composer_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub expanded_turns: HashSet<String>,
     pub selected_approval_bot: Option<BotId>,
     pub approval_in_flight: HashSet<(SessionId, String)>,
@@ -305,6 +313,62 @@ pub fn mention_query_at_cursor(
         return None;
     }
     None
+}
+
+/// Dismissal key for the `@` token at `at_pos`: its position plus the query typed after it up to
+/// `cursor_byte` (`DESK-3`).
+fn mention_dismissal_key(text: &str, at_pos: usize, cursor_byte: usize) -> (usize, String) {
+    let end = cursor_byte.min(text.len());
+    let query = text.get(at_pos.saturating_add(1)..end).unwrap_or_default();
+    (at_pos, query.to_owned())
+}
+
+/// Keeps an `@mention` dismissal only while the cursor is still inside the same `@` token with
+/// the exact same query; typing, deleting, or leaving the token reopens the popup (`DESK-3`).
+fn retain_mention_dismissal(
+    dismissed: Option<(usize, String)>,
+    active: Option<(usize, &str)>,
+) -> Option<(usize, String)> {
+    match (dismissed, active) {
+        (Some((at, query)), Some((active_at, active_query)))
+            if at == active_at && query == active_query =>
+        {
+            Some((at, query))
+        }
+        _ => None,
+    }
+}
+
+/// A mouse-down outside the `@mention` popup dismisses it only when it also lands outside the
+/// composer card (`DESK-3`): clicking into the textarea to move the caret keeps it open.
+fn mention_click_dismisses(position: Point<Pixels>, composer: Option<Bounds<Pixels>>) -> bool {
+    !composer.is_some_and(|bounds| bounds.contains(&position))
+}
+
+/// Splits group thread indices into the inline subheader strip (at most `max`, always keeping
+/// the active thread visible) and the overflow menu, both in original order (`DESK-19`).
+fn split_group_thread_strip(
+    thread_ids: &[&str],
+    active: Option<&str>,
+    max: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut visible: Vec<usize> = (0..thread_ids.len().min(max)).collect();
+    if let Some(active_idx) = active.and_then(|a| thread_ids.iter().position(|t| *t == a))
+        && active_idx >= max
+        && visible.pop().is_some()
+    {
+        visible.push(active_idx);
+    }
+    let overflow = (0..thread_ids.len())
+        .filter(|idx| !visible.contains(idx))
+        .collect();
+    (visible, overflow)
+}
+
+/// The draft to put back after a failed send cleared the composer optimistically, or `None` when
+/// the user already typed something new that must not be overwritten (`DESK-19`).
+fn draft_to_restore_after_failed_send(current: &str, sent: &str) -> Option<String> {
+    (current.is_empty() && !sent.is_empty()).then(|| sent.to_owned())
 }
 
 /// Splices `@<handle> ` over `text[at_pos..cursor_byte]`, preserving any trailing suffix after
@@ -1597,13 +1661,13 @@ impl Shell {
                     let val = state.read(cx).value().to_string();
                     let cursor = state.read(cx).cursor();
                     let members = this.group_members_for_key(&sub_key);
-                    let active_at =
-                        mention_query_at_cursor(&val, cursor, &members).map(|(at, _, _)| at);
+                    let active = mention_query_at_cursor(&val, cursor, &members);
                     if let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&sub_key) {
                         room.draft = val;
-                        if room.mention_dismissed_at != active_at {
-                            room.mention_dismissed_at = None;
-                        }
+                        room.mention_dismissed_at = retain_mention_dismissal(
+                            room.mention_dismissed_at.take(),
+                            active.as_ref().map(|(at, _, q)| (*at, q.as_str())),
+                        );
                         room.mention_selected = 0;
                         room.mention_scroll.scroll_to_item(0);
                     }
@@ -1687,12 +1751,12 @@ impl Shell {
             return;
         };
         let members = self.group_members_for_key(key);
-        let active_at = mention_query_at_cursor(&draft, cursor, &members).map(|(at, _, _)| at);
-        if let Some(room) = self.bot_ui.group_chat.rooms.get_mut(key)
-            && room.mention_dismissed_at.is_some()
-            && room.mention_dismissed_at != active_at
-        {
-            room.mention_dismissed_at = None;
+        let active = mention_query_at_cursor(&draft, cursor, &members);
+        if let Some(room) = self.bot_ui.group_chat.rooms.get_mut(key) {
+            room.mention_dismissed_at = retain_mention_dismissal(
+                room.mention_dismissed_at.take(),
+                active.as_ref().map(|(at, _, q)| (*at, q.as_str())),
+            );
         }
         cx.notify();
     }
@@ -1710,8 +1774,8 @@ impl Shell {
             .group_chat
             .rooms
             .get(key)
-            .and_then(|r| r.mention_dismissed_at)
-            == Some(at_pos)
+            .and_then(|r| r.mention_dismissed_at.as_ref())
+            .is_some_and(|(at, dismissed_q)| *at == at_pos && dismissed_q == &query)
         {
             return None;
         }
@@ -1936,8 +2000,16 @@ impl Shell {
         let sent_draft = state.draft.clone();
         state.sending = true;
         state.action_error = None;
+        // DESK-19: Clear the composer optimistically so typing a follow-up while the RPC is in
+        // flight starts from a clean box; restore `sent_draft` on error only if still empty.
+        state.draft.clear();
+        state.mention_dismissed_at = None;
+        state.mention_selected = 0;
         let gid = key.group_id.clone();
         let tid = resolved_thread_id(&key, Some(state));
+        if let Some(ref inp) = input {
+            inp.update(cx, |s, cx| s.set_value("", window, cx));
+        }
 
         // Intercept `/clear` as a local group-thread reset (`BOT-05`) rather than posting literal
         // `"/clear"` as an owner message to member bots.
@@ -1960,7 +2032,7 @@ impl Shell {
                     let had_focus = input.as_ref().is_some_and(|inp| {
                         gpui::Focusable::focus_handle(inp.read(cx), cx).is_focused(window)
                     });
-                    let mut clear_input = false;
+                    let mut restore_draft: Option<String> = None;
                     let mut preserved_draft = String::new();
                     let mut rotated_view: Option<(String, BotGroupRoomView)> = None;
                     if let Some(room_state) = this.bot_ui.group_chat.rooms.get_mut(&key) {
@@ -1968,12 +2040,7 @@ impl Shell {
                         room_state.poll_gen = room_state.poll_gen.wrapping_add(1);
                         match res {
                             Ok(BotRpcResponse::GroupRoom(view)) => {
-                                if room_state.draft == sent_draft {
-                                    room_state.draft.clear();
-                                    clear_input = true;
-                                } else {
-                                    preserved_draft.clone_from(&room_state.draft);
-                                }
+                                preserved_draft.clone_from(&room_state.draft);
                                 let rotates = view.active_thread_id.as_deref().is_some_and(|tid| {
                                     key.thread_id.is_some() && key.thread_id.as_deref() != Some(tid)
                                 });
@@ -2001,15 +2068,35 @@ impl Shell {
                                     "err",
                                     text::ERR_UNEXPECTED_DAEMON_RESPONSE.get(),
                                 )]));
+                                if let Some(restored) = draft_to_restore_after_failed_send(
+                                    &room_state.draft,
+                                    &sent_draft,
+                                ) {
+                                    room_state.draft.clone_from(&restored);
+                                    restore_draft = Some(restored);
+                                }
                             }
                             Err(err) => {
                                 room_state.action_error =
                                     Some(text::GRP_SEND_FAILED.format(&[("err", &err)]));
+                                if let Some(restored) = draft_to_restore_after_failed_send(
+                                    &room_state.draft,
+                                    &sent_draft,
+                                ) {
+                                    room_state.draft.clone_from(&restored);
+                                    restore_draft = Some(restored);
+                                }
                             }
                         }
                     }
-                    if clear_input && let Some(inp) = input {
-                        inp.update(cx, |s, cx| s.set_value("", window, cx));
+                    if let Some(restored) = restore_draft
+                        && let Some(inp) = input
+                    {
+                        let cursor_pos = byte_offset_to_position(&restored, restored.len());
+                        inp.update(cx, |s, cx| {
+                            s.set_value(restored, window, cx);
+                            s.set_cursor_position(cursor_pos, window, cx);
+                        });
                     }
                     let host = key.host.clone();
                     let next_key = if let Some((fresh_tid, view)) = rotated_view {
@@ -2134,16 +2221,12 @@ impl Shell {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                let mut clear_input = false;
+                let mut restore_draft: Option<String> = None;
                 if let Some(room_state) = this.bot_ui.group_chat.rooms.get_mut(&key) {
                     room_state.sending = false;
                     room_state.poll_gen = room_state.poll_gen.wrapping_add(1);
                     match res {
                         Ok(BotRpcResponse::GroupMessagePosted { message, .. }) => {
-                            if room_state.draft == sent_draft {
-                                room_state.draft.clear();
-                                clear_input = true;
-                            }
                             if let Some(room) = &mut room_state.room {
                                 room.active_thread_id
                                     .get_or_insert_with(|| message.thread_id.clone());
@@ -2179,15 +2262,33 @@ impl Shell {
                                 text::GRP_SEND_FAILED
                                     .format(&[("err", text::ERR_UNEXPECTED_DAEMON_RESPONSE.get())]),
                             );
+                            if let Some(restored) =
+                                draft_to_restore_after_failed_send(&room_state.draft, &sent_draft)
+                            {
+                                room_state.draft.clone_from(&restored);
+                                restore_draft = Some(restored);
+                            }
                         }
                         Err(err) => {
                             room_state.action_error =
                                 Some(text::GRP_SEND_FAILED.format(&[("err", &err)]));
+                            if let Some(restored) =
+                                draft_to_restore_after_failed_send(&room_state.draft, &sent_draft)
+                            {
+                                room_state.draft.clone_from(&restored);
+                                restore_draft = Some(restored);
+                            }
                         }
                     }
                 }
-                if clear_input && let Some(inp) = input {
-                    inp.update(cx, |s, cx| s.set_value("", window, cx));
+                if let Some(restored) = restore_draft
+                    && let Some(inp) = input
+                {
+                    let cursor_pos = byte_offset_to_position(&restored, restored.len());
+                    inp.update(cx, |s, cx| {
+                        s.set_value(restored, window, cx);
+                        s.set_cursor_position(cursor_pos, window, cx);
+                    });
                 }
                 let host = key.host.clone();
                 this.poll_group_room(key, cx);
@@ -2782,9 +2883,18 @@ impl Shell {
         let host_manage = key.host.clone();
         let gid_thread = key.group_id.clone();
 
-        let mut thread_strip = div().flex().items_center().gap_1().overflow_hidden();
+        let mut thread_strip = div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .overflow_hidden();
         if threads.len() > 1 {
-            for thr in threads.iter().take(4) {
+            let thread_ids: Vec<&str> = threads.iter().map(|t| t.thread_id.as_str()).collect();
+            let (visible_indices, overflow_indices) =
+                split_group_thread_strip(&thread_ids, active_tid, GROUP_THREAD_STRIP_MAX);
+            for idx in visible_indices {
+                let thr = &threads[idx];
                 let selected = active_tid == Some(thr.thread_id.as_str());
                 let label = if thr.title.trim().is_empty() || thr.title == "Main thread" {
                     text::GRP_THREAD_MAIN.get().to_owned()
@@ -2806,6 +2916,60 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_bot_group_on(&open_host, &gid, Some(&tid), Some(window), cx);
                     })),
+                );
+            }
+            if !overflow_indices.is_empty() {
+                let overflow_items: Vec<(String, String, bool)> = overflow_indices
+                    .into_iter()
+                    .map(|idx| {
+                        let thr = &threads[idx];
+                        let label = if thr.title.trim().is_empty() || thr.title == "Main thread" {
+                            text::GRP_THREAD_MAIN.get().to_owned()
+                        } else {
+                            thr.title.clone()
+                        };
+                        let selected = active_tid == Some(thr.thread_id.as_str());
+                        (thr.thread_id.clone(), label, selected)
+                    })
+                    .collect();
+                let overflow_label =
+                    jtext::MORE_COUNT.format(&[("n", &overflow_items.len().to_string())]);
+                let open_host = key.host.clone();
+                let gid = key.group_id.clone();
+                let this = cx.weak_entity();
+                thread_strip = thread_strip.child(
+                    Button::new(SharedString::from(format!("grp-thr-more-{pid}")))
+                        .debug_selector(|| "grp-thr-more".into())
+                        .ghost()
+                        .xsmall()
+                        .label(overflow_label)
+                        .icon(IconName::ChevronDown)
+                        .tooltip(text::GROUP_THREADS_HEADING.get())
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (tid, label, selected) in &overflow_items {
+                                let open_host = open_host.clone();
+                                let gid = gid.clone();
+                                let tid = tid.clone();
+                                let this = this.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label.clone())
+                                        .checked(*selected)
+                                        .on_click(move |_, window, cx| {
+                                            this.update(cx, |s, cx| {
+                                                s.open_bot_group_on(
+                                                    &open_host,
+                                                    &gid,
+                                                    Some(&tid),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            })
+                                            .ok();
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
                 );
             }
         }
@@ -2836,6 +3000,7 @@ impl Shell {
                             .gap_2()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
                                     .text_size(ui::TEXT_MD)
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -2941,9 +3106,37 @@ impl Shell {
             Some(r) => r.messages.clone(),
             None => buffered,
         };
+        let loading = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(key)
+            .is_some_and(|r| r.loading);
         let has_earlier = room.is_some_and(|r| r.has_earlier);
 
         if messages.is_empty() {
+            if room.is_none() && loading {
+                return div()
+                    .id(SharedString::from(format!("bot-group-loading-state-{pid}")))
+                    .debug_selector(|| "bot-group-loading-state".into())
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_6()
+                    .gap_2()
+                    .text_size(ui::TEXT_SM)
+                    .text_color(p.muted_foreground)
+                    .child(ui::status::status_glyph(
+                        AgentState::Working,
+                        false,
+                        ui::status::Size::Sm,
+                        cx,
+                    ))
+                    .child(text::GRP_LOADING.get())
+                    .into_any_element();
+            }
             let member_ids: Vec<BotId> = group.map_or_else(Vec::new, |g| g.bot_ids.clone());
             let host_bots: Vec<SidebarBot> = self
                 .sidebar_bots
@@ -3030,7 +3223,7 @@ impl Shell {
         for msg in &messages {
             if msg.sender_id == "owner" || msg.sender_id == "user" {
                 last_bot_sender = None;
-                list = list.child(Self::render_owner_message(msg, now, p));
+                list = list.child(Self::render_owner_message(pid, msg, now, p));
             } else {
                 let to_name = members
                     .iter()
@@ -3119,7 +3312,7 @@ impl Shell {
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     let members = this.group_members_for_key(&dismiss_key);
-                    let active_at = this
+                    let active = this
                         .bot_ui
                         .group_chat
                         .rooms
@@ -3129,12 +3322,13 @@ impl Shell {
                                 .composer
                                 .as_ref()
                                 .map_or(r.draft.len(), |(inp, _)| inp.read(cx).cursor());
-                            mention_query_at_cursor(&r.draft, cursor, &members).map(|(at, _, _)| at)
+                            mention_query_at_cursor(&r.draft, cursor, &members)
+                                .map(|(at, _, q)| (at, q))
                         });
-                    if let Some(at_pos) = active_at
+                    if let Some(dismiss_key_val) = active
                         && let Some(state) = this.bot_ui.group_chat.rooms.get_mut(&dismiss_key)
                     {
-                        state.mention_dismissed_at = Some(at_pos);
+                        state.mention_dismissed_at = Some(dismiss_key_val);
                         cx.notify();
                     }
                 }),
@@ -3155,6 +3349,7 @@ impl Shell {
     }
 
     fn render_owner_message(
+        pid: u32,
         msg: &BotGroupMessage,
         now: u64,
         p: &ui::Palette,
@@ -3163,11 +3358,14 @@ impl Shell {
         div()
             .id(SharedString::from(format!("grp-owner-{}", msg.message_id)))
             .w_full()
+            .min_w_0()
             .flex()
             .justify_end()
             .child(
                 div()
+                    .min_w_0()
                     .max_w(px(540.))
+                    .overflow_hidden()
                     .px_3p5()
                     .py_2p5()
                     .rounded(ui::RADIUS_XL)
@@ -3190,10 +3388,17 @@ impl Shell {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(ui::TEXT_MD)
                             .text_color(p.foreground)
                             .whitespace_normal()
-                            .child(msg.body.clone()),
+                            .child(gpui_component::SelectableText::new(
+                                SharedString::from(format!(
+                                    "grp-owner-text-{pid}-{}",
+                                    msg.message_id
+                                )),
+                                msg.body.clone(),
+                            )),
                     ),
             )
     }
@@ -3597,6 +3802,7 @@ impl Shell {
                     .when(prompts.len() <= 1, |d| {
                         d.child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .text_size(ui::TEXT_SM)
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -3858,9 +4064,29 @@ impl Shell {
                     )
             }
             None => div()
-                .text_size(ui::TEXT_XS)
-                .text_color(p.muted_foreground)
-                .child(ctext::QUESTION.get()),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.muted_foreground)
+                        .child(text::GRP_QUESTION_OPEN_HINT.get()),
+                )
+                .child({
+                    let open_host = key.host.clone();
+                    Button::new(SharedString::from(format!("grp-dock-open-chat-{pid}")))
+                        .debug_selector(|| "grp-dock-open-chat".into())
+                        .primary()
+                        .xsmall()
+                        .label(text::OPEN_CHAT.get())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_bot_session_on(&open_host, &bid_body, sid, cx);
+                        }))
+                }),
         };
 
         Some(
@@ -3923,6 +4149,12 @@ impl Shell {
             .rooms
             .get(key)
             .map(|r| r.mention_scroll.clone());
+        let composer_bounds = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(key)
+            .map(|r| std::rc::Rc::clone(&r.composer_bounds));
         let mention_menu = active_mention
             .as_ref()
             .map(|(at_pos, cursor_end, candidates)| {
@@ -3930,26 +4162,33 @@ impl Shell {
                 let cursor_end = *cursor_end;
                 let selected_idx = mention_selected.min(candidates.len().saturating_sub(1));
                 let dismiss_key = key.clone();
+                let dismiss_token = mention_dismissal_key(draft, at_pos, cursor_end);
+                let composer_bounds_for_dismiss = composer_bounds.clone();
                 let mut list = div()
                     .id(SharedString::from(format!("group-mention-menu-{pid}")))
                     .debug_selector(|| "group-mention-menu".into())
                     .occlude()
-                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_full()
+                    .mb_1p5()
+                    .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        let bounds = composer_bounds_for_dismiss.as_ref().and_then(|c| c.get());
+                        if !mention_click_dismisses(ev.position, bounds) {
+                            return;
+                        }
                         if let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&dismiss_key) {
-                            room.mention_dismissed_at = Some(at_pos);
+                            room.mention_dismissed_at = Some(dismiss_token.clone());
                         }
                         cx.notify();
                     }))
-                    .w_full()
-                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
                     .max_h(px(220.))
                     .overflow_y_scroll()
                     .when_some(
                         mention_scroll.as_ref(),
                         gpui::StatefulInteractiveElement::track_scroll,
                     )
-                    .mx_auto()
-                    .mb_1p5()
                     .p_1()
                     .rounded(ui::RADIUS_MD)
                     .border_1()
@@ -4097,16 +4336,30 @@ impl Shell {
         .debug_selector(|| "group-reply-picker".into())
         .ghost()
         .xsmall()
+        .max_w_full()
         .child(
             div()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_1()
                 .text_size(ui::TEXT_SM)
-                .child(div().text_color(p.muted_foreground).child(prefix_label))
-                .child(div().text_color(p.foreground).child(summary))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(p.muted_foreground)
+                        .child(prefix_label),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.foreground)
+                        .child(summary),
+                )
                 .child(
                     Icon::new(IconName::ChevronDown)
+                        .flex_none()
                         .size(px(12.))
                         .text_color(p.muted_foreground),
                 ),
@@ -4181,12 +4434,17 @@ impl Shell {
         let inp_kbd = input_state.clone();
         let can_send = !draft.trim().is_empty() && !sending;
 
+        let composer_bounds_probe = composer_bounds.map(|cell| {
+            canvas(|_, _, _| {}, move |bounds, (), _, _| cell.set(Some(bounds)))
+                .absolute()
+                .size_full()
+        });
+
         let inner_card = div()
             .id(SharedString::from(format!("group-composer-card-{pid}")))
             .debug_selector(|| "group-composer-card".into())
+            .relative()
             .w_full()
-            .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
-            .mx_auto()
             .p_2p5()
             .rounded(ui::RADIUS_XL)
             .border_1()
@@ -4195,6 +4453,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1p5()
+            .children(composer_bounds_probe)
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener({
@@ -4349,7 +4608,8 @@ impl Shell {
                         }
                         "escape" => {
                             if let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&key_kbd) {
-                                room.mention_dismissed_at = Some(at_pos);
+                                room.mention_dismissed_at =
+                                    Some(mention_dismissal_key(&draft_now, at_pos, cursor_now));
                             }
                             cx.stop_propagation();
                             window.prevent_default();
@@ -4462,10 +4722,15 @@ impl Shell {
             .pt_1()
             .pb_3()
             .bg(p.chat_canvas())
-            .flex()
-            .flex_col()
-            .children(mention_menu)
-            .child(inner_card)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                    .mx_auto()
+                    .child(inner_card)
+                    .children(mention_menu),
+            )
     }
 }
 
@@ -5150,5 +5415,83 @@ mod tests {
             live_preview_from_items(&[make(ChatItemKind::User, "", "Explain [[KRILL_QUIET]]")]),
             Some("Explain [[KRILL_QUIET]]".to_owned())
         );
+    }
+
+    #[test]
+    fn group_mention_dismissal_clears_when_query_or_token_changes() {
+        let dismissed = Some(mention_dismissal_key("hi @al", 3, 6));
+        assert_eq!(dismissed, Some((3, "al".to_owned())));
+
+        // Same `@` and exact same query keeps dismissal active.
+        assert_eq!(
+            retain_mention_dismissal(dismissed.clone(), Some((3, "al"))),
+            Some((3, "al".to_owned()))
+        );
+        // Typing another character (`@ali`) or backspacing (`@a`) clears dismissal so popup reopens.
+        assert_eq!(
+            retain_mention_dismissal(dismissed.clone(), Some((3, "ali"))),
+            None
+        );
+        assert_eq!(
+            retain_mention_dismissal(dismissed.clone(), Some((3, "a"))),
+            None
+        );
+        // Moving onto a different `@` or leaving the token clears dismissal.
+        assert_eq!(
+            retain_mention_dismissal(dismissed.clone(), Some((10, "al"))),
+            None
+        );
+        assert_eq!(retain_mention_dismissal(dismissed, None), None);
+    }
+
+    #[test]
+    fn group_mention_click_inside_composer_does_not_dismiss() {
+        let composer = Bounds {
+            origin: point(px(100.), px(400.)),
+            size: gpui::size(px(500.), px(90.)),
+        };
+        assert!(!mention_click_dismisses(
+            point(px(250.), px(430.)),
+            Some(composer)
+        ));
+        assert!(mention_click_dismisses(
+            point(px(250.), px(200.)),
+            Some(composer)
+        ));
+        assert!(mention_click_dismisses(point(px(250.), px(430.)), None));
+    }
+
+    #[test]
+    fn group_thread_strip_keeps_active_visible_and_puts_rest_in_overflow() {
+        let threads = ["t0", "t1", "t2", "t3", "t4", "t5"];
+
+        // Active thread within first 4 stays in place; t4 & t5 overflow.
+        let (vis, over) = split_group_thread_strip(&threads, Some("t2"), 4);
+        assert_eq!(vis, vec![0, 1, 2, 3]);
+        assert_eq!(over, vec![4, 5]);
+
+        // Active thread beyond index 3 is promoted into the strip; replaced slot moves to overflow.
+        let (vis, over) = split_group_thread_strip(&threads, Some("t5"), 4);
+        assert_eq!(vis, vec![0, 1, 2, 5]);
+        assert_eq!(over, vec![3, 4]);
+
+        // 4 or fewer threads produce no overflow.
+        let short = ["t0", "t1", "t2", "t3"];
+        let (vis, over) = split_group_thread_strip(&short, Some("t3"), 4);
+        assert_eq!(vis, vec![0, 1, 2, 3]);
+        assert!(over.is_empty());
+    }
+
+    #[test]
+    fn group_draft_restore_after_failed_send_never_overwrites_new_typing() {
+        assert_eq!(
+            draft_to_restore_after_failed_send("", "original draft"),
+            Some("original draft".to_owned())
+        );
+        assert_eq!(
+            draft_to_restore_after_failed_send("follow up", "original draft"),
+            None
+        );
+        assert_eq!(draft_to_restore_after_failed_send("", ""), None);
     }
 }

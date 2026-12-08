@@ -580,7 +580,19 @@ impl ConversationRouter {
             return;
         }
         let sender_opt = self.sender_for(&req.bot_id, req.source);
-        let target = held.as_ref().map_or_else(
+        // FLOW-13: Run `held.on_allowed` BEFORE sending the notice, and only tell the user
+        // "Processing your request now" when a held message will actually be re-dispatched.
+        let mut dispatch_held: Option<HeldInboundMessage> = None;
+        if let Some(mut held_msg) = held {
+            let should_dispatch = match held_msg.on_allowed.take() {
+                Some(loader) => loader(&mut held_msg.msg),
+                None => true,
+            };
+            if should_dispatch {
+                dispatch_held = Some(held_msg);
+            }
+        }
+        let target = dispatch_held.as_ref().map_or_else(
             || DeliveryTarget {
                 source: req.source,
                 workspace_id: None,
@@ -591,26 +603,27 @@ impl ConversationRouter {
             |h| h.target.clone(),
         );
         if let Some(ref sender) = sender_opt {
-            let notice = format!(
-                "Access approved! Processing your request for {} now.",
-                bot.name
-            );
+            let notice = if dispatch_held.is_some() {
+                format!(
+                    "Access approved! Processing your request for {} now.",
+                    bot.name
+                )
+            } else {
+                format!(
+                    "Access approved for {}! Please resend your message to continue.",
+                    bot.name
+                )
+            };
             send_chunked(sender.as_ref(), &target, &notice).ok();
         }
-        if let Some(mut held) = held {
-            let should_dispatch = match held.on_allowed.take() {
-                Some(loader) => loader(&mut held.msg),
-                None => true,
-            };
-            if should_dispatch {
-                self.dispatch_allowed_message(
-                    held.msg,
-                    &held.target,
-                    sender_opt.as_deref(),
-                    &bot.name,
-                    bot.notifications.could_not_finish,
-                );
-            }
+        if let Some(held) = dispatch_held {
+            self.dispatch_allowed_message(
+                held.msg,
+                &held.target,
+                sender_opt.as_deref(),
+                &bot.name,
+                bot.notifications.could_not_finish,
+            );
         }
     }
 

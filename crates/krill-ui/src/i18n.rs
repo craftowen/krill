@@ -353,7 +353,7 @@ catalog! {
         NB_NAME_PLACEHOLDER => ("봇 이름", "Name your bot"),
         NB_PURPOSE_PLACEHOLDER => ("하는 일 (선택)", "Describe its job (optional)"),
         NB_DEFAULT_NAME => ("새 봇", "New bot"),
-        NB_RUNS_LINE => ("{host}에서 {agent}로 실행", "Runs on {host} with {agent}"),
+        NB_RUNS_LINE => ("{host}에서 {agent} 에이전트로 실행", "Runs on {host} with {agent}"),
         NB_CHANGE => ("변경", "Change"),
         NB_NO_AGENTS => ("이 컴퓨터에 쓸 수 있는 채팅 에이전트가 없습니다.", "No chat agents available on this computer."),
         NB_VAL_ADD_NAME => ("이름을 입력하세요", "Add a name"),
@@ -401,10 +401,10 @@ catalog! {
         AVATAR_GEN_ERR_REAL_PERSON => ("아바타에는 실존 인물을 그릴 수 없습니다. 캐릭터를 설명해 주세요.", "Avatars can't show real people. Describe a character instead."),
         AVATAR_GEN_ERR_SIGNED_OUT => ("{agent}에 로그인되어 있지 않습니다. 로그인한 뒤 다시 시도하세요.", "{agent} isn't signed in. Sign in to it, then try again."),
         AVATAR_GEN_ERR_USAGE_LIMIT => ("{agent} 사용 한도에 도달했습니다. 나중에 다시 시도하세요.", "{agent} hit its usage limit. Try again later."),
-        AVATAR_GEN_ERR_NO_IMAGE => ("{agent}가 이미지를 만들지 못했습니다. 설명을 다르게 적어 보세요.", "{agent} didn't make an image. Try rewording your description."),
+        AVATAR_GEN_ERR_NO_IMAGE => ("{agent}에서 이미지를 만들지 못했습니다. 설명을 다르게 적어 보세요.", "{agent} didn't make an image. Try rewording your description."),
         AVATAR_GEN_ERR_TIMED_OUT => ("{agent} 응답 시간이 초과됐습니다. 다시 시도하세요.", "{agent} took too long. Try again."),
         AVATAR_GEN_ERR_UNAVAILABLE => ("이미지를 만들 수 있는 설치된 에이전트가 없습니다.", "No installed agent can make images."),
-        AVATAR_GEN_ERR_FAILED => ("{agent}가 이미지를 만들지 못했습니다. 다시 시도하세요.", "{agent} couldn't make an image. Try again."),
+        AVATAR_GEN_ERR_FAILED => ("{agent}에서 이미지를 만들지 못했습니다. 다시 시도하세요.", "{agent} couldn't make an image. Try again."),
         NB_WATCHES => ("살피는 대상", "Watches"),
         NB_DOES => ("하는 일", "Does"),
         NB_REPORTS => ("보고 방식", "Reports"),
@@ -464,7 +464,7 @@ catalog! {
         SB_TEMPLATES => ("템플릿", "Templates"),
         SB_NEEDS_YOU_ONE => ("{n}건 확인 필요", "{n} needs you"),
         SB_NEEDS_YOU_MANY => ("{n}건 확인 필요", "{n} need you"),
-        SB_WORKING => ("{n}개 작업 중", "{n} working"),
+        SB_WORKING => ("{n}개 진행 중", "{n} working"),
         SB_HOME_CHAT => ("홈 채팅", "Home Chat"),
         SB_FOLD => ("{name} 접기", "Fold {name}"),
         SB_UNFOLD => ("{name} 펼치기", "Unfold {name}"),
@@ -474,7 +474,7 @@ catalog! {
         SB_COPY_PATH => ("경로 복사", "Copy Path"),
         SB_DELETE => ("봇 삭제", "Delete bot"),
         SB_DELETE_TITLE => ("{name}을(를) 삭제할까요?", "Delete {name}?"),
-        SB_DELETE_BODY => ("폴더는 SOUL과 메모리와 함께 {path}에 남습니다.", "Its folder stays at {path}, with its soul and memory."),
+        SB_DELETE_BODY => ("폴더는 {path}에 남고, SOUL과 메모리도 그대로 보존됩니다.", "Its folder stays at {path}, with its soul and memory."),
         SB_RENAME => ("이름 변경", "Rename"),
         SB_HIDE_BOT_WORKSPACES => ("봇 워크스페이스 숨기기", "Hide bot workspaces"),
         SB_OPEN => ("열기", "Open"),
@@ -486,7 +486,7 @@ catalog! {
         SB_MARK_UNREAD => ("읽지 않음으로 표시", "Mark Unread"),
         SB_COLLAPSE_ALL => ("봇 모두 접기", "Collapse all bots"),
         SB_EXPAND_ALL => ("봇 모두 펼치기", "Expand all bots"),
-        SB_PAUSED_MATCHES => ("일시정지한 봇 {n}개 일치", "{n} paused matches"),
+        SB_PAUSED_MATCHES => ("일시정지한 봇 {n}개 일치", "Paused matches: {n}"),
         SB_SHOW => ("보기", "Show"),
         SB_REPLYING => ("답변 중", "Replying"),
         SB_REPLYING_IN => ("{place}에서 답변 중", "Replying in {place}"),
@@ -495,7 +495,7 @@ catalog! {
         SB_RUNNING_COUNT => ("{n}개 실행 중", "{n} running"),
         SB_SHOW_MORE => ("{n}개 더 보기", "Show {n} more"),
         SB_SHOW_FEWER => ("적게 보기", "Show fewer"),
-        SB_KIND_SIDE => ("곁 채팅", "Side chat"),
+        SB_KIND_SIDE => ("사이드 채팅", "Side chat"),
         SB_KIND_THREAD => ("외부 스레드", "Thread"),
         SB_FROM_CLOSED_CHAT => ("닫힌 채팅에서", "from closed chat"),
         SB_OPEN_HOME => ("{name}의 홈 열기", "Open {name}’s Home"),
@@ -506,15 +506,15 @@ catalog! {
         SB_WANTS_APPROVAL => ("승인을 요청하는 중", "Wants your approval"),
         SB_ASKED_ACCESS => ("접근 권한을 요청했습니다", "Asked for access"),
         SB_YOUR_CHAT => ("{name} 채팅", "Your chat with {name}"),
-        SB_MORE_ASKS => ("요청 {n}건 더 있음", "+{n} more asks"),
-        SB_ITEMS_FLAGGED => ("사용자님을 위해 표시한 항목 {n}개", "{n} items it flagged for you"),
+        SB_MORE_ASKS => ("요청 {n}건 더 있음", "+{n} more"),
+        SB_ITEMS_FLAGGED => ("사용자님을 위해 표시한 항목 {n}개", "Items it flagged for you: {n}"),
         SB_LIMIT_CONTINUES => ("{time}에 계속", "Continues at {time}"),
         SB_LIMIT_HIT => ("한도 도달 · {time}에 초기화", "Hit limit · resets {time}"),
         SB_LIMIT_HIT_NO_TIME => ("한도 도달", "Hit limit"),
         SB_LIMIT_CONTINUES_TIP => ("{time}에 자동으로 계속", "Continues automatically at {time}"),
         SB_LIMIT_HIT_TIP => ("{agent} 사용 한도 도달 · {time}에 초기화", "{agent} hit its usage limit · resets {time}"),
         SBO_TITLE => ("봇 옵션", "Bot options"),
-        SBO_TITLE_ACTIVE => ("봇 옵션 (필터 {n}개 켜짐)", "Bot options ({n} filters active)"),
+        SBO_TITLE_ACTIVE => ("봇 옵션 (필터 {n}개 켜짐)", "Bot options (filters active: {n})"),
         SBO_SHOW_SECTION => ("표시", "Show"),
         SBO_BOTS => ("봇", "Bots"),
         SBO_ALL_BOTS => ("전체 봇", "All bots"),
@@ -523,7 +523,7 @@ catalog! {
         SBO_CLEAR_SELECTION => ("선택 해제", "Clear"),
         SBO_SORT_BY => ("정렬", "Sort by"),
         SBO_SORT_MANUAL => ("수동", "Manual"),
-        SBO_SORT_MANUAL_DESC => ("봇을 끌어서 정렬합니다. 새 봇은 맨 위에 옵니다.", "Drag bots to arrange them. New bots go on top."),
+        SBO_SORT_MANUAL_DESC => ("저장된 순서로 표시합니다. 새 봇은 맨 위에 옵니다.", "Shown in saved order. New bots go on top."),
         SBO_SORT_SMART => ("에이전트 활동", "Agent Activity"),
         SBO_SORT_SMART_DESC => ("확인이 필요한 봇, 그다음 최근 활동 순입니다.", "Bots that need you, then most recent activity."),
         SBO_SORT_RECENT => ("최근", "Recent"),
@@ -582,7 +582,7 @@ catalog! {
         SV_TOOLS => ("도구", "Tools"),
         SV_SKILLS => ("스킬", "Skills"),
         SV_NONE => ("없음", "None"),
-        SV_COUNT => ("{n}개", "{n}"),
+        SV_COUNT => ("{n}개", "{n} total"),
         SV_SHARING => ("공유", "Sharing"),
         SV_SHARING_DESC => ("내보내기와 가져오기", "Export and import"),
         SV_SHARE => ("공유", "Share"),
@@ -617,31 +617,31 @@ catalog! {
         SV_LOOK_FOCUS_DESC => ("선택 사항입니다. 비워 두면 나를 기다리는 모든 것을 찾습니다.", "Optional. Leave empty to look for anything waiting on you."),
         SV_LAST_LOOKED => ("마지막 둘러보기", "Last looked"),
         SV_LOOK_NOT_YET => ("아직 없습니다. 첫 둘러보기는 다음 예정 시각에 옵니다.", "Not yet. The first look comes at the next set time."),
-        SV_LOOK_SUGGESTIONS => ("제안 {n}개", "{n} suggestions"),
+        SV_LOOK_SUGGESTIONS => ("제안 {n}개", "Suggestions: {n}"),
         SV_WHILE_RUNNING => ("이 컴퓨터에서 Krill이 실행 중이어야 합니다.", "Krill must be running on this computer."),
         SV_LOOK_NOW => ("지금 둘러보기", "Look now"),
         SV_LOOKING => ("둘러보는 중…", "Looking…"),
         SV_TIDY_SHORT_NIGHT => ("매일 밤", "Nightly"),
         SV_TIDY_SHORT_WEEK => ("주간", "Weekly"),
-        SV_TIDY_EVERY_NIGHT => ("매일 밤 오전 3시 이후", "Each night after 3 AM"),
-        SV_TIDY_EVERY_WEEK => ("일주일에 한 번, 오전 3시 이후", "Once a week, after 3 AM"),
-        SV_TIDY_NIGHT_LINE => ("매일 밤 오전 3시 이후, 또는 이 컴퓨터가 깨어난 후", "Each night after 3 AM, or once this computer is awake"),
-        SV_TIDY_WEEK_LINE => ("일주일에 한 번 오전 3시 이후, 또는 이 컴퓨터가 깨어난 후", "Once a week after 3 AM, or once this computer is awake"),
+        SV_TIDY_EVERY_NIGHT => ("매일 새벽 3시 이후", "Each night after 3 AM"),
+        SV_TIDY_EVERY_WEEK => ("일주일에 한 번, 새벽 3시 이후", "Once a week, after 3 AM"),
+        SV_TIDY_NIGHT_LINE => ("매일 새벽 3시 이후, 또는 이 컴퓨터가 깨어난 후", "Each night after 3 AM, or once this computer is awake"),
+        SV_TIDY_WEEK_LINE => ("일주일에 한 번 새벽 3시 이후, 또는 이 컴퓨터가 깨어난 후", "Once a week after 3 AM, or once this computer is awake"),
         SV_LAST_TIDIED_WHEN => ("마지막 정리 {when}", "last tidied {when}"),
         SV_TIDY_TURNED_OFF => ("정리가 10번 연속 실패해 꺼졌습니다.", "Turned off after 10 tidy-ups in a row failed."),
         SV_TIDY_ON_DESC => ("반복된 줄을 합치고 오래된 줄을 memory/archive 파일로 옮깁니다. 메모리 파일만 바꾸며 글을 올리거나 프로젝트를 건드리지 않습니다.", "Merges repeats and moves old lines to a memory/archive file. Changes memory files only; it can’t post or touch projects."),
         SV_TIDY_EVERY_DESC => ("그 시간에 이 컴퓨터가 잠자기 상태이면 깨어난 후 실행됩니다.", "If this computer is asleep then, it runs once it is awake."),
         SV_LAST_TIDIED => ("마지막 정리", "Last tidied"),
-        SV_TIDY_CHANGES => ("변경 {n}개", "{n} changes"),
+        SV_TIDY_CHANGES => ("변경 {n}개", "Changes: {n}"),
         SV_TIDY_REVIEW => ("검토", "Review"),
-        SV_TIDY_NEVER => ("아직 없습니다. 첫 정리는 다음 오전 3시 이후에 옵니다.", "Not yet. The first comes after the next 3 AM."),
+        SV_TIDY_NEVER => ("아직 없습니다. 첫 정리는 다음 새벽 3시 이후에 옵니다.", "Not yet. The first comes after the next 3 AM."),
         SV_TIDY_NOW => ("지금 정리", "Tidy now"),
         SV_TIDYING => ("정리하는 중…", "Tidying…"),
         SV_TIDY_REVIEW_TITLE_NIGHT => ("어젯밤 정리", "Last night’s tidy-up"),
         SV_TIDY_REVIEW_TITLE => ("마지막 정리", "Last tidy-up"),
         SV_TIDY_TIDIED => ("정리함", "Tidied"),
-        SV_TIDY_MERGED => ("반복된 줄 {n}개를 합쳤습니다", "Merged {n} repeated lines"),
-        SV_TIDY_MOVED => ("오래된 줄 {n}개를 memory/{file}로 옮겼습니다", "Moved {n} old lines to memory/{file}"),
+        SV_TIDY_MERGED => ("반복된 줄 {n}개를 합쳤습니다", "Merged repeated lines: {n}"),
+        SV_TIDY_MOVED => ("오래된 줄 {n}개를 memory/{file}로 옮겼습니다", "Moved old lines to memory/{file}: {n}"),
         SV_TIDY_UNDONE => ("되돌렸습니다: MEMORY.md가 이 정리 전으로 돌아갔습니다.", "Undone: MEMORY.md is back as it was before this tidy-up."),
         SV_TIDY_UNDO_NOTE => ("되돌리기는 MEMORY.md를 이 정리 전으로 한 번에 돌립니다. 아카이브에 옮긴 사본은 남습니다.", "Undo puts MEMORY.md back as it was before this tidy-up, all at once. The copies in the archive stay."),
         SV_TIDY_UNDO_ALL => ("정리 되돌리기", "Undo tidy-up"),
@@ -652,9 +652,9 @@ catalog! {
         SV_STALE_TITLE => ("항목을 오래됨으로 표시하는 기간", "Mark items stale after"),
         SV_STALE_DAYS => ("{days}일", "{days} days"),
         SV_STALE_NEVER => ("안 함", "Never"),
-        SV_MEMORY_FILES => ("파일 {n}개", "{n} files"),
-        SV_YOU_AND_OTHERS => ("나 외 {n}명", "You and {n} others"),
-        SV_REQUESTS => ("요청 {n}개", "{n} requests"),
+        SV_MEMORY_FILES => ("파일 {n}개", "Files: {n}"),
+        SV_YOU_AND_OTHERS => ("나 외 {n}명", "You and {n} more"),
+        SV_REQUESTS => ("요청 {n}개", "Requests: {n}"),
         SV_SAVING => ("저장하는 중…", "Saving…"),
         SV_UNSAVED => ("저장 안 됨", "Unsaved"),
         SV_SAVED => ("저장됨", "Saved"),
@@ -664,7 +664,7 @@ catalog! {
         SV_REMOVE => ("제거", "Remove"),
         SV_SOUL_READ => ("읽기", "Read"),
         SV_SOUL_EDIT => ("편집", "Edit"),
-        SV_SOUL_STATS => ("{lines}줄 · {words}단어", "{lines} lines · {words} words"),
+        SV_SOUL_STATS => ("{lines}줄 · {words}단어", "Lines: {lines} · Words: {words}"),
         SV_SOUL_HINT => ("두 번 클릭해 편집", "Double-click to edit"),
         SV_MEMORY_FACTS => ("아는 것", "What it knows"),
         SV_MEMORY_HISTORY => ("기록", "History"),
@@ -679,7 +679,7 @@ catalog! {
         SV_YESTERDAY => ("어제", "Yesterday"),
         SV_HIST_EMPTY => ("아직 변경이 없습니다.", "No changes yet."),
         SV_HIST_UNDO => ("되돌리기", "Undo"),
-        SV_HIST_TIDIED => ("{n}줄을 정리했습니다", "Tidied {n} lines"),
+        SV_HIST_TIDIED => ("{n}줄을 정리했습니다", "Tidied lines: {n}"),
         SV_HIST_ADDED => ("추가: {fact}", "Added: {fact}"),
         SV_HIST_EDITED => ("편집: {fact}", "Edited: {fact}"),
         SV_HIST_FORGOT => ("잊음: {fact}", "Forgot: {fact}"),
@@ -710,7 +710,7 @@ catalog! {
         SV_WHO_FIX_ASK => ("새 대화를 승인 요청으로 시작", "Start new conversations in Ask for approval"),
         SV_WHO_FIX_ASK_DETAIL => ("{name}이(가) 더 많은 작업 전에 묻습니다. 요청한 사람이 승인할 수 있습니다. 이미 열린 대화는 권한을 유지합니다.", "{name} asks before more of its work. Whoever asked can still approve. Conversations already open keep their permission."),
         SV_WHO_FIX_ASK_ACTION => ("전환", "Switch"),
-        SV_TOPIC_BYTES => ("{n}바이트", "{n} bytes"),
+        SV_TOPIC_BYTES => ("{n}바이트", "{n} B"),
         SV_NO_CONNECTORS => ("아직 커넥터가 없습니다", "No connectors yet"),
         SV_NO_CONNECTORS_DESC => ("Slack, Telegram, Discord 등을 연결하면 사람들이 {name}에게 물어볼 수 있습니다.", "Connect Slack, Telegram, Discord and more so people can ask {name}."),
         SV_SKILLS_DESC => ("이 봇을 만들 때 고른 스킬입니다. 봇 폴더의 skills에 있습니다.", "The skills picked when this bot was made. They live in its folder’s skills."),
@@ -724,7 +724,7 @@ catalog! {
         SV_SHARING_OFF => ("꺼짐", "Off"),
         SV_RENAME_HINT => ("이름 편집", "Rename bot"),
         SV_CHANGE_PICTURE => ("사진 변경", "Change picture"),
-        SV_NEW_CHAT_WITH_BOT => ("{bot}와 새 채팅", "New chat with {bot}"),
+        SV_NEW_CHAT_WITH_BOT => ("{bot}: 새 채팅", "New chat with {bot}"),
         TPL_COMES_WITH_INFO => ("템플릿으로 봇을 만들 때 함께 포함되는 스킬, 일정, 이벤트, 커넥터입니다.", "Skills, schedules, events and connectors included when you create a bot from this template."),
         BP_SEARCH_CHATS => ("채팅 검색", "Search chats"),
         BP_NEW_CHAT => ("새 채팅", "New chat"),
@@ -734,14 +734,14 @@ catalog! {
         TPL_TITLE => ("봇 템플릿", "Bot templates"),
         TPL_NEEDS_SETUP => ("설정 필요", "Needs setup"),
         TPL_BLANK => ("빈 봇", "Blank bot"),
-        TPL_CLOSE => ("닫기 · Esc", "Close · Esc"),
+        TPL_CLOSE => ("닫기", "Close"),
         TPL_SEARCH => ("템플릿 검색", "Search templates"),
         TPL_USE => ("사용", "Use"),
         TPL_USE_NAMED => ("{name} 사용", "Use {name}"),
         TPL_USE_TEMPLATE => ("템플릿 사용…", "Use template…"),
         TPL_IN_ITS_CHAT => ("{name}의 채팅", "{name} in its chat"),
         TPL_FIRST => ("처음 하는 일", "What it does first"),
-        TPL_NO_MATCH => ("“{query}”와 맞는 템플릿이 없습니다", "No templates match “{query}”"),
+        TPL_NO_MATCH => ("“{query}”에 맞는 템플릿이 없습니다", "No templates match “{query}”"),
         TPL_NO_MATCH_HINT => ("빈 봇을 만들고 첫 대화에서 무엇을 할지 알려 주세요.", "Start a blank bot and tell it what it’s for in its first chat."),
         TPL_BLANK_FOR => ("“{query}”용 빈 봇", "Blank bot for “{query}”"),
         TPL_BY_KRILL => ("{category} · Krill 기본 템플릿", "{category} · by Krill"),
@@ -807,7 +807,7 @@ catalog! {
         ERR_EMPTY_NAME => ("봇 이름을 입력하세요.", "Enter a bot name."),
         FILTER_ALL => ("전체", "All"),
         FILTER_NEEDS_YOU => ("확인 필요", "Needs You"),
-        FILTER_WORKING => ("작업 중", "Working"),
+        FILTER_WORKING => ("진행 중", "Working"),
         FILTER_WAITING => ("대기 중", "Waiting"),
         FILTER_PLANNED => ("예정", "Planned"),
         FILTER_DONE => ("완료", "Done"),
@@ -874,13 +874,13 @@ catalog! {
         HM_PAUSED => ("일시정지됨", "Paused"),
         HM_AUTOMATIONS_EMPTY => ("{name}에게 채팅으로 일정에 맞춰, 또는 어떤 일이 생겼을 때 실행할 일을 부탁하세요.", "Ask {name} in chat to run something on a schedule or when something happens."),
         STATUS_PLANNED => ("예정", "Planned"),
-        STATUS_WORKING => ("작업 중", "Working"),
+        STATUS_WORKING => ("진행 중", "Working"),
         STATUS_WAITING => ("대기 중", "Waiting"),
         STATUS_NEEDS_YOU => ("확인 필요", "Needs You"),
         STATUS_DONE => ("완료", "Done"),
         STATUS_CANCELED => ("취소됨", "Canceled"),
         ACT_MARK_DONE => ("완료", "Done"),
-        ACT_MARK_WORKING => ("작업 중", "Working"),
+        ACT_MARK_WORKING => ("진행 중", "Working"),
         ACT_MARK_NEEDS_YOU => ("확인 필요", "Needs You"),
         ACT_CANCEL_ITEM => ("취소", "Cancel"),
         ACT_SNOOZE_1H => ("1시간 미루기", "Snooze 1h"),
@@ -890,7 +890,7 @@ catalog! {
         DONE_MEANS_LABEL => ("완료 기준: {text}", "Done means: {text}"),
         COMMENT_PLACEHOLDER => ("댓글 남기기…", "Add a comment…"),
         ADD_COMMENT_BTN => ("댓글 추가", "Comment"),
-        COMMENTS_COUNT => ("활동 {n}건", "{n} events"),
+        COMMENTS_COUNT => ("활동 {n}건", "Activity: {n}"),
         LINKS_LABEL => ("링크", "Links"),
         LINK_PR => ("PR", "PR"),
         LINK_DISPATCH => ("디스패치", "Dispatch"),
@@ -916,17 +916,17 @@ catalog! {
         FORGET_BTN => ("잊기", "Forget"),
         FORGET_CONFIRM => ("정말 잊기", "Confirm forget"),
         FORGET_DONE => ("메모리에서 사실을 삭제했습니다.", "Removed fact from memory."),
-        TIDY_SECTION => ("메모리 정리 (Tidy-up)", "Memory Tidy-up"),
+        TIDY_SECTION => ("메모리 관리", "Memory upkeep"),
         TIDY_DESC => ("중복 사실을 정리하고 줄 수 상한 이내로 정돈합니다.", "Deduplicates facts and compacts MEMORY.md within the line cap."),
         RUN_TIDY_BTN => ("메모리 정리 실행", "Run Memory Tidy-up"),
         TIDY_RUNNING => ("정리 중…", "Tidying…"),
         TIDY_RESULT => ("메모리 정리 완료 (변경 {changes}건): {summary}", "Memory tidy-up complete ({changes} change(s)): {summary}"),
-        LOOK_AROUND_SECTION => ("주변 살펴보기 (Look Around)", "Look Around"),
+        LOOK_AROUND_SECTION => ("둘러보기", "Look around"),
         LOOK_AROUND_DESC => ("최근 항목과 작업 공간을 살펴 다음으로 챙길 제안을 찾습니다.", "Scans recent items and workspace state for proactive next-step suggestions."),
-        RUN_LOOK_AROUND_BTN => ("주변 살펴보기 실행", "Run Look Around"),
-        LOOK_AROUND_RUNNING => ("살펴보는 중…", "Scanning…"),
+        RUN_LOOK_AROUND_BTN => ("둘러보기 실행", "Run Look Around"),
+        LOOK_AROUND_RUNNING => ("둘러보는 중…", "Scanning…"),
         SUGGESTIONS_HEADING => ("제안 ({n})", "Suggestions ({n})"),
-        SUGGESTIONS_EMPTY => ("아직 생성된 제안이 없습니다. '주변 살펴보기 실행'을 눌러 확인하세요.", "No suggestions yet. Click Run Look Around to scan for next steps."),
+        SUGGESTIONS_EMPTY => ("아직 생성된 제안이 없습니다. '둘러보기 실행'을 눌러 확인하세요.", "No suggestions yet. Click Run Look Around to scan for next steps."),
         SUGGESTION_WHY => ("이유: {text}", "Why: {text}"),
         SUGGESTION_ASK => ("제안: {text}", "Ask: {text}"),
         SUGGESTION_TRACK_BTN => ("항목으로 추가", "Track as Item"),
@@ -953,7 +953,7 @@ catalog! {
         SECRET_DELETED => ("시크릿을 삭제했습니다.", "Secret removed."),
         SECRET_CONFIGURED => ("설정됨", "Configured"),
         SECRET_NOT_SET => ("미설정", "Not set"),
-        ACTS_FOR_LABEL => ("권한 대상 (acts_for)", "Acts for"),
+        ACTS_FOR_LABEL => ("권한 대상", "Acts for"),
         ACTS_FOR_OWNER => ("소유자만", "Owner"),
         ACTS_FOR_ANYONE => ("누구나", "Anyone"),
         ACTS_FOR_MEMBER => ("특정 멤버", "Member"),
@@ -961,7 +961,7 @@ catalog! {
         ALLOWED_USERS_LABEL => ("허용 사용자 ID (쉼표 구분)", "Allowed user IDs (comma-separated)"),
         ALLOWED_CHANNELS_LABEL => ("허용 채널 ID (쉼표 구분)", "Allowed channel IDs (comma-separated)"),
         ALLOWED_CHATS_LABEL => ("허용 채팅 ID (쉼표 구분 숫자)", "Allowed chat IDs (comma-separated integers)"),
-        ALLOWED_GUILDS_LABEL => ("허용 서버(Guild) ID (쉼표 구분)", "Allowed guild IDs (comma-separated)"),
+        ALLOWED_GUILDS_LABEL => ("허용 서버 ID (쉼표 구분)", "Allowed guild IDs (comma-separated)"),
         POLL_INTERVAL_LABEL => ("폴링 주기 (초)", "Poll interval (seconds)"),
         CONN_TELEGRAM => ("Telegram", "Telegram"),
         CONN_TELEGRAM_DESC => ("Telegram Bot API 롱폴링으로 직접 연결합니다.", "Connects directly via Telegram Bot API long-polling."),
@@ -1080,7 +1080,7 @@ catalog! {
         CHATS_EMPTY => ("진행 중인 채팅 세션이 없습니다. '채팅 열기'로 시작하세요.", "No chat sessions yet. Click Open Chat to start."),
         CHAT_SESSION_LIVE => ("실행 중", "Live"),
         CHAT_SESSION_STOPPED => ("종료됨", "Stopped"),
-        CHAT_SESSION_WORKING => ("작업 중", "Working"),
+        CHAT_SESSION_WORKING => ("진행 중", "Working"),
         CHAT_FOCUS_BTN => ("열기", "Focus"),
         CHAT_RESET_BTN => ("새 스레드", "Reset Chat"),
         CHAT_STOP_BTN => ("중지", "Stop"),
@@ -1104,23 +1104,23 @@ catalog! {
         EFFORT_XHIGH => ("매우 높음", "Extra high"),
         EFFORT_MAX => ("최대", "Max"),
         FIELD_PERMISSION => ("권한 모드", "Permission mode"),
-        PERMISSION_MANUAL => ("수동 승인", "Manual"),
-        PERMISSION_YOLO => ("자동 실행", "Yolo"),
+        PERMISSION_MANUAL => ("승인 요청", "Ask for approval"),
+        PERMISSION_YOLO => ("전체 접근", "Full access"),
         ERR_UNEXPECTED_DAEMON_RESPONSE => ("데몬에서 예상치 못한 응답을 받았습니다.", "Unexpected response from daemon."),
         ERR_INVALID_OAUTH_URL => ("유효하지 않은 OAuth URL입니다.", "Invalid OAuth URL."),
         ERR_OAUTH_JSON_TOO_LARGE => ("OAuth JSON 파일은 1 MiB 이하만 사용할 수 있습니다.", "OAuth JSON file must be 1 MiB or smaller."),
         ERR_INVALID_POLL_SECS => ("폴링 간격은 1 이상의 초 단위 정수여야 합니다.", "Poll interval must be a positive number of seconds."),
         ERR_INVALID_NUMERIC_IDS => ("숫자 ID를 쉼표로 구분해 입력하세요.", "Enter numeric IDs separated by commas."),
         ERR_WAIT_REASON_INVALID => ("대기 사유는 한 줄, 최대 {max}자까지 입력할 수 있습니다.", "Waiting reason must be a single line up to {max} characters."),
-        TOPIC_LOADING => ("토픽을 불러오는 중…", "Loading topic…"),
-        TOPIC_LOAD_FAILED => ("토픽을 불러오지 못했습니다.", "Failed to load topic."),
+        TOPIC_LOADING => ("주제를 불러오는 중…", "Loading topic…"),
+        TOPIC_LOAD_FAILED => ("주제를 불러오지 못했습니다.", "Failed to load topic."),
         GRP_SINGLE_NAME_REQUIRED => ("봇 1개 그룹은 이름을 입력해야 합니다.", "Enter a name for a 1-bot group."),
         OAUTH_STATUS_CONNECTED => ("연결됨", "Connected"),
         OAUTH_STATUS_PENDING => ("인증 대기 중", "Pending"),
         OAUTH_STATUS_EXPIRED => ("만료됨", "Expired"),
         OAUTH_STATUS_ERROR => ("오류", "Error"),
         OAUTH_STATUS_DISCONNECTED => ("연결 안 됨", "Not connected"),
-        ACCESS_REQUESTS_PENDING_BANNER => ("대기 중인 접근 요청 {n}건", "{n} pending access requests"),
+        ACCESS_REQUESTS_PENDING_BANNER => ("대기 중인 접근 요청 {n}건", "Pending access requests: {n}"),
         SETTINGS_IDENTITY_HEADING => ("정체성 · 아바타", "Identity & Avatar"),
         SETTINGS_RUNTIME_HEADING => ("런타임 · 모델 · 작업공간", "Runtime, Model & Workspace"),
         SETTINGS_AVATAR_LABEL => ("아바타 이미지", "Avatar image"),
@@ -1191,7 +1191,7 @@ catalog! {
         ITEM_EDIT_DESC_PLACEHOLDER => ("설명…", "Description…"),
         ITEM_EDIT_DONE_PLACEHOLDER => ("완료 기준…", "Done means…"),
         ITEM_CLOSE_NOTE_PLACEHOLDER => ("완료/취소 메모 (선택)…", "Close note (optional)…"),
-        ITEM_TIMELINE_SHOW_ALL => ("활동 모두 보기 ({n}건)", "Show all {n} events"),
+        ITEM_TIMELINE_SHOW_ALL => ("활동 모두 보기 ({n}건)", "Show all activity ({n})"),
         ITEM_TIMELINE_COLLAPSE => ("최근 4건만 보기", "Collapse timeline"),
         ITEM_MARK_READ_BTN => ("확인 완료 표시", "Mark Opened"),
         ERR_EMPTY_FIELD => ("내용을 입력하세요.", "Enter a non-empty value."),
@@ -1236,11 +1236,11 @@ catalog! {
         GRP_NAME_MANY => ("{a}, {b} 외 {n}명", "{a}, {b} & {n} more"),
         GRP_USE_SUGGESTED_TIP => ("{name} 사용 (Tab)", "Use {name} (Tab)"),
         GRP_MEMBERS_LABEL => ("멤버", "Members"),
-        GRP_PICKED_COUNT => ("{n}개 선택됨", "{n} picked"),
+        GRP_PICKED_COUNT => ("{n}명 선택됨", "{n} picked"),
         GRP_FILTER_PLACEHOLDER => ("봇 검색…", "Filter bots…"),
         GRP_NO_BOTS_FOUND => ("\"{query}\"에 맞는 봇이 없습니다", "No bots match \"{query}\""),
-        GRP_PICK_TWO => ("봇 2개 이상 선택하세요", "Pick 2 or more bots"),
-        GRP_PICK_ONE => ("봇 1개 이상 선택하세요", "Pick at least 1 bot"),
+        GRP_PICK_TWO => ("봇을 2명 이상 선택하세요", "Pick 2 or more bots"),
+        GRP_PICK_ONE => ("봇을 1명 이상 선택하세요", "Pick at least 1 bot"),
         GRP_REMOVE_REPLY_WARN => ("{name}을(를) 빼면 기본 응답이 '멘션한 봇만'으로 바뀝니다.", "Removing {name} will switch default replies to Only when mentioned."),
         GRP_DELETE_BTN => ("그룹 삭제", "Delete group"),
         GRP_DELETE_MENU => ("그룹 삭제…", "Delete group…"),
@@ -1317,6 +1317,20 @@ catalog! {
         AVATAR_COLOR_SLATE => ("슬레이트", "Slate"),
         AVATAR_COLOR_GRAPHITE => ("흑연", "Graphite"),
         AVATAR_COLOR_INK => ("잉크", "Ink"),
+    }
+    bot_settings_ux {
+        DIRTY_LEAVE_DESC => ("저장하지 않은 봇 설정, SOUL.md, 메모리 수정 내용을 버리고 다른 봇으로 이동할까요?", "Discard unsaved bot settings, SOUL.md and memory edits and switch bots?"),
+        WHILE_RUNNING_HOST => ("{host}에서 Krill이 실행 중이어야 합니다.", "Krill must be running on {host}."),
+        TIDY_NIGHT_LINE_HOST => ("매일 새벽 3시 이후, 또는 {host} 컴퓨터가 깨어난 후", "Each night after 3 AM, or once {host} is awake"),
+        TIDY_WEEK_LINE_HOST => ("일주일에 한 번 새벽 3시 이후, 또는 {host} 컴퓨터가 깨어난 후", "Once a week after 3 AM, or once {host} is awake"),
+        TIDY_EVERY_DESC_HOST => ("그 시간에 {host} 컴퓨터가 잠자기 상태이면 깨어난 후 실행됩니다.", "If {host} is asleep then, it runs once it is awake."),
+        PAUSED_RUN_TOOLTIP => ("봇이 일시정지되어 있습니다. 먼저 재개하세요.", "Bot is paused. Resume it first to run this."),
+        TOPIC_DISCARD_HINT => ("{topic}.md에 저장하지 않은 변경이 있습니다. 한 번 더 누르면 변경을 버립니다.", "{topic}.md has unsaved changes. Click again to discard them."),
+        SCHEDULE_REMOVE_CONFIRM => ("다시 눌러 제거", "Click again to remove"),
+        INTERVAL_15M => ("15분", "15m"),
+        INTERVAL_1H => ("1시간", "1h"),
+        INTERVAL_6H => ("6시간", "6h"),
+        INTERVAL_24H => ("24시간", "24h"),
     }
     other_os {
         REVEAL => ("파일 탐색기에서 보기", "Show in File Explorer"),
@@ -4026,6 +4040,12 @@ catalog! {
         NO_FILE_SELECTED => ("추가할 수 있는 폴더나 파일이 없습니다.", "No readable folders or files found."),
         NO_MATCH => ("일치하는 봇이 없습니다", "No matching bots"),
     }
+    bot_misc_ux {
+        IMPORT_ADD_MORE => ("+ 폴더나 파일 추가", "+ Choose folder / files"),
+        DEFAULT_TRACKER_UNSET => ("기본 트래커 봇 지정 해제", "Unset default tracker bot"),
+        TPL_BACK => ("뒤로", "Back"),
+        AVATAR_GEN_CANCEL_EDIT => ("취소", "Cancel"),
+    }
     external_switch {
         SWITCHED => ("외부에서 {provider} 계정이 {account}(으)로 전환되었습니다", "{provider} switched to {account} outside this window"),
         SWITCHED_KEEP => ("외부에서 {provider} 계정이 {account}(으)로 전환되었습니다 (실행 중 세션 유지)", "{provider} switched to {account} outside this window (running sessions kept)"),
@@ -4107,7 +4127,7 @@ catalog! {
         RUNNING => ("실행 중", "Running"),
         PAUSED => ("일시정지됨", "Paused"),
         PAUSE_SHORT => ("일시정지", "Pause"),
-        RESUME_SHORT => ("다시 시작", "Resume"),
+        RESUME_SHORT => ("재개", "Resume"),
         RUN_NOW => ("지금 실행", "Run now"),
         RUN_QUEUED => ("자동화 실행을 시작했습니다.", "Automation run queued."),
         OPEN_IN_SETTINGS => ("봇 설정에서 열기", "Open in Bot settings"),
@@ -4121,7 +4141,7 @@ catalog! {
         LOOKING_SHORT => ("둘러보는 중", "Looking around"),
         NEW_COUNT => ("새 항목 {n}개", "{n} new"),
         START => ("시작", "Start"),
-        DISMISS => ("닫기", "Dismiss"),
+        DISMISS => ("무시", "Dismiss"),
         MORE => ("더 보기", "More"),
         SNOOZE_WEEK => ("1주 뒤", "In a week"),
         SNOOZE_UNTIL => ("다시 알릴 때", "Snooze until"),
@@ -4177,7 +4197,7 @@ catalog! {
         SEND_NOW => ("지금 보내기", "Send now"),
         REPLY_OR_PICK => ("직접 답하거나 선택지를 고르세요", "Reply in your own words, or pick an option"),
         REPLY_TO => ("{name}에게 답하기…", "Reply to {name}…"),
-        ADD_COMMENT => ("댓글 추가...", "Add a comment…"),
+        ADD_COMMENT => ("댓글 추가…", "Add a comment…"),
         REPLYING_TO => ("답하는 질문:", "Replying to:"),
         SHOW_QUESTION => ("질문 보기", "Show question"),
         HIDE => ("숨기기", "Hide"),
@@ -4229,10 +4249,10 @@ catalog! {
         COMMENT_DICTATE => ("음성 입력", "Dictate"),
         WORKER_STOP_OFFLINE => ("호스트 연결 끊김", "host disconnected"),
         WORKER_STOP_NO_SESSION => ("세션 종료됨", "session ended"),
-        MORE_LINKS => ("링크 {n}개 더", "{n} more links"),
+        MORE_LINKS => ("링크 {n}개 더", "+{n} more"),
         CHAT_OPEN => ("열기", "Open"),
         CHAT_DELETE => ("채팅 삭제", "Delete chat"),
-        CHAT_NEW_TAG => ("새로움", "New"),
+        CHAT_NEW_TAG => ("신규", "New"),
         CHAT_SHOW_MORE_WORKERS => ("{n}개 더 보기", "Show {n} more"),
         CHAT_SHOW_FEWER => ("접기", "Show fewer"),
         CHAT_SHOW_OLDER => ("이전 채팅 {n}개 더 보기", "Show {n} older"),
@@ -4245,7 +4265,7 @@ catalog! {
         WEBHOOKS_NAME => ("웹훅", "Webhooks"),
         WEBHOOKS_COPY_URL => ("URL 복사", "Copy URL"),
         WEBHOOKS_COPIED => ("복사됨", "Copied"),
-        WEBHOOKS_HOOK_COUNT => ("훅 {n}개", "{n} hooks"),
+        WEBHOOKS_HOOK_COUNT => ("훅 {n}개", "Hooks: {n}"),
         WEBHOOKS_ADD_IN_CHAT => ("채팅에서 추가", "Add in chat"),
         WEBHOOKS_ADD_DRAFT => ("다음 이벤트를 받는 웹훅을 설정해 줘: ", "Set up a webhook that "),
         CONN_RECONNECT_HINT => ("인증이 만료되었거나 연결이 끊어졌습니다. 다시 연결해 주세요.", "Sign-in expired or disconnected. Reconnect to resume."),
@@ -4253,8 +4273,154 @@ catalog! {
         CONN_GITHUB_REFRESH => ("새로고침", "Refresh"),
         CONN_GOOGLE_NEW_APP_HINT => ("새 Google 앱을 설정하려면 Google Cloud Console에서 데스크톱 OAuth 클라이언트 JSON을 받아 선택하세요.", "To set up a new Google app, download a Desktop OAuth client JSON from Google Cloud Console and pick it here."),
         LOOK_STEPS_CHECKING => ("둘러보기 진행 중…", "Looking around…"),
-        LOOK_STEPS_TOGGLE => ("둘러보기 걸음 보기", "Toggle look steps"),
+        LOOK_STEPS_TOGGLE => ("둘러보기 단계 보기", "Toggle look steps"),
         CHAT_HOME_TITLE => ("홈 채팅", "Home Chat"),
+    }
+    bot_item_ux {
+        REPLY_BTN => ("답하기", "Reply"),
+        HM_YOU_SUBJECT => ("내가", "You"),
+        CHANGED_FIELD => ("{field} 바꿈", "changed {field}"),
+        NEEDS_REPLY_TITLE => ("답이 필요합니다", "Needs your reply"),
+        NEEDS_REPLY_BODY => ("답하면 {bot} 작업이 다시 이어집니다.", "Replying resumes {bot}."),
+        PICK_CHOICE_TITLE => ("선택지를 고르세요", "Pick an option"),
+        PICK_CHOICE_BODY => ("고르거나 직접 답하면 {bot} 작업이 다시 이어집니다.", "Pick one, or reply in your own words, to resume {bot}."),
+        TYPE_OWN_ANSWER => ("직접 답하기", "Type your own answer"),
+        CHOICE_ANSWER => ("{n}번: {choice}", "Option {n}: {choice}"),
+        QUICK_PROCEED => ("진행해줘", "Proceed"),
+        QUICK_PROCEED_SEND => ("진행해 주세요.", "Please proceed."),
+        QUICK_MARK_DONE => ("완료 처리", "Mark done"),
+        QUICK_SNOOZE => ("미루기", "Snooze"),
+        QUOTE_IN_COMMENT => ("댓글에 인용", "Quote in comment"),
+        REPLY_TO_QUESTION => ("질문에 답하기", "Reply to question"),
+        WAITING_NEEDS_YOU_DISABLED => ("대기 중 (먼저 질문에 답하세요)", "Waiting (answer the question first)"),
+        MULTI_HINT => ("여러 개를 고를 수 있습니다", "Pick one or more"),
+        MULTI_SEND => ("선택 보내기", "Send selection"),
+        SENDING => ("보내는 중…", "Sending…"),
+    }
+}
+
+/// Korean particles that change with the final consonant (받침) of the word before them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KoParticle {
+    /// 이 / 가
+    IGa,
+    /// 을 / 를
+    EulReul,
+    /// 과 / 와
+    GwaWa,
+    /// 으로 / 로 (ㄹ 받침도 로)
+    EuroRo,
+    /// 은 / 는
+    EunNeun,
+}
+
+/// Whether `word` ends in a final consonant when read in Korean, and whether that consonant
+/// is ㄹ. `None` when it cannot tell (symbols, unknown scripts).
+fn ko_final_consonant(word: &str) -> Option<(bool, bool)> {
+    let trimmed = word.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '”' | '’' | '」' | '』')
+    });
+    let last = trimmed.chars().last()?;
+    if ('\u{ac00}'..='\u{d7a3}').contains(&last) {
+        let jong = (u32::from(last) - 0xac00) % 28;
+        return Some((jong != 0, jong == 8));
+    }
+    let prev_is_letter = trimmed
+        .chars()
+        .rev()
+        .nth(1)
+        .is_some_and(|c| c.is_ascii_alphabetic());
+    match last.to_ascii_lowercase() {
+        // 영, 일, 삼, 육, 칠, 팔 end in a consonant; 일, 칠, 팔 in ㄹ.
+        '0' | '3' | '6' => Some((true, false)),
+        '1' | '7' | '8' => Some((true, true)),
+        '2' | '4' | '5' | '9' => Some((false, false)),
+        // A word reads as a word: Krill (ㄹ), Grok, Slack, Bot, Team end in a consonant;
+        // Codex, Claude, Gemini, Docker in a vowel.
+        'l' if prev_is_letter => Some((true, true)),
+        'm' | 'n' | 'k' | 'p' | 'b' | 't' if prev_is_letter => Some((true, false)),
+        c if c.is_ascii_alphabetic() && prev_is_letter => Some((false, false)),
+        // A lone letter reads as its name: 엘, 알 end in ㄹ; 엠, 엔 in another consonant.
+        'l' | 'r' => Some((true, true)),
+        'm' | 'n' => Some((true, false)),
+        c if c.is_ascii_alphabetic() => Some((false, false)),
+        _ => None,
+    }
+}
+
+/// The particle for `word` (`크릴` + [`KoParticle::IGa`] is `이`, `Grok` is `이`, `Codex` is `가`).
+/// Falls back to the combined form (`이(가)`) when the word's ending cannot be read.
+#[must_use]
+pub fn ko_particle(word: &str, particle: KoParticle) -> &'static str {
+    let Some((batchim, rieul)) = ko_final_consonant(word) else {
+        return match particle {
+            KoParticle::IGa => "이(가)",
+            KoParticle::EulReul => "을(를)",
+            KoParticle::GwaWa => "과(와)",
+            KoParticle::EuroRo => "(으)로",
+            KoParticle::EunNeun => "은(는)",
+        };
+    };
+    match (particle, batchim) {
+        (KoParticle::IGa, true) => "이",
+        (KoParticle::IGa, false) => "가",
+        (KoParticle::EulReul, true) => "을",
+        (KoParticle::EulReul, false) => "를",
+        (KoParticle::GwaWa, true) => "과",
+        (KoParticle::GwaWa, false) => "와",
+        (KoParticle::EuroRo, true) if !rieul => "으로",
+        (KoParticle::EuroRo, _) => "로",
+        (KoParticle::EunNeun, true) => "은",
+        (KoParticle::EunNeun, false) => "는",
+    }
+}
+
+/// `word` followed by its particle (`크릴이`, `Codex가`).
+#[must_use]
+pub fn with_ko_particle(word: &str, particle: KoParticle) -> String {
+    format!("{word}{}", ko_particle(word, particle))
+}
+
+/// Words a bot uses to tag a numbered choice as the one it recommends, e.g. `(1, 추천)`.
+pub const CHOICE_RECOMMENDED_MARKERS: &[&str] =
+    &["추천", "권장", "recommended", "recommend", "suggested"];
+
+/// Words a bot puts between inline numbered choices (`(1) A vs (2) B`, `(1) A 또는 (2) B`).
+pub const CHOICE_JOINERS: &[&str] = &["vs.", "vs", "versus", "or", "또는", "아니면", "혹은"];
+
+/// Tails a bot adds after the last inline choice that are not part of it
+/// (`(2) B 결정 요청.`, `(2) B 중 선택해 주세요`).
+pub const CHOICE_TRAILERS: &[&str] = &[
+    "결정 요청",
+    "선택 요청",
+    "결정을 요청",
+    "중 선택해 주세요",
+    "중 선택",
+    "중 결정",
+    "중에서 골라 주세요",
+    "중 하나를 골라 주세요",
+    "please decide",
+    "please choose",
+    "which one?",
+];
+
+#[cfg(test)]
+mod ko_particle_tests {
+    use super::{KoParticle, ko_particle, with_ko_particle};
+
+    #[test]
+    fn particles_follow_the_final_consonant() {
+        assert_eq!(with_ko_particle("크릴", KoParticle::IGa), "크릴이");
+        assert_eq!(with_ko_particle("비서", KoParticle::IGa), "비서가");
+        assert_eq!(with_ko_particle("항목", KoParticle::EulReul), "항목을");
+        assert_eq!(with_ko_particle("메모리", KoParticle::EulReul), "메모리를");
+        assert_eq!(with_ko_particle("SOUL", KoParticle::GwaWa), "SOUL과");
+        assert_eq!(with_ko_particle("Codex", KoParticle::GwaWa), "Codex와");
+        assert_eq!(with_ko_particle("Grok", KoParticle::EuroRo), "Grok으로");
+        assert_eq!(with_ko_particle("크릴", KoParticle::EuroRo), "크릴로");
+        assert_eq!(with_ko_particle("Claude", KoParticle::EuroRo), "Claude로");
+        assert_eq!(with_ko_particle("봇 3", KoParticle::EunNeun), "봇 3은");
+        assert_eq!(ko_particle("…", KoParticle::IGa), "이(가)");
     }
 }
 

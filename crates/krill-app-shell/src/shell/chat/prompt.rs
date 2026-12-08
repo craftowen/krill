@@ -635,7 +635,9 @@ impl Shell {
                     // chat poller + immediate poll below will reconcile it into the transcript.
                     this.update(cx, |this, cx| {
                         this.mark_pending_prompt_queued(&task_key, pending_id, cx);
-                        this.poll_session_chat(pane, session, cx);
+                        if this.layout.pane_exists(pane) {
+                            this.poll_session_chat(pane, session, cx);
+                        }
                         this.refresh_bots_for_host(&task_key.0, true, cx);
                     })
                     .ok();

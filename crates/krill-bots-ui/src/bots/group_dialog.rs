@@ -126,7 +126,6 @@ pub struct BotGroupMembersDialog {
     pub(super) name_input: Entity<InputState>,
     name_value: String,
     filter_input: Entity<InputState>,
-    filter_value: String,
     filter_sync_clear: bool,
     _subs: Vec<Subscription>,
     focus: FocusHandle,
@@ -230,12 +229,6 @@ impl BotGroupMembersDialog {
                 _ => {}
             },
         );
-        let sub_filter = cx.subscribe(&filter_input, |this, input, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.filter_value = input.read(cx).value().to_string();
-                cx.notify();
-            }
-        });
         let obs_name = cx.observe(&name_input, |_, _, cx| cx.notify());
         let obs_filter = cx.observe(&filter_input, |_, _, cx| cx.notify());
         name_input.update(cx, |s, cx| s.focus(window, cx));
@@ -250,9 +243,8 @@ impl BotGroupMembersDialog {
             name_input,
             name_value: initial_name,
             filter_input,
-            filter_value: String::new(),
             filter_sync_clear: false,
-            _subs: vec![sub_name, sub_filter, obs_name, obs_filter],
+            _subs: vec![sub_name, obs_name, obs_filter],
             focus: cx.focus_handle(),
         }
     }
@@ -304,7 +296,6 @@ impl BotGroupMembersDialog {
             self.bots.clone_from(&found.bots);
             self.avatars.clone_from(&found.avatars);
             self.picked.clear();
-            self.filter_value.clear();
             if let Some(window) = window {
                 self.filter_sync_clear = false;
                 self.filter_input
@@ -605,7 +596,7 @@ impl Render for BotGroupMembersDialog {
                                 .prefix(Icon::new(IconName::Search)),
                         )
                     })
-                    .child(self.render_roster(roster, p, cx)),
+                    .child(self.render_roster(roster, active_filter, p, cx)),
             )
             .children(need_more_label.map(|msg| {
                 div()
@@ -805,6 +796,9 @@ impl BotGroupMembersDialog {
     fn render_roster(
         &self,
         roster: Vec<&SidebarBot>,
+        // The query the roster was filtered by (live, so a marked IME syllable counts too);
+        // a stored copy would lag behind preedit and print an empty query (DESK-29).
+        query: &str,
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -832,9 +826,7 @@ impl BotGroupMembersDialog {
                         .text_color(p.muted_foreground)
                         .flex()
                         .justify_center()
-                        .child(
-                            text::GRP_NO_BOTS_FOUND.format(&[("query", self.filter_value.trim())]),
-                        ),
+                        .child(text::GRP_NO_BOTS_FOUND.format(&[("query", query.trim())])),
                 )
                 .into_any_element();
         }
@@ -1041,8 +1033,8 @@ mod tests {
         });
         vcx.simulate_input("alpha-11");
         vcx.run_until_parked();
-        vcx.read_entity(&dialog, |d, _| {
-            assert_eq!(d.filter_value, "alpha-11");
+        vcx.read_entity(&dialog, |d, cx| {
+            assert_eq!(d.live_filter(cx), "alpha-11");
         });
         assert!(vcx.debug_bounds("group-member-pick-alpha-11").is_some());
         assert!(vcx.debug_bounds("group-member-pick-alpha-0").is_none());
@@ -1053,19 +1045,16 @@ mod tests {
         });
         vcx.run_until_parked();
         vcx.read_entity(&dialog, |d, cx| {
-            assert!(d.filter_value.is_empty());
             assert!(d.filter_input.read(cx).value().is_empty());
         });
         assert!(vcx.debug_bounds("group-member-pick-beta-0").is_some());
         assert!(vcx.debug_bounds("group-member-pick-beta-1").is_some());
 
-        // Defensive guard: even if filter_value is somehow set while bots <= FILTER_MIN_BOTS
+        // Defensive guard: even if the filter holds text while bots <= FILTER_MIN_BOTS
         // (search box hidden), all bots remain visible.
-        vcx.update(|_, cx| {
-            dialog.update(cx, |d, cx| {
-                d.filter_value = "does-not-match".to_owned();
-                cx.notify();
-            });
+        vcx.update(|window, cx| {
+            let filter_input = dialog.read(cx).filter_input.clone();
+            filter_input.update(cx, |s, cx| s.set_value("does-not-match", window, cx));
         });
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("group-member-pick-beta-0").is_some());

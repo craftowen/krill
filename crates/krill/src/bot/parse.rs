@@ -161,7 +161,7 @@ pub(crate) enum BotCommand {
         bot: Option<String>,
         item_id: String,
         author: Option<String>,
-        text: String,
+        text: TextInputSource,
         json: bool,
     },
     ItemsSnooze {
@@ -580,6 +580,9 @@ pub(crate) struct ItemsAddArgs {
     pub body: Option<String>,
     pub done_means: Option<String>,
     pub status: Option<BotItemStatus>,
+    pub comment: Option<String>,
+    pub comment_file: Option<String>,
+    pub decisions: Vec<BotItemDecision>,
     pub links: Vec<BotItemLink>,
     pub waiting_reason: Option<String>,
     pub json: bool,
@@ -594,6 +597,7 @@ pub(crate) struct ItemsUpdateArgs {
     pub done_means: Option<String>,
     pub status: Option<BotItemStatus>,
     pub comment: Option<String>,
+    pub comment_file: Option<String>,
     pub decisions: Vec<BotItemDecision>,
     pub close_note: Option<String>,
     pub waiting_reason: Option<String>,
@@ -705,7 +709,7 @@ pub(crate) fn help_text(topic: Option<&str>) -> &'static str {
         }
         Some("tidy") => "usage: krill bot tidy [<bot>] [run | status | undo [<tidy-id>]] [--json]",
         Some("items" | "item") => {
-            "usage: krill bot items [<bot>] [ls [--status <st>] [--all] [--include-snoozed] [--limit <N>] [--cursor <c> | --page <N>] | show <item-id> | add <title> [--body <text>] [--done-means <text>] [--status <st>] [--note <text>] [--link <kind:target>...] | update <item-id> [--status <st>] [--note <text>] [--title <t>] [--body <b>] [--done-means <d>] [--comment <c>] [--close-note <n>] [--snooze <until>|--unsnooze] [--ask <q> | --question <q> [--option <opt>... [--recommended <idx>]]] | answer <item-id> [--text <str> | --option <idx>] [--decision-id <id>] [--request-id <id>] | comment <item-id> <text> [--author <name>] | snooze <item-id> <until> | unsnooze <item-id> | link <item-id> (<dispatch|pr|url|file> <target> | <kind>:<target>) | done <item-id> [--note <text>] | cancel <item-id> [--note <text>]] [--json]\nstatuses: planned | working | waiting (--note required; external waits only — your own running worker counts as working) | needs-you | done | canceled"
+            "usage: krill bot items [<bot>] [ls [--status <st>] [--all] [--include-snoozed] [--limit <N>] [--cursor <c> | --page <N>] | show <item-id> | add <title> [--body <text>] [--done-means <text>] [--status <st>] [--note <text>] [--comment <c> | --comment-file <path>] [--ask <q> | --question <q> [--option <opt>... [--recommended <idx>] [--multi]]] [--link <kind:target>...] | update <item-id> [--status <st>] [--note <text>] [--title <t>] [--body <b>] [--done-means <d>] [--comment <c> | --comment-file <path>] [--close-note <n>] [--snooze <until>|--unsnooze] [--ask <q> | --question <q> [--option <opt>... [--recommended <idx>] [--multi]]] | answer <item-id> [--text <str> | --option <idx>] [--decision-id <id>] [--request-id <id>] | comment <item-id> (<text> | --text <text> | --text-file <path>) [--author <name>] | snooze <item-id> <until> | unsnooze <item-id> | link <item-id> (<dispatch|pr|url|file> <target> | <kind>:<target>) | done <item-id> [--note <text>] | cancel <item-id> [--note <text>]] [--json]\nstatuses: planned | working | waiting (--note required; external waits only — your own running worker counts as working) | needs-you | done | canceled"
         }
         Some("suggestions" | "suggestion") => {
             "usage: krill bot suggestions [<bot>] [ls [--include-dismissed] | dismiss <id> | start <id>] [--json]"
@@ -1849,6 +1853,83 @@ fn finalize_decision(
     Ok(())
 }
 
+fn try_parse_decision_flag(
+    tail: &[String],
+    idx: &mut usize,
+    current_decision: &mut Option<BotItemDecision>,
+    decisions: &mut Vec<BotItemDecision>,
+) -> Result<bool, CliError> {
+    let Some(arg) = tail.get(*idx) else {
+        return Ok(false);
+    };
+    if arg == "--multi" {
+        let Some(d) = current_decision.as_mut() else {
+            return Err(CliError::usage(
+                "--multi requires a preceding --ask or --question",
+            ));
+        };
+        d.multi = true;
+        return Ok(true);
+    }
+    if let Some(val) = match take_opt(tail, idx, "--ask")? {
+        Some(v) => Some(v),
+        None => take_opt(tail, idx, "--question")?,
+    } {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::usage(
+                "--ask/--question requires a non-empty question",
+            ));
+        }
+        finalize_decision(current_decision.take(), decisions)?;
+        *current_decision = Some(BotItemDecision {
+            question: trimmed.to_owned(),
+            options: Vec::new(),
+            recommended: None,
+            multi: false,
+        });
+        return Ok(true);
+    }
+    if let Some(val) = take_opt(tail, idx, "--option")? {
+        let Some(d) = current_decision.as_mut() else {
+            return Err(CliError::usage(
+                "--option requires a preceding --ask or --question",
+            ));
+        };
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::usage("--option requires a non-empty value"));
+        }
+        d.options.push(trimmed.to_owned());
+        return Ok(true);
+    }
+    if let Some(val) = take_opt(tail, idx, "--recommended")? {
+        let Some(d) = current_decision.as_mut() else {
+            return Err(CliError::usage(
+                "--recommended requires a preceding --ask or --question",
+            ));
+        };
+        let rec = val
+            .parse::<usize>()
+            .map_err(|_| CliError::usage("--recommended must be a 0-based index"))?;
+        d.recommended = Some(rec);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn join_comment_and_note(comment: Option<String>, note: String) -> Option<String> {
+    let note_trimmed = note.trim();
+    match comment {
+        Some(existing) if !existing.trim().is_empty() && !note_trimmed.is_empty() => {
+            Some(format!("{existing}\n\n{note}"))
+        }
+        Some(existing) if !existing.trim().is_empty() => Some(existing),
+        _ if !note_trimmed.is_empty() => Some(note),
+        other => other,
+    }
+}
+
 fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand, CliError> {
     let (mut bot, mut json, action, tail) = split_bot_and_action_skipping_flags(
         args,
@@ -1950,6 +2031,10 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
             let mut body: Option<String> = None;
             let mut done_means: Option<String> = None;
             let mut status: Option<BotItemStatus> = None;
+            let mut comment: Option<String> = None;
+            let mut comment_file: Option<String> = None;
+            let mut decisions: Vec<BotItemDecision> = Vec::new();
+            let mut current_decision: Option<BotItemDecision> = None;
             let mut waiting_reason: Option<String> = None;
             let mut links = Vec::new();
             let mut idx = 0usize;
@@ -1968,14 +2053,27 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                     done_means = Some(val.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--status")? {
                     status = Some(parse_item_status(val)?);
-                } else if let Some(val) = take_opt(tail, &mut idx, "--note")?.or(take_opt(
-                    tail,
-                    &mut idx,
-                    "--waiting-reason",
-                )?) {
+                } else if let Some(val) = take_opt(tail, &mut idx, "--comment")? {
+                    comment = Some(val.to_owned());
+                } else if let Some(val) = take_opt(tail, &mut idx, "--comment-file")? {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        return Err(CliError::usage("--comment-file requires a file path"));
+                    }
+                    comment_file = Some(trimmed.to_owned());
+                } else if let Some(val) = match take_opt(tail, &mut idx, "--note")? {
+                    Some(v) => Some(v),
+                    None => take_opt(tail, &mut idx, "--waiting-reason")?,
+                } {
                     waiting_reason = Some(val.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--link")? {
                     links.push(parse_link_spec(val)?);
+                } else if try_parse_decision_flag(
+                    tail,
+                    &mut idx,
+                    &mut current_decision,
+                    &mut decisions,
+                )? {
                 } else if !arg.starts_with('-') && title.is_none() {
                     title = Some(arg.clone());
                 } else {
@@ -1985,9 +2083,23 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                 }
                 idx = idx.saturating_add(1);
             }
+            finalize_decision(current_decision.take(), &mut decisions)?;
+            if comment.is_some() && comment_file.is_some() {
+                return Err(CliError::usage(
+                    "specify only one of --comment or --comment-file",
+                ));
+            }
             let title = title
                 .filter(|t| !t.trim().is_empty())
                 .ok_or_else(|| CliError::usage("items add requires <title> or --title <title>"))?;
+            if status.is_none() && !decisions.is_empty() {
+                status = Some(BotItemStatus::NeedsYou);
+            }
+            if status == Some(BotItemStatus::NeedsYou)
+                && let Some(note) = waiting_reason.take()
+            {
+                comment = join_comment_and_note(comment, note);
+            }
             if status == Some(BotItemStatus::Waiting) {
                 let raw = waiting_reason.as_deref().ok_or_else(|| {
                     CliError::usage(
@@ -2003,6 +2115,9 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                 body,
                 done_means,
                 status,
+                comment,
+                comment_file,
+                decisions,
                 links,
                 waiting_reason,
                 json,
@@ -2043,59 +2158,31 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                 } else if let Some(val) = take_opt(tail, &mut idx, "--comment")? {
                     out.comment = Some(val.to_owned());
                     any_field = true;
+                } else if let Some(val) = take_opt(tail, &mut idx, "--comment-file")? {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        return Err(CliError::usage("--comment-file requires a file path"));
+                    }
+                    out.comment_file = Some(trimmed.to_owned());
+                    any_field = true;
                 } else if let Some(val) = take_opt(tail, &mut idx, "--close-note")? {
                     out.close_note = Some(val.to_owned());
                     any_field = true;
-                } else if let Some(val) = take_opt(tail, &mut idx, "--note")?.or(take_opt(
-                    tail,
-                    &mut idx,
-                    "--waiting-reason",
-                )?) {
+                } else if let Some(val) = match take_opt(tail, &mut idx, "--note")? {
+                    Some(v) => Some(v),
+                    None => take_opt(tail, &mut idx, "--waiting-reason")?,
+                } {
                     out.waiting_reason = Some(val.to_owned());
                     any_field = true;
                 } else if let Some(val) = take_opt(tail, &mut idx, "--snooze")? {
                     out.snooze = Some(val.to_owned());
                     any_field = true;
-                } else if let Some(val) = match take_opt(tail, &mut idx, "--ask")? {
-                    Some(v) => Some(v),
-                    None => take_opt(tail, &mut idx, "--question")?,
-                } {
-                    let trimmed = val.trim();
-                    if trimmed.is_empty() {
-                        return Err(CliError::usage(
-                            "--ask/--question requires a non-empty question",
-                        ));
-                    }
-                    finalize_decision(current_decision.take(), &mut out.decisions)?;
-                    current_decision = Some(BotItemDecision {
-                        question: trimmed.to_owned(),
-                        options: Vec::new(),
-                        recommended: None,
-                        multi: false,
-                    });
-                    any_field = true;
-                } else if let Some(val) = take_opt(tail, &mut idx, "--option")? {
-                    let Some(ref mut d) = current_decision else {
-                        return Err(CliError::usage(
-                            "--option requires a preceding --ask or --question",
-                        ));
-                    };
-                    let trimmed = val.trim();
-                    if trimmed.is_empty() {
-                        return Err(CliError::usage("--option requires a non-empty value"));
-                    }
-                    d.options.push(trimmed.to_owned());
-                    any_field = true;
-                } else if let Some(val) = take_opt(tail, &mut idx, "--recommended")? {
-                    let Some(ref mut d) = current_decision else {
-                        return Err(CliError::usage(
-                            "--recommended requires a preceding --ask or --question",
-                        ));
-                    };
-                    let rec = val
-                        .parse::<usize>()
-                        .map_err(|_| CliError::usage("--recommended must be a 0-based index"))?;
-                    d.recommended = Some(rec);
+                } else if try_parse_decision_flag(
+                    tail,
+                    &mut idx,
+                    &mut current_decision,
+                    &mut out.decisions,
+                )? {
                     any_field = true;
                 } else if !arg.starts_with('-') && item_id.is_none() {
                     item_id = Some(arg.clone());
@@ -2107,6 +2194,11 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                 idx = idx.saturating_add(1);
             }
             finalize_decision(current_decision.take(), &mut out.decisions)?;
+            if out.comment.is_some() && out.comment_file.is_some() {
+                return Err(CliError::usage(
+                    "specify only one of --comment or --comment-file",
+                ));
+            }
             if out.snooze.is_some() && out.unsnooze {
                 return Err(CliError::usage(
                     "--snooze and --unsnooze are mutually exclusive",
@@ -2117,6 +2209,9 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                     "items update requires at least one field flag",
                 ));
             }
+            if out.status.is_none() && !out.decisions.is_empty() {
+                out.status = Some(BotItemStatus::NeedsYou);
+            }
             if matches!(
                 out.status,
                 Some(BotItemStatus::Done | BotItemStatus::Canceled)
@@ -2124,6 +2219,11 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                 && out.waiting_reason.is_some()
             {
                 out.close_note = out.waiting_reason.take();
+            }
+            if out.status == Some(BotItemStatus::NeedsYou)
+                && let Some(note) = out.waiting_reason.take()
+            {
+                out.comment = join_comment_and_note(out.comment, note);
             }
             if out.status == Some(BotItemStatus::Waiting) {
                 let raw = out.waiting_reason.as_deref().ok_or_else(|| {
@@ -2196,6 +2296,7 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
         "comment" => {
             let mut item_id: Option<String> = None;
             let mut text: Option<String> = None;
+            let mut text_file: Option<String> = None;
             let mut author: Option<String> = None;
             let mut idx = 0usize;
             while let Some(arg) = tail.get(idx) {
@@ -2205,6 +2306,15 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                     bot = Some(val.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--text")? {
                     text = Some(val.to_owned());
+                } else if let Some(val) = match take_opt(tail, &mut idx, "--text-file")? {
+                    Some(v) => Some(v),
+                    None => take_opt(tail, &mut idx, "--comment-file")?,
+                } {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        return Err(CliError::usage("--text-file requires a file path"));
+                    }
+                    text_file = Some(trimmed.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--author")? {
                     author = Some(val.to_owned());
                 } else if !arg.starts_with('-') && item_id.is_none() {
@@ -2220,14 +2330,24 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
             }
             let item_id = item_id
                 .ok_or_else(|| CliError::usage("items comment requires <item-id> <text>"))?;
-            let text = text
-                .filter(|t| !t.trim().is_empty())
-                .ok_or_else(|| CliError::usage("items comment requires <text> or --text <text>"))?;
+            if text.is_some() && text_file.is_some() {
+                return Err(CliError::usage("specify only one of --text or --text-file"));
+            }
+            let text_source = if let Some(path) = text_file {
+                TextInputSource::File(path)
+            } else {
+                let inline = text.filter(|t| !t.trim().is_empty()).ok_or_else(|| {
+                    CliError::usage(
+                        "items comment requires <text>, --text <text>, or --text-file <path>",
+                    )
+                })?;
+                TextInputSource::Inline(inline)
+            };
             Ok(BotCommand::ItemsComment {
                 bot: bot.or_else(|| default_bot.map(str::to_owned)),
                 item_id,
                 author,
-                text,
+                text: text_source,
                 json,
             })
         }

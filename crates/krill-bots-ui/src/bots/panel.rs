@@ -74,11 +74,13 @@ impl View {
         }
         if self.detail_tab != tab {
             // Flush unsaved SOUL.md edits only when leaving a Soul editor on the same bot (`BOT-22`).
-            if self.detail_tab == DetailTab::SoulMemory
-                || (self.detail_tab == DetailTab::Settings
-                    && self.settings.page == super::settings_root::SettingsPage::Soul)
-            {
+            if self.detail_tab == DetailTab::SoulMemory {
                 self.flush_unsaved_soul_edits(cx);
+            }
+            // Leaving Settings drops its page inputs: save a typed Look for, an inline rename
+            // and a SOUL.md draft first (DESK-13).
+            if self.detail_tab == DetailTab::Settings {
+                self.flush_settings_page_edits(super::settings_root::SettingsPage::Root, cx);
             }
             // Settings opens on Orca's list, not on the page it was last left at; a row that
             // asked for a page (Home's Upcoming) set it just before.

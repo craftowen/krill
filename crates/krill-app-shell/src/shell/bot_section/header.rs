@@ -14,7 +14,87 @@ use krill_app_core::ui;
 use krill_bots_ui::bots::SidebarBot;
 use krill_bots_ui::bots::sidebar_view::{self as view, BotSidebarSort, BotSidebarView};
 
-use super::{BotsScreen, Shell};
+use super::{BotsScreen, Shell, SidebarGroup};
+
+/// Rendered outer width of a collapsed avatar face (`PREVIEW_FACE_SIZE` + `border_2()` * 2) plus
+/// its gap (DESK-10).
+const COLLAPSED_FACE_STEP: f32 = view::PREVIEW_FACE_SIZE + 4. + view::PREVIEW_FACE_GAP;
+/// Actual rendered width of a `BotPreviewEdge` paging button (chevron + `+N` + optional pip +
+/// padding), replacing the underestimated 14px constant so the right edge and last avatar never
+/// clip (DESK-10).
+const COLLAPSED_EDGE_WIDTH: f32 = 40.;
+/// Width occupied by one clipped edge-peek avatar (`w(px(10.))` + gap).
+const COLLAPSED_PEEK_STEP: f32 = 10. + view::PREVIEW_FACE_GAP;
+
+/// Computes the collapsed preview track window using the real rendered button and face widths so
+/// the right-most avatar and `+N` edge control fit inside `available_px` without clipping
+/// (DESK-10). Room is kept only for the edges actually shown: one at either end of the track,
+/// both in the middle.
+pub(super) fn compute_collapsed_track_window(
+    total: usize,
+    requested_offset: usize,
+    available_px: f32,
+) -> view::CollapsedTrackWindow {
+    let run = |n: usize| {
+        f32::from(u16::try_from(n).unwrap_or(u16::MAX)) * COLLAPSED_FACE_STEP
+            - view::PREVIEW_FACE_GAP
+    };
+    let inner = available_px - view::PREVIEW_TRACK_INSET * 2.;
+    if run(total) <= inner {
+        return view::CollapsedTrackWindow {
+            offset: 0,
+            max_offset: 0,
+            overflow: false,
+            before: 0,
+            after: 0,
+            first_visible: 0,
+            end_visible: total,
+            first_full: 0,
+            end_full: total,
+            page_step: total.max(1),
+        };
+    }
+    // At least one face always shows, however narrow the sidebar.
+    let slots = |room: f32| {
+        let mut n = 1usize;
+        while n < total && run(n + 1) <= room {
+            n += 1;
+        }
+        n
+    };
+    let edge = COLLAPSED_EDGE_WIDTH + COLLAPSED_PEEK_STEP;
+    let one_edge = slots(inner - edge);
+    let both_edges = slots(inner - edge * 2.);
+    let max_offset = total.saturating_sub(one_edge);
+    let offset = requested_offset.min(max_offset);
+    let full = if offset == 0 || offset == max_offset {
+        one_edge
+    } else {
+        both_edges
+    };
+    let first_full = offset;
+    let end_full = (offset + full).min(total);
+    let before = first_full;
+    let after = total - end_full;
+    view::CollapsedTrackWindow {
+        offset,
+        max_offset,
+        overflow: true,
+        before,
+        after,
+        first_visible: first_full.saturating_sub(usize::from(before > 0)),
+        end_visible: (end_full + usize::from(after > 0)).min(total),
+        first_full,
+        end_full,
+        // One step for every page, so paging back retraces paging forward and skips no face.
+        page_step: both_edges.saturating_sub(1).max(1),
+    }
+}
+
+enum CollapsedPreviewItem<'a> {
+    Bot(&'a SidebarBot, super::rows::BotFacts),
+    Group(&'a SidebarGroup, super::group_rows::GroupFacts),
+}
 
 impl Shell {
     /// The Bots options, read from settings the first time.
@@ -325,12 +405,7 @@ impl Shell {
     ) -> gpui::Stateful<gpui::Div> {
         let focused = self.focused_session();
         let view_opts = self.bot_view(cx);
-        let mut bots: Vec<(
-            usize,
-            &SidebarBot,
-            super::rows::BotFacts,
-            Option<view::PreviewSignal>,
-        )> = self
+        let mut items: Vec<(usize, CollapsedPreviewItem<'_>, Option<view::PreviewSignal>)> = self
             .sidebar_bots
             .iter()
             .filter(|b| {
@@ -347,26 +422,53 @@ impl Shell {
                 let working = !b.paused
                     && (facts.status == super::rows::RowStatus::Working || b.working() > 0);
                 let signal = view::PreviewSignal::from_flags(needs_you, facts.unread, working);
-                (idx, b, facts, signal)
+                (idx, CollapsedPreviewItem::Bot(b, facts), signal)
             })
             .collect();
-        bots.sort_by_key(|(idx, _, _, signal)| (view::PreviewSignal::rank(*signal), *idx));
+        // DESK-10: include groups needing attention (or actively working) in the collapsed
+        // preview so group approvals/activity never disappear when the Bots section is folded.
+        let group_base = items.len();
+        for (g_idx, summary) in self.sidebar_groups.iter().enumerate() {
+            if view_opts.has_bot_filter()
+                && !summary
+                    .group
+                    .bot_ids
+                    .iter()
+                    .any(|bid| view_opts.is_bot_selected(summary.host.as_key(), bid.as_str()))
+            {
+                continue;
+            }
+            let facts = self.bot_group_facts(summary, cx);
+            if view_opts.hide_paused && facts.all_paused {
+                continue;
+            }
+            let needs_you = facts.status == super::rows::RowStatus::Permission;
+            let working = !facts.all_paused && facts.status == super::rows::RowStatus::Working;
+            if needs_you || working || facts.active {
+                let signal = view::PreviewSignal::from_flags(needs_you, false, working);
+                items.push((
+                    group_base + g_idx,
+                    CollapsedPreviewItem::Group(summary, facts),
+                    signal,
+                ));
+            }
+        }
+        items.sort_by_key(|(idx, _, signal)| (view::PreviewSignal::rank(*signal), *idx));
 
         let available_px = (self.layout.sidebar_width - 88.).max(64.);
         let win =
-            view::compute_collapsed_track(bots.len(), self.bot_ui.preview_offset, available_px);
+            compute_collapsed_track_window(items.len(), self.bot_ui.preview_offset, available_px);
 
         let edge_signal = |slice: &[(
             usize,
-            &SidebarBot,
-            super::rows::BotFacts,
+            CollapsedPreviewItem<'_>,
             Option<view::PreviewSignal>,
         )]|
          -> (Option<view::PreviewSignal>, usize) {
-            let best = slice.iter().filter_map(|(_, _, _, sig)| *sig).min();
+            let best = slice.iter().filter_map(|(_, _, sig)| *sig).min();
             let attention = slice
                 .iter()
-                .filter(|(_, _, _, sig)| *sig == Some(view::PreviewSignal::Attention))
+                .filter(|(_, _, sig)| *sig == Some(view::PreviewSignal::Attention))
                 .count();
             (best, attention)
         };
@@ -379,7 +481,7 @@ impl Shell {
             .overflow_hidden();
 
         if win.before > 0 {
-            let (sig, attn) = edge_signal(&bots[..win.before]);
+            let (sig, attn) = edge_signal(&items[..win.before]);
             let next_offset = win.offset.saturating_sub(win.page_step);
             track = track.child(render_preview_edge(
                 -1,
@@ -405,60 +507,136 @@ impl Shell {
             .px(px(view::PREVIEW_TRACK_INSET))
             .overflow_hidden();
 
-        for (idx, (_, bot, facts, signal)) in bots
+        for (idx, (_, item, signal)) in items
             .iter()
             .enumerate()
             .take(win.end_visible)
             .skip(win.first_visible)
         {
             let clipped = idx < win.first_full || idx >= win.end_full;
-            let host = bot.host.clone();
-            let id = bot.id.clone();
-            let sel = format!("bots-collapsed-{}", bot.id.as_str());
-            let elem_id = if bot.host.is_local() {
-                sel.clone()
-            } else {
-                format!("bots-collapsed-{}-{}", bot.host.as_key(), bot.id.as_str())
+            let (face, clip_sel) = match item {
+                CollapsedPreviewItem::Bot(bot, facts) => {
+                    let host = bot.host.clone();
+                    let id = bot.id.clone();
+                    let sel = format!("bots-collapsed-{}", bot.id.as_str());
+                    let elem_id = if bot.host.is_local() {
+                        sel.clone()
+                    } else {
+                        format!("bots-collapsed-{}-{}", bot.host.as_key(), bot.id.as_str())
+                    };
+                    let pip: Option<gpui::AnyElement> = if clipped {
+                        None
+                    } else {
+                        render_preview_pip(bot.id.as_str(), *signal, &self.bot_ui.spinners, p, cx)
+                    };
+                    let hover = self.bot_hover_card(bot, facts, cx.weak_entity(), cx);
+                    let is_current = facts.active;
+                    let face = div()
+                        .id(SharedString::from(elem_id))
+                        .debug_selector(move || sel.clone())
+                        .role(gpui::Role::Button)
+                        .aria_label(bot.name.clone())
+                        .relative()
+                        .flex_none()
+                        .rounded_full()
+                        .border_2()
+                        // DESK-30: ring matches the worktree sidebar surface, not `p.sidebar`.
+                        .border_color(if is_current {
+                            p.sidebar_foreground
+                        } else {
+                            p.worktree_sidebar
+                        })
+                        .when(!is_current, |d| d.hover(|d| d.border_color(p.ring)))
+                        .cursor_pointer()
+                        .hoverable_tooltip(hover)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.bot_ui.collapsed = false;
+                            this.open_bot_home_on(&host, id.clone(), None, cx);
+                        }))
+                        .child(self.bot_avatar(
+                            bot,
+                            view::PREVIEW_FACE_SIZE,
+                            px(view::PREVIEW_FACE_SIZE / 2.),
+                            p,
+                        ))
+                        .children(pip);
+                    (face, format!("bots-collapsed-clipped-{}", bot.id.as_str()))
+                }
+                CollapsedPreviewItem::Group(summary, facts) => {
+                    let host = summary.host.clone();
+                    let gid = summary.group.id.clone();
+                    let sel = format!("bots-collapsed-group-{gid}");
+                    let elem_id = if host.is_local() {
+                        sel.clone()
+                    } else {
+                        format!("bots-collapsed-group-{}-{gid}", host.as_key())
+                    };
+                    let pip: Option<gpui::AnyElement> = if clipped {
+                        None
+                    } else {
+                        render_preview_pip(
+                            &format!("group-{gid}"),
+                            *signal,
+                            &self.bot_ui.spinners,
+                            p,
+                            cx,
+                        )
+                    };
+                    let host_bots: Vec<SidebarBot> = self
+                        .sidebar_bots
+                        .iter()
+                        .filter(|b| b.host == host)
+                        .cloned()
+                        .collect();
+                    let face_members = krill_bots_ui::bots::group_faces::resolve_members(
+                        &summary.group.bot_ids,
+                        &host_bots,
+                        &|id| {
+                            self.bot_ui
+                                .avatars
+                                .get(&(host.clone(), id.clone()))
+                                .and_then(|(_, img)| img.clone())
+                        },
+                    );
+                    let faces = krill_bots_ui::bots::group_faces::render_group_faces(
+                        &face_members,
+                        view::PREVIEW_FACE_SIZE,
+                        p.worktree_sidebar,
+                        p,
+                    );
+                    let hover = self.group_hover_card(summary, facts, cx);
+                    let is_current = facts.active;
+                    let click_gid = gid.clone();
+                    let face = div()
+                        .id(SharedString::from(elem_id))
+                        .debug_selector(move || sel.clone())
+                        .role(gpui::Role::Button)
+                        .aria_label(summary.group.name.clone())
+                        .relative()
+                        .flex_none()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if is_current {
+                            p.sidebar_foreground
+                        } else {
+                            p.worktree_sidebar
+                        })
+                        .when(!is_current, |d| d.hover(|d| d.border_color(p.ring)))
+                        .cursor_pointer()
+                        .hoverable_tooltip(hover)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.bot_ui.collapsed = false;
+                            this.open_bot_group_on(&host, &click_gid, None, Some(window), cx);
+                        }))
+                        .child(faces)
+                        .children(pip);
+                    (face, format!("bots-collapsed-clipped-group-{gid}"))
+                }
             };
-            let pip: Option<gpui::AnyElement> = if clipped {
-                None
-            } else {
-                render_preview_pip(bot.id.as_str(), *signal, &self.bot_ui.spinners, p, cx)
-            };
-            let hover = self.bot_hover_card(bot, facts, cx.weak_entity(), cx);
-            let is_current = facts.active;
-            let face = div()
-                .id(SharedString::from(elem_id))
-                .debug_selector(move || sel.clone())
-                .role(gpui::Role::Button)
-                .aria_label(bot.name.clone())
-                .relative()
-                .flex_none()
-                .rounded_full()
-                .border_2()
-                .border_color(if is_current {
-                    p.sidebar_foreground
-                } else {
-                    p.sidebar
-                })
-                .when(!is_current, |d| d.hover(|d| d.border_color(p.ring)))
-                .cursor_pointer()
-                .hoverable_tooltip(hover)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.bot_ui.collapsed = false;
-                    this.open_bot_home_on(&host, id.clone(), None, cx);
-                }))
-                .child(self.bot_avatar(
-                    bot,
-                    view::PREVIEW_FACE_SIZE,
-                    px(view::PREVIEW_FACE_SIZE / 2.),
-                    p,
-                ))
-                .children(pip);
 
             if clipped {
-                let clip_sel = format!("bots-collapsed-clipped-{}", bot.id.as_str());
                 strip = strip.child(
                     div()
                         .debug_selector(move || clip_sel.clone())
@@ -475,7 +653,7 @@ impl Shell {
         track = track.child(strip);
 
         if win.after > 0 {
-            let (sig, attn) = edge_signal(&bots[bots.len() - win.after..]);
+            let (sig, attn) = edge_signal(&items[items.len() - win.after..]);
             let next_offset = (win.offset + win.page_step).min(win.max_offset);
             track = track.child(render_preview_edge(
                 1,
@@ -519,6 +697,7 @@ impl Shell {
         let esc_action_input = input.clone();
         let esc_key_input = input.clone();
         let field = div()
+            .flex_none()
             .px_2()
             .pt_1()
             .pb_1p5()
@@ -789,7 +968,17 @@ impl Shell {
                     }),
             );
         }
-        Some(field.child(list))
+        // DESK-10: flex column with `flex_1().min_h_0()` so `bots-search-results` scrolls inside
+        // the Bots section's 40% max-height without inheriting the input container's `px_2()`.
+        Some(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(field)
+                .child(list),
+        )
     }
 
     fn clear_bot_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

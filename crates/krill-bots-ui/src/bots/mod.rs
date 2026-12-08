@@ -58,6 +58,7 @@ use krill_proto::bots::{
 };
 
 use crate::hosts::{HostId, HostTarget};
+use crate::i18n::catalog::bot_settings_ux as ux;
 use crate::i18n::catalog::bots as text;
 use crate::ui;
 
@@ -986,9 +987,15 @@ impl View {
         cx.notify();
     }
 
+    /// Edits a bot switch would drop: Soul/Memory/topic drafts, and in the modal the unsaved
+    /// Bot Settings form too (the panel saves each setting as it changes) (DESK-5).
+    pub(super) fn has_unsaved_switch_edits(&self, cx: &gpui::App) -> bool {
+        self.soul_memory.has_unsaved_edits(cx)
+            || (self.mode == Mode::Modal && self.settings.has_dirty_edits(cx))
+    }
+
     pub fn select_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
-        if self.selected_bot_id.as_ref() != Some(&bot_id) && self.soul_memory.has_unsaved_edits(cx)
-        {
+        if self.selected_bot_id.as_ref() != Some(&bot_id) && self.has_unsaved_switch_edits(cx) {
             self.panel_switch_dismissed_for = None;
             self.pending_switch_bot = Some(bot_id);
             cx.notify();
@@ -3312,7 +3319,7 @@ impl View {
                             .child(format!(
                                 "{} — {}",
                                 text::DIRTY_LEAVE_TITLE.get(),
-                                text::DIRTY_LEAVE_DESC.get()
+                                ux::DIRTY_LEAVE_DESC.get()
                             )),
                     )
                     .child(
@@ -3425,8 +3432,14 @@ impl Render for View {
         }
         if self.screen == Screen::Import {
             let dialog = self.render_import_dialog(p, window, cx);
+            // Fill the modal frame as a column so the dialog's own scroll area shrinks instead of
+            // pushing its footer (Cancel/Create) below the frame on short windows (DESK-2).
             return div()
                 .w_full()
+                .h_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     if ev.keystroke.key == "tab"
                         && !ev.keystroke.modifiers.modified()
@@ -3450,6 +3463,10 @@ impl Render for View {
                             }
                         }))
                         .w_full()
+                        .h_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
                         .bg(p.background)
                         .font_family(ui::FONT_UI)
                         .text_size(ui::TEXT_MD)

@@ -3775,3 +3775,164 @@ fn list_bot_recent_chats_rpc_roundtrip_and_preamble_strip() {
         Some("Check deployment status")
     );
 }
+
+/// Board #24 / ITEM-7: `BotItemDecision.multi` survives the frozen v0.3.17 postcard layout via
+/// the item multi trailer (responses) and the `UpdateItem` request trailer, while an N-1 decoder
+/// (frozen layout + waiting meta, trailing bytes ignored) still reads the same item.
+#[test]
+fn item_decision_multi_roundtrips_on_binary_wire_and_n_minus_1_still_decodes() {
+    type WaitingMeta = (Option<String>, Option<u64>);
+    let bot_id = BotId::new("bot-multi").unwrap();
+    let decision = |question: &str, multi: bool| BotItemDecision {
+        question: question.to_owned(),
+        options: vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
+        recommended: Some(0),
+        multi,
+    };
+    let item = |uid: &str, multi: bool, waiting: bool| BotItem {
+        uid: uid.to_owned(),
+        number: 3,
+        owner_bot_id: bot_id.clone(),
+        title: "Pick targets".to_owned(),
+        description: None,
+        done_means: None,
+        status: BotItemStatus::NeedsYou,
+        close_note: None,
+        links: Vec::new(),
+        events: vec![
+            BotItemEvent {
+                id: 10,
+                item_uid: uid.to_owned(),
+                kind: BotItemEventKind::Commented,
+                actor: BotItemActor::Bot {
+                    bot_id: bot_id.clone(),
+                    session_id: None,
+                },
+                text: "Which?".to_owned(),
+                decisions: vec![decision("Single?", false), decision("Platforms?", multi)],
+                created_at_ms: 1,
+            },
+            BotItemEvent {
+                id: 11,
+                item_uid: uid.to_owned(),
+                kind: BotItemEventKind::Commented,
+                actor: BotItemActor::Owner { device: None },
+                text: "later".to_owned(),
+                decisions: Vec::new(),
+                created_at_ms: 2,
+            },
+        ],
+        snoozed_until_ms: None,
+        version: 1,
+        last_activity_at_ms: 2,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        closed_at_ms: None,
+        waiting_reason: waiting.then(|| "CI".to_owned()),
+        waiting_since_ms: waiting.then_some(5),
+    };
+    let without_multi = |mut it: BotItem| {
+        for ev in &mut it.events {
+            for d in &mut ev.decisions {
+                d.multi = false;
+            }
+        }
+        it
+    };
+    let body_of = |resp: &BotRpcResponse| {
+        let frame = resp.encode().unwrap();
+        let (kind, body) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(BotRpcResponse::decode(kind, &body).unwrap(), *resp);
+        body
+    };
+    for waiting in [false, true] {
+        let multi_item = item("item-m", true, waiting);
+        let plain_item = item("item-p", false, false);
+        assert!(multi_item.events[0].decisions[1].multi);
+
+        // Item: N-1 decodes the frozen layout + one waiting meta and ignores the multi trailer.
+        let body = body_of(&BotRpcResponse::Item(Box::new(multi_item.clone())));
+        let (legacy, tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
+        let (meta, _) = postcard::take_from_bytes::<WaitingMeta>(tail).unwrap();
+        let BotRpcResponse::Item(mut legacy_item) = legacy else {
+            panic!("expected Item");
+        };
+        (legacy_item.waiting_reason, legacy_item.waiting_since_ms) = meta;
+        assert_eq!(*legacy_item, without_multi(multi_item.clone()));
+
+        // Items / ItemsPage: N-1 reads one waiting meta per item, then stops.
+        let items = vec![plain_item.clone(), multi_item.clone()];
+        for resp in [
+            BotRpcResponse::Items(items.clone()),
+            BotRpcResponse::ItemsPage(BotItemsPage {
+                items: items.clone(),
+                next_cursor: Some("c".to_owned()),
+                total_count: 2,
+                unseen_count: 1,
+            }),
+        ] {
+            let body = body_of(&resp);
+            let (legacy, mut tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
+            let mut legacy_items = match legacy {
+                BotRpcResponse::Items(list) => list,
+                BotRpcResponse::ItemsPage(page) => page.items,
+                other => panic!("unexpected {other:?}"),
+            };
+            for it in &mut legacy_items {
+                let (meta, rest) = postcard::take_from_bytes::<WaitingMeta>(tail).unwrap();
+                (it.waiting_reason, it.waiting_since_ms) = meta;
+                tail = rest;
+            }
+            let expected: Vec<BotItem> = items.iter().cloned().map(without_multi).collect();
+            assert_eq!(legacy_items, expected);
+        }
+    }
+
+    // UpdateItem request: multi rides the request trailer with and without a waiting reason.
+    for waiting_reason in [None, Some("CI".to_owned())] {
+        let req = BotRpcRequest::UpdateItem(Box::new(UpdateBotItemParams {
+            item_id: "item-m".to_owned(),
+            title: None,
+            description: None,
+            done_means: None,
+            status: Some(BotItemStatus::NeedsYou),
+            comment: Some("context".to_owned()),
+            decisions: vec![decision("Single?", false), decision("Platforms?", true)],
+            close_note: None,
+            snoozed_until_ms: FieldPatch::Unchanged,
+            waiting_reason,
+        }));
+        let frame = req.encode().unwrap();
+        let (kind, body) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(BotRpcRequest::decode(kind, &body).unwrap(), req);
+        let ctrl = Request::Bot(req.clone());
+        let cframe = ctrl.encode().unwrap();
+        let (ck, cb) = read_frame(&mut cframe.as_slice()).unwrap().unwrap();
+        assert_eq!(Request::decode(ck, &cb).unwrap(), ctrl);
+    }
+}
+
+/// FLOW-7: `CreateSuggestion` is the last request variant (N-1 safe append) and round-trips.
+#[test]
+fn create_suggestion_is_appended_last_and_roundtrips() {
+    let bot_id = BotId::new("bot-sugg").unwrap();
+    let tag = |req: &BotRpcRequest| {
+        let frame = req.encode().unwrap();
+        let (kind, body) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(BotRpcRequest::decode(kind, &body).unwrap(), *req);
+        body[0]
+    };
+    let create = BotRpcRequest::CreateSuggestion {
+        bot_id: bot_id.clone(),
+        title: "Bump deps".to_owned(),
+        why: "3 advisories".to_owned(),
+        ask: "Open a PR".to_owned(),
+        link: Some("https://example.com".to_owned()),
+    };
+    let previous_last = BotRpcRequest::ListBotRecentChats {
+        bot_id,
+        exclude_session_id: None,
+    };
+    assert_eq!(tag(&create), tag(&previous_last) + 1);
+    assert!(!create.is_read_only());
+}

@@ -18,7 +18,7 @@ use krill_proto::bots::{
     generate_slack_socket_mode_manifest,
 };
 
-use crate::i18n::catalog::{bot_home as hm, bots as text};
+use crate::i18n::catalog::{bot_home as hm, bot_misc_ux as misc_text, bots as text};
 use crate::ui;
 
 use super::rpc::{
@@ -245,6 +245,57 @@ impl ConnectorsState {
         source: ExternalSource,
         app: &App,
     ) -> Result<(), String> {
+        self.validate_connector_number_inputs(source, app)?;
+        let check_member = |prefix: &str,
+                            acts_for: Option<&ActsFor>,
+                            slot: &Option<Entity<InputState>>|
+         -> Result<(), String> {
+            let member_selected = self.acts_for_member_draft.contains(prefix)
+                || acts_for.is_some_and(|a| matches!(a, ActsFor::Member(_)));
+            if member_selected {
+                let empty = slot
+                    .as_ref()
+                    .is_none_or(|i| i.read(app).value().trim().is_empty());
+                if empty {
+                    return Err(text::ERR_EMPTY_FIELD.get().to_owned());
+                }
+            }
+            Ok(())
+        };
+        match source {
+            ExternalSource::Telegram => check_member(
+                "tg",
+                self.loaded_connectors
+                    .as_ref()
+                    .map(|c| &c.telegram.acts_for),
+                &self.tg_member,
+            )?,
+            ExternalSource::Slack => check_member(
+                "slack",
+                self.loaded_connectors.as_ref().map(|c| &c.slack.acts_for),
+                &self.slack_member,
+            )?,
+            ExternalSource::Discord => check_member(
+                "discord",
+                self.loaded_connectors.as_ref().map(|c| &c.discord.acts_for),
+                &self.discord_member,
+            )?,
+            ExternalSource::Google
+            | ExternalSource::GitHub
+            | ExternalSource::Linear
+            | ExternalSource::Composio => {}
+        }
+        Ok(())
+    }
+
+    /// Validates only the fields `collect_connector_inputs_for` would otherwise silently drop or
+    /// reset (numeric Telegram IDs, poll intervals). Every connector mutation (Enable, a Google
+    /// service pill, Save/Clear secret, Acts for, Default tracker) runs this first (DESK-20).
+    pub(super) fn validate_connector_number_inputs(
+        &self,
+        source: ExternalSource,
+        app: &App,
+    ) -> Result<(), String> {
         let check_i64_csv = |slot: &Option<Entity<InputState>>| -> Result<(), String> {
             let Some(i) = slot else {
                 return Ok(());
@@ -268,52 +319,15 @@ impl ConnectorsState {
             }
             Ok(())
         };
-        let check_member = |prefix: &str,
-                            acts_for: Option<&ActsFor>,
-                            slot: &Option<Entity<InputState>>|
-         -> Result<(), String> {
-            let member_selected = self.acts_for_member_draft.contains(prefix)
-                || acts_for.is_some_and(|a| matches!(a, ActsFor::Member(_)));
-            if member_selected {
-                let empty = slot
-                    .as_ref()
-                    .is_none_or(|i| i.read(app).value().trim().is_empty());
-                if empty {
-                    return Err(text::ERR_EMPTY_FIELD.get().to_owned());
-                }
-            }
-            Ok(())
-        };
         match source {
             ExternalSource::Telegram => {
                 check_i64_csv(&self.tg_chats)?;
                 check_i64_csv(&self.tg_users)?;
-                check_member(
-                    "tg",
-                    self.loaded_connectors
-                        .as_ref()
-                        .map(|c| &c.telegram.acts_for),
-                    &self.tg_member,
-                )?;
-            }
-            ExternalSource::Slack => {
-                check_member(
-                    "slack",
-                    self.loaded_connectors.as_ref().map(|c| &c.slack.acts_for),
-                    &self.slack_member,
-                )?;
-            }
-            ExternalSource::Discord => {
-                check_member(
-                    "discord",
-                    self.loaded_connectors.as_ref().map(|c| &c.discord.acts_for),
-                    &self.discord_member,
-                )?;
             }
             ExternalSource::Google => check_poll(&self.google_poll)?,
             ExternalSource::GitHub => check_poll(&self.github_poll)?,
             ExternalSource::Linear => check_poll(&self.linear_poll)?,
-            ExternalSource::Composio => {}
+            ExternalSource::Slack | ExternalSource::Discord | ExternalSource::Composio => {}
         }
         Ok(())
     }
@@ -540,6 +554,33 @@ fn health_badge_spec(state: ConnectorHealthState) -> (ui::BadgeTone, &'static st
         ConnectorHealthState::Connected => (ui::BadgeTone::Success, text::HEALTH_CONNECTED.get()),
         ConnectorHealthState::Error => (ui::BadgeTone::Destructive, text::HEALTH_ERROR.get()),
     }
+}
+
+/// The GitHub/Linear "Default tracker bot" button says what a click does: assign this bot, or
+/// unset it when it already is the default (the click passes `None`, DESK-20).
+fn default_tracker_button_label(is_default: bool) -> &'static str {
+    if is_default {
+        misc_text::DEFAULT_TRACKER_UNSET.get()
+    } else {
+        text::DEFAULT_TRACKER_LABEL.get()
+    }
+}
+
+/// `bot_id`'s access requests: the per-bot fetch first, then the cross-bot cache, deduped by
+/// token, so the card is not empty while the per-bot fetch is still in flight (DESK-20).
+pub(super) fn access_requests_for_bot(
+    per_bot: &[BotAccessRequest],
+    all: &[BotAccessRequest],
+    bot_id: &BotId,
+) -> Vec<BotAccessRequest> {
+    let mut seen = std::collections::BTreeSet::new();
+    per_bot
+        .iter()
+        .chain(all.iter())
+        .filter(|r| &r.bot_id == bot_id)
+        .filter(|r| seen.insert(r.token.clone()))
+        .cloned()
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -829,6 +870,25 @@ impl View {
             .map_or(fallback, |b| &b.connectors);
         self.connectors
             .collect_connector_inputs_for(base, source, cx)
+    }
+
+    /// [`Self::collect_live_connector_inputs`] after checking the fields it would otherwise
+    /// strip or reset; on invalid input it shows the error and returns `None` so the caller saves
+    /// nothing (DESK-20).
+    fn collect_valid_connector_inputs(
+        &mut self,
+        bot_id: &BotId,
+        fallback: &BotConnectorConfig,
+        source: ExternalSource,
+        cx: &mut Context<Self>,
+    ) -> Option<BotConnectorConfig> {
+        if let Err(err) = self.connectors.validate_connector_number_inputs(source, cx) {
+            self.error = Some(SharedString::from(err));
+            self.notice = None;
+            cx.notify();
+            return None;
+        }
+        Some(self.collect_live_connector_inputs(bot_id, fallback, source, cx))
     }
 
     pub fn save_connectors_config(
@@ -2190,6 +2250,7 @@ impl View {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -2212,9 +2273,12 @@ impl View {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
-                    .children(input.map(|i| div().flex_1().min_w_0().child(Input::new(i).small())))
+                    .children(
+                        input.map(|i| div().flex_1().min_w(px(140.)).child(Input::new(i).small())),
+                    )
                     .child(
                         ui::secondary(SharedString::from(btn_id), text::SAVE_SECRET_BTN.get())
                             .debug_selector(move || btn_sel.clone())
@@ -2378,12 +2442,14 @@ impl View {
                                     let bid = bot_toggle.clone();
                                     let base = c_toggle.clone();
                                     entity.update(cx, |this, cx| {
-                                        let mut next_c = this.collect_live_connector_inputs(
+                                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                                             &bid,
                                             &base,
                                             ExternalSource::Telegram,
                                             cx,
-                                        );
+                                        ) else {
+                                            return;
+                                        };
                                         next_c.telegram.enabled = next;
                                         this.save_connectors_config(bid, next_c, cx);
                                     });
@@ -2408,12 +2474,14 @@ impl View {
                 self.connectors.tg_token.as_ref(),
                 busy,
                 move |this, val, inp, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_secret,
                         &c_secret,
                         ExternalSource::Telegram,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     let sref =
                         next_c.telegram.secret_ref.clone().unwrap_or_else(|| {
                             connector_secret_ref(bot_secret.as_str(), "telegram")
@@ -2423,12 +2491,14 @@ impl View {
                 },
                 c.telegram.secret_ref.clone().map(|sref| {
                     Box::new(move |this: &mut View, cx: &mut Context<View>| {
-                        let mut next_c = this.collect_live_connector_inputs(
+                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                             &bot_clear,
                             &c_clear,
                             ExternalSource::Telegram,
                             cx,
-                        );
+                        ) else {
+                            return;
+                        };
                         next_c.telegram.secret_ref = None;
                         this.delete_connector_secret(bot_clear.clone(), sref.clone(), next_c, cx);
                     }) as Box<dyn Fn(&mut View, &mut Context<View>)>
@@ -2479,12 +2549,14 @@ impl View {
                 self.connectors.tg_member.as_ref(),
                 busy,
                 move |this, val, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_acts,
                         &c_acts,
                         ExternalSource::Telegram,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     next_c.telegram.acts_for = val;
                     this.save_connectors_config(bot_acts.clone(), next_c, cx);
                 },
@@ -2592,12 +2664,14 @@ impl View {
                                     let bid = bot_toggle.clone();
                                     let base = c_toggle.clone();
                                     entity.update(cx, |this, cx| {
-                                        let mut next_c = this.collect_live_connector_inputs(
+                                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                                             &bid,
                                             &base,
                                             ExternalSource::Slack,
                                             cx,
-                                        );
+                                        ) else {
+                                            return;
+                                        };
                                         next_c.slack.enabled = next;
                                         this.save_connectors_config(bid, next_c, cx);
                                     });
@@ -2622,12 +2696,14 @@ impl View {
                 self.connectors.slack_app_token.as_ref(),
                 busy,
                 move |this, val, inp, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_app,
                         &c_app,
                         ExternalSource::Slack,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     let sref = next_c
                         .slack
                         .app_token_secret_ref
@@ -2638,12 +2714,14 @@ impl View {
                 },
                 c.slack.app_token_secret_ref.clone().map(|sref| {
                     Box::new(move |this: &mut View, cx: &mut Context<View>| {
-                        let mut next_c = this.collect_live_connector_inputs(
+                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                             &bot_app_clear,
                             &c_app_clear,
                             ExternalSource::Slack,
                             cx,
-                        );
+                        ) else {
+                            return;
+                        };
                         next_c.slack.app_token_secret_ref = None;
                         this.delete_connector_secret(
                             bot_app_clear.clone(),
@@ -2665,12 +2743,14 @@ impl View {
                 self.connectors.slack_bot_token.as_ref(),
                 busy,
                 move |this, val, inp, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_token,
                         &c_bot,
                         ExternalSource::Slack,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     let sref = next_c
                         .slack
                         .bot_token_secret_ref
@@ -2681,12 +2761,14 @@ impl View {
                 },
                 c.slack.bot_token_secret_ref.clone().map(|sref| {
                     Box::new(move |this: &mut View, cx: &mut Context<View>| {
-                        let mut next_c = this.collect_live_connector_inputs(
+                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                             &bot_token_clear,
                             &c_bot_clear,
                             ExternalSource::Slack,
                             cx,
-                        );
+                        ) else {
+                            return;
+                        };
                         next_c.slack.bot_token_secret_ref = None;
                         this.delete_connector_secret(
                             bot_token_clear.clone(),
@@ -2750,12 +2832,14 @@ impl View {
                                 let bid = bot_mirror.clone();
                                 let base = c_mirror.clone();
                                 entity_mirror.update(cx, |this, cx| {
-                                    let mut next_c = this.collect_live_connector_inputs(
+                                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                                         &bid,
                                         &base,
                                         ExternalSource::Slack,
                                         cx,
-                                    );
+                                    ) else {
+                                        return;
+                                    };
                                     next_c.slack.mirror_desktop = next;
                                     this.save_connectors_config(bid, next_c, cx);
                                 });
@@ -2772,12 +2856,14 @@ impl View {
                 self.connectors.slack_member.as_ref(),
                 busy,
                 move |this, val, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_acts,
                         &c_acts,
                         ExternalSource::Slack,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     next_c.slack.acts_for = val;
                     this.save_connectors_config(bot_acts.clone(), next_c, cx);
                 },
@@ -2893,12 +2979,14 @@ impl View {
                                     let bid = bot_toggle.clone();
                                     let base = c_toggle.clone();
                                     entity.update(cx, |this, cx| {
-                                        let mut next_c = this.collect_live_connector_inputs(
+                                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                                             &bid,
                                             &base,
                                             ExternalSource::Discord,
                                             cx,
-                                        );
+                                        ) else {
+                                            return;
+                                        };
                                         next_c.discord.enabled = next;
                                         this.save_connectors_config(bid, next_c, cx);
                                     });
@@ -2923,12 +3011,14 @@ impl View {
                 self.connectors.discord_token.as_ref(),
                 busy,
                 move |this, val, inp, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_secret,
                         &c_secret,
                         ExternalSource::Discord,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     let sref = next_c
                         .discord
                         .bot_token_secret_ref
@@ -2939,12 +3029,14 @@ impl View {
                 },
                 c.discord.bot_token_secret_ref.clone().map(|sref| {
                     Box::new(move |this: &mut View, cx: &mut Context<View>| {
-                        let mut next_c = this.collect_live_connector_inputs(
+                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                             &bot_clear,
                             &c_clear,
                             ExternalSource::Discord,
                             cx,
-                        );
+                        ) else {
+                            return;
+                        };
                         next_c.discord.bot_token_secret_ref = None;
                         this.delete_connector_secret(bot_clear.clone(), sref.clone(), next_c, cx);
                     }) as Box<dyn Fn(&mut View, &mut Context<View>)>
@@ -3010,12 +3102,14 @@ impl View {
                 self.connectors.discord_member.as_ref(),
                 busy,
                 move |this, val, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_acts,
                         &c_acts,
                         ExternalSource::Discord,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     next_c.discord.acts_for = val;
                     this.save_connectors_config(bot_acts.clone(), next_c, cx);
                 },
@@ -3123,12 +3217,14 @@ impl View {
                     .debug_selector(move || ssel.clone())
                     .disabled(busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let mut next_c = this.collect_live_connector_inputs(
+                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                             &bid,
                             &base,
                             ExternalSource::Google,
                             cx,
-                        );
+                        ) else {
+                            return;
+                        };
                         match key {
                             "gmail" => next_c.google.services.gmail = !next_c.google.services.gmail,
                             "calendar" => {
@@ -3188,12 +3284,16 @@ impl View {
                                         let bid = bot_toggle.clone();
                                         let base = c_toggle.clone();
                                         entity.update(cx, |this, cx| {
-                                            let mut next_c = this.collect_live_connector_inputs(
-                                                &bid,
-                                                &base,
-                                                ExternalSource::Google,
-                                                cx,
-                                            );
+                                            let Some(mut next_c) = this
+                                                .collect_valid_connector_inputs(
+                                                    &bid,
+                                                    &base,
+                                                    ExternalSource::Google,
+                                                    cx,
+                                                )
+                                            else {
+                                                return;
+                                            };
                                             next_c.google.enabled = next;
                                             this.save_connectors_config(bid, next_c, cx);
                                         });
@@ -3224,12 +3324,14 @@ impl View {
                 self.connectors.google_oauth_json.as_ref(),
                 busy,
                 move |this, val, inp, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_secret,
                         &c_secret,
                         ExternalSource::Google,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     let sref = next_c
                         .google
                         .oauth_client_secret_ref
@@ -3242,12 +3344,14 @@ impl View {
                 },
                 c.google.oauth_client_secret_ref.clone().map(|sref| {
                     Box::new(move |this: &mut View, cx: &mut Context<View>| {
-                        let mut next_c = this.collect_live_connector_inputs(
+                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                             &bot_clear,
                             &c_clear,
                             ExternalSource::Google,
                             cx,
-                        );
+                        ) else {
+                            return;
+                        };
                         next_c.google.oauth_client_secret_ref = None;
                         this.delete_connector_secret(bot_clear.clone(), sref.clone(), next_c, cx);
                     }) as Box<dyn Fn(&mut View, &mut Context<View>)>
@@ -3293,12 +3397,14 @@ impl View {
                                 .disabled(busy)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        let next_c = this.collect_live_connector_inputs(
+                                        let Some(next_c) = this.collect_valid_connector_inputs(
                                             &bot_pick,
                                             &c_pick,
                                             ExternalSource::Google,
                                             cx,
-                                        );
+                                        ) else {
+                                            return;
+                                        };
                                         this.pick_google_oauth_json(bot_pick.clone(), next_c, cx);
                                     },
                                 )),
@@ -3421,12 +3527,16 @@ impl View {
                                         let bid = bot_toggle.clone();
                                         let base = c_toggle.clone();
                                         entity.update(cx, |this, cx| {
-                                            let mut next_c = this.collect_live_connector_inputs(
-                                                &bid,
-                                                &base,
-                                                ExternalSource::GitHub,
-                                                cx,
-                                            );
+                                            let Some(mut next_c) = this
+                                                .collect_valid_connector_inputs(
+                                                    &bid,
+                                                    &base,
+                                                    ExternalSource::GitHub,
+                                                    cx,
+                                                )
+                                            else {
+                                                return;
+                                            };
                                             next_c.github.enabled = next;
                                             this.save_connectors_config(bid, next_c, cx);
                                         });
@@ -3451,12 +3561,14 @@ impl View {
                 self.connectors.github_token.as_ref(),
                 busy,
                 move |this, val, inp, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_secret,
                         &c_secret,
                         ExternalSource::GitHub,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     let sref = next_c
                         .github
                         .token_secret_ref
@@ -3467,12 +3579,14 @@ impl View {
                 },
                 c.github.token_secret_ref.clone().map(|sref| {
                     Box::new(move |this: &mut View, cx: &mut Context<View>| {
-                        let mut next_c = this.collect_live_connector_inputs(
+                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                             &bot_clear,
                             &c_clear,
                             ExternalSource::GitHub,
                             cx,
-                        );
+                        ) else {
+                            return;
+                        };
                         next_c.github.token_secret_ref = None;
                         this.delete_connector_secret(bot_clear.clone(), sref.clone(), next_c, cx);
                     }) as Box<dyn Fn(&mut View, &mut Context<View>)>
@@ -3499,12 +3613,14 @@ impl View {
                                 let bid = bot_cli.clone();
                                 let base = c_cli.clone();
                                 entity_cli.update(cx, |this, cx| {
-                                    let mut next_c = this.collect_live_connector_inputs(
+                                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                                         &bid,
                                         &base,
                                         ExternalSource::GitHub,
                                         cx,
-                                    );
+                                    ) else {
+                                        return;
+                                    };
                                     next_c.github.use_gh_cli = next;
                                     this.save_connectors_config(bid, next_c, cx);
                                 });
@@ -3556,16 +3672,20 @@ impl View {
                     .items_center()
                     .gap_2()
                     .child(
-                        ui::ghost("bots-github-default", text::DEFAULT_TRACKER_LABEL.get())
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let target = if is_default {
-                                    None
-                                } else {
-                                    Some(bot_default.clone())
-                                };
-                                this.set_default_tracker_bot(ExternalSource::GitHub, target, cx);
-                            })),
+                        ui::ghost(
+                            "bots-github-default",
+                            default_tracker_button_label(is_default),
+                        )
+                        .debug_selector(|| "bots-github-default".into())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let target = if is_default {
+                                None
+                            } else {
+                                Some(bot_default.clone())
+                            };
+                            this.set_default_tracker_bot(ExternalSource::GitHub, target, cx);
+                        })),
                     )
                     .child(
                         ui::controls()
@@ -3692,12 +3812,16 @@ impl View {
                                         let bid = bot_toggle.clone();
                                         let base = c_toggle.clone();
                                         entity.update(cx, |this, cx| {
-                                            let mut next_c = this.collect_live_connector_inputs(
-                                                &bid,
-                                                &base,
-                                                ExternalSource::Linear,
-                                                cx,
-                                            );
+                                            let Some(mut next_c) = this
+                                                .collect_valid_connector_inputs(
+                                                    &bid,
+                                                    &base,
+                                                    ExternalSource::Linear,
+                                                    cx,
+                                                )
+                                            else {
+                                                return;
+                                            };
                                             next_c.linear.enabled = next;
                                             this.save_connectors_config(bid, next_c, cx);
                                         });
@@ -3722,12 +3846,14 @@ impl View {
                 self.connectors.linear_api_key.as_ref(),
                 busy,
                 move |this, val, inp, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_secret,
                         &c_secret,
                         ExternalSource::Linear,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     let sref = next_c
                         .linear
                         .api_key_secret_ref
@@ -3738,12 +3864,14 @@ impl View {
                 },
                 c.linear.api_key_secret_ref.clone().map(|sref| {
                     Box::new(move |this: &mut View, cx: &mut Context<View>| {
-                        let mut next_c = this.collect_live_connector_inputs(
+                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                             &bot_clear,
                             &c_clear,
                             ExternalSource::Linear,
                             cx,
-                        );
+                        ) else {
+                            return;
+                        };
                         next_c.linear.api_key_secret_ref = None;
                         this.delete_connector_secret(bot_clear.clone(), sref.clone(), next_c, cx);
                     }) as Box<dyn Fn(&mut View, &mut Context<View>)>
@@ -3793,16 +3921,20 @@ impl View {
                     .items_center()
                     .gap_2()
                     .child(
-                        ui::ghost("bots-linear-default", text::DEFAULT_TRACKER_LABEL.get())
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let target = if is_default {
-                                    None
-                                } else {
-                                    Some(bot_default.clone())
-                                };
-                                this.set_default_tracker_bot(ExternalSource::Linear, target, cx);
-                            })),
+                        ui::ghost(
+                            "bots-linear-default",
+                            default_tracker_button_label(is_default),
+                        )
+                        .debug_selector(|| "bots-linear-default".into())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let target = if is_default {
+                                None
+                            } else {
+                                Some(bot_default.clone())
+                            };
+                            this.set_default_tracker_bot(ExternalSource::Linear, target, cx);
+                        })),
                     )
                     .child(
                         ui::controls()
@@ -3913,12 +4045,14 @@ impl View {
                             .debug_selector(move || asel.clone())
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next_c = this.collect_live_connector_inputs(
+                                let Some(mut next_c) = this.collect_valid_connector_inputs(
                                     &bot_app,
                                     &c_app,
                                     ExternalSource::Composio,
                                     cx,
-                                );
+                                ) else {
+                                    return;
+                                };
                                 if next_c.composio.enabled_apps.iter().any(|s| s == slug) {
                                     next_c.composio.enabled_apps.retain(|s| s != slug);
                                 } else {
@@ -4034,12 +4168,14 @@ impl View {
                                     let bid = bot_toggle.clone();
                                     let base = c_toggle.clone();
                                     entity.update(cx, |this, cx| {
-                                        let mut next_c = this.collect_live_connector_inputs(
+                                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                                             &bid,
                                             &base,
                                             ExternalSource::Composio,
                                             cx,
-                                        );
+                                        ) else {
+                                            return;
+                                        };
                                         next_c.composio.enabled = next;
                                         this.save_connectors_config(bid, next_c, cx);
                                     });
@@ -4064,12 +4200,14 @@ impl View {
                 self.connectors.composio_api_key.as_ref(),
                 busy,
                 move |this, val, inp, cx| {
-                    let mut next_c = this.collect_live_connector_inputs(
+                    let Some(mut next_c) = this.collect_valid_connector_inputs(
                         &bot_secret,
                         &c_secret,
                         ExternalSource::Composio,
                         cx,
-                    );
+                    ) else {
+                        return;
+                    };
                     let sref = next_c
                         .composio
                         .api_key_secret_ref
@@ -4080,12 +4218,14 @@ impl View {
                 },
                 c.composio.api_key_secret_ref.clone().map(|sref| {
                     Box::new(move |this: &mut View, cx: &mut Context<View>| {
-                        let mut next_c = this.collect_live_connector_inputs(
+                        let Some(mut next_c) = this.collect_valid_connector_inputs(
                             &bot_clear,
                             &c_clear,
                             ExternalSource::Composio,
                             cx,
-                        );
+                        ) else {
+                            return;
+                        };
                         next_c.composio.api_key_secret_ref = None;
                         this.delete_connector_secret(bot_clear.clone(), sref.clone(), next_c, cx);
                     }) as Box<dyn Fn(&mut View, &mut Context<View>)>
@@ -4137,12 +4277,11 @@ impl View {
         let source_list: Vec<BotAccessRequest> = if show_all {
             self.all_access_requests.clone()
         } else {
-            self.connectors
-                .bot_access_requests
-                .iter()
-                .filter(|r| &r.bot_id == bot_id)
-                .cloned()
-                .collect()
+            access_requests_for_bot(
+                &self.connectors.bot_access_requests,
+                &self.all_access_requests,
+                bot_id,
+            )
         };
         let pending_count = source_list
             .iter()
@@ -4276,6 +4415,9 @@ impl View {
                                 .child(ui::badge(p, st_tone, st_label))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .max_w_full()
+                                        .truncate()
                                         .text_size(ui::TEXT_XS)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.foreground)
@@ -4657,5 +4799,137 @@ mod tests {
             vec!["SetConnectorConfig", "DeleteSecret"],
             "delete_connector_secret must clear config before DeleteSecret (BOTS-12)"
         );
+    }
+
+    #[test]
+    fn access_requests_for_bot_chains_cache_dedupes_by_token_and_filters_bot() {
+        let bot = BotId::new("bot-a").unwrap();
+        let other = BotId::new("bot-b").unwrap();
+        let req = |token: &str, bot_id: &BotId, status| BotAccessRequest {
+            token: token.to_owned(),
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Telegram,
+            sender_id: "1".to_owned(),
+            sender_name: "Ann".to_owned(),
+            channel_id: "42".to_owned(),
+            status,
+            created_at: 1,
+            decided_at: None,
+        };
+        // The per-bot fetch has not landed yet: the cross-bot cache still fills the card.
+        let all = vec![
+            req("t1", &bot, BotAccessRequestStatus::Pending),
+            req("t2", &other, BotAccessRequestStatus::Pending),
+        ];
+        let got = access_requests_for_bot(&[], &all, &bot);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].token, "t1");
+
+        // Both sources: per-bot entries win and tokens are not doubled.
+        let per_bot = vec![
+            req("t1", &bot, BotAccessRequestStatus::Approved),
+            req("t3", &bot, BotAccessRequestStatus::Pending),
+        ];
+        let got = access_requests_for_bot(&per_bot, &all, &bot);
+        let tokens: Vec<&str> = got.iter().map(|r| r.token.as_str()).collect();
+        assert_eq!(tokens, vec!["t1", "t3"]);
+        assert_eq!(got[0].status, BotAccessRequestStatus::Approved);
+    }
+
+    #[test]
+    fn default_tracker_button_says_unset_when_already_default() {
+        assert_eq!(
+            default_tracker_button_label(false),
+            text::DEFAULT_TRACKER_LABEL.get()
+        );
+        assert_eq!(
+            default_tracker_button_label(true),
+            misc_text::DEFAULT_TRACKER_UNSET.get()
+        );
+        assert_ne!(
+            default_tracker_button_label(true),
+            default_tracker_button_label(false)
+        );
+    }
+
+    /// DESK-20: Enable, service pills, secret Save/Clear and other non-Save mutations validate
+    /// numeric IDs and poll intervals first instead of silently dropping them.
+    #[gpui::test]
+    fn non_save_connector_mutations_reject_invalid_numbers_without_saving(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_id = BotId::new("bot-v").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "Ops", "claude", 1_700_000_000_000).unwrap();
+        let saves = Arc::new(Mutex::new(0usize));
+        let saves_rpc = saves.clone();
+        let bot_rpc = bot.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot_rpc.clone()])),
+            BotRpcRequest::SetConnectorConfig { .. } => {
+                *saves_rpc.lock().unwrap() += 1;
+                Ok(BotRpcResponse::Bot(Box::new(bot_rpc.clone())))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.ensure_connector_inputs(&bot, window, cx);
+                v.connectors
+                    .tg_chats
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("not-a-number", window, cx));
+                v.connectors
+                    .github_poll
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("0", window, cx));
+                // A Member draft with no ID is the member row's own concern, not a blocker here.
+                v.connectors.acts_for_member_draft.insert("slack");
+
+                let tg = v.collect_valid_connector_inputs(
+                    &bot_id,
+                    &bot.connectors,
+                    ExternalSource::Telegram,
+                    cx,
+                );
+                assert!(tg.is_none(), "invalid Telegram IDs must block the mutation");
+                assert_eq!(
+                    v.error.as_deref(),
+                    Some(text::ERR_INVALID_NUMERIC_IDS.get())
+                );
+
+                v.error = None;
+                let gh = v.collect_valid_connector_inputs(
+                    &bot_id,
+                    &bot.connectors,
+                    ExternalSource::GitHub,
+                    cx,
+                );
+                assert!(gh.is_none(), "poll interval 0 must block the mutation");
+                assert_eq!(v.error.as_deref(), Some(text::ERR_INVALID_POLL_SECS.get()));
+
+                v.error = None;
+                let slack = v.collect_valid_connector_inputs(
+                    &bot_id,
+                    &bot.connectors,
+                    ExternalSource::Slack,
+                    cx,
+                );
+                assert!(
+                    slack.is_some(),
+                    "other connectors' bad drafts do not block Slack"
+                );
+                assert!(v.error.is_none());
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(*saves.lock().unwrap(), 0);
     }
 }

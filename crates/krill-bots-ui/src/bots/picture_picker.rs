@@ -24,6 +24,7 @@ use super::avatar_gen::{
     self, AvatarCancelHandle, AvatarGenerationCapability, AvatarGenerationFailure,
     AvatarImageAgent, AvatarRunResult, MAX_AVATAR_DESCRIPTION_CHARS, pick_avatar_agent,
 };
+use crate::i18n::catalog::bot_misc_ux as misc_text;
 use crate::i18n::catalog::bots as text;
 use crate::ui;
 
@@ -521,6 +522,11 @@ impl PictureState {
         self.reading
     }
 
+    #[cfg(test)]
+    pub fn set_reading_for_test(&mut self, reading: bool) {
+        self.reading = reading;
+    }
+
     pub fn load_picture<E: 'static>(
         &mut self,
         read: impl FnOnce() -> Result<Vec<u8>, PictureError> + Send + 'static,
@@ -641,6 +647,33 @@ impl PictureState {
             return Some((img, desc.as_str()));
         }
         None
+    }
+
+    /// Reopens the AI prompt over the uploaded or generated picture, focused for typing.
+    pub fn begin_gen_edit<E: 'static>(
+        &mut self,
+        lens: fn(&mut E) -> &mut Self,
+        window: &mut Window,
+        cx: &mut Context<E>,
+    ) {
+        self.gen_editing = true;
+        let inp = self.ensure_gen_input(lens, window, cx);
+        inp.update(cx, |st, cx| st.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Leaves the reopened prompt and folds back to the picture (its Cancel button, DESK-22).
+    pub fn cancel_gen_edit<E: 'static>(&mut self, cx: &mut Context<E>) {
+        if self.gen_editing {
+            self.gen_editing = false;
+            cx.notify();
+        }
+    }
+
+    /// Whether the upload line hides: only while typing a first prompt on the empty Generate
+    /// face (Orca). Re-editing a picture keeps Upload reachable (DESK-22).
+    fn upload_hidden(&self, on_generate: bool, gen_folded: bool) -> bool {
+        on_generate && !gen_folded && !self.gen_editing && matches!(self.intake, IntakeLine::Hint)
     }
 
     fn is_gen_folded(&self) -> bool {
@@ -1072,8 +1105,7 @@ impl PictureState {
         let on_generate = self.current_face() == PictureFace::Generate;
         let takes_look = self.picture_takes_look();
         let gen_folded = self.is_gen_folded();
-        let hide_upload_while_typing =
-            on_generate && !gen_folded && matches!(self.intake, IntakeLine::Hint);
+        let hide_upload_while_typing = self.upload_hidden(on_generate, gen_folded);
 
         let gen_section = if on_generate {
             Some(self.render_generate_field(lens, p, window, cx))
@@ -1312,11 +1344,10 @@ impl PictureState {
                     .overflow_hidden()
                     .when(!current, |d| d.opacity(0.4))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         let s = lens(this);
                         if current {
-                            s.gen_editing = true;
-                            cx.notify();
+                            s.begin_gen_edit(lens, window, cx);
                         } else {
                             s.select_face_at(index, cx);
                         }
@@ -1568,11 +1599,7 @@ impl PictureState {
                     .hover(|d| d.text_color(p.foreground))
                     .line_clamp(2)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let s = lens(this);
-                        s.gen_editing = true;
-                        let inp = s.ensure_gen_input(lens, window, cx);
-                        inp.update(cx, |st, cx| st.focus(window, cx));
-                        cx.notify();
+                        lens(this).begin_gen_edit(lens, window, cx);
                     }))
                     .child(desc_owned),
             );
@@ -1651,6 +1678,21 @@ impl PictureState {
             div().into_any_element()
         };
 
+        // Reopened over a picture: a way back without generating (DESK-22).
+        let cancel_edit =
+            (self.gen_editing && !running && self.gen_slot_picture().is_some()).then(|| {
+                let cancel_id: SharedString = format!("{}-gen-cancel", self.prefix).into();
+                let cancel_sel = cancel_id.clone();
+                Button::new(cancel_id)
+                    .ghost()
+                    .xsmall()
+                    .label(misc_text::AVATAR_GEN_CANCEL_EDIT.get())
+                    .debug_selector(move || cancel_sel.to_string())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        lens(this).cancel_gen_edit(cx);
+                    }))
+            });
+
         let gen_btn_id: SharedString = format!("{}-gen-submit", self.prefix).into();
         let gen_btn = Button::new(gen_btn_id)
             .primary()
@@ -1686,7 +1728,14 @@ impl PictureState {
                             .items_center()
                             .justify_between()
                             .child(agent_menu)
-                            .child(gen_btn),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(cancel_edit)
+                                    .child(gen_btn),
+                            ),
                     ),
             )
             .children(note.map(|(failure, agent)| {
@@ -1833,9 +1882,97 @@ impl std::fmt::Debug for PictureState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Focusable as _;
 
     struct DummyHost {
         picture: PictureState,
+    }
+
+    #[gpui::test]
+    fn picture_tile_click_focuses_prompt_and_cancel_folds_back_with_upload_reachable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct PickerView {
+            picture: PictureState,
+        }
+        impl gpui::Render for PickerView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let p = ui::palette(cx);
+                self.picture
+                    .render_picker_inner(|v: &mut Self| &mut v.picture, true, p, window, cx)
+            }
+        }
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+            crate::settings::init(cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            let mut picture = PictureState::new("pp", Some("A1"), cx);
+            picture.set_capability_for_test(
+                AvatarGenerationCapability {
+                    agents: vec![avatar_gen::AvatarImageAgentStatus {
+                        agent: AvatarImageAgent::Codex,
+                        status: avatar_gen::AvatarAgentStatusKind::Ready,
+                    }],
+                },
+                cx,
+            );
+            let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            let img = Arc::new(Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+            picture.custom = Some((png, img, None, "Your image".to_owned()));
+            picture.showing_custom = true;
+            PickerView { picture }
+        });
+        vcx.simulate_resize(gpui::size(px(600.), px(700.)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let pic = &view.read(cx).picture;
+            assert_eq!(pic.current_face(), PictureFace::Generate);
+            assert!(pic.is_gen_folded(), "uploaded picture shows folded");
+        });
+        assert!(vcx.debug_bounds("pp-upload").is_some());
+
+        // Clicking the current (uploaded) tile reopens the prompt focused for typing.
+        let index = vcx.update(|_, cx| {
+            let pic = &view.read(cx).picture;
+            pic.faces()
+                .iter()
+                .position(|f| *f == PictureFace::Generate)
+                .unwrap()
+        });
+        let tile = format!("pp-face-{index}");
+        let tile_bounds = vcx.debug_bounds(Box::leak(tile.into_boxed_str())).unwrap();
+        vcx.simulate_click(tile_bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let pic = &view.read(cx).picture;
+            assert!(pic.gen_editing);
+            let focused = pic
+                .gen_input
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            assert!(focused, "tile click must focus the prompt (DESK-22)");
+        });
+        assert!(
+            vcx.debug_bounds("pp-upload").is_some(),
+            "Upload stays reachable while re-editing an uploaded picture"
+        );
+
+        // Cancel folds back to the picture without generating.
+        let cancel = vcx.debug_bounds("pp-gen-cancel").unwrap();
+        vcx.simulate_click(cancel.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let pic = &view.read(cx).picture;
+            assert!(!pic.gen_editing);
+            assert!(pic.is_gen_folded());
+            assert!(matches!(pic.gen_run, GenRunState::Idle));
+        });
+        assert!(vcx.debug_bounds("pp-gen-cancel").is_none());
     }
 
     #[gpui::test]

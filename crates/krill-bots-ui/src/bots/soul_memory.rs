@@ -5,7 +5,10 @@
 
 use std::collections::HashSet;
 
-use gpui::{App, Context, Entity, FontWeight, SharedString, Subscription, Window, div, prelude::*};
+use gpui::{
+    App, Context, Entity, FontWeight, SharedString, Subscription, Window, div, prelude::*, px,
+};
+use gpui_component::button::ButtonVariants as _;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Disableable as _, Sizable as _};
 use krill_proto::bots::{
@@ -15,6 +18,7 @@ use krill_proto::bots::{
     parse_memory_facts, validate_memory_edit,
 };
 
+use crate::i18n::catalog::bot_settings_ux as ux;
 use crate::i18n::catalog::bots as text;
 use crate::ui;
 
@@ -23,8 +27,24 @@ use super::{
     OpenSession, View, clear_input_on_window, opt_input_composing, opt_textarea_composing,
 };
 
-const INTERVAL_PRESETS: [(&str, u64); 4] =
-    [("15m", 900), ("1h", 3600), ("6h", 21600), ("24h", 86400)];
+/// Tidy-up and Look Around interval presets, with localized labels (`15분`, `1시간`, …).
+const INTERVAL_PRESETS: [(crate::i18n::Message, u64); 4] = [
+    (ux::INTERVAL_15M, 900),
+    (ux::INTERVAL_1H, 3600),
+    (ux::INTERVAL_6H, 21600),
+    (ux::INTERVAL_24H, 86400),
+];
+
+/// A switch's short caption inside an inline chip: just the words, no 180px label column.
+fn inline_switch_label(p: &ui::Palette, label: &'static str) -> gpui::Div {
+    div()
+        .text_size(ui::TEXT_SM)
+        .text_color(p.foreground)
+        .child(label)
+}
+
+/// History rows the Modal card lists before "Show more".
+const MODAL_HISTORY_ROWS: usize = 10;
 
 const SYNC_SOUL: u8 = 1 << 0;
 const SYNC_MEMORY: u8 = 1 << 1;
@@ -32,6 +52,10 @@ const SYNC_TOPIC: u8 = 1 << 2;
 const SYNC_BOT_CONFIG: u8 = 1 << 3;
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent view flags of one Soul & Memory screen"
+)]
 pub(super) struct SoulMemoryState {
     pub(super) loaded_bot_id: Option<BotId>,
     pub(super) soul_loaded: String,
@@ -42,6 +66,8 @@ pub(super) struct SoulMemoryState {
     /// Queued SOUL.md edit captured while an earlier save was still in flight (`BOT-22`).
     pub(super) pending_soul_save: Option<(BotId, String)>,
     pub(super) memory_input: Option<Entity<TextareaState>>,
+    /// Redraws the line count and Unsaved badge as MEMORY.md is typed (DESK-17).
+    pub(super) memory_input_sub: Option<Subscription>,
     pub(super) sync_mask: u8,
     pub(super) deletion_violation: Option<MemoryDeletionViolation>,
     pub(super) armed_forget: Option<String>,
@@ -49,6 +75,8 @@ pub(super) struct SoulMemoryState {
     pub(super) fact_edit_input: Option<Entity<InputState>>,
     pub(super) fact_edit_sub: Option<Subscription>,
     pub(super) memory_history: Vec<BotMemoryHistoryEntry>,
+    /// The Modal History card lists every entry, not just the latest ten (DESK-29).
+    pub(super) history_show_all: bool,
     pub(super) memory_topics: Vec<BotMemoryTopicInfo>,
     pub(super) selected_topic: Option<String>,
     pub(super) topic_loaded_name: Option<String>,
@@ -109,9 +137,11 @@ impl SoulMemoryState {
         self.soul_input = None;
         self.soul_input_sub = None;
         self.memory_input = None;
+        self.memory_input_sub = None;
         self.saving_soul_content = None;
         self.pending_soul_save = None;
         self.memory_history.clear();
+        self.history_show_all = false;
         self.memory_topics.clear();
         self.selected_topic = None;
         self.topic_loaded_name = None;
@@ -170,11 +200,7 @@ impl SoulMemoryState {
 
     pub(super) fn sync_config_from_bot_if_clean(&mut self, bot: &BotConfig, app: &App) {
         let same_bot = self.config_bot_id.as_ref() == Some(&bot.id);
-        let look_dirty = same_bot
-            && (self.look_around_config != self.loaded_look_around_config
-                || self.look_around_focus_input.as_ref().is_some_and(|i| {
-                    i.read(app).value().as_str() != self.loaded_look_around_config.focus.as_str()
-                }));
+        let look_dirty = same_bot && self.has_unsaved_look_around_edits(app);
         let tidy_dirty = same_bot && self.tidy_config != self.loaded_tidy_config;
         self.config_bot_id = Some(bot.id.clone());
         self.loaded_look_around_config = bot.look_around.clone();
@@ -238,6 +264,23 @@ impl SoulMemoryState {
             || self.has_unsaved_topic_edits(app)
     }
 
+    /// Modal Look Around changes waiting on "Save Look Around" (toggles, interval, focus).
+    pub(super) fn has_unsaved_look_around_edits(&self, app: &App) -> bool {
+        self.look_around_config != self.loaded_look_around_config
+            || self.look_around_focus_input.as_ref().is_some_and(|i| {
+                i.read(app).value().as_str() != self.loaded_look_around_config.focus.as_str()
+            })
+    }
+
+    /// Saving now would overwrite a topic file whose content never arrived: it is still
+    /// loading, or the selected topic failed to load and the name field still names it (DESK-4).
+    pub(super) fn topic_save_blocked(&self, typed_name: &str) -> bool {
+        self.topic_loading
+            || self.selected_topic.as_deref().is_some_and(|selected| {
+                selected == typed_name.trim() && self.topic_loaded_name.as_deref() != Some(selected)
+            })
+    }
+
     pub(super) fn discard_unsaved_edits(&mut self) {
         self.request_sync(SYNC_SOUL | SYNC_MEMORY | SYNC_TOPIC);
     }
@@ -294,6 +337,13 @@ impl View {
                 window,
                 |this, _, ev: &InputEvent, _, cx| match ev {
                     InputEvent::Change => {
+                        // An empty soul opens in Edit; typing pins Edit so the first auto-save
+                        // on blur does not flip the page to Read (DESK-16).
+                        if this.settings.soul_editing.is_none()
+                            && this.soul_memory.soul_loaded.trim().is_empty()
+                        {
+                            this.settings.soul_editing = Some(true);
+                        }
                         cx.notify();
                     }
                     InputEvent::Blur
@@ -310,12 +360,21 @@ impl View {
         }
         if self.soul_memory.memory_input.is_none() {
             let initial = self.soul_memory.memory_loaded.clone();
-            self.soul_memory.memory_input = Some(cx.new(|cx| {
+            let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(5, 14)
                     .placeholder(text::MEMORY_PLACEHOLDER.get())
                     .default_value(initial)
-            }));
+            });
+            self.soul_memory.memory_input_sub =
+                Some(
+                    cx.subscribe_in(&input, window, |_, _, ev: &InputEvent, _, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    }),
+                );
+            self.soul_memory.memory_input = Some(input);
         }
         if self.soul_memory.topic_name_input.is_none() {
             self.soul_memory.topic_name_input = Some(cx.new(|cx| {
@@ -1647,6 +1706,8 @@ impl View {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -1860,14 +1921,16 @@ impl View {
                             .child(
                                 ui::controls()
                                     .child(
-                                        ui::ghost(
+                                        // Edit and Cancel share one reserved width so Forget
+                                        // beside it never moves (STYLEGUIDE §7.3).
+                                        ui::button_with_reserved_label(
                                             SharedString::from(format!("bots-edit-fact-{idx}")),
-                                            if is_editing {
-                                                text::CANCEL.get()
-                                            } else {
-                                                text::FACT_EDIT_BTN.get()
-                                            },
+                                            text::FACT_EDIT_BTN.get(),
+                                            text::CANCEL.get(),
+                                            is_editing,
                                         )
+                                        .ghost()
+                                        .small()
                                         .disabled(self.soul_memory.busy)
                                         .on_click(cx.listener(
                                             move |this, _, window, cx| {
@@ -2026,7 +2089,19 @@ impl View {
                     .child(text::MEMORY_HISTORY_EMPTY.get()),
             );
         } else {
-            for (hidx, entry) in self.soul_memory.memory_history.iter().take(10).enumerate() {
+            let shown = if self.soul_memory.history_show_all {
+                usize::MAX
+            } else {
+                MODAL_HISTORY_ROWS
+            };
+            let hidden = self.soul_memory.memory_history.len().saturating_sub(shown);
+            for (hidx, entry) in self
+                .soul_memory
+                .memory_history
+                .iter()
+                .take(shown)
+                .enumerate()
+            {
                 let entry_id = entry.entry_id.clone();
                 let bot_undo = bot.id.clone();
                 let summary = super::settings_soul::history_summary(entry);
@@ -2067,6 +2142,19 @@ impl View {
                         } else {
                             div().into_any_element()
                         }),
+                );
+            }
+            if hidden > 0 {
+                history_card = history_card.child(
+                    ui::ghost(
+                        "bots-memory-history-more",
+                        text::HM_SHOW_MORE.format(&[("n", &hidden.to_string())]),
+                    )
+                    .debug_selector(|| "bots-memory-history-more".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.soul_memory.history_show_all = true;
+                        cx.notify();
+                    })),
                 );
             }
         }
@@ -2132,6 +2220,8 @@ impl View {
                                     text::TIDY_RUNNING.get(),
                                     self.soul_memory.tidy_running,
                                 )
+                                .outline()
+                                .small()
                                 .debug_selector(|| "bots-run-memory-tidy".into())
                                 .disabled(self.soul_memory.tidy_running || bot.paused)
                                 .on_click(cx.listener(
@@ -2155,7 +2245,7 @@ impl View {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(ui::label(p, text::MEMORY_TIDY_AUTO_LABEL.get(), None))
+                            .child(inline_switch_label(p, text::MEMORY_TIDY_AUTO_LABEL.get()))
                             .child(
                                 ui::switch(
                                     p,
@@ -2181,7 +2271,7 @@ impl View {
                             ui::segment(
                                 p,
                                 format!("bots-tidy-interval-{secs}"),
-                                label,
+                                label.get(),
                                 tidy_cfg.interval_secs == secs,
                             )
                             .on_click(cx.listener(
@@ -2217,6 +2307,19 @@ impl View {
         // Memory Topics (`memory/<topic>.md`)
         let topics_heading = text::MEMORY_TOPICS_HEADING
             .format(&[("n", &self.soul_memory.memory_topics.len().to_string())]);
+        let typed_topic = self
+            .soul_memory
+            .topic_name_input
+            .as_ref()
+            .map(|i| i.read(cx).value().to_string())
+            .unwrap_or_default();
+        let topic_save_blocked = self.soul_memory.topic_save_blocked(&typed_topic);
+        let topic_failed = self
+            .soul_memory
+            .selected_topic
+            .clone()
+            .filter(|t| self.soul_memory.topic_loaded_name.as_deref() != Some(t.as_str()))
+            .and_then(|t| self.soul_memory.topic_load_error.clone().map(|e| (e, t)));
         let mut topics_pills = div().flex().flex_wrap().items_center().gap_1p5();
         if self.soul_memory.memory_topics.is_empty() {
             topics_pills = topics_pills.child(
@@ -2269,7 +2372,7 @@ impl View {
                     )
                     .child(
                         ui::secondary("bots-memory-topic-save", text::MEMORY_TOPIC_SAVE_BTN.get())
-                            .disabled(self.soul_memory.busy || self.soul_memory.topic_loading)
+                            .disabled(self.soul_memory.busy || topic_save_blocked)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let name = this
                                     .soul_memory
@@ -2277,6 +2380,9 @@ impl View {
                                     .as_ref()
                                     .map(|i| i.read(cx).value().to_string())
                                     .unwrap_or_default();
+                                if this.soul_memory.topic_save_blocked(&name) {
+                                    return;
+                                }
                                 let body = this
                                     .soul_memory
                                     .topic_content_input
@@ -2293,6 +2399,25 @@ impl View {
                     .text_color(p.muted_foreground)
                     .child(text::TOPIC_LOADING.get())
                     .into_any_element()
+            } else if let Some((err, retry_topic)) = topic_failed {
+                // A failed read keeps the editor away (an empty body would overwrite the
+                // file) and offers Retry in place (DESK-4).
+                let retry_bot = bot.id.clone();
+                div()
+                    .debug_selector(|| "bots-memory-topic-error".into())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::error_banner(p, err).flex_1().min_w(px(160.)))
+                    .child(
+                        ui::secondary("bots-memory-topic-retry", text::RETRY.get())
+                            .debug_selector(|| "bots-memory-topic-retry".into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_memory_topic(retry_bot.clone(), &retry_topic, cx);
+                            })),
+                    )
+                    .into_any_element()
             } else {
                 div()
                     .children(
@@ -2306,6 +2431,7 @@ impl View {
 
         // Look Around config + proactive suggestions
         let look_cfg = self.soul_memory.look_around_config.clone();
+        let look_is_dirty = self.soul_memory.has_unsaved_look_around_edits(cx);
         let look_cfg_save = look_cfg_bot_id.clone();
         let mut look_card = ui::card(p)
             .flex()
@@ -2327,10 +2453,25 @@ impl View {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(ui::TEXT_SM)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.foreground)
-                                    .child(text::LOOK_AROUND_SECTION.get()),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(ui::TEXT_SM)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .child(text::LOOK_AROUND_SECTION.get()),
+                                    )
+                                    // Look Around saves with its button, unlike Tidy's
+                                    // switch: say so while changes wait (DESK-17).
+                                    .when(look_is_dirty, |d| {
+                                        d.child(ui::badge(
+                                            p,
+                                            ui::BadgeTone::Warning,
+                                            text::DIRTY_UNSAVED_BADGE.get(),
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
@@ -2347,6 +2488,8 @@ impl View {
                             text::LOOK_AROUND_RUNNING.get(),
                             look_running,
                         )
+                        .outline()
+                        .small()
                         .debug_selector(|| "bots-run-look-around".into())
                         .disabled(look_running || bot.paused)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2366,7 +2509,10 @@ impl View {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(ui::label(p, text::LOOK_AROUND_ENABLED_LABEL.get(), None))
+                            .child(inline_switch_label(
+                                p,
+                                text::LOOK_AROUND_ENABLED_LABEL.get(),
+                            ))
                             .child(
                                 ui::switch(
                                     p,
@@ -2389,7 +2535,10 @@ impl View {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(ui::label(p, text::LOOK_AROUND_WEEKDAYS_LABEL.get(), None))
+                            .child(inline_switch_label(
+                                p,
+                                text::LOOK_AROUND_WEEKDAYS_LABEL.get(),
+                            ))
                             .child(
                                 ui::switch(
                                     p,
@@ -2413,7 +2562,7 @@ impl View {
                             ui::segment(
                                 p,
                                 format!("bots-look-interval-{secs}"),
-                                label,
+                                label.get(),
                                 look_cfg.interval_secs == secs,
                             )
                             .on_click(cx.listener(
@@ -2490,13 +2639,14 @@ impl View {
                                 div()
                                     .w_full()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_w_0()
+                                            .min_w(px(120.))
                                             .text_size(ui::TEXT_SM)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
