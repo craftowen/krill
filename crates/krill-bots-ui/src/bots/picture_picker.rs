@@ -1905,7 +1905,7 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
-            crate::settings::init(cx);
+            crate::settings::init_at(None, cx);
         });
         let (view, vcx) = cx.add_window_view(|_, cx| {
             let mut picture = PictureState::new("pp", Some("A1"), cx);
@@ -1980,7 +1980,7 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
-            crate::settings::init(cx);
+            crate::settings::init_at(None, cx);
         });
         let host = cx.new(|cx| DummyHost {
             picture: PictureState::new("test", Some("A1"), cx),
@@ -2053,7 +2053,7 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
-            crate::settings::init(cx);
+            crate::settings::init_at(None, cx);
         });
         let (view, vcx) = cx.add_window_view(|_, cx| TestView {
             picture: PictureState::new("test-gen", Some("A1"), cx),

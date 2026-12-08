@@ -27,7 +27,14 @@ pub fn init_build_info(version: &'static str, build: &'static str) {
     BUILD_INFO.get_or_init(|| BuildInfo { version, build });
 }
 
-/// Returns the registered release version, or `"0.0.0"` in isolated library unit tests.
+/// Returns whether a shipped executable registered its build identity via [`init_build_info`].
+/// Returns `false` in isolated library unit tests where [`FALLBACK_VERSION`] (`"0.2.0"`) is active.
+#[must_use]
+pub fn build_info_initialized() -> bool {
+    BUILD_INFO.get().is_some()
+}
+
+/// Returns the registered release version, or `"0.2.0"` in isolated library unit tests.
 #[must_use]
 pub fn release_version() -> &'static str {
     BUILD_INFO

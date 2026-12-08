@@ -1419,7 +1419,7 @@ fn resolve_or_fetch_remote_icon(
         return Some(crate::ui::icons::ProjectIcon::Image(target));
     }
     #[cfg(not(test))]
-    {
+    if !krill_log::is_test_process() && std::env::var_os("KRILL_TEST_OFFLINE").is_none() {
         let recently_failed = FAILED_ICON_URLS.lock().is_ok_and(|mut failed| {
             let now = std::time::Instant::now();
             failed.retain(|_, retry_at| *retry_at > now);
@@ -1678,7 +1678,7 @@ fn fetch_remote_icon_sync(url: &str, cache_dir: &Path) -> Option<crate::ui::icon
         return Some(crate::ui::icons::ProjectIcon::Image(target));
     }
     #[cfg(not(test))]
-    {
+    if !krill_log::is_test_process() && std::env::var_os("KRILL_TEST_OFFLINE").is_none() {
         let recently_failed = FAILED_ICON_URLS.lock().is_ok_and(|mut failed| {
             let now = std::time::Instant::now();
             failed.retain(|_, retry_at| *retry_at > now);

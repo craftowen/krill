@@ -102,6 +102,11 @@ impl std::fmt::Debug for Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self::new(Arc::new(|request| {
+            if (cfg!(test) || krill_log::is_test_process())
+                && !krill_proto::daemon::state_dir_isolated()
+            {
+                return Err("mobile daemon disabled in tests".to_owned());
+            }
             krill_proto::mobile::client::request(
                 &krill_proto::daemon::Paths::dev().map_err(|e| e.to_string())?,
                 &request,

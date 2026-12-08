@@ -143,7 +143,9 @@ fn seconds_until(at_ms: u64) -> u64 {
 
 fn flush(state: &Path, endpoint: &transport::Endpoint, custom: bool, json: bool) -> ExitCode {
     let curl = transport::system_curl();
-    let result = if !custom && !reporting::is_production_state_dir(state) {
+    let result = if !custom
+        && (!reporting::is_production_state_dir(state) || !krill_proto::build_info_initialized())
+    {
         reporting::status_with(state, &Env::live()).map(|s| FlushReport {
             outcome: FlushOutcome::NotConsented,
             pending: s.pending,

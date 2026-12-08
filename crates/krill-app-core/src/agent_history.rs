@@ -284,8 +284,10 @@ fn daemon_call_with_timeouts(
     read_timeout: Duration,
     write_timeout: Duration,
 ) -> Call {
-    #[cfg(test)]
-    if target.is_none() {
+    if target.is_none()
+        && (cfg!(test)
+            || (krill_log::is_test_process() && !krill_proto::daemon::state_dir_isolated()))
+    {
         return Arc::new(|_| {
             Err(io::Error::new(
                 io::ErrorKind::NotConnected,

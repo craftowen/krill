@@ -924,7 +924,10 @@ pub(crate) fn parse_gh_starred_output(success: bool, stdout: &[u8], stderr: &[u8
 }
 
 fn gh_check_starred() -> Option<bool> {
-    if cfg!(test) || std::env::var_os("KRILL_TEST_OFFLINE").is_some() {
+    if cfg!(test)
+        || krill_log::is_test_process()
+        || std::env::var_os("KRILL_TEST_OFFLINE").is_some()
+    {
         return None;
     }
     let mut cmd = gh_command();
@@ -935,7 +938,10 @@ fn gh_check_starred() -> Option<bool> {
 
 /// `gh <args>`가 0으로 끝났는가. 테스트·`KRILL_TEST_OFFLINE`에서는 실행하지 않고 `false`.
 fn gh(args: &[&str]) -> bool {
-    if cfg!(test) || std::env::var_os("KRILL_TEST_OFFLINE").is_some() {
+    if cfg!(test)
+        || krill_log::is_test_process()
+        || std::env::var_os("KRILL_TEST_OFFLINE").is_some()
+    {
         return false;
     }
     let mut cmd = gh_command();

@@ -34,7 +34,7 @@ fn lock_state(mutex: &Mutex<PreparedState>) -> std::sync::MutexGuard<'_, Prepare
 
 /// Match app/CLI isolation: an explicit state directory never prepares host skills.
 pub(super) fn prepare(profile: Option<&Profile>, launch: &Launch, account: Option<&LaunchAccount>) {
-    if cfg!(test) || krill_proto::daemon::state_dir_isolated() {
+    if cfg!(test) || krill_log::is_test_process() || krill_proto::daemon::state_dir_isolated() {
         return;
     }
     let home = super::accounts::default_home();

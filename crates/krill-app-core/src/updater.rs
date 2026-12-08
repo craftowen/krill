@@ -1828,7 +1828,7 @@ fn stream_download(cmd: &mut std::process::Command, path: &Path) -> Result<(), E
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let result = (|| -> io::Result<()> {
+    let result = (|| -> Result<(), Error> {
         let mut stdout = child
             .stdout
             .take()
@@ -1883,13 +1883,19 @@ fn stream_download(cmd: &mut std::process::Command, path: &Path) -> Result<(), E
         let mut body_done = false;
         let status = loop {
             if Instant::now() >= deadline {
-                return Err(io::Error::new(
+                return Err(Error::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "download command timed out",
-                ));
+                )));
             }
             if !body_done && let Some(result) = body.try_finish() {
-                result?;
+                result.map_err(|error| {
+                    if error.kind() == io::ErrorKind::InvalidData {
+                        Error::Http(error.to_string())
+                    } else {
+                        Error::Io(error)
+                    }
+                })?;
                 body_done = true;
             }
             if let Some(status) = child.try_wait()? {
@@ -1898,23 +1904,26 @@ fn stream_download(cmd: &mut std::process::Command, path: &Path) -> Result<(), E
             std::thread::sleep(Duration::from_millis(10));
         };
         if !body_done {
-            body.finish(deadline)?;
+            body.finish(deadline).map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    Error::Http(error.to_string())
+                } else {
+                    Error::Io(error)
+                }
+            })?;
         }
         let errors = errors.finish(deadline)?;
         if errors.bytes.len() > 65536 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "download stderr exceeded limit",
-            ));
+            return Err(Error::Http("download stderr exceeded limit".to_owned()));
         }
         if errors.timed_out {
-            return Err(io::Error::new(
+            return Err(Error::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "download stderr deadline exceeded",
-            ));
+            )));
         }
         if !status.success() {
-            return Err(io::Error::other(
+            return Err(Error::Http(
                 String::from_utf8_lossy(&errors.bytes).trim().to_owned(),
             ));
         }
@@ -1924,7 +1933,7 @@ fn stream_download(cmd: &mut std::process::Command, path: &Path) -> Result<(), E
         child.kill().ok();
         child.wait().ok();
     }
-    result.map_err(Error::Io)
+    result
 }
 
 fn fetch_archive_with_probe(

@@ -76,6 +76,7 @@ function validNative(value) {
       && typeof f.image_uuid === 'string' && HEX32.test(f.image_uuid)
       && Number.isSafeInteger(f.offset) && f.offset >= 0);
 }
+const FALLBACK_TEST_BUILD_ID = '0.2.0+dev.0000000000000000';
 export function validate(value) {
   if (!closed(value, ['schema_version', 'events']) || value.schema_version !== 1
     || !Array.isArray(value.events) || value.events.length < 1 || value.events.length > 16)
@@ -86,6 +87,7 @@ export function validate(value) {
       || seen.has(e.event_id) || !PROCESSES.includes(e.process)
       || typeof e.error_code !== 'string' || !Object.hasOwn(CODES, e.error_code) || CODES[e.error_code] !== e.kind
       || !validRelease(e.release) || typeof e.build_id !== 'string'
+      || e.build_id === FALLBACK_TEST_BUILD_ID
       || !/^[A-Za-z0-9.+-]{1,80}$(?![\s\S])/.test(e.build_id)
       || !['macos', 'windows', 'linux'].includes(e.os)
       || !['aarch64', 'x86_64', 'x86', 'arm', 'other'].includes(e.arch)

@@ -271,7 +271,10 @@
     const hostId = (c) =>
       c.rid ? "relay:" + c.rid : "direct:" + (c.origin || location.origin);
     let updateHandler = null,
-      updatePending = !1;
+      updatePending = !1,
+      updatePendingHash = null,
+      updateCooldownHash = null,
+      updateCooldownUntil = 0;
     const hostListeners = new Set();
     let storageFailed = !1;
     const persist = () => {
@@ -946,8 +949,13 @@
         get updatePending() {
           return updatePending;
         },
-        clearUpdatePending() {
+        clearUpdatePending(cooldown = !1) {
           updatePending = !1;
+          if (cooldown && updatePendingHash) {
+            updateCooldownHash = updatePendingHash;
+            updateCooldownUntil = Date.now() + 30e3;
+          }
+          updatePendingHash = null;
         },
         updateIdentity() {
           return fixed && destinationFixed && credentials && active
@@ -1098,8 +1106,11 @@
                 (found.url === "" || found.relay)
               ) {
                 useRelay = !0;
-                if (found.hash !== hash && updateHandler && !pairingPending && credentials)
-                  return ((updatePending = !0), updateHandler(), !1);
+                if (found.hash !== hash && updateHandler && !pairingPending && credentials) {
+                  if (found.hash === updateCooldownHash && Date.now() < updateCooldownUntil)
+                    return !1;
+                  return ((updatePending = !0), (updatePendingHash = found.hash), updateHandler(), !1);
+                }
                 if (
                   (credentials &&
                     stillSaved(active) &&
@@ -1337,6 +1348,8 @@
           "bots.chat.open",
           "bots.suggestions.start",
           "bots.item.answer",
+          "bots.item.update",
+          "bots.reply",
           "bots.groups.send",
           "bots.schedule.run",
           "bots.connectors.test",
@@ -1602,7 +1615,7 @@
           }));
       }
       function retry(delay = retryDelay) {
-        if ((clearTimeout(retryTimer), options.endpoint?.updatePending)) {
+        if ((clearTimeout(retryTimer), (retryTimer = null), options.endpoint?.updatePending)) {
           nextRetryAt = 0;
           return;
         }
@@ -1615,7 +1628,11 @@
             ? "Connection temporarily limited. Wait before reconnecting."
             : failed?.message || "Reconnecting…",
         );
-        retryTimer = setTimeout(connect, wait);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          nextRetryAt = 0;
+          connect();
+        }, wait);
         retryDelay = Math.min(retryDelay * 2, 15000);
       }
       function disconnect(error, fallback = true) {
@@ -1896,7 +1913,8 @@
           });
       }
       const conn = globalThis.navigator?.connection;
-      let lastConnType = typeof conn?.type === "string" ? conn.type : null;
+      let lastConnType = typeof conn?.type === "string" ? conn.type : null,
+        lastNqeReconnect = 0;
       function onConnectionChange() {
         if (stopped) return;
         const nextType = typeof conn?.type === "string" ? conn.type : null;
@@ -1905,8 +1923,13 @@
         lastConnType = nextType;
         if (globalThis.document?.hidden) return;
         if (!switched) {
-          if (!connected && !connecting) resume(!1);
-          else if (connected && pendingRpc === 0 && armed > 0) probe(!0);
+          if (!connected && !connecting) {
+            const now = Date.now();
+            if (now - lastNqeReconnect >= 3000) {
+              lastNqeReconnect = now;
+              resume(!1);
+            }
+          } else if (connected && pendingRpc === 0 && armed > 0) probe(!0);
           return;
         }
         if (connected && pendingRpc > 0) {
@@ -1959,7 +1982,7 @@
           retry();
           return;
         }
-        ((connecting = !0), clearTimeout(retryTimer), clearTimeout(timer));
+        ((connecting = !0), clearTimeout(retryTimer), (retryTimer = null), (nextRetryAt = 0), clearTimeout(timer));
         diagnosticsTrace = M.diagnostics?.attempt(retryCount, diagnosticsTrace);
         const trace = diagnosticsTrace;
         const current = ++generation,
@@ -2667,6 +2690,10 @@
       }
       function resume(stale) {
         if (!connected) {
+          if (stale === "backoff") {
+            if (!connecting && !retryTimer) retry();
+            return;
+          }
           // An attempt started before the background may be stuck on a dead path; the 1013 wait still holds.
           if (stale && connecting && !authBlocked) {
             reconnect(!1);

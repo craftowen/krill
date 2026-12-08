@@ -6,9 +6,7 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-#[cfg(any(test, target_os = "linux", windows))]
-use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ring::{
     aead, hkdf,
@@ -25,11 +23,9 @@ pub(super) const SERVICE: &str = "com.krill.segment-key.v3";
 #[cfg(target_os = "macos")]
 pub(super) const LEGACY_SERVICE: &str = "com.krill.segment-key.v2";
 pub(super) const SALT_LEN: usize = 32;
-/// Linux·Windows 파일 기반 키 로드의 프로세스 내 직렬화.
-#[cfg(any(test, target_os = "linux", windows))]
+/// 파일 기반 키 로드의 프로세스 내 직렬화.
 static KEY_FILE_LOCK: Mutex<()> = Mutex::new(());
-/// Linux·Windows 키 파일 이름(상태 디렉터리 바로 아래).
-#[cfg(any(test, target_os = "linux", windows))]
+/// 파일 기반 키 이름(상태 디렉터리 바로 아래).
 const KEY_FILE: &str = "segment.key";
 
 pub(super) struct Key(Zeroizing<[u8; 32]>);
@@ -46,6 +42,17 @@ impl Key {
         root: &Path,
         existing: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<Arc<Self>> {
+        if cfg!(test)
+            || krill_log::is_test_process()
+            || !crate::usage::accounts::agy_native::backend::is_real_home_for_state_path(root)
+        {
+            return Self::load_from_file(
+                root,
+                existing,
+                |k| Ok(k.to_vec()),
+                |b| Self::from_slice(&b),
+            );
+        }
         let account = crate::mobile::devices::hex(&Sha256::digest(
             root.canonicalize()?.as_os_str().as_bytes(),
         ));
@@ -66,7 +73,6 @@ impl Key {
     }
 
     /// 파일 기반 키 로드/생성(프로세스 내 `KEY_FILE_LOCK` + 128비트 랜덤 임시 파일로 동시 경쟁 방지).
-    #[cfg(any(test, target_os = "linux", windows))]
     pub(super) fn load_from_file(
         root: &Path,
         existing: impl FnOnce() -> io::Result<bool>,
@@ -185,7 +191,6 @@ impl Key {
         }
     }
 
-    #[cfg(any(test, target_os = "linux", windows))]
     pub(super) fn from_slice(bytes: &[u8]) -> io::Result<Self> {
         let bytes = bytes.try_into().map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "invalid segment key length")
@@ -203,7 +208,6 @@ impl Key {
     }
 }
 
-#[cfg(any(test, target_os = "linux", windows))]
 fn unavailable(e: &io::Error) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,

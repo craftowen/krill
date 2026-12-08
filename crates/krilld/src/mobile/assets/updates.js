@@ -60,7 +60,7 @@
   const deferInitial=()=>{clearInitial();if(stopped||document.hidden||!enabled())return;initialTimer=setTimeout(()=>{initialTimer=null;if(stopped||document.hidden||!enabled())return;if(options.busy?.())deferInitial();else check();},1000);};
   const schedule=()=>{clearTimeout(timer);if(!stopped)timer=setTimeout(()=>{check();schedule();},30000);};
   const retry=()=>{clearTimeout(applyTimer);if(pending&&!stopped)applyTimer=setTimeout(apply,1000);};
-  const clearPending=()=>{if(endpoint.updatePending){endpoint.clearUpdatePending();options.resume?.();}};
+  const clearPending=(cooldown=false)=>{if(endpoint.updatePending){endpoint.clearUpdatePending(cooldown);options.resume?.('backoff');}};
   async function apply(){
    if(!pending)return;if(!idle()){clearPending();retry();return;}
    const candidate=pending,key=identity();
@@ -90,7 +90,7 @@
     pending=found;if(!idle())clearPending();retry();
    }catch{
     // Unpublished desktop asset hashes (404) or cache failures must never leave reconnect deadlocked.
-    clearPending();
+    clearPending(true);
    }finally{clearTimeout(timeout);}
   }
   function check(){clearInitial();if(!enabled()){clearPending();return Promise.resolve();}if(document.hidden){clearPending();return Promise.resolve();}if(work)return work;lastCheck=Date.now();work=run().finally(()=>work=null);return work;}

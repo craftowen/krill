@@ -267,7 +267,9 @@ fn executable(
     provider: ProviderKind,
     agents: Option<&krill_proto::agent::Agents>,
 ) -> Option<PathBuf> {
-    if cfg!(debug_assertions) && std::env::var_os("KRILL_TEST_OFFLINE").is_some() {
+    if krill_log::is_test_process()
+        || std::env::var_os("KRILL_TEST_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")
+    {
         return None;
     }
     let path = std::ffi::OsStr::from_bytes(crate::shell::login_path());

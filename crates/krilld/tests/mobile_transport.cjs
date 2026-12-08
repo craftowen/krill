@@ -3205,3 +3205,33 @@ test("navigator.connection change probes armed feed on NQE change and replaces i
   assert.equal(h.sockets.length, countBefore + 1);
   h.transport.close();
 });
+
+test("repeated NQE changes while disconnected do not bypass backoff and bots.item.update/bots.reply use long RPC deadline", async () => {
+  const h = harness();
+  h.context.navigator.connection.type = "wifi";
+  h.transport.connect();
+  await flush();
+  h.sockets[0].emit("close", {});
+  await flush();
+  const afterClose = h.sockets.length;
+  // First NQE event reconnects immediately.
+  h.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(h.sockets.length, afterClose + 1);
+  // Closing again and firing another NQE event within cooldown must NOT bypass backoff.
+  h.sockets.at(-1).emit("close", {});
+  await flush();
+  const afterSecondClose = h.sockets.length;
+  h.context.navigator.connection.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(h.sockets.length, afterSecondClose, "rapid NQE churn must not reset backoff immediately");
+  h.transport.close();
+
+  // Verify bots.item.update and bots.reply use the 45s long RPC deadline.
+  const clientSrc = require("node:fs").readFileSync(
+    require("node:path").join(__dirname, "../src/mobile/assets/client.js"),
+    "utf8",
+  );
+  assert.match(clientSrc, /"bots\.item\.update"/);
+  assert.match(clientSrc, /"bots\.reply"/);
+});

@@ -23,7 +23,8 @@ test('feedback stores the trimmed message with only version and platform', async
 test('feedback rejects empty, oversized, unknown fields and wrong media type without writing', async t => {
   const env = environment(t);
   for (const value of [body({message: '   '}), body({message: '가'.repeat(4001)}), body({email: 'a@b.c'}),
-    body({os: 'ios'}), body({release: 'dev'}), [body()], 'text']) {
+    body({os: 'ios'}), body({release: 'dev'}), body({release: '0.2.0'}), body({message: 'hi\u0000there'}),
+    [body()], 'text']) {
     assert.equal((await post(env, value)).status, 400, JSON.stringify(value).slice(0, 40));
   }
   assert.equal((await post(env, body(), {'content-type': 'text/plain'})).status, 415);
@@ -32,10 +33,24 @@ test('feedback rejects empty, oversized, unknown fields and wrong media type wit
   assert.equal(rows(env).length, 1);
 });
 
+test('feedback returns 503 when D1 batch returns unsuccessful result', async t => {
+  const env = environment(t);
+  const broken = {
+    ...env,
+    DB: {
+      prepare: () => ({bind: () => ({})}),
+      batch: async () => [{success: false}],
+    },
+  };
+  assert.equal((await post(broken, body())).status, 503);
+});
+
 test('feedback daily quota and edge rate limit refuse with 429', async t => {
   const env = environment(t);
   for (let i = 0; i < 300; i++) assert.equal((await post(env, body({message: `m${i}`}))).status, 200);
-  assert.equal((await post(env, body())).status, 429);
+  const quotaRes = await post(env, body());
+  assert.equal(quotaRes.status, 429);
+  assert.equal(quotaRes.headers.get('retry-after'), '60');
   env.INGEST_RATE_LIMITER = {limit: async () => ({success: false})};
   assert.equal((await post(env, body())).status, 429);
   assert.equal(rows(env).length, 300);

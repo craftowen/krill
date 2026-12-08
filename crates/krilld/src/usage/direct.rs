@@ -190,9 +190,12 @@ pub fn refresh_manual(home: &Path, state: Option<&Path>) {
 
 fn refresh_with(home: &Path, state: Option<&Path>, interval: Duration, force: bool) {
     let file = accounts::load_file(home, state);
-    if cfg!(test) || (cfg!(debug_assertions) && std::env::var_os("KRILL_TEST_OFFLINE").is_some()) {
+    if cfg!(test)
+        || krill_log::is_test_process()
+        || std::env::var_os("KRILL_TEST_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")
+    {
         return;
-    } // 실제 자격증명·네트워크는 단위 테스트에서 금지.
+    } // 실제 자격증명·네트워크는 테스트·오프라인 모드에서 금지.
     accounts::agy_native::migrate_codex_host_once(home, state, &file.accounts);
     agy::refresh(home, state, &file, interval);
     let profiles = [

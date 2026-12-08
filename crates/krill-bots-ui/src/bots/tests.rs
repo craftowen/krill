@@ -2734,7 +2734,7 @@ fn new_bot_import_nudge_opens_import_and_dismisses_cleanly(cx: &mut TestAppConte
     use crate::hosts::HostId;
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::settings::init(cx);
+        crate::settings::init_at(None, cx);
         crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
         crate::settings::edit(cx, |s| s.bot_import_nudge_dismissed = false);
     });

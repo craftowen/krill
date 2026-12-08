@@ -183,12 +183,39 @@ pub(super) fn read_bounded_command_preview(
     (!text.is_empty()).then_some((text, truncated))
 }
 
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = if authority.starts_with('[') {
+        authority
+            .find(']')
+            .and_then(|end| authority.get(..=end))
+            .unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    )
+}
+
 pub(super) fn fetch_remote_raw(share_url: &str) -> Option<(String, bool)> {
     let clean = crate::terminal::path_link::sanitize_http_url(share_url)?;
     let raw_url = format!("{}/raw", clean.trim_end_matches('/'));
     let raw_url = crate::terminal::path_link::sanitize_http_url(&raw_url)?;
-    let mut cmd = crate::platform::background_command("curl");
+    if (cfg!(test)
+        || krill_log::is_test_process()
+        || std::env::var_os("KRILL_TEST_OFFLINE").is_some())
+        && !is_loopback_http_url(&raw_url)
+    {
+        return None;
+    }
+    let mut cmd = crate::platform::background_command(crate::updater::system_tool("curl"));
     cmd.args([
+        "--disable",
         "--fail",
         "--silent",
         "--show-error",

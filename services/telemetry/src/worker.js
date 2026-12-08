@@ -26,11 +26,13 @@ export async function handle(request, env, now = Math.floor(Date.now()/1000)) {
     if (request.method !== 'POST') return json({error:'method not allowed'},405,{allow:'POST'});
     if (url.search) throw new HttpError(400, 'query parameters unsupported');
     // Rate-limit key only: never persist IP or a hash in D1 or application logs.
-    if (!env.INGEST_RATE_LIMITER) throw new HttpError(503, 'rate limiter unconfigured');
+    if (typeof env.INGEST_RATE_LIMITER?.limit !== 'function') throw new HttpError(503, 'rate limiter unconfigured');
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(
       Math.floor(now/86400)+':'+(request.headers.get('CF-Connecting-IP') || 'local')));
     const key = Array.from(new Uint8Array(hash), b=>b.toString(16).padStart(2,'0')).join('');
-    if (!(await env.INGEST_RATE_LIMITER.limit({key})).success) return json({error:'rate limited'},429,{'retry-after':'60'});
+    const rate = await env.INGEST_RATE_LIMITER.limit({key});
+    if (rate?.success === false) return json({error:'rate limited'},429,{'retry-after':'60'});
+    if (rate?.success !== true) throw new HttpError(503, 'rate limiter unavailable');
     const events = validate(await readBody(request), now);
     await ingest(env.DB, events, now);
     return json({accepted:events.length});

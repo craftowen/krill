@@ -191,7 +191,8 @@ pub fn start(cx: &mut App) {
 
 fn send_pending(state: &Path) -> io::Result<()> {
     if std::env::var_os(telemetry::ENDPOINT_VAR).is_none()
-        && !krill_proto::error_reporting::is_production_state_dir(state)
+        && (!krill_proto::error_reporting::is_production_state_dir(state)
+            || !krill_proto::build_info_initialized())
     {
         return Ok(());
     }

@@ -543,12 +543,63 @@ pub fn flush_with(
             return Ok(report(Outcome::Withdrawn, 0, None));
         }
     }
-    let accepted = transport(&body).is_ok_and(|(status, body)| {
+    let batch_reply = transport(&body);
+    let accepted_ack = |status: u16, resp: &[u8], expected: usize| {
         status == 200
-            && body.len() <= 1024
-            && serde_json::from_slice::<Ack>(&body)
-                .is_ok_and(|ack| ack.accepted == batch.events.len())
-    });
+            && resp.len() <= 1024
+            && serde_json::from_slice::<Ack>(resp).is_ok_and(|ack| ack.accepted == expected)
+    };
+    let is_permanent_reject = |status: u16| matches!(status, 400 | 413 | 415);
+
+    let (removed_ids, accepted_count) = match batch_reply {
+        Ok((status, resp)) if accepted_ack(status, &resp, batch.events.len()) => (
+            batch
+                .events
+                .iter()
+                .map(|event| event.id.clone())
+                .collect::<Vec<_>>(),
+            batch.events.len(),
+        ),
+        Ok((status, _)) if is_permanent_reject(status) => {
+            if batch.events.len() <= 1 {
+                (
+                    batch
+                        .events
+                        .iter()
+                        .map(|event| event.id.clone())
+                        .collect::<Vec<_>>(),
+                    0,
+                )
+            } else {
+                // Isolate permanent 400/413/415 rejections per event so one bad event cannot
+                // head-of-line block the entire outbox for 30 days.
+                let mut remove = Vec::new();
+                let mut ok_count = 0_usize;
+                for event in &batch.events {
+                    let single = Batch {
+                        v: 1,
+                        events: vec![event.clone()],
+                    };
+                    let Ok(single_body) = serde_json::to_vec(&single) else {
+                        remove.push(event.id.clone());
+                        continue;
+                    };
+                    match transport(&single_body) {
+                        Ok((st, resp)) if accepted_ack(st, &resp, 1) => {
+                            remove.push(event.id.clone());
+                            ok_count = ok_count.saturating_add(1);
+                        }
+                        Ok((st, _)) if is_permanent_reject(st) => {
+                            remove.push(event.id.clone());
+                        }
+                        _ => break,
+                    }
+                }
+                (remove, ok_count)
+            }
+        }
+        _ => (Vec::new(), 0),
+    };
     let _lock = lock(&dir, "queue.lock", Duration::from_secs(1))?;
     let ReadState::Valid(mut current) = read(&dir)? else {
         return Ok(report(Outcome::Withdrawn, 0, None));
@@ -556,17 +607,20 @@ pub fn flush_with(
     if !consent(Some(state), env).enabled() || current.generation != queue.generation {
         return Ok(report(Outcome::Withdrawn, 0, Some(&current)));
     }
-    if accepted {
+    if !removed_ids.is_empty() {
         current
             .events
-            .retain(|event| !batch.events.iter().any(|sent| sent.id == event.id));
-        current.failures = 0;
-        current.next_attempt_unix = None;
-        current.last_success_unix = Some(now);
-        current.last_outcome = Outcome::Sent;
+            .retain(|event| !removed_ids.iter().any(|id| id == &event.id));
+        if accepted_count > 0 {
+            current.failures = 0;
+            current.next_attempt_unix = None;
+            current.last_success_unix = Some(now);
+            current.last_outcome = Outcome::Sent;
+            write(&dir, &current)?;
+            return Ok(report(Outcome::Sent, accepted_count, Some(&current)));
+        }
         write(&dir, &current)?;
-        Ok(report(Outcome::Sent, batch.events.len(), Some(&current)))
-    } else {
-        Ok(report(Outcome::Deferred, 0, Some(&current)))
+        return Ok(report(Outcome::Deferred, 0, Some(&current)));
     }
+    Ok(report(Outcome::Deferred, 0, Some(&current)))
 }

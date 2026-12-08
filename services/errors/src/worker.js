@@ -116,8 +116,10 @@ export default {
     try { response = await handle(request, env, undefined, ctx); }
     catch (error) {
       // Never log/reflect SQL, credentials, request headers, report bodies or paths.
+      const status = error instanceof HttpError ? error.status : 503;
+      const headers = status === 429 ? {'retry-after': '60'} : {};
       response = json({error: error instanceof HttpError ? error.message : 'service unavailable'},
-        error instanceof HttpError ? error.status : 503);
+        status, headers);
     }
     if (new URL(request.url).pathname === '/v1/mobile-events') {
       for (const [key, value] of Object.entries(mobileCors(request))) response.headers.set(key, value);
