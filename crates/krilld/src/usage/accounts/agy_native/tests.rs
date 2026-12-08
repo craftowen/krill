@@ -1900,3 +1900,249 @@ fn select_account_for_handoff_switches_native_slot_preserves_refreshed_tokens_an
     // Selecting B again when already active is a no-op returning Ok(false).
     assert!(!svc.select_account_for_handoff(&id_b).unwrap());
 }
+
+#[test]
+fn restore_selected_if_drifted_restores_selected_preserves_refreshed_token_and_skips_unsaved_or_sign_in()
+ {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cred_a = agy_credential_json("sub-a", "alice@example.test", "acc-a1", "ref-a", true);
+    let cred_b = agy_credential_json("sub-b", "bob@example.test", "acc-b1", "ref-b", true);
+    let cred_b_refreshed =
+        agy_credential_json("sub-b", "bob@example.test", "acc-b2", "ref-b", false);
+    let cred_external = agy_credential_json("sub-c", "ext@example.test", "acc-c1", "ref-c", true);
+
+    let vault_mem = Arc::new(Mutex::new(AntigravityAccountVault::default()));
+    let locked_status = Arc::new(Mutex::new(None));
+    let reset_calls = Arc::new(Mutex::new(0));
+    let native = Arc::new(Mutex::new(Some(cred_a.clone())));
+    let sign_in_active = Arc::new(AtomicBool::new(false));
+    let guard_flag = Arc::clone(&sign_in_active);
+
+    let svc = AntigravityAccountService::new_with_launch_restore(
+        Box::new(LockableMemoryStore {
+            vault: Arc::clone(&vault_mem),
+            locked_status: Arc::clone(&locked_status),
+            reset_calls: Arc::clone(&reset_calls),
+        }),
+        Box::new(MemoryBackend {
+            raw: Arc::clone(&native),
+        }),
+        Box::new(|| 1_700_000_000_000),
+        Box::new(|_| Err("offline".to_owned())),
+        Some(Box::new(move || guard_flag.load(Ordering::Acquire))),
+    );
+
+    let id_a = svc.add_current_account().unwrap().accounts[0].id.clone();
+    *native.lock().unwrap() = Some(cred_b);
+    let s2 = svc.add_current_account().unwrap();
+    let id_b = s2
+        .accounts
+        .iter()
+        .find(|a| a.id != id_a)
+        .unwrap()
+        .id
+        .clone();
+    svc.select_account(&id_a).unwrap();
+
+    // Already on selected account -> no-op.
+    assert!(!svc.restore_selected_if_drifted().unwrap());
+
+    // Simulate a still-running agy on saved account B refreshing its token over the native slot.
+    *native.lock().unwrap() = Some(cred_b_refreshed.clone());
+
+    // Active sign-in flow must not be overwritten.
+    sign_in_active.store(true, Ordering::Release);
+    assert!(!svc.restore_selected_if_drifted().unwrap());
+    assert_eq!(
+        native.lock().unwrap().as_deref(),
+        Some(cred_b_refreshed.as_str())
+    );
+    sign_in_active.store(false, Ordering::Release);
+
+    // Locked legacy vault skips gracefully without error.
+    *locked_status.lock().unwrap() = Some(-25308);
+    assert!(!svc.restore_selected_if_drifted().unwrap());
+    *locked_status.lock().unwrap() = None;
+
+    // Idle host with drifted saved account -> preserves B's refreshed token and restores A.
+    assert!(svc.restore_selected_if_drifted().unwrap());
+    assert_eq!(native.lock().unwrap().as_deref(), Some(cred_a.as_str()));
+    let stored_b = vault_mem
+        .lock()
+        .unwrap()
+        .accounts
+        .iter()
+        .find(|a| a.id == id_b)
+        .unwrap()
+        .credentials
+        .as_str()
+        .to_owned();
+    assert_eq!(stored_b, cred_b_refreshed);
+    assert!(!svc.restore_selected_if_drifted().unwrap());
+
+    // Unsaved external login must NEVER be overwritten.
+    *native.lock().unwrap() = Some(cred_external.clone());
+    assert!(!svc.restore_selected_if_drifted().unwrap());
+    assert_eq!(
+        native.lock().unwrap().as_deref(),
+        Some(cred_external.as_str())
+    );
+
+    // Logged-out slot must NEVER be overwritten.
+    *native.lock().unwrap() = None;
+    assert!(!svc.restore_selected_if_drifted().unwrap());
+    assert_eq!(native.lock().unwrap().as_deref(), None);
+
+    // Without launch_restore (Windows policy), drift restore is a no-op.
+    *native.lock().unwrap() = Some(cred_b_refreshed.clone());
+    let no_restore_svc = AntigravityAccountService::new(
+        Box::new(MemoryStore {
+            vault: Arc::clone(&vault_mem),
+        }),
+        Box::new(MemoryBackend {
+            raw: Arc::clone(&native),
+        }),
+        Box::new(|| 1_700_000_000_000),
+        Box::new(|_| Err("offline".to_owned())),
+    );
+    assert!(!no_restore_svc.restore_selected_if_drifted().unwrap());
+    assert_eq!(
+        native.lock().unwrap().as_deref(),
+        Some(cred_b_refreshed.as_str())
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn refresh_accounts_keeps_selected_antigravity_active_and_restores_drifted_slot() {
+    let root =
+        std::env::temp_dir().join(format!("krill-agy-drift-snapshot-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let home = root.join("home");
+    let state = root.join("state");
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+
+    let token_path = antigravity_token_file_path(&home);
+    let cred_a = agy_credential_json("sub-a", "tnlvof1@example.test", "acc-a1", "ref-a", true);
+    let cred_b = agy_credential_json("sub-b", "craft@example.test", "acc-b1", "ref-b", true);
+    let cred_b_refreshed =
+        agy_credential_json("sub-b", "craft@example.test", "acc-b2", "ref-b", false);
+    let cred_external = agy_credential_json("sub-c", "ext@example.test", "acc-c1", "ref-c", true);
+
+    write_atomic_0600(&token_path, cred_a.as_bytes()).unwrap();
+    let st_a = handle_op(&home, Some(&state), &AntigravityAccountOp::AddCurrent).unwrap();
+    let id_a = st_a.accounts[0].id.clone();
+
+    let svc = AntigravityAccountService::for_host(&home, Some(&state));
+    let login_a = svc.begin_usage_read().unwrap().unwrap().login.unwrap();
+    svc.finish_usage_read(
+        &login_a,
+        Some(AntigravityStoredUsage {
+            usage: Snapshot {
+                five_hour: Some(Window {
+                    percent: 1,
+                    resets_at: None,
+                }),
+                seven_day: Some(Window {
+                    percent: 1,
+                    resets_at: None,
+                }),
+            },
+            meters: Vec::new(),
+            updated_at: 1_700_000_000,
+        }),
+    )
+    .unwrap();
+
+    write_atomic_0600(&token_path, cred_b.as_bytes()).unwrap();
+    let st_b = handle_op(&home, Some(&state), &AntigravityAccountOp::AddCurrent).unwrap();
+    let id_b = st_b
+        .accounts
+        .iter()
+        .find(|a| a.id != id_a)
+        .unwrap()
+        .id
+        .clone();
+
+    let login_b = svc.begin_usage_read().unwrap().unwrap().login.unwrap();
+    svc.finish_usage_read(
+        &login_b,
+        Some(AntigravityStoredUsage {
+            usage: Snapshot {
+                five_hour: Some(Window {
+                    percent: 99,
+                    resets_at: None,
+                }),
+                seven_day: Some(Window {
+                    percent: 95,
+                    resets_at: None,
+                }),
+            },
+            meters: Vec::new(),
+            updated_at: 1_700_000_010,
+        }),
+    )
+    .unwrap();
+
+    // User switches to A.
+    handle_op(
+        &home,
+        Some(&state),
+        &AntigravityAccountOp::Select {
+            account_id: id_a.clone(),
+        },
+    )
+    .unwrap();
+
+    // Another still-running agy on saved account B refreshes its token over the shared slot.
+    write_atomic_0600(&token_path, cred_b_refreshed.as_bytes()).unwrap();
+
+    // Snapshot MUST keep user-selected A active (never flip back to B or trigger fake external switch),
+    // and must keep A's and B's usage readings separate.
+    let snap = crate::usage::accounts::refresh_accounts(&home, Some(&state));
+    let acc_a = snap.accounts.iter().find(|a| a.id == id_a).unwrap();
+    let acc_b = snap.accounts.iter().find(|a| a.id == id_b).unwrap();
+    assert!(
+        acc_a.active,
+        "selected account A must remain active during saved-account token refresh drift"
+    );
+    assert!(
+        !acc_b.active,
+        "drifted background account B must not steal active badge in snapshot"
+    );
+    assert_eq!(acc_a.usage.five_hour.as_ref().map(|w| w.percent), Some(1));
+    assert_eq!(acc_b.usage.five_hour.as_ref().map(|w| w.percent), Some(99));
+
+    // Drift restore writes A back into the native slot while preserving B's refreshed token.
+    assert!(restore_selected_if_drifted(&home, Some(&state)).unwrap());
+    let on_disk = std::fs::read_to_string(&token_path).unwrap();
+    assert_eq!(on_disk, cred_a);
+
+    let after = crate::usage::accounts::refresh_accounts(&home, Some(&state));
+    assert!(after.accounts.iter().find(|a| a.id == id_a).unwrap().active);
+    assert!(!after.accounts.iter().find(|a| a.id == id_b).unwrap().active);
+
+    // An unsaved external login is still respected as active host default and never overwritten.
+    write_atomic_0600(&token_path, cred_external.as_bytes()).unwrap();
+    assert!(!restore_selected_if_drifted(&home, Some(&state)).unwrap());
+    assert_eq!(std::fs::read_to_string(&token_path).unwrap(), cred_external);
+    let ext_snap = crate::usage::accounts::refresh_accounts(&home, Some(&state));
+    let host_agy = ext_snap
+        .accounts
+        .iter()
+        .find(|a| a.provider == ProviderKind::Antigravity && a.host_default)
+        .unwrap();
+    assert!(host_agy.active);
+    assert!(
+        !ext_snap
+            .accounts
+            .iter()
+            .find(|a| a.id == id_a)
+            .unwrap()
+            .active
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}

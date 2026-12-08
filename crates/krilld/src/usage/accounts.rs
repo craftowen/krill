@@ -845,6 +845,13 @@ fn refresh_accounts_authenticated(
     // so pruning legacy `agy` rows from `accounts.toml` cannot re-enter `SAVE_LOCK` and OS keyring
     // I/O never holds `SAVE_LOCK`.
     let agy_vault_state = agy_native::list_state_for_snapshot(home, state_dir);
+    if agy_vault_state
+        .as_ref()
+        .and_then(krill_proto::usage::AntigravityAccountState::launches_use_account)
+        .is_some()
+    {
+        agy_native::schedule_restore_selected_if_drifted(home, state_dir);
+    }
     let save_guard = lock(&SAVE_LOCK);
     // 한도 기록은 잎 잠금이라 여기서 통째로 복사한다(중첩 역전 없음).
     let mut limited: BTreeMap<(String, String), u64> = lock(&RATE_LIMITED).clone();
@@ -1085,7 +1092,11 @@ fn refresh_accounts_authenticated(
 
         // Remove legacy non-host agy rows when native Antigravity model owns agy accounts.
         all.retain(|a| a.provider != ProviderKind::Antigravity || a.host_default);
-        if agy_state.active_account_id.is_some() {
+        let slot_drifted = agy_state.launches_use_account().is_some();
+        let effective_active_id = agy_state
+            .launches_use_account()
+            .or(agy_state.active_account_id.as_deref());
+        if effective_active_id.is_some() {
             // Active login belongs to a saved account; hide duplicate System default row (Orca parity).
             all.retain(|a| a.id != host_agy_id);
         } else if let Some(host_acc) = all.iter_mut().find(|a| a.id == host_agy_id) {
@@ -1095,33 +1106,34 @@ fn refresh_accounts_authenticated(
                 .and_then(|curr| curr.email.clone());
         }
         for saved in &agy_state.accounts {
-            let is_active = agy_state.active_account_id.as_deref() == Some(saved.id.as_str());
-            let (usage, stale, updated_at, meters) = if is_active && !live_host_usage.0.is_empty() {
-                let m = live_host_meters.clone().map(|mut am| {
-                    am.account_id.clone_from(&saved.id);
-                    am
-                });
-                (
-                    live_host_usage.0.clone(),
-                    live_host_usage.1,
-                    live_host_meta.as_ref().and_then(|(_, _, ts)| *ts),
-                    m,
-                )
-            } else if let Some(stored) = saved.usage.as_ref() {
-                let m = krill_proto::usage::AccountMeters {
-                    account_id: saved.id.clone(),
-                    plan: None,
-                    meters: stored.meters.clone(),
+            let is_active = effective_active_id == Some(saved.id.as_str());
+            let (usage, stale, updated_at, meters) =
+                if !slot_drifted && is_active && !live_host_usage.0.is_empty() {
+                    let m = live_host_meters.clone().map(|mut am| {
+                        am.account_id.clone_from(&saved.id);
+                        am
+                    });
+                    (
+                        live_host_usage.0.clone(),
+                        live_host_usage.1,
+                        live_host_meta.as_ref().and_then(|(_, _, ts)| *ts),
+                        m,
+                    )
+                } else if let Some(stored) = saved.usage.as_ref() {
+                    let m = krill_proto::usage::AccountMeters {
+                        account_id: saved.id.clone(),
+                        plan: None,
+                        meters: stored.meters.clone(),
+                    };
+                    (
+                        stored.usage.clone(),
+                        false,
+                        Some(stored.updated_at),
+                        Some(m),
+                    )
+                } else {
+                    (Snapshot::default(), false, None, None)
                 };
-                (
-                    stored.usage.clone(),
-                    false,
-                    Some(stored.updated_at),
-                    Some(m),
-                )
-            } else {
-                (Snapshot::default(), false, None, None)
-            };
             if let Some(m) = meters {
                 agy_vault_meters.insert(saved.id.clone(), m);
             }
@@ -1234,7 +1246,10 @@ fn refresh_accounts_authenticated(
                 && native_owns_agy
                 && let Some(agy_state) = agy_vault_state.as_ref()
             {
-                if let Some(active_vault_id) = agy_state.active_account_id.as_deref() {
+                let effective_active_id = agy_state
+                    .launches_use_account()
+                    .or(agy_state.active_account_id.as_deref());
+                if let Some(active_vault_id) = effective_active_id {
                     acc.active = acc.id == active_vault_id;
                 } else {
                     acc.active = acc.host_default;

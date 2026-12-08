@@ -12,6 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+#[cfg(all(not(target_os = "windows"), not(test)))]
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use krill_proto::usage::{
@@ -636,12 +638,12 @@ impl AntigravityAccountService {
         self.backend
             .write(&selected.credentials, current.map(|c| c.contents.as_str()))?;
         let readback = self.backend.read()?;
-        if !readback.is_some_and(|rb| account_matches(selected, &rb)) {
+        let Some(readback) = readback.filter(|rb| account_matches(selected, rb)) else {
             return Err(
                 "Antigravity account switching could not be verified; refresh before retrying."
                     .to_owned(),
             );
-        }
+        };
         if self
             .store
             .read()
@@ -655,7 +657,106 @@ impl AntigravityAccountService {
                     .to_owned(),
             );
         }
+        let _ = self.build_state(vault, Some(&readback), false);
         Ok(true)
+    }
+
+    /// Restores `selected_account_id` into the native credential slot when a still-running `agy`
+    /// on another saved account overwrote the slot via token refresh (Orca #50206).
+    ///
+    /// Never overwrites an unsaved external login (`holders == 0`), a cleared slot (`None`),
+    /// an active in-app sign-in flow, a locked legacy vault, or hosts without launch-restore
+    /// (Windows). Uses the same lock order as `prepare_for_launch_in_env` (`run_account_op`
+    /// outside `op_lock`).
+    #[cfg(any(test, not(target_os = "windows")))]
+    pub(crate) fn restore_selected_if_drifted(&self) -> Result<bool, String> {
+        if self.launch_restore.is_none() {
+            return Ok(false);
+        }
+        if self.launch_restore.as_ref().is_some_and(|holds| holds()) {
+            return Ok(false);
+        }
+        let needs_restore = {
+            let _guard = lock(&self.op_lock);
+            let initial_vault = match self.store.read() {
+                Ok(v) => v,
+                Err(VaultError::LegacyAclLocked { status }) => {
+                    warn_vault_locked_once(
+                        "restore_selected_if_drifted",
+                        status,
+                        "skipping Antigravity drift restore because legacy vault is ACL-locked",
+                    );
+                    return Ok(false);
+                }
+                Err(err) => return Err(err.into_message()),
+            };
+            if initial_vault.selected_account_id.is_none() {
+                return Ok(false);
+            }
+            let (vault, current) = match self.reconcile_with_vault(None, initial_vault) {
+                Ok(pair) => pair,
+                Err(ReconcileError::LegacyVaultLocked { status }) => {
+                    warn_vault_locked_once(
+                        "restore_selected_if_drifted",
+                        status,
+                        "skipping Antigravity drift restore because legacy vault is ACL-locked",
+                    );
+                    return Ok(false);
+                }
+                Err(ReconcileError::Other(msg)) => return Err(msg),
+            };
+            Self::saved_slot_drifted(&vault, current.as_ref())
+        };
+        if !needs_restore {
+            return Ok(false);
+        }
+        crate::usage::direct::agy::run_account_op(|| {
+            let _guard = lock(&self.op_lock);
+            if self.launch_restore.as_ref().is_some_and(|holds| holds()) {
+                return Ok(false);
+            }
+            let (vault, current) = match self.reconcile(None) {
+                Ok(pair) => pair,
+                Err(ReconcileError::LegacyVaultLocked { status }) => {
+                    warn_vault_locked_once(
+                        "restore_selected_if_drifted",
+                        status,
+                        "skipping Antigravity drift restore because legacy vault is ACL-locked",
+                    );
+                    return Ok(false);
+                }
+                Err(ReconcileError::Other(msg)) => return Err(msg),
+            };
+            if !Self::saved_slot_drifted(&vault, current.as_ref()) {
+                return Ok(false);
+            }
+            self.verify_or_restore_selected_for_launch(&vault, current.as_ref())
+        })
+    }
+
+    #[cfg(any(test, not(target_os = "windows")))]
+    fn saved_slot_drifted(
+        vault: &AntigravityAccountVault,
+        current: Option<&AntigravityNativeCredential>,
+    ) -> bool {
+        let Some(selected_id) = vault.selected_account_id.as_deref() else {
+            return false;
+        };
+        let Some(selected) = vault.accounts.iter().find(|a| a.id == selected_id) else {
+            return false;
+        };
+        let Some(curr) = current else {
+            return false;
+        };
+        if account_matches(selected, curr) {
+            return false;
+        }
+        let holders = vault
+            .accounts
+            .iter()
+            .filter(|entry| account_matches(entry, curr))
+            .count();
+        holders == 1
     }
 
     pub(crate) fn begin_usage_read(&self) -> Result<Option<AntigravityUsageReadStart>, String> {
@@ -1035,6 +1136,108 @@ pub(crate) fn prepare_antigravity_account_for_handoff(
         crate::mobile::evict_agy_models_cache();
     }
     Ok(())
+}
+
+/// Restores `selected_account_id` into the native OS credential slot if a still-running `agy`
+/// on another saved account overwrote it via token refresh, then evicts host usage/model caches.
+#[cfg_attr(
+    target_os = "windows",
+    expect(clippy::unnecessary_wraps, reason = "matches Unix Result signature")
+)]
+pub(crate) fn restore_selected_if_drifted(
+    home: &Path,
+    state_dir: Option<&Path>,
+) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (home, state_dir);
+        Ok(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let path = vault_path(home, state_dir);
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let restored =
+            AntigravityAccountService::for_host(home, state_dir).restore_selected_if_drifted()?;
+        if restored {
+            super::evict_host_agy_caches(home);
+            crate::mobile::evict_agy_models_cache();
+            tracing::info!(
+                "restored selected Antigravity account to native credential slot after drift"
+            );
+        }
+        Ok(restored)
+    }
+}
+
+/// Spawns at most one background worker per host to restore a drifted native Antigravity slot
+/// without blocking snapshot/IPC callers. Failed attempts back off for 30 seconds.
+pub(crate) fn schedule_restore_selected_if_drifted(home: &Path, state_dir: Option<&Path>) {
+    #[cfg(any(target_os = "windows", test))]
+    {
+        let _ = (home, state_dir);
+    }
+    #[cfg(all(not(target_os = "windows"), not(test)))]
+    {
+        type HostKey = (PathBuf, Option<PathBuf>);
+        const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+        static IN_FLIGHT: Mutex<BTreeSet<HostKey>> = Mutex::new(BTreeSet::new());
+        static COOLDOWN: Mutex<BTreeMap<HostKey, Instant>> = Mutex::new(BTreeMap::new());
+
+        struct InFlightGuard(HostKey);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                lock(&IN_FLIGHT).remove(&self.0);
+            }
+        }
+
+        let path = vault_path(home, state_dir);
+        if !path.is_file() || super::sign_in::holds_native_login(home, state_dir) {
+            return;
+        }
+        let key = canonical_host_key(home, state_dir);
+        if lock(&COOLDOWN)
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < FAILURE_COOLDOWN)
+        {
+            return;
+        }
+        if !lock(&IN_FLIGHT).insert(key.clone()) {
+            return;
+        }
+        let home_buf = home.to_path_buf();
+        let state_buf = state_dir.map(Path::to_path_buf);
+        let spawned = std::thread::Builder::new()
+            .name("agy-drift-restore".into())
+            .spawn(move || {
+                let _guard = InFlightGuard(key.clone());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    restore_selected_if_drifted(&home_buf, state_buf.as_deref())
+                }));
+                match result {
+                    Ok(Ok(_)) => {
+                        lock(&COOLDOWN).remove(&key);
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "background Antigravity drift restore failed");
+                        let mut cooldown = lock(&COOLDOWN);
+                        cooldown.retain(|_, at| at.elapsed() < FAILURE_COOLDOWN);
+                        cooldown.insert(key, Instant::now());
+                    }
+                    Err(_) => {
+                        tracing::warn!("background Antigravity drift restore panicked");
+                        let mut cooldown = lock(&COOLDOWN);
+                        cooldown.retain(|_, at| at.elapsed() < FAILURE_COOLDOWN);
+                        cooldown.insert(key, Instant::now());
+                    }
+                }
+            });
+        if spawned.is_err() {
+            lock(&IN_FLIGHT).remove(&canonical_host_key(home, state_dir));
+        }
+    }
 }
 
 /// Safe one-time migration of legacy Krill `accounts.toml` `agy` profiles whose token file still
