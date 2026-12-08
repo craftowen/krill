@@ -40,7 +40,7 @@ fn output_inner(
                 .ok_or_else(|| io::Error::other("missing child stdin"))?;
             let owned = bytes.to_vec();
             std::thread::spawn(move || {
-                let _ = stdin.write_all(&owned);
+                stdin.write_all(&owned).ok();
             });
         }
         let stdout = child

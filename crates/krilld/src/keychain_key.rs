@@ -94,7 +94,7 @@ pub(crate) enum KeyLoadErrorKind {
     Unavailable,
 }
 
-/// Structured error returned by [`load_or_create_default`] and [`load_or_create_in_keychain`].
+/// Structured error returned by `load_or_create_default` and [`load_or_create_in_keychain`].
 #[derive(Debug, Clone)]
 pub(crate) struct KeyLoadError {
     pub(crate) kind: KeyLoadErrorKind,
@@ -182,6 +182,7 @@ pub(crate) struct KeychainSpec<'a> {
 }
 
 /// Loads or creates a 32-byte master key in the user's default macOS login keychain.
+#[cfg(not(test))]
 pub(crate) fn load_or_create_default(
     spec: KeychainSpec<'_>,
 ) -> Result<Zeroizing<[u8; 32]>, KeyLoadError> {
