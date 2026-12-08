@@ -96,19 +96,59 @@ async function testLivePreview(){
  console.log('PASS Orca dock order/icon, stable live preview through delayed ACK/output/viewport, IME no duplicate commit, backspace, Enter and reconnect no replay');
 }
 async function testPageZoom(){
- const doc=context.document;
+ const doc=context.document,assetsDir=path.join(__dirname,'../src/mobile/assets');
+ const html=fs.readFileSync(path.join(assetsDir,'index.html'),'utf8'),css=fs.readFileSync(path.join(assetsDir,'app.css'),'utf8');
+ assert.match(html,/<meta name="viewport" content="[^"]*minimum-scale=1[^"]*maximum-scale=1[^"]*user-scalable=no[^"]*">/,'index.html locks viewport zoom');
+ assert.match(css,/-webkit-text-size-adjust:100%/,'CSS prevents iOS text auto-inflation');
+ assert.match(css,/\.bot-item-form textarea,\.bot-docs-card textarea\{[^}]*font-size:calc\(16px \* var\(--ui-scale,1\)\)/,'bot textareas stay >=16px to prevent iOS focus auto-zoom');
+ assert(!/\.bot-item-form textarea,\.bot-docs-card textarea\{[^}]*\bfont:inherit\b/.test(css),'bot textareas do not reset font-size below 16px');
  for(const type of ['touchstart','touchmove']){
   assert.equal(event(doc,type,{touches:[{}]}).defaultPrevented,false,'one finger keeps native scrolling');
   assert.equal(event(doc,type,{touches:[{},{}]}).defaultPrevented,true,'two fingers cannot zoom the page outside the terminal');
  }
- for(const type of ['gesturestart','gesturechange'])assert.equal(event(doc,type).defaultPrevented,true,'Safari native page zoom is cancelled');
+ for(const type of ['gesturestart','gesturechange','gestureend'])assert.equal(event(doc,type).defaultPrevented,true,'Safari native page zoom is cancelled');
+ assert.equal(event(doc,'wheel',{ctrlKey:true,deltaY:-10}).defaultPrevented,true,'trackpad/Ctrl+wheel zoom-in is cancelled');
+ assert.equal(event(doc,'wheel',{ctrlKey:false,deltaY:-10}).defaultPrevented,false,'plain wheel scroll is untouched');
  let scale;const {root,handle}=await mount(1952,{preferences:{fitToPhone:false},onPreferenceChange:p=>{scale=p.textScale;}}),port=find(root,'terminal-scroll'),dock=find(root,'command-dock');
  const touches=distance=>[{clientX:100,clientY:100},{clientX:100+distance,clientY:100}];
  // The document capture guard must leave the terminal's own listeners reachable.
  const start=new Event('touchstart',{cancelable:true});start.touches=touches(100);doc.dispatchEvent(start);port.dispatchEvent(start);
  const move=new Event('touchmove',{cancelable:true});move.touches=touches(150);doc.dispatchEvent(move);port.dispatchEvent(move);
- assert(move.defaultPrevented);event(port,'touchend',{touches:[]});assert.equal(scale,1.5,'pinch still changes only terminal text');assert.equal(dock.style.transform,undefined);handle.unmount();
- console.log('PASS page/Safari zoom blocked, single-finger scroll retained, terminal pinch still changes text only');
+ assert(move.defaultPrevented);event(port,'touchend',{touches:[]});event(doc,'touchend',{touches:[]});assert.equal(scale,1.5,'pinch still changes only terminal text');assert.equal(dock.style.transform,undefined);handle.unmount();
+ // If iOS/Accessibility still forces visualViewport.scale > 1, never trap the user:
+ // allow pinch-out/zoom-out while continuing to block further zoom-in, and auto-reset viewport meta on settle.
+ const metaWrites=[],scrollCalls=[];const fakeMeta={setAttribute(k,v){if(k==='content')metaWrites.push(v);}};
+ const prevQuery=doc.querySelector,prevScrollTo=context.scrollTo;
+ doc.querySelector=sel=>sel==='meta[name="viewport"]'?fakeMeta:null;
+ context.scrollTo=(x,y)=>scrollCalls.push([x,y]);
+ try{
+  viewport.scale=1.35;
+  assert.equal(event(doc,'touchstart',{touches:touches(150)}).defaultPrevented,false,'zoomed-in page allows starting a zoom-out pinch');
+  assert.equal(event(doc,'touchmove',{touches:touches(180)}).defaultPrevented,true,'zoomed-in page still blocks pinching further in');
+  assert.equal(event(doc,'touchmove',{touches:touches(100)}).defaultPrevented,false,'zoomed-in page allows pinching inward to zoom out');
+  event(doc,'touchend',{touches:[]});
+  await advance(80);
+  assert.equal(metaWrites.length,2,'settling while zoomed rewrites viewport meta to snap back to 1x');
+  assert(metaWrites[1].includes('maximum-scale=1,user-scalable=no'));
+  assert.deepEqual(scrollCalls.at(-1),[0,0]);
+  assert.equal(event(doc,'gesturestart',{scale:1}).defaultPrevented,false,'Safari gesturestart allowed while zoomed so scale<1 can unzoom');
+  assert.equal(event(doc,'gesturechange',{scale:1.2}).defaultPrevented,true,'Safari gesturechange still blocks zooming in further');
+  assert.equal(event(doc,'gesturechange',{scale:0.7}).defaultPrevented,false,'Safari gesturechange allows zooming back out');
+  assert.equal(event(doc,'wheel',{ctrlKey:true,deltaY:-10}).defaultPrevented,true,'Ctrl+wheel zoom-in still blocked while zoomed');
+  assert.equal(event(doc,'wheel',{ctrlKey:true,deltaY:10}).defaultPrevented,false,'Ctrl+wheel zoom-out allowed while zoomed');
+  // Cooldown prevents infinite resize-reset loops if browser ignores viewport reset.
+  const beforeWrites=metaWrites.length;
+  viewport.dispatchEvent(new Event('resize'));
+  await advance(80);
+  assert.equal(metaWrites.length,beforeWrites,'cooldown suppresses repeated viewport rewrites');
+ }finally{
+  viewport.scale=1;
+  viewport.dispatchEvent(new Event('resize'));
+  await advance(80);
+  doc.querySelector=prevQuery;
+  context.scrollTo=prevScrollTo;
+ }
+ console.log('PASS page/Safari zoom blocked, single-finger scroll retained, terminal pinch still changes text only, zoomed-in recovery never traps user');
 }
 async function testQuestions(){
  const {root,handle,socket}=await mount(1960,{preferences:{fitToPhone:false}}),panel=find(root,'terminal-question');

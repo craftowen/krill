@@ -4,24 +4,137 @@
 
 (() => {
   const doc = globalThis.document,
-    options = { capture: true, passive: false };
-  for (const type of ["touchstart", "touchmove"])
+    options = { capture: true, passive: false },
+    lockedViewport =
+      "width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover,interactive-widget=resizes-visual",
+    zoomed = () => (globalThis.visualViewport?.scale ?? 1) > 1.01,
+    inTerminal = (target) => !!target?.closest?.(".terminal-scroll"),
+    touchSpan = (touches) =>
+      touches?.length >= 2 &&
+      Number.isFinite(touches[0]?.clientX) &&
+      Number.isFinite(touches[0]?.clientY) &&
+      Number.isFinite(touches[1]?.clientX) &&
+      Number.isFinite(touches[1]?.clientY)
+        ? Math.hypot(
+            touches[0].clientX - touches[1].clientX,
+            touches[0].clientY - touches[1].clientY,
+          )
+        : 0;
+  let activeTouches = 0,
+    pinchStartSpan = 0,
+    resetTimer = 0,
+    lastResetAt = -Infinity;
+
+  const resetZoom = () => {
+    resetTimer = 0;
+    if (activeTouches > 0 || !zoomed()) return;
+    const now = Date.now();
+    if (now - lastResetAt < 400) return;
+    lastResetAt = now;
+    const meta = doc?.querySelector?.('meta[name="viewport"]');
+    if (meta) {
+      meta.setAttribute(
+        "content",
+        lockedViewport.replace("maximum-scale=1,", "maximum-scale=1.0001,"),
+      );
+      meta.setAttribute("content", lockedViewport);
+    }
+    globalThis.scrollTo?.(0, 0);
+  };
+  const scheduleReset = () => {
+    if (!zoomed()) {
+      lastResetAt = -Infinity;
+      if (resetTimer) {
+        clearTimeout(resetTimer);
+        resetTimer = 0;
+      }
+      return;
+    }
+    if (activeTouches > 0 || resetTimer) return;
+    resetTimer = setTimeout(resetZoom, 60);
+  };
+
+  doc?.addEventListener?.(
+    "touchstart",
+    (e) => {
+      activeTouches = e.touches?.length || 0;
+      if (activeTouches > 1) {
+        if (zoomed() && !inTerminal(e.target)) {
+          pinchStartSpan = activeTouches === 2 ? touchSpan(e.touches) : 0;
+          return;
+        }
+        pinchStartSpan = 0;
+        if (e.cancelable) e.preventDefault();
+      }
+    },
+    options,
+  );
+  doc?.addEventListener?.(
+    "touchmove",
+    (e) => {
+      const count = e.touches?.length || 0;
+      if (count > 1) {
+        if (zoomed() && !inTerminal(e.target) && count === 2) {
+          const span = touchSpan(e.touches);
+          if (pinchStartSpan > 0 && span > 0 && span < pinchStartSpan) return;
+        }
+        if (e.cancelable) e.preventDefault();
+      }
+    },
+    options,
+  );
+  for (const type of ["touchend", "touchcancel"])
     doc?.addEventListener?.(
       type,
       (e) => {
-        if (e.touches.length > 1 && e.cancelable) e.preventDefault();
+        activeTouches = e.touches?.length || 0;
+        if (activeTouches < 2) pinchStartSpan = 0;
+        if (activeTouches === 0) scheduleReset();
       },
-      options,
+      { capture: true, passive: true },
     );
 
-  for (const type of ["gesturestart", "gesturechange"])
-    doc?.addEventListener?.(
-      type,
-      (e) => {
-        if (e.cancelable) e.preventDefault();
-      },
-      options,
-    );
+  doc?.addEventListener?.(
+    "gesturestart",
+    (e) => {
+      if (zoomed() && !inTerminal(e.target)) return;
+      if (e.cancelable) e.preventDefault();
+    },
+    options,
+  );
+  doc?.addEventListener?.(
+    "gesturechange",
+    (e) => {
+      if (
+        zoomed() &&
+        !inTerminal(e.target) &&
+        typeof e.scale === "number" &&
+        e.scale < 1
+      )
+        return;
+      if (e.cancelable) e.preventDefault();
+    },
+    options,
+  );
+  doc?.addEventListener?.(
+    "gestureend",
+    (e) => {
+      if (!(zoomed() && !inTerminal(e.target)) && e.cancelable) e.preventDefault();
+      scheduleReset();
+    },
+    options,
+  );
+  doc?.addEventListener?.(
+    "wheel",
+    (e) => {
+      if (!e.ctrlKey) return;
+      if (zoomed() && e.deltaY > 0) return;
+      if (e.cancelable) e.preventDefault();
+    },
+    options,
+  );
+  doc?.addEventListener?.("focusout", scheduleReset, true);
+  globalThis.visualViewport?.addEventListener?.("resize", scheduleReset);
 })();
 
 globalThis.MkKeyboard = (() => {
