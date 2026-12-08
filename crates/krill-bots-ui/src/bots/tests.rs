@@ -2734,7 +2734,7 @@ fn new_bot_import_nudge_opens_import_and_dismisses_cleanly(cx: &mut TestAppConte
     use crate::hosts::HostId;
     let temp_state =
         std::env::temp_dir().join(format!("krill-bots-nudge-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&temp_state);
+    std::fs::remove_dir_all(&temp_state).ok();
     std::fs::create_dir_all(&temp_state).unwrap();
     cx.update(|cx| {
         gpui_component::init(cx);
@@ -2797,7 +2797,7 @@ fn new_bot_import_nudge_opens_import_and_dismisses_cleanly(cx: &mut TestAppConte
         assert!(crate::settings::current(cx).bot_import_nudge_dismissed);
         crate::settings::edit(cx, |s| s.bot_import_nudge_dismissed = false);
     });
-    let _ = std::fs::remove_dir_all(&temp_state);
+    std::fs::remove_dir_all(&temp_state).ok();
 }
 
 #[gpui::test]

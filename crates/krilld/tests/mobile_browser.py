@@ -155,6 +155,7 @@ globalThis.WebSocket=class extends NativeWebSocket {
                 wait('KrillMobile.store.sessions.size===5')
                 (shots/'sessions-closed.txt').write_text(cli('ls'))
                 navigate('/orchestration')
+                wait('Array.from(document.querySelectorAll("button")).some(b=>b.textContent.trim()==="Approve")')
                 browser('find','role','button','click','--name','Approve','--exact')
                 browser('fill','textarea[placeholder="Your reply"]','모바일 응답')
                 assert evaluate('new Promise(r=>setTimeout(()=>r(document.querySelector("#orchestration textarea")?.value),3100))')=='모바일 응답'
