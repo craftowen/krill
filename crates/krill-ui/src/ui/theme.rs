@@ -1025,16 +1025,19 @@ pub const fn is_dark_palette(palette: &Palette) -> bool {
 
 /// 애플 글래스 크롬 표면(사이드바·타이틀바·우측 패널).
 ///
-/// 글래스 모드에서는 다크 `0.56`·라이트 `0.64` 알파로 macOS 네이티브 바이브런시 바탕화면 빛을
-/// 선명하게 투과시키며, 클래식 불투명 모드에서는 원래 색을 그대로 반환한다.
+/// 글래스 모드에서는 [`GLASS_TEXT_SURFACE_ALPHA`]로 바탕화면 빛을 은은하게만 투과시켜, 뒤 배경색과
+/// 상관없이 흐린 글자(`muted_foreground`)도 읽히게 한다. 클래식 불투명 모드에서는 원래 색을 반환한다.
 #[must_use]
-pub fn smoked_glass_chrome(base: Hsla, translucent: bool, is_dark: bool) -> Hsla {
+pub fn smoked_glass_chrome(base: Hsla, translucent: bool, _is_dark: bool) -> Hsla {
     if !translucent {
         return base;
     }
-    let alpha = if is_dark { 0.56 } else { 0.64 };
-    base.opacity(alpha)
+    base.opacity(GLASS_TEXT_SURFACE_ALPHA)
 }
+
+/// 글자가 올라가는 글래스 표면(사이드바·타이틀바·패널·상태바)의 알파.
+/// 흰색·검정·원색 바탕화면 어느 것이 비쳐도 흐린 글자 대비 3:1 이상을 지키는 값이다(테스트가 고정).
+pub const GLASS_TEXT_SURFACE_ALPHA: f32 = 0.9;
 
 /// 카드 무대 바깥 여백·분할 거터용 맑은 유리 미스트 표면.
 ///
@@ -1055,9 +1058,9 @@ pub fn smoked_glass_statusbar(base: Hsla, translucent: bool, is_dark: bool) -> H
         return base;
     }
     if is_dark {
-        color_mix(hex(0x0000_0000), 0.20, base).opacity(0.62)
+        color_mix(hex(0x0000_0000), 0.20, base).opacity(GLASS_TEXT_SURFACE_ALPHA)
     } else {
-        color_mix(hex(0x00ff_ffff), 0.38, base).opacity(0.68)
+        color_mix(hex(0x00ff_ffff), 0.38, base).opacity(GLASS_TEXT_SURFACE_ALPHA)
     }
 }
 
@@ -1145,8 +1148,7 @@ pub fn smoked_glass_popover(palette: &Palette, translucent: bool) -> Hsla {
     if !translucent {
         return palette.popover;
     }
-    let alpha = if is_dark_palette(palette) { 0.78 } else { 0.86 };
-    palette.popover.opacity(alpha)
+    palette.popover.opacity(0.94)
 }
 
 /// 터미널 테마 해석에 필요한 설정 값 뷰. `settings::Settings` 등이 구현한다.
@@ -2370,9 +2372,9 @@ mod tests {
 
         assert_eq!(smoked_glass_chrome(DARK.sidebar, false, true), DARK.sidebar);
         let dark_chrome = smoked_glass_chrome(DARK.sidebar, true, true);
-        assert!((dark_chrome.a - 0.56).abs() < 1e-4);
+        assert!((dark_chrome.a - GLASS_TEXT_SURFACE_ALPHA).abs() < 1e-4);
         let light_chrome = smoked_glass_chrome(LIGHT.sidebar, true, false);
-        assert!((light_chrome.a - 0.64).abs() < 1e-4);
+        assert!((light_chrome.a - GLASS_TEXT_SURFACE_ALPHA).abs() < 1e-4);
 
         assert_eq!(smoked_glass_stage(DARK.sidebar, false, true), DARK.sidebar);
         assert!((smoked_glass_stage(DARK.sidebar, true, true).a - 0.28).abs() < 1e-4);
@@ -2382,11 +2384,14 @@ mod tests {
             smoked_glass_statusbar(DARK.sidebar, false, true),
             DARK.sidebar
         );
-        assert!((smoked_glass_statusbar(DARK.sidebar, true, true).a - 0.62).abs() < 1e-4);
+        assert!(
+            (smoked_glass_statusbar(DARK.sidebar, true, true).a - GLASS_TEXT_SURFACE_ALPHA).abs()
+                < 1e-4
+        );
 
         assert_eq!(smoked_glass_popover(&DARK, false), DARK.popover);
-        assert!((smoked_glass_popover(&DARK, true).a - 0.78).abs() < 1e-4);
-        assert!((smoked_glass_popover(&LIGHT, true).a - 0.86).abs() < 1e-4);
+        assert!((smoked_glass_popover(&DARK, true).a - 0.94).abs() < 1e-4);
+        assert!((smoked_glass_popover(&LIGHT, true).a - 0.94).abs() < 1e-4);
 
         assert!(smoked_glass_bevel(false, true).a.abs() < 1e-6);
         assert!(smoked_glass_bevel(false, false).a.abs() < 1e-6);
@@ -2396,5 +2401,36 @@ mod tests {
         assert!(smoked_glass_border(true, true, DARK.border).a > 0.1);
         assert!(smoked_glass_card(&DARK, true).a < 0.6);
         assert!(smoked_glass_segment_track(&DARK, true).a < 0.6);
+    }
+
+    /// 글래스 사이드바·상태바의 흐린 글자는 어떤 바탕화면이 비쳐도 읽혀야 한다(주황 바탕화면 회귀).
+    #[test]
+    fn glass_text_surfaces_keep_muted_text_readable_over_any_wallpaper() {
+        let wallpapers = [
+            hex(0x00ff_ffff),
+            hex(0x0000_0000),
+            hex(0x00ff_8c3c),
+            hex(0x00ff_d23c),
+            hex(0x003c_a0ff),
+        ];
+        let palettes = [&LIGHT, &DARK, &ABYSS, &TIDEPOOL, &GLOW, &PAPER];
+        for p in palettes {
+            let dark = is_dark_palette(p);
+            let surfaces = [
+                smoked_glass_chrome(p.sidebar, true, dark),
+                smoked_glass_chrome(p.worktree_sidebar, true, dark),
+                smoked_glass_statusbar(p.sidebar, true, dark),
+            ];
+            for wall in wallpapers {
+                for surface in surfaces {
+                    let bg = blend_over(surface, wall);
+                    let ratio = contrast(p.muted_foreground, bg);
+                    assert!(
+                        ratio >= 3.0,
+                        "muted text contrast {ratio:.2} < 3.0 (dark={dark}, wall={wall:?})"
+                    );
+                }
+            }
+        }
     }
 }
