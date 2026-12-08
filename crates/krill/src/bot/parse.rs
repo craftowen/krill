@@ -1053,6 +1053,8 @@ fn parse_new(args: &[String]) -> Result<BotCommand, CliError> {
             folder = Some(val.to_owned());
         } else if let Some(val) = take_opt(args, &mut idx, "--workspace")? {
             folder = Some(val.to_owned());
+        } else if let Some(val) = take_opt(args, &mut idx, "--project")? {
+            folder = Some(val.to_owned());
         } else if let Some(val) = take_opt(args, &mut idx, "--slug")? {
             validate_bot_slug(val).map_err(|e| CliError::usage(e.to_string()))?;
             slug = Some(val.to_owned());
@@ -1146,7 +1148,8 @@ fn parse_update(args: &[String], default_bot: Option<&str>) -> Result<BotCommand
         } else if arg == "--clear-avatar-color" {
             out.avatar_color = FieldPatch::Clear;
             any_field = true;
-        } else if arg == "--clear-workspace" || arg == "--clear-folder" {
+        } else if arg == "--clear-workspace" || arg == "--clear-folder" || arg == "--clear-project"
+        {
             out.workspace = FieldPatch::Clear;
             any_field = true;
         } else if arg == "--pause" {
@@ -1192,6 +1195,9 @@ fn parse_update(args: &[String], default_bot: Option<&str>) -> Result<BotCommand
             out.workspace = FieldPatch::Set(val.to_owned());
             any_field = true;
         } else if let Some(val) = take_opt(args, &mut idx, "--workspace")? {
+            out.workspace = FieldPatch::Set(val.to_owned());
+            any_field = true;
+        } else if let Some(val) = take_opt(args, &mut idx, "--project")? {
             out.workspace = FieldPatch::Set(val.to_owned());
             any_field = true;
         } else if let Some(val) = take_opt(args, &mut idx, "--permission")? {

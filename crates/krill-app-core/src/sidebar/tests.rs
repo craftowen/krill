@@ -9233,3 +9233,53 @@ fn open_next_unread_cycles_waiting_sessions_and_reaches_remote_host(cx: &mut Tes
         assert!(!s.is_unread_on(&studio, SessionId(77)));
     });
 }
+
+#[gpui::test]
+fn projects_on_filters_removed_and_bot_homes_and_sorts_by_name(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    let studio = HostId::Remote("studio".into());
+    view.update(vcx, |s, cx| {
+        s.snapshot = Snapshot {
+            sessions: Vec::new(),
+            trees: BTreeMap::from([
+                (PathBuf::from("/work/yuntalk"), Vec::new()),
+                (PathBuf::from("/work/alpha"), Vec::new()),
+                (PathBuf::from("/work/removed"), Vec::new()),
+                (
+                    PathBuf::from("/Users/me/Library/Application Support/dev.krill.app/bots/bot-3"),
+                    Vec::new(),
+                ),
+            ]),
+        };
+        s.removed_projects.insert(PathBuf::from("/work/removed"));
+        s.set_remote_snapshot_for_test(
+            "studio",
+            HostStatus::Connected,
+            Snapshot {
+                sessions: Vec::new(),
+                trees: BTreeMap::from([
+                    (PathBuf::from("/remote/zeta"), Vec::new()),
+                    (PathBuf::from("/remote/beta"), Vec::new()),
+                ]),
+            },
+            cx,
+        );
+    });
+    view.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.projects_on(&HostId::Local),
+            vec![
+                (PathBuf::from("/work/alpha"), "alpha".to_owned()),
+                (PathBuf::from("/work/yuntalk"), "yuntalk".to_owned()),
+            ]
+        );
+        assert_eq!(
+            s.projects_on(&studio),
+            vec![
+                (PathBuf::from("/remote/beta"), "beta".to_owned()),
+                (PathBuf::from("/remote/zeta"), "zeta".to_owned()),
+            ]
+        );
+    });
+}

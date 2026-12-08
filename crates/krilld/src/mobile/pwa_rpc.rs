@@ -963,6 +963,10 @@ enum Action {
         #[serde(default)]
         permission_mode: Option<krill_proto::agent::Permission>,
         #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        clear_workspace: bool,
+        #[serde(default)]
         paused: Option<bool>,
     },
     #[serde(rename = "bots.create")]
@@ -2626,6 +2630,8 @@ impl Backend {
                 effort,
                 clear_effort,
                 permission_mode,
+                workspace,
+                clear_workspace,
                 paused,
             } => {
                 self.ensure_bots_active()?;
@@ -2669,6 +2675,14 @@ impl Backend {
                         None => krill_proto::bots::FieldPatch::Unchanged,
                     }
                 };
+                let workspace = if clear_workspace {
+                    krill_proto::bots::FieldPatch::Clear
+                } else {
+                    match validate_opt_bot_token(workspace.as_deref(), 4096)? {
+                        Some(w) => krill_proto::bots::FieldPatch::Set(w),
+                        None => krill_proto::bots::FieldPatch::Unchanged,
+                    }
+                };
                 let params = krill_proto::bots::UpdateBotParams {
                     bot_id,
                     name,
@@ -2679,7 +2693,7 @@ impl Backend {
                     model,
                     effort,
                     permission_mode,
-                    workspace: krill_proto::bots::FieldPatch::Unchanged,
+                    workspace,
                     paused,
                     first_run_completed: None,
                     notifications: None,
@@ -2738,7 +2752,7 @@ impl Backend {
                 let avatar = validate_opt_bot_token(avatar.as_deref(), 64)?;
                 let model = validate_opt_bot_token(model.as_deref(), 128)?;
                 let effort = validate_opt_bot_token(effort.as_deref(), 64)?;
-                let workspace = validate_opt_bot_token(workspace.as_deref(), 1024)?;
+                let workspace = validate_opt_bot_token(workspace.as_deref(), 4096)?;
                 let template_id = validate_opt_bot_token(template_id.as_deref(), 128)?;
                 let initial_soul = validate_opt_bot_text(
                     initial_soul.as_deref(),
@@ -11654,6 +11668,87 @@ value = "{}"
             "BOT-5: paused bot must return structured bot_paused refusal: {paused_open}"
         );
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bots_update_rpc_sets_and_clears_linked_project_workspace() {
+        let dir =
+            std::env::temp_dir().join(format!("krill-pwa-linked-proj-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let backend = Backend::new(
+            Arc::downgrade(&reg),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "linked-proj-test".into(),
+                instance_id: 1,
+            },
+        );
+
+        let created: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.create",
+                    "name": "YuntalkDev",
+                    "agent_id": "claude",
+                    "workspace": "/tmp/yuntalk",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["data"]["bot"]["workspace"], "/tmp/yuntalk");
+        let bot_id = created["data"]["bot"]["id"].as_str().unwrap().to_owned();
+
+        let updated: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.update",
+                    "bot_id": bot_id,
+                    "workspace": "/tmp/krill",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(updated["ok"], true, "{updated}");
+        assert_eq!(updated["data"]["bot"]["workspace"], "/tmp/krill");
+
+        let cleared: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.update",
+                    "bot_id": bot_id,
+                    "clear_workspace": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        assert!(cleared["data"]["bot"]["workspace"].is_null(), "{cleared}");
+
+        let invalid_ws: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.update",
+                    "bot_id": bot_id,
+                    "workspace": "/tmp/bad\nproj",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(invalid_ws["ok"], false, "{invalid_ws}");
+
+        drop(reg);
         fs::remove_dir_all(&dir).ok();
     }
 }

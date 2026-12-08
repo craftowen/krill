@@ -171,6 +171,12 @@ pub enum Screen {
     Import,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectChoice {
+    pub path: String,
+    pub name: String,
+}
+
 #[derive(Default)]
 struct ChatsState {
     expanded: bool,
@@ -190,6 +196,7 @@ pub struct View {
     host: HostId,
     target: Option<HostTarget>,
     available_hosts: Vec<(HostId, String, Option<HostTarget>)>,
+    available_projects: Vec<ProjectChoice>,
     default_cwd: Option<PathBuf>,
     bots: Vec<BotConfig>,
     /// When `ListBots` last answered. Until then this view knows nothing about the bot list
@@ -349,6 +356,7 @@ impl View {
             host,
             target,
             available_hosts: Vec::new(),
+            available_projects: Vec::new(),
             default_cwd,
             bots: Vec::new(),
             bots_loaded_at_ms: None,
@@ -468,6 +476,14 @@ impl View {
             .iter()
             .find(|b| &b.id == bot_id)
             .map(BotSessionMeta::from_bot)
+    }
+
+    /// Updates the selectable projects for the currently bound host.
+    pub fn set_available_projects(&mut self, projects: Vec<ProjectChoice>, cx: &mut Context<Self>) {
+        if self.available_projects != projects {
+            self.available_projects = projects;
+            cx.notify();
+        }
     }
 
     /// Updates available hosts and switches the daemon RPC target when viewing a different host.

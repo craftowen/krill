@@ -5553,5 +5553,106 @@ async function mobileBotAndModelSweepRegressions(){
  }
  console.log('PASS mobileBotAndModelSweepRegressions: BOT-1/3/5/9, MODEL-4, COMP-4, MOB-1/2/4/5A/6D/8/9/10/11 & ko i18n');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function botLinkedProjectRegressions(){
+ const seenUpdates=[];
+ const seenCreates=[];
+ let curWorkspace='/work/yuntalk';
+ const repos=[
+  {key:'r1',label:'yuntalk',path:'/work/yuntalk',removed:false},
+  {key:'r2',label:'krill',path:'/work/krill',removed:false},
+  {key:'r3',label:'archived',path:'/work/old',removed:true},
+ ];
+ // 1) Bot detail Settings shows linked project and updates/clears via bots.update.
+ const fDetail=fixture('bots',{
+  route:{botId:'b1'},
+  state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[],repositories:repos}},
+  rpc:async req=>{
+   if(req.action==='bots.list')return {bots:[{id:'b1',name:'윤톡개발',agent_id:'agy',paused:false,workspace:curWorkspace}]};
+   if(req.action==='bots.items')return {items:[]};
+   if(req.action==='bots.access.list')return {requests:[]};
+   if(req.action==='bots.connectors.status')return {statuses:[]};
+   if(req.action==='bots.suggestions.list')return {suggestions:[]};
+   if(req.action==='bots.sessions.list')return {sessions:[]};
+   if(req.action==='bots.groups.list')return {groups:[]};
+   if(req.action==='bots.upcoming')return {schedules:[]};
+   if(req.action==='bots.update'){
+    seenUpdates.push(req);
+    curWorkspace=req.clear_workspace?null:(req.workspace||curWorkspace);
+    return {bot:{id:'b1',name:'윤톡개발',agent_id:'agy',paused:false,workspace:curWorkspace}};
+   }
+   return {};
+  },
+ });
+ await fDetail.flush();
+ await fDetail.find('.bot-more-btn').action();
+ const botSettingsAction=fDetail.sheets.at(-1)[1].find(a=>a.label==='Bot settings');
+ assert(botSettingsAction,'More menu exposes Bot settings');
+ await botSettingsAction.action();
+ const panelBody=fDetail.ctx.el('div');
+ fDetail.sheets.at(-1)[3](panelBody,new AbortController().signal);
+ assert(panelBody.textContent.includes('yuntalk'),'Bot settings shows current linked project label');
+ const projBtn=panelBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Project');
+ assert(projBtn,'Bot settings renders Linked project edit button');
+ await projBtn.action();
+ const editBody=fDetail.ctx.el('div');
+ fDetail.sheets.at(-1)[3](editBody,new AbortController().signal);
+ const sel=editBody.descendants().find(n=>n.tagName==='SELECT');
+ assert(sel,'Project select exists');
+ const opts=sel.descendants().filter(n=>n.tagName==='OPTION').map(o=>o.value);
+ assert.deepStrictEqual(opts,['','/work/yuntalk','/work/krill'],'Excludes removed repos and lists None + active projects');
+ assert.strictEqual(sel.value,'/work/yuntalk');
+ sel.value='/work/krill';
+ const saveBtn=editBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save');
+ await saveBtn.action();
+ await fDetail.flush();
+ assert.strictEqual(seenUpdates.length,1);
+ assert.strictEqual(seenUpdates[0].workspace,'/work/krill');
+ // Clear linked project back to None
+ await panelBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Project').action();
+ const editBody2=fDetail.ctx.el('div');
+ fDetail.sheets.at(-1)[3](editBody2,new AbortController().signal);
+ const sel2=editBody2.descendants().find(n=>n.tagName==='SELECT');
+ sel2.value='';
+ await editBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save').action();
+ await fDetail.flush();
+ assert.strictEqual(seenUpdates.length,2);
+ assert.strictEqual(seenUpdates[1].clear_workspace,true);
+ assert.strictEqual(curWorkspace,null);
+ fDetail.abort.abort();
+
+ // 2) New Bot sheet includes Linked project select and passes workspace to bots.create.
+ const fHub=fixture('bots',{
+  state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:repos}},
+  rpc:async req=>{
+   if(req.action==='bots.hub')return {bots:[],items:[],requests:[],statuses:[],groups:[],sessions:[]};
+   if(req.action==='bots.templates')return {templates:[]};
+   if(req.action==='bots.create'){seenCreates.push(req);return {bot:{id:'b2',name:req.name,agent_id:req.agent_id,workspace:req.workspace||null}};}
+   return {};
+  },
+ });
+ await fHub.flush();
+ const newBtn=fHub.all('button').find(b=>b.textContent==='New Bot'||b.getAttribute('aria-label')==='New Bot');
+ assert(newBtn,'Bots hub has New Bot trigger');
+ await newBtn.action();
+ const createBody=fHub.ctx.el('div');
+ fHub.sheets.at(-1)[3](createBody,new AbortController().signal);
+ const projCreateSel=createBody.descendants().find(n=>n.tagName==='SELECT'&&n.getAttribute('aria-label')==='Linked project');
+ assert(projCreateSel,'New Bot sheet has Linked project select');
+ const nameInp=createBody.descendants().find(n=>n.tagName==='INPUT'&&n.getAttribute('aria-label')==='Bot name');
+ nameInp.value='ProjBot';
+ projCreateSel.value='/work/yuntalk';
+ const createBtn=createBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Create Bot');
+ await createBtn.action();
+ await fHub.flush();
+ assert.strictEqual(seenCreates.length,1);
+ assert.strictEqual(seenCreates[0].workspace,'/work/yuntalk');
+ fHub.abort.abort();
+
+ const i18nSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8');
+ for(const key of ['Linked project','None (own folder)','Optional. Without one, the bot runs in its own folder.']){
+  assert(i18nSrc.includes(key),`i18n.js includes Korean entry for ${key}`);
+ }
+ console.log('PASS botLinkedProjectRegressions: mobile create + settings linked project & ko i18n');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
