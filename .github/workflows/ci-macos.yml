@@ -264,6 +264,24 @@ jobs:
         run: python3 scripts/cold-boot-smoke.py --bin-dir target/debug
         timeout-minutes: 5
 
+      # 출고 검증(release_check.py)에서만 돌던 모바일 PWA 실브라우저 검사 8개를 PR에서도 돌린다. 모바일 UI PR이
+      # 이 검사의 전제를 깨면 릴리스 당일에야 알았다(2026-12-07 nightly 실패, v0.4.24 사전 검사로 33분 지연).
+      # core 샤드가 이미 만든 debug 바이너리(krilld·krill·krill-holder·krill-link)로 같은 스크립트를 돌린다.
+      # 출고 후보는 로컬 출고 검사가 같은 검사를 돌리므로 PR에서만 실행한다.
+      - name: Node 22 (mobile browser gate)
+        if: matrix.shard == 'core' && github.event_name == 'pull_request'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '>=22.13.0 <23'
+
+      - name: Mobile PWA real-browser gate (debug binaries)
+        if: matrix.shard == 'core' && github.event_name == 'pull_request'
+        run: |
+          npm install --global agent-browser@0.38.1
+          agent-browser install
+          python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "packaging"); import release_check; release_check.mobile_browser_gate(Path("target/debug").resolve(), max_workers=2)'
+        timeout-minutes: 30
+
       - name: FLAKY report (unknown flaky passes fail)
         if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
         run: python3 packaging/ci_evidence.py flaky
