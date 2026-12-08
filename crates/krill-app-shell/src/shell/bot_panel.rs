@@ -641,7 +641,9 @@ impl Shell {
             .min_w_0()
             .flex()
             .flex_col()
-            .bg(p.sidebar)
+            .when(!krill_app_core::settings::chrome_translucent(cx), |d| {
+                d.bg(p.sidebar)
+            })
             .font_family(ui::FONT_UI)
             .text_size(ui::TEXT_SM)
             .text_color(p.sidebar_foreground)

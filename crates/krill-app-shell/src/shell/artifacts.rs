@@ -1017,6 +1017,7 @@ impl Shell {
                 let mut should_retry_again = false;
                 let mut fetch_orch = false;
                 let mut refresh_up_next = false;
+                let mut should_rebuild = true;
                 let mut retry_delay = None;
                 let host_online = host_owned.is_local()
                     || this.is_remote_host_live_or_connecting(&host_owned, cx);
@@ -1075,9 +1076,13 @@ impl Shell {
                             });
                         }
                         Err(krill_bots_ui::bots::SidebarFetchError::Transient(err)) => {
+                            let was_probed = state.probed;
                             state.probed = true;
                             state.consecutive_failures =
                                 state.consecutive_failures.saturating_add(1);
+                            if was_probed && state.consecutive_failures > 1 {
+                                should_rebuild = false;
+                            }
                             let delay = bot_retry_backoff(state.consecutive_failures);
                             state.next_retry_at = Some(std::time::Instant::now() + delay);
                             if !host_online {
@@ -1101,8 +1106,10 @@ impl Shell {
                         }
                     }
                 }
-                let active = this.active_bot_hosts(cx);
-                this.rebuild_merged_sidebar_bots(&active, false, cx);
+                if should_rebuild {
+                    let active = this.active_bot_hosts(cx);
+                    this.rebuild_merged_sidebar_bots(&active, false, cx);
+                }
                 if refresh_up_next {
                     this.refresh_bot_up_next(cx);
                 }
@@ -1262,6 +1269,70 @@ mod retry_backoff_tests {
             list_calls.load(Ordering::SeqCst),
             2,
             "reconnected host must be force-refreshed once without a mid-flight duplicate"
+        );
+    }
+
+    #[gpui::test]
+    fn repeated_transient_bot_refresh_failures_skip_redundant_shell_rebuilds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, cx) = open(cx, state_path("bot-transient-skip-rebuild"));
+        let remote_host = HostId::Remote("ssh-flaky-host".into());
+        let remote_spec = RemoteHostSpec {
+            id: "ssh-flaky-host".into(),
+            label: "SSH Flaky".into(),
+            address: "ubuntu@ssh-flaky-host".into(),
+            port: None,
+            identity_file: None,
+            remote_socket: None,
+        };
+        let remote_rpc: krill_bots_ui::bots::BotRpcCall =
+            Arc::new(|_| Err("transient ssh timeout".to_owned()));
+
+        let remote_host_setup = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            s.link = Link::Up;
+            s.host_statuses = vec![(remote_spec, HostStatus::Connected)];
+            s.bot_rpc_overrides
+                .insert(remote_host_setup.clone(), remote_rpc);
+            s.refresh_bots_for_host(&remote_host_setup, true, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shell.read_with(cx, |s, _| {
+                s.bot_ui.hosts[&remote_host].consecutive_failures
+            }),
+            1
+        );
+
+        let shell_notifications = Arc::new(AtomicUsize::new(0));
+        cx.update(|_, cx| {
+            let count = Arc::clone(&shell_notifications);
+            cx.observe(&shell, move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+        });
+        // Simulate the scheduled retry firing (`force = false` with expired `next_retry_at`).
+        shell.update(cx, |s, _| {
+            s.bot_ui.hosts.get_mut(&remote_host).unwrap().next_retry_at = None;
+        });
+        shell_notifications.store(0, Ordering::SeqCst);
+        let retry_host = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            s.refresh_bots_for_host(&retry_host, false, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shell.read_with(cx, |s, _| {
+                s.bot_ui.hosts[&remote_host].consecutive_failures
+            }),
+            2
+        );
+        assert_eq!(
+            shell_notifications.load(Ordering::SeqCst),
+            0,
+            "consecutive transient failures with unchanged snapshot must not re-notify Shell"
         );
     }
 }

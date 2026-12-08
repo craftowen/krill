@@ -2682,24 +2682,37 @@ impl BotRuntime {
             return Err(BotStartError::Other(msg));
         }
 
-        {
+        self.on_chat_session_cleared(session_id);
+        Ok(())
+    }
+
+    /// Resets per-session transcript cursor (`chat_offset`) and turn/recent-chats state when a
+    /// bound bot chat session is cleared (`Registry::clear_chat_session` / `clear_owner_chat`).
+    pub fn on_chat_session_cleared(&self, session_id: SessionId) {
+        let had_binding = {
             // Canonical lock order: sessions -> turn_meta (MB-01).
             let mut sessions = lock(&self.inner.sessions);
-            if let Some(binding) = sessions.get_mut(&session_id) {
+            let had_binding = if let Some(binding) = sessions.get_mut(&session_id) {
+                binding.chat_offset = 0;
                 binding.owner_turn_pending = false;
                 binding.explicit_reply_posted = false;
                 binding.last_prompt = None;
                 binding.rate_limit_pause = None;
-            }
+                true
+            } else {
+                false
+            };
             let mut meta_map = lock(&self.inner.turn_meta);
             if let Some(meta) = meta_map.get_mut(&session_id) {
                 meta.failed_turn = None;
                 meta.active_turn_seq = None;
                 meta.last_recent_chats_key = None;
             }
+            had_binding
+        };
+        if had_binding {
+            self.inner.persist_bindings();
         }
-        self.inner.persist_bindings();
-        Ok(())
     }
 
     fn is_startup_failure(ft: &FailedTurnState) -> bool {
@@ -5244,9 +5257,16 @@ impl BotRuntime {
                 .latest_link_for_bot(&reply.bot_id)
                 .map_err(|e| e.to_string())?,
         };
-        super::validate_reply_files(store, &reply.bot_id, &reply.files)?;
+        let canon_files = super::validate_reply_files(store, &reply.bot_id, &reply.files)?;
+        let canon_reply = OutboundBotReply {
+            bot_id: reply.bot_id.clone(),
+            link_id: reply.link_id.clone(),
+            text: reply.text.clone(),
+            files: canon_files,
+            reaction: reply.reaction.clone(),
+        };
         let ext_ref = connectors
-            .post_reply(link.as_ref(), reply)
+            .post_reply(link.as_ref(), &canon_reply)
             .map_err(|err| err.to_string())?;
         let substantive = !reply.text.trim().is_empty() || !reply.files.is_empty();
         if substantive {
@@ -12520,7 +12540,10 @@ mod tests {
         );
         lock(&collected).clear();
 
-        // 5. MODEL-2 + MOB-5: clear_owner_chat delivers `/clear` and resets turn/recent-chat state.
+        // 5. MODEL-2 + MOB-5: clear_owner_chat delivers `/clear` and resets chat_offset + turn/recent-chat state.
+        if let Some(b) = lock(&rt.inner.sessions).get_mut(&live_sid) {
+            b.chat_offset = 1_234;
+        }
         rt.inner
             .record_startup_failure(live_sid, "transient glitch");
         rt.inner
@@ -12536,6 +12559,10 @@ mod tests {
         {
             let sessions = lock(&rt.inner.sessions);
             let b = sessions.get(&live_sid).unwrap();
+            assert_eq!(
+                b.chat_offset, 0,
+                "clear_owner_chat must reset chat_offset to 0"
+            );
             assert!(!b.owner_turn_pending);
             assert_eq!(b.last_prompt, None);
         }
@@ -12548,6 +12575,124 @@ mod tests {
 
         stop_bg.store(true, std::sync::atomic::Ordering::Relaxed);
         reader.join().unwrap();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn on_chat_session_cleared_resets_chat_offset_so_post_clear_replies_are_not_sliced() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-rt-clear-offset-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        let bots_root = dir.join("bots");
+        fs::create_dir_all(dir.join("agent-launches")).unwrap();
+        fs::create_dir_all(&bots_root).unwrap();
+
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "ClearOffsetBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let rt = BotRuntime::with_root(bots_root.clone());
+        let sid = SessionId(812);
+        let _peer = reg.insert_dummy_session_for_test(sid, dir.clone()).unwrap();
+
+        // Simulate a pre-clear conversation that advanced `chat_offset` to 400 bytes, followed
+        // by `/clear` switching to a new transcript whose first turn is 600 bytes (> 400, so
+        // `offset > file_len` would NOT trigger a reset unless `chat_offset` was zeroed on clear).
+        let post_clear_transcript = dir.join("post-clear.jsonl");
+        let assistant_reply = format!("Post-clear reply {}", "x".repeat(420));
+        let transcript_body = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "message": { "role": "user", "content": "new question" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": assistant_reply }]
+                }
+            })
+        );
+        assert!(
+            transcript_body.len() > 400,
+            "post-clear transcript must exceed pre-clear offset 400"
+        );
+        fs::write(&post_clear_transcript, &transcript_body).unwrap();
+        fs::write(
+            dir.join(format!("agent-launches/{}.json", sid.0)),
+            serde_json::json!({
+                "profile": "claude",
+                "permission": "yolo",
+                "session_id": "post-clear",
+                "transcript_path": post_clear_transcript.to_string_lossy(),
+                "cwd": store.bot_home(&bot).to_string_lossy().as_bytes(),
+                "hibernation_blocked": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        lock(&rt.inner.sessions).insert(
+            sid,
+            BotSessionBinding {
+                bot_id: bot.id,
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 400,
+                explicit_reply_posted: true,
+                launch_token: None,
+                pid: 1,
+                label: "Home".to_owned(),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: true,
+                last_prompt: Some("old prompt".to_owned()),
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+
+        // Without reset, offset 400 slices mid-line and drops/corrupts the reply; after
+        // `on_chat_session_cleared(sid)`, `chat_offset` is 0 (persisted to disk) and the full
+        // post-clear reply extracts cleanly.
+        rt.on_chat_session_cleared(sid);
+        let binding_offset = lock(&rt.inner.sessions)[&sid].chat_offset;
+        assert_eq!(binding_offset, 0);
+
+        let persisted_raw = fs::read_to_string(bots_root.join("runtime-bindings.json")).unwrap();
+        assert!(
+            persisted_raw.contains("\"chat_offset\": 0")
+                || persisted_raw.contains("\"chat_offset\":0"),
+            "persisted runtime-bindings.json must record chat_offset=0: {persisted_raw}"
+        );
+
+        let (extracted, next_off) = extract_final_reply(&reg, sid, binding_offset);
+        assert_eq!(extracted.as_deref(), Some(assistant_reply.as_str()));
+        assert_eq!(next_off, u64::try_from(transcript_body.len()).unwrap());
+
         fs::remove_dir_all(&dir).ok();
     }
 }

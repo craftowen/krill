@@ -4718,6 +4718,7 @@ impl Shell {
             .into_any_element()
     }
 
+    #[inline(never)]
     pub(in crate::shell) fn render_pane_chat_overlay(
         &mut self,
         pane: super::super::PaneId,

@@ -438,7 +438,9 @@ impl BotItemsStore {
         let uid = format!("item-{now_ms}-{}-{seq}", std::process::id());
 
         self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction().map_err(sql_err)?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
             let next_number: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(number), 0) + 1 FROM items WHERE owner_bot_id = ?1",
@@ -526,13 +528,16 @@ impl BotItemsStore {
         };
 
         self.with_conn(|conn| {
-            let uid = resolve_item_uid(conn, &params_in.item_id)?.ok_or_else(|| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let uid = resolve_item_uid(&tx, &params_in.item_id)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("bot item not found: {}", params_in.item_id),
                 )
             })?;
-            let mut item = load_item_by_uid(conn, &uid)?.ok_or_else(|| {
+            let mut item = load_item_by_uid(&tx, &uid)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("bot item not found: {}", params_in.item_id),
@@ -695,7 +700,6 @@ impl BotItemsStore {
                 _ => None,
             };
 
-            let tx = conn.unchecked_transaction().map_err(sql_err)?;
             tx.execute(
                 "UPDATE items SET title = ?1, description = ?2, done_means = ?3, status = ?4, \
                  close_note = ?5, snoozed_until_ms = ?6, version = ?7, last_activity_at_ms = ?8, \
@@ -848,13 +852,15 @@ impl BotItemsStore {
     ) -> io::Result<BotItem> {
         let cleaned = validate_comment(text)?;
         self.with_conn(|conn| {
-            let uid = resolve_item_uid(conn, item_id)?.ok_or_else(|| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let uid = resolve_item_uid(&tx, item_id)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("bot item not found: {item_id}"),
                 )
             })?;
-            let tx = conn.unchecked_transaction().map_err(sql_err)?;
             let was_snoozed: Option<i64> = tx
                 .query_row(
                     "SELECT snoozed_until_ms FROM items WHERE uid = ?1",
@@ -976,13 +982,16 @@ impl BotItemsStore {
         }
 
         self.with_conn(|conn| {
-            let uid = resolve_item_uid(conn, item_id)?.ok_or_else(|| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let uid = resolve_item_uid(&tx, item_id)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("bot item not found: {item_id}"),
                 )
             })?;
-            let item = load_item_by_uid(conn, &uid)?.ok_or_else(|| {
+            let item = load_item_by_uid(&tx, &uid)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("bot item not found: {item_id}"),
@@ -994,7 +1003,7 @@ impl BotItemsStore {
                 Option<String>,
                 Option<i64>,
                 Option<String>,
-            ) = conn
+            ) = tx
                 .query_row(
                     "SELECT mail_state, answer_id, snoozed_until_ms, chat_id FROM items WHERE uid = ?1",
                     params![uid],
@@ -1136,7 +1145,6 @@ impl BotItemsStore {
                 mail_state.as_deref()
             };
 
-            let tx = conn.unchecked_transaction().map_err(sql_err)?;
             insert_event(
                 &tx,
                 &uid,
@@ -1209,13 +1217,16 @@ impl BotItemsStore {
         request_id: Option<&str>,
     ) -> io::Result<()> {
         self.with_conn(|conn| {
-            let uid = resolve_item_uid(conn, item_id)?.ok_or_else(|| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let uid = resolve_item_uid(&tx, item_id)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("bot item not found: {item_id}"),
                 )
             })?;
-            conn.execute(
+            tx.execute(
                 "UPDATE items SET chat_id = COALESCE(?1, chat_id), \
                  mail_state = COALESCE(?2, mail_state), \
                  request_id = COALESCE(?3, request_id) \
@@ -1223,6 +1234,7 @@ impl BotItemsStore {
                 params![chat_id, mail_state, request_id, uid],
             )
             .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
             Ok(())
         })
     }
@@ -1235,6 +1247,9 @@ impl BotItemsStore {
         now_ms: u64,
     ) -> io::Result<()> {
         self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
             let target_event_id: i64 = match up_to_event_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1245,7 +1260,7 @@ impl BotItemsStore {
                         "up_to_event_id must be a numeric event id",
                     )
                 })?,
-                None => conn
+                None => tx
                     .query_row(
                         "SELECT COALESCE(MAX(e.id), 0) FROM item_events e \
                          INNER JOIN items i ON i.uid = e.item_uid \
@@ -1256,7 +1271,7 @@ impl BotItemsStore {
                     .map_err(sql_err)?,
             };
 
-            conn.execute(
+            tx.execute(
                 "INSERT INTO items_seen (bot_id, last_seen_event_id, opened_at_ms) \
                  VALUES (?1, ?2, ?3) \
                  ON CONFLICT(bot_id) DO UPDATE SET \
@@ -1265,6 +1280,7 @@ impl BotItemsStore {
                 params![bot_id.as_str(), target_event_id, u64_to_i64(now_ms)],
             )
             .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
             Ok(())
         })
     }
@@ -1303,13 +1319,15 @@ impl BotItemsStore {
             ));
         }
         self.with_conn(|conn| {
-            let uid = resolve_item_uid(conn, item_id)?.ok_or_else(|| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let uid = resolve_item_uid(&tx, item_id)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("bot item not found: {item_id}"),
                 )
             })?;
-            let tx = conn.unchecked_transaction().map_err(sql_err)?;
             let cur_status_raw: String = tx
                 .query_row(
                     "SELECT status FROM items WHERE uid = ?1",
@@ -1372,7 +1390,9 @@ impl BotItemsStore {
             return Ok(0);
         }
         self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction().map_err(sql_err)?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
             let deleted = tx
                 .execute(
                     "DELETE FROM items WHERE owner_bot_id = ?1",
@@ -3929,6 +3949,102 @@ mod tests {
         let loaded = reopened.get_item(&created.uid).unwrap().unwrap();
         assert_eq!(loaded.title, "Persist before shutdown");
         reopened.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn immediate_write_transactions_wait_for_concurrent_wal_writer_instead_of_busy_snapshot() {
+        let (dir, db_path) = temp_db("immediate-wal-writer");
+        let store = std::sync::Arc::new(BotItemsStore::new(db_path.clone()));
+        let bot = BotId::new("bot-imm").unwrap();
+        let actor = BotItemActor::Bot {
+            bot_id: bot.clone(),
+            session_id: None,
+        };
+        let seed = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.clone(),
+                    title: "Seed item".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Working),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &actor,
+                1_000,
+            )
+            .unwrap();
+
+        // Second connection holds a brief WAL write lock while `create_item` and `update_item`
+        // start concurrently. Deferred transactions upgrade after reading and fail immediately
+        // with SQLITE_BUSY_SNAPSHOT; Immediate transactions honor `busy_timeout` and succeed.
+        let mut ext_conn = Connection::open(&db_path).unwrap();
+        ext_conn
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
+            .unwrap();
+        let ext_tx = ext_conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        ext_tx
+            .execute(
+                "UPDATE items SET last_activity_at_ms = 1500 WHERE uid = ?1",
+                params![seed.uid],
+            )
+            .unwrap();
+
+        let store_bg = std::sync::Arc::clone(&store);
+        let bot_bg = bot;
+        let actor_bg = actor;
+        let uid_bg = seed.uid.clone();
+        let worker = std::thread::spawn(move || {
+            let created = store_bg
+                .create_item(
+                    &CreateBotItemParams {
+                        bot_id: bot_bg,
+                        title: "Concurrent create".to_owned(),
+                        description: None,
+                        done_means: None,
+                        status: Some(BotItemStatus::Planned),
+                        links: Vec::new(),
+                        waiting_reason: None,
+                    },
+                    &actor_bg,
+                    2_000,
+                )
+                .expect("create_item must wait on busy_timeout under WAL contention");
+            let updated = store_bg
+                .update_item(
+                    &UpdateBotItemParams {
+                        item_id: uid_bg,
+                        title: Some("Updated after lock".to_owned()),
+                        description: None,
+                        done_means: None,
+                        status: Some(BotItemStatus::Done),
+                        comment: Some("Completed cleanly".to_owned()),
+                        decisions: Vec::new(),
+                        close_note: None,
+                        snoozed_until_ms: FieldPatch::Unchanged,
+                        waiting_reason: None,
+                    },
+                    &actor_bg,
+                    2_500,
+                )
+                .expect("update_item must wait on busy_timeout under WAL contention");
+            (created, updated)
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        ext_tx.commit().unwrap();
+        drop(ext_conn);
+
+        let (created, updated) = worker.join().unwrap();
+        assert_eq!(created.number, 2);
+        assert_eq!(updated.title, "Updated after lock");
+        assert_eq!(updated.status, BotItemStatus::Done);
+
+        store.shutdown();
         fs::remove_dir_all(&dir).ok();
     }
 }

@@ -641,7 +641,7 @@ fn terminal_typography_and_visual_settings_defaults_and_clamping() {
     assert!((def.terminal_cell_width - 1.0).abs() < f32::EPSILON);
     assert!((def.terminal_scroll_speed - 1.0).abs() < f32::EPSILON);
     assert!(!def.terminal_font_ligatures);
-    assert_eq!(def.window_style, WindowStyle::Glass);
+    assert_eq!(def.window_style, WindowStyle::default());
     assert_eq!(def.window_blur, cfg!(target_os = "macos"));
     assert!((def.unfocused_pane_veil - 0.0).abs() < f32::EPSILON);
 
@@ -747,10 +747,10 @@ fn settings_appearance_tab_exposes_typography_and_visual_controls(cx: &mut TestA
         assert!((terminal_scroll_speed(cx) - 1.25).abs() < 1e-4);
         assert!(terminal_font_ligatures(cx));
         let expected_blur = !cfg!(target_os = "macos");
-        assert_eq!(window_style(cx), WindowStyle::Glass);
+        assert_eq!(window_style(cx), WindowStyle::Classic);
         assert_eq!(window_blur(cx), expected_blur);
-        assert_eq!(effective_terminal_opacity_pct(cx), 82);
-        assert!(chrome_translucent(cx));
+        assert_eq!(effective_terminal_opacity_pct(cx), 100);
+        assert!(!chrome_translucent(cx));
         assert!((unfocused_pane_veil(cx) - 0.05).abs() < 1e-4);
     });
 

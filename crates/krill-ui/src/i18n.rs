@@ -2153,7 +2153,6 @@ catalog! {
         INDEX => ("스테이징", "Staged"),
         LOADING => ("변경 사항을 읽는 중…", "Loading changes…"),
         EMPTY => ("변경 파일을 선택하세요", "Select a changed file"),
-        NO_PATCH => ("이 비교에는 변경 내용이 없습니다", "No changes in this comparison"),
         BINARY => ("바이너리", "Binary"),
         LIMITED => ("변경 목록이 상한에 도달했습니다", "Change list limit reached"),
         OPEN_IN_EDITOR => ("에디터로 열기", "Open in Editor"),
@@ -2765,7 +2764,16 @@ catalog! {
         TERMINAL_FONT_LIGATURES => ("프로그래밍 합자", "Font ligatures"),
         TERMINAL_FONT_LIGATURES_DESC => ("->, !== 같은 프로그래밍 합자를 켭니다. 커서와 선택 경계에서는 자동으로 분리됩니다.", "Enable programming ligatures (e.g. ->, !==). Breaks cleanly at cursor and selection boundaries."),
         WINDOW_STYLE => ("창 스타일", "Window style"),
-        WINDOW_STYLE_DESC => ("반투명 애플 글래스 질감과 상단 광택을 적용합니다. 단색 화면을 원하면 클래식을 선택하세요.", "Apply translucent Apple-style glass surfaces and specular highlights. Choose Classic for solid chrome."),
+        WINDOW_STYLE_DESC => (
+            platform_text!(
+                "반투명 애플 글래스 질감과 상단 광택을 적용합니다. 단색 화면을 원하면 클래식을 선택하세요.",
+                "반투명 글래스 질감 또는 불투명 클래식 단색 화면을 고릅니다."
+            ),
+            platform_text!(
+                "Apply translucent Apple-style glass surfaces and specular highlights. Choose Classic for solid chrome.",
+                "Choose translucent glass surfaces or opaque classic solid surfaces."
+            ),
+        ),
         WINDOW_STYLE_GLASS => ("글래스", "Glass"),
         WINDOW_STYLE_CLASSIC => ("클래식", "Classic"),
         WINDOW_BLUR => ("창 배경 흐림", "Window blur"),
@@ -2862,7 +2870,6 @@ catalog! {
         SC_DEFAULT_KEYS_NONE => ("없음", "none"),
         SC_OPEN_KEYS => ("keys.toml 열기", "Open keys.toml"),
         CHECKS_TITLE => ("설정 점검", "Health checks"),
-        CHECKS_OPEN => ("점검 열기", "Open checks"),
         CHECKS_NEVER => ("아직 검사하지 않았습니다", "Not checked yet"),
         CHECKS_SUMMARY => ("{ago} 검사 · 필수 실패 {req} · 권장 주의 {rec}", "Checked {ago} · {req} required failures · {rec} recommendations"),
         CHECKS_JUST_NOW => ("방금", "just now"),

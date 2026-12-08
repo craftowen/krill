@@ -1,6 +1,6 @@
 # Krill UI 디자인 시스템 & 스타일 가이드 (STYLEGUIDE)
 
-이 문서는 Krill(`crates/krill-app`)의 **시각 디자인·컴포넌트 선택·화면 전환·UX 규범**을 정의한다. 시스템 아키텍처는 [docs/ARCHITECTURE.md](ARCHITECTURE.md), 코드 규칙은 [docs/CONVENTIONS.md](CONVENTIONS.md)를 따른다.
+이 문서는 Krill 데스크톱 UI(`crates/krill-ui`, `crates/krill-app-core`, `crates/krill-app-shell`, `crates/krill-bots-ui`, `crates/krill-app`)의 **시각 디자인·컴포넌트 선택·화면 전환·UX 규범**을 정의한다. 시스템 아키텍처는 [docs/ARCHITECTURE.md](ARCHITECTURE.md), 코드 규칙은 [docs/CONVENTIONS.md](CONVENTIONS.md)를 따른다.
 
 근거 및 출처: Orca 레포지토리(`.ref/orca/docs/STYLEGUIDE.md`, `.ref/orca/src/renderer/src/assets/main.css`, `.ref/orca/src/renderer/src/components/ui/*`, `.ref/orca/src/shared/terminal-themes/defaults.ts`, Copyright (c) 2026 Lovecast Inc., MIT License)의 검증된 디자인 토큰·컴포넌트 문법·UX 원칙을 순수 Rust(`gpui` + `gpui-component`) 체계로 이식했다.
 
@@ -23,16 +23,16 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 
 ## 2. 단일 진실 공급원 (Source of Truth)
 
-| 영역 | Krill 정본 위치 (`crates/krill-app/src/`) | Orca 참조 원본 (`.ref/orca/`) |
+| 영역 | Krill 정본 위치 (`crates/krill-ui/src/`) | Orca 참조 원본 (`.ref/orca/`) |
 |---|---|---|
-| 색 토큰·타이포그래피·간격·반경·크롬 상수 | [`ui/theme.rs`](../crates/krill-app/src/ui/theme.rs) (`ui::*` 재노출) | `src/renderer/src/assets/main.css` (`:root`, `.dark`), `src/shared/terminal-themes/defaults.ts` |
-| 공용 레이아웃·컴포넌트 프리미티브 | [`ui/primitives.rs`](../crates/krill-app/src/ui/primitives.rs) (`ui::*` 재노출) | `src/renderer/src/components/ui/*`, `components/settings/SettingsFormControls.tsx`, `components/ShortcutKeyCombo.tsx` |
-| 공식 AI 프로바이더·에이전트·Lucide 아이콘 | [`ui/icons.rs`](../crates/krill-app/src/ui/icons.rs) | `src/renderer/src/components/status-bar/icons.tsx`, `src/renderer/src/lib/agent-icon-glyphs.tsx` |
-| 에이전트 상태 글리프·스피너·워크트리 요약·계정 배지 | [`ui/status.rs`](../crates/krill-app/src/ui/status.rs) | `AgentStateDot.tsx`, `AgentWorkingSpinner.tsx`, `worktree-card-compact-agents.tsx` |
+| 색 토큰·타이포그래피·간격·반경·크롬 상수 | [`ui/theme.rs`](../crates/krill-ui/src/ui/theme.rs) (`ui::*` 재노출) | `src/renderer/src/assets/main.css` (`:root`, `.dark`), `src/shared/terminal-themes/defaults.ts` |
+| 공용 레이아웃·컴포넌트 프리미티브 | [`ui/primitives.rs`](../crates/krill-ui/src/ui/primitives.rs) (`ui::*` 재노출) | `src/renderer/src/components/ui/*`, `components/settings/SettingsFormControls.tsx`, `components/ShortcutKeyCombo.tsx` |
+| 공식 AI 프로바이더·에이전트·Lucide 아이콘 | [`ui/icons.rs`](../crates/krill-ui/src/ui/icons.rs) | `src/renderer/src/components/status-bar/icons.tsx`, `src/renderer/src/lib/agent-icon-glyphs.tsx` |
+| 에이전트 상태 글리프·스피너·워크트리 요약·계정 배지 | [`ui/status.rs`](../crates/krill-ui/src/ui/status.rs) | `AgentStateDot.tsx`, `AgentWorkingSpinner.tsx`, `worktree-card-compact-agents.tsx` |
 | UI 디자인 규칙·UX 리뷰 기준 | 이 문서 (`docs/STYLEGUIDE.md`) | `docs/STYLEGUIDE.md` |
 
-- **금지**: `crates/krill-app/src/ui/`와 터미널 셀 렌더러(`src/terminal.rs`) 바깥에서 `gpui::rgb(...)`, `gpui::hsla(...)`, `gpui::black()`, `gpui::white()`, `gpui::transparent_black()`, `gpui::red()` / `green()` / `blue()` / `yellow()`, `ui::hex(...)`, `ui::hexa(...)`, 비수식 `hex(0x...)` / `hexa(0x...)`(임포트 우회)를 직접 호출하지 않는다. 그림자는 `.shadow_lg()`만 허용하고 `.shadow_xs()` / `.shadow_sm()` / `.shadow_md()` / `.shadow_xl()` / `.shadow_2xl()`을 쓰지 않는다.
-- 새 시맨틱 색이나 치수가 필요하면 먼저 [`ui/theme.rs`](../crates/krill-app/src/ui/theme.rs)의 `Palette`(`LIGHT`와 `DARK` 양쪽 모두) 또는 상수에 추가하고 이 문서에 기록한 뒤 사용한다.
+- **금지**: `crates/krill-ui/src/ui/`와 터미널 셀 렌더러(`crates/krill-app-core/src/terminal.rs`) 바깥에서 `gpui::rgb(...)`, `gpui::hsla(...)`, `gpui::black()`, `gpui::white()`, `gpui::transparent_black()`, `gpui::red()` / `green()` / `blue()` / `yellow()`, `ui::hex(...)`, `ui::hexa(...)`, 비수식 `hex(0x...)` / `hexa(0x...)`(임포트 우회)를 직접 호출하지 않는다. 그림자는 `.shadow_lg()`만 허용하고 `.shadow_xs()` / `.shadow_sm()` / `.shadow_md()` / `.shadow_xl()` / `.shadow_2xl()`을 쓰지 않는다.
+- 새 시맨틱 색이나 치수가 필요하면 먼저 [`ui/theme.rs`](../crates/krill-ui/src/ui/theme.rs)의 `Palette`(`LIGHT`와 `DARK` 양쪽 모두) 또는 상수에 추가하고 이 문서에 기록한 뒤 사용한다.
 
 ---
 
@@ -114,7 +114,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 - 기존 심해는 `TERMINAL_DEEP` / `Krill Deep`으로 계속 선택할 수 있다(배경 `#10131b`, 전경 `#ffffff`, 코랄 커서 `#ff5238`). 저장된 테마 이름과 색은 유지한다.
 - `TERMINAL_GHOSTTY_DARK`: Orca `Ghostty Default Style Dark`(배경 `#282c34`, 전경·커서 `#ffffff`). 내장 카탈로그에 선택지로 남긴다.
 - 라이트 모드 기본: `TERMINAL_LIGHT` = **`Krill Paper`** (`DEFAULT_TERMINAL_THEME_LIGHT`, 배경 `#fbf9f4`, 전경 `#24211d`, 커서 `#e5482f`). Orca `Builtin Tango Light`(`TERMINAL_TANGO_LIGHT`, 배경 `#ffffff`, 전경 `#000000`)는 `기본`(`LIGHT`) 앱 테마의 짝으로 내장 카탈로그에 유지한다.
-- 내장 카탈로그(`ui::BUILTIN_TERMINAL_THEMES`, [`ui/terminal_themes.rs`](../crates/krill-app/src/ui/terminal_themes.rs): Krill 15종 + Orca 내장 30종 + `GitHub Dark`)와 사용자가 가져온 Ghostty·Warp 테마(`CustomTerminalTheme`)는 `ui::terminal_theme(cx)` / `ui::terminal_theme_for_mode(mode, settings)`로만 해석한다. 라이트 모드는 `terminal_use_separate_light_theme`(기본 켜짐)가 꺼져 있으면 다크 테마를 그대로 쓴다.
+- 내장 카탈로그(`ui::BUILTIN_TERMINAL_THEMES`, [`ui/terminal_themes.rs`](../crates/krill-ui/src/ui/terminal_themes.rs): Krill 15종 + Orca 내장 30종 + `GitHub Dark`)와 사용자가 가져온 Ghostty·Warp 테마(`CustomTerminalTheme`)는 `ui::terminal_theme(cx)` / `ui::terminal_theme_for_mode(mode, settings)`로만 해석한다. 라이트 모드는 `terminal_use_separate_light_theme`(기본 켜짐)가 꺼져 있으면 다크 테마를 그대로 쓴다.
 - 설정 화면의 테마 스와치·미리보기처럼 터미널 `Rgb` 색을 UI 요소에 입힐 때는 생 색상 대신 `ui::terminal_rgb_hsla(rgb)`를 쓴다.
 - 터미널 칸 여백은 셀 배경과 일치하도록 `ui::terminal_surface(theme)` 또는 투명도 설정(`50..=100%`)이 반영된 `ui::terminal_surface_alpha(theme, opacity_pct)`를 쓴다. 메인 창의 워크스페이스 카드 무대 배경은 동일한 불투명도 규칙을 `palette.sidebar`에 적용하는 `ui::workspace_surface_alpha(palette, opacity_pct)` 또는 애플 글래스 헬퍼(`ui::smoked_glass_chrome`·`ui::smoked_glass_stage`·`ui::smoked_glass_statusbar`·`ui::smoked_glass_header_sheen`·`ui::smoked_glass_bevel`·`ui::smoked_glass_border`·`ui::smoked_glass_card`·`ui::smoked_glass_segment_track`·`ui::smoked_glass_popover`)를 쓴다. 설정 > 모양의 `창 스타일`(`글래스` 기본 / `클래식`)로 전환할 수 있으며, `글래스` 모드에서는 크롬을 단일 레이어 56~64% 반투명 유리(카드 무대 바깥 틈 28~36%)와 상단 스펙큘러 베벨로, 터미널 카드를 82% 고대비 훈제 유리로 그려 macOS 네이티브 바이브런시와 가독성을 함께 지킨다. `클래식` 모드에서는 불투명 단색 크롬을 사용한다.
 
@@ -123,7 +123,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 - 앱 색 조합은 다크·라이트 모드마다 하나씩 고른다(설정 > 일반 > 모양 · 인터페이스의 `다크 테마`·`라이트 테마`, 설정 키 `ui_theme_dark`·`ui_theme_light`). 모드 선택(다크·라이트·시스템, 기본 다크)은 그대로 `theme`이 맡는다.
 - 다크 기본은 **자정**(`MIDNIGHT`, GitHub Primer 다크 색으로 사이드바·탭바·터미널이 한 면), 라이트 기본은 **종이**(`PAPER`)다. 설정 파일에 `ui_theme_dark`가 이미 저장된 사용자는 저장된 값을 그대로 쓴다. 다크 목록: 자정(`MIDNIGHT`) · 야광(`TOKYO_NIGHT`) · 모카(`MOCHA`) · 들장미(`ROSE_PINE`) · 해구(`TRENCH`) · 흑연(`GRAPHITE`) · 해송(`PINE`) · 자수정(`AMETHYST`) · 이탄(`PEAT`) · 황혼(`DUSK`) · 심해(`DARK`, 기존 색 유지) · 심연(`ABYSS`) · 조수(`TIDEPOOL`) · 발광(`GLOW`). 라이트 목록: 종이(`PAPER`) · 기본(`LIGHT`, 기존 색 유지) · 월광 · 석회 · 청자 · 빙하.
 - 선택지가 4개를 넘는 테마 목록은 `DropdownMenu` / `PopupMenuItem`으로 표시하며 현재 항목에 체크하고 트리거에는 드롭다운 화살표를 둔다. 모드(다크·라이트·시스템)는 기존 세그먼트 컨트롤을 유지한다.
-- 새 팔레트는 [`ui/app_themes.rs`](../crates/krill-app/src/ui/app_themes.rs)에 둔다. 공통 `Palette`의 의미·치수는 그대로다.
+- 새 팔레트는 [`ui/app_themes.rs`](../crates/krill-ui/src/ui/app_themes.rs)에 둔다. 공통 `Palette`의 의미·치수는 그대로다.
 
 | 테마 | 상수 | 앱 배경 | 사이드바 | 짝 터미널 |
 |---|---|---|---|---|
@@ -152,7 +152,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
 ## 4. 타이포그래피 (Typography)
 
 - **기본 UI 글꼴 (`FONT_UI`)**: `".SystemUIFont"` (`gpui-component`가 macOS에서 SF Pro `.AppleSystemUIFont`로 해석). 사이드바·탭 바·패널·대화상자·상태 바·설정 창 등 모든 UI 크롬에 사용한다.
-- **고정폭 글꼴 (`FONT_MONO`)**: `"Menlo"`. 터미널 격자, 코드 에디터, Diff hunk, 파일 경로, SHA 해시, 단축키 키캡(`ui::keycap`), 수치 배지에만 사용한다.
+- **고정폭 글꼴 (`FONT_MONO`)**: `"Menlo"`. 터미널 격자, 코드 에디터, 파일 경로, SHA 해시, 단축키 키캡(`ui::keycap`), 수치 배지에만 사용한다.
 - **글자 크기 단계 (Type Scale)**: 창의 `rem_size`(16px × UI 줌 배율)를 따라 비례 확대/축소되도록 반드시 아래 `Rems` 상수를 사용한다. UI 크롬에서 임의 픽셀 크기(`.text_size(px(..))`)를 직접 쓰지 않는다.
 
 | 상수 | 기준 크기 (줌 100%) | Orca 대응 | 용도 |
@@ -208,7 +208,7 @@ Krill은 여러 Git 워크트리와 폴더에 걸쳐 AI 코딩 에이전트를 �
   - 상태바 계정 팝오버는 본문만 스크롤하며 `STATUS_PROVIDER_BODY_MAX_HEIGHT = 320px`로 상한을 둔다. 짧은 내용은 자연 높이를 쓰고, 탭 사이에는 상한을 적용한 높이를 예약한다. 로컬 계정 목록과 상세는 각각 스크롤하며 선택이 바뀌면 상세를 맨 위부터 보여 준다. 작은 창에서는 상태바·여백과 헤더/하단 메뉴 예산 `STATUS_PROVIDER_CHROME_RESERVE = 16rem`(UI 줌 반영)을 먼저 빼 본문을 줄인다.
   - 상태바 사용량은 `STATUS_USAGE_CONTROLS_WIDTH = 480px`를 컨트롤에 예약하고, 프로바이더당 `STATUS_USAGE_PROVIDER_WIDTH = 280px` 여유가 있으면 두 사용량 창을 `0% 1h 31m · 92% 1d 19h`처럼 표시한다. 상태바의 창 이름·리셋 안내 문장 없이 `%`와 남은 시간(`m`·`h`·`d`)만 쓰며 앱 언어와 무관하다. UI 줌도 반영하며, 좁으면 최대 사용률 창의 `% + 남은 시간`으로 축약한다. 만료된 창은 이전 사용률을 재사용하지 않고 `— now`, 시각을 모르면 퍼센트만 표시한다.
   - 사이드바 상단(헤더 바로 아래)에 검색·아티팩트·에이전트 대시보드(작업 중·완료 개수)·Krill 모바일 진입 행을 라벨이 있는 전체 폭 행으로 둔다. 그 아래가 프로젝트 목록이다.
-  - 프로젝트 기준 보기에서는 Orca처럼 프로젝트(저장소·폴더) 행을 호스트별로 분리해 끊지 않고 이어 배치한다. 로컬 프로젝트는 기기명을 표시하지 않으며, 원격(페어링·SSH) 프로젝트는 프로젝트명 우측 같은 줄에 `Server` 아이콘과 기기명(`TEXT_SM`, `muted_foreground`, 최대 폭 50% 말줄임)을 인라인으로 보이고 행 전체에 `프로젝트명 — 기기명` 툴팁을 제공한다. 호버 액션(`+`, 접기 화살표)은 행 우측 `absolute` 오버레이로 띄워 유휴 폭을 확보하고, 하위 워크트리 카드와 폴더 소속 세션에서는 중복 호스트 배지를 생략한다(상태별·PR별·묶음 없음 보기와 작업 폴더 없는 세션 묶음에서는 유지). 프로젝트가 없는 연결 호스트와 작업 폴더 없는 세션 묶음은 모든 프로젝트 뒤에 둔다. 연결 안 됐고 프로젝트·세션도 없는 호스트는 목록에 띄우지 않는다(호스트 관리는 설정). 같은 저장소의 연결 워크트리는 형제 행이며 명시적으로 저장한 부모 관계만 중첩한다(모바일 목록도 같다).
+  - 프로젝트 기준 보기에서는 Orca처럼 프로젝트(저장소·폴더) 행을 호스트별로 분리해 끊지 않고 이어 배치한다. 로컬 프로젝트는 기기명을 표시하지 않으며, 원격(페어링·SSH) 프로젝트는 프로젝트명 우측 같은 줄에 `Server` 아이콘과 기기명(`TEXT_SM`, `muted_foreground`, 최대 폭 50% 말줄임)을 인라인으로 보이고 행 전체에 `프로젝트명 — 기기명` 툴팁을 제공한다. 호버 액션(`+`, 접기 화살표)은 행 우측 `absolute` 오버레이로 띄워 유휴 폭을 확보하고, 하위 워크트리 카드와 폴더 소속 세션에서는 중복 호스트 배지를 생략한다(상태별·묶음 없음 보기와 작업 폴더 없는 세션 묶음에서는 유지). 프로젝트가 없는 연결 호스트와 작업 폴더 없는 세션 묶음은 모든 프로젝트 뒤에 둔다. 연결 안 됐고 프로젝트·세션도 없는 호스트는 목록에 띄우지 않는다(호스트 관리는 설정). 같은 저장소의 연결 워크트리는 형제 행이며 명시적으로 저장한 부모 관계만 중첩한다(모바일 목록도 같다).
   - 사이드바 들여쓰기: 호스트 아래 프로젝트 8px, 프로젝트 아래 카드 12px. 루트 행의 상태 칸은 그대로 두고, 하위 세션 상태 글리프는 부모 카드 상태 칸에서 한 단계(12px) 들여써 계층을 보인다. 호스트·워크트리 계보 여백은 한 번만 적용하고 계보 깊이는 유지한다. 상세·컴팩트 카드와 대량 목록은 같은 가상화 경로와 들여쓰기를 쓴다.
   - 상태 요약 아이콘: `STATUS_GROUP_ICON = 15px`, 아이콘 사이 간격 `STATUS_GROUP_GAP = 2px` (`ui::status::summary_element` 전용)
 - **오버레이·보조 창·설정 레이아웃**:
@@ -259,7 +259,7 @@ Orca와 동일하게 그림자는 꼭 필요한 곳에만 3단계로 제한한�
 
 ### 6.3 폼 및 설정 행 해부도 (`crate::ui::primitives`)
 
-설정 탭과 폼 화면은 [`ui/primitives.rs`](../crates/krill-app/src/ui/primitives.rs)의 2열 문법을 표준으로 삼는다.
+설정 탭과 폼 화면은 [`ui/primitives.rs`](../crates/krill-ui/src/ui/primitives.rs)의 2열 문법을 표준으로 삼는다.
 
 - **섹션 머리글**: `ui::section_title(p, id, title)` — `TEXT_SM` + `SEMIBOLD` + `p.muted_foreground` + 하단 1px 구분선.
 - **2열 설정 행**: `ui::row(p)` 안에 왼쪽 `ui::label(p, title, desc)`과 오른쪽 `ui::controls()`를 배치한다.
@@ -276,7 +276,7 @@ Orca와 동일하게 그림자는 꼭 필요한 곳에만 3단계로 제한한�
 
 ### 6.4 아이콘 및 에이전트 상태 인디케이터 (`ui::icons`, `ui::status`)
 
-- **브랜드 아이콘 (`ui::icons`)**: Claude, Codex(OpenAI), Antigravity, OpenCode, Cursor, Pi는 Orca에서 쓰는 자산을 [`ui/icons/orca/`](../crates/krill-app/src/ui/icons/orca/)에 번들한다. Orca의 글리프 경로·색·여백·비율과 PNG 원본을 보존하며 런타임 네트워크 요청은 하지 않는다. Krill 코랄 로고는 `ui::icons::krill_brand_icon`을 사용한다.
+- **브랜드 아이콘 (`ui::icons`)**: Claude, Codex(OpenAI), Antigravity, OpenCode, Cursor, Pi는 Orca에서 쓰는 자산을 [`ui/icons/orca/`](../crates/krill-ui/src/ui/icons/orca/)에 번들한다. Orca의 글리프 경로·색·여백·비율과 PNG 원본을 보존하며 런타임 네트워크 요청은 하지 않는다. Krill 코랄 로고는 `ui::icons::krill_brand_icon`을 사용한다.
 - **Krill 브랜드 마크 (`ui::icons::krill_brand_icon(size_px, p)`, `ui::icons::brand_mark_tile(size_px)`)**:
   - 마크는 코랄 크릴 하나로 통일한다(데스크톱·메뉴 막대 모노·모바일·웹). 사용처: 사이드바 헤더("Krill" 앞, `ICON_MD`), 빈 작업 공간 히어로(`brand_mark_tile`, 남색 `#08090e` 둥근 상자 `RADIUS_LG` 안 코랄 마크), 메뉴 막대(모노 크릴), 모바일 PWA·웹 랜딩(같은 크릴 SVG).
   - 색: 다크 바탕 `KRILL_CORAL` `#ff5238`, 라이트 바탕 `KRILL_CORAL_LIGHT` `#d63a24`(흰 바탕 4.68:1; `#ff5238`은 3.09:1). `krill_brand_icon`이 팔레트 바탕에 맞춰 고르고(`ui::icons::krill_coral(p)`), `brand_mark_tile`은 바탕이 늘 남색이라 `#ff5238`을 쓴다.
@@ -291,10 +291,10 @@ Orca와 동일하게 그림자는 꼭 필요한 곳에만 3단계로 제한한�
 
 ### 6.5 프로바이더 아이콘 (Provider & Agent Icons — OWE-875)
 
-프로바이더(`ProviderKind`: Claude, Codex, Antigravity, OpenCode)나 에이전트(`claude`, `codex`, `agy` / `antigravity`, `opencode`, `cursor` / `cursor-agent`, `pi`, 커스텀 에이전트)가 표기되는 모든 화면 지점은 [`ui/icons.rs`](../crates/krill-app/src/ui/icons.rs)의 공용 브랜드 아이콘 헬퍼와 **토큰화된 아이콘 크기(`ICON_*`)**를 사용한다. Codex·OpenCode·Pi의 단색 글리프는 Orca처럼 주변 텍스트의 전경색을 따른다. `ProviderKind::Gemini`는 제거된 wire tombstone(계정·사용량 화면에 미표시)이라 빈 박스로 두고, 미분류·제거된 에이전트 ID는 앰버 문자 폴백으로 그린다. 에이전트 ID·전경 프로세스 이름·제목의 독립된 `pi`/`π` 표기를 공용 `ui::status`에서 식별한다.
+프로바이더(`ProviderKind`: Claude, Codex, Antigravity, OpenCode)나 에이전트(`claude`, `codex`, `agy` / `antigravity`, `opencode`, `cursor` / `cursor-agent`, `pi`, 커스텀 에이전트)가 표기되는 모든 화면 지점은 [`ui/icons.rs`](../crates/krill-ui/src/ui/icons.rs)의 공용 브랜드 아이콘 헬퍼와 **토큰화된 아이콘 크기(`ICON_*`)**를 사용한다. Codex·OpenCode·Pi의 단색 글리프는 Orca처럼 주변 텍스트의 전경색을 따른다. `ProviderKind::Gemini`는 제거된 wire tombstone(계정·사용량 화면에 미표시)이라 빈 박스로 두고, 미분류·제거된 에이전트 ID는 앰버 문자 폴백으로 그린다. 에이전트 ID·전경 프로세스 이름·제목의 독립된 `pi`/`π` 표기를 공용 `ui::status`에서 식별한다.
 
 1. **Orca 자산 및 테마 처리**:
-   - 자산은 Orca의 `components/status-bar/icons.tsx`, `lib/agent-icon-glyphs.tsx`, `src/shared/agent-icons/`에서 가져와 [`ui/icons/orca/`](../crates/krill-app/src/ui/icons/orca/)에 보관한다. [`sources.json`](../crates/krill-app/src/ui/icons/orca/sources.json)에 원본 리비전·경로·변환 내용·SHA-256을 기록하고 MIT 라이선스를 함께 보존한다.
+   - 자산은 Orca의 `components/status-bar/icons.tsx`, `lib/agent-icon-glyphs.tsx`, `src/shared/agent-icons/`에서 가져와 [`ui/icons/orca/`](../crates/krill-ui/src/ui/icons/orca/)에 보관한다. [`sources.json`](../crates/krill-ui/src/ui/icons/orca/sources.json)에 원본 리비전·경로·변환 내용·SHA-256을 기록하고 MIT 라이선스를 함께 보존한다.
    - **Claude**는 Orca의 Clay 스파크, **Codex (OpenAI)**는 24×24 블로섬 글리프, **OpenCode**는 내부 블록 투명도 0.28을 포함한 글리프, **Pi**는 단색 π 글리프를 쓴다. JSX를 SVG로 옮길 때 경로·fill·viewBox를 그대로 유지한다.
    - Codex·OpenCode·Pi는 `currentColor`를 테마·선택·비활성 전경색에 맞춰 그린다. Claude는 `#D97757`을 유지한다. **Antigravity·Cursor**는 Orca의 PNG 원본을 RGB 이미지로 그린다. 경로를 다시 그리거나 별도 하이라이트를 합성하지 않는다.
    - SVG의 viewBox·내부 여백·가로세로비와 PNG 비율을 유지한다. 토큰 크기의 상자 안에 맞추고, 꽉 채우려고 자르거나 늘이지 않는다.
@@ -384,18 +384,18 @@ UI 화면·스크린샷·PR을 검토할 때 아래 기준으로 판단한다.
 
 ### 이 가이드에 명시되지 않은 경우 (When This Guide Is Silent)
 
-1. `crates/krill-app/src/` 안의 가장 가까운 인접(sibling) 화면 코드를 확인하고 그 패턴을 따른다.
-2. [`crates/krill-app/src/ui/`](../crates/krill-app/src/ui/mod.rs)와 `gpui-component`에 이미 준비된 프리미티브가 있는지 확인한다.
-3. 색·치수·시각 문법 질문이면 [`ui/theme.rs`](../crates/krill-app/src/ui/theme.rs)(라이트·다크 모두)에 시맨틱 토큰으로 추가한다.
+1. 데스크톱 UI 크레이트(`crates/krill-ui`, `crates/krill-app-core`, `crates/krill-app-shell`, `crates/krill-bots-ui`) 안의 가장 가까운 인접(sibling) 화면 코드를 확인하고 그 패턴을 따른다.
+2. [`crates/krill-ui/src/ui/`](../crates/krill-ui/src/ui/mod.rs)와 `gpui-component`에 이미 준비된 프리미티브가 있는지 확인한다.
+3. 색·치수·시각 문법 질문이면 [`ui/theme.rs`](../crates/krill-ui/src/ui/theme.rs)(라이트·다크 모두)에 시맨틱 토큰으로 추가한다.
 4. 위 세 단계로도 해결되지 않거나 새 기능 노출 여부가 모호하면 임의로 발명하지 않고 사용자에게 먼저 묻는다.
 
 ---
 
 ## 9. 기계적 강제 (Automated Enforcement)
 
-이 디자인 시스템은 문서에만 머물지 않고 `scripts/check.sh`(`cargo nextest run -p krill-app`)에서 자동으로 검증된다([`crates/krill-app/src/ui/theme.rs`](../crates/krill-app/src/ui/theme.rs) 테스트 모듈):
+이 디자인 시스템은 문서에만 머물지 않고 `scripts/check.sh`(`cargo nextest run -p krill-ui`)에서 자동으로 검증된다([`crates/krill-ui/src/ui/theme.rs`](../crates/krill-ui/src/ui/theme.rs) 테스트 모듈):
 
-1. **생 색상 및 임의 픽셀 글자 크기 차단 (`no_raw_colors_or_arbitrary_font_sizes_outside_ui_module`)**: `crates/krill-app/src/` 아래의 모든 `.rs` 파일(`src/ui/` 및 터미널 셀 렌더러 `src/terminal.rs` 제외)을 스캔하여 `gpui::rgb(`, `gpui::hsla(`, `gpui::black(`, `gpui::white(`, `gpui::transparent_black(`, `gpui::red(` / `green(` / `blue(` / `yellow(`, `ui::hex(`, `ui::hexa(`, 비수식 `hex(0x` / `hexa(0x`, 비허용 그림자 단계(`.shadow_xs(` / `.shadow_sm(` / `.shadow_md(` / `.shadow_xl(` / `.shadow_2xl(`), `.text_size(px(` 호출이 발견되면 테스트가 즉시 실패한다.
+1. **생 색상 및 임의 픽셀 글자 크기 차단 (`no_raw_colors_or_arbitrary_font_sizes_outside_ui_module`)**: 데스크톱 UI 크레이트(`crates/krill-ui`, `crates/krill-app-core`, `crates/krill-app-shell`, `crates/krill-bots-ui`, `crates/krill-app`) 아래의 모든 `.rs` 파일(`crates/krill-ui/src/ui/` 및 터미널 셀 렌더러 `crates/krill-app-core/src/terminal.rs` 제외)을 스캔하여 `gpui::rgb(`, `gpui::hsla(`, `gpui::black(`, `gpui::white(`, `gpui::transparent_black(`, `gpui::red(` / `green(` / `blue(` / `yellow(`, `ui::hex(`, `ui::hexa(`, 비수식 `hex(0x` / `hexa(0x`, 비허용 그림자 단계(`.shadow_xs(` / `.shadow_sm(` / `.shadow_md(` / `.shadow_xl(` / `.shadow_2xl(`), `.text_size(px(` 호출이 발견되면 테스트가 즉시 실패한다.
 2. **문서-코드 토큰 동기화 검증 (`styleguide_doc_stays_in_sync_with_palette_and_tokens`)**: `Palette`의 모든 시맨틱 색 필드와 타이포그래피·반경·간격·프리미티브 식별자가 이 문서(`docs/STYLEGUIDE.md`)에 빠짐없이 문서화되어 있는지 검사한다.
 3. **Orca 패리티 토큰 회귀 검사 (`orca_parity_tokens`, `palettes_distinguish_light_and_dark_surfaces`)**: 라이트·다크 대비와 주요 치수 상수가 흔들리지 않도록 보장한다.
 4. **대비 회귀 검사 (`text_tokens_meet_wcag_aa_on_every_surface`, `focus_ring_meets_non_text_contrast_on_workspace_surfaces`)**: §3.1.1의 글자·표면 조합이 WCAG 4.5:1 미만으로 떨어지거나 워크스페이스 포커스 링 대비가 3.0:1(또는 `sidebar` 위 `border` 대비 2.25:1) 미만으로 떨어지면 실패한다.

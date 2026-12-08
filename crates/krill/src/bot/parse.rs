@@ -4003,6 +4003,18 @@ fn parse_schedules(args: &[String], default_bot: Option<&str>) -> Result<BotComm
             let prompt = prompt
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| CliError::usage("schedules add requires --prompt <text>"))?;
+            let timezone = match timezone {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        validate_schedule_timezone(trimmed)?;
+                        Some(trimmed.to_owned())
+                    }
+                }
+                None => None,
+            };
             Ok(BotCommand::SchedulesAdd {
                 bot: require_bot(bot, default_bot, "schedules add")?,
                 id,
@@ -4519,4 +4531,196 @@ fn parse_import_external(args: &[String]) -> Result<BotCommand, CliError> {
         apply,
         json,
     })
+}
+
+fn validate_schedule_timezone(spec: &str) -> Result<(), CliError> {
+    if spec.eq_ignore_ascii_case("UTC")
+        || spec.eq_ignore_ascii_case("Z")
+        || spec.eq_ignore_ascii_case("GMT")
+        || spec.eq_ignore_ascii_case("local")
+        || matches!(spec, "Etc/UTC" | "Etc/GMT" | "Etc/Universal")
+        || is_valid_fixed_tz_offset(spec)
+        || is_known_fallback_iana_tz(spec)
+    {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if is_valid_unix_zoneinfo(spec) {
+        return Ok(());
+    }
+    Err(CliError::usage(format!(
+        "unrecognized timezone '{spec}'; expected an IANA zone (e.g. Asia/Seoul, America/New_York), UTC, local, or fixed offset (+09:00)"
+    )))
+}
+
+fn is_valid_fixed_tz_offset(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let s = trimmed
+        .strip_prefix("UTC")
+        .or_else(|| trimmed.strip_prefix("GMT"))
+        .unwrap_or(trimmed);
+    let rest = match s.as_bytes().first().copied() {
+        Some(b'+' | b'-') => s.get(1..).unwrap_or_default(),
+        _ => return false,
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let (hours_str, mins_str) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (rest.get(..2).unwrap_or("0"), rest.get(2..).unwrap_or("0"))
+    } else if rest.len() <= 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (rest, "0")
+    } else {
+        return false;
+    };
+    let Ok(hours) = hours_str.parse::<u32>() else {
+        return false;
+    };
+    let Ok(mins) = mins_str.parse::<u32>() else {
+        return false;
+    };
+    hours <= 23 && mins <= 59
+}
+
+fn is_known_fallback_iana_tz(tz: &str) -> bool {
+    matches!(
+        tz,
+        "Asia/Seoul"
+            | "Asia/Tokyo"
+            | "Asia/Shanghai"
+            | "Asia/Singapore"
+            | "Asia/Hong_Kong"
+            | "Asia/Taipei"
+            | "Asia/Bangkok"
+            | "Asia/Jakarta"
+            | "Asia/Kolkata"
+            | "Asia/Dubai"
+            | "Europe/London"
+            | "Europe/Berlin"
+            | "Europe/Paris"
+            | "Europe/Amsterdam"
+            | "Europe/Madrid"
+            | "Europe/Rome"
+            | "Europe/Zurich"
+            | "Australia/Sydney"
+            | "Australia/Melbourne"
+            | "Pacific/Auckland"
+            | "Pacific/Honolulu"
+            | "America/Los_Angeles"
+            | "America/Vancouver"
+            | "US/Pacific"
+            | "America/Denver"
+            | "America/Phoenix"
+            | "US/Mountain"
+            | "America/Chicago"
+            | "America/Mexico_City"
+            | "US/Central"
+            | "America/New_York"
+            | "America/Toronto"
+            | "US/Eastern"
+            | "America/Sao_Paulo"
+    )
+}
+
+#[cfg(unix)]
+fn is_valid_unix_zoneinfo(tz: &str) -> bool {
+    use std::io::Read as _;
+    let safe = !tz.is_empty()
+        && tz.len() <= 128
+        && !tz.starts_with('/')
+        && !tz.contains("..")
+        && !tz.contains('\\')
+        && tz
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.'));
+    if !safe {
+        return false;
+    }
+    for base in [
+        "/usr/share/zoneinfo",
+        "/var/db/timezone/zoneinfo",
+        "/usr/share/lib/zoneinfo",
+    ] {
+        let path = std::path::Path::new(base).join(tz);
+        let Ok(mut file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut magic = [0u8; 4];
+        if file.read_exact(&mut magic).is_ok() && &magic == b"TZif" {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod schedule_tz_parse_tests {
+    use super::*;
+
+    #[test]
+    fn schedules_add_validates_timezone_and_rejects_unknown_zones() {
+        for valid in [
+            "UTC",
+            "local",
+            "Asia/Seoul",
+            "America/New_York",
+            "+09:00",
+            "-04:30",
+        ] {
+            let cmd = parse_command(
+                &[
+                    "schedules".to_owned(),
+                    "add".to_owned(),
+                    "--bot".to_owned(),
+                    "mybot".to_owned(),
+                    "--name".to_owned(),
+                    "Daily".to_owned(),
+                    "--cron".to_owned(),
+                    "0 9 * * *".to_owned(),
+                    "--prompt".to_owned(),
+                    "hello".to_owned(),
+                    "--timezone".to_owned(),
+                    valid.to_owned(),
+                ],
+                None,
+            );
+            assert!(
+                cmd.is_ok(),
+                "expected --timezone {valid} to succeed: {cmd:?}"
+            );
+        }
+
+        for invalid in [
+            "Mars/Phobos",
+            "America/Not_A_City",
+            "UTC+29:00",
+            "../etc/passwd",
+        ] {
+            let err = parse_command(
+                &[
+                    "schedules".to_owned(),
+                    "add".to_owned(),
+                    "--bot".to_owned(),
+                    "mybot".to_owned(),
+                    "--name".to_owned(),
+                    "Daily".to_owned(),
+                    "--cron".to_owned(),
+                    "0 9 * * *".to_owned(),
+                    "--prompt".to_owned(),
+                    "hello".to_owned(),
+                    "--timezone".to_owned(),
+                    invalid.to_owned(),
+                ],
+                None,
+            )
+            .expect_err("unrecognized --timezone must fail at parse time");
+            assert!(
+                err.message.contains("unrecognized timezone"),
+                "unexpected error message for '{invalid}': {}",
+                err.message
+            );
+        }
+    }
 }

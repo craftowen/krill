@@ -908,7 +908,12 @@ pub fn bot_upcoming_with_extras(
     let bot_tz = bot
         .schedules
         .iter()
-        .find_map(|s| s.timezone.clone())
+        .find_map(|s| {
+            s.timezone
+                .as_deref()
+                .filter(|tz| cron_calendar_for_tz(0, Some(tz)).is_ok())
+                .map(ToOwned::to_owned)
+        })
         .or_else(local_tz);
     let tz = bot_tz.as_deref();
     let look_next = bot.look_around.enabled.then(|| {
@@ -990,6 +995,7 @@ fn resolve_local_minute_utc(local_min: i64, tz: Option<&str>) -> Vec<i64> {
 /// Computes the next UTC Unix ms after `now_secs` when `cron` fires in `tz`, re-evaluating the
 /// target timestamp's UTC offset across DST spring-forward and fall-back transitions (MB-36).
 fn next_cron_utc_ms(cron: &Cron, now_secs: u64, tz: Option<&str>) -> Option<u64> {
+    cron_calendar_for_tz(now_secs, tz).ok()?;
     let now_min = i64::try_from(now_secs / 60).ok()?;
     let off = tz_offset_minutes(now_secs, tz);
     let now_local = now_min.checked_add(off)?;
@@ -1243,25 +1249,27 @@ pub fn local_tz() -> Option<String> {
     {
         if let Ok(target) = std::fs::read_link("/etc/localtime") {
             let target = target.to_string_lossy();
-            if let Some((_, name)) = target.split_once("zoneinfo/") {
+            if let Some((_, name)) = target.split_once("zoneinfo/")
+                && cron_calendar_for_tz(0, Some(name)).is_ok()
+            {
                 return Some(name.to_owned());
             }
         }
-        if let Ok(env_tz) = std::env::var("TZ") {
-            let trimmed = env_tz.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("local") {
-                return Some(trimmed.to_owned());
-            }
+        if let Ok(env_tz) = std::env::var("TZ")
+            && let Some(tz) = resolve_env_tz_override(&env_tz)
+            && cron_calendar_for_tz(0, Some(tz)).is_ok()
+        {
+            return Some(tz.to_owned());
         }
         None
     }
     #[cfg(windows)]
     {
-        if let Ok(env_tz) = std::env::var("TZ") {
-            let trimmed = env_tz.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("local") {
-                return Some(trimmed.to_owned());
-            }
+        if let Ok(env_tz) = std::env::var("TZ")
+            && let Some(tz) = resolve_env_tz_override(&env_tz)
+            && cron_calendar_for_tz(0, Some(tz)).is_ok()
+        {
+            return Some(tz.to_owned());
         }
         windows_local_offset_secs().map(format_fixed_offset_secs)
     }
@@ -1273,6 +1281,7 @@ pub fn local_tz() -> Option<String> {
 
 fn resolve_env_tz_override(env_tz: &str) -> Option<&str> {
     let trimmed = env_tz.trim();
+    let trimmed = trimmed.strip_prefix(':').unwrap_or(trimmed).trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
         None
     } else {
@@ -1281,12 +1290,17 @@ fn resolve_env_tz_override(env_tz: &str) -> Option<&str> {
 }
 
 /// Computes `[minute, hour, day, month, weekday]` (`weekday` 0=Sun..6=Sat) in `tz` (default UTC).
+/// Returns `InvalidInput` when `tz` is non-empty and unrecognized.
 pub fn cron_calendar_for_tz(unix_secs: u64, tz: Option<&str>) -> io::Result<[u32; 5]> {
     let raw = tz.map(str::trim).filter(|s| !s.is_empty());
     let Some(spec) = raw else {
         return crate::sys::cron_calendar(unix_secs);
     };
-    if matches!(spec, "UTC" | "Z" | "GMT" | "Etc/UTC" | "Etc/GMT") {
+    if spec.eq_ignore_ascii_case("UTC")
+        || spec.eq_ignore_ascii_case("Z")
+        || spec.eq_ignore_ascii_case("GMT")
+        || matches!(spec, "Etc/UTC" | "Etc/GMT" | "Etc/Universal")
+    {
         return crate::sys::cron_calendar(unix_secs);
     }
     if let Some(offset_secs) = parse_fixed_offset_secs(spec) {
@@ -1302,8 +1316,9 @@ pub fn cron_calendar_for_tz(unix_secs: u64, tz: Option<&str>) -> io::Result<[u32
             }
             if let Ok(env_tz) = std::env::var("TZ")
                 && let Some(tz) = resolve_env_tz_override(&env_tz)
+                && let Ok(cal) = cron_calendar_for_tz(unix_secs, Some(tz))
             {
-                return cron_calendar_for_tz(unix_secs, Some(tz));
+                return Ok(cal);
             }
             return crate::sys::cron_calendar(unix_secs);
         }
@@ -1327,8 +1342,9 @@ pub fn cron_calendar_for_tz(unix_secs: u64, tz: Option<&str>) -> io::Result<[u32
         if spec.eq_ignore_ascii_case("local") {
             if let Ok(env_tz) = std::env::var("TZ")
                 && let Some(tz) = resolve_env_tz_override(&env_tz)
+                && let Ok(cal) = cron_calendar_for_tz(unix_secs, Some(tz))
             {
-                return cron_calendar_for_tz(unix_secs, Some(tz));
+                return Ok(cal);
             }
             if let Some(offset) = windows_local_offset_secs() {
                 return calendar_from_offset(unix_secs, offset);
@@ -1339,7 +1355,12 @@ pub fn cron_calendar_for_tz(unix_secs: u64, tz: Option<&str>) -> io::Result<[u32
     if let Some(offset_secs) = fallback_iana_fixed_offset(spec) {
         return calendar_from_offset(unix_secs, offset_secs);
     }
-    crate::sys::cron_calendar(unix_secs)
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "unrecognized timezone '{spec}'; expected an IANA zone (e.g. Asia/Seoul, America/New_York), UTC, local, or fixed offset (+09:00)"
+        ),
+    ))
 }
 
 #[cfg(any(windows, test))]
@@ -1380,21 +1401,41 @@ fn parse_windows_active_time_bias_secs(reg_output: &str) -> Option<i64> {
 
 #[cfg(windows)]
 fn windows_local_offset_secs() -> Option<i64> {
-    let out = krill_proto::os::background_command("reg")
-        .args([
-            "query",
-            r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
-            "/v",
-            "ActiveTimeBias",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static CACHE: Mutex<Option<(Instant, Option<i64>)>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(60);
+
+    if let Ok(guard) = CACHE.lock()
+        && let Some((captured_at, cached)) = *guard
+        && captured_at.elapsed() < TTL
+    {
+        return cached;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_windows_active_time_bias_secs(&text)
+
+    let queried = (|| {
+        let out = krill_proto::os::background_command("reg")
+            .args([
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
+                "/v",
+                "ActiveTimeBias",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_windows_active_time_bias_secs(&text)
+    })();
+
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), queried));
+    }
+    queried
 }
 
 fn calendar_from_offset(unix_secs: u64, offset_secs: i64) -> io::Result<[u32; 5]> {
@@ -1812,14 +1853,21 @@ fn posix_tz_offset_secs(posix: &str, unix_secs: i64) -> Option<i64> {
 fn fallback_iana_fixed_offset(tz: &str) -> Option<i64> {
     match tz {
         "Asia/Seoul" | "Asia/Tokyo" => Some(9 * 3_600),
-        "Asia/Shanghai" | "Asia/Singapore" | "Asia/Hong_Kong" => Some(8 * 3_600),
+        "Asia/Shanghai" | "Asia/Singapore" | "Asia/Hong_Kong" | "Asia/Taipei" => Some(8 * 3_600),
+        "Asia/Bangkok" | "Asia/Jakarta" => Some(7 * 3_600),
         "Asia/Kolkata" => Some(5 * 3_600 + 1_800),
+        "Asia/Dubai" => Some(4 * 3_600),
         "Europe/London" => Some(0),
-        "Europe/Berlin" | "Europe/Paris" => Some(3_600),
-        "America/Los_Angeles" => Some(-8 * 3_600),
-        "America/Denver" => Some(-7 * 3_600),
-        "America/Chicago" => Some(-6 * 3_600),
-        "America/New_York" => Some(-5 * 3_600),
+        "Europe/Berlin" | "Europe/Paris" | "Europe/Amsterdam" | "Europe/Madrid" | "Europe/Rome"
+        | "Europe/Zurich" => Some(3_600),
+        "Australia/Sydney" | "Australia/Melbourne" => Some(10 * 3_600),
+        "Pacific/Auckland" => Some(12 * 3_600),
+        "Pacific/Honolulu" => Some(-10 * 3_600),
+        "America/Los_Angeles" | "America/Vancouver" | "US/Pacific" => Some(-8 * 3_600),
+        "America/Denver" | "America/Phoenix" | "US/Mountain" => Some(-7 * 3_600),
+        "America/Chicago" | "America/Mexico_City" | "US/Central" => Some(-6 * 3_600),
+        "America/New_York" | "America/Toronto" | "US/Eastern" => Some(-5 * 3_600),
+        "America/Sao_Paulo" => Some(-3 * 3_600),
         _ => None,
     }
 }
@@ -2425,6 +2473,52 @@ mod tests {
         assert_eq!(resolve_env_tz_override(" local "), None);
         assert_eq!(resolve_env_tz_override("\tLocal\n"), None);
         assert_eq!(resolve_env_tz_override("Asia/Seoul"), Some("Asia/Seoul"));
+        assert_eq!(resolve_env_tz_override(":Asia/Seoul"), Some("Asia/Seoul"));
         assert_eq!(resolve_env_tz_override("  UTC+09:00  "), Some("UTC+09:00"));
+    }
+
+    #[test]
+    fn cron_calendar_for_tz_rejects_unrecognized_timezones_and_accepts_standard_forms() {
+        let utc_secs = 1_795_133_700;
+        for valid in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("UTC"),
+            Some("utc"),
+            Some("GMT"),
+            Some("Etc/UTC"),
+            Some("local"),
+            Some("LOCAL"),
+            Some("+09:00"),
+            Some("-04:00"),
+            Some("UTC+9"),
+            Some("Asia/Seoul"),
+            Some("America/New_York"),
+        ] {
+            assert!(
+                cron_calendar_for_tz(utc_secs, valid).is_ok(),
+                "expected valid timezone {valid:?} to succeed"
+            );
+        }
+
+        for invalid in [
+            "Mars/Phobos",
+            "Not/A_Real_Zone",
+            "America/Not_A_City",
+            "PST999",
+            "UTC+25:00",
+            "../etc/passwd",
+        ] {
+            let err = cron_calendar_for_tz(utc_secs, Some(invalid))
+                .expect_err("unrecognized timezone must return an error instead of UTC");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let cron = Cron::parse("0 9 * * *").unwrap();
+            assert_eq!(
+                next_cron_utc_ms(&cron, utc_secs, Some(invalid)),
+                None,
+                "invalid timezone '{invalid}' must not schedule at UTC"
+            );
+        }
     }
 }

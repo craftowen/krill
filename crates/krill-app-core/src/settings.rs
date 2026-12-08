@@ -133,13 +133,18 @@ impl<'de> Deserialize<'de> for LanguageChoice {
     }
 }
 
-/// 창 표면 스타일 선택. 기본값은 `Glass`(애플 글래스), 단색 화면을 원하면 `Classic`을 고른다.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 창 표면 스타일 선택. macOS 기본값은 `Glass`(글래스), 그 외 플랫폼 기본값은 `Classic`(단색)이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WindowStyle {
-    #[default]
     Glass,
     Classic,
+}
+
+impl Default for WindowStyle {
+    fn default() -> Self {
+        default_window_style()
+    }
 }
 
 /// 테마 선택. 기본값은 `Dark`이며, `System`은 적용 시점의 OS 모양을 따른다.
@@ -239,8 +244,8 @@ pub struct Settings {
     /// 프로그래밍 합자 켜기/끄기(기본 false). 커서·선택 경계에서는 자동으로 분리한다.
     #[serde(default)]
     pub terminal_font_ligatures: bool,
-    /// 창 표면 스타일(`glass` 기본 / `classic` 단색).
-    #[serde(default)]
+    /// 창 표면 스타일(macOS `glass` 기본 / 그 외 `classic` 단색).
+    #[serde(default = "default_window_style")]
     pub window_style: WindowStyle,
     /// 창 배경 흐림(macOS vibrancy / Windows blur). macOS에서는 프로 스튜디오 스모크 글라스 기본값으로 켠다.
     #[serde(default = "default_window_blur")]
@@ -457,6 +462,15 @@ const fn default_terminal_scroll_speed() -> f32 {
     DEFAULT_TERMINAL_SCROLL_SPEED
 }
 
+#[must_use]
+pub const fn default_window_style() -> WindowStyle {
+    if cfg!(target_os = "macos") {
+        WindowStyle::Glass
+    } else {
+        WindowStyle::Classic
+    }
+}
+
 const fn default_window_blur() -> bool {
     cfg!(target_os = "macos")
 }
@@ -559,7 +573,7 @@ impl Default for Settings {
             terminal_cell_width: DEFAULT_TERMINAL_CELL_WIDTH,
             terminal_scroll_speed: DEFAULT_TERMINAL_SCROLL_SPEED,
             terminal_font_ligatures: false,
-            window_style: WindowStyle::Glass,
+            window_style: default_window_style(),
             window_blur: default_window_blur(),
             unfocused_pane_veil: DEFAULT_UNFOCUSED_PANE_VEIL,
             terminal_cursor_shape: TerminalCursorShape::Block,
@@ -1891,10 +1905,10 @@ pub fn terminal_opacity_alpha(cx: &App) -> f32 {
     f32::from(terminal_opacity_pct(cx)) / 100.
 }
 
-/// 창 표면 스타일(`Glass` 기본 / `Classic` 단색). `init` 전이면 `Glass`.
+/// 창 표면 스타일(macOS `Glass` 기본 / 그 외 `Classic` 단색). `init` 전이면 플랫폼 기본값.
 pub fn window_style(cx: &App) -> WindowStyle {
     cx.try_global::<Config>()
-        .map_or(WindowStyle::Glass, |c| c.settings.window_style)
+        .map_or_else(default_window_style, |c| c.settings.window_style)
 }
 
 /// 애플 글래스 스타일이 켜져 있는지 여부.
@@ -1928,9 +1942,16 @@ pub fn effective_terminal_opacity_pct(cx: &App) -> u8 {
     }
 }
 
-/// 크롬(사이드바·타이틀바·패널·상태바·모달)에 글래스 반투명을 입힐지 여부.
+/// 크롬(사이드바·타이틀바·패널·상태바·모달)에 글래스 반투명을 입힐지 판별한다.
+/// `Classic` 모드에서는 터미널 투명도용 `window_blur`를 켜더라도 56% 반투명 크롬을 그리지 않는다.
+#[must_use]
+pub const fn chrome_translucent_for(style: WindowStyle, _blur: bool) -> bool {
+    matches!(style, WindowStyle::Glass)
+}
+
+/// 현재 설정에서 크롬(사이드바·타이틀바·패널·상태바·모달)에 글래스 반투명을 입힐지 여부.
 pub fn chrome_translucent(cx: &App) -> bool {
-    glass_enabled(cx) || window_blur(cx) || effective_terminal_opacity_pct(cx) < 100
+    chrome_translucent_for(window_style(cx), window_blur(cx))
 }
 
 /// `effective_terminal_opacity_pct`의 알파값(`0.5..=1.0`).
@@ -2493,6 +2514,8 @@ fn apply(cx: &mut App) {
     let blur_changed = previous.is_none_or(|p| {
         effective_window_blur_for(p.window_style, p.window_blur)
             != effective_window_blur_for(next.window_style, next.window_blur)
+            || p.window_style != next.window_style
+            || p.window_blur != next.window_blur
     });
     let appearance_changed = previous.is_none_or(|p| p != next);
     if language_changed {
@@ -8167,9 +8190,16 @@ impl SettingsView {
                         layout::switch(
                             p,
                             "window-blur-toggle",
-                            s.window_blur,
+                            effective_window_blur_for(s.window_style, s.window_blur),
                             false,
-                            |next, _, cx| edit(cx, move |s| s.window_blur = next),
+                            |next, _, cx| {
+                                edit(cx, move |s| {
+                                    s.window_blur = next;
+                                    if !next && s.window_style == WindowStyle::Glass {
+                                        s.window_style = WindowStyle::Classic;
+                                    }
+                                });
+                            },
                         )
                         .aria_label(text::WINDOW_BLUR.get()),
                     ),
@@ -14029,6 +14059,25 @@ mod host_fence_tests {
         assert!(accept_account_mutation_reply(&local, 3, &local, 3));
         assert!(!accept_account_mutation_reply(&studio, 3, &local, 3));
         assert!(!accept_account_mutation_reply(&local, 4, &local, 3));
+    }
+
+    #[test]
+    fn window_style_and_chrome_translucent_follow_platform_and_classic_solid_rules() {
+        let expected_default = if cfg!(target_os = "macos") {
+            WindowStyle::Glass
+        } else {
+            WindowStyle::Classic
+        };
+        assert_eq!(default_window_style(), expected_default);
+        assert_eq!(WindowStyle::default(), expected_default);
+        assert_eq!(Settings::default().window_style, expected_default);
+        assert!(chrome_translucent_for(WindowStyle::Glass, false));
+        assert!(chrome_translucent_for(WindowStyle::Glass, true));
+        assert!(!chrome_translucent_for(WindowStyle::Classic, false));
+        assert!(!chrome_translucent_for(WindowStyle::Classic, true));
+        assert!(effective_window_blur_for(WindowStyle::Glass, false));
+        assert!(!effective_window_blur_for(WindowStyle::Classic, false));
+        assert!(effective_window_blur_for(WindowStyle::Classic, true));
     }
 
     #[gpui::test]

@@ -8155,6 +8155,7 @@ impl Shell {
         krill_app_core::ui::titlebar_chrome(header, "sidebar-titlebar-chrome", window, cx)
     }
 
+    #[inline(never)]
     fn render_tree(
         &mut self,
         node: &PaneTree,
@@ -8162,13 +8163,45 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Pre-render every leaf pane at recursion depth 0 before assembling the recursive split
+        // tree so `render_pane` -> `render_pane_chat_overlay` -> `render_chat_composer` never
+        // executes on top of `MAX_SPLIT_DEPTH` `render_tree` stack frames.
+        let mut leaf_ids = Vec::new();
+        let mut stack = vec![node];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                PaneTree::Leaf(id) => leaf_ids.push(*id),
+                PaneTree::Split { first, second, .. } => {
+                    stack.push(second);
+                    stack.push(first);
+                }
+            }
+        }
+        let mut rendered_leaves = std::collections::HashMap::with_capacity(leaf_ids.len());
+        for id in leaf_ids {
+            let el = if self.uses_cached_pane_view(id, cx) {
+                self.render_cached_pane(id, cx)
+            } else {
+                self.pane_views.remove(&id);
+                self.render_pane(id, window, cx)
+            };
+            rendered_leaves.insert(id, el);
+        }
+        self.assemble_split_tree(node, path, &mut rendered_leaves, cx)
+    }
+
+    fn assemble_split_tree(
+        &mut self,
+        node: &PaneTree,
+        path: &mut Vec<Branch>,
+        rendered_leaves: &mut std::collections::HashMap<PaneId, AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (axis, ratio, first, second) = match node {
             PaneTree::Leaf(id) => {
-                if self.uses_cached_pane_view(*id, cx) {
-                    return self.render_cached_pane(*id, cx);
-                }
-                self.pane_views.remove(id);
-                return self.render_pane(*id, window, cx);
+                return rendered_leaves
+                    .remove(id)
+                    .unwrap_or_else(|| div().into_any_element());
             }
             PaneTree::Split {
                 axis,
@@ -8179,10 +8212,10 @@ impl Shell {
         };
         let mine = path.clone();
         path.push(Branch::First);
-        let first = self.render_tree(first, path, window, cx);
+        let first = self.assemble_split_tree(first, path, rendered_leaves, cx);
         path.pop();
         path.push(Branch::Second);
-        let second = self.render_tree(second, path, window, cx);
+        let second = self.assemble_split_tree(second, path, rendered_leaves, cx);
         path.pop();
 
         let dragging = self.active_split_drag.as_ref() == Some(&mine);
@@ -8506,6 +8539,7 @@ impl Shell {
         out
     }
 
+    #[inline(never)]
     fn render_pane(
         &mut self,
         id: PaneId,
@@ -9688,6 +9722,16 @@ fn column_divider_bg(palette: &krill_app_core::ui::Palette, translucent: bool) -
     krill_app_core::ui::smoked_glass_chrome(palette.sidebar, translucent, is_dark)
 }
 
+/// 좌측 사이드바 분할선 배경색: 글래스 모드에서는 스모크 글래스 크롬을 채워 창 뒤 화면이 비치지 않게 하고,
+/// 클래식 모드(`!translucent`)에서는 투명하게 두어 `worktree_sidebar` 옆에 4px `sidebar` 줄이 생기지 않게 한다.
+fn sidebar_divider_bg(palette: &krill_app_core::ui::Palette, translucent: bool) -> gpui::Hsla {
+    if translucent {
+        column_divider_bg(palette, true)
+    } else {
+        krill_app_core::ui::transparent()
+    }
+}
+
 /// 분할선. 더블클릭하면 분할은 50:50, 사이드바·우측 패널은 기본 너비로 되돌린다.
 fn divider(
     id: ElementId,
@@ -10066,6 +10110,7 @@ impl Render for Shell {
             krill_app_core::ui::smoked_glass_chrome(p.worktree_sidebar, translucent, is_dark);
         let panel_column_bg =
             krill_app_core::ui::smoked_glass_chrome(sidebar_bg, translucent, is_dark);
+        let left_divider_bg = sidebar_divider_bg(p, translucent);
         let divider_bg = column_divider_bg(p, translucent);
         let show_sidebar_tools = self.sidebar_scope != SidebarScope::Projects;
         let show_sidebar_projects = self.sidebar_scope != SidebarScope::Tools;
@@ -10842,7 +10887,7 @@ impl Render for Shell {
                             "divider-sidebar".into(),
                             Drag::Sidebar,
                             Axis::Horizontal,
-                            divider_bg,
+                            left_divider_bg,
                             cx,
                         ))
                     })
@@ -10998,10 +11043,10 @@ impl Render for Shell {
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
+                                .child(view)
                                 .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(
                                     krill_app_core::ui::smoked_glass_bevel(translucent, is_dark),
-                                ))
-                                .child(view),
+                                )),
                         ),
                 )
             }))
@@ -12101,5 +12146,63 @@ mod overlay_blocking_tests {
                 assert!(s.add_project.is_none());
             });
         });
+    }
+
+    #[test]
+    fn deep_split_chat_overlays_render_without_overflow() {
+        let handle = std::thread::Builder::new()
+            .name("deep-split-chat-2mib".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut cx = TestAppContext::single();
+                let (view, vcx) = open(&mut cx, state_path("deep-split-chat-overlays"));
+                vcx.update(|_, cx| {
+                    view.update(cx, |s, cx| {
+                        for step in 0..krill_app_core::layout::MAX_SPLIT_DEPTH {
+                            let axis = if step % 2 == 0 {
+                                super::Axis::Horizontal
+                            } else {
+                                super::Axis::Vertical
+                            };
+                            s.layout.split(axis);
+                        }
+                        let panes = s.layout.visible();
+                        assert_eq!(panes.len(), krill_app_core::layout::MAX_SPLIT_DEPTH + 1);
+                        for (idx, pane) in panes.into_iter().enumerate() {
+                            s.layout
+                                .set_session(pane, SessionId(100 + u64::try_from(idx).unwrap()));
+                            s.layout.set_chat_view(pane, true);
+                        }
+                        s.pane_renders.clear();
+                        cx.notify();
+                    });
+                });
+                vcx.update(|window, _| window.refresh());
+                vcx.run_until_parked();
+                let rendered_count =
+                    view.read_with(vcx, |s, _| s.pane_renders.values().copied().sum::<usize>());
+                assert!(
+                    rendered_count > krill_app_core::layout::MAX_SPLIT_DEPTH,
+                    "expected all {} deep-split chat panes to render without stack overflow, got {rendered_count}",
+                    krill_app_core::layout::MAX_SPLIT_DEPTH + 1
+                );
+
+                for palette in [
+                    &krill_app_core::ui::MIDNIGHT,
+                    &krill_app_core::ui::DARK,
+                    &krill_app_core::ui::LIGHT,
+                ] {
+                    assert_eq!(
+                        super::sidebar_divider_bg(palette, false),
+                        krill_app_core::ui::transparent()
+                    );
+                    assert_eq!(
+                        super::sidebar_divider_bg(palette, true),
+                        super::column_divider_bg(palette, true)
+                    );
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

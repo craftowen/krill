@@ -131,6 +131,53 @@ pub fn run_claims_once(run: &ScheduleRun) -> bool {
     run.trigger.as_deref() != Some("manual") && !is_skipped_phase(&run.phase)
 }
 
+/// Internal `event_keys` metadata prefix recording a run's millisecond start timestamp so
+/// same-minute recreated `once` automations distinguish incarnations without altering `ScheduleRun` wire fields.
+pub const RUN_STARTED_AT_MS_PREFIX: &str = "krill:started_at_ms=";
+
+/// Extracts the millisecond start timestamp recorded on `run` (`0` if absent).
+#[must_use]
+pub fn run_started_at_ms(run: &ScheduleRun) -> u64 {
+    run.event_keys
+        .iter()
+        .find_map(|k| {
+            k.strip_prefix(RUN_STARTED_AT_MS_PREFIX)?
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// Records `started_at_ms` in `run.event_keys` when non-zero.
+pub fn record_run_started_at_ms(run: &mut ScheduleRun, started_at_ms: u64) {
+    if started_at_ms == 0 {
+        return;
+    }
+    run.event_keys
+        .retain(|k| !k.starts_with(RUN_STARTED_AT_MS_PREFIX));
+    run.event_keys
+        .insert(0, format!("{RUN_STARTED_AT_MS_PREFIX}{started_at_ms}"));
+}
+
+/// Returns `true` when `run` belongs to the schedule incarnation created at `created_at_ms`.
+/// Compares `run_started_at_ms(run) >= created_ms` when both are non-zero, falling back to
+/// [`run_at_or_after_creation`] minute granularity only for legacy records without a millisecond timestamp.
+#[must_use]
+pub fn run_belongs_to_creation(run: &ScheduleRun, created_at_ms: Option<u64>) -> bool {
+    match created_at_ms {
+        Some(created_ms) if created_ms > 0 => {
+            let started_ms = run_started_at_ms(run);
+            if started_ms > 0 {
+                started_ms >= created_ms
+            } else {
+                run_at_or_after_creation(run.minute, Some(created_ms))
+            }
+        }
+        Some(created_ms) => run_at_or_after_creation(run.minute, Some(created_ms)),
+        None => true,
+    }
+}
+
 /// Returns `true` when a run recorded at `run_minute` could belong to a schedule incarnation
 /// created at `created_at_ms`. Runs recorded in earlier epoch minutes (`run_minute < created_at_ms / 60_000`)
 /// belong to a previous incarnation of the same schedule ID and are ignored, while same-minute runs
@@ -156,7 +203,7 @@ pub fn once_claimed(runs: &[ScheduleRun]) -> bool {
 pub fn once_claimed_since(runs: &[ScheduleRun], created_at_ms: Option<u64>) -> bool {
     let relevant: Vec<ScheduleRun> = runs
         .iter()
-        .filter(|run| run_at_or_after_creation(run.minute, created_at_ms))
+        .filter(|run| run_belongs_to_creation(run, created_at_ms))
         .cloned()
         .collect();
     once_claimed(&relevant)
@@ -179,7 +226,7 @@ pub fn once_run_finished(runs: &[ScheduleRun]) -> bool {
 pub fn once_run_finished_since(runs: &[ScheduleRun], created_at_ms: Option<u64>) -> bool {
     let relevant: Vec<ScheduleRun> = runs
         .iter()
-        .filter(|run| run_at_or_after_creation(run.minute, created_at_ms))
+        .filter(|run| run_belongs_to_creation(run, created_at_ms))
         .cloned()
         .collect();
     once_run_finished(&relevant)
@@ -188,20 +235,29 @@ pub fn once_run_finished_since(runs: &[ScheduleRun], created_at_ms: Option<u64>)
 /// Whether the given event delivery key already reached this run (directly or folded).
 #[must_use]
 pub fn run_has_event(run: &ScheduleRun, key: &str) -> bool {
-    run.event_key.as_deref() == Some(key) || run.event_keys.iter().any(|k| k == key)
+    !key.starts_with(RUN_STARTED_AT_MS_PREFIX)
+        && (run.event_key.as_deref() == Some(key)
+            || run
+                .event_keys
+                .iter()
+                .any(|k| !k.starts_with(RUN_STARTED_AT_MS_PREFIX) && k == key))
 }
 
 /// Records an event key on `run`, folding prior keys into `event_keys` up to [`MAX_RUN_EVENT_KEYS`].
 pub fn fold_event_key(run: &mut ScheduleRun, key: String) {
-    if run_has_event(run, &key) {
+    if key.starts_with(RUN_STARTED_AT_MS_PREFIX) || run_has_event(run, &key) {
         return;
     }
     if let Some(prev) = run.event_key.replace(key) {
+        let started_ms = run_started_at_ms(run);
+        run.event_keys
+            .retain(|k| !k.starts_with(RUN_STARTED_AT_MS_PREFIX));
         run.event_keys.push(prev);
         if run.event_keys.len() > MAX_RUN_EVENT_KEYS {
             let excess = run.event_keys.len().saturating_sub(MAX_RUN_EVENT_KEYS);
             run.event_keys.drain(..excess);
         }
+        record_run_started_at_ms(run, started_ms);
     }
 }
 
@@ -979,5 +1035,25 @@ mod once_recreation_tests {
         // Legacy entries without created_at_ms preserve previous behavior.
         assert!(once_claimed_since(&old_finished, None));
         assert!(once_run_finished_since(&old_finished, None));
+
+        // Same-minute recreated once schedule ignores an earlier run from the same UTC minute
+        // when started_at_ms < new created_at_ms.
+        let mut earlier_same_min = old_finished;
+        for r in &mut earlier_same_min {
+            record_run_started_at_ms(r, 100_u64 * 60_000 + 10_000);
+        }
+        let recreated_same_min_ms = Some(100_u64 * 60_000 + 30_000);
+        assert!(!run_belongs_to_creation(
+            &earlier_same_min[0],
+            recreated_same_min_ms
+        ));
+        assert!(!once_claimed_since(
+            &earlier_same_min,
+            recreated_same_min_ms
+        ));
+        assert!(!once_run_finished_since(
+            &earlier_same_min,
+            recreated_same_min_ms
+        ));
     }
 }

@@ -918,15 +918,20 @@ impl Shell {
         }
     }
 
-    /// 받아쓰기 대상 입력칸이 지금 포커스 칸에 보이는지.
-    fn is_voice_target_active(&self, target: &VoiceComposerTarget) -> bool {
+    /// 받아쓰기 대상 입력칸이 지금 포커스 칸에 실제로 보이는지.
+    fn is_voice_target_active(&self, target: &VoiceComposerTarget, cx: &gpui::App) -> bool {
         let Some(pane) = self.layout.focused() else {
             return false;
         };
         match target {
-            VoiceComposerTarget::Chat(key) => self.chat_key(pane).as_ref() == Some(key),
+            VoiceComposerTarget::Chat(key) => {
+                self.layout.file(pane).is_none()
+                    && self.is_pane_chat_view(pane, cx)
+                    && self.chat_key(pane).as_ref() == Some(key)
+            }
             VoiceComposerTarget::Group(key) => {
-                self.layout.host(pane) == &key.host
+                self.layout.file(pane).is_none()
+                    && self.layout.host(pane) == &key.host
                     && self.layout.group_pane(pane).is_some_and(|gp| {
                         gp.group_id == key.group_id && gp.thread_id == key.thread_id
                     })
@@ -941,10 +946,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // 모달·대시보드가 열려 있거나 대상이 다른 칸이면 글만 넣고 포커스는 옮기지 않는다.
+        // 모달·대시보드가 열려 있거나 대상이 다른 칸/터미널 보기면 글만 넣고 포커스는 옮기지 않는다.
         let should_focus = !self.has_blocking_overlay()
             && self.dashboard.is_none()
-            && self.is_voice_target_active(target);
+            && self.is_voice_target_active(target, cx);
         let input: Option<Entity<TextareaState>> = match target {
             VoiceComposerTarget::Chat(key) => {
                 self.chat.inputs.get(key).map(|(input, _)| input.clone())
@@ -1460,6 +1465,40 @@ mod tests {
                     ..
                 }
             ));
+        });
+    }
+
+    #[gpui::test]
+    fn completed_voice_dictation_does_not_steal_focus_when_switched_to_terminal_view(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open(cx, state_path("voice-terminal-view-no-focus-steal"));
+        let session = krill_proto::SessionId(77);
+        let key = (krill_app_core::hosts::HostId::Local, session);
+        let target = VoiceComposerTarget::Chat(key.clone());
+
+        cx.update(|window, cx| {
+            view.update(cx, |s, cx| {
+                let pane = s.layout.focused().unwrap();
+                s.layout.set_session(pane, session);
+                s.layout.set_chat_view(pane, true);
+                let input = s.ensure_chat_input(key.clone(), window, cx);
+                assert!(s.is_voice_target_active(&target, cx));
+
+                // Switch pane back to Terminal view and focus the terminal handle.
+                s.layout.set_chat_view(pane, false);
+                window.focus(&s.focus, cx);
+                assert!(s.focus.is_focused(window));
+                assert!(!s.is_voice_target_active(&target, cx));
+
+                assert!(s.insert_voice_text(&target, "dictated words", window, cx));
+                assert_eq!(input.read(cx).value().as_ref(), "dictated words");
+                assert!(
+                    s.focus.is_focused(window),
+                    "inserting completed dictation while in Terminal view must not steal terminal focus"
+                );
+                assert!(!input.read(cx).focus_handle(cx).is_focused(window));
+            });
         });
     }
 }

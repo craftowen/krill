@@ -5227,6 +5227,9 @@ impl Registry {
         if let Some(dir) = self.state_dir() {
             crate::bots::chat_log::remove_log(&dir, id);
         }
+        if let Some(bots) = self.bots_if_configured() {
+            bots.runtime.on_chat_session_cleared(id);
+        }
         res
     }
 
@@ -5426,14 +5429,11 @@ impl Registry {
             }
         }
 
-        let launched_at = self.agents.launched_at(id);
         // A shell-launched agent has no launch record; its transcript cannot predate its process.
-        // Windows `start_us` counts from 1601, 11,644,473,600 s before the Unix epoch.
-        #[cfg(windows)]
-        let launched_at = launched_at.or_else(|| {
-            let start = crate::sys::start_us(fg_pid?).ok()?;
-            (start / 1_000_000).checked_sub(11_644_473_600)
-        });
+        let launched_at = self
+            .agents
+            .launched_at(id)
+            .or_else(|| process_launched_at_secs(fg_pid));
         let min_birth = match (launched_at, cleared.cleared_at) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -7288,6 +7288,37 @@ impl Registry {
         Ok(())
     }
 
+    fn idle_mail_composer_ready(&self, session: SessionId, status_agent: &str, tap: &Tap) -> bool {
+        let stored_profile = self
+            .agents
+            .stored(session)
+            .ok()
+            .flatten()
+            .map(|s| s.profile);
+        let raw_agent = stored_profile
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .or((!status_agent.is_empty()).then_some(status_agent));
+        if let Some(agent) = raw_agent {
+            let canon = krill_proto::agent::canonical_id(agent);
+            if prompt_delivery::has_structured_composer(canon) {
+                let screen = tap.capture().0;
+                if krill_proto::screen::agy::auth_login_screen(&screen) {
+                    return false;
+                }
+                let plain = prompt_delivery::screen_plain_text(&screen);
+                if prompt_delivery::blocking_or_loading_screen(canon, &plain) {
+                    return false;
+                }
+                return !matches!(
+                    prompt_delivery::composer_state(canon, &screen),
+                    prompt_delivery::ComposerState::HasDraft(_)
+                );
+            }
+        }
+        true
+    }
+
     fn wait_for_idle_mail_prompt(&self, session: SessionId, epoch: u64, tap: &Tap) -> bool {
         const MIN_DONE_AGE_NS: u64 = 250_000_000;
         const MIN_QUIET_MS: u64 = 200;
@@ -7304,10 +7335,15 @@ impl Registry {
                 return false;
             }
             let done_age_ns = status::now_ns().saturating_sub(epoch);
-            if (done_age_ns >= MIN_DONE_AGE_NS && tap.quiet_ms() >= MIN_QUIET_MS)
-                || started.elapsed() >= MAX_SETTLE
-            {
-                return true;
+            let settled = (done_age_ns >= MIN_DONE_AGE_NS && tap.quiet_ms() >= MIN_QUIET_MS)
+                || started.elapsed() >= MAX_SETTLE;
+            if settled {
+                if self.idle_mail_composer_ready(session, &current.agent, tap) {
+                    return true;
+                }
+                if started.elapsed() >= MAX_SETTLE {
+                    return false;
+                }
             }
             std::thread::sleep(POLL);
         }
@@ -7474,11 +7510,37 @@ impl Registry {
             OrchAction::WorkerStartFailed {
                 dispatch_id,
                 reason,
-            } => OrchestrationStore::mutate(&dir, |s| s.worker_start_failed(&dispatch_id, &reason))
-                .map(|dispatch| {
-                    self.notify_orch();
-                    OrchResponse::DispatchV2(Box::new(dispatch))
-                }),
+            } => OrchestrationStore::mutate(&dir, |s| {
+                let dispatch = s.worker_start_failed(&dispatch_id, &reason)?;
+                let orphan_session = (dispatch.session_origin
+                    == krill_proto::orchestration::DispatchSessionOrigin::Created)
+                    .then_some(dispatch.session_id)
+                    .flatten()
+                    .filter(|&sid| {
+                        !s.dispatches.iter().any(|other| {
+                            other.id != dispatch.id
+                                && other.status
+                                    == krill_proto::orchestration::DispatchStatus::Active
+                                && other.session_id == Some(sid)
+                        })
+                    })
+                    .map(SessionId);
+                Ok((dispatch, orphan_session))
+            })
+            .map(|(dispatch, orphan_session)| {
+                if let Some(orphan) = orphan_session {
+                    self.close(
+                        &Peer {
+                            pid: None,
+                            scope: Scope::Full,
+                        },
+                        orphan,
+                    )
+                    .ok();
+                }
+                self.notify_orch();
+                OrchResponse::DispatchV2(Box::new(dispatch))
+            }),
             OrchAction::ManageWorker {
                 worker_or_dispatch,
                 operation,
@@ -7736,15 +7798,14 @@ impl Registry {
                 release,
                 archived_output,
             } => OrchestrationStore::mutate(&dir, |s| {
+                let mut result = s.stop_or_release_worker(&worker_or_dispatch, release)?;
                 if let Some(text) = archived_output
-                    && let Some(stored) =
-                        s.dispatches.iter_mut().rev().find(|d| {
-                            d.id == worker_or_dispatch || d.worker_name == worker_or_dispatch
-                        })
+                    && let Some(stored) = s.dispatches.iter_mut().find(|d| d.id == result.id)
                 {
-                    stored.archived_output = Some(text);
+                    stored.archived_output = Some(text.clone());
+                    result.archived_output = Some(text);
                 }
-                s.stop_or_release_worker(&worker_or_dispatch, release)
+                Ok(result)
             })
             .map(|d| {
                 self.notify_orch();
@@ -7785,6 +7846,34 @@ impl Registry {
 
 fn os(e: &io::Error) -> Failure {
     Failure::Os(e.raw_os_error().unwrap_or(libc::EIO))
+}
+
+/// Fallback Unix-epoch launch timestamp (in seconds) derived from a foreground process start time.
+/// Windows `start_us` counts from 1601 (11,644,473,600 s before the Unix epoch); macOS `start_us`
+/// is already Unix epoch microseconds; Linux `start_us` is boot-relative so we subtract `process_age`.
+fn process_launched_at_secs(fg_pid: Option<u32>) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let start = crate::sys::start_us(fg_pid?).ok()?;
+        (start / 1_000_000).checked_sub(11_644_473_600)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::sys::start_us(fg_pid?).ok().map(|us| us / 1_000_000)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let age = crate::sys::process_age(fg_pid?).ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(now.saturating_sub(age).as_secs().saturating_sub(1))
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = fg_pid;
+        None
+    }
 }
 
 fn rewind_io_err(e: &io::Error) -> Failure {
@@ -10966,5 +11055,270 @@ mod spawn_observability_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_mail_refuses_structured_composer_with_active_user_draft_and_delivers_once_empty()
+    -> io::Result<()> {
+        use krill_proto::orchestration::{MessageType, OrchestrationStore, SendParams};
+        use std::io::{Read as _, Write as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-idle-mail-draft-guard-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+        let reg = Registry::new(None, Some(&dir));
+        let id = SessionId(701);
+        let mut pty_peer = reg.insert_dummy_session_for_test(id, dir.clone())?;
+        pty_peer.set_nonblocking(true)?;
+        reg.agents.remember_session(
+            id,
+            &control::AgentLaunch {
+                profile: "claude".into(),
+                permission: krill_proto::agent::Permission::Manual,
+            },
+            None,
+            b"/tmp".to_vec(),
+            None,
+        )?;
+
+        let run = OrchestrationStore::mutate(&dir, |s| {
+            let run = s.create_run("draft-guard", Some(id.0))?;
+            s.send_message(&SendParams {
+                from: "worker-1".into(),
+                to: "coordinator".into(),
+                msg_type: MessageType::Status,
+                summary: "ready".into(),
+                body: "details".into(),
+                run_id: Some(run.id.clone()),
+                task_id: None,
+                dispatch_id: None,
+                outcome: None,
+                reply_to: None,
+            })?;
+            Ok(run)
+        })?;
+
+        let border = "─".repeat(32);
+        pty_peer
+            .write_all(format!("{border}\r\n❯ my unfinished draft\r\n{border}\r\n").as_bytes())?;
+        let tap = reg
+            .tap(
+                &Peer {
+                    pid: None,
+                    scope: Scope::Full,
+                },
+                id,
+            )
+            .unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !matches!(
+            prompt_delivery::composer_state("claude", &tap.capture().0),
+            prompt_delivery::ComposerState::HasDraft(_)
+        ) {
+            assert!(
+                Instant::now() < wait_deadline,
+                "draft composer did not render"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let done_ev = HookEvent {
+            id: hook::EventId {
+                pid: std::process::id(),
+                unix_ns: 1,
+            },
+            agent: "claude".into(),
+            ppid: 0,
+            input: hook::Input::Complete,
+            payload: br#"{"hook_event_name":"Stop"}"#.to_vec(),
+        };
+        reg.status.hook(&[(id, &done_ev)])?;
+
+        reg.notify_idle_orchestration_mail_for(&dir, Some(id))?;
+        let mut buf = [0_u8; 256];
+        assert_eq!(
+            pty_peer.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "idle mail pointer must not overwrite or submit an active user draft"
+        );
+        assert!(
+            OrchestrationStore::load(&dir)?
+                .idle_mail_notified
+                .is_empty()
+        );
+
+        // Clear the user draft so the composer is empty -> pointer now delivers cleanly.
+        pty_peer.write_all(format!("\x1b[2J\x1b[H{border}\r\n❯ \r\n{border}\r\n").as_bytes())?;
+        let wait_empty = Instant::now() + Duration::from_secs(2);
+        while prompt_delivery::composer_state("claude", &tap.capture().0)
+            != prompt_delivery::ComposerState::Empty
+        {
+            assert!(Instant::now() < wait_empty, "empty composer did not render");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        reg.notify_idle_orchestration_mail_for(&dir, Some(id))?;
+        let n = pty_peer.read(&mut buf)?;
+        let text = String::from_utf8_lossy(buf.get(..n).unwrap());
+        assert!(text.contains("[Krill orchestration] Unread mail."));
+        assert!(text.contains(&run.id));
+
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_start_failed_closes_unshared_owned_session_and_keeps_borrowed_session()
+    -> io::Result<()> {
+        use krill_proto::holder::VERSION;
+        use krill_proto::orchestration::{DispatchSessionOrigin, OrchAction, OrchestrationStore};
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-worker-start-failed-close-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let (daemon_end, holder_end) = UnixStream::pair()?;
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for m in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: std::process::id(),
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&m.encode().unwrap(), &[])?;
+        }
+        let (holder, link, _, _) = Holder::connect(OwnedFd::from(daemon_end))?;
+        let reg = Arc::new(Registry::new(Some((holder, Vec::new())), Some(&dir)));
+        let reader_reg = Arc::clone(&reg);
+        let reader = std::thread::spawn(move || reader_reg.run_holder(link));
+        let closed_ids = Arc::new(Mutex::new(Vec::new()));
+        let closed_sink = Arc::clone(&closed_ids);
+        let holder_worker = std::thread::spawn(move || {
+            while let Ok(Some(pkt)) = holder_link.recv() {
+                let Ok(msg) = ToHolder::decode(pkt.frame()) else {
+                    break;
+                };
+                match msg {
+                    ToHolder::Terminate { req, id } => {
+                        lock(&closed_sink).push(id);
+                        if holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .is_err()
+                        {
+                            break;
+                        }
+                        holder_link
+                            .send(&FromHolder::Exited { id, status: 0 }.encode().unwrap(), &[])
+                            .ok();
+                    }
+                    ToHolder::Release { req, .. } => {
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .ok();
+                        break;
+                    }
+                    ToHolder::Kill { req, .. } | ToHolder::HoldListener { req, .. } => {
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .ok();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let owned_sid = SessionId(711);
+        let borrowed_sid = SessionId(712);
+        let _owned_pty = reg.insert_dummy_session_for_test(owned_sid, dir.clone())?;
+        let _borrowed_pty = reg.insert_dummy_session_for_test(borrowed_sid, dir.clone())?;
+
+        let (owned_disp_id, borrowed_disp_id) = OrchestrationStore::mutate(&dir, |s| {
+            let run = s.create_run("fail-cleanup", None)?;
+            let mut owned = s.start_worker(
+                &run.id,
+                None,
+                "w-owned",
+                "claude",
+                Some(owned_sid.0),
+                "/tmp",
+                "p1",
+            )?;
+            owned.session_origin = DispatchSessionOrigin::Created;
+            if let Some(d) = s.dispatches.iter_mut().find(|d| d.id == owned.id) {
+                d.session_origin = DispatchSessionOrigin::Created;
+            }
+            let borrowed = s.start_worker(
+                &run.id,
+                None,
+                "w-borrowed",
+                "claude",
+                Some(borrowed_sid.0),
+                "/tmp",
+                "p2",
+            )?;
+            if let Some(d) = s.dispatches.iter_mut().find(|d| d.id == borrowed.id) {
+                d.session_origin = DispatchSessionOrigin::Borrowed;
+            }
+            Ok((owned.id, borrowed.id))
+        })?;
+
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        reg.orchestration(
+            &peer,
+            OrchAction::WorkerStartFailed {
+                dispatch_id: owned_disp_id,
+                reason: "boot auth required".into(),
+            },
+        )
+        .unwrap();
+        reg.orchestration(
+            &peer,
+            OrchAction::WorkerStartFailed {
+                dispatch_id: borrowed_disp_id,
+                reason: "boot failed".into(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*lock(&closed_ids), vec![owned_sid]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&reg.state).sessions.contains_key(&owned_sid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!lock(&reg.state).sessions.contains_key(&owned_sid));
+        assert!(lock(&reg.state).sessions.contains_key(&borrowed_sid));
+
+        drop(reg);
+        holder_worker.join().ok();
+        reader.join().ok();
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn process_launched_at_secs_derives_valid_unix_epoch_seconds_for_live_process() {
+        assert_eq!(process_launched_at_secs(None), None);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let birth = process_launched_at_secs(Some(std::process::id()))
+            .expect("live process start timestamp must resolve to Unix epoch seconds");
+        assert!(
+            birth <= now.saturating_add(1) && birth.saturating_add(86_400) >= now,
+            "expected recent Unix-epoch second timestamp near {now}, got {birth}"
+        );
     }
 }

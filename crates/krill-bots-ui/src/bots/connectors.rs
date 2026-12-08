@@ -558,16 +558,34 @@ impl View {
         let handle = self.window_handle;
         for slot in [
             &mut self.connectors.tg_token,
+            &mut self.connectors.tg_chats,
+            &mut self.connectors.tg_users,
+            &mut self.connectors.tg_member,
             &mut self.connectors.slack_app_token,
             &mut self.connectors.slack_bot_token,
+            &mut self.connectors.slack_channels,
+            &mut self.connectors.slack_users,
+            &mut self.connectors.slack_member,
             &mut self.connectors.discord_token,
+            &mut self.connectors.discord_guilds,
+            &mut self.connectors.discord_channels,
+            &mut self.connectors.discord_users,
+            &mut self.connectors.discord_member,
             &mut self.connectors.google_oauth_json,
+            &mut self.connectors.google_poll,
             &mut self.connectors.github_token,
+            &mut self.connectors.github_repos,
+            &mut self.connectors.github_poll,
             &mut self.connectors.linear_api_key,
+            &mut self.connectors.linear_teams,
+            &mut self.connectors.linear_poll,
             &mut self.connectors.composio_api_key,
             &mut self.connectors.pairing_code_input,
         ] {
             clear_input_on_window(slot, handle, cx);
+        }
+        if self.connectors.pairing_code_input.is_none() {
+            self.connectors.pairing_sub = None;
         }
     }
 

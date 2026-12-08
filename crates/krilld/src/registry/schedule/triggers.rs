@@ -14,7 +14,7 @@ use krill_proto::schedule::{
     AutomationEventTrigger, AutomationIncomingEvent, FireEventRequest, FireEventResponse,
     MAX_AUTOMATION_EVENT_TEXT_LENGTH, MAX_WEBHOOK_BODY_BYTES, ScheduleRun as Run, Schedules,
     decode_secret_hash, is_valid_hook_id, load_runs, matches_event, once_claimed_since,
-    once_run_finished_since, run_at_or_after_creation, run_has_event,
+    once_run_finished_since, run_belongs_to_creation, run_has_event,
 };
 pub use krill_proto::schedule::{WEBHOOK_SECRETS_FILE, WebhookSecrets};
 
@@ -305,18 +305,26 @@ impl Registry {
 
     /// Dispatches an incoming event with optional webhook authentication credentials.
     pub fn fire_event_request(&self, req: &FireEventRequest) -> io::Result<FireEventResponse> {
+        self.fire_event_request_with_failures(req)
+            .map(|(resp, _)| resp)
+    }
+
+    fn fire_event_request_with_failures(
+        &self,
+        req: &FireEventRequest,
+    ) -> io::Result<(FireEventResponse, usize)> {
         let Some(dir) = self.dir.as_deref() else {
-            return Ok(FireEventResponse::default());
+            return Ok((FireEventResponse::default(), 0));
         };
         if *lock(&self.upgrading) {
-            return Ok(FireEventResponse::default());
+            return Ok((FireEventResponse::default(), 0));
         }
         if self
             .holder
             .as_ref()
             .is_some_and(|holder| !holder.is_connected())
         {
-            return Ok(FireEventResponse::default());
+            return Ok((FireEventResponse::default(), 0));
         }
         let now_ms = u64::try_from(
             SystemTime::now()
@@ -333,6 +341,7 @@ impl Registry {
         let mut journal = Journal::open(dir)?;
         let mut history = load_runs(dir)?;
         let mut response = FireEventResponse::default();
+        let mut failed_count = 0_usize;
         let mut completed_once: Vec<(String, Option<u64>)> = Vec::new();
         let raw_body_slice: &[u8] = req
             .raw_body
@@ -397,8 +406,7 @@ impl Registry {
                 .iter()
                 .filter(|r| {
                     r.id == entry.id
-                        && (entry.once.is_none()
-                            || run_at_or_after_creation(r.minute, entry.created_at_ms))
+                        && (entry.once.is_none() || run_belongs_to_creation(r, entry.created_at_ms))
                 })
                 .cloned()
                 .collect();
@@ -423,6 +431,7 @@ impl Registry {
                 RunExecutionContext {
                     dir,
                     target_minute: minute,
+                    started_at_ms: now_ms,
                     trigger: "event",
                     event_key: req.event.key.clone(),
                     event_summary: Some(event_summary),
@@ -435,14 +444,13 @@ impl Registry {
                 RunOutcomeRecord::Skipped => {
                     response.skipped_ids.push(entry_id);
                 }
-                RunOutcomeRecord::Spawned | RunOutcomeRecord::Failed => {
+                RunOutcomeRecord::Spawned => {
                     response.triggered_ids.push(entry_id.clone());
                     if is_once {
                         let updated_runs: Vec<Run> = history
                             .iter()
                             .filter(|r| {
-                                r.id == entry_id
-                                    && run_at_or_after_creation(r.minute, entry_created_at_ms)
+                                r.id == entry_id && run_belongs_to_creation(r, entry_created_at_ms)
                             })
                             .cloned()
                             .collect();
@@ -451,14 +459,32 @@ impl Registry {
                         }
                     }
                 }
-                RunOutcomeRecord::UpgradeStop => break,
+                RunOutcomeRecord::Failed => {
+                    failed_count = failed_count.saturating_add(1);
+                    if is_once {
+                        let updated_runs: Vec<Run> = history
+                            .iter()
+                            .filter(|r| {
+                                r.id == entry_id && run_belongs_to_creation(r, entry_created_at_ms)
+                            })
+                            .cloned()
+                            .collect();
+                        if once_run_finished_since(&updated_runs, entry_created_at_ms) {
+                            completed_once.push((entry_id, entry_created_at_ms));
+                        }
+                    }
+                }
+                RunOutcomeRecord::UpgradeStop => {
+                    failed_count = failed_count.saturating_add(1);
+                    break;
+                }
             }
         }
 
         if !completed_once.is_empty() {
             cleanup_finished_once_schedules(dir, &completed_once)?;
         }
-        Ok(response)
+        Ok((response, failed_count))
     }
 }
 
@@ -539,8 +565,8 @@ pub fn handle_webhook_http(
         bearer_token,
     };
 
-    match registry.fire_event_request(&req) {
-        Ok(mut resp) => {
+    match registry.fire_event_request_with_failures(&req) {
+        Ok((mut resp, failed_count)) => {
             if !resp.rejected_auth_ids.is_empty() && resp.matched_ids.is_empty() {
                 return (401, r#"{"error":"unauthorized"}"#.to_owned());
             }
@@ -548,6 +574,8 @@ pub fn handle_webhook_http(
             resp.rejected_auth_ids.clear();
             let status = if resp.matched_ids.is_empty() {
                 404
+            } else if failed_count > 0 && resp.triggered_ids.is_empty() {
+                500
             } else {
                 200
             };
@@ -649,8 +677,11 @@ impl LoopbackWebhookServer {
                             if let Err(err) = thread::Builder::new()
                                 .name("krilld-webhook-conn".into())
                                 .spawn(move || {
-                                    let _guard = guard;
-                                    drop(serve_webhook_connection(&reg, stream, request_deadline));
+                                    let res =
+                                        serve_webhook_connection(&reg, &stream, request_deadline);
+                                    drop(guard);
+                                    drop(stream);
+                                    drop(res);
                                 })
                             {
                                 tracing::warn!(
@@ -756,7 +787,7 @@ fn read_http_line_bounded(
 
 fn serve_webhook_connection(
     registry: &Registry,
-    stream: TcpStream,
+    stream: &TcpStream,
     request_deadline: Duration,
 ) -> io::Result<()> {
     let deadline = Instant::now() + request_deadline;
@@ -764,7 +795,7 @@ fn serve_webhook_connection(
     stream.set_read_timeout(Some(request_deadline.min(HTTP_IO_TIMEOUT)))?;
     stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.try_clone()?);
 
     let request_line = match read_http_line_bounded(&mut reader, MAX_HTTP_LINE_BYTES, deadline) {
         Ok(Some(line)) => line,
@@ -1046,6 +1077,30 @@ mod regression_tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].minute, 320);
         assert_eq!(runs[1].minute, 305);
+
+        // 3. Same-minute recreation + sub-minute poll: recreating in minute 320 (+10s) due at
+        //    minute 320 (+20s) is neither auto-deleted at +15s nor blocked by minute 320's claim.
+        let third_created_ms = 60_000 * 320 + 10_000;
+        let third_due_ms = 60_000 * 320 + 20_000;
+        Schedules {
+            schedule: vec![make_once(third_created_ms, third_due_ms)],
+        }
+        .save(&dir.0)
+        .unwrap();
+        registry
+            .poll_schedules(UNIX_EPOCH + Duration::from_secs(60 * 320 + 15))
+            .unwrap();
+        assert_eq!(Schedules::load(&dir.0).unwrap().schedule.len(), 1);
+        registry
+            .poll_schedules(UNIX_EPOCH + Duration::from_secs(60 * 320 + 25))
+            .unwrap();
+        assert!(Schedules::load(&dir.0).unwrap().schedule.is_empty());
+        assert_eq!(
+            krill_proto::schedule::load_coalesced_runs(&dir.0)
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]
@@ -1226,9 +1281,30 @@ mod regression_tests {
         assert!(!body_match.contains("secret-internal-schedule-id"));
         assert!(!body_match.contains("unrelated-sibling-schedule-id"));
 
-        // Authenticated matching payload succeeds with 200 and clears rejected_auth_ids so
-        // unrelated schedule IDs that failed auth are never exposed.
-        let authed_headers = vec![("Authorization".into(), format!("Bearer {secret}"))];
+        // Authenticated matching payload without a holder fails session spawn -> 500, while still
+        // clearing rejected_auth_ids so unrelated schedule IDs that failed auth are never exposed;
+        // deduplicated delivery of an already-recorded key succeeds with 200.
+        let authed_headers = vec![
+            ("Authorization".into(), format!("Bearer {secret}")),
+            ("X-Krill-Delivery".into(), "preauth-deliv-1".into()),
+        ];
+        let (status_fail, body_fail) = handle_webhook_http(
+            &registry,
+            "POST",
+            "/webhooks/filtered_hook",
+            &authed_headers,
+            br#"{"action":"deploy"}"#,
+        );
+        assert_eq!(status_fail, 500);
+        assert!(
+            body_fail.contains("secret-internal-schedule-id"),
+            "{body_fail}"
+        );
+        assert!(
+            !body_fail.contains("unrelated-sibling-schedule-id"),
+            "non-401 HTTP response must clear rejected_auth_ids: {body_fail}"
+        );
+
         let (status_ok, body_ok) = handle_webhook_http(
             &registry,
             "POST",
@@ -1291,6 +1367,17 @@ mod regression_tests {
         .unwrap();
 
         let registry = Arc::new(Registry::new(None, Some(&dir.0)));
+        Journal::open(&dir.0)
+            .unwrap()
+            .append(&Run {
+                id: "recover-job".into(),
+                minute: 1,
+                phase: "finished".into(),
+                trigger: Some("event".into()),
+                event_key: Some("recover-seen".into()),
+                ..Default::default()
+            })
+            .unwrap();
         let server = LoopbackWebhookServer::start(Arc::clone(&registry), 0).unwrap();
         let addr = server.addr();
 
@@ -1302,7 +1389,7 @@ mod regression_tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let req = format!(
-            "POST /webhooks/recover_hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /webhooks/recover_hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nX-Krill-Delivery: recover-seen\r\nContent-Length: 2\r\n\r\n{{}}"
         );
         stream.write_all(req.as_bytes()).unwrap();
         stream.shutdown(std::net::Shutdown::Write).ok();
@@ -1361,10 +1448,14 @@ mod regression_tests {
             ("x-krill-delivery".to_owned(), "evt-dedup-1".to_owned()),
         ];
 
-        // First delivery triggers schedule-a (sibling schedule-b fails auth, cleared from response).
+        // First delivery without a holder records a Failed run (0 Spawned -> HTTP 500), clearing sibling auth failure.
         let (status1, body1) =
             handle_webhook_http(&registry, "POST", "/webhooks/shared_hook", &headers, b"{}");
-        assert_eq!(status1, 200, "first delivery should return 200: {body1}");
+        assert_eq!(
+            status1, 500,
+            "failed spawn with 0 triggered runs must return 500: {body1}"
+        );
+        assert!(!body1.contains("schedule-b"), "{body1}");
 
         // Second delivery with same delivery key is authenticated and matched, but deduplicated/skipped;
         // sibling schedule-b's auth rejection must not turn this into a 401.

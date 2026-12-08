@@ -4584,8 +4584,12 @@ impl Shell {
         let observed_now_ms = self.chat_now_epoch_ms();
         let log = self.chat.logs.entry(key.clone()).or_default();
         if let Some(mut usage) = snap.context_usage {
-            // A window proven larger earlier (e.g. 1M after passing 200k) outlives compaction.
-            if let Some(prev) = &prev_usage
+            // A window proven larger earlier (e.g. 1M after passing 200k) outlives compaction
+            // on the same transcript binding, but never carries across `/clear` or session rebinds.
+            if !replace_carried
+                && same_host
+                && prev_binding == log.binding
+                && let Some(prev) = &prev_usage
                 && prev.model == usage.model
             {
                 usage.context_window_tokens =
@@ -5920,7 +5924,16 @@ impl Shell {
             return;
         }
         let working = agent_state == krill_proto::control::AgentState::Working;
-        if working && matches!(mode, ChatSubmitMode::Auto | ChatSubmitMode::Queue) {
+        let has_pending_paste = self
+            .chat_pane(key)
+            .is_some_and(|pane| self.paste_queue.has_pending_for(pane));
+        let in_flight_delivery = !has_pending_paste
+            && !self.chat.prompt_review.contains(key)
+            && self.chat.prompt_tasks.contains_key(key);
+        if !has_pending_paste
+            && (working || in_flight_delivery)
+            && matches!(mode, ChatSubmitMode::Auto | ChatSubmitMode::Queue)
+        {
             let Some((input, _)) = self.chat.inputs.get(key) else {
                 return;
             };
@@ -10076,5 +10089,299 @@ mod turn_index_guard_tests {
         assert!(ac_dropped.load(Ordering::Acquire));
         assert!(attach_dropped.load(Ordering::Acquire));
         assert!(!other_dropped.load(Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn bot_chat_prompt_rpc_session_started_rebinds_pane_sidebar_bot_and_chat_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::bots::{BotId, BotRpcRequest, BotRpcResponse, BotSessionSummary};
+
+        let (shell, cx) = crate::shell::tests::open(
+            cx,
+            crate::shell::tests::state_path("bot-chat-rpc-session-started-rebind"),
+        );
+        let old_sid = SessionId(410);
+        let new_sid = SessionId(411);
+        let host = krill_app_core::hosts::HostId::Local;
+        let old_key = (host.clone(), old_sid);
+        let new_key = (host.clone(), new_sid);
+        let bot_id = BotId::new("krill-bot").unwrap();
+        let bot_id_rpc = bot_id.clone();
+
+        let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: req_bot,
+                session_id,
+                prompt,
+            } => {
+                assert_eq!(req_bot, &bot_id_rpc);
+                assert_eq!(*session_id, old_sid);
+                assert_eq!(prompt, "auto resume message");
+                Ok(BotRpcResponse::SessionStarted {
+                    bot_id: bot_id_rpc.clone(),
+                    session_id: new_sid,
+                    pid: 9876,
+                })
+            }
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(Vec::new())),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let pane = s.layout.focused().unwrap();
+                s.layout.set_session(pane, old_sid);
+                s.layout.set_chat_view(pane, true);
+                s.sidebar_bots.push(krill_bots_ui::bots::SidebarBot {
+                    host: host.clone(),
+                    id: bot_id.clone(),
+                    name: "Krill Bot".into(),
+                    emoji: None,
+                    avatar: krill_bots_ui::bots::avatar::Avatar::from_fields(
+                        None,
+                        None,
+                        None,
+                        "Krill Bot",
+                    ),
+                    avatar_color: None,
+                    description: String::new(),
+                    slug: "krill-bot".into(),
+                    paused: false,
+                    agent_id: "agy".into(),
+                    permission: krill_proto::agent::Permission::Yolo,
+                    workspace: None,
+                    attention: 0,
+                    items_need_you: 0,
+                    access_requesters: Vec::new(),
+                    sessions: vec![BotSessionSummary {
+                        session_id: old_sid,
+                        bot_id: bot_id.clone(),
+                        link_id: None,
+                        pid: 0,
+                        live: false,
+                        working: false,
+                        label: String::new(),
+                        created_at_ms: 1_000,
+                        kind: krill_proto::bots::BotSessionKind::Home,
+                        last_error: None,
+                    }],
+                    updated_at_ms: 1_000,
+                    schedules: Vec::new(),
+                });
+                let pending_id = 77;
+                s.chat
+                    .pending_prompts
+                    .entry(old_key.clone())
+                    .or_default()
+                    .push(PendingChatPrompt {
+                        id: pending_id,
+                        display_text: "auto resume message".into(),
+                        submitted_payload: "auto resume message".into(),
+                        attachments: Vec::new(),
+                        origin_item: 0,
+                        status: PendingStatus::Sending,
+                        submitted_at_ms: 0,
+                    });
+                let dispatch = PendingDispatch {
+                    key: old_key.clone(),
+                    pane,
+                    session: old_sid,
+                    pending_id,
+                    submitted_payload: "auto resume message".into(),
+                    bytes: b"auto resume message".to_vec(),
+                    modes: krill_proto::term_modes::Modes::default(),
+                    opens_terminal: false,
+                    local_slash: false,
+                    steer: false,
+                };
+                s.start_bot_chat_prompt_rpc(
+                    bot_id.clone(),
+                    rpc.clone(),
+                    dispatch,
+                    Some(&*window),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        shell.read_with(cx, |s, _| {
+            let pane = s.layout.focused().unwrap();
+            assert_eq!(s.layout.session(pane), Some(new_sid));
+            assert!(!s.chat.prompt_tasks.contains_key(&old_key));
+            assert!(!s.chat.prompt_tasks.contains_key(&new_key));
+            assert!(!s.chat.prompt_review.contains(&old_key));
+            assert!(!s.chat.prompt_review.contains(&new_key));
+            let rebound_pending = s
+                .chat
+                .pending_prompts
+                .get(&new_key)
+                .expect("rebound pending");
+            assert_eq!(rebound_pending.len(), 1);
+            assert_eq!(rebound_pending[0].status, PendingStatus::Queued);
+            assert_eq!(s.sidebar_bots[0].sessions[0].session_id, new_sid);
+            assert!(s.sidebar_bots[0].sessions[0].live);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn context_window_tokens_reset_on_rebind_and_replace_but_persist_on_same_binding(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::agent_history::{ChatPollSnapshot, ContextUsageSnapshot};
+        use krill_proto::control::AgentState;
+
+        let (shell, cx) = crate::shell::tests::open(
+            cx,
+            crate::shell::tests::state_path("chat-context-window-rebind-reset"),
+        );
+        let sid = SessionId(510);
+        let host = krill_app_core::hosts::HostId::Local;
+        let key = (host.clone(), sid);
+        let now = std::time::Instant::now();
+
+        let mk_snap =
+            |session_id: &str, path: &str, window_tokens: u64, reset: bool| ChatPollSnapshot {
+                agent: "claude".into(),
+                bound: true,
+                reset,
+                session_id: session_id.into(),
+                transcript_path: path.into(),
+                next_offset: 100,
+                items: Vec::new(),
+                context_usage: Some(ContextUsageSnapshot {
+                    input_tokens: 50_000,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    output_tokens: 1_000,
+                    context_window_tokens: window_tokens,
+                    model: "claude-opus-4-6".into(),
+                    captured_at_ms: 1_000,
+                }),
+            };
+
+        shell.update(cx, |s, _| {
+            // 1. Bind to 1M session.
+            s.apply_chat_poll_for_host_with_state(
+                sid,
+                host.clone(),
+                mk_snap("sess-1m", "/tmp/1m.jsonl", 1_000_000, false),
+                None,
+                AgentState::Done,
+                now,
+            );
+            assert_eq!(
+                s.chat.logs[&key]
+                    .context_usage
+                    .as_ref()
+                    .map(|u| u.context_window_tokens),
+                Some(1_000_000)
+            );
+
+            // 2. Compaction on the SAME transcript binding keeps the proven 1M window.
+            s.apply_chat_poll_for_host_with_state(
+                sid,
+                host.clone(),
+                mk_snap("sess-1m", "/tmp/1m.jsonl", 200_000, true),
+                None,
+                AgentState::Done,
+                now,
+            );
+            assert_eq!(
+                s.chat.logs[&key]
+                    .context_usage
+                    .as_ref()
+                    .map(|u| u.context_window_tokens),
+                Some(1_000_000)
+            );
+
+            // 3. Rebinding to a new 200k transcript binding must NOT inherit 1M.
+            s.apply_chat_poll_for_host_with_state(
+                sid,
+                host.clone(),
+                mk_snap("sess-200k", "/tmp/200k.jsonl", 200_000, true),
+                None,
+                AgentState::Done,
+                now,
+            );
+            assert_eq!(
+                s.chat.logs[&key]
+                    .context_usage
+                    .as_ref()
+                    .map(|u| u.context_window_tokens),
+                Some(200_000)
+            );
+
+            // 4. `replace_on_next_poll` (`/clear` / carried rebind) also drops old 1M window.
+            s.apply_chat_poll_for_host_with_state(
+                sid,
+                host.clone(),
+                mk_snap("sess-200k", "/tmp/200k.jsonl", 1_000_000, false),
+                None,
+                AgentState::Done,
+                now,
+            );
+            s.chat.logs.get_mut(&key).unwrap().replace_on_next_poll = true;
+            s.apply_chat_poll_for_host_with_state(
+                sid,
+                host.clone(),
+                mk_snap("sess-200k", "/tmp/200k.jsonl", 200_000, false),
+                None,
+                AgentState::Done,
+                now,
+            );
+            assert_eq!(
+                s.chat.logs[&key]
+                    .context_usage
+                    .as_ref()
+                    .map(|u| u.context_window_tokens),
+                Some(200_000)
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn submit_chat_prompt_queues_followup_while_previous_prompt_task_is_in_flight(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, cx) = crate::shell::tests::open(
+            cx,
+            crate::shell::tests::state_path("chat-inflight-enter-queues"),
+        );
+        let sid = SessionId(610);
+        let key = (krill_app_core::hosts::HostId::Local, sid);
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let pane = s.layout.focused().unwrap();
+                s.layout.set_session(pane, sid);
+                s.layout.set_chat_view(pane, true);
+                let input = s.ensure_chat_input(key.clone(), window, cx);
+                input.update(cx, |state, cx| {
+                    state.set_value("second follow-up message".to_owned(), window, cx);
+                });
+                // Simulate first prompt delivery still in flight before AgentState turns Working.
+                let inflight = cx.spawn(async move |_, _| {
+                    hold_rx.await.ok();
+                });
+                s.chat.prompt_tasks.insert(key.clone(), inflight);
+
+                s.submit_chat_prompt(&key, window, cx);
+
+                assert_eq!(
+                    input.read(cx).value().as_ref(),
+                    "",
+                    "Enter during in-flight delivery must consume and queue the draft"
+                );
+                let queued = &s.chat.logs[&key].queued_prompts;
+                assert_eq!(queued.len(), 1);
+                assert_eq!(queued[0].display_text, "second follow-up message");
+            });
+        });
     }
 }

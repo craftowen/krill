@@ -2934,17 +2934,34 @@ impl OrchestrationStore {
             .ok_or_else(|| not_found("gate missing"))
     }
 
+    fn resolve_worker_or_dispatch_index(&self, worker_or_dispatch: &str) -> Option<usize> {
+        if let Some(idx) = self
+            .dispatches
+            .iter()
+            .rposition(|d| d.id == worker_or_dispatch)
+        {
+            return Some(idx);
+        }
+        if let Some(ref current_run) = self.current_run_id
+            && let Some(idx) = self
+                .dispatches
+                .iter()
+                .rposition(|d| d.run_id == *current_run && d.worker_name == worker_or_dispatch)
+        {
+            return Some(idx);
+        }
+        self.dispatches
+            .iter()
+            .rposition(|d| d.worker_name == worker_or_dispatch)
+    }
+
     pub fn stop_or_release_worker(
         &mut self,
         worker_or_dispatch: &str,
         release: bool,
     ) -> io::Result<Dispatch> {
         let now = now_ms();
-        let Some(idx) = self
-            .dispatches
-            .iter()
-            .rposition(|d| d.id == worker_or_dispatch || d.worker_name == worker_or_dispatch)
-        else {
+        let Some(idx) = self.resolve_worker_or_dispatch_index(worker_or_dispatch) else {
             return Err(not_found(format!(
                 "worker or dispatch not found: {worker_or_dispatch}"
             )));
@@ -2959,7 +2976,7 @@ impl OrchestrationStore {
             } else if disp.status == DispatchStatus::Active {
                 disp.status = DispatchStatus::Stopped;
             }
-            disp.ended_at_ms = Some(now);
+            disp.ended_at_ms.get_or_insert(now);
             (disp.id.clone(), disp.task_id.clone())
         };
         if let Some(tid) = task_id
@@ -2983,11 +3000,7 @@ impl OrchestrationStore {
     /// inspection/debugging while clearing any active task dispatch lock.
     pub fn retain_worker(&mut self, worker_or_dispatch: &str) -> io::Result<Dispatch> {
         let now = now_ms();
-        let Some(idx) = self
-            .dispatches
-            .iter()
-            .rposition(|d| d.id == worker_or_dispatch || d.worker_name == worker_or_dispatch)
-        else {
+        let Some(idx) = self.resolve_worker_or_dispatch_index(worker_or_dispatch) else {
             return Err(not_found(format!(
                 "worker or dispatch not found: {worker_or_dispatch}"
             )));
@@ -3003,9 +3016,7 @@ impl OrchestrationStore {
             if disp.status == DispatchStatus::Active {
                 disp.status = DispatchStatus::Retained;
             }
-            if disp.ended_at_ms.is_none() {
-                disp.ended_at_ms = Some(now);
-            }
+            disp.ended_at_ms.get_or_insert(now);
             (disp.id.clone(), disp.task_id.clone())
         };
         if let Some(tid) = task_id
@@ -3030,11 +3041,7 @@ impl OrchestrationStore {
     /// rejecting any late `worker_done` from the abandoned dispatch (MK-227).
     pub fn abandon_worker(&mut self, worker_or_dispatch: &str) -> io::Result<Dispatch> {
         let now = now_ms();
-        let Some(idx) = self
-            .dispatches
-            .iter()
-            .rposition(|d| d.id == worker_or_dispatch || d.worker_name == worker_or_dispatch)
-        else {
+        let Some(idx) = self.resolve_worker_or_dispatch_index(worker_or_dispatch) else {
             return Err(not_found(format!(
                 "worker or dispatch not found: {worker_or_dispatch}"
             )));
@@ -3044,7 +3051,7 @@ impl OrchestrationStore {
                 return Err(not_found("dispatch missing"));
             };
             disp.status = DispatchStatus::Abandoned;
-            disp.ended_at_ms = Some(now);
+            disp.ended_at_ms.get_or_insert(now);
             (disp.id.clone(), disp.task_id.clone())
         };
         if let Some(tid) = task_id
@@ -8226,6 +8233,40 @@ mod frame_bound_tests {
         );
 
         fs::remove_dir_all(&root).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn worker_resolution_prefers_current_run_and_release_preserves_ended_at_ms() -> io::Result<()> {
+        let mut store = OrchestrationStore::default();
+        let run1 = store.create_run("run-1", None)?;
+        let disp1 = store.start_worker(&run1.id, None, "shared-w", "claude", None, "/tmp", "p1")?;
+        let run2 = store.create_run("run-2", None)?;
+        let disp2 = store.start_worker(&run2.id, None, "shared-w", "claude", None, "/tmp", "p2")?;
+
+        // Switch current_run_id back to run1: resolving by worker_name must target disp1, not disp2.
+        store.current_run_id = Some(run1.id.clone());
+        let stopped = store.stop_or_release_worker("shared-w", false)?;
+        assert_eq!(stopped.id, disp1.id);
+        assert_eq!(
+            store
+                .dispatches
+                .iter()
+                .find(|d| d.id == disp2.id)
+                .unwrap()
+                .status,
+            DispatchStatus::Active
+        );
+
+        // Releasing an already-ended worker must preserve its original ended_at_ms.
+        if let Some(d1) = store.dispatches.iter_mut().find(|d| d.id == disp1.id) {
+            d1.ended_at_ms = Some(12_345);
+        }
+        let released = store.stop_or_release_worker("shared-w", true)?;
+        assert_eq!(released.id, disp1.id);
+        assert_eq!(released.release_state, DispatchReleaseState::Released);
+        assert_eq!(released.ended_at_ms, Some(12_345));
+
         Ok(())
     }
 }

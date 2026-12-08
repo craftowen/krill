@@ -3125,9 +3125,6 @@ impl Render for Palette {
             .border_color(crate::ui::smoked_glass_border(translucent, is_dark, border))
             .rounded(crate::ui::RADIUS_XL)
             .shadow_lg()
-            .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(
-                crate::ui::smoked_glass_bevel(crate::settings::chrome_translucent(cx), is_dark),
-            ))
             .capture_action(cx.listener(|p, _: &MoveUp, window, cx| {
                 if p.input_is_composing(window, cx) {
                     return;
@@ -3183,7 +3180,16 @@ impl Render for Palette {
             .child(search_bar)
             .children(filter_section)
             .child(list_body)
-            .child(footer);
+            .child(footer)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(crate::ui::smoked_glass_bevel(translucent, is_dark)),
+            );
 
         deferred(
             div()

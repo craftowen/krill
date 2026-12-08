@@ -9144,8 +9144,10 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(switchedTo, 123, "BOT-1: backend auto-resume session_id invokes onSessionSwitch");
       fAuto.dispose();
 
+      const restoredPayloads = [];
+      let sendingDuringRpc = false;
       const sharedCache = new Map([
-        [99, { items: [], offset: 0, generation: "", agent: "agy", bound: false, loaded: false, pages: [], progress: null, notifyComposer: () => {} }],
+        [99, { items: [], offset: 0, generation: "", agent: "agy", bound: false, loaded: false, pages: [], progress: null, notifyComposer: (arg) => { if (arg) restoredPayloads.push(arg); } }],
       ]);
       const fB6 = fixture({
         capabilities: { chat_tail: true, file_attachments: true },
@@ -9155,7 +9157,10 @@ async function unboundEmptyAndVisibilityTransitions() {
         onSendExited: async () => 99,
         attachFile: async () => ({ kind: "file", attachmentId: "b".repeat(32), name: "a.pdf", size: 100 }),
         handler: async (req) => {
-          if (req.action === "prompt") throw Object.assign(Error("disk full"), { definitive: true });
+          if (req.action === "prompt") {
+            sendingDuringRpc = Boolean(sharedCache.get(99)?.sending);
+            throw Object.assign(Error("disk full"), { definitive: true });
+          }
           return { bound: true, agent: "agy", generation: "gb6", items: [], next_offset: 0 };
         },
       });
@@ -9167,9 +9172,51 @@ async function unboundEmptyAndVisibilityTransitions() {
       fB6.input("attach fail");
       fB6.submit();
       await flush();
+      assert.equal(sendingDuringRpc, true, "BOT-6: nextEntry.sending locked to true while resumed attachment RPC is in flight");
+      assert.equal(sharedCache.get(99).sending, false, "BOT-6: nextEntry.sending cleared in finally");
       assert.equal(sharedCache.get(99).progress?.phase, "error", "BOT-6: failed resumed prompt transitions nextEntry.progress to error");
       assert.equal(sharedCache.get(99).progress?.definitive, true, "BOT-6: definitive flag propagated to nextEntry");
+      assert.equal(sharedCache.get(99).attachments?.length, 1, "BOT-6: failed resumed prompt migrates attachments to nextEntry");
+      assert.equal(sharedCache.get(99).attachments?.[0]?.name, "a.pdf");
+      assert.equal(fB6.entry.attachments?.length || 0, 0, "BOT-6: migrated attachments removed from old exited entry");
+      assert.deepEqual(
+        restoredPayloads.map((p) => ({ ...p })),
+        [{ restore: true, text: "attach fail" }],
+        "BOT-6: draft text migrated and restore notification sent to nextEntry",
+      );
       fB6.dispose();
+
+      // Resumed attachment success when old view unmounts during `onSendExited` still awaits `nextEntry.pollNow()`.
+      let nextPollCalls = 0;
+      const pollCache = new Map([
+        [105, { items: [], offset: 0, generation: "", agent: "agy", bound: true, loaded: true, pages: [], progress: null, pollNow: async () => { nextPollCalls++; } }],
+      ]);
+      let fB6Ok;
+      fB6Ok = fixture({
+        capabilities: { chat_tail: true, file_attachments: true },
+        chatCache: pollCache,
+        session: { id: 8, agent: "agy", state: "Exited", exited: true },
+        botSession: true,
+        onSendExited: async () => {
+          fB6Ok.dispose();
+          return 105;
+        },
+        attachFile: async () => ({ kind: "file", attachmentId: "c".repeat(32), name: "ok.pdf", size: 64 }),
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? { bound: true, agent: "agy", generation: "gb6ok", items: [], next_offset: 0 }
+            : { sent: true },
+      });
+      await flush();
+      const okPicker = fB6Ok.root.descendants().find((n) => n.tag === "input" && n.type === "file");
+      okPicker.files = [{ name: "ok.pdf", type: "application/pdf", size: 64 }];
+      okPicker.dispatchEvent(new Event("change"));
+      await flush();
+      fB6Ok.input("resumed attach ok");
+      fB6Ok.submit();
+      await flush();
+      assert.equal(nextPollCalls, 1, "BOT-6: unmounted old session awaits nextEntry.pollNow() after attachment send succeeds");
+      assert.equal(pollCache.get(105).sending, false);
 
       console.log("PASS MODEL-1/3/4/6/7/8, COMP-1..7, BOT-1/5/6, MOB-1, MOB-4A mobile_chat regressions");
     }

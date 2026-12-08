@@ -224,10 +224,12 @@ impl Shell {
                 self.chat.prompt_failed.remove(finish.key);
                 self.chat.prompt_error_messages.remove(finish.key);
                 self.confirm_pending_prompt(finish.key, finish.pending_id);
+                self.flush_queued_chat_prompt_if_ready(finish.key, cx);
                 cx.notify();
             }
             FinishOutcome::Detached => {
                 self.confirm_pending_prompt(finish.key, finish.pending_id);
+                self.flush_queued_chat_prompt_if_ready(finish.key, cx);
                 cx.notify();
             }
             FinishOutcome::ReviewRequired => {
@@ -635,6 +637,43 @@ impl Shell {
                         this.mark_pending_prompt_queued(&task_key, pending_id, cx);
                         this.poll_session_chat(pane, session, cx);
                         this.refresh_bots_for_host(&task_key.0, true, cx);
+                    })
+                    .ok();
+                }
+                Ok(krill_proto::bots::BotRpcResponse::SessionStarted {
+                    session_id: new_sid,
+                    ..
+                }) => {
+                    this.update(cx, |this, cx| {
+                        let host = task_key.0.clone();
+                        let rebound_key = if new_sid == session {
+                            task_key.clone()
+                        } else {
+                            this.sidebar.update(cx, |sidebar, cx| {
+                                sidebar.rebind_bot_session(&host, session, new_sid, cx);
+                            });
+                            this.rebind_bot_session_ui(&host, session, new_sid);
+                            this.change_with_policy_and_hook(
+                                true,
+                                super::super::close::Policy::Preserve,
+                                cx,
+                                |l| l.rebind_session(&host, session, new_sid),
+                                |this, rebound_panes| {
+                                    this.rebind_chat_session(
+                                        &host,
+                                        session,
+                                        new_sid,
+                                        &rebound_panes,
+                                    );
+                                },
+                            );
+                            this.on_chat_session_rebound(&host, session, new_sid, cx);
+                            (host.clone(), new_sid)
+                        };
+                        this.mark_pending_prompt_queued(&rebound_key, pending_id, cx);
+                        let poll_pane = this.chat_pane(&rebound_key).unwrap_or(pane);
+                        this.poll_session_chat(poll_pane, new_sid, cx);
+                        this.refresh_bots_for_host(&host, true, cx);
                     })
                     .ok();
                 }
