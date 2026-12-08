@@ -3352,6 +3352,24 @@ struct FakeHolderGuard {
     stop: Arc<std::sync::atomic::AtomicBool>,
     holder_worker: Option<std::thread::JoinHandle<()>>,
     reader_worker: Option<std::thread::JoinHandle<()>>,
+    /// 가짜 holder가 받은 세션 요청과 루프를 끝낸 이유.
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl FakeHolderGuard {
+    /// 세션 PTY가 EOF로 닫힌 이유를 가린다: holder 요청(Terminate·Release)인지, 링크가 끊겨
+    /// 가짜 holder가 모든 PTY를 놓았는지, 둘 다 아닌지.
+    fn diagnose(&self) -> String {
+        let alive =
+            |w: &Option<std::thread::JoinHandle<()>>| w.as_ref().is_some_and(|h| !h.is_finished());
+        format!(
+            "holder_events={:?} fake_holder_alive={} holder_reader_alive={}",
+            lock(&self.events),
+            alive(&self.holder_worker),
+            alive(&self.reader_worker),
+        )
+    }
 }
 
 #[cfg(unix)]
@@ -3407,6 +3425,8 @@ fn fake_holder_registry(
     let spawn_calls_bg = Arc::clone(&spawn_calls);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_bg = Arc::clone(&events);
     let holder_worker = std::thread::spawn(move || {
         let mut holder_link = holder_link;
         let mut children: HashMap<SessionId, UnixStream> = HashMap::new();
@@ -3421,9 +3441,27 @@ fn fake_holder_registry(
                 {
                     continue;
                 }
-                Ok(None) | Err(_) => break,
+                Ok(None) => {
+                    lock(&events_bg).push("exit eof".to_owned());
+                    break;
+                }
+                Err(e) => {
+                    lock(&events_bg).push(format!("exit {e}"));
+                    break;
+                }
             };
-            match ToHolder::decode(pkt.frame()).unwrap() {
+            let msg = ToHolder::decode(pkt.frame()).unwrap();
+            let seen = match &msg {
+                ToHolder::Spawn { id, .. } => Some(("Spawn", id.0)),
+                ToHolder::Terminate { id, .. } => Some(("Terminate", id.0)),
+                ToHolder::Kill { id, .. } => Some(("Kill", id.0)),
+                ToHolder::Release { id, .. } => Some(("Release", id.0)),
+                _ => None,
+            };
+            if let Some((kind, id)) = seen {
+                lock(&events_bg).push(format!("{kind} {id}"));
+            }
+            match msg {
                 ToHolder::Spawn { req, id, .. } => {
                     spawn_calls_bg.fetch_add(1, Ordering::SeqCst);
                     let (master, child) = UnixStream::pair().unwrap();
@@ -3464,6 +3502,7 @@ fn fake_holder_registry(
         stop,
         holder_worker: Some(holder_worker),
         reader_worker: Some(reader_worker),
+        events,
     };
     (reg, spawn_calls, guard)
 }
@@ -4508,7 +4547,7 @@ fn resuming_dormant_bot_session_after_reboot_rebinds_and_preserves_bot_identity(
     .unwrap();
 
     // 2. Cold post-reboot Registry with fake holder (0 kept live PTYs).
-    let (reg, _, _guard) = fake_holder_registry(Some(&dir));
+    let (reg, _, holder) = fake_holder_registry(Some(&dir));
     reg.bind_self_arc();
 
     // Even before Request::Resume runs, ListBotSessions must preserve the dormant session.
@@ -4581,7 +4620,8 @@ fn resuming_dormant_bot_session_after_reboot_rebinds_and_preserves_bot_identity(
     };
     assert!(
         after_sessions[0].live,
-        "resumed session not live: exited={exited:?} closed={closed:?} agent={agent_state:?}"
+        "resumed session not live: exited={exited:?} closed={closed:?} agent={agent_state:?} {}",
+        holder.diagnose()
     );
     assert_eq!(
         after_sessions[0].link_id.as_deref(),
