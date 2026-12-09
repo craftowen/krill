@@ -3286,22 +3286,82 @@ impl Registry {
                 let effective_permission = bot_launch
                     .as_ref()
                     .map_or(s.permission, |bl| bl.permission_mode);
-                let (launch, session_id, account) = match crate::agent::resume_in_with_bot_mcp(
-                    &effective_profile,
-                    effective_permission,
-                    session,
-                    state.as_deref(),
-                    resume_id.as_deref(),
-                    account.as_ref(),
-                    bot_launch.as_ref().map(|_| cwd_path.as_path()),
-                    bot_launch.as_ref().map(|bl| &bl.mcp_cfg),
-                    instructions,
-                ) {
-                    Ok(res) => res,
-                    Err(e) => {
-                        self.discard_settings(session);
-                        revoke_bot_grant(&mut bot_launch);
-                        return Err(os(&e));
+                // B-04: Before invoking `claude --resume=<id>` on a bot session, verify Claude
+                // actually persisted a non-empty conversation JSONL file. Zero-turn dormant bot
+                // sessions have no JSONL file yet, so `--resume=<id>` immediately crashes ("No
+                // conversation found with session ID") and falls through to a raw login shell,
+                // dropping `initial_prompt` (such as a `Needs you` answer). Fall back to a fresh
+                // Claude session launch.
+                let is_bot_session_resume = bot_launch.is_some() || allow_exited_agent_pty;
+                let claude_missing_conversation =
+                    canonical == "claude" && is_bot_session_resume && {
+                        let config_dir = account
+                            .as_ref()
+                            .map(|a| PathBuf::from(&a.dir))
+                            .filter(|p| !p.as_os_str().is_empty());
+                        match resume_id.as_deref() {
+                            Some(id) if !id.trim().is_empty() => {
+                                !crate::agent::claude::conversation_jsonl_exists(
+                                    id,
+                                    s.transcript_path.as_deref(),
+                                    config_dir.as_deref(),
+                                )
+                            }
+                            _ => s
+                                .transcript_path
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                .is_none_or(|p| {
+                                    !std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+                                }),
+                        }
+                    };
+                let (launch, session_id, account) = if claude_missing_conversation {
+                    tracing::info!(
+                        old_session = old.0,
+                        new_session = session.0,
+                        resume_id = ?resume_id,
+                        "zero-turn claude session has no persisted conversation JSONL; launching fresh session instead of --resume"
+                    );
+                    let selected_account_id = account
+                        .as_ref()
+                        .map(|a| a.id.as_str())
+                        .filter(|id| !id.is_empty());
+                    match crate::agent::launch_selected_in_with_bot_mcp(
+                        &effective_profile,
+                        effective_permission,
+                        session,
+                        state.as_deref(),
+                        selected_account_id,
+                        bot_launch.as_ref().map(|_| cwd_path.as_path()),
+                        bot_launch.as_ref().map(|bl| &bl.mcp_cfg),
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            self.discard_settings(session);
+                            revoke_bot_grant(&mut bot_launch);
+                            return Err(os(&e));
+                        }
+                    }
+                } else {
+                    match crate::agent::resume_in_with_bot_mcp(
+                        &effective_profile,
+                        effective_permission,
+                        session,
+                        state.as_deref(),
+                        resume_id.as_deref(),
+                        account.as_ref(),
+                        bot_launch.as_ref().map(|_| cwd_path.as_path()),
+                        bot_launch.as_ref().map(|bl| &bl.mcp_cfg),
+                        instructions,
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            self.discard_settings(session);
+                            revoke_bot_grant(&mut bot_launch);
+                            return Err(os(&e));
+                        }
                     }
                 };
                 if canonical == "agy"
@@ -4123,6 +4183,33 @@ impl Registry {
                 .and_then(krill_proto::control::display_title);
             if title.is_some() || status.title.is_none() {
                 status.title = title;
+            }
+        }
+        // A-10: Detect unauthenticated Codex sign-in screen (`Sign in with ChatGPT`) and surface
+        // `Blocked` instead of leaving the session in `Unknown`.
+        let is_codex = krill_proto::agent::canonical_id(&status.agent) == "codex"
+            || stored
+                .as_ref()
+                .is_some_and(|s| krill_proto::agent::canonical_id(&s.profile) == "codex")
+            || status
+                .foreground
+                .as_deref()
+                .is_some_and(|fg| krill_proto::agent::canonical_id(fg) == "codex");
+        if is_codex
+            && !exited
+            && matches!(
+                status.state,
+                control::AgentState::Unknown | control::AgentState::Done
+            )
+        {
+            if status.agent.is_empty() {
+                "codex".clone_into(&mut status.agent);
+            }
+            let (screen, _, _, _) = tap.capture_shared_with_modes();
+            if codex_auth_login_screen(&screen) {
+                status.state = control::AgentState::Blocked;
+                status.source = Some(control::Source::Screen);
+                status.confidence = control::Confidence::Low;
             }
         }
         status
@@ -5158,7 +5245,10 @@ impl Registry {
             (tap, entry.pid, entry.wrapped)
         };
         let status = self.resolve_session_status(id, root, false, &tap, wrapped);
-        if status.state != control::AgentState::Working {
+        let bot_turn_active = self
+            .bots_if_configured()
+            .is_some_and(|b| b.runtime.turn_running(id));
+        if status.state != control::AgentState::Working && !bot_turn_active {
             return Ok(false);
         }
         let agent = if status.agent.trim().is_empty() {
@@ -5166,12 +5256,77 @@ impl Registry {
         } else {
             status.agent
         };
+        let canonical = krill_proto::agent::canonical_id(&agent).to_owned();
         let bytes = krill_proto::agent::interrupt_sequence(&agent);
-        tap.write_interrupt(bytes, || {
+        let working_since_ns = self.status.get(id).since_unix_ns;
+        let sent = tap.write_interrupt(bytes, || {
             !tap.pulse().closed
                 && !self.agents.account_binding_retiring(id)
-                && self.status.get(id).state == control::AgentState::Working
-        })
+                && (self.status.get(id).state == control::AgentState::Working
+                    || self
+                        .bots_if_configured()
+                        .is_some_and(|b| b.runtime.turn_running(id)))
+        })?;
+        // H-02 / A-08: Antigravity (`agy`) does not emit an `AfterAgent`/`Stop` hook when
+        // interrupted mid-turn; instead it renders `Interrupted · What should Antigravity CLI do
+        // instead?` on screen. Watch briefly in the background so `Working -> Done` propagates
+        // immediately once `agy` acknowledges the interrupt.
+        if sent
+            && canonical == "agy"
+            && let Some(reg_weak) = self.self_ref.get().cloned()
+        {
+            let tap_watch = tap;
+            std::thread::Builder::new()
+                .name(format!("agy-stop-recover-{}", id.0))
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    while Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(120));
+                        let Some(reg) = reg_weak.upgrade() else {
+                            return;
+                        };
+                        if tap_watch.pulse().closed {
+                            return;
+                        }
+                        let cur = reg.status.get(id);
+                        if cur.state != control::AgentState::Working {
+                            if cur.state == control::AgentState::Done {
+                                reg.on_inferred_turn_done(id);
+                            }
+                            return;
+                        }
+                        if working_since_ns != 0 && cur.since_unix_ns != working_since_ns {
+                            // A newer turn already started.
+                            return;
+                        }
+                        let text = prompt_delivery::screen_plain_text(&tap_watch.capture().0);
+                        let saw_interrupted = text.lines().rev().take(16).any(|line| {
+                            let l = line.trim();
+                            l.contains("What should Antigravity CLI do instead?")
+                                || (l.contains("Interrupted")
+                                    && (l.contains('⎿') || l.contains('└')))
+                        });
+                        if saw_interrupted {
+                            let now_ns = crate::status::now_ns();
+                            let evidence = crate::status::detect::Evidence {
+                                state: control::AgentState::Done,
+                                source: control::Source::Screen,
+                                confidence: control::Confidence::Low,
+                                dismissed_since: (cur.since_unix_ns != 0)
+                                    .then_some(cur.since_unix_ns),
+                            };
+                            if reg.status.inferred(id, evidence, now_ns) {
+                                tap_watch.agent_done(now_ns);
+                                reg.on_inferred_turn_done(id);
+                            }
+                            return;
+                        }
+                    }
+                })
+                .ok();
+        }
+        Ok(sent)
     }
 
     #[cfg(all(test, unix))]
@@ -5556,6 +5711,15 @@ impl Registry {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "antigravity session requires sign-in (auth_required)",
+            ));
+        }
+        if codex_auth_login_screen(&screen) {
+            tracing::warn!(
+                "refused automated PTY input delivery while Codex sign-in/OAuth screen is active"
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "codex session requires sign-in (auth_required)",
             ));
         }
         let bracketed = modes.contains(krill_proto::term_modes::Modes::BRACKETED_PASTE);
@@ -8349,6 +8513,23 @@ fn fallback_spawn_on_enoent(
 
 fn has_control_chars(s: &str) -> bool {
     s.chars().any(char::is_control)
+}
+
+/// Detects Codex CLI's unauthenticated sign-in screen (e.g. `Sign in with ChatGPT` /
+/// `Provide your own API key`) so Krill surfaces `Blocked` / `auth_required` instead of
+/// leaving the session in `Unknown` (`A-10`).
+pub(crate) fn codex_auth_login_screen(screen: &krill_proto::screen::Screen) -> bool {
+    let text = prompt_delivery::screen_plain_text(screen);
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("ask codex to do anything") {
+        return false;
+    }
+    lower.contains("sign in with chatgpt")
+        || lower.contains("sign in to codex")
+        || lower.contains("authenticate with openai")
+        || (lower.contains("sign in with openai") && lower.contains("api key"))
+        || (lower.contains("welcome to codex") && lower.contains("sign in"))
+        || (lower.contains("codex") && lower.contains("provide your own api key"))
 }
 
 fn is_terminal_control_seq(payload: &[u8]) -> bool {
@@ -11320,5 +11501,45 @@ mod spawn_observability_tests {
             birth <= now.saturating_add(1) && birth.saturating_add(86_400) >= now,
             "expected recent Unix-epoch second timestamp near {now}, got {birth}"
         );
+    }
+
+    #[test]
+    fn codex_auth_login_screen_detects_unauthenticated_prompt_and_ignores_composer() {
+        let make_screen = |lines: &[&str]| -> krill_proto::screen::Screen {
+            krill_proto::screen::Screen {
+                cols: 80,
+                lines: u16::try_from(lines.len().max(1)).unwrap_or(24),
+                rows: lines
+                    .iter()
+                    .map(|l| {
+                        l.chars()
+                            .map(|ch| krill_proto::screen::Cell {
+                                ch,
+                                ..krill_proto::screen::Cell::default()
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                cursor: krill_proto::screen::Cursor::default(),
+                title: String::new(),
+                bells: 0,
+                cursor_style: krill_proto::screen::CursorStyle::default(),
+                cursor_explicit: false,
+                links: Vec::new(),
+            }
+        };
+        let login = make_screen(&[
+            "Welcome to Codex",
+            "› 1. Sign in with ChatGPT",
+            "  2. Provide your own API key",
+        ]);
+        assert!(codex_auth_login_screen(&login));
+
+        let idle_composer = make_screen(&[
+            "Codex v0.174.0",
+            "› Ask Codex to do anything",
+            "gpt-5-codex · 100% left",
+        ]);
+        assert!(!codex_auth_login_screen(&idle_composer));
     }
 }

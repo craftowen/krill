@@ -12,6 +12,7 @@ pub mod refusal;
 pub mod rpc;
 pub mod types;
 
+pub use crate::git::unwrap_claude_pasted_content;
 pub use ask_advice::{AskAdvice, AskAdviceCode, bot_item_ask_advice, bot_item_ask_advice_without};
 pub use catalog::{
     BOT_MCP_APPS, BUILTIN_BOT_SKILLS, BUILTIN_BOT_TEMPLATES, BotMcpAppCatalogEntry,
@@ -31,10 +32,10 @@ pub use home::{
     BOT_QUIET_MARKER, MemoryDeletionViolation, MemoryFact, MemorySnapshot,
     RECENT_CHATS_HEADER_PREFIX, append_memory_fact, assert_bot_owns_home, build_launch_preamble,
     build_launch_preamble_in, cap_memory_index, count_memory_lines, fence_quoted_text,
-    forget_memory_fact, init_bot_home, is_quiet_reply, materialize_bot_skills, parse_memory_facts,
-    render_bot_agents_md, render_bot_claude_md, restore_deleted_memory_facts, soul_description,
-    starter_soul, strip_launch_preamble, strip_quiet_marker, strip_recent_chats_block,
-    validate_memory_edit,
+    forget_memory_fact, init_bot_home, is_quiet_reply, is_stock_memory_seed_line,
+    materialize_bot_skills, parse_memory_facts, render_bot_agents_md, render_bot_claude_md,
+    restore_deleted_memory_facts, soul_description, starter_soul, strip_launch_preamble,
+    strip_quiet_marker, strip_recent_chats_block, validate_memory_edit,
 };
 pub use package::{
     BOT_PACKAGE_SCHEMA_VERSION, BotPackageData, BotPackageExportOptions, MAX_AVATAR_PNG_BYTES,

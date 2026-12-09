@@ -162,9 +162,6 @@ fn profile_env_roundtrips_and_is_omitted_when_empty() {
 #[test]
 fn interrupt_sequence_uses_esc_for_tui_agents_and_ctrl_c_for_shells() {
     for agent in [
-        "agy",
-        "antigravity",
-        "Antigravity",
         "claude",
         "claude-code",
         "openclaude",
@@ -175,13 +172,27 @@ fn interrupt_sequence_uses_esc_for_tui_agents_and_ctrl_c_for_shells() {
         "omp",
         "cursor",
         "cursor-agent",
-        "gemini",
-        "Gemini",
     ] {
         assert_eq!(interrupt_sequence(agent), b"\x1b", "agent={agent}");
     }
-    for shell in ["", "zsh", "bash", "fish", "sh", "unknown"] {
-        assert_eq!(interrupt_sequence(shell), b"\x03", "shell={shell}");
+    for ctrl_c_target in [
+        "agy",
+        "antigravity",
+        "Antigravity",
+        "gemini",
+        "Gemini",
+        "",
+        "zsh",
+        "bash",
+        "fish",
+        "sh",
+        "unknown",
+    ] {
+        assert_eq!(
+            interrupt_sequence(ctrl_c_target),
+            b"\x03",
+            "target={ctrl_c_target}"
+        );
     }
 }
 

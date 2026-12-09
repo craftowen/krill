@@ -3267,7 +3267,8 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<(ContextUsa
             let usage = v
                 .get("usageMetadata")
                 .or_else(|| v.get("usage"))
-                .or_else(|| v.get("token_usage"))?;
+                .or_else(|| v.get("token_usage"))
+                .unwrap_or(v);
             let model = extract_record_model(agent, v).unwrap_or_default();
             let explicit_window = json_u64_opt(usage, "context_window")
                 .or_else(|| json_u64_opt(v, "context_window"))
@@ -3287,7 +3288,8 @@ fn extract_context_usage_raw(agent: VaultAgent, v: &Value) -> Option<(ContextUsa
                     (
                         json_u64(usage, "input_tokens"),
                         json_u64(usage, "cache_creation_input_tokens"),
-                        json_u64(usage, "cache_read_input_tokens"),
+                        json_u64(usage, "cache_read_input_tokens")
+                            .max(json_u64(usage, "cache_read_tokens")),
                         json_u64(usage, "output_tokens"),
                     )
                 };
@@ -4725,9 +4727,18 @@ fn clean_user_or_assistant_text(kind: ChatItemKind, raw: &str) -> String {
         return String::new();
     }
     if kind == ChatItemKind::User {
-        let stripped = strip_injected_user_blocks(trimmed);
+        let unwrapped = krill_proto::git::unwrap_claude_pasted_content(trimmed);
+        let stripped = strip_injected_user_blocks(unwrapped.as_ref());
         if is_injected_user_context(&stripped) {
             return String::new();
+        }
+        if let Some(after_preamble) = krill_proto::bots::strip_launch_preamble(&stripped) {
+            let after_unwrapped = krill_proto::git::unwrap_claude_pasted_content(after_preamble);
+            let cleaned = after_unwrapped.trim();
+            if cleaned.is_empty() || is_injected_user_context(cleaned) {
+                return String::new();
+            }
+            return cleaned.to_owned();
         }
         return stripped;
     }
@@ -8201,6 +8212,112 @@ mod performance_tests {
         let oc_usage = oc_snap.context_usage.as_ref().expect("opencode usage");
         assert_eq!(oc_usage.used_tokens(), 42_000);
         assert_eq!(oc_usage.context_window_tokens, 1_000_000);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn claude_pasted_content_interrupted_marker_recent_chats_and_agy_top_level_usage() {
+        let dir =
+            std::env::temp_dir().join(format!("krill-chat-p01-a05-a11-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let claude_path = dir.join("claude.jsonl");
+        let recent_ctx = format!(
+            "{} `krill bot chats` lists them.]\n{}\n\n실제 질문입니다.",
+            krill_proto::bots::RECENT_CHATS_HEADER_PREFIX,
+            krill_proto::bots::fence_quoted_text("chat:2 \"other\" 1m ago")
+        );
+        let lines = [
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "\n\n<pasted_content id=\"55aa\">\nㅇㅇ.\n둘째 줄 테스트.\n</pasted_content id=\"55aa\">\n"
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "t1", "content": "ok" },
+                        { "type": "text", "text": "<pasted_content id=\"77bb\">\n배열 내부 유저 메시지\n</pasted_content id=\"77bb\">" }
+                    ]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "[Request interrupted by user for tool use]"
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "[Request interrupted by user]"
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": format!("<pasted_content id=\"99cc\">\n{recent_ctx}\n</pasted_content id=\"99cc\">")
+                }
+            })
+            .to_string(),
+        ];
+        fs::write(&claude_path, format!("{}\n", lines.join("\n"))).unwrap();
+        let snap = poll_transcript_file(VaultAgent::Claude, "claude-p01", &claude_path, 0);
+        let user_texts: Vec<&str> = snap
+            .items
+            .iter()
+            .filter(|i| i.kind == ChatItemKind::User)
+            .map(|i| i.text.as_str())
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec![
+                "ㅇㅇ.\n둘째 줄 테스트.",
+                "배열 내부 유저 메시지",
+                "실제 질문입니다."
+            ]
+        );
+        assert!(
+            snap.items
+                .iter()
+                .all(|i| !i.text.contains("<pasted_content")
+                    && !i.text.contains("Request interrupted by user")),
+            "no raw pasted_content or interrupted marker should appear as User bubble: {:?}",
+            snap.items
+        );
+
+        // A-11: Agy top-level token usage (`input_tokens`, `cache_read_tokens`, `output_tokens`).
+        let agy_record = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-09T09:51:59Z",
+            "model": "gemini-4-neon-medium",
+            "input_tokens": 18_460,
+            "cache_read_tokens": 2_000,
+            "output_tokens": 340,
+            "content": "ok"
+        });
+        let agy_usage = extract_context_usage_from_record(VaultAgent::Agy, &agy_record)
+            .expect("agy top-level usage must be extracted");
+        assert_eq!(agy_usage.model, "gemini-4-neon-medium");
+        assert_eq!(agy_usage.input_tokens, 18_460);
+        assert_eq!(agy_usage.cache_read_input_tokens, 2_000);
+        assert_eq!(agy_usage.output_tokens, 340);
+        assert_eq!(agy_usage.used_tokens(), 20_460);
+        assert_eq!(agy_usage.context_window_tokens, 1_000_000);
 
         fs::remove_dir_all(&dir).ok();
     }

@@ -661,9 +661,12 @@ impl BotItemsStore {
                 item.done_means = dm;
                 edited = true;
             }
+            let mut close_note_changed = false;
             if let Some(cn) = next_close_note {
+                if cn != item.close_note {
+                    close_note_changed = true;
+                }
                 item.close_note = cn;
-                edited = true;
             }
 
             let prev_status = item.status;
@@ -837,7 +840,16 @@ impl BotItemsStore {
             )
             .map_err(sql_err)?;
 
-            if edited {
+            // P0-2: Only emit an `Edited` event when metadata fields changed, or when `close_note`
+            // was updated on its own without a closing status transition (avoids emitting a
+            // redundant `Edited` ("updated item") event alongside `status -> done/canceled`).
+            let emit_edited = edited
+                || (close_note_changed
+                    && !matches!(
+                        status_changed,
+                        Some(BotItemStatus::Done | BotItemStatus::Canceled)
+                    ));
+            if emit_edited {
                 let text = if fields.is_empty() {
                     "updated item".to_owned()
                 } else {
@@ -1606,6 +1618,38 @@ impl BotItemsStore {
             tx.commit().map_err(sql_err)?;
             load_item_by_uid(conn, &uid)?
                 .ok_or_else(|| io::Error::other("linked bot item vanished"))
+        })
+    }
+
+    /// Records originating bot session `chat_id` (if not already set) and optional silent group
+    /// provenance link (`group:<group_id>:<thread_id>`) so desktop Group Items panels and mobile
+    /// can deterministically match group-created items (`E-01`).
+    pub fn record_session_and_group_provenance(
+        &self,
+        item_uid: &str,
+        session_id: krill_proto::SessionId,
+        group_link: Option<&BotItemLink>,
+    ) -> io::Result<Option<BotItem>> {
+        let chat_id = session_id.0.to_string();
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            tx.execute(
+                "UPDATE items SET chat_id = COALESCE(chat_id, ?1) WHERE uid = ?2",
+                params![chat_id, item_uid],
+            )
+            .map_err(sql_err)?;
+            if let Some(link) = group_link {
+                let (kind, target) = encode_link(link);
+                tx.execute(
+                    "INSERT OR IGNORE INTO item_links (item_uid, kind, target) VALUES (?1, ?2, ?3)",
+                    params![item_uid, kind, target],
+                )
+                .map_err(sql_err)?;
+            }
+            tx.commit().map_err(sql_err)?;
+            load_item_by_uid(conn, item_uid)
         })
     }
 
@@ -4531,6 +4575,89 @@ mod tests {
         let ask = item.events.last().unwrap();
         assert_eq!(ask.text, "Context first");
         assert!(ask.decisions[0].multi);
+        store.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn marking_item_done_with_close_note_emits_no_redundant_edited_event() {
+        let (dir, db) = temp_db("done-no-dup-edited");
+        let store = BotItemsStore::new(db);
+        let bot = BotId::new("bot-done").unwrap();
+        let actor = BotItemActor::Owner { device: None };
+        let item = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.clone(),
+                    title: "Ship release".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Working),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &actor,
+                1_000,
+            )
+            .unwrap();
+        let updated = store
+            .update_item(
+                &UpdateBotItemParams {
+                    item_id: item.uid.clone(),
+                    title: None,
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Done),
+                    comment: None,
+                    decisions: Vec::new(),
+                    close_note: Some("Deployed cleanly".to_owned()),
+                    snoozed_until_ms: FieldPatch::Unchanged,
+                    waiting_reason: None,
+                },
+                &actor,
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(updated.status, BotItemStatus::Done);
+        assert_eq!(updated.close_note.as_deref(), Some("Deployed cleanly"));
+        assert!(
+            updated
+                .events
+                .iter()
+                .all(|e| e.kind != BotItemEventKind::Edited),
+            "closing with close_note alone must not emit redundant Edited event: {:?}",
+            updated.events
+        );
+        assert!(
+            updated
+                .events
+                .iter()
+                .any(|e| e.kind == BotItemEventKind::Status && e.text == "status -> done")
+        );
+
+        // E-01: provenance persists chat_id and group link silently without extra Linked noise.
+        let group_link = BotItemLink::Dispatch("group:grp-1:thr-2".to_owned());
+        let with_prov = store
+            .record_session_and_group_provenance(
+                &item.uid,
+                krill_proto::SessionId(17),
+                Some(&group_link),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(with_prov.links.contains(&group_link));
+        let chat_id: Option<String> = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT chat_id FROM items WHERE uid = ?1",
+                    params![item.uid],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)
+            })
+            .unwrap();
+        assert_eq!(chat_id.as_deref(), Some("17"));
+
         store.shutdown();
         fs::remove_dir_all(&dir).ok();
     }

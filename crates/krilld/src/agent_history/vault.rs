@@ -2737,8 +2737,10 @@ const INJECTED_USER_BLOCK_TAGS: &[(&str, &str)] = &[
     ("<system-instruction>", "</system-instruction>"),
 ];
 
-/// 사용자 메시지 안에 섞여 들어온 런타임 메타데이터·알림·지침 XML 블록을 걷어낸다.
+/// 사용자 메시지 안에 섞여 들어온 `<pasted_content>` 래퍼와 런타임 메타데이터·알림·지침 XML 블록을 걷어낸다.
 pub(crate) fn strip_injected_user_blocks(raw: &str) -> String {
+    let unwrapped = krill_proto::git::unwrap_claude_pasted_content(raw);
+    let raw = unwrapped.as_ref();
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while !rest.is_empty() {
@@ -2807,6 +2809,11 @@ pub(crate) fn is_injected_user_context(raw: &str) -> bool {
         || trimmed.starts_with("[plan review]\n")
         || trimmed.starts_with("[plan review]\r\n")
         || trimmed.starts_with("[plan review] ")
+    {
+        return true;
+    }
+    if trimmed == "[Request interrupted by user]"
+        || (trimmed.starts_with("[Request interrupted by user") && trimmed.ends_with(']'))
     {
         return true;
     }
