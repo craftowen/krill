@@ -1480,6 +1480,12 @@ impl BotsManager {
                 {
                     return BotRpcResponse::Error(err);
                 }
+                if let Some(ref raw_ws) = params.workspace {
+                    match store::validate_workspace_path(raw_ws) {
+                        Ok(normalized) => params.workspace = normalized,
+                        Err(err) => return BotRpcResponse::Error(err),
+                    }
+                }
                 if params.permission_mode.is_none() {
                     params.permission_mode = Some(
                         registry
@@ -1521,6 +1527,12 @@ impl BotsManager {
                     && let Err(err) = validate_agent_profile(registry, &params.base.agent_id)
                 {
                     return BotRpcResponse::Error(err);
+                }
+                if let Some(ref raw_ws) = params.base.workspace {
+                    match store::validate_workspace_path(raw_ws) {
+                        Ok(normalized) => params.base.workspace = normalized,
+                        Err(err) => return BotRpcResponse::Error(err),
+                    }
                 }
                 if params.base.permission_mode.is_none() {
                     params.base.permission_mode = Some(
@@ -1574,14 +1586,10 @@ impl BotsManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
-                if let krill_proto::bots::FieldPatch::Set(ref raw_ws) = params.workspace {
-                    let trimmed = raw_ws.trim();
-                    if trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
-                        return BotRpcResponse::Error(
-                            "linked project path must not contain control characters or exceed 4096 bytes"
-                                .to_owned(),
-                        );
-                    }
+                if let krill_proto::bots::FieldPatch::Set(ref raw_ws) = params.workspace
+                    && let Err(err) = store::validate_workspace_path(raw_ws)
+                {
+                    return BotRpcResponse::Error(err);
                 }
                 let effective_agent = params
                     .agent_id
@@ -2351,9 +2359,30 @@ impl BotsManager {
                 Ok(()) => BotRpcResponse::Ok,
                 Err(err) => BotRpcResponse::Error(err.to_string()),
             },
-            BotRpcRequest::CreateItem(params) => {
+            BotRpcRequest::CreateItem(mut params) => {
+                let group_link = caller_bot.as_ref().and_then(|(_, sid)| {
+                    self.runtime.group_key_for_session(*sid).map(|(gid, tid)| {
+                        krill_proto::bots::BotItemLink::Dispatch(format!("group:{gid}:{tid}"))
+                    })
+                });
+                if let Some(ref link) = group_link
+                    && !params.links.contains(link)
+                {
+                    params.links.push(link.clone());
+                }
                 match self.items.create_item(&params, &default_actor, ts) {
-                    Ok(item) => BotRpcResponse::Item(Box::new(item)),
+                    Ok(item) => {
+                        let item = if let Some((_, sid)) = caller_bot {
+                            self.items
+                                .record_session_and_group_provenance(&item.uid, sid, None)
+                                .ok()
+                                .flatten()
+                                .unwrap_or(item)
+                        } else {
+                            item
+                        };
+                        BotRpcResponse::Item(Box::new(item))
+                    }
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
@@ -2366,7 +2395,26 @@ impl BotsManager {
                     .items
                     .update_item_with_outcome(&params, &default_actor, allow_wake, ts)
                 {
-                    Ok(outcome) => self.finish_owner_reply_on_item(registry, outcome, ts),
+                    Ok(mut outcome) => {
+                        if let Some((_, sid)) = caller_bot {
+                            let group_link =
+                                self.runtime.group_key_for_session(sid).map(|(gid, tid)| {
+                                    krill_proto::bots::BotItemLink::Dispatch(format!(
+                                        "group:{gid}:{tid}"
+                                    ))
+                                });
+                            if let Ok(Some(updated)) =
+                                self.items.record_session_and_group_provenance(
+                                    &outcome.item.uid,
+                                    sid,
+                                    group_link.as_ref(),
+                                )
+                            {
+                                outcome.item = updated;
+                            }
+                        }
+                        self.finish_owner_reply_on_item(registry, outcome, ts)
+                    }
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
@@ -3770,24 +3818,68 @@ impl BotsManager {
     }
 
     /// Wakes the bot after an owner answer or comment settled a `NeedsYou` item (`FLOW-1`,
-    /// `FLOW-2`). The answer is already saved, so a failed wake is logged rather than turned into
-    /// an error the client would retry.
+    /// `FLOW-2`), and auto-dismisses any stale `"Unblock #N:"` Look Around suggestions (`C-02`).
+    /// The answer is already committed to SQLite, so bot wake is dispatched asynchronously when
+    /// running inside a live daemon (`C-06`) so `AnswerBotItem` returns promptly without blocking
+    /// desktop/mobile UIs for 10s+.
     fn finish_owner_reply_on_item(
         &self,
         registry: &Registry,
         outcome: items::AnswerItemOutcome,
         ts: u64,
     ) -> BotRpcResponse {
-        if outcome.should_wake_bot
-            && self
+        if outcome.item.status != krill_proto::bots::BotItemStatus::NeedsYou {
+            look_around::dismiss_unblock_suggestions_for_item(
+                &self.store,
+                &self.scheduler_state,
+                &outcome.item.owner_bot_id,
+                outcome.item.number,
+                ts,
+            )
+            .ok();
+        }
+        if outcome.should_wake_bot {
+            if let (Some(mgr), Some(reg)) = (
+                self.self_weak.get().and_then(Weak::upgrade),
+                self.registry_weak().upgrade(),
+            ) {
+                let item_reply = outcome.item.clone();
+                let item_num = outcome.item.number;
+                let outcome_for_wake = items::AnswerItemOutcome {
+                    item: item_reply.clone(),
+                    should_wake_bot: outcome.should_wake_bot,
+                    answer_summary: outcome.answer_summary.clone(),
+                    origin_session_id: outcome.origin_session_id,
+                };
+                let spawned = std::thread::Builder::new()
+                    .name(format!("bot-item-wake-{item_num}"))
+                    .stack_size(512 * 1024)
+                    .spawn(move || {
+                        if mgr
+                            .wake_bot_for_item_answer(&reg, &outcome_for_wake, ts)
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                bot_id = %outcome_for_wake.item.owner_bot_id,
+                                item_uid = %outcome_for_wake.item.uid,
+                                "failed to deliver async item answer wake prompt"
+                            );
+                        }
+                    });
+                if spawned.is_ok() {
+                    return BotRpcResponse::Item(Box::new(item_reply));
+                }
+            }
+            if self
                 .wake_bot_for_item_answer(registry, &outcome, ts)
                 .is_err()
-        {
-            tracing::warn!(
-                bot_id = %outcome.item.owner_bot_id,
-                item_uid = %outcome.item.uid,
-                "failed to deliver item answer wake prompt"
-            );
+            {
+                tracing::warn!(
+                    bot_id = %outcome.item.owner_bot_id,
+                    item_uid = %outcome.item.uid,
+                    "failed to deliver item answer wake prompt"
+                );
+            }
         }
         BotRpcResponse::Item(Box::new(outcome.item))
     }

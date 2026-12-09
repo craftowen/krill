@@ -553,12 +553,13 @@ pub fn run_look_around_tracked(
         });
 
         match item.status {
-            BotItemStatus::NeedsYou => {
+            BotItemStatus::NeedsYou
+                if now_ms.saturating_sub(item.last_activity_at_ms) >= STALE_WORKING_MS =>
+            {
                 candidates.push(make_suggestion(
                     bot_id,
                     format!("Unblock #{}: {}", item.number, item.title),
-                    "This item is waiting on an owner decision before the bot can continue."
-                        .to_owned(),
+                    "This item has been waiting on an owner decision for over 24 hours.".to_owned(),
                     format!("Review item #{} and reply with your decision.", item.number),
                     url_link,
                     pr_link.map(|_| ExternalSource::GitHub),
@@ -904,6 +905,36 @@ pub fn dismiss_suggestion(
     scheduler_state.record_suggestion_dismissed(bot_id, &updated, now_ms)?;
     store.save_suggestions(bot_id, &list)?;
     Ok(updated)
+}
+
+/// Auto-dismisses any active `"Unblock #<item_number>:"` Look Around suggestions for `bot_id`
+/// whenever item `#<item_number>` leaves `NeedsYou` (`C-02`).
+pub(crate) fn dismiss_unblock_suggestions_for_item(
+    store: &BotStore,
+    scheduler_state: &SchedulerStateStore,
+    bot_id: &BotId,
+    item_number: u64,
+    now_ms: u64,
+) -> io::Result<usize> {
+    let prefix = format!("Unblock #{item_number}:");
+    let mut list = store.load_suggestions(bot_id)?;
+    let mut dismissed_items = Vec::new();
+    for entry in &mut list {
+        if !entry.dismissed && entry.title.starts_with(&prefix) {
+            entry.dismissed = true;
+            dismissed_items.push(entry.clone());
+        }
+    }
+    if dismissed_items.is_empty() {
+        return Ok(0);
+    }
+    for entry in &dismissed_items {
+        scheduler_state
+            .record_suggestion_dismissed(bot_id, entry, now_ms)
+            .ok();
+    }
+    store.save_suggestions(bot_id, &list)?;
+    Ok(dismissed_items.len())
 }
 
 /// Builds the kickoff prompt for `StartSuggestion` WITHOUT mutating suggestion or cooldown state,
@@ -2157,8 +2188,9 @@ mod tests {
             .check_or_request_access(&bot.id, ExternalSource::Discord, "u1", "Bob", "ch1", 2_000)
             .unwrap();
 
+        let stale_ts = 1_500 + STALE_WORKING_MS + 1_500;
         let suggestions =
-            run_look_around_tracked(&store, &items, Some(&sched), &bot.id, 3_000).unwrap();
+            run_look_around_tracked(&store, &items, Some(&sched), &bot.id, stale_ts).unwrap();
         assert_eq!(suggestions.len(), 2);
         assert!(
             suggestions
@@ -2178,13 +2210,19 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        dismiss_suggestion(&store, &sched, &bot.id, &deploy_id, 4_000).unwrap();
+        dismiss_suggestion(&store, &sched, &bot.id, &deploy_id, stale_ts + 1_000).unwrap();
         assert_eq!(up_next_unseen_count(&store, &sched, Some(&bot.id)), 1);
 
         // Reloading SchedulerStateStore from disk preserves dismissal across restart.
         let sched_restarted = SchedulerStateStore::new(root.clone());
-        let after = run_look_around_tracked(&store, &items, Some(&sched_restarted), &bot.id, 5_000)
-            .unwrap();
+        let after = run_look_around_tracked(
+            &store,
+            &items,
+            Some(&sched_restarted),
+            &bot.id,
+            stale_ts + 2_000,
+        )
+        .unwrap();
         assert_eq!(after.len(), 1);
         assert!(
             !after
@@ -2196,7 +2234,7 @@ mod tests {
             2
         );
 
-        mark_up_next_seen(&sched_restarted, Some(&bot.id), 6_000).unwrap();
+        mark_up_next_seen(&sched_restarted, Some(&bot.id), stale_ts + 3_000).unwrap();
         assert_eq!(
             up_next_unseen_count(&store, &sched_restarted, Some(&bot.id)),
             0
@@ -2313,16 +2351,20 @@ mod tests {
             )
             .unwrap();
 
-        let first = run_look_around_tracked(&store, &items, Some(&sched), &bot.id, 3_000).unwrap();
+        let stale_ts = 1_500 + STALE_WORKING_MS + 1_500;
+        let first =
+            run_look_around_tracked(&store, &items, Some(&sched), &bot.id, stale_ts).unwrap();
         assert_eq!(first.len(), 1);
         let first_id = first[0].id.clone();
         let first_created = first[0].created_at_ms;
 
-        mark_up_next_seen(&sched, Some(&bot.id), 4_000).unwrap();
+        mark_up_next_seen(&sched, Some(&bot.id), stale_ts + 1_000).unwrap();
         assert_eq!(up_next_unseen_count(&store, &sched, Some(&bot.id)), 0);
 
-        // Re-running look-around at t=9_000 must preserve the unchanged suggestion's ID & created_at_ms.
-        let second = run_look_around_tracked(&store, &items, Some(&sched), &bot.id, 9_000).unwrap();
+        // Re-running look-around later must preserve the unchanged suggestion's ID & created_at_ms.
+        let second =
+            run_look_around_tracked(&store, &items, Some(&sched), &bot.id, stale_ts + 6_000)
+                .unwrap();
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].id, first_id);
         assert_eq!(second[0].created_at_ms, first_created);
@@ -2506,10 +2548,11 @@ mod tests {
             )
             .unwrap();
 
+        let stale_ts = 1_500 + STALE_WORKING_MS + 1_500;
         let initial =
-            run_look_around_tracked(&store, &items, Some(&sched), &bot.id, 3_000).unwrap();
+            run_look_around_tracked(&store, &items, Some(&sched), &bot.id, stale_ts).unwrap();
         assert_eq!(initial.len(), 1);
-        dismiss_suggestion(&store, &sched, &bot.id, &initial[0].id, 4_000).unwrap();
+        dismiss_suggestion(&store, &sched, &bot.id, &initial[0].id, stale_ts + 1_000).unwrap();
 
         // Within 7-day cooldown -> stays suppressed.
         let mid = run_look_around_tracked(
@@ -2517,7 +2560,7 @@ mod tests {
             &items,
             Some(&sched),
             &bot.id,
-            4_000 + 3 * 24 * 3_600 * 1_000,
+            stale_ts + 1_000 + 3 * 24 * 3_600 * 1_000,
         )
         .unwrap();
         assert!(mid.is_empty(), "must remain suppressed during 7d cooldown");
@@ -2528,7 +2571,7 @@ mod tests {
             &items,
             Some(&sched),
             &bot.id,
-            4_000 + SUGGESTION_DISMISS_COOLDOWN_MS + 1_000,
+            stale_ts + 1_000 + SUGGESTION_DISMISS_COOLDOWN_MS + 1_000,
         )
         .unwrap();
         assert_eq!(
@@ -2688,6 +2731,87 @@ mod tests {
         assert!(preview_start_suggestion(&store, &bot.id, &made.id).is_ok());
         dismiss_suggestion(&store, &sched, &bot.id, &made.id, 4_000).unwrap();
         assert!(preview_start_suggestion(&store, &bot.id, &made.id).is_err());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn fresh_needs_you_skipped_stale_surfaced_and_auto_dismissed_on_leave() {
+        let root = temp_dir("c02-needs-you-stale");
+        let store = BotStore::new(root.clone());
+        let items = BotItemsStore::new(root.join("bot-items.db"));
+        let sched = SchedulerStateStore::new(root.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "ReviewBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let item = items
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "Approve staging deploy".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &BotItemActor::Owner { device: None },
+                10_000,
+            )
+            .unwrap();
+
+        // Fresh NeedsYou (<24h) must NOT emit a duplicate "Unblock #1:" suggestion.
+        let fresh = run_look_around_tracked(&store, &items, Some(&sched), &bot.id, 20_000).unwrap();
+        assert!(
+            fresh.iter().all(|s| !s.title.starts_with("Unblock #1:")),
+            "fresh NeedsYou item must not produce duplicate Unblock suggestion: {fresh:?}"
+        );
+
+        // Once stale (>=24h), Look Around surfaces "Unblock #1:".
+        let stale_now = 10_000 + STALE_WORKING_MS + 1_000;
+        let stale =
+            run_look_around_tracked(&store, &items, Some(&sched), &bot.id, stale_now).unwrap();
+        assert!(
+            stale
+                .iter()
+                .any(|s| !s.dismissed && s.title.starts_with("Unblock #1:")),
+            "stale NeedsYou item (>24h) must surface Unblock suggestion: {stale:?}"
+        );
+
+        // Leaving NeedsYou auto-dismisses the Unblock #1 suggestion.
+        let dismissed_n = dismiss_unblock_suggestions_for_item(
+            &store,
+            &sched,
+            &bot.id,
+            item.number,
+            stale_now + 5,
+        )
+        .unwrap();
+        assert_eq!(dismissed_n, 1);
+        let after = store.load_suggestions(&bot.id).unwrap();
+        assert!(
+            after
+                .iter()
+                .filter(|s| s.title.starts_with("Unblock #1:"))
+                .all(|s| s.dismissed),
+            "Unblock #1 suggestion must be dismissed after item leaves NeedsYou"
+        );
+
+        items.shutdown();
         fs::remove_dir_all(&root).ok();
     }
 }

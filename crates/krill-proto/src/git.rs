@@ -1,5 +1,7 @@
 //! MK-053 변경 목록. 경로는 git의 NUL 구분 출력 그대로(비 UTF-8·탭·개행 보존).
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// 목록 상한. 도달하면 git 자식을 종료·회수하고 `limited`를 표시한다.
@@ -300,10 +302,114 @@ pub fn sanitize_branch_slug(raw: &str) -> Option<String> {
     Some(final_slug)
 }
 
-/// 프롬프트 원문에서 `<USER_REQUEST>` 래퍼, 오케스트레이션·핸드오프 프리앰블, `[Image #N]`·`[Pasted ...]` 마커, 선행 붙여넣기 파일 경로를 걷어낸다.
+/// Unwraps Claude Code's `<pasted_content ...>...</pasted_content ...>` wrapper tags while
+/// preserving 100% of the inner body text (including multiline and non-ASCII/Korean content).
+///
+/// Handles `<pasted_content id="...">...</pasted_content id="...">`, `<pasted_content>...</pasted_content>`,
+/// multiple pasted blocks in one message, and leading/trailing whitespace around the tags.
+#[must_use]
+pub fn unwrap_claude_pasted_content(text: &str) -> Cow<'_, str> {
+    if !text.contains("<pasted_content") && !text.contains("</pasted_content") {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    let mut only_ws_before_first_tag = true;
+    let mut saw_any_tag = false;
+    let mut open_depth: usize = 0;
+
+    while !rest.is_empty() {
+        let open_pos = find_pasted_tag(rest, "<pasted_content");
+        let close_pos = find_pasted_tag(rest, "</pasted_content");
+        let next = match (open_pos, close_pos) {
+            (Some((o_start, o_end)), Some((c_start, c_end))) => {
+                if o_start <= c_start {
+                    Some((o_start, o_end, true))
+                } else {
+                    Some((c_start, c_end, false))
+                }
+            }
+            (Some((o_start, o_end)), None) => Some((o_start, o_end, true)),
+            (None, Some((c_start, c_end))) => Some((c_start, c_end, false)),
+            (None, None) => None,
+        };
+        let Some((tag_start, tag_end, is_open)) = next else {
+            out.push_str(rest);
+            break;
+        };
+
+        let before = rest.get(..tag_start).unwrap_or("");
+        if !saw_any_tag {
+            saw_any_tag = true;
+            only_ws_before_first_tag = before.trim().is_empty();
+            if only_ws_before_first_tag {
+                // Skip leading blank lines placed solely outside the outer wrapper.
+            } else {
+                out.push_str(before);
+            }
+        } else if !is_open && open_depth > 0 {
+            // Strip at most one structural newline immediately preceding `</pasted_content...>`.
+            let stripped = before
+                .strip_suffix("\r\n")
+                .or_else(|| before.strip_suffix('\n'))
+                .unwrap_or(before);
+            out.push_str(stripped);
+        } else {
+            out.push_str(before);
+        }
+
+        changed = true;
+        let mut after = rest.get(tag_end..).unwrap_or("");
+        if is_open {
+            open_depth = open_depth.saturating_add(1);
+            // Strip at most one structural newline immediately following `<pasted_content...>`.
+            if let Some(s) = after
+                .strip_prefix("\r\n")
+                .or_else(|| after.strip_prefix('\n'))
+            {
+                after = s;
+            }
+        } else {
+            open_depth = open_depth.saturating_sub(1);
+            if after.trim().is_empty() && only_ws_before_first_tag {
+                after = "";
+            }
+        }
+        rest = after;
+    }
+
+    if !changed {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(out)
+}
+
+fn find_pasted_tag(haystack: &str, prefix: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    while let Some(rel) = haystack.get(offset..)?.find(prefix) {
+        let start = offset.saturating_add(rel);
+        let after_prefix = start.saturating_add(prefix.len());
+        let tail = haystack.get(after_prefix..)?;
+        let valid_boundary = tail
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace());
+        if valid_boundary && let Some(gt_rel) = tail.find('>') {
+            let end = after_prefix.saturating_add(gt_rel).saturating_add(1);
+            return Some((start, end));
+        }
+        offset = after_prefix;
+    }
+    None
+}
+
+/// 프롬프트 원문에서 `<pasted_content>` 래퍼, `<USER_REQUEST>` 래퍼, 오케스트레이션·핸드오프 프리앰블, `[Image #N]`·`[Pasted ...]` 마커, 선행 붙여넣기 파일 경로를 걷어낸다.
 #[must_use]
 pub fn clean_user_prompt(raw: &str) -> String {
-    let mut s = raw.trim();
+    let unwrapped = unwrap_claude_pasted_content(raw);
+    let mut s = unwrapped.trim();
     if let Some(start) = s.find("<USER_REQUEST>") {
         let after = start.saturating_add("<USER_REQUEST>".len());
         if let Some(tail) = s.get(after..) {
@@ -1759,5 +1865,30 @@ mod slug_tests {
         assert_eq!(hist.total_turns, 1);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unwrap_claude_pasted_content_handles_single_multi_korean_and_clean_user_prompt() {
+        let plain = "plain single line";
+        assert!(matches!(
+            unwrap_claude_pasted_content(plain),
+            Cow::Borrowed("plain single line")
+        ));
+
+        let wrapped = "\n\n<pasted_content id=\"6900\">\nㅇㅇ.\n신규 거래처 세팅 메뉴 지워.\n\n수임 체크리스트를 변경해줘.\n</pasted_content id=\"6900\">\n";
+        assert_eq!(
+            unwrap_claude_pasted_content(wrapped).as_ref(),
+            "ㅇㅇ.\n신규 거래처 세팅 메뉴 지워.\n\n수임 체크리스트를 변경해줘."
+        );
+        assert_eq!(
+            clean_user_prompt(wrapped),
+            "ㅇㅇ.\n신규 거래처 세팅 메뉴 지워.\n\n수임 체크리스트를 변경해줘."
+        );
+
+        let multi = "앞 문장\n<pasted_content id=\"a1\">\n첫 블록\n</pasted_content>\n중간\n<pasted_content id=\"b2\">\n둘째 블록\n</pasted_content id=\"b2\">\n끝";
+        assert_eq!(
+            unwrap_claude_pasted_content(multi).as_ref(),
+            "앞 문장\n첫 블록\n중간\n둘째 블록\n끝"
+        );
     }
 }

@@ -607,3 +607,33 @@ sys.exit(result.returncode)
         assert_eq!(fs::read(&user).unwrap(), bytes);
     }
 }
+
+#[test]
+fn conversation_jsonl_exists_distinguishes_zero_turn_from_persisted_conversation() {
+    let tmp = Temp::new();
+    let config_dir = tmp.0.join("claude-cfg");
+    let proj_dir = config_dir.join("projects/-Users-demo");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let sid = "431ef5a3-dc6c-4624-b06d-283d18429922";
+
+    // Zero-turn: no JSONL file on disk yet.
+    assert!(!conversation_jsonl_exists(sid, None, Some(&config_dir)));
+
+    // Empty (0-byte) JSONL file is not a resumable conversation.
+    let jsonl = proj_dir.join(format!("{sid}.jsonl"));
+    fs::write(&jsonl, b"").unwrap();
+    assert!(!conversation_jsonl_exists(sid, None, Some(&config_dir)));
+
+    // Non-empty JSONL file under projects/ makes the session resumable.
+    fs::write(&jsonl, b"{\"type\":\"user\"}\n").unwrap();
+    assert!(conversation_jsonl_exists(sid, None, Some(&config_dir)));
+
+    // Explicit non-empty transcript_path also succeeds directly.
+    let explicit = tmp.0.join("explicit.jsonl");
+    fs::write(&explicit, b"{\"type\":\"user\"}\n").unwrap();
+    assert!(conversation_jsonl_exists(
+        "other-id",
+        explicit.to_str(),
+        Some(&config_dir),
+    ));
+}

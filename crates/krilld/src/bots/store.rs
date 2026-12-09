@@ -44,6 +44,25 @@ use crate::bots::memory_history;
 use crate::bots::secrets::ensure_no_symlink_path;
 use crate::session::lock;
 
+const MAX_WORKSPACE_PATH_BYTES: usize = 4096;
+
+/// Validates and normalizes an optional linked project/workspace path (`B-05`).
+/// Empty/whitespace-only inputs normalize to `Ok(None)`. Rejects control characters or paths
+/// exceeding 4096 bytes.
+pub(crate) fn validate_workspace_path(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_WORKSPACE_PATH_BYTES || trimmed.chars().any(char::is_control) {
+        return Err(
+            "linked project path must not contain control characters or exceed 4096 bytes"
+                .to_owned(),
+        );
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 const BOT_OFFERS_FILE: &str = "offers.json";
 const BOTS_INDEX_FILE: &str = "bots.json";
 /// Settings Orca keeps on the bot that the wire `BotConfig` can't carry (see `BotSettingsExtras`).
@@ -365,10 +384,11 @@ impl BotStore {
         if let Some(perm) = base.permission_mode {
             cfg.permission_mode = perm;
         }
-        cfg.workspace = base
-            .workspace
-            .map(|w| w.trim().to_owned())
-            .filter(|w| !w.is_empty());
+        cfg.workspace = match base.workspace.as_deref() {
+            Some(raw) => validate_workspace_path(raw)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
+            None => None,
+        };
         cfg.template_id.clone_from(&base.template_id);
 
         let initial_soul = base
@@ -696,8 +716,8 @@ impl BotStore {
             FieldPatch::Unchanged => {}
             FieldPatch::Clear => bot.workspace = None,
             FieldPatch::Set(raw) => {
-                let trimmed = raw.trim();
-                bot.workspace = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                bot.workspace = validate_workspace_path(&raw)
+                    .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
             }
         }
         if let Some(paused) = params.paused {
@@ -4526,6 +4546,60 @@ mod tests {
         let stored_ids: std::collections::HashSet<_> =
             listed.iter().map(|o| o.offer_id.as_str()).collect();
         assert_eq!(stored_ids.len(), 200);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn create_bot_rejects_control_chars_and_oversized_workspace_paths() {
+        let root = temp_dir("b05-ws-validation");
+        let store = BotStore::new(root.clone());
+
+        let with_newline = CreateBotParams {
+            name: "BadWsNewline".to_owned(),
+            agent_id: "claude".to_owned(),
+            description: String::new(),
+            emoji: None,
+            avatar: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            workspace: Some("/tmp/bad\npath".to_owned()),
+            template_id: None,
+            initial_soul: None,
+        };
+        assert!(store.create_bot(with_newline, 1_000).is_err());
+
+        let with_long = CreateBotParams {
+            name: "BadWsLong".to_owned(),
+            agent_id: "claude".to_owned(),
+            description: String::new(),
+            emoji: None,
+            avatar: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            workspace: Some(format!("/tmp/{}", "a".repeat(4100))),
+            template_id: None,
+            initial_soul: None,
+        };
+        assert!(store.create_bot(with_long, 2_000).is_err());
+
+        let valid = CreateBotParams {
+            name: "GoodWs".to_owned(),
+            agent_id: "claude".to_owned(),
+            description: String::new(),
+            emoji: None,
+            avatar: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            workspace: Some("  /tmp/good-project  ".to_owned()),
+            template_id: None,
+            initial_soul: None,
+        };
+        let bot = store.create_bot(valid, 3_000).unwrap();
+        assert_eq!(bot.workspace.as_deref(), Some("/tmp/good-project"));
 
         fs::remove_dir_all(&root).ok();
     }

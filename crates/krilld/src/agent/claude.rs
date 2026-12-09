@@ -265,6 +265,55 @@ impl Settings {
     }
 }
 
+/// Returns `true` when Claude CLI has persisted a non-empty conversation JSONL file for
+/// `session_id` (either at `transcript_path` or under `<config_dir>/projects/*/<session_id>.jsonl`).
+///
+/// Used before passing `--resume=<session_id>` so 0-turn dormant sessions launch fresh instead of
+/// crashing with `No conversation found with session ID` and falling through to a raw shell (`B-04`).
+pub(crate) fn conversation_jsonl_exists(
+    session_id: &str,
+    transcript_path: Option<&str>,
+    config_dir: Option<&Path>,
+) -> bool {
+    let trimmed_id = session_id.trim();
+    if let Some(tp) = transcript_path.map(str::trim).filter(|s| !s.is_empty())
+        && std::fs::metadata(tp).is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return true;
+    }
+    if trimmed_id.is_empty()
+        || trimmed_id.contains('/')
+        || trimmed_id.contains('\\')
+        || trimmed_id.contains("..")
+    {
+        return false;
+    }
+    let resolved_dir = config_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| Some(crate::usage::accounts::default_home().join(".claude")));
+    let Some(base) = resolved_dir else {
+        return false;
+    };
+    let projects_dir = base.join("projects");
+    let Ok(entries) = std::fs::read_dir(&projects_dir) else {
+        return false;
+    };
+    let filename = format!("{trimmed_id}.jsonl");
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(&filename);
+        if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 세션 `id`의 settings 파일 이름에서 사전 발급한 `<uuid>`를 찾는다.
 /// `--session-id`를 주입하지 않은 `<id>-fork-<uuid>.json`은 제외한다(OWE-752).
 pub(crate) fn session_id(state: &Path, id: SessionId) -> Option<String> {

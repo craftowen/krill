@@ -3735,3 +3735,38 @@ fn items_update_multi_retries_without_trailer_on_old_daemon() {
     assert!(execute_online(cmd(false), &mut plain, &mut empty, 0, |_| None).is_err());
     assert_eq!(plain.recorded.len(), 2);
 }
+
+#[test]
+fn usage_documents_project_and_clear_project_flags_and_items_add_accepts_decisions() {
+    assert!(super::USAGE.contains("--project <path>"));
+    assert!(super::USAGE.contains("--clear-project"));
+
+    let cmd = parse_command(
+        &s(&[
+            "items",
+            "bot-pr-1",
+            "add",
+            "Deploy approval",
+            "--ask",
+            "Deploy now?",
+            "--option",
+            "Staging",
+            "--option",
+            "Prod",
+            "--recommended",
+            "0",
+            "--multi",
+        ]),
+        None,
+    )
+    .unwrap();
+    let BotCommand::ItemsAdd(added) = cmd else {
+        panic!("expected ItemsAdd");
+    };
+    assert_eq!(added.status, Some(BotItemStatus::NeedsYou));
+    assert_eq!(added.decisions.len(), 1);
+    assert_eq!(added.decisions[0].question, "Deploy now?");
+    assert_eq!(added.decisions[0].options, vec!["Staging", "Prod"]);
+    assert_eq!(added.decisions[0].recommended, Some(0));
+    assert!(added.decisions[0].multi);
+}

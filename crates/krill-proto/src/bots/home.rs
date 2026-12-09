@@ -17,6 +17,21 @@ use super::types::{BotConfig, validate_bot_slug};
 pub const BOT_MEMORY_SEED: &str =
     "# Memory\n\nOne line per fact, newest first. Longer notes go in memory/<topic>.md.\n";
 
+/// Returns `true` when `line` (after trimming) is the stock placeholder instruction line
+/// seeded into a brand-new `MEMORY.md` file.
+#[must_use]
+pub fn is_stock_memory_seed_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    BOT_MEMORY_SEED
+        .lines()
+        .map(str::trim)
+        .filter(|seed| !seed.is_empty() && !seed.starts_with('#'))
+        .any(|seed| seed == trimmed)
+}
+
 /// Maximum lines of `MEMORY.md` injected into a session's launch preamble.
 pub const BOT_MEMORY_INDEX_LINE_CAP: usize = 200;
 
@@ -692,7 +707,7 @@ pub fn strip_launch_preamble(text: &str) -> Option<&str> {
         "when a task belongs to another bot or needs input from one.",
         "Explain a feature when it comes up.",
     ];
-    let body = text.trim_start();
+    let body = strip_outer_pasted_content(text).trim_start();
     let first = body.lines().next()?;
     if first.starts_with("You are ") && first.contains(", a bot that runs in Krill.") {
         let end = TAILS
@@ -701,15 +716,81 @@ pub fn strip_launch_preamble(text: &str) -> Option<&str> {
             .max();
         let rest = end.and_then(|at| body.get(at..)).unwrap_or_default();
         let rest = strip_recent_chats_block(rest);
-        return Some(rest.strip_prefix("\n\n---\n\n").unwrap_or(rest).trim());
+        return Some(strip_leading_separator_line(rest));
     }
     if first.starts_with(RECENT_CHATS_HEADER_PREFIX) {
         let rest = strip_recent_chats_block(body);
         if rest.len() < body.len() {
-            return Some(rest.strip_prefix("\n\n---\n\n").unwrap_or(rest).trim());
+            return Some(strip_leading_separator_line(rest));
         }
     }
     None
+}
+
+/// Peels a single outer `<pasted_content ...>...</pasted_content ...>` wrapper from `text` as a
+/// borrowed slice so preamble / `recent_chats` detection works even when Claude Code wraps the
+/// multiline prompt in `<pasted_content id="...">`.
+fn strip_outer_pasted_content(text: &str) -> &str {
+    let mut cur = text.trim();
+    while let Some(after_prefix) = cur.strip_prefix("<pasted_content") {
+        let valid_open = after_prefix
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace());
+        if !valid_open {
+            break;
+        }
+        let Some(gt) = after_prefix.find('>') else {
+            break;
+        };
+        let mut inner = after_prefix.get(gt.saturating_add(1)..).unwrap_or("");
+        if let Some(s) = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+        {
+            inner = s;
+        }
+        let inner_trimmed = inner.trim_end();
+        if let Some(close_idx) = inner_trimmed.rfind("</pasted_content") {
+            let tail = inner_trimmed.get(close_idx..).unwrap_or("");
+            let after_close = tail.strip_prefix("</pasted_content").unwrap_or("");
+            let valid_close = after_close
+                .as_bytes()
+                .first()
+                .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+                && after_close.ends_with('>');
+            if valid_close {
+                let before_close = inner_trimmed.get(..close_idx).unwrap_or("");
+                cur = before_close
+                    .strip_suffix("\r\n")
+                    .or_else(|| before_close.strip_suffix('\n'))
+                    .unwrap_or(before_close)
+                    .trim();
+                continue;
+            }
+        }
+        cur = inner.trim();
+        break;
+    }
+    cur
+}
+
+/// Strips a single leading `---` horizontal rule separator line (if present) without ever
+/// dropping real user content that follows it.
+fn strip_leading_separator_line(rest: &str) -> &str {
+    let trimmed = rest.trim_start();
+    if let Some(after_hr) = trimmed.strip_prefix("---") {
+        if after_hr.is_empty() {
+            return "";
+        }
+        if let Some(tail) = after_hr
+            .strip_prefix("\r\n")
+            .or_else(|| after_hr.strip_prefix('\n'))
+        {
+            return tail.trim();
+        }
+    }
+    trimmed.trim()
 }
 
 /// Header prefix injected before a bot's recent-chats quoted-data block.
@@ -720,7 +801,8 @@ pub const RECENT_CHATS_HEADER_PREFIX: &str =
 /// `text`, returning the remainder (or `text` unchanged if no complete block is present).
 #[must_use]
 pub fn strip_recent_chats_block(text: &str) -> &str {
-    let trimmed = text.trim_start();
+    let candidate = strip_outer_pasted_content(text);
+    let trimmed = candidate.trim_start();
     if !trimmed.starts_with(RECENT_CHATS_HEADER_PREFIX) {
         return text;
     }
@@ -987,5 +1069,42 @@ mod tests {
         assert!(!preamble.contains("`--note` is required for `waiting`)"));
         // The added lines must not break first-turn preamble stripping.
         assert_eq!(strip_launch_preamble(&preamble), Some(""));
+    }
+
+    #[test]
+    fn strip_launch_preamble_unwraps_pasted_content_with_recent_chats_and_preserves_body() {
+        let block = format!(
+            "{RECENT_CHATS_HEADER_PREFIX} `krill bot chats` lists them.]\n{}",
+            fence_quoted_text("chat:3  \"홈 채팅\"  1m ago")
+        );
+        let wrapped_recent = format!(
+            "\n\n<pasted_content id=\"6900\">\n{block}\n\n---\n\nㅇㅇ.\n신규 거래처 세팅 메뉴 지워.\n</pasted_content id=\"6900\">\n"
+        );
+        assert_eq!(
+            strip_launch_preamble(&wrapped_recent),
+            Some("ㅇㅇ.\n신규 거래처 세팅 메뉴 지워.")
+        );
+
+        let cfg = BotConfig::new(
+            crate::bots::BotId::new("bot-pasted").unwrap(),
+            "PastedBot",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let preamble = build_launch_preamble_in(&cfg, None, None, None, None);
+        let wrapped_preamble = format!(
+            "\n<pasted_content id=\"ab12\">\n{preamble}\n\n---\n\n실제 사용자 본문\n</pasted_content id=\"ab12\">\n"
+        );
+        assert_eq!(
+            strip_launch_preamble(&wrapped_preamble),
+            Some("실제 사용자 본문")
+        );
+
+        assert!(is_stock_memory_seed_line(
+            "One line per fact, newest first. Longer notes go in memory/<topic>.md."
+        ));
+        assert!(!is_stock_memory_seed_line("- 2026-12-09 Real fact"));
+        assert!(!is_stock_memory_seed_line("# Memory"));
     }
 }

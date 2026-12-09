@@ -1436,22 +1436,24 @@ impl BotRuntime {
         agent_by_bot: Option<&HashMap<BotId, String>>,
     ) -> Vec<BotSessionSummary> {
         // Canonical lock order: sessions -> turn_meta (MB-01).
-        let snapshot: Vec<(SessionId, BotSessionBinding, Option<FailedTurnState>)> = {
+        let snapshot: Vec<(SessionId, BotSessionBinding, Option<FailedTurnState>, u64)> = {
             let sessions = lock(&self.inner.sessions);
             let meta_map = lock(&self.inner.turn_meta);
             sessions
                 .iter()
                 .filter(|(_, b)| bot_id.is_none_or(|id| &b.bot_id == id))
                 .map(|(&sid, b)| {
-                    let failed_turn = meta_map.get(&sid).and_then(|m| m.failed_turn.clone());
-                    (sid, b.clone(), failed_turn)
+                    let meta = meta_map.get(&sid);
+                    let failed_turn = meta.and_then(|m| m.failed_turn.clone());
+                    let last_activity_at_ms = meta.map_or(0, |m| m.last_activity_at_ms);
+                    (sid, b.clone(), failed_turn, last_activity_at_ms)
                 })
                 .collect()
         };
         let mut any_cleared = false;
         let mut out: Vec<BotSessionSummary> = snapshot
             .into_iter()
-            .map(|(session_id, b, failed_turn)| {
+            .map(|(session_id, b, failed_turn, last_activity_at_ms)| {
                 let live = registry.is_bot_session_live(session_id);
                 let last_error = if let Some(ft) = failed_turn {
                     if live && Self::is_startup_failure(&ft) {
@@ -1495,7 +1497,20 @@ impl BotRuntime {
                     None
                 };
                 let pid = registry.session_pid(session_id).unwrap_or(b.pid);
-                let working = live && b.owner_turn_pending;
+                // A-08: Synchronize `working` with live agent status so a finished turn whose
+                // `AgentState::Done` already settled after `last_activity_at_ms` never leaves a
+                // stale working spinner in the desktop sidebar or mobile header.
+                let settled_done = b.owner_turn_pending
+                    && !registry.agent_working(session_id)
+                    && registry
+                        .mobile_session_status(session_id)
+                        .is_some_and(|st| {
+                            st.state == krill_proto::control::AgentState::Done
+                                && st.source.is_some()
+                                && last_activity_at_ms > 0
+                                && (st.since_unix_ns / 1_000_000) > last_activity_at_ms
+                        });
+                let working = live && b.owner_turn_pending && !settled_done;
                 BotSessionSummary {
                     session_id,
                     bot_id: b.bot_id,
@@ -1978,25 +1993,27 @@ impl BotRuntime {
                 .spawn(move || {
                     use crate::registry::prompt_delivery::{
                         ReadyWaitOutcome, deliver_and_confirm_submit, screen_plain_text,
-                        wait_for_agent_ready,
                     };
                     let post_guard_failure: Option<(String, Option<u64>)> = {
                         let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_thread));
                         let _serial = lock(&ctrl_thread.delivery_lock);
-                        let outcome = wait_for_agent_ready(
+                        let (outcome, early_failure) = wait_for_bot_agent_ready(
                             &tap,
                             Some(&canonical_agent),
                             PREAMBLE_READY_WAIT,
+                            &inner_thread,
+                            session_id,
+                            false,
                         );
-                        let failure_reason: Option<String> = if let Some(reason) =
-                            ready_wait_failure_reason(
-                                outcome,
-                                tap.pulse().closed,
-                                Some(&canonical_agent),
-                                false,
-                                || screen_plain_text(&tap.capture().0),
-                            )
-                        {
+                        let failure_reason: Option<String> = if let Some(reason) = early_failure {
+                            Some(reason)
+                        } else if let Some(reason) = ready_wait_failure_reason(
+                            outcome,
+                            tap.pulse().closed,
+                            Some(&canonical_agent),
+                            false,
+                            || screen_plain_text(&tap.capture().0),
+                        ) {
                             Some(reason)
                         } else if let Some(bytes) = bytes {
                             if outcome == ReadyWaitOutcome::TimedOut {
@@ -2495,6 +2512,43 @@ impl BotRuntime {
                 "bot session is not running; resume or start the session first".to_owned(),
             ));
         }
+        let queued_behind_wake = {
+            // Canonical lock order: sessions -> turn_meta (MB-01).
+            // H-03: If an automated `[Owner answered item #...]` wake turn is currently in flight
+            // or queued in `pending_turns`, queue this owner prompt cleanly behind it so the two
+            // prompts are never concatenated inside the PTY composer input buffer.
+            let sessions = lock(&self.inner.sessions);
+            let Some(binding) = sessions.get(&session_id) else {
+                return Err(BotStartError::Other(format!(
+                    "session {} is not bound to bot {}",
+                    session_id.0,
+                    bot_id.as_str()
+                )));
+            };
+            let mut meta_map = lock(&self.inner.turn_meta);
+            let meta = meta_map.entry(session_id).or_default();
+            let wake_in_flight = binding.owner_turn_pending
+                && binding
+                    .last_prompt
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("[Owner answered item #"));
+            if !trimmed.starts_with('/') && (wake_in_flight || !meta.pending_turns.is_empty()) {
+                meta.turn_seq = meta.turn_seq.saturating_add(1);
+                let seq = meta.turn_seq;
+                meta.pending_turns.push_back(QueuedBotTurn {
+                    prompt: trimmed.to_owned(),
+                    turn_seq: seq,
+                    link_id: None,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if queued_behind_wake {
+            self.inner.persist_bindings();
+            return Ok(());
+        }
         let (prev, assigned_seq) = {
             // Canonical lock order: sessions -> turn_meta (MB-01).
             // Capture and update state BEFORE `deliver_bot_input` so a fast `UserPromptSubmit`/
@@ -2879,6 +2933,10 @@ impl BotRuntime {
             Queued(u64),
             Deliver { seq: u64, prev: Box<PrevTurnState> },
         }
+        let ctrl = lock(&self.inner.turn_controls).get(&sid).cloned();
+        if let Some(ref ctrl) = ctrl {
+            ctrl.wait_ready();
+        }
         // Pre-read MEMORY.md and recent-chats context outside all runtime locks (MB-01).
         let fresh_memory = store.get_memory(bot_id).ok();
         let turn_now_ms = now_ms();
@@ -2893,6 +2951,10 @@ impl BotRuntime {
         } else {
             None
         };
+        // H-03: Serialize turn state transitions and PTY writes under `ctrl.delivery_lock`
+        // (canonical lock order: `delivery_lock -> sessions -> turn_meta`, matching
+        // `deliver_owner_prompt`) so item-answer wakes and owner prompts never collide in the PTY.
+        let mut serial_guard = ctrl.as_ref().map(|c| lock(&c.delivery_lock));
         let action = {
             // Canonical lock order: sessions -> turn_meta (MB-01).
             let mut sessions = lock(&self.inner.sessions);
@@ -2956,6 +3018,7 @@ impl BotRuntime {
 
         match action {
             Action::Queued(seq) => {
+                drop(serial_guard);
                 if let Some(cb) = on_bound {
                     cb(sid, seq);
                 }
@@ -2971,10 +3034,9 @@ impl BotRuntime {
                     Some(ref ctx) => format!("{}\n\n{prompt}", ctx.text),
                     None => prompt.to_owned(),
                 };
-                if let Err(err) =
-                    self.inner
-                        .deliver_serialized_input(registry, sid, wire_prompt.as_bytes(), true)
-                {
+                let deliver_res = registry.deliver_bot_input(sid, wire_prompt.as_bytes(), true);
+                drop(serial_guard.take());
+                if let Err(err) = deliver_res {
                     let has_queued = {
                         let mut sessions = lock(&self.inner.sessions);
                         let mut meta_map = lock(&self.inner.turn_meta);
@@ -3288,15 +3350,11 @@ impl BotRuntime {
         Ok(targets)
     }
 
-    /// Returns the safe active-turn cancel byte sequence for `agent_id`.
-    /// Interactive TUI coding agents use single `Esc` (`\x1b`); raw shell/unknown PTYs use `Ctrl+C` (`\x03`).
+    /// Returns the safe active-turn cancel byte sequence for `agent_id`, matching
+    /// [`krill_proto::agent::interrupt_sequence`].
     #[must_use]
     pub fn group_turn_cancel_bytes(agent_id: &str) -> &'static [u8] {
-        match krill_proto::agent::canonical_id(agent_id.trim()) {
-            "agy" | "antigravity" | "claude" | "openclaude" | "codex" | "opencode" | "pi"
-            | "omp" | "cursor" | "gemini" => b"\x1b",
-            _ => b"\x03",
-        }
+        krill_proto::agent::interrupt_sequence(agent_id.trim())
     }
 
     /// Gracefully interrupts an active group turn without killing the warm PTY session:
@@ -4705,21 +4763,28 @@ impl BotRuntime {
             .stack_size(STACK_SIZE)
             .spawn(move || {
                 use crate::registry::prompt_delivery::{
-                    deliver_and_confirm_submit, screen_plain_text, wait_for_agent_ready,
+                    deliver_and_confirm_submit, screen_plain_text,
                 };
                 let post_guard_failure: Option<(String, Option<u64>)> = {
                     let _ready_guard = ReadyDropGuard(Arc::clone(&ctrl_thread));
                     let _serial = lock(&ctrl_thread.delivery_lock);
-                    let outcome =
-                        wait_for_agent_ready(&tap, canonical_agent.as_deref(), PREAMBLE_READY_WAIT);
-                    let failure_reason: Option<String> = if let Some(reason) =
-                        ready_wait_failure_reason(
-                            outcome,
-                            tap.pulse().closed,
-                            canonical_agent.as_deref(),
-                            true,
-                            || screen_plain_text(&tap.capture().0),
-                        ) {
+                    let (outcome, early_failure) = wait_for_bot_agent_ready(
+                        &tap,
+                        canonical_agent.as_deref(),
+                        PREAMBLE_READY_WAIT,
+                        &inner_thread,
+                        session_id,
+                        true,
+                    );
+                    let failure_reason: Option<String> = if let Some(reason) = early_failure {
+                        Some(reason)
+                    } else if let Some(reason) = ready_wait_failure_reason(
+                        outcome,
+                        tap.pulse().closed,
+                        canonical_agent.as_deref(),
+                        true,
+                        || screen_plain_text(&tap.capture().0),
+                    ) {
                         Some(reason)
                     } else if let Some(bytes) = prompt_bytes {
                         let is_working = || {
@@ -6613,6 +6678,70 @@ pub fn has_running_helper_workers(registry: &Registry, session_id: SessionId) ->
             && d.session_id != Some(session_id.0)
             && coordinated_runs.contains(&d.run_id.as_str())
     })
+}
+
+/// Polls agent readiness in short slices so immediate agent process exit, raw login-shell
+/// fallback (`No conversation found with session ID`), or unauthenticated Codex login screens
+/// fail fast & retryably instead of hanging for the full `PREAMBLE_READY_WAIT` (`B-04`, `A-10`).
+fn wait_for_bot_agent_ready(
+    tap: &crate::session::Tap,
+    canonical_agent: Option<&str>,
+    max_wait: Duration,
+    inner: &RuntimeInner,
+    session_id: SessionId,
+    resumed: bool,
+) -> (
+    crate::registry::prompt_delivery::ReadyWaitOutcome,
+    Option<String>,
+) {
+    use crate::registry::prompt_delivery::{
+        ReadyWaitOutcome, screen_plain_text, wait_for_agent_ready,
+    };
+
+    const SLICE: Duration = Duration::from_millis(400);
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return (ReadyWaitOutcome::TimedOut, None);
+        }
+        let outcome = wait_for_agent_ready(tap, canonical_agent, remaining.min(SLICE));
+        if outcome != ReadyWaitOutcome::TimedOut {
+            return (outcome, None);
+        }
+        if tap.pulse().closed {
+            return (ReadyWaitOutcome::Closed, None);
+        }
+        let agent_exited = lock(&inner.callbacks)
+            .as_ref()
+            .and_then(|cb| cb.registry.upgrade())
+            .is_some_and(|reg| reg.is_agent_exited(session_id));
+        if agent_exited {
+            let msg = if resumed {
+                "bot agent exited to login shell during resumed session startup".to_owned()
+            } else {
+                "bot agent exited to login shell during session startup".to_owned()
+            };
+            return (ReadyWaitOutcome::Closed, Some(msg));
+        }
+        let screen = tap.capture().0;
+        if canonical_agent == Some("codex") && crate::registry::codex_auth_login_screen(&screen) {
+            return (
+                ReadyWaitOutcome::AuthRequired,
+                Some(
+                    "auth_required: Codex session requires sign-in before accepting prompts"
+                        .to_owned(),
+                ),
+            );
+        }
+        let plain = screen_plain_text(&screen);
+        if plain.contains("No conversation found with session ID") {
+            return (
+                ReadyWaitOutcome::Closed,
+                Some("claude --resume failed: No conversation found with session ID".to_owned()),
+            );
+        }
+    }
 }
 
 fn ready_wait_failure_reason(
@@ -9078,8 +9207,6 @@ mod tests {
     #[test]
     fn group_turn_cancel_bytes_uses_esc_for_tui_agents_and_ctrl_c_for_shell() {
         for agent in [
-            "agy",
-            "antigravity",
             "claude",
             "openclaude",
             "codex",
@@ -9087,7 +9214,6 @@ mod tests {
             "pi",
             "omp",
             "cursor",
-            "gemini",
         ] {
             assert_eq!(
                 BotRuntime::group_turn_cancel_bytes(agent),
@@ -9095,8 +9221,13 @@ mod tests {
                 "interactive TUI agent {agent} must cancel active turn with single Esc"
             );
         }
-        assert_eq!(BotRuntime::group_turn_cancel_bytes("bash"), b"\x03");
-        assert_eq!(BotRuntime::group_turn_cancel_bytes(""), b"\x03");
+        for target in ["agy", "antigravity", "gemini", "bash", ""] {
+            assert_eq!(
+                BotRuntime::group_turn_cancel_bytes(target),
+                b"\x03",
+                "target {target} must cancel with Ctrl-C"
+            );
+        }
     }
 
     #[cfg(unix)]

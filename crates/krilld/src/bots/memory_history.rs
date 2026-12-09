@@ -465,7 +465,7 @@ fn extract_diff_units(content: &str) -> Vec<String> {
     let facts: Vec<String> = parse_memory_facts(content)
         .into_iter()
         .map(|f| normalize_fact_text(&f.text))
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !krill_proto::bots::is_stock_memory_seed_line(s))
         .collect();
     if !facts.is_empty() {
         return facts;
@@ -473,7 +473,9 @@ fn extract_diff_units(content: &str) -> Vec<String> {
     content
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| {
+            !l.is_empty() && !l.starts_with('#') && !krill_proto::bots::is_stock_memory_seed_line(l)
+        })
         .map(ToOwned::to_owned)
         .collect()
 }
@@ -639,5 +641,17 @@ mod tests {
         .unwrap();
         assert!(updated.contains("- 2026-11-10 Primary repo is new/repo · from: Slack"));
         assert!(updated.contains("- 2026-11-12 Another fact"));
+    }
+
+    #[test]
+    fn first_fact_addition_excludes_stock_memory_seed_from_removed_diff() {
+        let before = krill_proto::bots::BOT_MEMORY_SEED;
+        let after = "# Memory\n\n- 2026-12-09 First verified fact\n";
+        let (added, removed) = compute_fact_diff(before, after);
+        assert_eq!(added, vec!["First verified fact".to_owned()]);
+        assert!(
+            removed.is_empty(),
+            "stock seed placeholder line must not be reported as removed: {removed:?}"
+        );
     }
 }
