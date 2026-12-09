@@ -4042,8 +4042,9 @@ impl Sidebar {
         path: &Path,
         mut f: impl FnMut(usize, &'a Session),
     ) {
+        let bots = self.bot_sessions.get(host);
         self.for_each_worktree_session_all(host, path, |idx, s| {
-            if !s.is_exited() {
+            if !s.is_exited() && !bots.is_some_and(|m| m.contains_key(&s.id)) {
                 f(idx, s);
             }
         });
@@ -5995,11 +5996,16 @@ impl Sidebar {
         host: &HostId,
         tree: &Path,
     ) -> (crate::ui::status::Summary<'_>, bool) {
+        let bots = self.bot_sessions.get(host);
         let sessions: Vec<_> = self
             .snapshot_for(host)
             .sessions
             .iter()
-            .filter(|s| !s.is_exited() && s.worktree.as_deref() == Some(tree))
+            .filter(|s| {
+                !s.is_exited()
+                    && s.worktree.as_deref() == Some(tree)
+                    && !bots.is_some_and(|m| m.contains_key(&s.id))
+            })
             .collect();
         let unread = sessions.iter().any(|s| self.is_unread_on(host, s.id));
         let pairs: Vec<_> = sessions
@@ -6035,13 +6041,10 @@ impl Sidebar {
         if self.bot_sessions.get(&host) == Some(&sessions) {
             return;
         }
-        let is_local = host.is_local();
         self.bot_sessions.insert(host, sessions);
-        if is_local && self.bot_worktrees.is_some() {
-            self.rebuild(cx);
-        } else {
-            cx.notify();
-        }
+        // B-01: Always rebuild sidebar rows so linked-project bot sessions are immediately
+        // excluded from `프로젝트` on both local and remote hosts.
+        self.rebuild(cx);
     }
 
     /// Registers or refreshes bot identity metadata for a single newly opened bot session.
@@ -6052,11 +6055,10 @@ impl Sidebar {
         meta: krill_ui::bot_types::BotSessionMeta,
         cx: &mut Context<Self>,
     ) {
-        let is_local = host.is_local();
         let entry = self.bot_sessions.entry(host).or_default();
         let changed = entry.get(&session_id) != Some(&meta);
         entry.insert(session_id, meta);
-        if is_local && changed && self.bot_worktrees.is_some() {
+        if changed {
             self.rebuild(cx);
         } else {
             cx.notify();
@@ -6082,7 +6084,7 @@ impl Sidebar {
             .entry(host.clone())
             .or_default()
             .insert(to, meta);
-        cx.notify();
+        self.rebuild(cx);
         true
     }
 

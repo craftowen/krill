@@ -1083,6 +1083,7 @@ fn bot_chat_hides_preamble_turn_and_interleaves_item_notes_by_turn_time() {
             at_ms,
             actor: work_run::NoteActor::Bot,
             action: work_run::NoteAction::Status(BotItemStatus::Working),
+            item_uid: Some(format!("uid-{title}")),
             title: title.into(),
             status: BotItemStatus::Working,
             detail: String::new(),
@@ -1140,6 +1141,7 @@ fn bot_item_notes_do_not_jump_or_vanish_when_prompt_submitted() {
             at_ms,
             actor: work_run::NoteActor::Bot,
             action: work_run::NoteAction::Status(BotItemStatus::Done),
+            item_uid: Some(format!("uid-{title}")),
             title: title.into(),
             status: BotItemStatus::Done,
             detail: String::new(),
@@ -2956,8 +2958,6 @@ fn live_activity_follows_orca_priority_stopping_tool_thinking_working() {
 #[test]
 fn p0_1_chat_interrupt_sequence_uses_esc_for_tui_agents_and_ctrl_c_only_for_shells() {
     for agent in [
-        "agy",
-        "antigravity",
         "claude",
         "openclaude",
         "codex",
@@ -2965,7 +2965,6 @@ fn p0_1_chat_interrupt_sequence_uses_esc_for_tui_agents_and_ctrl_c_only_for_shel
         "pi",
         "omp",
         "cursor",
-        "gemini",
         "CLAUDE",
         " Codex ",
     ] {
@@ -2973,6 +2972,13 @@ fn p0_1_chat_interrupt_sequence_uses_esc_for_tui_agents_and_ctrl_c_only_for_shel
             chat_interrupt_sequence(agent),
             b"\x1b",
             "interactive TUI agent {agent} must always receive Esc (never Ctrl-C)"
+        );
+    }
+    for agent in ["agy", "antigravity", "gemini"] {
+        assert_eq!(
+            chat_interrupt_sequence(agent),
+            krill_proto::agent::interrupt_sequence(agent),
+            "desktop chat_interrupt_sequence must delegate {agent} cleanly to krill_proto"
         );
     }
     for shell_name in ["", "zsh", "bash", "fish", "unknown-cli"] {
@@ -3623,4 +3629,246 @@ fn context_usage_badge_and_prompt_cache_ttl_countdown_math() {
     assert_eq!(log.turn_index_for_abs_idx(2), Some(1));
     assert_eq!(log.turn_index_for_abs_idx(3), Some(1));
     assert_eq!(log.turn_index_for_abs_idx(4), None);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn p01_p02_g01_g3_reconcile_pasted_unbracketed_assistant_eviction_remote_skew_and_bot_notes(
+    cx: &mut gpui::TestAppContext,
+) {
+    use krill_proto::bots::{BotItem, BotItemActor, BotItemEvent, BotItemEventKind, BotItemStatus};
+    use krill_proto::control::AgentState;
+
+    let (shell, cx) = crate::shell::tests::open(
+        cx,
+        crate::shell::tests::state_path("p01-p02-g01-g3-reconcile"),
+    );
+    let remote_host = krill_app_core::hosts::HostId::Remote("audit-remote-unloaded".into());
+    let key = (remote_host.clone(), SessionId(901));
+
+    // G-01: Unloaded remote host not present in `remote_hosts()` must be treated as offline.
+    shell.read_with(cx, |s, cx| {
+        assert!(
+            s.is_remote_host_offline(&remote_host, cx),
+            "G-01: unloaded remote host must be treated as offline to prevent bogus POLL_FAILED"
+        );
+        assert!(!s.is_remote_host_offline(&krill_app_core::hosts::HostId::Local, cx));
+    });
+
+    // P0-1 + G3:
+    // 1. `<pasted_content id="6900">` multiline prompt reconciles cleanly with `Submitted` status.
+    // 2. Unbracketed `" | "` flattened multiline prompt reconciles cleanly against `"\n"` draft.
+    // 3. `Submitted` prompt whose text was rewritten is evicted once an `Assistant` reply arrives.
+    // 4. Rebased remote host prompt with >60s clock skew reconciles via same-host `origin_at_ms`.
+    // 5. Intermediate `!snap.bound` reset preserves `pending_epochs`.
+    shell.update(cx, |s, _| {
+        let now = std::time::Instant::now();
+        // Seed initial bound transcript with a remote clock 90 seconds behind local clock.
+        let remote_base_ms = 1_700_000_000_000_u64;
+        let local_skewed_ms = remote_base_ms + 90_000;
+        s.apply_chat_poll_for_host_with_state(
+            key.1,
+            remote_host.clone(),
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: "sid-r".into(),
+                transcript_path: "/remote/sid-r.jsonl".into(),
+                next_offset: 10,
+                reset: false,
+                bound: true,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "earlier".into(),
+                    at: remote_base_ms.to_string(),
+                    ..Default::default()
+                }],
+                context_usage: None,
+            },
+            None,
+            AgentState::Done,
+            now,
+        );
+        let epoch = s.chat.logs[&key].epoch;
+        let origin_item = s.chat.logs[&key].base_index + s.chat.logs[&key].items.len();
+
+        // Push 3 Submitted pending entries: pasted multiline, unbracketed multiline, rewritten text.
+        s.chat.pending_prompts.insert(
+            key.clone(),
+            vec![
+                PendingChatPrompt {
+                    id: 1,
+                    origin_item,
+                    submitted_payload: "ㅇㅇ.\n신규 거래처 세팅 메뉴 지워.".into(),
+                    display_text: "ㅇㅇ.\n신규 거래처 세팅 메뉴 지워.".into(),
+                    attachments: Vec::new(),
+                    status: PendingStatus::Submitted,
+                    submitted_at_ms: local_skewed_ms,
+                },
+                PendingChatPrompt {
+                    id: 2,
+                    origin_item,
+                    submitted_payload: "line a\nline b".into(),
+                    display_text: "line a\nline b".into(),
+                    attachments: Vec::new(),
+                    status: PendingStatus::Submitted,
+                    submitted_at_ms: local_skewed_ms,
+                },
+                PendingChatPrompt {
+                    id: 3,
+                    origin_item,
+                    submitted_payload: "rewritten by provider".into(),
+                    display_text: "rewritten by provider".into(),
+                    attachments: Vec::new(),
+                    status: PendingStatus::Submitted,
+                    submitted_at_ms: local_skewed_ms,
+                },
+            ],
+        );
+        for id in [1, 2, 3] {
+            s.chat.pending_epochs.insert((key.clone(), id), epoch);
+            s.record_pending_origin_meta(&key, id, false);
+        }
+
+        // Intermediate `!snap.bound` reset poll must NOT orphan `pending_epochs`.
+        s.apply_chat_poll_for_host_with_state(
+            key.1,
+            remote_host.clone(),
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: String::new(),
+                transcript_path: String::new(),
+                next_offset: 0,
+                reset: true,
+                bound: false,
+                items: Vec::new(),
+                context_usage: None,
+            },
+            None,
+            AgentState::Working,
+            now,
+        );
+        let post_unbound_epoch = s.chat.logs[&key].epoch;
+        assert_eq!(
+            s.chat.pending_epochs.get(&(key.clone(), 1)),
+            Some(&post_unbound_epoch),
+            "intermediate !snap.bound reset must preserve pending_epochs"
+        );
+
+        // Next bound poll delivers `<pasted_content>` wrapped prompt #1, flattened `" | "` prompt #2,
+        // and an Assistant reply (evicting rewritten prompt #3) — all at remote_base_ms + 5000
+        // (still 85 seconds behind `local_skewed_ms`!).
+        let remote_reply_ms = remote_base_ms + 5_000;
+        s.apply_chat_poll_for_host_with_state(
+            key.1,
+            remote_host.clone(),
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: "sid-r".into(),
+                transcript_path: "/remote/sid-r.jsonl".into(),
+                next_offset: 99,
+                reset: false,
+                bound: true,
+                items: vec![
+                    ChatItem {
+                        kind: ChatItemKind::User,
+                        text: "earlier".into(),
+                        at: remote_base_ms.to_string(),
+                        ..Default::default()
+                    },
+                    ChatItem {
+                        kind: ChatItemKind::User,
+                        text: "\n\n<pasted_content id=\"6900\">\nㅇㅇ.\n신규 거래처 세팅 메뉴 지워.\n</pasted_content id=\"6900\">\n".into(),
+                        at: remote_reply_ms.to_string(),
+                        ..Default::default()
+                    },
+                    ChatItem {
+                        kind: ChatItemKind::User,
+                        text: "line a | line b".into(),
+                        at: (remote_reply_ms + 100).to_string(),
+                        ..Default::default()
+                    },
+                    ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: "운영에 올렸습니다".into(),
+                        at: (remote_reply_ms + 200).to_string(),
+                        ..Default::default()
+                    },
+                ],
+                context_usage: None,
+            },
+            None,
+            AgentState::Done,
+            now,
+        );
+        assert!(
+            !s.chat.pending_prompts.contains_key(&key),
+            "P0-1/G3: all 3 pending entries (pasted, unbracketed, rewritten+replied) must reconcile/evict despite 90s remote clock skew, left: {:?}",
+            s.chat.pending_prompts.get(&key)
+        );
+    });
+
+    // P0-2: `bot_notes` must preserve each event's status at the time of the event (not final Done).
+    let item = BotItem {
+        uid: "uid-hist-1".into(),
+        number: 1,
+        owner_bot_id: krill_proto::bots::BotId::new("bot-1").unwrap(),
+        title: "히스토리 테스트".into(),
+        description: None,
+        done_means: None,
+        status: BotItemStatus::Done,
+        close_note: None,
+        links: Vec::new(),
+        events: vec![
+            BotItemEvent {
+                id: 1,
+                item_uid: "uid-hist-1".into(),
+                kind: BotItemEventKind::Made,
+                actor: BotItemActor::Bot {
+                    bot_id: krill_proto::bots::BotId::new("bot-1").unwrap(),
+                    session_id: Some(SessionId(1)),
+                },
+                text: String::new(),
+                decisions: Vec::new(),
+                created_at_ms: 1000,
+            },
+            BotItemEvent {
+                id: 2,
+                item_uid: "uid-hist-1".into(),
+                kind: BotItemEventKind::Status,
+                actor: BotItemActor::Bot {
+                    bot_id: krill_proto::bots::BotId::new("bot-1").unwrap(),
+                    session_id: Some(SessionId(1)),
+                },
+                text: "planned -> working".into(),
+                decisions: Vec::new(),
+                created_at_ms: 2000,
+            },
+            BotItemEvent {
+                id: 3,
+                item_uid: "uid-hist-1".into(),
+                kind: BotItemEventKind::Status,
+                actor: BotItemActor::Bot {
+                    bot_id: krill_proto::bots::BotId::new("bot-1").unwrap(),
+                    session_id: Some(SessionId(1)),
+                },
+                text: "working -> done".into(),
+                decisions: Vec::new(),
+                created_at_ms: 3000,
+            },
+        ],
+        snoozed_until_ms: None,
+        version: 1,
+        last_activity_at_ms: 4000,
+        created_at_ms: 1000,
+        updated_at_ms: 4000,
+        closed_at_ms: Some(3000),
+        waiting_reason: None,
+        waiting_since_ms: None,
+    };
+    let notes = bot_notes(&[item]);
+    assert_eq!(notes.len(), 3);
+    assert_eq!(notes[0].note.item_uid.as_deref(), Some("uid-hist-1"));
+    assert_eq!(notes[0].note.status, BotItemStatus::Planned);
+    assert_eq!(notes[1].note.status, BotItemStatus::Working);
+    assert_eq!(notes[2].note.status, BotItemStatus::Done);
 }

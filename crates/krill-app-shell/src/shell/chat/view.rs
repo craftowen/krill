@@ -1387,7 +1387,7 @@ impl Shell {
                     .id(SharedString::from(item_selector))
                     .debug_selector(move || debug_selector.clone())
                     .min_w_0()
-                    .max_w(gpui::relative(0.80))
+                    .max_w(gpui::relative(0.85))
                     .overflow_hidden()
                     .rounded(ui::RADIUS_XL)
                     .border_1()
@@ -1458,7 +1458,10 @@ impl Shell {
                     }))
                 });
                 let fork_rewind_busy = self.chat.fork_rewind_tasks.contains_key(&key);
-                let rewind_button = (self.layout.session(pane).is_some()
+                let supports_rewind =
+                    krill_proto::agent::canonical_id(&self.chat_agent_id(&key, cx)) == "claude";
+                let rewind_button = (supports_rewind
+                    && self.layout.session(pane).is_some()
                     && self.layout.file(pane).is_none()
                     && self
                         .chat
@@ -1604,14 +1607,16 @@ impl Shell {
                 }));
                 // Orca forks "from this response" through its turn's end on any assistant reply.
                 let fork_rewind_busy = self.chat.fork_rewind_tasks.contains_key(&key);
-                let can_fork_or_rewind = self.layout.session(pane).is_some()
+                let can_fork = self.layout.session(pane).is_some()
                     && self.layout.file(pane).is_none()
                     && self
                         .chat
                         .logs
                         .get(&key)
                         .is_some_and(|log| log.turn_index_for_abs_idx(abs_idx).is_some());
-                let fork_button = can_fork_or_rewind.then(|| {
+                let supports_rewind =
+                    krill_proto::agent::canonical_id(&self.chat_agent_id(&key, cx)) == "claude";
+                let fork_button = can_fork.then(|| {
                     Button::new(SharedString::from(format!(
                         "chat-fork-{}-{abs_idx}",
                         pane.get()
@@ -1628,7 +1633,7 @@ impl Shell {
                         this.fork_chat_from_turn(pane, abs_idx, cx);
                     }))
                 });
-                let rewind_button = can_fork_or_rewind.then(|| {
+                let rewind_button = (can_fork && supports_rewind).then(|| {
                     Button::new(SharedString::from(format!(
                         "chat-assistant-rewind-{}-{abs_idx}",
                         pane.get()
@@ -2865,12 +2870,17 @@ impl Shell {
             BotItemStatus::Canceled => (ui::icons::CIRCLE_X_SVG, palette.muted_foreground),
         };
         let short_chip = note.title.chars().count() <= 10;
+        let item_uid = note.item_uid.clone();
+        let chip_label = ctext::NOTE_OPEN_ITEM.format(&[("title", note.title.as_str())]);
         let chip = div()
             .id(SharedString::from(format!(
                 "chat-item-note-chip-{}-{row_ix}",
                 pane.get()
             )))
             .debug_selector(|| "chat-item-note-chip".into())
+            .role(gpui::Role::Button)
+            .aria_label(chip_label)
+            .tab_index(0)
             .when(short_chip, gpui::Styled::flex_none)
             .when(!short_chip, |d| d.flex_shrink(1.).min_w(gpui::px(96.)))
             .overflow_hidden()
@@ -2896,13 +2906,42 @@ impl Shell {
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 // Focus this pane first so its bot panel opens even in split view.
+                let host = this.layout.host(pane).clone();
                 this.change(false, cx, |l| l.focus(pane));
-                // The chip opens the bot's items (Orca opens the item in its Items tab).
                 if this.panel_collapsed {
                     this.toggle_panel(cx);
                 }
                 this.bot_ui.panel.tab = super::super::bot_panel::BotPanelTab::Home;
                 this.bot_ui.panel.settings = None;
+                // P0-2: Jump directly to the clicked `item_uid` inside the Bot Home panel.
+                if let Some(uid) = item_uid.clone()
+                    && let Some(view) = this.bot_panel_view_on(&host, cx)
+                {
+                    if let Some(bot_id) = this
+                        .chat_key(pane)
+                        .and_then(|k| this.chat_bot(&k).map(|b| b.id.clone()))
+                    {
+                        let want = (
+                            host.clone(),
+                            bot_id.clone(),
+                            krill_bots_ui::bots::DetailTab::Items,
+                        );
+                        if this.bot_ui.panel.shown.as_ref().map(|(h, id, _)| (h, id))
+                            != Some((&host, &bot_id))
+                        {
+                            view.update(cx, |v, cx| v.hydrate_cached_items(&bot_id, cx));
+                        }
+                        if this.bot_ui.panel.shown.as_ref() != Some(&want)
+                            && !view.read(cx).is_panel_switch_blocked(&bot_id, cx)
+                            && view.update(cx, |v, cx| {
+                                v.show_in_panel(&bot_id, krill_bots_ui::bots::DetailTab::Items, cx)
+                            })
+                        {
+                            this.bot_ui.panel.shown = Some(want);
+                        }
+                    }
+                    view.update(cx, |v, cx| v.open_home_item(uid, cx));
+                }
                 cx.notify();
             }));
         let muted = palette.muted_foreground;
@@ -2952,16 +2991,26 @@ impl Shell {
                             })
                             .child(chip)
                             .when(!tail.trim().is_empty(), |d| {
-                                d.child(div().flex_none().child(tail.trim().to_owned()))
+                                let text = if note.detail.is_empty() {
+                                    tail.trim().to_owned()
+                                } else {
+                                    format!("{}:", tail.trim())
+                                };
+                                d.child(div().flex_none().child(text))
                             })
                             .when(!note.detail.is_empty(), |d| {
+                                let detail_text = if tail.trim().is_empty() {
+                                    format!(": {}", note.detail)
+                                } else {
+                                    note.detail.clone()
+                                };
                                 d.child(
                                     div()
                                         .min_w_0()
                                         .flex_1()
                                         .truncate()
                                         .text_color(palette.foreground)
-                                        .child(format!(": {}", note.detail)),
+                                        .child(detail_text),
                                 )
                             }),
                     ),
@@ -3285,9 +3334,7 @@ impl Shell {
             )))
             .debug_selector(move || format!("chat-top-controls-{}", pane.get()))
             .group(CHAT_TOP_CONTROLS_GROUP)
-            .absolute()
-            .top_2()
-            .right_3()
+            .flex_none()
             .flex()
             .items_center()
             .gap_0p5()
@@ -3342,7 +3389,7 @@ impl Shell {
                         }
                     })),
                 format!("chat-bot-settings-{}", pane.get()),
-                krill_app_core::i18n::catalog::general::SETTINGS_HINT.get(),
+                krill_app_core::i18n::catalog::bots::SB_BOT_SETTINGS.get(),
             ))
             .when(is_split, |d| {
                 d.child(
@@ -3510,9 +3557,7 @@ impl Shell {
             )))
             .debug_selector(move || format!("chat-top-controls-{}", pane.get()))
             .group(CHAT_TOP_CONTROLS_GROUP)
-            .absolute()
-            .top_2()
-            .right_3()
+            .flex_none()
             .flex()
             .items_center()
             .gap_1()
@@ -3548,59 +3593,49 @@ impl Shell {
         let label = ctext::HOME_BANNER_LABEL.format(&[("name", bot.name.as_str())]);
         Some(
             div()
-                .absolute()
-                .top_2()
-                .left_0()
-                .right_0()
-                .px(gpui::px(116.))
+                .id(SharedString::from(format!(
+                    "chat-bot-home-banner-{}",
+                    pane.get()
+                )))
+                .debug_selector(|| "chat-bot-home-banner".into())
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .tab_index(0)
+                .cursor_pointer()
+                .flex_none()
+                .h_8()
+                .max_w(gpui::px(240.))
+                .pl_1()
+                .pr_3()
+                .rounded_full()
+                .border_1()
+                .border_color(palette.foreground.opacity(0.06))
+                .bg(palette.notice_surface())
                 .flex()
-                .justify_center()
+                .items_center()
+                .gap_2()
+                .text_size(ui::TEXT_LG)
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(palette.foreground)
+                .child(self.bot_avatar(bot, 24., gpui::px(12.), palette))
                 .child(
                     div()
-                        .id(SharedString::from(format!(
-                            "chat-bot-home-banner-{}",
-                            pane.get()
-                        )))
-                        .debug_selector(|| "chat-bot-home-banner".into())
-                        .role(gpui::Role::Button)
-                        .aria_label(label)
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .h_8()
-                        .max_w(gpui::relative(0.6))
-                        .pl_1()
-                        .pr_3()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(palette.foreground.opacity(0.06))
-                        .bg(palette.notice_surface())
-                        .shadow_lg()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(ui::TEXT_LG)
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(palette.foreground)
-                        .child(self.bot_avatar(bot, 24., gpui::px(12.), palette))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .max_w(gpui::px(200.))
-                                .truncate()
-                                .child(bot.name.clone()),
-                        )
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            // Focus this pane first so its bot panel opens even in split view.
-                            this.change(false, cx, |l| l.focus(pane));
-                            if this.panel_collapsed {
-                                this.toggle_panel(cx);
-                            }
-                            this.bot_ui.panel.tab = super::super::bot_panel::BotPanelTab::Home;
-                            this.bot_ui.panel.settings = None;
-                            cx.notify();
-                        })),
+                        .min_w_0()
+                        .max_w(gpui::px(180.))
+                        .truncate()
+                        .child(bot.name.clone()),
                 )
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // Focus this pane first so its bot panel opens even in split view.
+                    this.change(false, cx, |l| l.focus(pane));
+                    if this.panel_collapsed {
+                        this.toggle_panel(cx);
+                    }
+                    this.bot_ui.panel.tab = super::super::bot_panel::BotPanelTab::Home;
+                    this.bot_ui.panel.settings = None;
+                    cx.notify();
+                }))
                 .into_any_element(),
         )
     }
@@ -3916,6 +3951,17 @@ impl Shell {
             .text_color(muted)
             .when_some(live_aria, gpui::StatefulInteractiveElement::aria_label)
             .children(face.map(|face| div().flex_none().mr_1().child(face)))
+            .when(is_live, |line| {
+                line.child(
+                    div()
+                        .flex_none()
+                        .mr_0p5()
+                        .child(ui::status::working_spinner(
+                            14.,
+                            palette.foreground.opacity(0.72),
+                        )),
+                )
+            })
             .child(div().min_w_0().truncate().child(label))
             .when(!is_live && folds, |line| {
                 line.role(gpui::Role::Button)
@@ -3986,7 +4032,33 @@ impl Shell {
                 .get(key)
                 .is_some_and(|log| log.live_reasoning_expanded);
         let toggle_key = key.clone();
-        let fallback_turn_bar = (!has_live_turn_bar).then(|| {
+        // A-08: When the live `TurnBar` directly above ALREADY renders the spinner + elapsed
+        // time (`2초 작업 중`) and there is no specific tool/thinking activity or reasoning yet,
+        // omit the redundant duplicate `작업 중…` text row while keeping the layout anchor.
+        if has_live_turn_bar && !has_reasoning && activity.label == ctext::STATE_WORKING_LIVE.get()
+        {
+            return div()
+                .id(SharedString::from(format!(
+                    "chat-live-activity-{}",
+                    pane.get()
+                )))
+                .when(in_feed_primary, |d| {
+                    d.debug_selector(|| "chat-turn-status".into())
+                })
+                .when(!in_feed_primary, |d| {
+                    d.debug_selector(|| "chat-live-activity".into())
+                })
+                .h_0()
+                .w_full()
+                .into_any_element();
+        }
+        // A-08: When there is no live `TurnBar` and the activity label is just the generic
+        // "Working..." fallback without expandable reasoning, merge spinner + elapsed time into
+        // ONE single row instead of stacking `2초 작업 중` above a duplicate `작업 중...`.
+        let merge_generic_working = !has_live_turn_bar
+            && !has_reasoning
+            && activity.label == ctext::STATE_WORKING_LIVE.get();
+        let fallback_turn_bar = (!has_live_turn_bar && !merge_generic_working).then(|| {
             let elapsed = elapsed_label.unwrap_or("0s");
             let face = self
                 .chat_bot(key)
@@ -4016,6 +4088,19 @@ impl Shell {
                         .child(ctext::WORKING_FOR.format(&[("time", elapsed)])),
                 )
         });
+
+        let merged_label = if merge_generic_working {
+            let elapsed = elapsed_label.unwrap_or("0s");
+            ctext::WORKING_FOR.format(&[("time", elapsed)])
+        } else {
+            activity.label.clone()
+        };
+        let merged_face = merge_generic_working
+            .then(|| {
+                self.chat_bot(key)
+                    .map(|bot| self.bot_avatar(bot, 20., ui::RADIUS_SM, palette))
+            })
+            .flatten();
 
         let header = div()
             .id(SharedString::from(format!(
@@ -4054,6 +4139,7 @@ impl Shell {
                         cx.notify();
                     }))
             })
+            .children(merged_face.map(|face| div().flex_none().child(face)))
             .child(ui::status::working_spinner(
                 16.,
                 palette.foreground.opacity(0.72),
@@ -4064,8 +4150,12 @@ impl Shell {
                     .min_w_0()
                     .truncate()
                     .text_size(ui::TEXT_SM)
-                    .text_color(palette.foreground)
-                    .child(activity.label.clone()),
+                    .text_color(if merge_generic_working {
+                        muted
+                    } else {
+                        palette.foreground
+                    })
+                    .child(merged_label),
             )
             .children(has_reasoning.then(|| {
                 div().flex_none().flex().items_center().child(
@@ -4353,6 +4443,7 @@ impl Shell {
                         .child(text.to_owned()),
                 )
         };
+        let summary = receipt.summary();
         let trigger = div()
             .id(SharedString::from(format!(
                 "chat-memory-note-{}-{row_ix}",
@@ -4360,6 +4451,7 @@ impl Shell {
             )))
             .debug_selector(|| "chat-memory-note".into())
             .role(gpui::Role::Button)
+            .aria_label(summary.clone())
             .aria_expanded(open)
             .tab_index(0)
             .cursor_pointer()
@@ -4371,7 +4463,7 @@ impl Shell {
             .text_size(ui::TEXT_LG)
             .text_color(muted)
             .hover(|s| s.text_color(palette.foreground))
-            .child(div().min_w_0().child(receipt.summary()))
+            .child(div().min_w_0().child(summary))
             .child(
                 div().flex_none().mt_1().child(
                     gpui_component::Icon::new(if open {
@@ -4598,88 +4690,57 @@ impl Shell {
         let dismiss_key = key.clone();
         let copy_key = key;
         let copy_text = pending.display_text.clone();
-        let status_row = if is_review {
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(palette.destructive)
-                        .child(ctext::PENDING_REVIEW_REQUIRED.get()),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "chat-pending-retry-{pending_id}-{}",
-                        pane.get()
-                    )))
-                    .debug_selector(|| "chat-pending-retry".into())
-                    .label(ctext::PENDING_RETRY.get())
-                    .xsmall()
-                    .outline()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.retry_pending_chat_prompt(&retry_key, pending_id, window, cx);
-                    })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "chat-pending-copy-{pending_id}-{}",
-                        pane.get()
-                    )))
-                    .debug_selector(|| "chat-pending-copy".into())
-                    .label(if is_copied {
-                        ctext::COPIED.get()
-                    } else {
-                        ctext::COPY.get()
-                    })
-                    .xsmall()
-                    .outline()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
-                        this.mark_chat_pending_copied(copy_key.clone(), pending_id, cx);
-                    })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "chat-pending-dismiss-{pending_id}-{}",
-                        pane.get()
-                    )))
-                    .debug_selector(|| "chat-pending-dismiss".into())
-                    .icon(IconName::Close)
-                    .tooltip(ctext::PENDING_DISMISS.get())
-                    .accessibility_label(ctext::PENDING_DISMISS.get())
-                    .xsmall()
-                    .ghost()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dismiss_pending_chat_prompt(&dismiss_key, pending_id, cx);
-                    })),
-                )
-        } else {
-            let is_queued = matches!(pending.status, super::PendingStatus::Queued);
-            let status_label = match pending.status {
-                super::PendingStatus::Queued => ctext::PENDING_QUEUED.get(),
-                super::PendingStatus::Sending | super::PendingStatus::ReviewRequired => {
-                    ctext::PENDING_SENDING.get()
-                }
-            };
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(palette.muted_foreground)
-                        .child(status_label),
-                )
-                .when(is_queued, |row| {
-                    row.child(
+        let status_row: Option<gpui::Div> = if is_review {
+            Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(palette.destructive)
+                            .child(ctext::PENDING_REVIEW_REQUIRED.get()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "chat-pending-retry-{pending_id}-{}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-pending-retry".into())
+                        .label(ctext::PENDING_RETRY.get())
+                        .xsmall()
+                        .outline()
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.retry_pending_chat_prompt(&retry_key, pending_id, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "chat-pending-copy-{pending_id}-{}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-pending-copy".into())
+                        .label(if is_copied {
+                            ctext::COPIED.get()
+                        } else {
+                            ctext::COPY.get()
+                        })
+                        .xsmall()
+                        .outline()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_text.clone(),
+                            ));
+                            this.mark_chat_pending_copied(copy_key.clone(), pending_id, cx);
+                        })),
+                    )
+                    .child(
                         Button::new(SharedString::from(format!(
                             "chat-pending-dismiss-{pending_id}-{}",
                             pane.get()
@@ -4693,8 +4754,53 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dismiss_pending_chat_prompt(&dismiss_key, pending_id, cx);
                         })),
+                    ),
+            )
+        } else if matches!(pending.status, super::PendingStatus::Submitted) {
+            // P0-1: Already accepted and delivered by daemon; render as a clean optimistic user
+            // bubble without `"대기열에 등록됨 X"`.
+            None
+        } else {
+            let is_queued = matches!(pending.status, super::PendingStatus::Queued);
+            let status_label = match pending.status {
+                super::PendingStatus::Queued => ctext::PENDING_QUEUED.get(),
+                super::PendingStatus::Sending
+                | super::PendingStatus::Submitted
+                | super::PendingStatus::ReviewRequired => ctext::PENDING_SENDING.get(),
+            };
+            Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(palette.muted_foreground)
+                            .child(status_label),
                     )
-                })
+                    .when(is_queued, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!(
+                                "chat-pending-dismiss-{pending_id}-{}",
+                                pane.get()
+                            )))
+                            .debug_selector(|| "chat-pending-dismiss".into())
+                            .icon(IconName::Close)
+                            .tooltip(ctext::PENDING_DISMISS.get())
+                            .accessibility_label(ctext::PENDING_DISMISS.get())
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.dismiss_pending_chat_prompt(&dismiss_key, pending_id, cx);
+                                },
+                            )),
+                        )
+                    }),
+            )
         };
 
         div()
@@ -4713,9 +4819,119 @@ impl Shell {
                     .items_end()
                     .gap_1()
                     .child(bubble)
-                    .child(status_row),
+                    .children(status_row),
             )
             .into_any_element()
+    }
+
+    /// A-10: Displays a clear login-required guidance banner when an agent session reports
+    /// auth-required / `Blocked` login state instead of looking ready-to-chat.
+    fn render_auth_required_banner(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        agent_state: krill_proto::control::AgentState,
+        has_active_permission: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let session = self.sidebar.read(cx).session_on(&key.0, key.1);
+        let title = session
+            .and_then(|s| s.status.title.as_deref())
+            .unwrap_or_default();
+        let bot_err = self
+            .chat_bot(key)
+            .and_then(|b| b.sessions.iter().find(|s| s.session_id == key.1))
+            .and_then(|s| s.last_error.as_deref())
+            .unwrap_or_default();
+        let screen_has_auth_prompt = self.live.get(&pane).is_some_and(|live| {
+            live.pane.screen().rows.iter().any(|row| {
+                let line: String = row.iter().map(|c| c.ch).collect();
+                let lower = line.to_ascii_lowercase();
+                lower.contains("sign in with chatgpt")
+                    || lower.contains("sign in to continue")
+                    || lower.contains("not logged in")
+                    || lower.contains("please login")
+            })
+        });
+        let has_auth_hint = screen_has_auth_prompt
+            || [title, bot_err].iter().any(|text| {
+                let lower = text.to_ascii_lowercase();
+                lower.contains("sign in")
+                    || lower.contains("login")
+                    || lower.contains("log in")
+                    || lower.contains("authenticate")
+                    || lower.contains("oauth")
+                    || lower.contains("not logged in")
+                    || text.contains(ctext::AUTH_REQUIRED_TITLE.get())
+            });
+        let agent_id = self.chat_agent_id(key, cx);
+        let canon = krill_proto::agent::canonical_id(&agent_id);
+        let blocked_without_permission =
+            agent_state == krill_proto::control::AgentState::Blocked && !has_active_permission;
+        if !(has_auth_hint || (blocked_without_permission && canon == "codex")) {
+            return None;
+        }
+        let palette = ui::palette(cx);
+        let pid = pane.get();
+        let agent_label = super::composer::agent_display_name(canon);
+        let body = ctext::AUTH_REQUIRED_BODY.format(&[("agent", agent_label.as_str())]);
+        Some(
+            div()
+                .id(SharedString::from(format!(
+                    "chat-auth-required-banner-{pid}"
+                )))
+                .debug_selector(|| "chat-auth-required-banner".into())
+                .role(gpui::Role::Alert)
+                .flex_none()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .border_b_1()
+                .border_color(palette.warning.opacity(0.4))
+                .bg(palette.warning.opacity(0.10))
+                .py_1p5()
+                .pr_2()
+                .pl_3()
+                .text_size(ui::TEXT_SM)
+                .child(
+                    gpui_component::Icon::default()
+                        .data(ui::icons::TRIANGLE_ALERT_SVG)
+                        .with_size(ui::ICON_SM)
+                        .text_color(palette.warning),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.foreground)
+                                .child(ctext::AUTH_REQUIRED_TITLE.get()),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(palette.muted_foreground)
+                                .child(body),
+                        ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("chat-auth-open-term-{pid}")))
+                        .debug_selector(|| "chat-auth-open-term".into())
+                        .label(ctext::APPROVAL_OPEN_TERM.get())
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.switch_pane_to_terminal(pane, window, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     #[inline(never)]
@@ -4792,8 +5008,10 @@ impl Shell {
             || (last_turn_settled
                 && self.chat.pending_prompts.get(&key).is_some_and(|items| {
                     items.iter().any(|item| {
-                        item.status == super::PendingStatus::Queued
-                            && item.origin_item >= log_end_abs
+                        matches!(
+                            item.status,
+                            super::PendingStatus::Submitted | super::PendingStatus::Queued
+                        ) && item.origin_item >= log_end_abs
                     })
                 }));
         let show_live_tail =
@@ -4849,15 +5067,39 @@ impl Shell {
             self.ensure_question_other_input(&key, answer_key, window, cx);
         }
 
-        let hide_home_banner = self
+        let pending_slice = self
             .chat
-            .pane_widths
-            .get(&pane)
-            .is_some_and(|w| *w <= Self::HOME_BANNER_MIN_WIDTH);
-        let home_pill = !hide_home_banner
-            && self.chat_bot(&key).is_some_and(|bot| {
-                super::super::bot_section::is_bot_home_session_record(bot, key.1)
-            });
+            .pending_prompts
+            .get(&key)
+            .map_or(&[][..], Vec::as_slice);
+        // CHAT-3: Keep active turn `TurnBar` + live activity row strictly contiguous.
+        // Only pending prompts that initiate an unmerged new turn (when no live `TurnBar` is in
+        // `display_feed`) appear before `render_live_activity_row`; all queued follow-ups and
+        // `ReviewRequired` cards appear below the active working indicator.
+        let mut pre_activity = Vec::new();
+        let mut post_activity = Vec::new();
+        for item in pending_slice {
+            let belongs_before_activity = !has_live_turn_bar
+                && (matches!(
+                    item.status,
+                    super::PendingStatus::Sending | super::PendingStatus::Submitted
+                ) || (has_unmerged_new_turn
+                    && item.status == super::PendingStatus::Queued
+                    && item.origin_item >= log_end_abs));
+            if belongs_before_activity {
+                pre_activity.push(item.clone());
+            } else {
+                post_activity.push(item.clone());
+            }
+        }
+        let pre_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(pre_activity);
+        let post_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(post_activity);
+        let pending_len = pre_activity_cards.len() + post_activity_cards.len();
+        let feed_is_empty = display_feed.is_empty() && pending_len == 0;
+        let show_minimap = !feed_is_empty && display_feed.user_turns().len() >= 4;
+        // P0-3: Top header bar sits ABOVE `feed`, so `feed` needs no overlaid `pt(48.)`.
+        // A-01: Reserve right padding for `chat-turn-minimap` when visible so it never overlaps
+        // user bubbles or long assistant lines.
         let mut feed = div()
             .id(SharedString::from(format!(
                 "desktop-chat-feed-{}",
@@ -4871,8 +5113,7 @@ impl Shell {
             .min_h_0()
             .overflow_hidden()
             .p_3()
-            // Orca: the transcript opens below the Home pill (8px + 32px), 48px down.
-            .when(home_pill, |d| d.pt(gpui::px(48.)))
+            .when(show_minimap, |d| d.pr(gpui::px(36.)))
             .flex()
             .flex_col()
             .gap_2()
@@ -4893,34 +5134,6 @@ impl Shell {
                     }
                 }),
             );
-
-        let pending_slice = self
-            .chat
-            .pending_prompts
-            .get(&key)
-            .map_or(&[][..], Vec::as_slice);
-        // CHAT-3: Keep active turn `TurnBar` + live activity row strictly contiguous.
-        // Only pending prompts that initiate an unmerged new turn (when no live `TurnBar` is in
-        // `display_feed`) appear before `render_live_activity_row`; all queued follow-ups and
-        // `ReviewRequired` cards appear below the active working indicator.
-        let mut pre_activity = Vec::new();
-        let mut post_activity = Vec::new();
-        for item in pending_slice {
-            let belongs_before_activity = !has_live_turn_bar
-                && (item.status == super::PendingStatus::Sending
-                    || (has_unmerged_new_turn
-                        && item.status == super::PendingStatus::Queued
-                        && item.origin_item >= log_end_abs));
-            if belongs_before_activity {
-                pre_activity.push(item.clone());
-            } else {
-                post_activity.push(item.clone());
-            }
-        }
-        let pre_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(pre_activity);
-        let post_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(post_activity);
-        let pending_len = pre_activity_cards.len() + post_activity_cards.len();
-        let feed_is_empty = display_feed.is_empty() && pending_len == 0;
         let tail_len = pending_len + usize::from(show_live_tail);
         let tail_rev = {
             use std::hash::{Hash, Hasher};
@@ -5243,8 +5456,8 @@ impl Shell {
                 feed = feed.child(
                     div()
                         .absolute()
-                        .right_2p5()
-                        .top_16()
+                        .right_2()
+                        .top_4()
                         .bottom_4()
                         .flex()
                         .items_center()
@@ -5411,6 +5624,14 @@ impl Shell {
         };
         let paused_banner = self.render_bot_paused_banner(pane, &key, cx);
         let exited_banner = self.render_bot_exited_banner(pane, &key, cx);
+        let has_active_permission = display_feed.rows().iter().rev().any(|row| {
+            matches!(
+                row,
+                work_run::DisplayRow::Item { item, .. } if item.kind == ChatItemKind::Permission
+            )
+        });
+        let auth_required_banner =
+            self.render_auth_required_banner(pane, &key, agent_state, has_active_permission, cx);
         let worker_auto_close_banner = self.render_worker_auto_close_banner(pane, &key, cx);
         let resume_toast = self.render_resume_toast(pane, &key, cx);
         let home_banner = self.render_bot_home_banner(pane, &key, cx);
@@ -5765,9 +5986,10 @@ impl Shell {
                 super::super::terminal_menu::build_chat_overlay(menu, &overlay_weak, pane, cx)
             })
             .child(width_tracker)
-            // Orca: paused banner and temporary worker auto-close banner sit above the chat.
+            // Orca: paused banner, exited/auth banners, and temporary worker auto-close banner sit above the chat.
             .children(paused_banner)
             .children(exited_banner)
+            .children(auth_required_banner)
             .children(worker_auto_close_banner)
             .child(
                 div()
@@ -5777,9 +5999,37 @@ impl Shell {
                     .w_full()
                     .flex()
                     .flex_col()
+                    // P0-3: Dedicated fixed-height (40px) non-overlapping top header bar above the
+                    // scroll feed so `home_banner` and `top_controls` have 0px overlap at every
+                    // scroll position, split width, and theme.
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "chat-top-header-{}",
+                                pane.get()
+                            )))
+                            .debug_selector(|| "chat-top-header".into())
+                            .flex_none()
+                            .w_full()
+                            .h_10()
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0())
+                            .children(home_banner)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(top_controls),
+                            ),
+                    )
                     .child(feed)
-                    .children(home_banner)
-                    .child(top_controls)
                     .children(find_bar)
                     .children(self.render_chat_prompt_notices(pane, &key, cx))
                     .children(resume_toast)

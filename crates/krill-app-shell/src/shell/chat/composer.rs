@@ -459,6 +459,7 @@ struct ComposerToolbarParams {
     cache_timer_pill: Option<AnyElement>,
     primary_action: super::ComposerPrimaryAction,
     blocked_reason: Option<super::ChatSubmitBlock>,
+    ultra_narrow_toolbar: bool,
 }
 
 impl Shell {
@@ -813,13 +814,23 @@ impl Shell {
                         true,
                     )
                     .debug_selector(|| "chat-quick-attach".into())
-                    .gap_2()
+                    .role(gpui::Role::Button)
+                    .aria_label(ctext::ATTACH_FILE.get())
                     .child(
-                        gpui_component::Icon::new(IconName::File)
-                            .size(px(ui::ICON_SM))
-                            .text_color(palette.muted_foreground),
+                        // A-07: Group icon + label on the left so `justify_between()` never
+                        // pushes the label to the right edge when no shortcut slot is present.
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                gpui_component::Icon::new(IconName::File)
+                                    .size(px(ui::ICON_SM))
+                                    .text_color(palette.muted_foreground),
+                            )
+                            .child(div().min_w_0().truncate().child(ctext::ATTACH_FILE.get())),
                     )
-                    .child(ctext::ATTACH_FILE.get())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.chat.quick_menu.remove(&attach_key);
                         this.prompt_for_chat_attachments(&attach_key, cx);
@@ -841,6 +852,8 @@ impl Shell {
                                 true,
                             )
                             .debug_selector(move || format!("chat-quick-{slug}"))
+                            .role(gpui::Role::Button)
+                            .aria_label(cmd)
                             .child(cmd)
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
@@ -1713,16 +1726,18 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .gap_0p5()
-                                // Edit & Delete reveal on hover/focus without shifting Steer (`#47346`).
+                                // A-09: Keep Edit & Cancel buttons always visible and clickable
+                                // (dimmed at rest, full opacity on row hover/focus) so users and
+                                // assistive tech can always cancel/edit queued prompts without hover.
                                 .when(editable, |d| {
                                     d.child(
                                         div()
                                             .flex_none()
                                             .when(!row_focused, |d| {
-                                                d.invisible().group_hover(
-                                                    row_group.clone(),
-                                                    gpui::Styled::visible,
-                                                )
+                                                d.opacity(0.65)
+                                                    .group_hover(row_group.clone(), |s| {
+                                                        s.opacity(1.0)
+                                                    })
                                             })
                                             .child(
                                                 Button::new(SharedString::from(format!(
@@ -1754,10 +1769,8 @@ impl Shell {
                                     div()
                                         .flex_none()
                                         .when(!row_focused, |d| {
-                                            d.invisible().group_hover(
-                                                row_group.clone(),
-                                                gpui::Styled::visible,
-                                            )
+                                            d.opacity(0.65)
+                                                .group_hover(row_group.clone(), |s| s.opacity(1.0))
                                         })
                                         .child(
                                             Button::new(SharedString::from(format!(
@@ -1840,6 +1853,7 @@ impl Shell {
             cache_timer_pill,
             primary_action,
             blocked_reason,
+            ultra_narrow_toolbar,
         } = params;
         let palette = ui::palette(cx);
         let muted_fg = palette.muted_foreground;
@@ -1870,7 +1884,9 @@ impl Shell {
                     pane.get()
                 )))
                 .debug_selector(|| "chat-composer-permission".into())
-                .aria_label(label)
+                .role(gpui::Role::Button)
+                .aria_label(ctext::PERMISSION_CHIP_LABEL.format(&[("mode", label)]))
+                .tab_index(0)
                 .cursor_pointer()
                 .h(px(24.))
                 .px_1p5()
@@ -1938,6 +1954,9 @@ impl Shell {
                             pane.get()
                         )))
                         .debug_selector(|| "chat-composer-plus".into())
+                        .accessibility_label(
+                            krill_app_core::i18n::catalog::settings::TAB_QUICK_COMMANDS.get(),
+                        )
                         .icon(IconName::Plus)
                         .ghost()
                         .xsmall()
@@ -2004,7 +2023,16 @@ impl Shell {
                                 pane.get()
                             )))
                             .debug_selector(|| "chat-composer-model".into())
-                            .min_w_0()
+                            .role(gpui::Role::Button)
+                            .aria_label(
+                                ctext::MODEL_CHIP_LABEL.format(&[("model", model_label.as_str())]),
+                            )
+                            .tab_index(0)
+                            // A-14: Keep at least 56px of readable model label in split panes
+                            // (>= 360px) so `[Opus 5.5]` never collapses to an empty chevron,
+                            // while letting ultra-narrow (< 360px) viewports keep Stop/Send inside.
+                            .when(!ultra_narrow_toolbar, |d| d.min_w(px(72.)))
+                            .when(ultra_narrow_toolbar, gpui::Styled::min_w_0)
                             .flex_shrink(1.)
                             .h(px(24.))
                             .px_1p5()
@@ -2043,7 +2071,8 @@ impl Shell {
                             }))
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .when(!ultra_narrow_toolbar, |d| d.min_w(px(56.)))
+                                    .when(ultra_narrow_toolbar, gpui::Styled::min_w_0)
                                     .max_w(px(140.))
                                     .truncate()
                                     .text_size(ui::TEXT_XS)
@@ -2060,12 +2089,17 @@ impl Shell {
                     .children(show_effort.then(|| {
                         let eff_down_key = key.clone();
                         let eff_click_key = key.clone();
+                        let effort_aria =
+                            ctext::EFFORT_CHIP_LABEL.format(&[("effort", effort_label.as_str())]);
                         div()
                             .id(SharedString::from(format!(
                                 "chat-composer-effort-{}",
                                 pane.get()
                             )))
                             .debug_selector(|| "chat-composer-effort".into())
+                            .role(gpui::Role::Button)
+                            .aria_label(effort_aria)
+                            .tab_index(0)
                             .flex_none()
                             .h(px(24.))
                             .px_1p5()
@@ -2187,6 +2221,11 @@ impl Shell {
                                 } else {
                                     ctext::STOP.get()
                                 })
+                                .accessibility_label(if cooling_down {
+                                    ctext::STOPPING.get()
+                                } else {
+                                    ctext::STOP.get()
+                                })
                                 .custom(
                                     ButtonCustomVariant::new(cx)
                                         .color(palette.foreground)
@@ -2244,6 +2283,11 @@ impl Shell {
                                         } else {
                                             ctext::STOP.get()
                                         })
+                                        .accessibility_label(if stop_cooling_down {
+                                            ctext::STOPPING.get()
+                                        } else {
+                                            ctext::STOP.get()
+                                        })
                                         .custom(
                                             ButtonCustomVariant::new(cx)
                                                 .color(palette.secondary)
@@ -2278,6 +2322,7 @@ impl Shell {
                                         .debug_selector(|| "desktop-chat-send".into())
                                         .icon(Icon::new(IconName::ArrowUp).size(px(ui::ICON_MD)))
                                         .tooltip(ctext::SEND.get())
+                                        .accessibility_label(ctext::SEND.get())
                                         .custom(
                                             ButtonCustomVariant::new(cx)
                                                 .color(send_bg)
@@ -2314,6 +2359,8 @@ impl Shell {
                                     pane.get()
                                 )))
                                 .debug_selector(|| "desktop-chat-send".into())
+                                .role(gpui::Role::Button)
+                                .aria_label(ctext::PENDING_SENDING.get())
                                 .size(px(28.))
                                 .rounded(px(999.))
                                 .bg(palette.foreground.opacity(0.4))
@@ -2354,6 +2401,7 @@ impl Shell {
                                 .debug_selector(|| "desktop-chat-send".into())
                                 .icon(Icon::new(IconName::ArrowUp).size(px(ui::ICON_MD)))
                                 .tooltip(send_tooltip)
+                                .accessibility_label(send_tooltip)
                                 .custom(
                                     ButtonCustomVariant::new(cx)
                                         .color(bg)
@@ -2446,6 +2494,13 @@ impl Shell {
 
         let context_usage = log.and_then(|l| l.context_usage.as_ref());
         let fallback_pct = meta.and_then(|m| m.context_percent);
+        // A-14: On narrow split panes, collapse the secondary context metric text (`5% · 45k/1M`)
+        // to ring-only first so the primary model chip stays legible.
+        let compact_context_badge = self
+            .chat
+            .pane_widths
+            .get(&pane)
+            .is_some_and(|w| *w <= px(460.));
         let context_ring = format_context_badge_label(context_usage, fallback_pct).map(
             |(pct, badge_text, tooltip_text)| {
                 let color = if pct >= 90 {
@@ -2483,12 +2538,14 @@ impl Shell {
                         .size_4()
                         .accessibility_label(description),
                     )
-                    .child(
-                        div()
-                            .text_size(ui::TEXT_XS)
-                            .text_color(color)
-                            .child(badge_text),
-                    )
+                    .when(!compact_context_badge, |d| {
+                        d.child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(color)
+                                .child(badge_text),
+                        )
+                    })
                     .into_any_element()
             },
         );
@@ -2499,13 +2556,19 @@ impl Shell {
             && krill_app_core::settings::prompt_cache_timer_enabled(cx))
         .then(|| {
             let ttl_ms = krill_app_core::settings::prompt_cache_ttl_ms(cx);
+            // A-13 / G3: For remote hosts, only use local-clock-normalized
+            // `last_turn_completed_at_ms` instead of raw remote `context_usage.captured_at_ms`.
             let completed_at_ms = log
                 .and_then(|l| {
                     l.last_turn_completed_at_ms.or_else(|| {
-                        l.context_usage
-                            .as_ref()
-                            .map(|u| u.captured_at_ms)
-                            .filter(|&ts| ts > 0)
+                        (!key.0.is_remote())
+                            .then(|| {
+                                l.context_usage
+                                    .as_ref()
+                                    .map(|u| u.captured_at_ms)
+                                    .filter(|&ts| ts > 0)
+                            })
+                            .flatten()
                     })
                 })
                 .unwrap_or(0);
@@ -2822,6 +2885,12 @@ impl Shell {
             .map(|prefix| super::side_chat::render_side_chat_pill(pane, &key, &prefix, cx));
 
         let worker_dock = self.render_chat_worker_dock(pane, &key, cx);
+        let ultra_narrow_toolbar = window.viewport_size().width <= px(360.)
+            || self
+                .chat
+                .pane_widths
+                .get(&pane)
+                .is_some_and(|w| *w <= px(360.));
         let toolbar = self.render_chat_composer_toolbar(
             ComposerToolbarParams {
                 pane,
@@ -2840,6 +2909,7 @@ impl Shell {
                 cache_timer_pill,
                 primary_action,
                 blocked_reason,
+                ultra_narrow_toolbar,
             },
             cx,
         );

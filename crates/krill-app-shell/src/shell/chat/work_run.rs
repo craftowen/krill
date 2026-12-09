@@ -10,6 +10,64 @@ use krill_app_core::ui;
 use krill_proto::agent_history::{ChatItem, ChatItemKind};
 use krill_proto::control::AgentState;
 
+/// Unwraps Claude Code's `<pasted_content id="...">...</pasted_content id="...">` (or
+/// `</pasted_content>`) multiline bracketed-paste wrappers while preserving 100% of the inner body.
+pub(super) fn unwrap_claude_pasted_content(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("<pasted_content") && !text.contains("</pasted_content") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut stripped_any = false;
+    while i < bytes.len() {
+        if let Some(rest) = text.get(i..) {
+            if let Some(after_open) = rest.strip_prefix("<pasted_content")
+                && after_open
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+                && let Some(gt) = rest.find('>')
+            {
+                stripped_any = true;
+                i += gt + 1;
+                if text.get(i..).is_some_and(|r| r.starts_with("\r\n")) {
+                    i += 2;
+                } else if text.get(i..).is_some_and(|r| r.starts_with('\n')) {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(after_close) = rest.strip_prefix("</pasted_content")
+                && after_close
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+                && let Some(gt) = rest.find('>')
+            {
+                stripped_any = true;
+                if out.ends_with("\r\n") {
+                    out.truncate(out.len() - 2);
+                } else if out.ends_with('\n') {
+                    out.pop();
+                }
+                i += gt + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !stripped_any {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(out.trim_matches(|c| c == '\n' || c == '\r').to_owned())
+}
+
 pub(super) const MAX_PREAMBLE_CHARS: usize = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +205,8 @@ impl DisplayFeed {
                 // its trailing `[[KRILL_QUIET]]` marker is internal silence, never shown to users.
                 let item = match item.kind {
                     ChatItemKind::User => {
-                        match krill_proto::bots::strip_launch_preamble(&item.text) {
+                        let paste_unwrapped = unwrap_claude_pasted_content(&item.text);
+                        match krill_proto::bots::strip_launch_preamble(&paste_unwrapped) {
                             Some("") => {
                                 rel_idx += 1;
                                 continue;
@@ -156,7 +215,13 @@ impl DisplayFeed {
                                 text: words.to_owned(),
                                 ..(**item).clone()
                             }),
-                            None => Arc::clone(item),
+                            None => match paste_unwrapped {
+                                std::borrow::Cow::Borrowed(_) => Arc::clone(item),
+                                std::borrow::Cow::Owned(cleaned) => Arc::new(ChatItem {
+                                    text: cleaned,
+                                    ..(**item).clone()
+                                }),
+                            },
                         }
                     }
                     ChatItemKind::Assistant => {
@@ -246,6 +311,8 @@ impl DisplayFeed {
         if !notes.is_empty() {
             rows = interleave_notes(
                 rows,
+                base_index,
+                items,
                 notes,
                 turn_stamps,
                 observed_user_at_ms,
@@ -1012,7 +1079,7 @@ fn find_closing_delim(
 }
 
 /// Who changed a bot item, as its chat line says it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum NoteActor {
     Bot,
     Owner,
@@ -1250,8 +1317,10 @@ pub(crate) struct ItemNote {
     pub at_ms: u64,
     pub actor: NoteActor,
     pub action: NoteAction,
+    /// Stable UID of the referenced bot item (used for coalescing and panel jump).
+    pub item_uid: Option<String>,
     pub title: String,
-    /// The item's current status (its chip glyph).
+    /// The item's status at the time of this event (its chip glyph).
     pub status: krill_proto::bots::BotItemStatus,
     /// A comment's words.
     pub detail: String,
@@ -1425,17 +1494,68 @@ fn turn_stamp_matches_user(stamp_text: &str, item: &ChatItem) -> bool {
         .is_some_and(|prefix| !prefix.is_empty() && norm.starts_with(prefix))
 }
 
+fn coalesce_slot_notes(slot: Vec<Arc<ItemNote>>) -> Vec<Arc<ItemNote>> {
+    let mut out: Vec<Arc<ItemNote>> = Vec::with_capacity(slot.len());
+    let mut seen: HashMap<(NoteActor, String), usize> = HashMap::new();
+    for note in slot {
+        let coalescable = note.item_uid.is_some()
+            && !matches!(
+                note.action,
+                NoteAction::Memory(_) | NoteAction::CreateOffer(_) | NoteAction::Linked(_)
+            )
+            && (note.detail.is_empty() || !matches!(note.action, NoteAction::Commented));
+        if coalescable && let Some(uid) = note.item_uid.as_ref() {
+            let key = (note.actor, uid.clone());
+            if let Some(&idx) = seen.get(&key) {
+                let prev = &out[idx];
+                let chosen_action = match (&prev.action, &note.action) {
+                    (NoteAction::Status(st), NoteAction::Updated) => NoteAction::Status(*st),
+                    _ => note.action.clone(),
+                };
+                out[idx] = Arc::new(ItemNote {
+                    at_ms: note.at_ms,
+                    actor: note.actor,
+                    action: chosen_action,
+                    item_uid: note.item_uid.clone(),
+                    title: note.title.clone(),
+                    status: note.status,
+                    detail: note.detail.clone(),
+                });
+                continue;
+            }
+            seen.insert(key, out.len());
+        }
+        out.push(note);
+    }
+    out
+}
+
+fn span_latest_epoch_ms(base_index: usize, items: &[Arc<ChatItem>], span: RawSpan) -> Option<u64> {
+    (span.start()..span.end()).rev().find_map(|abs| {
+        abs.checked_sub(base_index)
+            .and_then(|rel| items.get(rel))
+            .and_then(|it| item_epoch_ms(it))
+    })
+}
+
 fn interleave_notes(
     rows: Vec<DisplayRow>,
+    base_index: usize,
+    items: &[Arc<ChatItem>],
     notes: &[Arc<ItemNote>],
     turn_stamps: &[TurnStamp],
     observed_user_at_ms: &std::collections::BTreeMap<usize, u64>,
     end_abs: usize,
 ) -> Vec<DisplayRow> {
-    // Owner turns, oldest first. Prefer each transcript row's own timestamp (`item.at`), then
-    // text-matched `SessionPromptHistory` turns (including image-attached prompts), then live
-    // observed/submitted timestamps so an ahead-of-transcript or behind-transcript prompt
-    // submission never shifts notes across turns.
+    #[derive(Clone, Copy)]
+    struct RowAnchor {
+        pos: usize,
+        at_ms: u64,
+        inclusive: bool,
+    }
+    // Owner turns, oldest first. Prefer each transcript row's own daemon timestamp (`item.at`),
+    // then text-matched `SessionPromptHistory` turns (same host daemon clock domain), and only
+    // fall back to local `observed_user_at_ms` compensated for any remote clock skew (G3).
     let users: Vec<(usize, usize, &ChatItem)> = rows
         .iter()
         .enumerate()
@@ -1450,13 +1570,43 @@ fn interleave_notes(
         .iter()
         .map(|&(_, _, item)| item_epoch_ms(item))
         .collect();
+    // Estimate local-to-daemon clock offset (daemon_ms - local_ms) when both exist on any row
+    // so remote host clock skew never shifts fallback timestamps across turns (G3).
+    let clock_offset_ms: Option<i128> = {
+        let mut samples: Vec<i128> = users
+            .iter()
+            .zip(&resolved)
+            .filter_map(|(&(_, abs_idx, _), &daemon_ms)| {
+                let daemon = daemon_ms?;
+                let local = *observed_user_at_ms.get(&abs_idx)?;
+                Some(i128::from(daemon) - i128::from(local))
+            })
+            .collect();
+        if samples.is_empty() {
+            None
+        } else {
+            samples.sort_unstable();
+            Some(samples[samples.len() / 2])
+        }
+    };
+    let adjust_observed = |obs_ms: u64| -> u64 {
+        match clock_offset_ms {
+            Some(offset) => u64::try_from((i128::from(obs_ms) + offset).max(0)).unwrap_or(u64::MAX),
+            None => obs_ms,
+        }
+    };
     let has_text_stamps = turn_stamps.iter().any(|stamp| !stamp.text.is_empty());
     if has_text_stamps {
         let mut stamp_idx = 0_usize;
         for i in (0..users.len()).rev() {
             let abs_idx = users[i].1;
             let item = users[i].2;
-            let anchor_hint = resolved[i].or_else(|| observed_user_at_ms.get(&abs_idx).copied());
+            let anchor_hint = resolved[i].or_else(|| {
+                observed_user_at_ms
+                    .get(&abs_idx)
+                    .copied()
+                    .map(adjust_observed)
+            });
             let matched = turn_stamps[stamp_idx..]
                 .iter()
                 .enumerate()
@@ -1495,28 +1645,99 @@ fn interleave_notes(
         if slot.is_none()
             && let Some(&obs_ms) = observed_user_at_ms.get(&abs_idx)
         {
-            *slot = Some(obs_ms);
+            *slot = Some(adjust_observed(obs_ms));
         }
     }
-    let anchors: Vec<(usize, u64)> = users
+    let user_resolved_by_pos: HashMap<usize, u64> = users
         .iter()
         .zip(resolved)
         .filter_map(|(&(pos, _, _), at)| at.map(|at| (pos, at)))
         .collect();
+
+    // P0-2: Anchor notes against ALL timestamped `DisplayRow`s (`User`, `Assistant`, `BotCard`,
+    // `Notice`, `ContextCleared`), using preceding `WorkRun` timestamps as fallback when an
+    // `Assistant` row omits `item.at`. In-turn notes (`note.at_ms <= assistant_at_ms`) thus place
+    // right before the final `Assistant` response instead of piling up at `rows.len()`.
+    let mut anchors: Vec<RowAnchor> = Vec::new();
+    let mut last_work_run_end_ms: Option<u64> = None;
+    for (pos, row) in rows.iter().enumerate() {
+        match row {
+            DisplayRow::Item { item, .. } if item.kind == ChatItemKind::User => {
+                last_work_run_end_ms = None;
+                if let Some(&at_ms) = user_resolved_by_pos.get(&pos) {
+                    anchors.push(RowAnchor {
+                        pos,
+                        at_ms,
+                        inclusive: false,
+                    });
+                }
+            }
+            DisplayRow::WorkRun(run) => {
+                if let Some(end_ms) = span_latest_epoch_ms(base_index, items, run.span) {
+                    last_work_run_end_ms = Some(end_ms);
+                }
+            }
+            DisplayRow::Item { item, .. } if item.kind == ChatItemKind::Assistant => {
+                if let Some(at_ms) = item_epoch_ms(item).or(last_work_run_end_ms) {
+                    anchors.push(RowAnchor {
+                        pos,
+                        at_ms,
+                        inclusive: true,
+                    });
+                }
+            }
+            DisplayRow::BotCard { abs_idx, .. } => {
+                let card_ms = abs_idx
+                    .checked_sub(base_index)
+                    .and_then(|rel| items.get(rel))
+                    .and_then(|it| item_epoch_ms(it))
+                    .or(last_work_run_end_ms);
+                if let Some(at_ms) = card_ms {
+                    anchors.push(RowAnchor {
+                        pos,
+                        at_ms,
+                        inclusive: true,
+                    });
+                }
+            }
+            DisplayRow::Notice { abs_idx, .. } | DisplayRow::ContextCleared { abs_idx } => {
+                last_work_run_end_ms = None;
+                if let Some(at_ms) = abs_idx
+                    .checked_sub(base_index)
+                    .and_then(|rel| items.get(rel))
+                    .and_then(|it| item_epoch_ms(it))
+                {
+                    anchors.push(RowAnchor {
+                        pos,
+                        at_ms,
+                        inclusive: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut before: Vec<Vec<Arc<ItemNote>>> = vec![Vec::new(); rows.len() + 1];
     let mut sorted: Vec<&Arc<ItemNote>> = notes.iter().collect();
     sorted.sort_by_key(|n| n.at_ms);
     for note in sorted {
         let at = anchors
             .iter()
-            .find(|(_, turn_at)| *turn_at > note.at_ms)
-            .map_or(rows.len(), |(pos, _)| *pos);
+            .find(|a| {
+                if a.inclusive {
+                    a.at_ms >= note.at_ms
+                } else {
+                    a.at_ms > note.at_ms
+                }
+            })
+            .map_or(rows.len(), |a| a.pos);
         if let Some(slot) = before.get_mut(at) {
             slot.push(Arc::clone(note));
         }
     }
     let mut out = Vec::with_capacity(rows.len() + notes.len());
-    let mut slots = before.into_iter();
+    let mut slots = before.into_iter().map(coalesce_slot_notes);
     for row in rows {
         let anchor_abs_idx = row.span().start();
         for note in slots.next().unwrap_or_default() {
@@ -2713,6 +2934,7 @@ mod preview_and_spacing_tests {
                 at_ms: 1,
                 actor: NoteActor::Bot,
                 action: NoteAction::Status(krill_proto::bots::BotItemStatus::Working),
+                item_uid: Some("item-audit".into()),
                 status: krill_proto::bots::BotItemStatus::Working,
                 title: "Audit".into(),
                 detail: String::new(),
@@ -2730,6 +2952,7 @@ mod preview_and_spacing_tests {
                     removed: vec![],
                     other_changes: false,
                 }),
+                item_uid: None,
                 status: krill_proto::bots::BotItemStatus::Done,
                 title: String::new(),
                 detail: String::new(),
@@ -2954,5 +3177,148 @@ mod preview_and_spacing_tests {
         // an already-completed WorkRun must NEVER reset `completed_at` to `None`.
         timing.sync(&feed, AgentState::Working, t2);
         assert_eq!(timing.elapsed_secs(0, t2), Some(12));
+    }
+
+    #[test]
+    fn unwrap_claude_pasted_content_strips_tags_and_preserves_multiline_body() {
+        let raw = "\n\n<pasted_content id=\"6900\">\nㅇㅇ.\n신규 거래처 세팅 메뉴 지워.\n\n수임 체크리스트를 첨부한 이미지 기반으로 변경하고.\n</pasted_content id=\"6900\">\n";
+        assert_eq!(
+            unwrap_claude_pasted_content(raw).as_ref(),
+            "ㅇㅇ.\n신규 거래처 세팅 메뉴 지워.\n\n수임 체크리스트를 첨부한 이미지 기반으로 변경하고."
+        );
+        let short_close = "<pasted_content id=\"1\">\nline1\nline2\n</pasted_content>";
+        assert_eq!(
+            unwrap_claude_pasted_content(short_close).as_ref(),
+            "line1\nline2"
+        );
+        assert_eq!(
+            unwrap_claude_pasted_content("plain text").as_ref(),
+            "plain text"
+        );
+
+        // DisplayFeed projection must strip `<pasted_content>` before rendering user messages.
+        let items = vec![Arc::new(ChatItem {
+            kind: ChatItemKind::User,
+            text: raw.to_owned(),
+            ..Default::default()
+        })];
+        let feed = DisplayFeed::project(0, &items);
+        let Some(DisplayRow::Item { item, .. }) = feed.rows().first() else {
+            panic!("expected user item row");
+        };
+        assert!(!item.text.contains("<pasted_content"));
+        assert!(item.text.contains("신규 거래처 세팅 메뉴 지워."));
+    }
+
+    #[test]
+    fn interleave_notes_places_in_turn_item_and_memory_notes_before_assistant_and_coalesces() {
+        use krill_proto::bots::BotItemStatus;
+
+        let base = 1_700_000_000_000_u64;
+        let items = vec![
+            Arc::new(ChatItem {
+                kind: ChatItemKind::User,
+                text: "Run P0-2 test".into(),
+                at: (base + 1000).to_string(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::ToolCall,
+                tool_name: "Bash".into(),
+                text: "krill bot items add".into(),
+                at: (base + 1500).to_string(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::ToolResult,
+                text: "ok".into(),
+                at: (base + 4500).to_string(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "Final answer".into(),
+                at: (base + 5000).to_string(),
+                ..Default::default()
+            }),
+        ];
+        let item_note = |at_ms: u64, action: NoteAction, status: BotItemStatus| {
+            Arc::new(ItemNote {
+                at_ms,
+                actor: NoteActor::Bot,
+                action,
+                item_uid: Some("uid-p02".into()),
+                title: "P0-2 테스트 항목".into(),
+                status,
+                detail: String::new(),
+            })
+        };
+        let notes = vec![
+            item_note(base + 2000, NoteAction::Added, BotItemStatus::Planned),
+            Arc::new(ItemNote {
+                at_ms: base + 2500,
+                actor: NoteActor::Bot,
+                action: NoteAction::Memory(MemoryReceipt {
+                    added: vec!["fact 1".into()],
+                    removed: vec![],
+                    other_changes: false,
+                }),
+                item_uid: None,
+                title: String::new(),
+                status: BotItemStatus::Done,
+                detail: String::new(),
+            }),
+            item_note(
+                base + 3000,
+                NoteAction::Status(BotItemStatus::Working),
+                BotItemStatus::Working,
+            ),
+            item_note(base + 3500, NoteAction::Updated, BotItemStatus::Working),
+            item_note(
+                base + 4000,
+                NoteAction::Status(BotItemStatus::Done),
+                BotItemStatus::Done,
+            ),
+            // Post-turn owner event after assistant reply stays after Assistant.
+            Arc::new(ItemNote {
+                at_ms: base + 9000,
+                actor: NoteActor::Owner,
+                action: NoteAction::Status(BotItemStatus::Done),
+                item_uid: Some("uid-after".into()),
+                title: "후속 항목".into(),
+                status: BotItemStatus::Done,
+                detail: String::new(),
+            }),
+        ];
+        let feed = DisplayFeed::project_with_notes(0, &items, None, &notes, &[], None);
+        let kinds: Vec<String> = feed
+            .rows()
+            .iter()
+            .map(|r| match r {
+                DisplayRow::Item { item, .. } if item.kind == ChatItemKind::User => "user".into(),
+                DisplayRow::WorkRun(_) => "work_run".into(),
+                DisplayRow::Item { item, .. } if item.kind == ChatItemKind::Assistant => {
+                    "assistant".into()
+                }
+                DisplayRow::ItemNote { note, .. } => match &note.action {
+                    NoteAction::Memory(_) => "memory".into(),
+                    NoteAction::Status(st) => format!("item:{}:{st:?}", note.title),
+                    other => format!("item:{}:{other:?}", note.title),
+                },
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "user",
+                "work_run",
+                "item:P0-2 테스트 항목:Done",
+                "memory",
+                "assistant",
+                "item:후속 항목:Done",
+            ],
+            "P0-2: in-turn item & memory notes must appear before final Assistant and coalesce same-item events"
+        );
     }
 }

@@ -2537,7 +2537,7 @@ fn chat_selection_copy_find_shortcuts_reasoning_copy_effort_and_discoverability(
     cx.run_until_parked();
     assert!(cx.debug_bounds("chat-find-bar").is_none());
 
-    // 4. SelectAll (Cmd+A) + Copy (Cmd+C) copies chat text, Cmd+K is safe, Cmd+Shift+J toggles view.
+    // 4. SelectAll (Cmd+A) + Copy (Cmd+C) copies chat text, Cmd+K clears chat (A-12), Cmd+Shift+J toggles view.
     cx.simulate_keystrokes("cmd-a cmd-c");
     cx.run_until_parked();
     let selected_clip = cx
@@ -2551,7 +2551,10 @@ fn chat_selection_copy_find_shortcuts_reasoning_copy_effort_and_discoverability(
     cx.simulate_keystrokes("cmd-k");
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
-        assert_eq!(s.chat.logs[&local_key(SESSION)].items.len(), 3);
+        assert!(
+            s.chat.logs[&local_key(SESSION)].items.is_empty(),
+            "Cmd+K in Chat View must execute chat clear (A-12)"
+        );
     });
     cx.simulate_keystrokes("cmd-shift-j");
     cx.run_until_parked();
@@ -4006,6 +4009,7 @@ fn chat_activity_rows_even_spacing_wide_chips_and_expandable_agent_message(
                 at_ms: 1_000,
                 actor: work_run::NoteActor::Bot,
                 action: work_run::NoteAction::Status(krill_proto::bots::BotItemStatus::Working),
+                item_uid: Some("uid-started".into()),
                 status: krill_proto::bots::BotItemStatus::Working,
                 title: long_title.into(),
                 detail: String::new(),
@@ -4017,6 +4021,7 @@ fn chat_activity_rows_even_spacing_wide_chips_and_expandable_agent_message(
                 at_ms: 2_000,
                 actor: work_run::NoteActor::Bot,
                 action: work_run::NoteAction::Commented,
+                item_uid: Some("uid-commented".into()),
                 status: krill_proto::bots::BotItemStatus::Working,
                 title: "Refactor authentication middleware pipeline".into(),
                 detail: "Long comment detail that should yield space first before crushing the item chip".into(),

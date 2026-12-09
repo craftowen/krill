@@ -8852,7 +8852,13 @@ impl Shell {
             })
             .when(ended, |d| d.self_end().mb_2())
             .child(pane_header_chip);
-        let mut pane_header = Some(pane_header);
+        // F-06: Suppress generic terminal `pane-header` (`pane-split-down`/`pane-split-right`)
+        // in chat panes where `render_bot_chat_top_controls`/`render_standard_chat_top_controls`
+        // own splitting, preventing hidden AX tree leakage and mis-clicks.
+        let is_chat_overlay_pane = self.layout.file(id).is_none()
+            && self.layout.session(id).is_some()
+            && self.is_pane_chat_view(id, cx);
+        let mut pane_header = (!is_chat_overlay_pane).then_some(pane_header);
         let body = match self.live.get(&id) {
             Some(l) if l.pane.session().is_some() => {
                 let mut el = TerminalElement::new(l.pane.shown(), self.terminal_theme)
@@ -10337,11 +10343,17 @@ impl Render for Shell {
                 };
                 this.toggle_zoom_pane(focused, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ClearPane, _, cx| {
-                if this.has_blocking_overlay()
-                    || this.dashboard.is_some()
-                    || this.is_active_chat_view_in(cx)
-                {
+            .on_action(cx.listener(|this, _: &ClearPane, window, cx| {
+                if this.has_blocking_overlay() || this.dashboard.is_some() {
+                    return;
+                }
+                // A-12: Wire `Cmd+K` (`ClearPane`) cleanly in chat view to execute `/clear`.
+                if this.is_active_chat_view_in(cx) {
+                    if let Some(pane) = this.layout.focused()
+                        && let Some(key) = this.chat_key(pane)
+                    {
+                        this.execute_chat_clear(&key, pane, Some(window), cx);
+                    }
                     return;
                 }
                 let unlinked_session = this.layout.focused().and_then(|pane| {
@@ -10868,7 +10880,7 @@ impl Render for Shell {
                                 })
                                 .when(show_sidebar_projects, |d| {
                                     d.child(
-                                        div().flex_1().min_h_0().child(
+                                        div().flex_1().min_h_0().overflow_hidden().child(
                                             self.sidebar.clone().cached(
                                                 gpui::StyleRefinement::default().size_full(),
                                             ),
@@ -11069,7 +11081,17 @@ impl Render for Shell {
             .children(self.render_running_close_dialog(window, cx))
             .children(self.render_session_switch_modal(window, cx))
             .children(self.render_recent_tab_switcher(window, cx))
-            .children(self.notification_overlay())
+            // F-05: Offset global toasts below the titlebar (36px) + chat/panel header (40px) so
+            // error/info toasts never overlap chat top controls or the right bot panel header.
+            .children(self.notification_overlay().map(|overlay| {
+                div()
+                    .absolute()
+                    .top(px(80.))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .child(overlay)
+            }))
             // Action/safety toasts take priority in this corner. The update
             // remains available from the status bar, and its card returns once
             // notices are dismissed, so floating surfaces never cover buttons.

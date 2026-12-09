@@ -60,8 +60,9 @@ pub(in crate::shell) fn render_remote_host_badge(
         .child(div().min_w_0().truncate().child(host_label))
 }
 
-/// The remote host pill's widest and narrowest (server glyph + its padding) widths.
-const REMOTE_BADGE_MAX_WIDTH: gpui::Pixels = px(64.);
+/// The remote host pill's widest and narrowest widths (`F-03`: generous max width so remote host
+/// names like `AuditRemote` stay legible instead of truncating to 4 chars).
+const REMOTE_BADGE_MAX_WIDTH: gpui::Pixels = px(140.);
 const REMOTE_BADGE_MIN_WIDTH: gpui::Pixels = px(18.);
 /// The bot name keeps at least this much of a crowded title row (DESK-1).
 const BOT_NAME_MIN_WIDTH: f32 = 64.;
@@ -339,7 +340,18 @@ impl Shell {
             .map(|s| {
                 let session = sidebar.session_on(host, s.session_id);
                 let state = session.map(|x| x.status.state);
-                let working = s.working || state == Some(AgentState::Working);
+                // A-08: Prefer live daemon session state over cached `s.working` so the sidebar
+                // orange spinner clears immediately once the turn transitions to Done/Waiting/etc.
+                let working = match state {
+                    Some(AgentState::Working) => true,
+                    Some(
+                        AgentState::Done
+                        | AgentState::Waiting
+                        | AgentState::Blocked
+                        | AgentState::Exited,
+                    ) => false,
+                    _ => s.working,
+                };
                 let needs_you = matches!(state, Some(AgentState::Waiting | AgentState::Blocked));
                 let home = super::is_bot_home_session_record(bot, s.session_id);
                 ChatFacts {
@@ -474,8 +486,11 @@ impl Shell {
             .aria_label(krill_app_core::i18n::catalog::sidebar::NAV_BOTS.get())
             // Orca caps the section at 40% of the sidebar when Projects are also shown;
             // in Tools-only scope, let the bot list fill the available sidebar height.
+            // F-01 / F-04: Enforce `.overflow_hidden()` on `bots-section` so scrolled/clipped bot
+            // rows never bleed visually or hijack pointer/AX hits over the `프로젝트` section below.
             .when(expand_full, gpui::Styled::flex_1)
             .when(!expand_full, |d| d.flex_none().max_h(gpui::relative(0.4)))
+            .overflow_hidden()
             // Orca SidebarBotsSplit: `border-b pb-2` with `worktree-sidebar-divider` tone.
             .border_b_1()
             .border_color(worktree_sidebar_divider(p))
@@ -556,6 +571,7 @@ impl Shell {
             .role(gpui::Role::List)
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .overflow_y_scroll()
             // Orca: `pb-1 pl-1`; rows carry their own `ml-1 pr-1.5`.
             .pb_1()
@@ -689,7 +705,7 @@ impl Shell {
         let now = now_secs();
         let age = match &facts.line {
             Some(RowLine::Activity { at: Some(at), .. }) => {
-                Some(ui::format_short_time_ago_secs(at / 1000, now))
+                Some(ui::format_short_time_ago_secs_localized(at / 1000, now))
             }
             _ => None,
         };
@@ -864,8 +880,7 @@ impl Shell {
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .child(name)
-                                            .children(remote_host_badge),
+                                            .child(name),
                                     )
                                     .when_some(age, |d, age| {
                                         let age_sel = format!("bot-row-age-{}", bot.id.as_str());
@@ -881,6 +896,18 @@ impl Shell {
                                         )
                                     }),
                             )
+                            // F-03: Give the remote host pill its own compact meta line so neither
+                            // the bot name nor the remote host name is crushed to 4 characters.
+                            .when_some(remote_host_badge, |d, badge| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .mt(px(1.))
+                                        .flex()
+                                        .items_center()
+                                        .child(badge),
+                                )
+                            })
                             .children(line),
                     )
                     .children(trailing),
@@ -1458,9 +1485,9 @@ impl Shell {
             None | Some(RowLine::Paused | RowLine::NeedYouElsewhere(_)) => None,
             Some(line) => {
                 let age = match line {
-                    RowLine::Activity { at: Some(at), .. } => {
-                        Some(ui::format_short_time_ago_secs(at / 1000, now_secs()))
-                    }
+                    RowLine::Activity { at: Some(at), .. } => Some(
+                        ui::format_short_time_ago_secs_localized(at / 1000, now_secs()),
+                    ),
                     _ => None,
                 };
                 Some(line_words(line)).map(|(place, words)| {

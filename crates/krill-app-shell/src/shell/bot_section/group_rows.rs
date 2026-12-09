@@ -182,7 +182,7 @@ impl Shell {
             .map(|(_, _, input, _)| input.clone());
         let now = now_secs();
         let age = (facts.activity_ms > 0)
-            .then(|| ui::format_short_time_ago_secs(facts.activity_ms / 1000, now));
+            .then(|| ui::format_short_time_ago_secs_localized(facts.activity_ms / 1000, now));
 
         let host_bots: Vec<SidebarBot> = self
             .sidebar_bots
@@ -413,8 +413,9 @@ impl Shell {
         let remote_label = (!host.is_local()).then(|| self.host_display_label(host, cx));
         let group = summary.group.clone();
         let preview = facts.preview.clone();
-        let age = (facts.activity_ms > 0)
-            .then(|| ui::format_short_time_ago_secs(facts.activity_ms / 1000, now_secs()));
+        let age = (facts.activity_ms > 0).then(|| {
+            ui::format_short_time_ago_secs_localized(facts.activity_ms / 1000, now_secs())
+        });
         let members: Vec<SidebarBot> = group
             .bot_ids
             .iter()

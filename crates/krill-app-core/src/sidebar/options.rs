@@ -516,6 +516,9 @@ pub(super) struct WorktreeContext<'a> {
     pub cli_worktrees: Option<&'a BTreeSet<PathBuf>>,
     /// Orca "Hide bot workspaces": worktrees a bot's workers made, listed only under the bot.
     pub bot_worktrees: Option<&'a BTreeSet<PathBuf>>,
+    /// B-01: Bot-owned sessions on this host, always excluded from `프로젝트` worktree/folder/loose
+    /// session lists so linked-project bots never leak into Projects.
+    pub bot_session_ids: Option<&'a BTreeMap<SessionId, krill_ui::bot_types::BotSessionMeta>>,
     pub parents: Option<&'a BTreeMap<PathBuf, PathBuf>>,
     pub collapsed_lineage: Option<&'a BTreeSet<PathBuf>>,
     pub sleeping_worktrees: Option<&'a BTreeSet<PathBuf>>,
@@ -575,7 +578,10 @@ pub(super) fn is_worktree_awake(
     snapshot
         .sessions
         .iter()
-        .filter(|s| s.worktree.as_deref() == Some(path))
+        .filter(|s| {
+            s.worktree.as_deref() == Some(path)
+                && !ctx.bot_session_ids.is_some_and(|m| m.contains_key(&s.id))
+        })
         .any(|s| {
             ctx.unread.is_some_and(|u| u.contains(&s.id))
                 || matches!(
@@ -707,11 +713,14 @@ fn worktree_sort_name<'a>(
 pub(super) struct WorktreeSessions<'a>(Vec<(&'a Path, &'a Session)>);
 
 impl<'a> WorktreeSessions<'a> {
-    fn from_snapshot(snapshot: &'a Snapshot) -> Self {
+    fn from_snapshot(
+        snapshot: &'a Snapshot,
+        bot_session_ids: Option<&BTreeMap<SessionId, krill_ui::bot_types::BotSessionMeta>>,
+    ) -> Self {
         let mut entries: Vec<(&'a Path, &'a Session)> = snapshot
             .sessions
             .iter()
-            .filter(|s| !s.is_exited())
+            .filter(|s| !s.is_exited() && !bot_session_ids.is_some_and(|m| m.contains_key(&s.id)))
             .filter_map(|s| Some((s.worktree.as_deref()?, s)))
             .collect();
         // `slice::sort_by_key` is stable and preserves the caller's session order per worktree.
@@ -875,11 +884,13 @@ pub(super) fn rows_with_options<'a>(
     ctx: &WorktreeContext<'_>,
 ) -> Vec<Row> {
     let mut out = Vec::new();
-    let sessions_by_wt = WorktreeSessions::from_snapshot(snapshot);
+    let is_bot_session = |id: SessionId| ctx.bot_session_ids.is_some_and(|m| m.contains_key(&id));
+    let sessions_by_wt = WorktreeSessions::from_snapshot(snapshot, ctx.bot_session_ids);
     let awake = options.filters.hide_sleeping.then(|| {
         let mut set: BTreeSet<_> = snapshot
             .sessions
             .iter()
+            .filter(|s| !is_bot_session(s.id))
             .filter(|s| {
                 ctx.focused == Some(s.id)
                     || ctx.unread.is_some_and(|unread| unread.contains(&s.id))
@@ -945,7 +956,7 @@ pub(super) fn rows_with_options<'a>(
     let mut waiting = snapshot
         .sessions
         .iter()
-        .filter(|s| needs_you(&s.status))
+        .filter(|s| !is_bot_session(s.id) && needs_you(&s.status))
         .peekable();
     if options.group_by != GroupBy::Repo && waiting.peek().is_some() {
         out.push(Row::NeedsYou);
@@ -1160,7 +1171,7 @@ pub(super) fn rows_with_options<'a>(
     for s in snapshot
         .sessions
         .iter()
-        .filter(|s| !s.is_exited() && s.worktree.is_none())
+        .filter(|s| !s.is_exited() && s.worktree.is_none() && !is_bot_session(s.id))
     {
         if let Some(cwd) = &s.cwd
             && !is_removed(cwd)
@@ -1183,7 +1194,9 @@ pub(super) fn rows_with_options<'a>(
     let loose: Vec<_> = snapshot
         .sessions
         .iter()
-        .filter(|s| !s.is_exited() && s.worktree.is_none() && s.cwd.is_none())
+        .filter(|s| {
+            !s.is_exited() && s.worktree.is_none() && s.cwd.is_none() && !is_bot_session(s.id)
+        })
         .collect();
     if !loose.is_empty() {
         out.push(Row::Loose);
@@ -1293,6 +1306,7 @@ impl Sidebar {
             automation_worktrees: Some(&self.automation_worktrees),
             cli_worktrees: Some(&self.cli_worktrees),
             bot_worktrees: self.bot_worktrees.as_ref(),
+            bot_session_ids: self.bot_sessions.get(&HostId::Local),
             parents: Some(&self.parents),
             collapsed_lineage: Some(&self.collapsed_lineage),
             sleeping_worktrees: Some(&self.sleeping_worktrees),
@@ -1374,6 +1388,7 @@ impl Sidebar {
             automation_worktrees: Some(&self.automation_worktrees),
             cli_worktrees: Some(&self.cli_worktrees),
             bot_worktrees: self.remote_bot_worktrees.get(&host_id),
+            bot_session_ids: self.bot_sessions.get(&host_id),
             // Lineage belongs to the local store. Matching absolute paths on a remote
             // host do not make them descendants of local worktrees.
             sleeping_worktrees: Some(&self.sleeping_worktrees),
@@ -3162,7 +3177,7 @@ mod projection_tests {
             created_at: Some(&created_at),
             ..WorktreeContext::default()
         };
-        let sessions = WorktreeSessions::from_snapshot(&snapshot);
+        let sessions = WorktreeSessions::from_snapshot(&snapshot, None);
         for sort_by in [SortBy::Recent, SortBy::Smart] {
             let mut trees = vec![&newer_idle, &old_active, &brand_new];
             sort_worktrees(&mut trees, &snapshot, &sessions, &prefs, sort_by, &ctx);
