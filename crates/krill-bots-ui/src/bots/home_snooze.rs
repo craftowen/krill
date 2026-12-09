@@ -254,7 +254,7 @@ impl View {
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
         let req_gen = self.items.rpc_gen;
-        self.items.busy = true;
+        let busy_tok = self.items.begin_busy();
         self.error = None;
         self.notice = None;
         self.item_task = Some(cx.spawn(async move |this, cx| {
@@ -274,10 +274,11 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.items.finish_busy(busy_tok);
                 if this.host != req_host || this.items.rpc_gen != req_gen {
+                    cx.notify();
                     return;
                 }
-                this.items.busy = false;
                 let mut errors = Vec::new();
                 for (uid, res) in results {
                     match res {

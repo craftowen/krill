@@ -862,7 +862,7 @@ pub fn sidebar_snapshot_on(
                     emoji: bot.emoji.clone().filter(|e| !e.trim().is_empty()),
                     avatar: super::avatar::Avatar::of(bot),
                     avatar_color: bot.avatar_color.clone(),
-                    description: bot.description.trim().to_owned(),
+                    description: super::templates::localized_bot_description(&bot.description),
                     slug: bot.slug.as_str().to_owned(),
                     paused: bot.paused,
                     agent_id: bot.agent_id.clone(),

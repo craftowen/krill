@@ -201,7 +201,10 @@ impl Shell {
             .iter()
             .filter_map(|id| host_bots.iter().find(|b| &b.id == id).cloned())
             .collect();
-        let need_count: usize = members.iter().map(|b| b.attention).sum();
+        let need_count: usize = view.map_or_else(
+            || members.iter().map(|b| b.attention).sum(),
+            |v| v.read(cx).group_panel_attention_count(),
+        );
         let working_count: usize = {
             let session_working: usize = members.iter().map(SidebarBot::working).sum();
             session_working.max(summary.active_turns.len())

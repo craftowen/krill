@@ -677,7 +677,7 @@ impl View {
             );
         }
         // The list: each category's apps that the rail and search keep.
-        let mut list = div().flex().flex_col().px_2().pb_2();
+        let mut list = div().flex().flex_col().px_2().pb_3();
         let mut shown = 0;
         for (c, (name, icon, members)) in CATEGORIES.iter().enumerate() {
             let idx = u8::try_from(c + 2).unwrap_or(u8::MAX);
@@ -703,7 +703,7 @@ impl View {
                     .items_center()
                     .gap_1p5()
                     .px_2()
-                    .pt(px(14.))
+                    .pt(px(10.))
                     .pb_1()
                     .text_size(ui::TEXT_2XS)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -797,7 +797,7 @@ impl View {
             .role(gpui::Role::Dialog)
             .aria_label(SharedString::from(title.clone()))
             .w(px(760.))
-            .h(px(600.))
+            .h(px(660.))
             .max_w(max_dialog_w)
             .max_h(max_dialog_h)
             .flex()
@@ -846,6 +846,8 @@ impl View {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .min_h_0()
+                        .h_full()
                         .flex()
                         .flex_col()
                         .child(

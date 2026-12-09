@@ -21,6 +21,7 @@ mod home_select;
 mod home_snooze;
 mod home_time;
 mod home_upcoming;
+mod i18n;
 mod import_dialog;
 mod items;
 pub mod new_bot;
@@ -564,7 +565,9 @@ impl View {
             self.settings.avatar_stamp_cache.clear();
             self.soul_memory.busy = false;
             self.soul_memory.tidy_running = false;
-            self.settings.saving = false;
+            self.settings.clear_saving();
+            self.settings.runtime_change_notice = None;
+            self.settings.sched_editing_id = None;
             self.connectors.busy = false;
             self.tools.busy = false;
             self.rpc = daemon_bot_rpc_for_host(&self.host, target);
@@ -619,6 +622,7 @@ impl View {
                 &mut self.settings.sched_name_input,
                 &mut self.settings.sched_cron_input,
                 &mut self.settings.sched_prompt_input,
+                &mut self.settings.sched_tz_input,
             ] {
                 clear_input_on_window(slot, self.window_handle, cx);
             }
@@ -1044,7 +1048,9 @@ impl View {
         self.chats.opening = false;
         self.soul_memory.busy = false;
         self.soul_memory.tidy_running = false;
-        self.settings.saving = false;
+        self.settings.clear_saving();
+        self.settings.runtime_change_notice = None;
+        self.settings.sched_editing_id = None;
         self.connectors.busy = false;
         self.tools.busy = false;
         self.items.cancel_tasks_on_switch();
@@ -3180,12 +3186,13 @@ impl View {
                                     )),
                             )
                             .when(!bot.description.trim().is_empty(), |d| {
+                                let desc = templates::localized_bot_description(&bot.description);
                                 d.child(
                                     div()
                                         .min_w_0()
                                         .text_size(ui::TEXT_XS)
                                         .text_color(p.muted_foreground)
-                                        .child(bot.description.clone()),
+                                        .child(desc),
                                 )
                             }),
                     )

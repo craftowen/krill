@@ -892,12 +892,14 @@ impl BotGroupMembersDialog {
                                 .child(bot.name.clone()),
                         )
                         .when(!bot.description.trim().is_empty(), |d| {
+                            let desc =
+                                super::templates::localized_bot_description(&bot.description);
                             d.child(
                                 div()
                                     .truncate()
                                     .text_size(ui::TEXT_XS)
                                     .text_color(p.muted_foreground)
-                                    .child(bot.description.clone()),
+                                    .child(desc),
                             )
                         }),
                 )

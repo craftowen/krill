@@ -543,7 +543,10 @@ impl View {
                     .child(text::NB_USING_CHAT_DEFAULT.get())
                     .into_any_element()
             });
-        Self::settings_screen("bot-settings-agent-page").child(body)
+        let runtime_notice = self.render_runtime_change_banner(bot, p, cx);
+        Self::settings_screen("bot-settings-agent-page")
+            .child(body)
+            .children(runtime_notice)
     }
 
     /// The agent's own model list, as the chat composer and New bot show it.
