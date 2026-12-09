@@ -124,36 +124,8 @@ if (["default", "opus", "sonnet", "haiku", "fable"].includes(stripped))
 return titleWord(stripped);
 return stripped;
 }
-// Build inline formatting with text nodes/elements only; transcript HTML never becomes markup.
-function renderInline(el, parent, text, depth = 0, richOpts = null) {
-if (depth >= 8) {
-parent.append(el("span", text));
-return;
-}
-const tokens =
-/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g;
-let end = 0;
-for (const match of text.matchAll(tokens)) {
-if (match.index > end)
-parent.append(el("span", text.slice(end, match.index)));
-const [, escaped, ticks, code, mark, body, ubody, label, href] = match;
-if (escaped) parent.append(el("span", escaped));
-else if (ticks) parent.append(el("code", code, "chat-inline-code"));
-else if (mark || ubody !== undefined) {
-const tag =
-mark === "~~" ? "del" : mark === "**" || mark === "__" ? "strong" : "em",
-node = el(tag);
-renderInline(el, node, ubody ?? body, depth + 1, richOpts);
-parent.append(node);
-} else if (/^(https?:\/\/|mailto:)/i.test(href)) {
-const node = el("a");
-node.setAttribute("href", href);
-node.setAttribute("target", "_blank");
-node.setAttribute("rel", "noopener noreferrer");
-renderInline(el, node, label, depth + 1, richOpts);
-parent.append(node);
-} else if (/^file:\/\//i.test(href)) {
-const [rawPath, hashPart] = href.replace(/^file:\/\/(?:localhost)?/i, "").split("#");
+function makeFileChip(el, rawHref, label, richOpts) {
+const [rawPath, hashPart] = rawHref.replace(/^file:\/\/(?:localhost)?/i, "").split("#");
 let decoded = rawPath;
 try { decoded = decodeURIComponent(rawPath); } catch {}
 const base = decoded.split(/[\\/]/).filter(Boolean).pop() || decoded;
@@ -171,7 +143,47 @@ chip.addEventListener("click", copyPath);
 chip.addEventListener("keydown", (e) => {
 if (e.key === "Enter" || e.key === " ") { e.preventDefault(); copyPath(); }
 });
-parent.append(chip);
+return chip;
+}
+// Build inline formatting with text nodes/elements only; transcript HTML never becomes markup.
+function renderInline(el, parent, text, depth = 0, richOpts = null) {
+if (depth >= 8) {
+parent.append(el("span", text));
+return;
+}
+const tokens =
+/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)/gi;
+let end = 0;
+for (const match of text.matchAll(tokens)) {
+if (match.index > end)
+parent.append(el("span", text.slice(end, match.index)));
+const [, escaped, ticks, code, mark, body, ubody, label, href, bareFile] = match;
+let trailing = "";
+if (escaped) parent.append(el("span", escaped));
+else if (ticks) parent.append(el("code", code, "chat-inline-code"));
+else if (mark || ubody !== undefined) {
+const tag =
+mark === "~~" ? "del" : mark === "**" || mark === "__" ? "strong" : "em",
+node = el(tag);
+renderInline(el, node, ubody ?? body, depth + 1, richOpts);
+parent.append(node);
+} else if (bareFile) {
+let cleanHref = bareFile;
+while (cleanHref.length > 7 && /[.,;:!?]$/.test(cleanHref)) {
+trailing = cleanHref.slice(-1) + trailing;
+cleanHref = cleanHref.slice(0, -1);
+}
+parent.append(makeFileChip(el, cleanHref, "", richOpts));
+if (trailing) parent.append(el("span", trailing));
+} else if (/^(https?:\/\/|mailto:)/i.test(href)) {
+const node = el("a");
+node.setAttribute("href", href);
+node.setAttribute("target", "_blank");
+node.setAttribute("rel", "noopener noreferrer");
+renderInline(el, node, label, depth + 1, richOpts);
+parent.append(node);
+} else if (/^file:\/\//i.test(href)) {
+parent.append(makeFileChip(el, href, label, richOpts));
 } else parent.append(el("span", match[0]));
 end = match.index + match[0].length;
 }
@@ -529,6 +541,7 @@ const KNOWN_CHAT_KINDS = new Set([
 "tool_result",
 "question",
 "permission",
+"bot_decision_answer",
 ]);
 function renderRichText(el, text, richOpts) {
 const translate = richOpts?.t || ((s) => s),
@@ -594,7 +607,16 @@ let quote = null,
 para = [];
 const flushPara = () => {
 if (!para.length) return;
+if (richOpts?.preserveLineBreaks && para.length > 1) {
+const p = el("p", undefined, "chat-p");
+para.forEach((lineText, idx) => {
+if (idx > 0) p.append(el("br"));
+renderInline(el, p, lineText, 0, richOpts);
+});
+wrap.append(p);
+} else {
 wrap.append(rich("p", para.join(" "), "chat-p"));
+}
 para = [];
 };
 for (let n = 0; n < lines.length; n++) {
@@ -855,7 +877,7 @@ kind === "tool_call" || kind === "tool_result" || kind === "reasoning"
 );
 }
 function isTurnBoundaryKind(kind) {
-return kind === "user" || kind === "question" || kind === "permission";
+return kind === "user" || kind === "question" || kind === "permission" || kind === "bot_decision_answer";
 }
 function isFoldablePreamble(text) {
 const stripped = stripQuietMarker(text);
@@ -1468,6 +1490,7 @@ pinLatest();
 });
 const cards = new Map(),
 noteCards = new Map(),
+botNoteCards = new Map(),
 toolRuns = new Map(),
 copiedCode = new Map(),
 codeButtonsByCard = new Map();
@@ -3635,6 +3658,9 @@ updateComposer();
 },
 "ghost small",
 ),
+);
+}
+rowActions.append(
 button(
 t("Edit"),
 () => {
@@ -3657,7 +3683,6 @@ input.focus?.();
 "ghost small",
 ),
 );
-}
 const sendQueuedBtn = button(
 t(workingNow ? "Steer" : "Send now"),
 () => {
@@ -4360,6 +4385,9 @@ updateComposer();
 run(async () => {
 try {
 const res = await ctx.rpc({ action: "interrupt", session: sessionId });
+if (typeof res?.session_state === "string" && res.session_state) {
+applyAuthoritativeSessionState(res.session_state);
+}
 if (res?.interrupted === false) {
 entry.stopCooldownUntil = 0;
 entry.stopCooldownStamp = null;
@@ -4369,6 +4397,14 @@ if (ownsEntry()) await ctx.refresh?.();
 } else if (!disposed) {
 await pollNow();
 await ctx.refresh?.();
+for (const delay of [350, 1000]) {
+const tmr = setTimeout(() => {
+if (disposed || !isWorkingSession()) return;
+pollNow().catch?.(() => {});
+ctx.refresh?.().catch?.(() => {});
+}, delay);
+tmr?.unref?.();
+}
 }
 } catch (err) {
 entry.stopCooldownUntil = 0;
@@ -5144,16 +5180,25 @@ entry.live ||
 (p.generation && entry.generation && p.generation !== entry.generation)
 )
 return "";
+const curSessState = state.sessions?.get(sessionId)?.state;
+if (curSessState === "Working") p.sawWorking = true;
 if (p.phase !== "sending" && state.sessions?.get(sessionId)?.exited)
 return "";
+if (
+p.phase === "accepted" &&
+p.sawWorking &&
+curSessState &&
+curSessState !== "Working"
+) {
+p.rendered = true;
+return "";
+}
 if (
 entry.items.some(
 (item) =>
 !p.ids.has(item.id) &&
 (item.kind === "user" ||
-(!p.canConfirm &&
-item.kind === "assistant" &&
-!isPureQuietAssistant(item))),
+(item.kind === "assistant" && !isPureQuietAssistant(item))),
 )
 ) {
 p.rendered = true;
@@ -5225,6 +5270,137 @@ statusEl.hidden = false;
 } else {
 if (statusEl) statusEl.remove();
 if (timeEl) timeEl.hidden = false;
+}
+}
+}
+function parseItemMs(at) {
+if (typeof at === "number" && Number.isFinite(at)) return at;
+if (typeof at === "string" && at) {
+const parsed = Date.parse(at);
+if (Number.isFinite(parsed)) return parsed;
+}
+return 0;
+}
+function botItemNoteLabel(note) {
+if (note.action === "made") return t("Item added");
+if (note.action === "edited") return t("Item updated");
+if (note.action === "commented") return t("Item commented");
+if (note.action === "linked") return t("Item linked");
+if (note.action === "status") {
+if (note.status === "done") return t("Item completed");
+if (note.status === "canceled") return t("Item canceled");
+if (note.status === "needs_you") return t("Item needs you");
+if (note.status === "waiting") return t("Item waiting");
+if (note.status === "working") return t("Item in progress");
+}
+return t("Item updated");
+}
+function renderBotNoteCard(note) {
+const card = el("article", undefined, `chat-card chat-bot-note chat-bot-note-${note.kind || "item"}`);
+card.dataset.botNoteId = String(note.id || "");
+if (note.kind === "memory") {
+const details = el("details", undefined, "chat-memory-note");
+const added = Array.isArray(note.added) ? note.added : [];
+const removed = Array.isArray(note.removed) ? note.removed : [];
+const counts = [added.length ? `+${added.length}` : "", removed.length ? `-${removed.length}` : ""].filter(Boolean).join(" ");
+const summary = el("summary", undefined, "chat-bot-note-summary");
+summary.append(el("span", t("Memory updated"), "chat-bot-note-title"));
+if (counts) summary.append(el("span", counts, "chat-bot-note-badge muted"));
+rememberDetails(details, `botnote:${note.id}`);
+details.append(summary);
+if (added.length || removed.length) {
+const body = el("div", undefined, "chat-memory-note-body");
+for (const fact of added) body.append(el("div", `+ ${fact}`, "chat-memory-line added"));
+for (const fact of removed) body.append(el("div", `- ${fact}`, "chat-memory-line removed"));
+details.append(body);
+}
+card.append(details);
+return card;
+}
+const row = el("div", undefined, "chat-bot-note-row");
+const label = botItemNoteLabel(note);
+const numPart = note.item_number ? `#${note.item_number} ` : "";
+row.append(
+el("span", label, "chat-bot-note-badge"),
+el("span", `${numPart}${note.title || ""}`.trim(), "chat-bot-note-title"),
+);
+if (note.detail) row.append(el("span", note.detail, "chat-bot-note-detail muted"));
+card.append(row);
+return card;
+}
+function syncBotNotes() {
+const notes = Array.isArray(entry.botNotes) ? entry.botNotes : [];
+const liveIds = new Set(notes.map((n) => String(n.id || "")));
+for (const [id, node] of botNoteCards) {
+if (!liveIds.has(id)) {
+node.remove();
+resize?.unobserve(node);
+botNoteCards.delete(id);
+}
+}
+if (!notes.length) return;
+const orderedItems = [];
+for (let i = 0; i < entry.items.length; i++) {
+const item = entry.items[i];
+const k = itemKey(item, i);
+const node = cards.get(k);
+if (!node || node.parentElement !== feed) continue;
+orderedItems.push({ idx: i, item, node, ms: parseItemMs(item.at) });
+}
+const turns = [];
+let curTurn = null;
+for (const rec of orderedItems) {
+if (rec.item.kind === "user" || rec.item.kind === "bot_decision_answer") {
+curTurn = { startMs: rec.ms, finalAssistant: null };
+turns.push(curTurn);
+} else if (rec.item.kind === "assistant" && !isPureQuietAssistant(rec.item)) {
+if (!curTurn) {
+curTurn = { startMs: 0, finalAssistant: rec };
+turns.push(curTurn);
+} else {
+curTurn.finalAssistant = rec;
+}
+}
+}
+for (const note of notes) {
+const id = String(note.id || "");
+const sig = JSON.stringify(note);
+let node = botNoteCards.get(id);
+if (!node || node._sig !== sig) {
+const next = renderBotNoteCard(note);
+next._sig = sig;
+if (node) {
+node.remove();
+resize?.unobserve(node);
+}
+botNoteCards.set(id, next);
+resize?.observe(next);
+node = next;
+}
+const noteMs = Number(note.at_ms) || 0;
+let anchorNode = null;
+// Place each turn's item/memory notes directly BEFORE that turn's final assistant reply (P0-2).
+for (let ti = turns.length - 1; ti >= 0; ti--) {
+const turn = turns[ti];
+const nextStart = ti + 1 < turns.length ? turns[ti + 1].startMs : Infinity;
+if (noteMs + 2000 >= turn.startMs && (nextStart === 0 || noteMs < nextStart + 1000)) {
+if (turn.finalAssistant?.node?.parentElement === feed) {
+anchorNode = turn.finalAssistant.node;
+}
+break;
+}
+}
+if (!anchorNode) {
+const after = orderedItems.find((rec) => rec.item.kind === "assistant" && !isPureQuietAssistant(rec.item) && rec.ms >= noteMs - 5000);
+if (after?.node?.parentElement === feed) anchorNode = after.node;
+}
+if (!anchorNode && optimisticCard?.parentElement === feed) anchorNode = optimisticCard;
+if (anchorNode) {
+if (node.parentElement !== feed || node.nextSibling !== anchorNode) {
+feed.insertBefore(node, anchorNode);
+}
+} else if (node.parentElement !== feed) {
+feed.append(node);
 }
 }
 }
@@ -5575,6 +5751,7 @@ if (child.className === "chat-empty") child.remove();
 for (const dKey of entry.disclosures?.keys() || []) {
 const keep =
 cards.has(dKey) ||
+dKey.startsWith("botnote:") ||
 (dKey.startsWith("run:") && toolRuns.has(dKey.slice(4))) ||
 (dKey.startsWith("past:") && cards.has(dKey.slice(5))) ||
 (dKey.startsWith("user:") && cards.has(dKey.slice(5))) ||
@@ -5589,6 +5766,7 @@ renderedCount = entry.items.length;
 renderedItems = entry.items;
 if (
 !entry.items.some((item) => !isPureQuietAssistant(item)) &&
+!(entry.botNotes && entry.botNotes.length) &&
 entry.loaded &&
 !optimisticText()
 ) {
@@ -5616,6 +5794,7 @@ syncQuestionCards();
 syncLiveFallbackPrompt();
 syncLiveCardVisibility();
 syncOptimistic();
+syncBotNotes();
 skeleton.hidden = !(
 !entry.loaded &&
 !entry.items.length &&
@@ -5655,12 +5834,30 @@ return String(item?.file_path || "")
 .map((s) => s.trim())
 .filter(Boolean);
 }
+function parseOwnerDecisionFallback(text) {
+const trimmed = String(text || "").trim();
+const m = trimmed.match(/^\[Owner answered item #(\d+)(?::\s*([^\]]*))?\]\s*(?:Decision:\s*)?([\s\S]*)$/i);
+if (!m) return null;
+return { item_num: m[1], title: (m[2] || "").trim(), text: (m[3] || "").trim() };
+}
 function renderCard(item, key) {
-const kind = item.kind || "assistant",
+const fallbackDecision =
+item.kind === "user" && !userAttachmentPaths(item).length
+? parseOwnerDecisionFallback(item.text)
+: null;
+const kind = fallbackDecision ? "bot_decision_answer" : item.kind || "assistant",
 card = el("article", undefined, `chat-card chat-${kind}`),
 richOpts = richOptsFor(key);
 codeButtonsByCard.set(key, []);
-if (kind === "user") {
+if (kind === "bot_decision_answer") {
+const info = fallbackDecision || item;
+card.className = "chat-card chat-bot-note chat-decision-notice";
+const row = el("div", undefined, "chat-bot-note-row");
+row.append(el("span", t("Item #{0} answered", info.item_num || ""), "chat-bot-note-badge"));
+if (info.title) row.append(el("span", info.title, "chat-bot-note-title"));
+if (info.text) row.append(el("span", info.text, "chat-bot-note-detail muted"));
+card.append(row);
+} else if (kind === "user") {
 const bubble = el("div", undefined, "chat-user-bubble"),
 attPaths = userAttachmentPaths(item),
 hasText = Boolean(String(item.text || "").trim());
@@ -5670,7 +5867,8 @@ let imgNum = 0;
 for (const rawPath of attPaths) {
 const base = rawPath.split(/[\\/]/).filter(Boolean).pop() || rawPath,
 isImg = /\.(?:png|jpe?g|gif|webp|bmp|heic|heif|svg)$/i.test(base),
-label = isImg ? `#${++imgNum} ${base}` : base,
+isMobileHashImg = isImg && /^mobile-[0-9a-f]{24,}\.[a-z0-9]+$/i.test(base),
+label = isImg ? (isMobileHashImg ? t("Photo #{0}", ++imgNum) : `#${++imgNum} ${base}`) : base,
 chip = el("span", label, "chat-file-chip chat-user-attachment-chip");
 chip.setAttribute("title", rawPath);
 chip.dataset.attachmentPath = rawPath;
@@ -5679,7 +5877,7 @@ attRow.append(chip);
 bubble.append(attRow);
 }
 if (hasText || !attPaths.length) {
-const body = renderRichText(el, item.text, richOpts);
+const body = renderRichText(el, item.text, { ...richOpts, preserveLineBreaks: true });
 if (userMessageFolds(item.text)) {
 const foldKey = `user:${key}`,
 foldWrap = el("div", undefined, "chat-user-fold"),
@@ -6413,6 +6611,12 @@ entry.agent = "";
 entry.bound = false;
 cards.clear();
 noteCards.clear();
+for (const node of botNoteCards.values()) node.remove();
+botNoteCards.clear();
+if (clearSessionState) {
+entry.botNotes = [];
+entry.botNotesSig = "";
+}
 codeButtonsByCard.clear();
 if (clearSessionState) clearCopiedCode();
 toolRuns.clear();
@@ -6589,10 +6793,33 @@ ctx.rpc({ action: "chat_subscribe", session: sessionId, offset: sentOffset }),
 clearSub();
 }
 }
+function applyAuthoritativeSessionState(nextState) {
+if (typeof nextState !== "string" || !nextState) return;
+const sess = state.sessions?.get?.(sessionId);
+if (sess && sess.state !== nextState) {
+sess.state = nextState;
+if (nextState === "Exited") sess.exited = true;
+}
+opts.onSessionState?.(sessionId, nextState);
+ctx.onSessionState?.(sessionId, nextState);
+syncWorkingControls();
+}
 function applyPollPayload(
 res,
 { start, latest, resetHistory: wasResetHistory, changed, sameTail, fromPush },
 ) {
+if (typeof res.session_state === "string" && res.session_state) {
+applyAuthoritativeSessionState(res.session_state);
+}
+let botNotesChanged = false;
+if (Array.isArray(res.bot_notes)) {
+const sig = JSON.stringify(res.bot_notes);
+if (sig !== (entry.botNotesSig || "")) {
+entry.botNotes = res.bot_notes;
+entry.botNotesSig = sig;
+botNotesChanged = true;
+}
+}
 const rItems = res.items || [];
 const reset = Boolean(res.reset || changed || (latest && wasResetHistory)),
 metaChanged =
@@ -6682,6 +6909,7 @@ reconciled ||
 entry.items.length !== before ||
 trimmed ||
 metaChanged ||
+botNotesChanged ||
 !wasLoaded ||
 (reset && (hadItems || !renderedItems))
 )

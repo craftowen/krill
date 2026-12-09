@@ -1036,7 +1036,7 @@ async function botsScreens(){
  wf.sheets.at(-1)[3](workBody2);
  await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Unsnooze').action();
  assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.snoozed_until_ms==='clear'));
- await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Done').action();
+ await workBody2.querySelector('.bot-item-card').descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Done').action();
  assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.status==='done'));
  await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Dismiss').action();
  assert(wf.calls.some(c=>c.action==='bots.suggestions.dismiss'&&c.suggestion_id==='sug-1'));
@@ -3862,7 +3862,7 @@ async function v040Pr1MobileRegressions(){
   assert(bf.root.textContent.includes('새 스레드'),'MPWA-23: New thread localized in Korean');
   assert(!bf.root.textContent.includes('owner'),'MPWA-23: raw owner never leaks in Korean group chat');
   // MPWA-11: Stop disables while bots.groups.stop is in flight.
-  const stopBtn=bf.byText('정지');
+  const stopBtn=bf.byText('중지');
   assert(stopBtn,'Stop button visible during active_run');
   const pStop=stopBtn.action();
   assert(bf.root.textContent.includes('중지하는 중…'),'MPWA-11: Stop shows Stopping… while in flight');
@@ -5751,5 +5751,140 @@ async function botUxFinishRegressions(){
  f.abort.abort();
  console.log('PASS bot UX finish regressions: MOB-1/2/3/4/7 needs-you answers, fallback choices, send anyway, offers, truncated docs, settings order');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function a2zPrDMobileBotRegressions(){
+ // H-05, H-09, H-10(a,b,c), H-11, H-16 regressions in Korean UI
+ const koCtx=vm.createContext({navigator:{language:'ko'}});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),koCtx);
+ const koT=koCtx.KrillMobile.i18n.t;
+ let curBot={id:'b-ko',name:'감사봇-한글',slug:'bot',agent_id:'agy',description:'',paused:false,workspace:'/repo/a',permission_mode:'yolo'};
+ let curItems=[
+  {uid:'i-open',number:1,owner_bot_id:'b-ko',status:'needs_you',title:'승인 필요',events:[],decisions:[]},
+  {uid:'i-done',number:2,owner_bot_id:'b-ko',status:'done',title:'완료된 작업',events:[],decisions:[]},
+ ];
+ const f=fixture('bots',{
+  route:{botId:'b-ko',panel:'work'},
+  state:{snapshot:{capabilities:{bots:true,bots_workspace:true},repositories:[{path:'/repo/a',label:'krill'}],agents:[{id:'agy',name:'Antigravity',installed:true}]}},
+  rpc:async(req)=>{
+   if(req.action==='bots.workspace')return {bot:curBot,items:curItems,statuses:[],suggestions:[],offers:[],requests:[],sessions:[]};
+   if(req.action==='bots.list')return {bots:[curBot]};
+   if(req.action==='bots.get')return {bot:curBot};
+   if(req.action==='bots.items')return {items:curItems};
+   if(req.action==='bots.soul.get')return {bot_id:'b-ko',content:'x'.repeat(200),truncated:true,readonly_too_large:true};
+   if(req.action==='bots.memory.get')return {bot_id:'b-ko',content:'# Memory\n\n- 사실 하나\n',truncated:false,readonly_too_large:false};
+   if(req.action==='bots.memory.history')return {entries:[{entry_id:'e1',timestamp_ms:1700000000000,actor:'owner',action:'update',added:['사실 하나'],removed:[],undoable:true,undone:false}]};
+   if(req.action==='bots.memory.undo')return {content:'# Memory\n\n- 사실 하나\n',restored_facts:[],removed_count:0};
+   if(req.action==='bots.memory.forget')return {content:'# Memory\n',restored_facts:[],removed_count:1};
+   if(req.action==='bots.item.update'){
+    const it=curItems.find(x=>x.uid===req.item_id);
+    if(it&&req.status)it.status=req.status;
+    return {item:it};
+   }
+   if(req.action==='bots.update')return {bot:curBot};
+   return {};
+  },
+ });
+ f.ctx.t=koT;
+ f.view.update();
+ await f.flush();
+ await f.find('.bot-panel-btn').action();
+ const panelSheetAc=new AbortController();
+ const panel=f.ctx.el('div');
+ f.sheets.at(-1)[3](panel,panelSheetAc.signal);
+ // H-16: empty suggestions copy uses "아직 제안이 없습니다." (not "조건에 맞는 작업이 없습니다.")
+ assert(panel.textContent.includes('아직 제안이 없습니다.'),'H-16: empty suggestions copy localized properly');
+ // H-10(b): status filter tabs filter displayed items
+ const doneFilter=panel.descendants().find(n=>n.dataset?.statusFilter==='done');
+ assert(doneFilter,'H-10(b): Done status filter chip exists');
+ await doneFilter.action();
+ await f.flush();
+ const shownIds=panel.querySelectorAll('.bot-item-card').map(n=>n.dataset.item);
+ assert.deepEqual(shownIds,['i-done'],'H-10(b): Done filter shows only closed items');
+ // H-10(c): closed item exposes Reopen ("다시 열기") in detail sheet
+ const doneCard=panel.querySelector('.bot-item-card');
+ await doneCard.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='활동 이력').action();
+ const detailBody=f.ctx.el('div');
+ f.sheets.at(-1)[3](detailBody);
+ const reopenBtn=detailBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='다시 열기');
+ assert(reopenBtn&&!reopenBtn.hidden,'H-10(c): closed item detail shows Reopen button');
+ await reopenBtn.action();
+ assert(f.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='i-done'&&c.status==='working'),'H-10(c): Reopen sets item status to working');
+ // H-11: openEditProjectSheet attaches panel return so aborting sheet returns to Settings tab
+ await panel.descendants().find(n=>n.dataset?.botTab==='settings').action();
+ await f.flush();
+ const projBtn=panel.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='프로젝트');
+ assert(projBtn,'H-11: Linked project edit button exists in Settings');
+ await projBtn.action();
+ panelSheetAc.abort();
+ const projSheetAc=new AbortController();
+ const projBody=f.ctx.el('div');
+ f.sheets.at(-1)[3](projBody,projSheetAc.signal);
+ const sheetsBeforeClose=f.sheets.length;
+ projSheetAc.abort();
+ await f.flush();
+ assert(f.sheets.length>sheetsBeforeClose,'H-11: closing Linked project sheet re-opens Settings panel');
+ // H-05 & H-10(a): readonly_too_large blocks Save Soul; Memory history/undo & Forget fact work
+ const panel3=f.ctx.el('div');
+ f.sheets.at(-1)[3](panel3,new AbortController().signal);
+ await f.flush();
+ const soulArea=panel3.querySelectorAll('textarea').find(n=>['Soul','소울'].includes(n.getAttribute('aria-label')));
+ assert.equal(soulArea.readOnly,true,'H-05: readonly_too_large locks SOUL.md read-only');
+ const histBtn=panel3.descendants().find(b=>b.tagName==='BUTTON'&&['Memory history','메모리 이력'].includes(b.getAttribute('aria-label')));
+ assert(histBtn,'H-10(a): Memory history button exists');
+ await histBtn.action();
+ const histBody=f.ctx.el('div');
+ f.sheets.at(-1)[3](histBody,new AbortController().signal);
+ await f.flush();
+ const undoBtn=histBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='되돌리기');
+ assert(undoBtn,'H-10(a): Undo button rendered for undoable memory entry');
+ await undoBtn.action();
+ assert(f.calls.some(c=>c.action==='bots.memory.undo'&&c.entry_id==='e1'),'H-10(a): Undo invokes bots.memory.undo');
+ const forgetOpenBtn=panel3.descendants().find(b=>b.tagName==='BUTTON'&&['Forget fact','사실 잊기'].includes(b.getAttribute('aria-label')));
+ assert(forgetOpenBtn,'H-10(a): Forget fact button exists');
+ await forgetOpenBtn.action();
+ const forgetBody=f.ctx.el('div');
+ f.sheets.at(-1)[3](forgetBody,new AbortController().signal);
+ const forgetRowBtn=forgetBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='잊기');
+ assert(forgetRowBtn,'H-10(a): Forget button rendered for memory fact');
+ await forgetRowBtn.action();
+ assert(f.calls.some(c=>c.action==='bots.memory.forget'&&c.fact==='사실 하나'),'H-10(a): Forget invokes bots.memory.forget');
+ f.abort.abort();
+
+ // H-09: Korean @mention chips show @이름 (not @bot) + Group Edit/Delete wired to bots.groups.{update,delete}
+ const gf=fixture('bots',{
+  state:{snapshot:{capabilities:{bots:true}}},
+  rpc:async(req)=>{
+   if(req.action==='bots.hub')return {bots:[{id:'b1',name:'감사봇-한글',slug:'bot'},{id:'b2',name:'클로드감사봇',slug:'bot-2'}],groups:[{id:'g1',name:'감사팀',bot_ids:['b1','b2'],description:''}],items:[],statuses:[]};
+   if(req.action==='bots.list')return {bots:[{id:'b1',name:'감사봇-한글',slug:'bot'},{id:'b2',name:'클로드감사봇',slug:'bot-2'}]};
+   if(req.action==='bots.groups.list')return {groups:[{id:'g1',name:'감사팀',bot_ids:['b1','b2'],description:''}]};
+   if(req.action==='bots.groups.read')return {group:{group:{id:'g1',name:'감사팀',bot_ids:['b1','b2'],description:''},threads:[{thread_id:'t1',title:'Main thread'}],active_thread_id:'t1',messages:[],active_turns:[]}};
+   if(req.action==='bots.groups.update')return {group:{id:'g1',name:req.name,bot_ids:req.bot_ids,description:req.description||''}};
+   if(req.action==='bots.groups.delete')return {deleted:true};
+   return {};
+  },
+ });
+ gf.ctx.t=koT;
+ gf.view.update();
+ await gf.flush();
+ await gf.all().find(n=>n.dataset?.groupId==='g1').action();
+ await gf.flush();
+ assert(gf.root.textContent.includes('@감사봇-한글')&&gf.root.textContent.includes('@클로드감사봇'),'H-09: mention chips use Korean bot names instead of @bot/@bot-2');
+ assert(!gf.all().some(n=>n.tagName==='BUTTON'&&n.textContent==='@bot'),'H-09: unreadable @bot chip eliminated');
+ const grpSettingsBtn=gf.all().find(n=>n.tagName==='BUTTON'&&['Group settings','그룹 설정'].includes(n.getAttribute('aria-label')));
+ assert(grpSettingsBtn,'H-09: Group settings button exists in group header');
+ await grpSettingsBtn.action();
+ const grpEditBody=gf.ctx.el('div');
+ gf.sheets.at(-1)[3](grpEditBody,new AbortController().signal);
+ const grpNameInput=grpEditBody.querySelectorAll('input')[0];
+ grpNameInput.value='감사팀-수정';
+ await grpEditBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='저장').action();
+ assert(gf.calls.some(c=>c.action==='bots.groups.update'&&c.group_id==='g1'&&c.name==='감사팀-수정'),'H-09: group edit calls bots.groups.update');
+ await grpEditBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='그룹 삭제').action();
+ const grpDelBody=gf.ctx.el('div');
+ gf.sheets.at(-1)[3](grpDelBody,new AbortController().signal);
+ await grpDelBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='그룹 삭제').action();
+ assert(gf.calls.some(c=>c.action==='bots.groups.delete'&&c.group_id==='g1'),'H-09: group delete calls bots.groups.delete');
+ gf.abort.abort();
+ console.log('PASS A2Z PR-D mobile_screens regressions: H-05, H-09, H-10(a,b,c), H-11, H-16');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
