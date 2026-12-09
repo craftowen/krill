@@ -459,6 +459,7 @@ struct ComposerToolbarParams {
     cache_timer_pill: Option<AnyElement>,
     primary_action: super::ComposerPrimaryAction,
     blocked_reason: Option<super::ChatSubmitBlock>,
+    ultra_narrow_toolbar: bool,
 }
 
 impl Shell {
@@ -1852,6 +1853,7 @@ impl Shell {
             cache_timer_pill,
             primary_action,
             blocked_reason,
+            ultra_narrow_toolbar,
         } = params;
         let palette = ui::palette(cx);
         let muted_fg = palette.muted_foreground;
@@ -2026,9 +2028,11 @@ impl Shell {
                                 ctext::MODEL_CHIP_LABEL.format(&[("model", model_label.as_str())]),
                             )
                             .tab_index(0)
-                            // A-14: Keep at least 56px of readable model label even in narrow
-                            // split panes so `[Opus 5.5]` never collapses to an empty chevron.
-                            .min_w(px(72.))
+                            // A-14: Keep at least 56px of readable model label in split panes
+                            // (>= 360px) so `[Opus 5.5]` never collapses to an empty chevron,
+                            // while letting ultra-narrow (< 360px) viewports keep Stop/Send inside.
+                            .when(!ultra_narrow_toolbar, |d| d.min_w(px(72.)))
+                            .when(ultra_narrow_toolbar, gpui::Styled::min_w_0)
                             .flex_shrink(1.)
                             .h(px(24.))
                             .px_1p5()
@@ -2067,7 +2071,8 @@ impl Shell {
                             }))
                             .child(
                                 div()
-                                    .min_w(px(56.))
+                                    .when(!ultra_narrow_toolbar, |d| d.min_w(px(56.)))
+                                    .when(ultra_narrow_toolbar, gpui::Styled::min_w_0)
                                     .max_w(px(140.))
                                     .truncate()
                                     .text_size(ui::TEXT_XS)
@@ -2880,6 +2885,12 @@ impl Shell {
             .map(|prefix| super::side_chat::render_side_chat_pill(pane, &key, &prefix, cx));
 
         let worker_dock = self.render_chat_worker_dock(pane, &key, cx);
+        let ultra_narrow_toolbar = window.viewport_size().width <= px(360.)
+            || self
+                .chat
+                .pane_widths
+                .get(&pane)
+                .is_some_and(|w| *w <= px(360.));
         let toolbar = self.render_chat_composer_toolbar(
             ComposerToolbarParams {
                 pane,
@@ -2898,6 +2909,7 @@ impl Shell {
                 cache_timer_pill,
                 primary_action,
                 blocked_reason,
+                ultra_narrow_toolbar,
             },
             cx,
         );
