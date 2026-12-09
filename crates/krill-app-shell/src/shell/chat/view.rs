@@ -4862,8 +4862,7 @@ impl Shell {
                     || lower.contains("authenticate")
                     || lower.contains("oauth")
                     || lower.contains("not logged in")
-                    || text.contains("로그인")
-                    || text.contains("인증")
+                    || text.contains(ctext::AUTH_REQUIRED_TITLE.get())
             });
         let agent_id = self.chat_agent_id(key, cx);
         let canon = krill_proto::agent::canonical_id(&agent_id);

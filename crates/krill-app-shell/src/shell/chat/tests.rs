@@ -2958,8 +2958,6 @@ fn live_activity_follows_orca_priority_stopping_tool_thinking_working() {
 #[test]
 fn p0_1_chat_interrupt_sequence_uses_esc_for_tui_agents_and_ctrl_c_only_for_shells() {
     for agent in [
-        "agy",
-        "antigravity",
         "claude",
         "openclaude",
         "codex",
@@ -2967,7 +2965,6 @@ fn p0_1_chat_interrupt_sequence_uses_esc_for_tui_agents_and_ctrl_c_only_for_shel
         "pi",
         "omp",
         "cursor",
-        "gemini",
         "CLAUDE",
         " Codex ",
     ] {
@@ -2975,6 +2972,13 @@ fn p0_1_chat_interrupt_sequence_uses_esc_for_tui_agents_and_ctrl_c_only_for_shel
             chat_interrupt_sequence(agent),
             b"\x1b",
             "interactive TUI agent {agent} must always receive Esc (never Ctrl-C)"
+        );
+    }
+    for agent in ["agy", "antigravity", "gemini"] {
+        assert_eq!(
+            chat_interrupt_sequence(agent),
+            krill_proto::agent::interrupt_sequence(agent),
+            "desktop chat_interrupt_sequence must delegate {agent} cleanly to krill_proto"
         );
     }
     for shell_name in ["", "zsh", "bash", "fish", "unknown-cli"] {
