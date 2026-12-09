@@ -127,7 +127,8 @@
     location.hostname === "localhost" ||
     location.hostname === "[::1]" ||
     /^127\./.test(location.hostname);
-  const enabled = () => consent && !privacySignal() && !loopback();
+  const enabled = () =>
+    consent && !privacySignal() && !loopback() && !globalThis.navigator?.webdriver;
   const build =
     /^\/m\/([0-9a-f]{16})\//.exec(location.pathname)?.[1] || "unversioned";
   const ua = navigator.userAgent || "",

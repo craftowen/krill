@@ -479,7 +479,9 @@ fn play_notification_sound(cx: &mut App) {
     let state = cx.global_mut::<AlertState>();
     state.beep_count = state.beep_count.saturating_add(1);
     #[cfg(not(test))]
-    crate::platform::play_notification_chime();
+    if !krill_log::is_test_process() {
+        crate::platform::play_notification_chime();
+    }
 }
 
 /// 터미널 벨 알림(OWE-659). 이벤트 토글이 꺼져 있으면 조용하고, 이미 게시된

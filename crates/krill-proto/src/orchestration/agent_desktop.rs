@@ -416,15 +416,22 @@ pub fn ensure_agent_desktop_installed_with_path(
 }
 
 fn is_isolated_or_offline(home: &Path) -> bool {
-    if cfg!(test) || std::env::var_os("KRILL_TEST_OFFLINE").is_some() {
-        return true;
-    }
-    if let Some(override_dir) = crate::daemon::state_dir_override()
-        && crate::daemon::default_state_dir().as_deref() != Some(Path::new(&override_dir))
+    if cfg!(test)
+        || crate::error_reporting::is_test_process()
+        || std::env::var_os("KRILL_TEST_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")
     {
         return true;
     }
-    crate::os::home_dir().as_deref() != Some(home)
+    if let Some(override_dir) = crate::daemon::state_dir_override()
+        && crate::daemon::default_state_dir()
+            .as_deref()
+            .is_none_or(|default| !crate::path::equivalent(default, Path::new(&override_dir)))
+    {
+        return true;
+    }
+    crate::os::home_dir()
+        .as_deref()
+        .is_none_or(|real| !crate::path::equivalent(real, home))
 }
 
 fn provision_from_source(

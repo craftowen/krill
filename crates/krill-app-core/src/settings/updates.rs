@@ -381,7 +381,10 @@ impl SettingsView {
             // 준비된 새 버전의 글은 캐시가 새것이어도 있어야 한다.
             let complete = waiting
                 .is_none_or(|version| cached.iter().flatten().any(|note| note.version == version));
-            let done = (fresh && complete) || cfg!(test);
+            let done = (fresh && complete)
+                || cfg!(test)
+                || krill_log::is_test_process()
+                || std::env::var_os("KRILL_TEST_OFFLINE").is_some();
             this.update(cx, |this, cx| {
                 if let Some(notes) = cached {
                     this.release_notes.notes = notes;

@@ -179,6 +179,38 @@ fn malformed_non_200_or_partial_ack_never_dequeues() {
         fs::remove_dir_all(dir).ok();
     }
 }
+
+#[test]
+fn http_400_batch_isolates_poison_event_without_blocking_valid_events() {
+    let dir = state_dir();
+    record_open(&dir, &env(), 1000).unwrap();
+    let poison_id = {
+        let mut first = None;
+        flush_with(&dir, &env(), 1000, |body| {
+            let batch: Batch = serde_json::from_slice(body).unwrap();
+            first = batch.events.first().map(|e| e.id.clone());
+            Err(io::Error::other("peek"))
+        })
+        .unwrap();
+        first.unwrap()
+    };
+    let report = flush_with(&dir, &env(), 1060, |body| {
+        let batch: Batch = serde_json::from_slice(body).unwrap();
+        if batch.events.iter().any(|e| e.id == poison_id) {
+            Ok((400, br#"{"error":"invalid event"}"#.to_vec()))
+        } else {
+            Ok((
+                200,
+                format!(r#"{{"accepted":{}}}"#, batch.events.len()).into_bytes(),
+            ))
+        }
+    })
+    .unwrap();
+    assert_eq!(report.outcome, Outcome::Sent);
+    assert_eq!(report.accepted, 1);
+    assert_eq!(report.pending, 0);
+    fs::remove_dir_all(dir).ok();
+}
 #[test]
 fn disable_fences_inflight_response_and_clears_queue() {
     let dir = state_dir();

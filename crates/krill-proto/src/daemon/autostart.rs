@@ -248,10 +248,15 @@ fn verified_os_home(home: &Path) -> bool {
 #[cfg(windows)]
 fn verified_os_home(home: &Path) -> bool {
     let temp = std::env::temp_dir();
-    !home.starts_with(&temp)
+    let canon_temp = crate::os::canonicalize(&temp).unwrap_or_else(|_| temp.clone());
+    let in_temp = |p: &Path| {
+        let canon = crate::os::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        crate::path::within(p, &temp) || crate::path::within(&canon, &canon_temp)
+    };
+    !in_temp(home)
         && std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
-            .is_some_and(|local| !Path::new(&local).starts_with(&temp))
+            .is_some_and(|local| !in_temp(Path::new(&local)))
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -285,7 +290,9 @@ fn is_stable_install_path(path: &Path, temp: &Path) -> bool {
     if !path.is_absolute() || path.to_str().is_none() {
         return false;
     }
-    if path.starts_with(temp)
+    let canon_temp = crate::os::canonicalize(temp).unwrap_or_else(|_| temp.to_path_buf());
+    if crate::path::within(path, temp)
+        || crate::path::within(path, &canon_temp)
         || path.starts_with("/tmp")
         || path.starts_with("/private/tmp")
         || path.starts_with("/var/folders")

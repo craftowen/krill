@@ -43,7 +43,24 @@ test('storage failure and differing payload for existing ID roll back entire bat
   await assert.rejects(ingest(env.DB,[event(),event({app_version:'9.9.9'})],NOW));assert.equal(count(env.DB,'events'),1);assert.equal(count(env.DB,'daily_active'),1);
   const failed=await worker.fetch(request([event({app_version:'9.9.9',ts_unix:Math.floor(Date.now()/1000)})]),env);assert.equal(failed.status,503);assert.deepEqual(await failed.json(),{error:'service unavailable'});
 });
-test('rate limiting fail-closed and retry hint',async t=>{const env=environment(t);env.INGEST_RATE_LIMITER.limit=async()=>({success:false});const r=await handle(request([event()]),env,NOW);assert.equal(r.status,429);assert.equal(r.headers.get('retry-after'),'60');assert.equal(count(env.DB,'events'),0);delete env.INGEST_RATE_LIMITER;assert.equal((await worker.fetch(request([event()]),env)).status,503);});
+test('rate limiting fail-closed and retry hint',async t=>{
+  const env=environment(t);
+  env.INGEST_RATE_LIMITER.limit=async()=>({success:false});
+  const r=await handle(request([event()]),env,NOW);
+  assert.equal(r.status,429);assert.equal(r.headers.get('retry-after'),'60');assert.equal(count(env.DB,'events'),0);
+  env.INGEST_RATE_LIMITER.limit=async()=>({});
+  assert.equal((await worker.fetch(request([event()]),env)).status,503);
+  delete env.INGEST_RATE_LIMITER;
+  assert.equal((await worker.fetch(request([event()]),env)).status,503);
+});
+test('event id conflict returns HTTP 400 instead of 503',async t=>{
+  const env=environment(t);
+  const e=event({ts_unix:Math.floor(Date.now()/1000)});
+  assert.equal((await worker.fetch(request([e]),env)).status,200);
+  const conflict=await worker.fetch(request([{...e,app_version:'0.2.9'}]),env);
+  assert.equal(conflict.status,400);
+  assert.deepEqual(await conflict.json(),{error:'event id conflict'});
+});
 test('stats authentication, no token URLs, method and parameter bounds',async t=>{
   const env=environment(t);const get=(path='/api/stats',token=SECRET,method='GET')=>worker.fetch(new Request('https://telemetry.krill.page'+path,{method,headers:token?{authorization:'Bearer '+token}:{}}),env);
   assert.equal((await get('/api/stats',null)).status,401);assert.equal((await get('/api/stats','bad')).status,401);assert.equal((await get('/api/stats?token='+SECRET,null)).status,401);

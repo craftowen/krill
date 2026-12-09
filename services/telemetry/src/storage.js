@@ -1,9 +1,16 @@
+import {HttpError} from './validation.js';
 const INSERT = `INSERT INTO events(id,install_id,name,ts_unix,app_version,os,arch,received_at)
  VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`;
 export async function ingest(db, events, now) {
-  const result = await db.batch(events.map(e => db.prepare(INSERT).bind(
-    e.id, e.install_id, e.name, e.ts_unix, e.app_version, e.os, e.arch, now)));
-  if (result.some(r => !r.success)) throw new Error('batch failed');
+  let result;
+  try {
+    result = await db.batch(events.map(e => db.prepare(INSERT).bind(
+      e.id, e.install_id, e.name, e.ts_unix, e.app_version, e.os, e.arch, now)));
+  } catch (error) {
+    if (String(error?.message).includes('event id conflict')) throw new HttpError(400, 'event id conflict');
+    throw error;
+  }
+  if (!Array.isArray(result) || result.some(r => !r?.success)) throw new Error('batch failed');
 }
 export async function stats(db, now, days) {
   const today = new Date(now * 1000).toISOString().slice(0, 10);

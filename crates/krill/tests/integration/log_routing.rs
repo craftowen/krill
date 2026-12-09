@@ -12,10 +12,13 @@ const MK: &str = env!("CARGO_BIN_EXE_krill");
 fn krill(home: &Path, state: &Path, args: &[&str]) {
     let mut command = Command::new(MK);
     for (key, _) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|key| key == "NEXTEST" || key.starts_with("CARGO_BIN_EXE_"))
-        {
+        if key.to_str().is_some_and(|key| {
+            key.eq_ignore_ascii_case("NEXTEST")
+                || key.eq_ignore_ascii_case("NEXTEST_RUN_ID")
+                || key.eq_ignore_ascii_case("NEXTEST_EXECUTION_MODE")
+                || key.starts_with("CARGO_BIN_EXE_")
+                || key.starts_with("KRILL_TEST_")
+        }) {
             command.env_remove(key);
         }
     }

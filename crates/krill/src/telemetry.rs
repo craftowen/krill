@@ -20,7 +20,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
         .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
     {
         println!(
-            "{USAGE}\nEnabled on install. Disable deletes the pending queue. DO_NOT_TRACK, KRILL_TELEMETRY_DISABLED and CI override enable.\nOnly install ID, event ID, app version, OS, architecture, UTC timestamp and first_open/app_opened/active_day are sent.\nError reporting remains separately opt-in (`krill errors`)."
+            "{USAGE}\nEnabled on install. Disable deletes the pending queue. DO_NOT_TRACK, KRILL_TELEMETRY_DISABLED and CI override enable.\nOnly install ID, event ID, app version, OS, architecture, UTC timestamp and first_open/app_opened/active_day/agent_active_day/star_prompt_shown/star_prompt_starred/star_prompt_later/star_prompt_dismissed are sent.\nError reporting is also enabled on install and can be disabled separately (`krill errors disable`)."
         );
         return ExitCode::SUCCESS;
     }
@@ -54,7 +54,8 @@ fn execute(state: &Path, command: &str, json: bool) -> io::Result<ExitCode> {
         "flush" => {
             let custom = std::env::var(telemetry::ENDPOINT_VAR).ok();
             let report = if custom.is_none()
-                && !krill_proto::error_reporting::is_production_state_dir(state)
+                && (!krill_proto::error_reporting::is_production_state_dir(state)
+                    || !krill_proto::build_info_initialized())
             {
                 telemetry::FlushReport {
                     outcome: Outcome::Disabled,

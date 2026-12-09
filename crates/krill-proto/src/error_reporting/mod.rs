@@ -217,8 +217,23 @@ pub fn is_production_state_dir(state: &Path) -> bool {
 fn is_temp_dir(state: &Path) -> bool {
     let resolved = resolve(state);
     let temp = resolve(&std::env::temp_dir());
-    if !temp.as_os_str().is_empty() && resolved.starts_with(&temp) {
+    if !temp.as_os_str().is_empty() && crate::path::within(&resolved, &temp) {
         return true;
+    }
+    #[cfg(windows)]
+    {
+        for base in [
+            std::env::var_os("LOCALAPPDATA").map(|v| PathBuf::from(v).join("Temp")),
+            std::env::var_os("SystemRoot").map(|v| PathBuf::from(v).join("Temp")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let dir = resolve(&base);
+            if !dir.as_os_str().is_empty() && crate::path::within(&resolved, &dir) {
+                return true;
+            }
+        }
     }
     #[cfg(unix)]
     {
@@ -239,7 +254,7 @@ fn is_temp_dir(state: &Path) -> bool {
 /// 같은 디렉터리인가(`..`·심볼릭 링크 별칭 포함). 아직 없는 폴더도 별칭으로 동의를 만들 수 있으니 글자 비교로
 /// 물러서지 않고 [`resolve`]로 비교한다.
 fn same_dir(a: &Path, b: &Path) -> bool {
-    resolve(a) == resolve(b)
+    crate::path::equivalent(&resolve(a), &resolve(b))
 }
 
 /// 존재하는 가장 깊은 조상을 `canonicalize`하고, 없는 나머지 구성 요소는 글자 그대로 붙이며 `.`·`..`만 접는다.
@@ -272,31 +287,38 @@ fn resolve(path: &Path) -> PathBuf {
 }
 
 /// 테스트 하네스가 띄운 프로세스(와 그 자식)인가 — `krill_log::is_test_process`와 같은 판정이다(이 크레이트는
-/// krill-log에 의존하지 않는다). `NEXTEST`, `cargo test`가 런타임에 두는 `CARGO_BIN_EXE_<이름>`, libtest
-/// 실행 파일(`…/deps/<이름>-<해시>`). 일반 `cargo run`·설치본은 아니다. 프로세스 수명 동안 바뀌지 않아 한 번만 본다.
-fn is_test_process() -> bool {
+/// krill-log에 의존하지 않는다). `NEXTEST`/`NEXTEST_RUN_ID`/`NEXTEST_EXECUTION_MODE`, `cargo test`가 런타임에
+/// 두는 `CARGO_BIN_EXE_<이름>`, 비어 있거나 `"0"`이 아닌 `KRILL_TEST_<이름>`, libtest 실행 파일(`…/deps/<이름>-<해시>`).
+/// 일반 `cargo run`·설치본은 아니다. 프로세스 수명 동안 바뀌지 않아 한 번만 본다.
+pub(crate) fn is_test_process() -> bool {
     static TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TEST.get_or_init(|| {
-        is_test_process_in(
-            std::env::vars_os().map(|(key, _)| key),
-            std::env::current_exe().ok().as_deref(),
-        )
+        is_test_process_in(std::env::vars_os(), std::env::current_exe().ok().as_deref())
     })
 }
 
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 fn is_test_process_in(
-    keys: impl IntoIterator<Item = std::ffi::OsString>,
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     exe: Option<&Path>,
 ) -> bool {
-    keys.into_iter().any(|key| {
-        key == "NEXTEST"
-            || key
-                .to_str()
-                .is_some_and(|key| key.starts_with("CARGO_BIN_EXE_"))
+    vars.into_iter().any(|(key, value)| {
+        key.to_str().is_some_and(|key| {
+            key.eq_ignore_ascii_case("NEXTEST")
+                || key.eq_ignore_ascii_case("NEXTEST_RUN_ID")
+                || key.eq_ignore_ascii_case("NEXTEST_EXECUTION_MODE")
+                || starts_with_ascii_ci(key, "CARGO_BIN_EXE_")
+                || (starts_with_ascii_ci(key, "KRILL_TEST_") && !value.is_empty() && value != "0")
+        })
     }) || exe
         .and_then(Path::parent)
         .and_then(Path::file_name)
-        .is_some_and(|dir| dir == "deps")
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("deps"))
 }
 
 /// 동의·거부를 먼저 보고(꺼져 있으면 이벤트를 만들지 않는다) 종류별 필수 필드를 채워 기록한다.

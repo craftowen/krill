@@ -657,7 +657,10 @@ pub(crate) fn generate_title_via_cli_with_override(
         );
     }
 
-    if cfg!(test) || std::env::var_os("KRILL_TEST_OFFLINE").is_some() {
+    if cfg!(test)
+        || krill_log::is_test_process()
+        || std::env::var_os("KRILL_TEST_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")
+    {
         return Err(io::Error::new(io::ErrorKind::NotFound, "offline mode"));
     }
 

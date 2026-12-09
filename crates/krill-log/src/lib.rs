@@ -126,20 +126,28 @@ pub fn is_test_process() -> bool {
     is_test_process_in(std::env::vars_os(), std::env::current_exe().ok().as_deref())
 }
 
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 fn is_test_process_in(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     exe: Option<&Path>,
 ) -> bool {
     vars.into_iter().any(|(key, value)| {
-        key == "NEXTEST"
-            || key.to_str().is_some_and(|key| {
-                key.starts_with("CARGO_BIN_EXE_")
-                    || (key.starts_with("KRILL_TEST_") && !value.is_empty() && value != "0")
-            })
+        key.to_str().is_some_and(|key| {
+            key.eq_ignore_ascii_case("NEXTEST")
+                || key.eq_ignore_ascii_case("NEXTEST_RUN_ID")
+                || key.eq_ignore_ascii_case("NEXTEST_EXECUTION_MODE")
+                || starts_with_ascii_ci(key, "CARGO_BIN_EXE_")
+                || (starts_with_ascii_ci(key, "KRILL_TEST_") && !value.is_empty() && value != "0")
+        })
     }) || exe
         .and_then(Path::parent)
         .and_then(Path::file_name)
-        .is_some_and(|dir| dir == "deps")
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("deps"))
 }
 
 /// Install INFO/WARN/ERROR events from Krill targets. No spans are retained.
@@ -220,6 +228,17 @@ mod tests {
         ));
         let libtest = Path::new("/w/target/release/deps/survive-0123abcd");
         assert!(is_test_process_in(keys(&[]), Some(libtest)));
+        // Windows case-insensitive env vars and deps directory names.
+        assert!(is_test_process_in(keys(&["nextest"]), Some(dev)));
+        assert!(is_test_process_in(keys(&["krill_test_offline"]), Some(dev)));
+        assert!(is_test_process_in(
+            keys(&["cargo_bin_exe_krilld"]),
+            Some(dev)
+        ));
+        assert!(is_test_process_in(
+            keys(&[]),
+            Some(Path::new("/w/target/debug/DEPS/app-1234.exe"))
+        ));
         assert!(!is_test_process_in(
             keys(&[
                 "CARGO",

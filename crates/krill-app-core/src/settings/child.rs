@@ -1,16 +1,48 @@
 //! Bounded management commands. Only the directly spawned child is owned here.
-use std::io;
+use std::io::{self, Write as _};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 pub fn output(cmd: &mut Command, timeout: Duration, limit: u64) -> io::Result<Output> {
+    output_inner(cmd, None, timeout, limit)
+}
+
+pub fn output_with_stdin(
+    cmd: &mut Command,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+    limit: u64,
+) -> io::Result<Output> {
+    output_inner(cmd, Some(stdin_bytes), timeout, limit)
+}
+
+fn output_inner(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    limit: u64,
+) -> io::Result<Output> {
     let deadline = Instant::now() + timeout;
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let result = (|| {
+        if let Some(bytes) = stdin_bytes {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("missing child stdin"))?;
+            let owned = bytes.to_vec();
+            std::thread::spawn(move || {
+                stdin.write_all(&owned).ok();
+            });
+        }
         let stdout = child
             .stdout
             .take()

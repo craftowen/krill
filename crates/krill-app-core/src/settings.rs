@@ -1194,26 +1194,19 @@ fn file_stamps(dir: &Path) -> [Option<SystemTime>; 8] {
 /// 설정 디렉터리 경로. `init_at`으로 지정된 경로가 있으면 우선하고, 비테스트 실행에서만 기본 상태 디렉터리를 돌려준다.
 pub fn state_dir(cx: &App) -> Option<PathBuf> {
     let configured = cx.try_global::<Config>().and_then(|c| c.dir.clone());
-    #[cfg(test)]
-    {
+    if cfg!(test) || krill_log::is_test_process() {
         configured
-    }
-    #[cfg(not(test))]
-    {
+    } else {
         configured.or_else(krill_proto::daemon::state_dir)
     }
 }
 
 /// 지정된 설정 디렉터리가 실제 데몬이 관리하는 기본 상태 디렉터리인지 판정한다(OWE-771).
-/// 단위 테스트(`#[cfg(test)]`)에서는 전역 데몬(`Paths::dev()`)을 자동 기동하지 않도록 항상 `false`를 돌려준다.
+/// 테스트 프로세스에서는 전역 데몬(`Paths::dev()`)을 자동 기동하지 않도록 항상 `false`를 돌려준다.
 fn is_daemon_state_dir(dir: Option<&Path>) -> bool {
-    #[cfg(test)]
-    {
-        let _ = dir;
+    if cfg!(test) || krill_log::is_test_process() {
         false
-    }
-    #[cfg(not(test))]
-    {
+    } else {
         dir.is_some() && dir == krill_proto::daemon::state_dir().as_deref()
     }
 }
@@ -1562,7 +1555,10 @@ pub fn init_actions(cx: &mut App) {
 /// `ZoomIn`/`ZoomOut`/`ZoomReset`은 전역 UI 배율이 아니라 `Shell`이 포커스된 터미널·에디터 글꼴 크기를
 /// 조절하도록 `Shell` 루트에 묶는다(OWE-843).
 pub fn init(cx: &mut App) {
-    init_at(krill_proto::daemon::state_dir(), cx);
+    let dir = krill_proto::daemon::state_dir().filter(|_| {
+        !(cfg!(test) || krill_log::is_test_process()) || krill_proto::daemon::state_dir_isolated()
+    });
+    init_at(dir, cx);
     cx.on_action(|_: &OpenSettings, cx| open_window(cx));
     cx.on_app_quit(|cx| {
         let pending = cx
@@ -3691,6 +3687,7 @@ pub struct SettingsView {
     /// 피드백 입력. 창이 필요해 처음 그릴 때 만들고, 보내고 나면 비운다.
     feedback_input: Option<gpui::Entity<gpui_component::input::TextareaState>>,
     feedback_input_sub: Option<Subscription>,
+    feedback_last_value: String,
     feedback_status: Option<feedback::Status>,
     /// 에이전트 탭에서 명령어·인자·환경변수 편집기를 펼친 에이전트 id 집합(OWE-796). 기본 접힘.
     agent_expanded: std::collections::BTreeSet<String>,
@@ -4177,6 +4174,7 @@ impl SettingsView {
             agent_edits: std::collections::BTreeMap::new(),
             feedback_input: None,
             feedback_input_sub: None,
+            feedback_last_value: String::new(),
             feedback_status: None,
             agent_expanded: std::collections::BTreeSet::new(),
             agent_preset_search: None,
@@ -4653,6 +4651,12 @@ impl SettingsView {
 
     pub fn set_tab(&mut self, tab: AdminTab, cx: &mut Context<Self>) {
         if self.tab != tab {
+            if matches!(
+                self.feedback_status,
+                Some(feedback::Status::Sent | feedback::Status::Failed)
+            ) {
+                self.feedback_status = None;
+            }
             self.project_section = ProjectSection::default();
             // The tracked handle survives tab IDs; reset it before a new page
             // lays out, except when coming back up to the parent we left.
@@ -6781,7 +6785,9 @@ impl SettingsView {
             return;
         }
         self.tailscale_loaded = true;
-        if cfg!(test) && std::env::var_os("KRILL_TAILSCALE_BIN").is_none() {
+        if (cfg!(test) || krill_log::is_test_process())
+            && std::env::var_os("KRILL_TAILSCALE_BIN").is_none()
+        {
             return;
         }
         self.tailscale_pending = true;

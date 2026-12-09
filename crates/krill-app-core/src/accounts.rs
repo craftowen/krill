@@ -1599,14 +1599,11 @@ pub fn orphans_local(home: &Path, state_dir: Option<&Path>) -> Vec<OrphanProfile
 }
 
 pub fn default_home() -> PathBuf {
-    // 단위 테스트가 실제 사용자 홈(~/.config/krill/profiles 등)을 읽거나
+    // 테스트 프로세스가 실제 사용자 홈(~/.config/krill/profiles 등)을 읽거나
     // 고아 프로필 정리로 휴지통에 옮기지 않게 프로세스별 임시 홈으로 격리한다.
-    #[cfg(test)]
-    {
+    if cfg!(test) || krill_log::is_test_process() {
         std::env::temp_dir().join(format!("krill-app-test-home-{}", std::process::id()))
-    }
-    #[cfg(not(test))]
-    {
+    } else {
         krill_proto::os::home_dir().unwrap_or_else(std::env::temp_dir)
     }
 }

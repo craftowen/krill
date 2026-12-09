@@ -48,8 +48,10 @@ impl VoiceStreamClient {
         refine: Option<bool>,
         sample_rate: u32,
     ) -> io::Result<Self> {
-        #[cfg(test)]
-        if target.is_none() {
+        if target.is_none()
+            && (cfg!(test)
+                || (krill_log::is_test_process() && !krill_proto::daemon::state_dir_isolated()))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "daemon disabled in unit tests",
@@ -199,8 +201,10 @@ fn send_voice_on_conn(
 /// `krilld`에 `Request::Voice`를 보내는 라이브 IPC 호출기.
 #[must_use]
 pub fn daemon_voice_call(target: Option<HostTarget>) -> VoiceCall {
-    #[cfg(test)]
-    if target.is_none() {
+    if target.is_none()
+        && (cfg!(test)
+            || (krill_log::is_test_process() && !krill_proto::daemon::state_dir_isolated()))
+    {
         return Arc::new(|_| {
             Err(io::Error::new(
                 io::ErrorKind::NotConnected,

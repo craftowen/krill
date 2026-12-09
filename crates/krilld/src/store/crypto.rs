@@ -6,9 +6,7 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-#[cfg(any(test, target_os = "linux", windows))]
-use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ring::{
     aead, hkdf,
@@ -25,11 +23,9 @@ pub(super) const SERVICE: &str = "com.krill.segment-key.v3";
 #[cfg(target_os = "macos")]
 pub(super) const LEGACY_SERVICE: &str = "com.krill.segment-key.v2";
 pub(super) const SALT_LEN: usize = 32;
-/// Linux·Windows 파일 기반 키 로드의 프로세스 내 직렬화.
-#[cfg(any(test, target_os = "linux", windows))]
+/// 파일 기반 키 로드의 프로세스 내 직렬화.
 static KEY_FILE_LOCK: Mutex<()> = Mutex::new(());
-/// Linux·Windows 키 파일 이름(상태 디렉터리 바로 아래).
-#[cfg(any(test, target_os = "linux", windows))]
+/// 파일 기반 키 이름(상태 디렉터리 바로 아래).
 const KEY_FILE: &str = "segment.key";
 
 pub(super) struct Key(Zeroizing<[u8; 32]>);
@@ -41,17 +37,35 @@ impl fmt::Debug for Key {
 }
 
 impl Key {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     pub(super) fn load(
         root: &Path,
         existing: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<Arc<Self>> {
+        if krill_log::is_test_process()
+            || !crate::usage::accounts::agy_native::backend::is_real_home_for_state_path(root)
+        {
+            return Self::load_from_file(
+                root,
+                existing,
+                |k| Ok(k.to_vec()),
+                |b| Self::from_slice(&b),
+            );
+        }
         let account = crate::mobile::devices::hex(&Sha256::digest(
             root.canonicalize()?.as_os_str().as_bytes(),
         ));
         Self::load_with_keychain(&account, existing, |spec| {
             crate::keychain_key::load_or_create_default(spec)
         })
+    }
+
+    #[cfg(all(target_os = "macos", test))]
+    pub(super) fn load(
+        root: &Path,
+        existing: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<Arc<Self>> {
+        Self::load_from_file(root, existing, |k| Ok(k.to_vec()), |b| Self::from_slice(&b))
     }
 
     /// 헤드리스 Linux VM에는 키체인이 없다. 키를 상태 디렉터리의 0600 파일에 둔다(디스크 권한만큼만 보호된다).
@@ -66,7 +80,6 @@ impl Key {
     }
 
     /// 파일 기반 키 로드/생성(프로세스 내 `KEY_FILE_LOCK` + 128비트 랜덤 임시 파일로 동시 경쟁 방지).
-    #[cfg(any(test, target_os = "linux", windows))]
     pub(super) fn load_from_file(
         root: &Path,
         existing: impl FnOnce() -> io::Result<bool>,
@@ -185,7 +198,6 @@ impl Key {
         }
     }
 
-    #[cfg(any(test, target_os = "linux", windows))]
     pub(super) fn from_slice(bytes: &[u8]) -> io::Result<Self> {
         let bytes = bytes.try_into().map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "invalid segment key length")
@@ -203,7 +215,6 @@ impl Key {
     }
 }
 
-#[cfg(any(test, target_os = "linux", windows))]
 fn unavailable(e: &io::Error) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,

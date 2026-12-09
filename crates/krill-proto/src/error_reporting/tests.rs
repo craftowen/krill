@@ -1815,17 +1815,42 @@ fn test_process_markers_are_test_only() {
     let keys = |names: &[&str]| {
         names
             .iter()
-            .map(std::ffi::OsString::from)
+            .map(|name| {
+                (
+                    std::ffi::OsString::from(name),
+                    std::ffi::OsString::from("1"),
+                )
+            })
             .collect::<Vec<_>>()
     };
     let dev = Path::new("/w/target/debug/krill-app");
     assert!(is_test_process_in(keys(&["NEXTEST"]), Some(dev)));
+    assert!(is_test_process_in(keys(&["nextest"]), Some(dev)));
     assert!(is_test_process_in(
         keys(&["CARGO_BIN_EXE_krilld"]),
         Some(dev)
     ));
+    assert!(is_test_process_in(keys(&["KRILL_TEST_OFFLINE"]), Some(dev)));
+    assert!(is_test_process_in(keys(&["krill_test_offline"]), Some(dev)));
+    assert!(!is_test_process_in(
+        vec![
+            (
+                std::ffi::OsString::from("KRILL_TEST_OFFLINE"),
+                std::ffi::OsString::from("0"),
+            ),
+            (
+                std::ffi::OsString::from("KRILL_TEST_BALLAST_MB"),
+                std::ffi::OsString::new(),
+            ),
+        ],
+        Some(dev)
+    ));
     let libtest = Path::new("/w/target/release/deps/pane_e2e-0123abcd");
     assert!(is_test_process_in(keys(&[]), Some(libtest)));
+    assert!(is_test_process_in(
+        keys(&[]),
+        Some(Path::new("/w/target/release/DEPS/pane_e2e.exe"))
+    ));
     // 일반 `cargo run -p krill-app`: cargo 변수는 있지만 테스트 표식은 없다.
     assert!(!is_test_process_in(
         keys(&["CARGO", "CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"]),

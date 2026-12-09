@@ -135,7 +135,7 @@ server.listen(0,'127.0.0.1',()=>fs.writeFileSync(ready,String(server.address().p
                 home()
 
             browser('open', base)
-            evaluate("localStorage.setItem('krill-mobile-ui-v1',JSON.stringify({language:'en'}));true")
+            evaluate("localStorage.setItem('krill-mobile-error-reporting-v1','');localStorage.setItem('krill-mobile-ui-v1',JSON.stringify({language:'en'}));true")
             browser('reload')
             wait('!!document.querySelector(".home-list,.home-empty")')
             browser('set', 'viewport', '390', '844')

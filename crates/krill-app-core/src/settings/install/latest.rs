@@ -232,7 +232,10 @@ pub(super) fn populate_latest_versions(
     statuses: &mut std::collections::BTreeMap<&'static str, ToolStatus>,
     force_refresh: bool,
 ) {
-    if cfg!(test) {
+    if cfg!(test)
+        || krill_log::is_test_process()
+        || std::env::var_os("KRILL_TEST_OFFLINE").is_some()
+    {
         return;
     }
 

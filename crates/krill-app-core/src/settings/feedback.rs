@@ -1,6 +1,7 @@
 //! 앱 안 피드백 보내기. 사용자가 쓴 글과 Krill 버전·OS·아키텍처만 `errors.krill.page/v1/feedback`으로 보낸다.
 
 use std::io;
+use std::path::Path;
 use std::time::Duration;
 
 use gpui::{Context, Window, div, prelude::*};
@@ -15,6 +16,53 @@ const ENDPOINT: &str = "https://errors.krill.page/v1/feedback";
 const ENDPOINT_VAR: &str = "KRILL_FEEDBACK_ENDPOINT";
 /// 수신기(`services/errors/src/feedback.js`)와 같은 글자 수 상한.
 pub(super) const MAX_CHARS: usize = 4000;
+const MAX_URL_BYTES: usize = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Endpoint {
+    url: String,
+    loopback_http: bool,
+}
+
+impl Endpoint {
+    fn parse(raw: &str) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid feedback endpoint");
+        if raw.len() > MAX_URL_BYTES
+            || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+            || raw.contains(['\\', '@', '?', '#', '"'])
+        {
+            return Err(invalid());
+        }
+        let (scheme, rest) = raw.split_once("://").ok_or_else(invalid)?;
+        let authority = rest.split('/').next().unwrap_or_default();
+        let host = if authority.starts_with('[') {
+            authority
+                .find(']')
+                .and_then(|end| authority.get(..=end))
+                .unwrap_or_default()
+        } else {
+            authority.split(':').next().unwrap_or_default()
+        };
+        if host.is_empty() {
+            return Err(invalid());
+        }
+        let loopback = matches!(
+            host.to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "localhost" | "[::1]"
+        );
+        match scheme {
+            "https" => Ok(Self {
+                url: raw.to_owned(),
+                loopback_http: false,
+            }),
+            "http" if loopback => Ok(Self {
+                url: raw.to_owned(),
+                loopback_http: true,
+            }),
+            _ => Err(invalid()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Status {
@@ -23,15 +71,15 @@ pub(super) enum Status {
     Failed,
 }
 
-/// 보낼 글. 앞뒤 공백을 빼고 비었으면 `None`, 상한을 넘으면 잘라 낸다.
+/// 보낼 글. 앞뒤 공백(BOM 포함)을 빼고 비었으면 `None`, 상한을 넘으면 잘라 낸다.
 pub(super) fn message(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     (!trimmed.is_empty()).then(|| {
         trimmed
             .chars()
             .take(MAX_CHARS)
             .collect::<String>()
-            .trim_end()
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
             .to_owned()
     })
 }
@@ -46,32 +94,54 @@ fn body(message: &str) -> String {
     .to_string()
 }
 
-/// 한 번 보낸다(백그라운드 스레드에서 부른다). 테스트 프로세스는 주소를 덮어쓰지 않으면 운영 수신기로 보내지 않는다.
-pub(super) fn send(message: &str) -> io::Result<()> {
-    let (endpoint, proto) = match std::env::var(ENDPOINT_VAR) {
-        Ok(url) => (url, "=https,http"),
-        Err(_) if krill_log::is_test_process() => {
+/// 한 번 보낸다(백그라운드 스레드에서 부른다). 테스트·미초기화 빌드·비운영 상태 폴더에서는
+/// `KRILL_FEEDBACK_ENDPOINT`를 명시하지 않으면 운영 수신기로 보내지 않는다.
+pub(super) fn send_with_state(message: &str, state: Option<&Path>) -> io::Result<()> {
+    let endpoint = match std::env::var(ENDPOINT_VAR) {
+        Ok(url) => Endpoint::parse(&url)?,
+        Err(_)
+            if cfg!(test)
+                || krill_log::is_test_process()
+                || !krill_proto::build_info_initialized()
+                || state.is_some_and(|dir| {
+                    !krill_proto::error_reporting::is_production_state_dir(dir)
+                }) =>
+        {
             return Err(io::Error::other("feedback upload disabled in tests"));
         }
-        Err(_) => (ENDPOINT.to_owned(), "=https"),
+        Err(_) => Endpoint {
+            url: ENDPOINT.to_owned(),
+            loopback_http: false,
+        },
+    };
+    let proto = if endpoint.loopback_http {
+        "=http"
+    } else {
+        "=https"
     };
     let body = body(message);
-    let output = super::child::output(
+    let output = super::child::output_with_stdin(
         crate::platform::background_command(crate::updater::system_tool("curl")).args([
             "--disable",
             "--fail",
             "--silent",
+            "--globoff",
             "--proto",
             proto,
+            "--connect-timeout",
+            "10",
             "--max-time",
             "20",
             "--header",
             "Content-Type: application/json",
-            "--data-raw",
-            &body,
+            "--header",
+            "Expect:",
+            "--data-binary",
+            "@-",
             "--url",
-            &endpoint,
+            &endpoint.url,
         ]),
+        body.as_bytes(),
         Duration::from_secs(25),
         4096,
     )?;
@@ -91,7 +161,17 @@ impl SettingsView {
         let p = crate::ui::palette(cx);
         let input = if let Some(input) = self.feedback_input.clone() {
             if self.feedback_input_sub.is_none() {
-                self.feedback_input_sub = Some(cx.observe(&input, |_, _, cx| cx.notify()));
+                self.feedback_last_value = input.read(cx).value().to_string();
+                self.feedback_input_sub = Some(cx.observe(&input, |this, input, cx| {
+                    let current = input.read(cx).value();
+                    if this.feedback_last_value != current.as_ref() {
+                        this.feedback_last_value = current.to_string();
+                        if matches!(this.feedback_status, Some(Status::Sent | Status::Failed)) {
+                            this.feedback_status = None;
+                        }
+                    }
+                    cx.notify();
+                }));
             }
             input
         } else {
@@ -100,7 +180,17 @@ impl SettingsView {
                     .auto_grow(6, 14)
                     .placeholder(text::FEEDBACK_PLACEHOLDER.get())
             });
-            self.feedback_input_sub = Some(cx.observe(&input, |_, _, cx| cx.notify()));
+            self.feedback_last_value.clear();
+            self.feedback_input_sub = Some(cx.observe(&input, |this, input, cx| {
+                let current = input.read(cx).value();
+                if this.feedback_last_value != current.as_ref() {
+                    this.feedback_last_value = current.to_string();
+                    if matches!(this.feedback_status, Some(Status::Sent | Status::Failed)) {
+                        this.feedback_status = None;
+                    }
+                }
+                cx.notify();
+            }));
             self.feedback_input = Some(input.clone());
             input
         };
@@ -160,15 +250,17 @@ impl SettingsView {
         if self.feedback_status == Some(Status::Sending) {
             return;
         }
+        let state = super::state_dir(cx);
         self.feedback_status = Some(Status::Sending);
         self.file_job(
             "feedback-send",
-            move || send(&msg),
+            move || send_with_state(&msg, state.as_deref()),
             |this, result, cx| {
                 this.feedback_status = Some(if result.is_ok() {
                     // 보낸 글은 지운다. 다음에 그릴 때 빈 입력을 새로 만든다.
                     this.feedback_input = None;
                     this.feedback_input_sub = None;
+                    this.feedback_last_value.clear();
                     Status::Sent
                 } else {
                     Status::Failed
@@ -188,6 +280,7 @@ mod tests {
     #[test]
     fn message_trims_rejects_blank_and_caps_length() {
         assert_eq!(message("  \n "), None);
+        assert_eq!(message("\u{feff} \t\u{feff}"), None);
         assert_eq!(
             message("  탭이 안 닫혀요\n").as_deref(),
             Some("탭이 안 닫혀요")
@@ -196,6 +289,24 @@ mod tests {
             message(&"가".repeat(MAX_CHARS + 5)).map(|m| m.chars().count()),
             Some(MAX_CHARS)
         );
+    }
+
+    #[test]
+    fn endpoint_parse_enforces_https_or_loopback_http() {
+        assert!(Endpoint::parse("https://errors.krill.page/v1/feedback").is_ok());
+        assert!(Endpoint::parse("http://127.0.0.1:8787/v1/feedback").is_ok());
+        assert!(Endpoint::parse("http://localhost:8787/v1/feedback").is_ok());
+        assert!(Endpoint::parse("http://[::1]:8787/v1/feedback").is_ok());
+        for bad in [
+            "",
+            "http://errors.krill.page/v1/feedback",
+            "ftp://errors.krill.page/v1/feedback",
+            "https://user:pw@errors.krill.page/v1/feedback",
+            "https://errors.krill.page/v1/feedback?a=1",
+            "https://errors.krill.page/v1/feedback\n",
+        ] {
+            assert!(Endpoint::parse(bad).is_err(), "must reject {bad:?}");
+        }
     }
 
     #[test]
@@ -261,6 +372,25 @@ mod tests {
                 v.feedback_status,
                 Some(Status::Failed),
                 "typing into feedback textarea inside a child SettingsView must enable Send"
+            );
+        });
+
+        // Editing text after failure must clear the stale Failed status immediately.
+        vcx.update(|window, cx| {
+            let input = view
+                .read(cx)
+                .feedback_input
+                .clone()
+                .expect("feedback_input");
+            input.update(cx, |s, cx| s.focus(window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("!");
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(
+                v.feedback_status, None,
+                "editing feedback input after failure must clear stale status"
             );
         });
     }

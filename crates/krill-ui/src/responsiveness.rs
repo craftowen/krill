@@ -26,18 +26,61 @@ const SAMPLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 90 } else {
 
 // Aggregate only duration buckets. No query, path, terminal text, or per-frame log.
 static UI_WORK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+// Lock-free attribution of active/slowest UI work labels for ui_stall telemetry details.
+const WORK_LABELS: [&str; 7] = [
+    "shell.render",
+    "terminal.paint",
+    "pane.refresh",
+    "history.row",
+    "explorer.filter",
+    "echo.draw_now",
+    "jump.project",
+];
+static ACTIVE_WORK_SLOT: AtomicU8 = AtomicU8::new(0);
+static SLOWEST_WORK_SLOT: AtomicU8 = AtomicU8::new(0);
+
+fn work_slot(label: &'static str) -> u8 {
+    for (idx, known) in WORK_LABELS.iter().enumerate() {
+        if *known == label {
+            return u8::try_from(idx.saturating_add(1)).unwrap_or(0);
+        }
+    }
+    u8::try_from(WORK_LABELS.len().saturating_add(1)).unwrap_or(0)
+}
+
+fn work_label(slot: u8) -> Option<&'static str> {
+    if slot == 0 {
+        return None;
+    }
+    let idx = usize::from(slot.saturating_sub(1));
+    Some(WORK_LABELS.get(idx).copied().unwrap_or("other"))
+}
+
+fn take_stall_attribution() -> Option<String> {
+    if let Some(active) = work_label(ACTIVE_WORK_SLOT.load(Ordering::Relaxed)) {
+        SLOWEST_WORK_SLOT.store(0, Ordering::Relaxed);
+        return Some(format!("active={active}"));
+    }
+    work_label(SLOWEST_WORK_SLOT.swap(0, Ordering::Relaxed)).map(|label| format!("slowest={label}"))
+}
 
 #[derive(Debug)]
 pub struct Work {
     started: Instant,
     label: &'static str,
+    slot: u8,
+    prev_slot: u8,
 }
 
 /// Measure synchronous UI work, including refresh and native terminal painting.
 pub fn work(label: &'static str) -> Work {
+    let slot = work_slot(label);
+    let prev_slot = ACTIVE_WORK_SLOT.swap(slot, Ordering::Relaxed);
     Work {
         started: Instant::now(),
         label,
+        slot,
+        prev_slot,
     }
 }
 
@@ -54,6 +97,10 @@ fn work_bucket(elapsed: Duration) -> usize {
 impl Drop for Work {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
+        ACTIVE_WORK_SLOT.store(self.prev_slot, Ordering::Relaxed);
+        if elapsed >= Duration::from_millis(50) {
+            SLOWEST_WORK_SLOT.store(self.slot, Ordering::Relaxed);
+        }
         let bucket = work_bucket(elapsed);
         UI_WORK[bucket].fetch_add(1, Ordering::Relaxed);
         // Opt-in trace provides attribution without allocating on normal frames.
@@ -249,6 +296,7 @@ fn start_with(
                                         5_000..=29_999 => 5_000,
                                         _ => 30_000,
                                     });
+                                    event.detail = take_stall_attribution();
                                     error_reporting::record_at(state, event).ok();
                                 }
                             }

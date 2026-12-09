@@ -531,8 +531,27 @@ pub fn executable_path(path: &Path) -> PathBuf {
 
 fn is_temp_home(home: &Path) -> bool {
     let temp = std::env::temp_dir();
-    home.starts_with(&temp)
-        || home.starts_with("/tmp")
+    let canon_home = crate::os::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let canon_temp = crate::os::canonicalize(&temp).unwrap_or_else(|_| temp.clone());
+    if crate::path::within(home, &temp) || crate::path::within(&canon_home, &canon_temp) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        for base in [
+            std::env::var_os("LOCALAPPDATA").map(|v| PathBuf::from(v).join("Temp")),
+            std::env::var_os("SystemRoot").map(|v| PathBuf::from(v).join("Temp")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let canon_base = crate::os::canonicalize(&base).unwrap_or(base);
+            if crate::path::within(&canon_home, &canon_base) {
+                return true;
+            }
+        }
+    }
+    home.starts_with("/tmp")
         || home.starts_with("/private/tmp")
         || home.starts_with("/var/folders")
         || home.starts_with("/private/var/folders")

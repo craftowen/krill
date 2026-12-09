@@ -57,4 +57,4 @@ pub mod worktree_space;
 pub struct SessionId(pub u64);
 
 /// 프로세스 시작 시 실행 파일이 등록하는 빌드·버전 정보.
-pub use build_info::{build_id, init_build_info, release_version};
+pub use build_info::{build_id, build_info_initialized, init_build_info, release_version};
