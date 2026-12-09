@@ -192,48 +192,76 @@ pub fn read(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
 }
 
 pub fn read_limited(stream: &mut impl Read, limit: usize) -> io::Result<(u8, Vec<u8>)> {
-    let mut header = [0; 2];
-    stream.read_exact(&mut header)?;
-    let [flags, length] = header;
-    if flags & 0xf0 != 0x80 || length & 0x80 == 0 {
-        return Err(invalid());
-    }
-    let opcode = flags & 0x0f;
+    const MAX_FRAGMENTS: usize = 32;
+    let read_frame = |stream: &mut dyn Read, max_len: usize| -> io::Result<(bool, u8, Vec<u8>)> {
+        let mut header = [0; 2];
+        stream.read_exact(&mut header)?;
+        let [flags, length] = header;
+        // Reject RSV bits and unmasked client frames.
+        if flags & 0x70 != 0 || length & 0x80 == 0 {
+            return Err(invalid());
+        }
+        let fin = flags & 0x80 != 0;
+        let opcode = flags & 0x0f;
+        let small = length & 0x7f;
+        let len = match small {
+            126 => {
+                let mut b = [0; 2];
+                stream.read_exact(&mut b)?;
+                let n = u64::from(u16::from_be_bytes(b));
+                if n < 126 {
+                    return Err(invalid());
+                }
+                n
+            }
+            127 => {
+                let mut b = [0; 8];
+                stream.read_exact(&mut b)?;
+                let n = u64::from_be_bytes(b);
+                if n < 65_536 {
+                    return Err(invalid());
+                }
+                n
+            }
+            n => u64::from(n),
+        };
+        let len = usize::try_from(len).map_err(|_| invalid())?;
+        if len > max_len || (opcode >= 8 && len > 125) || (opcode == TEXT && len > 4096) {
+            return Err(invalid());
+        }
+        let mut mask = [0; 4];
+        stream.read_exact(&mut mask)?;
+        let mut body = vec![0; len];
+        stream.read_exact(&mut body)?;
+        for (byte, key) in body.iter_mut().zip(mask.into_iter().cycle()) {
+            *byte ^= key;
+        }
+        Ok((fin, opcode, body))
+    };
+
+    let (mut fin, opcode, mut body) = read_frame(stream, limit)?;
     if ![TEXT, BINARY, 8, 9, 10].contains(&opcode) {
         return Err(invalid());
     }
-    let small = length & 0x7f;
-    let len = match small {
-        126 => {
-            let mut b = [0; 2];
-            stream.read_exact(&mut b)?;
-            let n = u64::from(u16::from_be_bytes(b));
-            if n < 126 {
+    if !fin {
+        // Only BINARY data frames may be fragmented (browsers split >128 KiB binary messages).
+        if opcode != BINARY {
+            return Err(invalid());
+        }
+        let mut fragments = 1usize;
+        while !fin {
+            fragments = fragments.saturating_add(1);
+            if fragments > MAX_FRAGMENTS {
                 return Err(invalid());
             }
-            n
-        }
-        127 => {
-            let mut b = [0; 8];
-            stream.read_exact(&mut b)?;
-            let n = u64::from_be_bytes(b);
-            if n < 65_536 {
+            let remaining = limit.saturating_sub(body.len());
+            let (next_fin, next_op, chunk) = read_frame(stream, remaining)?;
+            if next_op != 0 {
                 return Err(invalid());
             }
-            n
+            body.extend_from_slice(&chunk);
+            fin = next_fin;
         }
-        n => u64::from(n),
-    };
-    let len = usize::try_from(len).map_err(|_| invalid())?;
-    if len > limit || (opcode >= 8 && len > 125) || (opcode == TEXT && len > 4096) {
-        return Err(invalid());
-    }
-    let mut mask = [0; 4];
-    stream.read_exact(&mut mask)?;
-    let mut body = vec![0; len];
-    stream.read_exact(&mut body)?;
-    for (byte, key) in body.iter_mut().zip(mask.into_iter().cycle()) {
-        *byte ^= key;
     }
     if opcode == TEXT && std::str::from_utf8(&body).is_err() {
         return Err(invalid());
@@ -432,6 +460,13 @@ mod tests {
         assert_eq!(
             read(&mut [0x82, 0x82, 1, 2, 3, 4, b'a' ^ 1, b'b' ^ 2].as_slice()).unwrap(),
             (BINARY, b"ab".to_vec())
+        );
+        // Valid 2-fragment masked BINARY message (e.g. Chromium splitting >128 KiB payloads) reassembles.
+        let mut fragmented = vec![0x02, 0x82, 1, 2, 3, 4, b'a' ^ 1, b'b' ^ 2];
+        fragmented.extend_from_slice(&[0x80, 0x82, 5, 6, 7, 8, b'c' ^ 5, b'd' ^ 6]);
+        assert_eq!(
+            read(&mut fragmented.as_slice()).unwrap(),
+            (BINARY, b"abcd".to_vec())
         );
     }
     #[test]

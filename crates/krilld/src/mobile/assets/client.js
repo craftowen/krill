@@ -1329,6 +1329,7 @@
             "repo_icons.read",
             "bots.soul.get",
             "bots.memory.get",
+            "bots.memory.history",
             "bots.offers.list",
             "voice.status",
             "voice.config_get",

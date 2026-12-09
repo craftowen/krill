@@ -5290,7 +5290,7 @@ async function agyStartupAndModelApplyUx() {
     await flush();
     assert.equal(
       koChat.find("primary composer-send").attrs["aria-label"],
-      "정지",
+      "중지",
     );
     koChat.input("추가 지시");
     assert.equal(
@@ -5299,7 +5299,7 @@ async function agyStartupAndModelApplyUx() {
     );
     assert.equal(
       koChat.find("secondary composer-stop").attrs["aria-label"],
-      "정지",
+      "중지",
     );
     koChat.dispose();
   }
@@ -7118,7 +7118,7 @@ async function unboundEmptyAndVisibilityTransitions() {
         boxNode = p02.find("chat-composer-box");
       assert(statusNode && leadingNode && boxNode, "composer layout nodes exist");
       assert(
-        !leadingNode.children.includes(statusNode) && boxNode.children.includes(statusNode),
+        !leadingNode.children.includes(statusNode) && boxNode.descendants().includes(statusNode),
         "chat-status is separated from composer-leading inside chat-composer-box",
       );
       // Empty No matches popover must not block normal slash submit.
@@ -9219,6 +9219,137 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(pollCache.get(105).sending, false);
 
       console.log("PASS MODEL-1/3/4/6/7/8, COMP-1..7, BOT-1/5/6, MOB-1, MOB-4A mobile_chat regressions");
+    }
+    // A2Z PR-D regressions: H-03 decision notice, H-06 optimistic eviction on assistant reply,
+    // H-07 bot_notes interleaving above final assistant reply, H-08 session_state sync,
+    // H-10(d) normal queued Edit button, H-15 multiline <br>, bare file:// chip, compact photo #N chip.
+    {
+      let stateNotified = null;
+      let pollStep = 0;
+      const prd = fixture({
+        lang: "ko",
+        capabilities: { chat_tail: true, chat_interrupt: true },
+        session: { id: 77, agent: "agy", state: "Working", state_since_unix_ns: "1" },
+        botSession: true,
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            if (pollStep === 0) {
+              return {
+                bound: true,
+                agent: "agy",
+                generation: "gprd",
+                session_state: "Working",
+                items: [
+                  {
+                    id: "0:0",
+                    kind: "bot_decision_answer",
+                    item_num: "3",
+                    title: "배포 승인",
+                    text: "카나리 10%",
+                    at: "2026-12-09T10:00:00Z",
+                  },
+                  {
+                    id: "0:1",
+                    kind: "user",
+                    text: "첫째 줄\n둘째 줄 file:///Users/macmini/plain.txt.",
+                    file_path: "/tmp/mobile-f2f6886955434eebf8ab9deffc2cc267319b7ef97cbc8187c9714e21948272b7.jpg",
+                    at: "2026-12-09T10:00:05Z",
+                  },
+                ],
+                next_offset: 50,
+              };
+            }
+            return {
+              bound: true,
+              agent: "agy",
+              generation: "gprd",
+              session_state: "Done",
+              items: [
+                {
+                  id: "50:0",
+                  kind: "assistant",
+                  text: "최종 답변입니다.",
+                  at: "2026-12-09T10:00:12Z",
+                },
+              ],
+              bot_notes: [
+                {
+                  id: "item:it1:1",
+                  kind: "item",
+                  at_ms: Date.parse("2026-12-09T10:00:08Z"),
+                  action: "status",
+                  status: "done",
+                  item_number: 3,
+                  title: "배포 승인",
+                  detail: "",
+                },
+                {
+                  id: "mem:m1",
+                  kind: "memory",
+                  at_ms: Date.parse("2026-12-09T10:00:13Z"),
+                  added: ["카나리 10% 선호"],
+                  removed: [],
+                  other_changes: false,
+                },
+              ],
+              next_offset: 120,
+            };
+          }
+          return { sent: true };
+        },
+      });
+      prd.ctx.onSessionState = (sid, st) => { stateNotified = [sid, st]; };
+      await flush();
+      // H-03: decision notice row rendered, not user bubble
+      const decNotice = prd.root.descendants().find((n) => String(n.className || "").includes("chat-decision-notice"));
+      assert(decNotice && decNotice.textContent.includes("항목 #3 답변됨") && decNotice.textContent.includes("카나리 10%"), "H-03: decision answer renders as compact system notice");
+      // H-15: user bubble preserves single \n as <br>, auto-chips bare file://, shortens mobile-<64hex>.jpg to 사진 #1
+      const userCard = prd.root.descendants().find((n) => String(n.className || "").includes("chat-user"));
+      assert(userCard.descendants().some((n) => n.tag === "br"), "H-15: single newline preserved as <br> in user bubble");
+      const fileChip = userCard.descendants().find((n) => String(n.className || "") === "chat-file-chip");
+      assert(fileChip && fileChip.textContent === "plain.txt", "H-15: bare file:/// URL auto-chipped");
+      const attChip = userCard.descendants().find((n) => String(n.className || "").includes("chat-user-attachment-chip"));
+      assert(attChip && attChip.textContent === "사진 #1", "H-15: 64-hex mobile photo chip compacted to 사진 #1");
+      // H-10(d): normal queued item (queuePaused=false) exposes Edit button and restores draft
+      prd.entry.queuedPrompts = [{ id: 101, text: "대기 중 편집 테스트", attachments: [] }];
+      prd.entry.queuePaused = false;
+      prd.update();
+      await flush();
+      const editBtn = prd.root.descendants().find((n) => n.tag === "button" && n.textContent === "수정");
+      assert(editBtn, "H-10(d): normal queued prompt has Edit button");
+      editBtn.click();
+      await flush();
+      assert.equal(prd.entry.queuedPrompts.length, 0, "H-10(d): Edit removes item from queue");
+      assert.equal(prd.find("chat-input").value, "대기 중 편집 테스트", "H-10(d): Edit restores queued text to composer");
+      prd.input("");
+      // H-06: canConfirm=true accepted optimistic bubble evicted when assistant reply arrives
+      prd.entry.progress = {
+        phase: "accepted",
+        text: "낙관적 메시지",
+        ids: new Set(prd.entry.items.map((i) => i.id)),
+        canConfirm: true,
+        generation: "gprd",
+      };
+      prd.update();
+      await flush();
+      assert(prd.root.descendants().some((n) => String(n.className || "").includes("chat-optimistic")), "H-06: optimistic mounted before reply");
+      // Advance poll to Done + assistant reply + bot_notes
+      pollStep = 1;
+      await prd.entry.pollNow();
+      await flush();
+      assert(!prd.root.descendants().some((n) => String(n.className || "").includes("chat-optimistic")), "H-06: optimistic bubble evicted when assistant reply arrives even with canConfirm=true");
+      // H-08: session_state Done synced immediately to composer & onSessionState callback
+      assert.deepEqual(stateNotified, [7, "Done"], "H-08: authoritative session_state notifies host");
+      assert.equal(prd.find("primary composer-send").dataset.mode, "send", "H-08: composer immediately returns to send mode");
+      // H-07: bot_notes (item + memory) interleaved strictly BEFORE the final assistant reply
+      const feedKids = prd.find("chat-feed").children;
+      const itemNoteIdx = feedKids.findIndex((n) => n.dataset?.botNoteId === "item:it1:1");
+      const memNoteIdx = feedKids.findIndex((n) => n.dataset?.botNoteId === "mem:m1");
+      const assistIdx = feedKids.findIndex((n) => String(n.className || "").includes("chat-assistant"));
+      assert(itemNoteIdx >= 0 && memNoteIdx >= 0 && assistIdx >= 0, "H-07: item note, memory note, and assistant reply rendered");
+      assert(itemNoteIdx < assistIdx && memNoteIdx < assistIdx, `H-07: bot notes must render BEFORE assistant reply (item=${itemNoteIdx}, mem=${memNoteIdx}, assist=${assistIdx})`);
+      prd.dispose();
+      console.log("PASS A2Z PR-D chat regressions: H-03, H-06, H-07, H-08, H-10(d), H-15");
     }
   }
 }

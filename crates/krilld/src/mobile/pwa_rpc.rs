@@ -610,12 +610,21 @@ fn bound_group_view_payload(mut data: Value) -> io::Result<Value> {
 
 fn bound_bot_doc_payload(bot_id: &str, mut content: String) -> io::Result<Value> {
     let max_wrapped = ipc::MAX_FRAME.saturating_sub(MOBILE_FRAME_HEADROOM);
-    let mut truncated = false;
+    let mut truncated = content.len() > BOT_TEXT_DOC_MAX_BYTES;
+    if truncated {
+        let mut boundary = BOT_TEXT_DOC_MAX_BYTES;
+        while boundary > 0 && !content.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        content.truncate(boundary);
+    }
     loop {
         let candidate = json!({
             "bot_id": bot_id,
             "content": content,
             "truncated": truncated,
+            "readonly_too_large": truncated,
+            "max_bytes": BOT_TEXT_DOC_MAX_BYTES,
         });
         if wrapped_ok_len(&candidate) < max_wrapped {
             return Ok(candidate);
@@ -1290,6 +1299,20 @@ enum Action {
         #[serde(default)]
         description: String,
     },
+    #[serde(rename = "bots.groups.update")]
+    BotsGroupsUpdate {
+        group_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        bot_ids: Option<Vec<String>>,
+    },
+    #[serde(rename = "bots.groups.delete")]
+    BotsGroupsDelete {
+        group_id: String,
+    },
     #[serde(rename = "bots.groups.read")]
     BotsGroupsRead {
         group_id: String,
@@ -1433,6 +1456,22 @@ enum Action {
         content: String,
         #[serde(default)]
         allow_deletions: bool,
+    },
+    #[serde(rename = "bots.memory.forget")]
+    BotsMemoryForget {
+        bot_id: String,
+        fact: String,
+    },
+    #[serde(rename = "bots.memory.history")]
+    BotsMemoryHistory {
+        bot_id: String,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    #[serde(rename = "bots.memory.undo")]
+    BotsMemoryUndo {
+        bot_id: String,
+        entry_id: String,
     },
     #[serde(rename = "voice.status")]
     VoiceStatus {},
@@ -1594,14 +1633,187 @@ fn bound_chat_page_value(value: &mut Value) {
     }
 }
 
+struct OwnerDecisionNotice {
+    item_num: String,
+    title: String,
+    decision: String,
+}
+
+fn parse_owner_answered_item(text: &str) -> Option<OwnerDecisionNotice> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("[Owner answered item #")?;
+    let close = rest.find(']')?;
+    let header = rest.get(..close)?;
+    let (num, title) = match header.split_once(':') {
+        Some((n, t)) => (n.trim(), t.trim()),
+        None => (header.trim(), ""),
+    };
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let after = rest.get(close.saturating_add(1)..)?.trim();
+    let decision = after
+        .strip_prefix("Decision:")
+        .or_else(|| after.strip_prefix("decision:"))
+        .map_or(after, str::trim);
+    Some(OwnerDecisionNotice {
+        item_num: num.to_owned(),
+        title: title.to_owned(),
+        decision: decision.to_owned(),
+    })
+}
+
+fn agent_state_label(state: control::AgentState) -> &'static str {
+    match state {
+        control::AgentState::Working => "Working",
+        control::AgentState::Waiting => "Waiting",
+        control::AgentState::Blocked => "Blocked",
+        control::AgentState::Done => "Done",
+        control::AgentState::Exited => "Exited",
+        control::AgentState::Unknown => "Unknown",
+    }
+}
+
+fn collect_bot_chat_notes(
+    registry: &Registry,
+    session_id: SessionId,
+    cleared_at_ms: Option<u64>,
+) -> Option<Vec<Value>> {
+    let mgr = registry.bots_if_configured()?;
+    let bot_id = mgr.bot_id_for_session_in(registry, session_id)?;
+    let sessions = mgr
+        .runtime()
+        .list_sessions_for_store(mgr.store(), registry, Some(&bot_id));
+    let sess_rec = sessions.iter().find(|s| s.session_id == session_id);
+    let is_home = sess_rec.is_none_or(|s| s.kind == krill_proto::bots::BotSessionKind::Home);
+    let created_at_ms = sess_rec.map_or(0, |s| s.created_at_ms);
+    let since = created_at_ms.max(cleared_at_ms.map_or(0, |ms| ms.saturating_add(1)));
+
+    let mut notes: Vec<(u64, Value)> = Vec::new();
+    let items = mgr
+        .items()
+        .list_items(Some(&bot_id), None, true, true, unix_ms())
+        .unwrap_or_default();
+    for item in &items {
+        for event in &item.events {
+            use krill_proto::bots::{BotItemActor, BotItemEventKind, BotItemStatus};
+            if event.created_at_ms < since {
+                continue;
+            }
+            let (actor_kind, ev_session) = match &event.actor {
+                BotItemActor::Owner { .. } => ("owner", None),
+                BotItemActor::Bot {
+                    session_id: sid, ..
+                } => ("bot", *sid),
+                BotItemActor::System { .. } => ("bot", None),
+            };
+            if !is_home && ev_session != Some(session_id) {
+                continue;
+            }
+            let (action, to_status, detail) = match event.kind {
+                BotItemEventKind::Made => ("made", None, String::new()),
+                BotItemEventKind::Edited => ("edited", None, String::new()),
+                BotItemEventKind::Commented => (
+                    "commented",
+                    None,
+                    event.text.split_whitespace().collect::<Vec<_>>().join(" "),
+                ),
+                BotItemEventKind::Linked => (
+                    "linked",
+                    None,
+                    event
+                        .text
+                        .split_once(':')
+                        .map_or(event.text.as_str(), |(_, target)| target)
+                        .to_owned(),
+                ),
+                BotItemEventKind::Status => {
+                    let to = event
+                        .text
+                        .rsplit("-> ")
+                        .next()
+                        .unwrap_or_default()
+                        .split(':')
+                        .next()
+                        .unwrap_or_default()
+                        .trim();
+                    let Some(status) = BotItemStatus::ALL.into_iter().find(|s| s.as_str() == to)
+                    else {
+                        continue;
+                    };
+                    ("status", Some(status.as_str()), String::new())
+                }
+                BotItemEventKind::Snoozed | BotItemEventKind::Unsnoozed => continue,
+            };
+            notes.push((
+                event.created_at_ms,
+                json!({
+                    "id": format!("item:{}:{}", item.uid, event.id),
+                    "kind": "item",
+                    "at_ms": event.created_at_ms,
+                    "actor": actor_kind,
+                    "action": action,
+                    "status": to_status.unwrap_or_else(|| item.status.as_str()),
+                    "item_uid": item.uid,
+                    "item_number": item.number,
+                    "title": item.title,
+                    "detail": detail,
+                }),
+            ));
+        }
+    }
+
+    if let Ok(entries) = mgr.store().get_memory_history(&bot_id, Some(40)) {
+        for entry in entries {
+            if entry.timestamp_ms < since {
+                continue;
+            }
+            if !(entry.actor == "bot" || entry.actor.starts_with("bot:")) {
+                continue;
+            }
+            if !is_home && entry.turn_session() != Some(session_id.0) {
+                continue;
+            }
+            let other_changes = entry.added.is_empty() && entry.removed.is_empty();
+            notes.push((
+                entry.timestamp_ms,
+                json!({
+                    "id": format!("mem:{}", entry.entry_id),
+                    "kind": "memory",
+                    "at_ms": entry.timestamp_ms,
+                    "added": entry.added,
+                    "removed": entry.removed,
+                    "other_changes": other_changes,
+                }),
+            ));
+        }
+    }
+
+    notes.sort_by_key(|(ts, _)| *ts);
+    if notes.len() > 40 {
+        notes.drain(..notes.len() - 40);
+    }
+    Some(notes.into_iter().map(|(_, v)| v).collect())
+}
+
+#[cfg(test)]
 fn chat_page_value(
+    snapshot: krill_proto::agent_history::ChatPollSnapshot,
+    offset: u64,
+) -> io::Result<Value> {
+    chat_page_value_for(snapshot, offset, false)
+}
+
+fn chat_page_value_for(
     mut snapshot: krill_proto::agent_history::ChatPollSnapshot,
     offset: u64,
+    is_bot_session: bool,
 ) -> io::Result<Value> {
     let identity = crate::agent_history::chat::generation(&snapshot);
     let generation = hex(ring::digest::digest(&ring::digest::SHA256, identity.as_bytes()).as_ref());
     let start = if snapshot.reset { 0 } else { offset };
-    let mut kept_meta: Vec<(usize, String)> = Vec::with_capacity(snapshot.items.len());
+    let mut kept_meta: Vec<(usize, String, Option<OwnerDecisionNotice>)> =
+        Vec::with_capacity(snapshot.items.len());
     let mut kept_items = Vec::with_capacity(snapshot.items.len());
     for (orig_index, mut item) in snapshot.items.into_iter().enumerate() {
         if item.kind == krill_proto::agent_history::ChatItemKind::Assistant
@@ -1613,7 +1825,22 @@ fn chat_page_value(
             }
             item.text = cleaned;
         }
-        kept_meta.push((orig_index, item.at.clone()));
+        let mut decision_notice = None;
+        if item.kind == krill_proto::agent_history::ChatItemKind::User {
+            if is_bot_session
+                && let Some(stripped) = krill_proto::bots::strip_launch_preamble(&item.text)
+            {
+                let cleaned = stripped.trim().to_owned();
+                if cleaned.is_empty() && item.file_path.is_empty() {
+                    continue;
+                }
+                item.text = cleaned;
+            }
+            if let Some(parsed) = parse_owner_answered_item(&item.text) {
+                decision_notice = Some(parsed);
+            }
+        }
+        kept_meta.push((orig_index, item.at.clone(), decision_notice));
         kept_items.push(item);
     }
     snapshot.items = kept_items;
@@ -1626,11 +1853,22 @@ fn chat_page_value(
         if let Some(items) = object.get_mut("items").and_then(Value::as_array_mut) {
             // These are display IDs for an observed [start, next_offset) page. Historical
             // replay must keep that byte end so later appends cannot change the partition.
-            for (item, (orig_index, at)) in items.iter_mut().zip(kept_meta) {
+            for (item, (orig_index, at, decision_notice)) in items.iter_mut().zip(kept_meta) {
                 if let Some(fields) = item.as_object_mut() {
                     fields.insert("id".into(), format!("{start}:{orig_index}").into());
                     if !at.is_empty() {
                         fields.insert("at".into(), at.into());
+                    }
+                    if let Some(OwnerDecisionNotice {
+                        item_num,
+                        title,
+                        decision,
+                    }) = decision_notice
+                    {
+                        fields.insert("kind".into(), "bot_decision_answer".into());
+                        fields.insert("item_num".into(), item_num.into());
+                        fields.insert("title".into(), title.into());
+                        fields.insert("text".into(), decision.into());
                     }
                 }
             }
@@ -1638,6 +1876,22 @@ fn chat_page_value(
     }
     bound_chat_page_value(&mut value);
     Ok(value)
+}
+
+fn decorate_chat_page(registry: &Registry, session_id: SessionId, value: &mut Value) {
+    let cleared_at_ms = registry.chat_cleared_at_ms(session_id);
+    let state_str = agent_state_label(registry.session_agent_state(session_id));
+    let bot_notes = collect_bot_chat_notes(registry, session_id, cleared_at_ms);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("session_state".into(), state_str.into());
+        if let Some(ms) = cleared_at_ms {
+            object.insert("cleared_at_ms".into(), ms.into());
+        }
+        if let Some(notes) = bot_notes {
+            object.insert("bot_notes".into(), Value::Array(notes));
+        }
+    }
+    bound_chat_page_value(value);
 }
 
 fn review_in_term() -> io::Error {
@@ -2262,7 +2516,9 @@ impl Backend {
             Action::Interrupt { session } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
                 let interrupted = registry.mobile_interrupt(SessionId(session))?;
-                Ok(json!({"interrupted": interrupted}))
+                let session_state =
+                    agent_state_label(registry.session_agent_state(SessionId(session)));
+                Ok(json!({"interrupted": interrupted, "session_state": session_state}))
             }
             Action::Approve { .. } => {
                 // Transcript IDs and visible text cannot atomically prove the current PTY question.
@@ -2415,11 +2671,16 @@ impl Backend {
                 end_offset,
             } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
+                let sid = SessionId(session);
+                let is_bot_session = registry
+                    .bots_if_configured()
+                    .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
+                    .is_some();
                 if latest {
-                    let resolved = registry.resolve_chat_transcript(SessionId(session));
+                    let resolved = registry.resolve_chat_transcript(sid);
                     let (snapshot, start) =
                         crate::agent_history::chat::latest_page(resolved, end_offset)?;
-                    let mut value = chat_page_value(snapshot, start)?;
+                    let mut value = chat_page_value_for(snapshot, start, is_bot_session)?;
                     if let Some(object) = value.as_object_mut() {
                         let already_has_earlier = object
                             .get("has_earlier")
@@ -2429,24 +2690,18 @@ impl Backend {
                             "has_earlier".into(),
                             (start > 0 || already_has_earlier).into(),
                         );
-                        if let Some(ms) = registry.chat_cleared_at_ms(SessionId(session)) {
-                            object.insert("cleared_at_ms".into(), ms.into());
-                        }
                     }
+                    decorate_chat_page(&registry, sid, &mut value);
                     return Ok(value);
                 }
-                let snapshot = registry.chat_poll(SessionId(session), offset);
+                let snapshot = registry.chat_poll(sid, offset);
                 let snapshot = if let Some(end) = end_offset {
                     crate::agent_history::chat::replay_page(snapshot, offset, end)?
                 } else {
                     snapshot
                 };
-                let mut value = chat_page_value(snapshot, offset)?;
-                if let Some(ms) = registry.chat_cleared_at_ms(SessionId(session))
-                    && let Some(object) = value.as_object_mut()
-                {
-                    object.insert("cleared_at_ms".into(), ms.into());
-                }
+                let mut value = chat_page_value_for(snapshot, offset, is_bot_session)?;
+                decorate_chat_page(&registry, sid, &mut value);
                 Ok(value)
             }
             Action::ChatClear { session } => {
@@ -3593,6 +3848,65 @@ impl Backend {
                     _ => Err(invalid()),
                 }
             }
+            Action::BotsGroupsUpdate {
+                group_id,
+                name,
+                description,
+                bot_ids,
+            } => {
+                self.ensure_bots_active()?;
+                let group_id = validate_bot_token(&group_id, 128)?;
+                let name = match name {
+                    Some(raw) => Some(validate_bot_text(
+                        raw.trim(),
+                        krill_proto::bots::BOT_NAME_MAX_BYTES,
+                        false,
+                        false,
+                    )?),
+                    None => None,
+                };
+                let description = match description {
+                    Some(raw) => Some(validate_bot_text(
+                        &raw,
+                        krill_proto::bots::BOT_DESCRIPTION_MAX_BYTES,
+                        true,
+                        true,
+                    )?),
+                    None => None,
+                };
+                let bot_ids = match bot_ids {
+                    Some(raw_ids) => {
+                        if raw_ids.is_empty() || raw_ids.len() > 32 {
+                            return Err(invalid());
+                        }
+                        let mut ids = Vec::with_capacity(raw_ids.len());
+                        for id in &raw_ids {
+                            ids.push(krill_proto::bots::BotId::new(id).map_err(|_| invalid())?);
+                        }
+                        Some(ids)
+                    }
+                    None => None,
+                };
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateGroup {
+                    group_id,
+                    name,
+                    description,
+                    bot_ids,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Group(group) => {
+                        Ok(json!({"group": to_value(group)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsGroupsDelete { group_id } => {
+                self.ensure_bots_active()?;
+                let group_id = validate_bot_token(&group_id, 128)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::DeleteGroup { group_id })? {
+                    krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"deleted": true})),
+                    _ => Err(invalid()),
+                }
+            }
             Action::BotsGroupsRead {
                 group_id,
                 thread_id,
@@ -3928,6 +4242,11 @@ impl Backend {
             Action::BotsSoulSet { bot_id, content } => {
                 self.ensure_bots_active()?;
                 let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                if content.len() > BOT_TEXT_DOC_MAX_BYTES {
+                    return Err(io::Error::other(
+                        "SOUL.md exceeds the 256 KiB mobile editing limit. Open Krill desktop to edit the full file.",
+                    ));
+                }
                 let content = validate_bot_text(&content, BOT_TEXT_DOC_MAX_BYTES, true, true)?;
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::SetSoul { bot_id, content })? {
                     krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"saved": true})),
@@ -3952,11 +4271,94 @@ impl Backend {
             } => {
                 self.ensure_bots_active()?;
                 let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                if content.len() > BOT_TEXT_DOC_MAX_BYTES {
+                    return Err(io::Error::other(
+                        "MEMORY.md exceeds the 256 KiB mobile editing limit. Open Krill desktop to edit the full file.",
+                    ));
+                }
                 let content = validate_bot_text(&content, BOT_TEXT_DOC_MAX_BYTES, true, true)?;
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateMemory {
                     bot_id,
                     content,
                     allow_deletions,
+                })? {
+                    krill_proto::bots::BotRpcResponse::MemoryUpdated {
+                        content,
+                        restored_facts,
+                        removed_count,
+                    } => Ok(json!({
+                        "content": content,
+                        "restored_facts": restored_facts,
+                        "removed_count": removed_count,
+                    })),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsMemoryForget { bot_id, fact } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let fact = validate_bot_text(fact.trim(), 4096, false, false)?;
+                match self
+                    .bot_rpc(krill_proto::bots::BotRpcRequest::ForgetMemoryFact { bot_id, fact })?
+                {
+                    krill_proto::bots::BotRpcResponse::MemoryUpdated {
+                        content,
+                        restored_facts,
+                        removed_count,
+                    } => Ok(json!({
+                        "content": content,
+                        "restored_facts": restored_facts,
+                        "removed_count": removed_count,
+                    })),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsMemoryHistory { bot_id, limit } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let bounded_limit = limit.map_or(30, |n| n.clamp(1, 100));
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetMemoryHistory {
+                    bot_id,
+                    limit: Some(bounded_limit),
+                })? {
+                    krill_proto::bots::BotRpcResponse::MemoryHistory(entries) => {
+                        let total = entries.len();
+                        let values: Vec<Value> = entries
+                            .into_iter()
+                            .map(|e| {
+                                json!({
+                                    "entry_id": e.entry_id,
+                                    "bot_id": e.bot_id.as_str(),
+                                    "timestamp_ms": e.timestamp_ms,
+                                    "actor": e.actor,
+                                    "action": e.action,
+                                    "added": e.added,
+                                    "removed": e.removed,
+                                    "undoable": e.undoable,
+                                    "undone": e.undone,
+                                })
+                            })
+                            .collect();
+                        bound_bot_list_payload(
+                            &values,
+                            "entries",
+                            0,
+                            bounded_limit as usize,
+                            total,
+                            None,
+                            &[],
+                        )
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsMemoryUndo { bot_id, entry_id } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let entry_id = validate_bot_token(&entry_id, 128)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UndoMemoryChange {
+                    bot_id,
+                    entry_id,
                 })? {
                     krill_proto::bots::BotRpcResponse::MemoryUpdated {
                         content,
@@ -5063,7 +5465,8 @@ impl Backend {
         offset: u64,
     ) -> io::Result<feed::ChatFeedPoll> {
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
-        let snapshot = registry.chat_poll(SessionId(session), offset);
+        let sid = SessionId(session);
+        let snapshot = registry.chat_poll(sid, offset);
         let next_offset = snapshot.next_offset;
         let watch_path = (!snapshot.transcript_path.is_empty())
             .then(|| PathBuf::from(&snapshot.transcript_path));
@@ -5074,12 +5477,12 @@ impl Backend {
                 watch_path,
             });
         }
-        let mut delta = chat_page_value(snapshot, offset)?;
-        if let Some(ms) = registry.chat_cleared_at_ms(SessionId(session))
-            && let Some(object) = delta.as_object_mut()
-        {
-            object.insert("cleared_at_ms".into(), ms.into());
-        }
+        let is_bot_session = registry
+            .bots_if_configured()
+            .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
+            .is_some();
+        let mut delta = chat_page_value_for(snapshot, offset, is_bot_session)?;
+        decorate_chat_page(&registry, sid, &mut delta);
         Ok(feed::ChatFeedPoll {
             delta: Some(delta),
             next_offset,
@@ -7959,7 +8362,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             idle_reply,
-            json!({"ok": true, "data": {"interrupted": false}})
+            json!({"ok": true, "data": {"interrupted": false, "session_state": "Unknown"}})
         );
         assert_eq!(
             pty.read(&mut buf).unwrap_err().kind(),
@@ -7973,7 +8376,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             missing_reply,
-            json!({"ok": true, "data": {"interrupted": false}})
+            json!({"ok": true, "data": {"interrupted": false, "session_state": "Unknown"}})
         );
 
         // Working TUI agent session (`claude`) receives single Esc (b"\x1b") and returns
@@ -7999,7 +8402,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             working_reply,
-            json!({"ok": true, "data": {"interrupted": true}})
+            json!({"ok": true, "data": {"interrupted": true, "session_state": "Working"}})
         );
         let n = pty.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b");
@@ -8010,7 +8413,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rapid_reply,
-            json!({"ok": true, "data": {"interrupted": true}})
+            json!({"ok": true, "data": {"interrupted": true, "session_state": "Working"}})
         );
         let n = pty.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b");
@@ -8037,7 +8440,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             shell_reply,
-            json!({"ok": true, "data": {"interrupted": true}})
+            json!({"ok": true, "data": {"interrupted": true, "session_state": "Working"}})
         );
         let n = pty.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x03");
@@ -8064,7 +8467,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             late_reply,
-            json!({"ok": true, "data": {"interrupted": false}})
+            json!({"ok": true, "data": {"interrupted": false, "session_state": "Done"}})
         );
         assert_eq!(
             pty.read(&mut buf).unwrap_err().kind(),
@@ -12891,5 +13294,205 @@ value = "{}"
                 "write RPC must not be classified read-only for Observer: {write_req:?}"
             );
         }
+    }
+
+    #[test]
+    fn a2z_pr_d_h01_h03_h05_h09_h10_mobile_rpc_regressions() {
+        use krill_proto::agent_history::{ChatItem, ChatItemKind, ChatPollSnapshot};
+
+        // H-01: strip [Krill: your other chats active in the last 48 h, ...] and drop preamble-only items.
+        // H-03: parse [Owner answered item #N: ...] into structured bot_decision_answer item.
+        let snap = ChatPollSnapshot {
+            agent: "agy".into(),
+            session_id: String::new(),
+            transcript_path: "/tmp/t.jsonl".into(),
+            bound: true,
+            reset: true,
+            next_offset: 120,
+            context_usage: None,
+            items: vec![
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "[Krill: your other chats active in the last 48 h, newest first. krill bot chats lists them.]\n<<<\nchat:2 \"Other\" 1m ago\n>>>\n\n---\n\n실제 질문".into(),
+                    at: "2026-12-09T10:00:00Z".into(),
+                    ..ChatItem::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "[Krill: your other chats active in the last 48 h, newest first.]\n<<<\nchat:2\n>>>".into(),
+                    at: "2026-12-09T10:00:01Z".into(),
+                    ..ChatItem::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "[Owner answered item #7: 배포 승인]\nDecision: 카나리 10%".into(),
+                    at: "2026-12-09T10:00:02Z".into(),
+                    ..ChatItem::default()
+                },
+            ],
+        };
+        let page = chat_page_value_for(snap, 0, true).unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            2,
+            "preamble-only item must be dropped: {items:?}"
+        );
+        assert_eq!(items[0]["kind"], "user");
+        assert_eq!(items[0]["text"], "실제 질문");
+        assert_eq!(items[1]["kind"], "bot_decision_answer");
+        assert_eq!(items[1]["item_num"], "7");
+        assert_eq!(items[1]["title"], "배포 승인");
+        assert_eq!(items[1]["text"], "카나리 10%");
+
+        // H-05: 310 KiB doc (>256 KiB, <1 MiB) marks truncated & readonly_too_large and caps content <= 256 KiB.
+        let big = "a".repeat(310_000);
+        let doc = bound_bot_doc_payload("b1", big.clone()).unwrap();
+        assert_eq!(doc["truncated"], true);
+        assert_eq!(doc["readonly_too_large"], true);
+        assert_eq!(doc["max_bytes"], BOT_TEXT_DOC_MAX_BYTES);
+        assert!(doc["content"].as_str().unwrap().len() <= BOT_TEXT_DOC_MAX_BYTES);
+
+        // Live backend tests for H-05 save rejection, H-09 group update/delete, H-10 memory forget/history/undo.
+        let dir =
+            std::env::temp_dir().join(format!("krill-a2z-pr-d-mobile-rpc-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        reg.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&reg),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "pr-d-test".into(),
+                instance_id: 1,
+            },
+        );
+        let create_a: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.create","name":"감사봇","agent_id":"agy"}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(create_a["ok"], true, "create bot A failed: {create_a}");
+        let bot_a = create_a["data"]["bot"]["id"].as_str().unwrap().to_owned();
+        let create_b: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.create","name":"보조봇","agent_id":"claude"}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(create_b["ok"], true, "create bot B failed: {create_b}");
+        let bot_b = create_b["data"]["bot"]["id"].as_str().unwrap().to_owned();
+
+        // H-05: >256 KiB bots.soul.set / bots.memory.update returns clean RPC error (not invalid frame).
+        let soul_err: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.soul.set","bot_id":&bot_a,"content":&big}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(soul_err["ok"], false);
+        assert!(
+            soul_err["error"].as_str().unwrap().contains("256 KiB"),
+            "unexpected soul overflow error: {soul_err}"
+        );
+        let mem_err: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.memory.update","bot_id":&bot_a,"content":&big}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(mem_err["ok"], false);
+        assert!(
+            mem_err["error"].as_str().unwrap().contains("256 KiB"),
+            "unexpected memory overflow error: {mem_err}"
+        );
+
+        // H-09: bots.groups.update & bots.groups.delete
+        let grp_create: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.groups.create","name":"팀A","bot_ids":[&bot_a]}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(grp_create["ok"], true, "{grp_create}");
+        let gid = grp_create["data"]["group"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let grp_upd: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.groups.update","group_id":&gid,"name":"팀B","description":"수정됨","bot_ids":[&bot_a,&bot_b]}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(grp_upd["ok"], true, "{grp_upd}");
+        assert_eq!(grp_upd["data"]["group"]["name"], "팀B");
+        assert_eq!(
+            grp_upd["data"]["group"]["bot_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let grp_del: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"bots.groups.delete","group_id":&gid}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(grp_del["ok"], true, "{grp_del}");
+        assert_eq!(grp_del["data"]["deleted"], true);
+
+        // H-10(a): bots.memory.update -> history -> forget -> undo
+        let m_upd: Value = serde_json::from_str(&backend.request(
+            &json!({
+                "action":"bots.memory.update",
+                "bot_id":&bot_a,
+                "content":"# Memory\n\n- 2026-12-09 배포 환경은 프로덕션\n- 2026-12-09 언어는 한국어\n",
+                "allow_deletions": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(m_upd["ok"], true, "{m_upd}");
+        let m_hist: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.memory.history","bot_id":&bot_a,"limit":10}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(m_hist["ok"], true, "{m_hist}");
+        let entries = m_hist["data"]["entries"].as_array().unwrap();
+        assert!(
+            !entries.is_empty(),
+            "memory history must record update: {m_hist}"
+        );
+        let m_forget: Value = serde_json::from_str(
+            &backend.request(
+                &json!({"action":"bots.memory.forget","bot_id":&bot_a,"fact":"언어는 한국어"})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(m_forget["ok"], true, "{m_forget}");
+        assert!(
+            !m_forget["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("언어는 한국어")
+        );
+        let hist2: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.memory.history","bot_id":&bot_a,"limit":10}).to_string(),
+        ))
+        .unwrap();
+        let forget_entry_id = hist2["data"]["entries"][0]["entry_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let m_undo: Value = serde_json::from_str(
+            &backend.request(
+                &json!({"action":"bots.memory.undo","bot_id":&bot_a,"entry_id":&forget_entry_id})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(m_undo["ok"], true, "{m_undo}");
+        assert!(
+            m_undo["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("언어는 한국어"),
+            "undo must restore forgotten fact: {m_undo}"
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 }
