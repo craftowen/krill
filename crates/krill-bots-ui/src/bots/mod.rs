@@ -21,6 +21,7 @@ mod home_select;
 mod home_snooze;
 mod home_time;
 mod home_upcoming;
+mod i18n;
 mod import_dialog;
 mod items;
 pub mod new_bot;

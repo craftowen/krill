@@ -1485,7 +1485,7 @@ impl View {
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        use super::settings::{RuntimeChangeNotice, ko_or_en};
+        use super::settings::RuntimeChangeNotice;
         let (target_bot, kind) = self.settings.runtime_change_notice.as_ref()?;
         if target_bot != &bot.id {
             return None;
@@ -1504,10 +1504,7 @@ impl View {
                     .map(|s| s.session_id);
                 let btn = ui::secondary(
                     "bot-settings-apply-restart",
-                    ko_or_en(
-                        "홈 채팅에 지금 적용(재시작)",
-                        "Apply to Home chat (Restart)",
-                    ),
+                    super::i18n::RUNTIME_APPLY_RESTART_BTN.get(),
                 )
                 .debug_selector(|| "bot-settings-apply-restart".into())
                 .xsmall()
@@ -1517,19 +1514,13 @@ impl View {
                 }));
                 (
                     "bot-settings-model-restart-notice",
-                    ko_or_en(
-                        "변경한 모델·추론 설정은 새 대화부터 적용됩니다. 실행 중인 홈 채팅에 바로 반영하려면 재시작하세요.",
-                        "Model and effort changes apply to new chats. Restart Home chat to apply now.",
-                    ),
+                    super::i18n::RUNTIME_MODEL_RESTART_NOTICE.get(),
                     Some(btn),
                 )
             }
             RuntimeChangeNotice::SessionReset => (
                 "bot-settings-session-reset-notice",
-                ko_or_en(
-                    "런타임 또는 연결된 프로젝트가 변경되어 활성 봇 세션이 초기화되었습니다. 다음 메시지부터 새 설정으로 시작합니다.",
-                    "Runtime or linked project changed; the active bot session was reset and will start with the new settings on the next message.",
-                ),
+                super::i18n::RUNTIME_SESSION_RESET_NOTICE.get(),
                 None,
             ),
         };

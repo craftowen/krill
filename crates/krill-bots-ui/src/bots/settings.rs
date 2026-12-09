@@ -15,33 +15,19 @@ use krill_proto::bots::{
     FieldPatch, UpdateBotExtrasParams, UpdateBotParams,
 };
 
-use crate::i18n::{
-    Language,
-    catalog::{bot_home as hm, bot_settings_ux as ux, bots as text},
-};
+use crate::i18n::catalog::{bot_home as hm, bot_settings_ux as ux, bots as text};
 use crate::ui;
 
-pub(super) fn ko_or_en(ko: &'static str, en: &'static str) -> &'static str {
-    if crate::i18n::language() == Language::Ko {
-        ko
-    } else {
-        en
-    }
-}
-
 pub(super) fn schedule_tz_placeholder() -> &'static str {
-    ko_or_en(
-        "시간대 (선택, 예: Asia/Seoul)",
-        "Timezone (optional, e.g. Asia/Seoul)",
-    )
+    super::i18n::SCHEDULE_TZ_PLACEHOLDER.get()
 }
 
 pub(super) fn schedule_tz_local_label() -> &'static str {
-    ko_or_en("로컬 시간대", "Local")
+    super::i18n::SCHEDULE_TZ_LOCAL.get()
 }
 
 pub(super) fn schedule_edit_heading() -> &'static str {
-    ko_or_en("스케줄 편집", "Edit schedule")
+    super::i18n::SCHEDULE_EDIT_HEADING.get()
 }
 
 /// Non-blocking notice shown in Bot Settings after runtime/model/workspace changes (`D-05`).
