@@ -141,6 +141,10 @@ pub(super) struct ItemsState {
     pub(super) edit_desc_input: Option<Entity<InputState>>,
     pub(super) edit_done_input: Option<Entity<InputState>>,
     pub(super) busy: bool,
+    /// Monotonic token for the in-flight `items.busy` request so stale/switched completions
+    /// always release their own lock without clobbering a newer request (`C-06`).
+    pub(super) busy_seq: u64,
+    pub(super) busy_token: Option<u64>,
     /// Home (the right sidebar): Orca's "Needs you only" filter.
     pub(super) needs_you_only: bool,
     /// Home: the item open in the list's place.
@@ -292,6 +296,30 @@ impl ItemsState {
         self.home_list.seen_checked = None;
     }
 
+    /// Marks `items.busy = true` and returns a unique ownership token for this RPC (`C-06`).
+    pub(super) fn begin_busy(&mut self) -> u64 {
+        self.busy_seq = self.busy_seq.wrapping_add(1).max(1);
+        let tok = self.busy_seq;
+        self.busy = true;
+        self.busy_token = Some(tok);
+        tok
+    }
+
+    /// Releases `items.busy` if `tok` is still the active owning request (even after host/bot/gen
+    /// switch), so an early-return completion can never leak `busy = true` (`C-06`).
+    pub(super) fn finish_busy(&mut self, tok: u64) {
+        if self.busy_token == Some(tok) || self.busy_token.is_none() {
+            self.busy = false;
+            self.busy_token = None;
+        }
+    }
+
+    /// Unconditionally resets `items.busy` on host/bot switch.
+    pub(super) fn clear_busy(&mut self) {
+        self.busy = false;
+        self.busy_token = None;
+    }
+
     /// Cancels in-flight Home/Items background tasks and resets switch-sensitive state.
     pub(super) fn cancel_tasks_on_switch(&mut self) {
         self.upcoming_poll = None;
@@ -300,7 +328,7 @@ impl ItemsState {
         self.mention_scanning = None;
         self.open_menu_key = None;
         self.rpc_gen = self.rpc_gen.wrapping_add(1);
-        self.busy = false;
+        self.clear_busy();
         self.up_next_seen_sent.clear();
     }
 
@@ -712,7 +740,7 @@ impl View {
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
         let req_gen = self.items.rpc_gen;
-        self.items.busy = true;
+        let busy_tok = self.items.begin_busy();
         self.error = None;
         self.notice = None;
         self.item_task = Some(cx.spawn(async move |this, cx| {
@@ -740,10 +768,11 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.items.finish_busy(busy_tok);
                 if this.host != req_host || this.items.rpc_gen != req_gen {
+                    cx.notify();
                     return;
                 }
-                this.items.busy = false;
                 match res {
                     Ok(item) => {
                         let owner_id = item.owner_bot_id.clone();
@@ -901,7 +930,7 @@ impl View {
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
         let req_gen = self.items.rpc_gen;
-        self.items.busy = true;
+        let busy_tok = self.items.begin_busy();
         self.error = None;
         self.notice = None;
         self.item_task = Some(cx.spawn(async move |this, cx| {
@@ -912,10 +941,11 @@ impl View {
                 )
                 .await;
             this.update(cx, |this, cx| {
+                this.items.finish_busy(busy_tok);
                 if this.host != req_host || this.items.rpc_gen != req_gen {
+                    cx.notify();
                     return;
                 }
-                this.items.busy = false;
                 match res {
                     Ok(BotRpcResponse::Item(updated)) => {
                         let owner_id = updated.owner_bot_id.clone();
@@ -978,7 +1008,7 @@ impl View {
         let req_gen = self.items.rpc_gen;
         let uid_for_clear = item_uid.clone();
         let body_for_retry = trimmed.clone();
-        self.items.busy = true;
+        let busy_tok = self.items.begin_busy();
         self.error = None;
         self.notice = None;
         self.item_task = Some(cx.spawn(async move |this, cx| {
@@ -996,10 +1026,11 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.items.finish_busy(busy_tok);
                 if this.host != req_host || this.items.rpc_gen != req_gen {
+                    cx.notify();
                     return;
                 }
-                this.items.busy = false;
                 match res {
                     Ok(BotRpcResponse::Item(updated)) => {
                         let owner_id = updated.owner_bot_id.clone();
@@ -1081,7 +1112,7 @@ impl View {
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
         let req_gen = self.items.rpc_gen;
-        self.items.busy = true;
+        let busy_tok = self.items.begin_busy();
         self.error = None;
         self.notice = None;
         self.item_task = Some(cx.spawn(async move |this, cx| {
@@ -1098,10 +1129,11 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.items.finish_busy(busy_tok);
                 if this.host != req_host || this.items.rpc_gen != req_gen {
+                    cx.notify();
                     return;
                 }
-                this.items.busy = false;
                 match res {
                     Ok(BotRpcResponse::Item(updated)) => {
                         let owner_id = updated.owner_bot_id.clone();
@@ -1267,7 +1299,7 @@ impl View {
         let decision_id_for_recover = decision_id.clone();
         let ask_step_for_recover = clear_ask_step.clone();
         let has_typed_text = cleaned_text.as_deref().is_some_and(|w| !w.is_empty());
-        self.items.busy = true;
+        let busy_tok = self.items.begin_busy();
         self.error = None;
         self.notice = None;
         self.item_task = Some(cx.spawn(async move |this, cx| {
@@ -1296,10 +1328,11 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.items.finish_busy(busy_tok);
                 if this.host != req_host || this.items.rpc_gen != req_gen {
+                    cx.notify();
                     return;
                 }
-                this.items.busy = false;
                 match res {
                     Ok(BotRpcResponse::Item(updated)) => {
                         let owner_id = updated.owner_bot_id.clone();
@@ -2110,9 +2143,33 @@ impl View {
 
         // Interactive decision prompt cards when an active (non-stale) waiting ask has open decisions.
         if let Some((event_id, latest_decisions, answered)) = active_ask {
+            let total_questions = latest_decisions.len();
+            let answered_count = answered.iter().filter(|a| a.is_some()).count();
+            if total_questions > 1 {
+                card = card.child(
+                    div()
+                        .debug_selector({
+                            let uid_s = uid.clone();
+                            move || format!("bots-item-decision-progress-{uid_s}-{event_id}")
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(ui::TEXT_2XS)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .child(format!("{answered_count} / {total_questions}")),
+                );
+            }
             for (didx, decision) in latest_decisions.into_iter().enumerate() {
                 let decision_id = format!("{event_id}:{didx}");
                 let card_key = format!("bots-item-decision-card-{uid}-{event_id}-{didx}");
+                let step_prefix =
+                    (total_questions > 1).then(|| format!("{}/{total_questions} · ", didx + 1));
+                let heading = match &step_prefix {
+                    Some(pref) => format!("{pref}{}", decision.question),
+                    None => decision.question.clone(),
+                };
                 if let Some(answer_text) = answered.get(didx).and_then(Option::as_deref) {
                     let ans_sel = format!("bots-item-decision-answered-{uid}-{didx}");
                     card = card.child(
@@ -2133,7 +2190,7 @@ impl View {
                                     .text_size(ui::TEXT_XS)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.muted_foreground)
-                                    .child(decision.question),
+                                    .child(heading),
                             )
                             .child(
                                 div()
@@ -2144,36 +2201,113 @@ impl View {
                     );
                     continue;
                 }
+                let multi_key = (uid.clone(), event_id, didx);
+                let picks = if decision.multi {
+                    self.items
+                        .multi_picks
+                        .get(&multi_key)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    std::collections::BTreeSet::new()
+                };
                 let mut opts_row = div().flex().flex_wrap().items_center().gap_1p5();
-                for (oidx, opt) in decision.options.into_iter().enumerate() {
+                for (oidx, opt) in decision.options.iter().enumerate() {
                     let is_rec = decision.recommended == Some(oidx);
+                    let picked = decision.multi && picks.contains(&oidx);
                     let uid_ans = uid.clone();
                     let dec_id_opt = decision_id.clone();
-                    let label = if is_rec {
+                    let label = if decision.multi {
+                        let mark = if picked { "☑ " } else { "☐ " };
+                        if is_rec {
+                            format!("{mark}{opt} ({})", text::DECISION_RECOMMENDED.get())
+                        } else {
+                            format!("{mark}{opt}")
+                        }
+                    } else if is_rec {
                         format!("{opt} ({})", text::DECISION_RECOMMENDED.get())
                     } else {
-                        opt
+                        opt.clone()
                     };
                     let btn_id = format!("bots-item-decision-{uid}-{didx}-{oidx}");
                     let btn_sel = btn_id.clone();
-                    let btn = if is_rec {
+                    let btn = if picked || (!decision.multi && is_rec) {
                         ui::primary(SharedString::from(btn_id), label)
                     } else {
                         ui::secondary(SharedString::from(btn_id), label)
                     };
+                    if decision.multi {
+                        let toggle_key = multi_key.clone();
+                        opts_row = opts_row.child(
+                            btn.debug_selector(move || btn_sel.clone())
+                                .disabled(self.items.busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.items.busy {
+                                        return;
+                                    }
+                                    let set = this
+                                        .items
+                                        .multi_picks
+                                        .entry(toggle_key.clone())
+                                        .or_default();
+                                    if !set.remove(&oidx) {
+                                        set.insert(oidx);
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    } else {
+                        opts_row = opts_row.child(
+                            btn.debug_selector(move || btn_sel.clone())
+                                .disabled(self.items.busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.answer_item_decision_for(
+                                        uid_ans.clone(),
+                                        None,
+                                        u32::try_from(oidx).ok(),
+                                        Some(dec_id_opt.clone()),
+                                        None,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+                }
+                if decision.multi {
+                    let chosen: Vec<String> = decision
+                        .options
+                        .iter()
+                        .enumerate()
+                        .filter(|(o, _)| picks.contains(o))
+                        .map(|(_, label)| label.clone())
+                        .collect();
+                    let can_send = !chosen.is_empty() && !self.items.busy;
+                    let uid_multi = uid.clone();
+                    let dec_id_multi = decision_id.clone();
+                    let clear_key = multi_key.clone();
+                    let send_id = format!("bots-item-decision-multi-send-{uid}-{didx}");
+                    let send_sel = send_id.clone();
                     opts_row = opts_row.child(
-                        btn.debug_selector(move || btn_sel.clone())
-                            .disabled(self.items.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.answer_item_decision_for(
-                                    uid_ans.clone(),
-                                    None,
-                                    u32::try_from(oidx).ok(),
-                                    Some(dec_id_opt.clone()),
-                                    None,
-                                    cx,
-                                );
-                            })),
+                        ui::primary(
+                            SharedString::from(send_id),
+                            crate::i18n::catalog::bot_item_ux::MULTI_SEND.get(),
+                        )
+                        .debug_selector(move || send_sel.clone())
+                        .disabled(!can_send)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !can_send || this.items.busy {
+                                return;
+                            }
+                            this.items.multi_picks.remove(&clear_key);
+                            this.answer_item_decision_for(
+                                uid_multi.clone(),
+                                Some(chosen.join(", ")),
+                                None,
+                                Some(dec_id_multi.clone()),
+                                None,
+                                cx,
+                            );
+                        })),
                     );
                 }
                 let dec_inp = self.ensure_decision_input(&uid, &decision_id, window, cx);
@@ -2196,8 +2330,16 @@ impl View {
                                 .text_size(ui::TEXT_XS)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
-                                .child(decision.question),
+                                .child(heading),
                         )
+                        .when(decision.multi, |d| {
+                            d.child(
+                                div()
+                                    .text_size(ui::TEXT_2XS)
+                                    .text_color(p.muted_foreground)
+                                    .child(crate::i18n::catalog::bot_item_ux::MULTI_HINT.get()),
+                            )
+                        })
                         .child(opts_row)
                         .when_some(dec_inp, |d, inp| {
                             let inp_read = inp.clone();
@@ -2236,6 +2378,72 @@ impl View {
                                     ),
                             )
                         }),
+                );
+            }
+        } else if let Some(fallback_ev) =
+            super::home_item::fallback_ask_event(item, &self.items.skipped_asks)
+        {
+            let choices = super::home_item::extract_fallback_choices(&fallback_ev.text);
+            if !choices.is_empty() {
+                let mut opts_row = div().flex().flex_wrap().items_center().gap_1p5();
+                for choice in &choices {
+                    let n = choice.number;
+                    let uid_ans = uid.clone();
+                    let answer = crate::i18n::catalog::bot_item_ux::CHOICE_ANSWER
+                        .format(&[("n", &n.to_string()), ("choice", &choice.label)]);
+                    let label = if choice.recommended {
+                        format!(
+                            "{n}. {} ({})",
+                            choice.label,
+                            text::DECISION_RECOMMENDED.get()
+                        )
+                    } else {
+                        format!("{n}. {}", choice.label)
+                    };
+                    let btn_id = format!("bots-item-fallback-{uid}-{n}");
+                    let btn_sel = btn_id.clone();
+                    let btn = if choice.recommended {
+                        ui::primary(SharedString::from(btn_id), label)
+                    } else {
+                        ui::secondary(SharedString::from(btn_id), label)
+                    };
+                    opts_row = opts_row.child(
+                        btn.debug_selector(move || btn_sel.clone())
+                            .disabled(self.items.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.answer_item_decision_for(
+                                    uid_ans.clone(),
+                                    Some(answer.clone()),
+                                    None,
+                                    None,
+                                    None,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                let fb_sel = format!("bots-item-fallback-card-{uid}");
+                card = card.child(
+                    div()
+                        .id(SharedString::from(fb_sel.clone()))
+                        .debug_selector(move || fb_sel.clone())
+                        .w_full()
+                        .p_2p5()
+                        .rounded(ui::RADIUS_SM)
+                        .bg(p.warning.opacity(0.08))
+                        .border_1()
+                        .border_color(p.warning.opacity(0.3))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.foreground)
+                                .child(crate::i18n::catalog::bot_item_ux::PICK_CHOICE_TITLE.get()),
+                        )
+                        .child(opts_row),
                 );
             }
         }
@@ -2952,6 +3160,153 @@ mod tests {
         assert!(
             vcx.debug_bounds("bots-item-snooze24-u-canceled").is_none(),
             "Canceled item must not show Snooze 24h button"
+        );
+    }
+
+    #[gpui::test]
+    fn c06_items_busy_resets_across_rpc_gen_and_host_switch(cx: &mut gpui::TestAppContext) {
+        let now = now_unix_ms();
+        let bot_id = BotId::new("busy-reset-bot").unwrap();
+        let cfg = BotConfig::new(bot_id.clone(), "Alpha", "agy", now).unwrap();
+        let item = sample_item(&bot_id, "u-busy", 1, BotItemStatus::NeedsYou, now);
+        let bots_rpc = vec![cfg];
+        let items_rpc = vec![item.clone()];
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots_rpc.clone())),
+            BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(items_rpc.clone())),
+            BotRpcRequest::AnswerBotItem { .. } => Ok(BotRpcResponse::Item(Box::new(item.clone()))),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.run_until_parked();
+
+        // Trigger an in-flight AnswerBotItem, then bump rpc_gen (without clearing busy) before
+        // completion: C-06 must still release `items.busy` via its owning busy_token!
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.answer_item_decision("u-busy".to_owned(), Some("Yes".to_owned()), None, None, cx);
+                assert!(v.items.busy);
+                v.items.rpc_gen = v.items.rpc_gen.wrapping_add(1);
+            });
+        });
+        vcx.run_until_parked();
+
+        view.read_with(vcx, |v, _| {
+            assert!(
+                !v.items.busy,
+                "items.busy must reset when owning RPC settles even after rpc_gen bump"
+            );
+            assert!(v.items.busy_token.is_none());
+        });
+
+        // Also test host switch before completion.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.answer_item_decision("u-busy".to_owned(), Some("Yes".to_owned()), None, None, cx);
+                assert!(v.items.busy);
+                v.host = crate::hosts::HostId::Remote("iroh:other".into());
+            });
+        });
+        vcx.run_until_parked();
+
+        view.read_with(vcx, |v, _| {
+            assert!(
+                !v.items.busy,
+                "items.busy must reset when owning RPC settles even after host switch"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn c03_modal_renders_owner_actor_multi_and_prose_fallback_decisions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let now = now_unix_ms();
+        let bot_id = BotId::new("modal-owner-c03").unwrap();
+        let cfg = BotConfig::new(bot_id.clone(), "Alpha", "agy", now).unwrap();
+
+        let mut owner_multi =
+            sample_item(&bot_id, "u-owner-multi", 1, BotItemStatus::NeedsYou, now);
+        owner_multi.events = vec![BotItemEvent {
+            id: 1,
+            item_uid: "u-owner-multi".to_owned(),
+            kind: BotItemEventKind::Commented,
+            actor: BotItemActor::Owner { device: None },
+            text: "Pick options".to_owned(),
+            decisions: vec![
+                BotItemDecision {
+                    question: "Targets?".to_owned(),
+                    options: vec!["iOS".to_owned(), "macOS".to_owned()],
+                    recommended: Some(1),
+                    multi: true,
+                },
+                BotItemDecision {
+                    question: "Mode?".to_owned(),
+                    options: vec!["Fast".to_owned(), "Full".to_owned()],
+                    recommended: Some(0),
+                    multi: false,
+                },
+            ],
+            created_at_ms: now - 2_000,
+        }];
+
+        let mut owner_prose =
+            sample_item(&bot_id, "u-owner-prose", 2, BotItemStatus::NeedsYou, now);
+        owner_prose.events = vec![BotItemEvent {
+            id: 1,
+            item_uid: "u-owner-prose".to_owned(),
+            kind: BotItemEventKind::Commented,
+            actor: BotItemActor::Owner { device: None },
+            text: "1. Keep current (recommended)\n2. Roll back".to_owned(),
+            decisions: vec![],
+            created_at_ms: now - 1_000,
+        }];
+
+        let bots_rpc = vec![cfg];
+        let items_rpc = vec![owner_multi, owner_prose];
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots_rpc.clone())),
+            BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(items_rpc.clone())),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (_view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.simulate_resize(gpui::size(px(1000.), px(1200.)));
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("bots-item-decision-progress-u-owner-multi-1")
+                .is_some(),
+            "multi-question owner ask must render stepper progress"
+        );
+        assert!(
+            vcx.debug_bounds("bots-item-decision-u-owner-multi-0-0")
+                .is_some(),
+            "owner multi-select option must render"
+        );
+        assert!(
+            vcx.debug_bounds("bots-item-decision-multi-send-u-owner-multi-0")
+                .is_some(),
+            "owner multi-select submit button must render"
+        );
+        assert!(
+            vcx.debug_bounds("bots-item-fallback-u-owner-prose-1")
+                .is_some(),
+            "owner prose fallback choice 1 must render in modal"
+        );
+        assert!(
+            vcx.debug_bounds("bots-item-fallback-u-owner-prose-2")
+                .is_some(),
+            "owner prose fallback choice 2 must render in modal"
         );
     }
 }

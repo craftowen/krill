@@ -28,13 +28,13 @@ use crate::ui;
 
 const STATUSES: [BotItemStatus; 6] = BotItemStatus::ALL;
 
-/// Latest non-owner ask event on `item`, used to mark older unanswered asks as superseded
-/// (Orca `#47869`).
+/// Latest ask event carrying decisions on `item` (Bot or Owner actor), used to mark older
+/// unanswered asks as superseded (Orca `#47869`, C-03).
 fn latest_ask_id(item: &BotItem) -> Option<u64> {
     item.events
         .iter()
         .rev()
-        .find(|e| !matches!(e.actor, BotItemActor::Owner { .. }) && !e.decisions.is_empty())
+        .find(|e| !e.decisions.is_empty())
         .map(|e| e.id)
 }
 
@@ -71,9 +71,7 @@ pub(super) fn waiting_question(item: &BotItem) -> Option<&BotItemEvent> {
             }
             if to == Some(BotItemStatus::NeedsYou) {
                 if !event.decisions.is_empty() {
-                    if !matches!(event.actor, BotItemActor::Owner { .. }) {
-                        current = Some(event);
-                    }
+                    current = Some(event);
                     prev_had_decisions = true;
                 } else if !prev_had_decisions {
                     current = None;
@@ -84,9 +82,7 @@ pub(super) fn waiting_question(item: &BotItem) -> Option<&BotItemEvent> {
         if event.decisions.is_empty() {
             prev_had_decisions = false;
         } else {
-            if !matches!(event.actor, BotItemActor::Owner { .. }) {
-                current = Some(event);
-            }
+            current = Some(event);
             prev_had_decisions = true;
         }
     }
@@ -407,8 +403,13 @@ fn sentence_end(s: &str) -> usize {
     s.len()
 }
 
-/// The bot comment a decision-less `NeedsYou` item asks with: the latest non-owner comment
-/// (ITEM-2). `None` while a structured question waits or the item does not need you.
+/// The event a decision-less `NeedsYou` item asks with (ITEM-2, C-03): searches the latest
+/// pre-answer window across Bot or Owner actors, preferring the latest `Commented` / `Status` /
+/// `Made` event containing numbered prose choices, else the latest non-empty `Commented` event.
+/// When a plain `status -> needs_you` immediately follows a status bounce (e.g. an owner CLI
+/// comment auto-transitioning `NeedsYou -> Working` before `update --status needs-you`), falls
+/// back within the current open lifecycle (after any `Done`/`Canceled` transition).
+/// `None` while a structured question waits or the item does not need you.
 pub(super) fn fallback_ask_event<'a>(
     item: &'a BotItem,
     skipped: &std::collections::BTreeSet<(String, u64)>,
@@ -418,12 +419,43 @@ pub(super) fn fallback_ask_event<'a>(
     {
         return None;
     }
-    item.events.iter().rev().find(|e| {
-        e.kind == BotItemEventKind::Commented
-            && e.decisions.is_empty()
-            && !matches!(e.actor, BotItemActor::Owner { .. })
-            && !e.text.trim().is_empty()
-    })
+    let find_in = |slice: &'a [BotItemEvent]| -> Option<&'a BotItemEvent> {
+        if let Some(ev) = slice.iter().rev().find(|e| {
+            matches!(
+                e.kind,
+                BotItemEventKind::Commented | BotItemEventKind::Status | BotItemEventKind::Made
+            ) && e.decisions.is_empty()
+                && !extract_fallback_choices(&e.text).is_empty()
+        }) {
+            return Some(ev);
+        }
+        slice.iter().rev().find(|e| {
+            e.kind == BotItemEventKind::Commented
+                && e.decisions.is_empty()
+                && !e.text.trim().is_empty()
+        })
+    };
+    let open_start = item
+        .events
+        .iter()
+        .rposition(|e| {
+            e.kind == BotItemEventKind::Status
+                && matches!(
+                    event_status(e),
+                    Some(BotItemStatus::Done | BotItemStatus::Canceled)
+                )
+        })
+        .map_or(0, |idx| idx + 1);
+    let open_window = item.events.get(open_start..).unwrap_or(&[]);
+    let recent_start = open_window
+        .iter()
+        .rposition(|e| {
+            e.kind == BotItemEventKind::Status
+                && event_status(e).is_some_and(|s| s != BotItemStatus::NeedsYou)
+        })
+        .map_or(0, |idx| idx + 1);
+    let recent_window = open_window.get(recent_start..).unwrap_or(&[]);
+    find_in(recent_window).or_else(|| find_in(open_window))
 }
 
 /// A `NeedsYou` item no structured question covers: the comment box answers it (ITEM-2).
@@ -2096,6 +2128,7 @@ impl View {
                     }),
                 )
         });
+        let has_add_to_chat = add_to_chat.is_some();
         div()
             .relative()
             .mx(px(-8.))
@@ -2106,7 +2139,7 @@ impl View {
                 div()
                     .id(SharedString::from(format!("bot-item-comment-{event_id}")))
                     .debug_selector(move || format!("bot-item-comment-{event_id}"))
-                    .group(card_group)
+                    .group(card_group.clone())
                     .rounded(ui::RADIUS_LG)
                     .bg(p.muted)
                     .border_1()
@@ -2147,6 +2180,12 @@ impl View {
                                             .whitespace_nowrap()
                                             .text_size(ui::TEXT_XS)
                                             .text_color(p.muted_foreground)
+                                            .when(has_add_to_chat, |d| {
+                                                d.group_hover(
+                                                    card_group.clone(),
+                                                    gpui::Styled::invisible,
+                                                )
+                                            })
                                             .child(activity_timestamp(event.created_at_ms, now)),
                                     )
                                     .children(add_to_chat),
@@ -3139,6 +3178,152 @@ mod needs_you_fallback_tests {
         );
         assert!(waiting_question(&it).is_none());
         assert!(ask_skipped_in_events(&it, 1));
+    }
+
+    #[test]
+    fn c03_owner_actor_structured_and_prose_fallback_decisions_are_recognized() {
+        let owner = BotItemActor::Owner { device: None };
+        let skipped = std::collections::BTreeSet::new();
+
+        // Owner-actor structured single/multi decision event must be returned by waiting_question.
+        let mut owner_ask = ev(1, BotItemEventKind::Commented, owner.clone(), "Pick", 1_000);
+        owner_ask.decisions = vec![
+            BotItemDecision {
+                question: "Deploy target?".to_owned(),
+                options: vec!["Staging".to_owned(), "Prod".to_owned()],
+                recommended: Some(0),
+                multi: false,
+            },
+            BotItemDecision {
+                question: "Notify channels?".to_owned(),
+                options: vec!["Slack".to_owned(), "Email".to_owned()],
+                recommended: None,
+                multi: true,
+            },
+        ];
+        let structured_owner = item(
+            BotItemStatus::NeedsYou,
+            vec![
+                owner_ask,
+                ev(
+                    2,
+                    BotItemEventKind::Status,
+                    owner.clone(),
+                    "status -> needs_you",
+                    1_001,
+                ),
+            ],
+        );
+        assert_eq!(waiting_question(&structured_owner).map(|e| e.id), Some(1));
+        assert_eq!(super::latest_ask_id(&structured_owner), Some(1));
+
+        // Owner-actor prose fallback in Commented, Status, or Made events must be extracted.
+        let prose_comment = item(
+            BotItemStatus::NeedsYou,
+            vec![
+                ev(1, BotItemEventKind::Made, owner.clone(), "created", 1),
+                ev(
+                    2,
+                    BotItemEventKind::Commented,
+                    owner.clone(),
+                    "Choose:\n1. Ship now (recommended)\n2. Wait for QA",
+                    2,
+                ),
+                ev(
+                    3,
+                    BotItemEventKind::Status,
+                    owner.clone(),
+                    "status -> needs_you",
+                    3,
+                ),
+            ],
+        );
+        let fb = fallback_ask_event(&prose_comment, &skipped).expect("owner prose comment");
+        assert_eq!(fb.id, 2);
+        assert_eq!(
+            labels(&extract_fallback_choices(&fb.text)),
+            vec![("Ship now", true), ("Wait for QA", false)]
+        );
+
+        let prose_made = item(
+            BotItemStatus::NeedsYou,
+            vec![ev(
+                1,
+                BotItemEventKind::Made,
+                owner.clone(),
+                "1. Option A\n2. Option B",
+                1,
+            )],
+        );
+        let fb_made = fallback_ask_event(&prose_made, &skipped).expect("owner prose made");
+        assert_eq!(fb_made.id, 1);
+
+        // Stale pre-answer choices before a status leaving NeedsYou must not leak into a later NeedsYou.
+        let reopened = item(
+            BotItemStatus::NeedsYou,
+            vec![
+                ev(
+                    1,
+                    BotItemEventKind::Commented,
+                    owner.clone(),
+                    "1. Old A\n2. Old B",
+                    1,
+                ),
+                ev(
+                    2,
+                    BotItemEventKind::Status,
+                    owner.clone(),
+                    "status -> working",
+                    2,
+                ),
+                ev(
+                    3,
+                    BotItemEventKind::Commented,
+                    owner.clone(),
+                    "Fresh plain question",
+                    3,
+                ),
+                ev(
+                    4,
+                    BotItemEventKind::Status,
+                    owner.clone(),
+                    "status -> needs_you",
+                    4,
+                ),
+            ],
+        );
+        let fb_reopened = fallback_ask_event(&reopened, &skipped).expect("fresh question");
+        assert_eq!(fb_reopened.id, 3);
+
+        // Owner CLI comment auto-flips NeedsYou -> Working before `update --status needs-you`:
+        // when no newer comment was added after `-> working`, keep extracting the prose choices.
+        let owner_bounced = item(
+            BotItemStatus::NeedsYou,
+            vec![
+                ev(1, BotItemEventKind::Made, owner.clone(), "created", 1),
+                ev(
+                    2,
+                    BotItemEventKind::Commented,
+                    owner.clone(),
+                    "진행 방식을 선택해주세요: (1, 추천) 점진적 롤아웃 vs (2) 일괄 전환",
+                    2,
+                ),
+                ev(
+                    3,
+                    BotItemEventKind::Status,
+                    owner.clone(),
+                    "status -> working",
+                    2,
+                ),
+                ev(4, BotItemEventKind::Status, owner, "status -> needs_you", 3),
+            ],
+        );
+        let fb_bounced = fallback_ask_event(&owner_bounced, &skipped).expect("bounced prose");
+        assert_eq!(fb_bounced.id, 2);
+        assert_eq!(
+            labels(&extract_fallback_choices(&fb_bounced.text)),
+            vec![("점진적 롤아웃", true), ("일괄 전환", false)]
+        );
     }
 
     #[test]

@@ -540,6 +540,18 @@ impl View {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let prev_model = prev_bot
+            .as_ref()
+            .and_then(|b| b.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let prev_effort = prev_bot
+            .as_ref()
+            .and_then(|b| b.effort.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         self.patch_task = Some(cx.spawn(async move |this, cx| {
             let up_bot = req_bot.clone();
             let (res, upcoming) = cx
@@ -581,6 +593,23 @@ impl View {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
                             let workspace_changed = prev_workspace.as_deref() != next_workspace;
+                            let next_model = confirmed
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let model_changed = prev_model.as_deref() != next_model;
+                            let next_effort = confirmed
+                                .effort
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let effort_changed = prev_effort.as_deref() != next_effort;
+                            let had_live_home_session = this.bot_sessions.iter().any(|s| {
+                                s.bot_id == confirmed.id
+                                    && s.live
+                                    && s.kind == krill_proto::bots::BotSessionKind::Home
+                            });
                             if let Some(next_for_bot) =
                                 this.settings.patch_queue.iter_mut().find(|p| {
                                     p.req_host() == &req_host && p.bot_id() == &confirmed.id
@@ -597,6 +626,18 @@ impl View {
                             if same_bot {
                                 this.settings.sync_from_bot(&merged);
                                 this.soul_memory.sync_config_from_bot(&merged);
+                                if provider_changed || workspace_changed {
+                                    this.settings.runtime_change_notice = Some((
+                                        merged.id.clone(),
+                                        super::settings::RuntimeChangeNotice::SessionReset,
+                                    ));
+                                } else if (model_changed || effort_changed) && had_live_home_session
+                                {
+                                    this.settings.runtime_change_notice = Some((
+                                        merged.id.clone(),
+                                        super::settings::RuntimeChangeNotice::ModelOrEffortPendingRestart,
+                                    ));
+                                }
                             }
                             if provider_changed || workspace_changed {
                                 if provider_changed && same_bot {
@@ -1437,6 +1478,114 @@ impl View {
         cx.notify();
     }
 
+    /// Non-blocking feedback banner for runtime/model/workspace changes (`D-05`).
+    pub(super) fn render_runtime_change_banner(
+        &self,
+        bot: &BotConfig,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        use super::settings::{RuntimeChangeNotice, ko_or_en};
+        let (target_bot, kind) = self.settings.runtime_change_notice.as_ref()?;
+        if target_bot != &bot.id {
+            return None;
+        }
+        let (selector, message, restart_btn) = match kind {
+            RuntimeChangeNotice::ModelOrEffortPendingRestart => {
+                let bot_id = bot.id.clone();
+                let live_home_sid = self
+                    .bot_sessions
+                    .iter()
+                    .find(|s| {
+                        s.bot_id == bot.id
+                            && s.live
+                            && s.kind == krill_proto::bots::BotSessionKind::Home
+                    })
+                    .map(|s| s.session_id);
+                let btn = ui::secondary(
+                    "bot-settings-apply-restart",
+                    ko_or_en(
+                        "홈 채팅에 지금 적용(재시작)",
+                        "Apply to Home chat (Restart)",
+                    ),
+                )
+                .debug_selector(|| "bot-settings-apply-restart".into())
+                .xsmall()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.runtime_change_notice = None;
+                    this.reset_bot_chat(bot_id.clone(), live_home_sid, cx);
+                }));
+                (
+                    "bot-settings-model-restart-notice",
+                    ko_or_en(
+                        "변경한 모델·추론 설정은 새 대화부터 적용됩니다. 실행 중인 홈 채팅에 바로 반영하려면 재시작하세요.",
+                        "Model and effort changes apply to new chats. Restart Home chat to apply now.",
+                    ),
+                    Some(btn),
+                )
+            }
+            RuntimeChangeNotice::SessionReset => (
+                "bot-settings-session-reset-notice",
+                ko_or_en(
+                    "런타임 또는 연결된 프로젝트가 변경되어 활성 봇 세션이 초기화되었습니다. 다음 메시지부터 새 설정으로 시작합니다.",
+                    "Runtime or linked project changed; the active bot session was reset and will start with the new settings on the next message.",
+                ),
+                None,
+            ),
+        };
+        Some(
+            div()
+                .debug_selector(move || selector.into())
+                .w_full()
+                .rounded(ui::RADIUS_LG)
+                .border_1()
+                .border_color(p.border)
+                .bg(p.notice_surface())
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Info)
+                                .size(px(14.))
+                                .flex_none()
+                                .mt(px(2.))
+                                .text_color(p.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(ui::TEXT_XS)
+                                .line_height(px(17.))
+                                .text_color(p.foreground)
+                                .child(message),
+                        )
+                        .child(
+                            Button::new("bot-settings-runtime-notice-dismiss")
+                                .debug_selector(|| "bot-settings-runtime-notice-dismiss".into())
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Close).size(px(12.)))
+                                .accessibility_label(crate::i18n::catalog::bot_home::CLOSE.get())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.runtime_change_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when_some(restart_btn, |d, btn| {
+                    d.child(div().pl(px(22.)).flex().child(btn))
+                }),
+        )
+    }
+
     pub(super) fn render_settings_root(
         &mut self,
         bot: &BotConfig,
@@ -1885,9 +2034,11 @@ impl View {
         ];
 
         let delete_id = bot.id.clone();
+        let runtime_notice = self.render_runtime_change_banner(bot, p, cx);
         Self::settings_screen("bot-settings-root")
             .gap_3()
             .child(card)
+            .children(runtime_notice)
             .child(Self::root_group(
                 Some(text::SV_AGENT_GROUP.get()),
                 agent,

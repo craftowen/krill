@@ -11,7 +11,10 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Icon, IconName, Sizable as _};
-use krill_proto::bots::{BotConfig, BotId, BotItem, BotItemStatus, BotRpcRequest, BotRpcResponse};
+use krill_proto::bots::{
+    BotConfig, BotId, BotItem, BotItemActor, BotItemStatus, BotRpcRequest, BotRpcResponse,
+    BotSessionKind, BotSessionSummary,
+};
 
 use super::home::{
     Group, ITEMS_LIST_OVERDRAW_PX, RowAnchor, activity_at, group_of, is_snoozed,
@@ -73,6 +76,7 @@ struct GroupCacheKey {
     group_shown: Vec<(&'static str, usize)>,
     needs_keys: Vec<(BotId, String, super::home_needs::NeedKind)>,
     live_working_sessions: Vec<krill_proto::SessionId>,
+    group_session_sig: Vec<(krill_proto::SessionId, String)>,
     minute_bucket: u64,
     language: crate::i18n::Language,
     loading: bool,
@@ -213,6 +217,61 @@ pub fn item_matches_group_scope(
     }
 }
 
+/// Checks whether a bot session belongs to `group_id` / `scope` via its canonical
+/// `(group:<gid>:<tid>)` or legacy `(group:<gid>)` label (`E-01`).
+fn session_matches_group_scope(
+    session: &BotSessionSummary,
+    group_id: &str,
+    thread_ids: &[String],
+    scope: &GroupChatScope,
+) -> bool {
+    match scope {
+        GroupChatScope::AllTheirWork => true,
+        GroupChatScope::ThisGroup => {
+            if !group_id.is_empty()
+                && (session.label.contains(&format!("(group:{group_id})"))
+                    || session.label.contains(&format!("(group:{group_id}:")))
+            {
+                return true;
+            }
+            thread_ids.iter().any(|tid| {
+                !tid.is_empty()
+                    && (session.label.contains(&format!("(group:{group_id}:{tid})"))
+                        || session.label.contains(&format!(":{tid})")))
+            })
+        }
+        GroupChatScope::Thread(tid) => {
+            !tid.is_empty()
+                && (session.label.contains(&format!("(group:{group_id}:{tid})"))
+                    || session.label.contains(&format!(":{tid})")))
+        }
+    }
+}
+
+/// Checks whether `item` matches a group or thread scope via links/text OR via any event's
+/// `BotItemActor::Bot { session_id: Some(sid) }` resolved against `sessions` (`E-01`).
+#[must_use]
+pub fn item_matches_group_scope_with_sessions(
+    item: &BotItem,
+    group_id: &str,
+    thread_ids: &[String],
+    scope: &GroupChatScope,
+    sessions: &[BotSessionSummary],
+) -> bool {
+    if item_matches_group_scope(item, group_id, thread_ids, scope) {
+        return true;
+    }
+    item.events.iter().any(|ev| match &ev.actor {
+        BotItemActor::Bot {
+            session_id: Some(sid),
+            ..
+        } => sessions.iter().any(|s| {
+            s.session_id == *sid && session_matches_group_scope(s, group_id, thread_ids, scope)
+        }),
+        _ => false,
+    })
+}
+
 fn item_mentions_id(item: &BotItem, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
@@ -271,11 +330,12 @@ impl View {
                 .filter(|i| {
                     &i.owner_bot_id == bid
                         && i.status.is_open()
-                        && item_matches_group_scope(
+                        && item_matches_group_scope_with_sessions(
                             i,
                             &self.group_panel.group_id,
                             &self.group_panel.thread_ids,
                             &self.group_panel.filter.chat_scope,
+                            &self.bot_sessions,
                         )
                 })
                 .count();
@@ -290,15 +350,34 @@ impl View {
                     && !is_snoozed(i, now)
                     && (self.group_panel.filter.bot_ids.is_empty()
                         || self.group_panel.filter.bot_ids.contains(&i.owner_bot_id))
-                    && item_matches_group_scope(
+                    && item_matches_group_scope_with_sessions(
                         i,
                         &self.group_panel.group_id,
                         &self.group_panel.thread_ids,
                         &self.group_panel.filter.chat_scope,
+                        &self.bot_sessions,
                     )
             })
             .count();
         (by_bot, needs_you)
+    }
+
+    /// Header attention count aligned with the active Group Items panel scope and filters (`E-01`):
+    /// reflects only unsnoozed `NeedsYou` items + active needs visible under the current filter so
+    /// the header never contradicts an empty `ThisGroup` list.
+    #[must_use]
+    pub fn group_panel_attention_count(&self) -> usize {
+        let (_, needs_you_items) = self.group_filter_counts();
+        let filter = &self.group_panel.filter;
+        let group_needs: usize = self
+            .group_panel
+            .member_ids
+            .iter()
+            .filter(|bid| filter.bot_ids.is_empty() || filter.bot_ids.contains(*bid))
+            .filter_map(|bid| self.bots.iter().find(|b| &b.id == bid))
+            .map(|bot| self.home_needs(bot).len())
+            .sum();
+        needs_you_items.saturating_add(group_needs)
     }
 
     pub fn toggle_group_filter_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
@@ -407,16 +486,24 @@ impl View {
         let rpc = self.rpc.clone();
         let member_set: BTreeSet<BotId> = key.1.iter().cloned().collect();
         self.group_panel.load_task = Some(cx.spawn(async move |this, cx| {
-            let loaded = cx
+            let (loaded, sessions) = cx
                 .background_executor()
                 .spawn(async move {
-                    call_checked(
+                    let items = call_checked(
                         &rpc,
                         &BotRpcRequest::ListItems {
                             bot_id: None,
                             include_closed: true,
                         },
-                    )
+                    );
+                    let sessions = match call_checked(
+                        &rpc,
+                        &BotRpcRequest::ListBotSessions { bot_id: None },
+                    ) {
+                        Ok(BotRpcResponse::BotSessions(list)) => Some(list),
+                        _ => None,
+                    };
+                    (items, sessions)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -425,6 +512,9 @@ impl View {
                 }
                 this.group_panel.closed_loading_key = None;
                 this.group_panel.load_task = None;
+                if let Some(list) = sessions {
+                    this.bot_sessions = list;
+                }
                 match loaded {
                     Ok(BotRpcResponse::Items(list)) => {
                         this.group_panel.all_items = list
@@ -543,6 +633,15 @@ impl View {
             })
             .map(|s| s.session_id)
             .collect();
+        let group_session_sig: Vec<(krill_proto::SessionId, String)> = self
+            .bot_sessions
+            .iter()
+            .filter(|s| {
+                self.group_panel.member_ids.contains(&s.bot_id)
+                    && (s.kind == BotSessionKind::Group || s.label.contains("(group:"))
+            })
+            .map(|s| (s.session_id, s.label.clone()))
+            .collect();
         let all_members_paused = !active_bots.is_empty() && active_bots.iter().all(|b| b.paused);
         let next_key = GroupCacheKey {
             group_id: self.group_panel.group_id.clone(),
@@ -566,6 +665,7 @@ impl View {
                 .map(|(bid, n)| (bid.clone(), n.key.clone(), n.kind))
                 .collect(),
             live_working_sessions,
+            group_session_sig,
             minute_bucket: now / 60_000,
             language: crate::i18n::language(),
             loading: self.group_panel.closed_loading_key.is_some(),
@@ -592,11 +692,12 @@ impl View {
             if !filter.bot_ids.is_empty() && !filter.bot_ids.contains(&item.owner_bot_id) {
                 continue;
             }
-            if !item_matches_group_scope(
+            if !item_matches_group_scope_with_sessions(
                 item,
                 &self.group_panel.group_id,
                 &self.group_panel.thread_ids,
                 &filter.chat_scope,
+                &self.bot_sessions,
             ) {
                 continue;
             }
@@ -1509,6 +1610,143 @@ mod tests {
                     )),
                     "old item for ItemsStale::Never owner must not appear in Stale (BOTS-22)"
                 );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn e01_group_scope_resolves_bot_session_actor_and_aligns_header_attention_count(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::SessionId;
+        use krill_proto::bots::BotItemEvent;
+        use std::sync::Arc;
+
+        let now = now_unix_ms();
+        let bot_id = BotId::new("grp-e01-bot").unwrap();
+        let cfg = BotConfig::new(bot_id.clone(), "Creator", "claude", now).unwrap();
+
+        // Item created inside group thread via Bot session #42, with NO group_id/thread_id text.
+        let mut group_item = sample_item("u-in-group", None);
+        group_item.owner_bot_id = bot_id.clone();
+        group_item.number = 1;
+        group_item.events = vec![BotItemEvent {
+            id: 1,
+            item_uid: "u-in-group".to_owned(),
+            kind: krill_proto::bots::BotItemEventKind::Made,
+            actor: BotItemActor::Bot {
+                bot_id: bot_id.clone(),
+                session_id: Some(SessionId(42)),
+            },
+            text: "created".to_owned(),
+            decisions: vec![],
+            created_at_ms: now,
+        }];
+
+        // Unrelated item created in Home session #10.
+        let mut home_item = sample_item("u-home", None);
+        home_item.owner_bot_id = bot_id.clone();
+        home_item.number = 2;
+        home_item.events = vec![BotItemEvent {
+            id: 1,
+            item_uid: "u-home".to_owned(),
+            kind: krill_proto::bots::BotItemEventKind::Made,
+            actor: BotItemActor::Bot {
+                bot_id: bot_id.clone(),
+                session_id: Some(SessionId(10)),
+            },
+            text: "created".to_owned(),
+            decisions: vec![],
+            created_at_ms: now,
+        }];
+
+        let sessions = vec![
+            BotSessionSummary {
+                session_id: SessionId(42),
+                bot_id: bot_id.clone(),
+                link_id: None,
+                pid: 1001,
+                live: true,
+                working: false,
+                label: "Creator (group:grp-e01:thr-main)".to_owned(),
+                created_at_ms: now,
+                kind: BotSessionKind::Group,
+                last_error: None,
+            },
+            BotSessionSummary {
+                session_id: SessionId(10),
+                bot_id: bot_id.clone(),
+                link_id: None,
+                pid: 1000,
+                live: true,
+                working: false,
+                label: "Creator".to_owned(),
+                created_at_ms: now,
+                kind: BotSessionKind::Home,
+                last_error: None,
+            },
+        ];
+
+        assert!(item_matches_group_scope_with_sessions(
+            &group_item,
+            "grp-e01",
+            &["thr-main".to_owned()],
+            &GroupChatScope::ThisGroup,
+            &sessions,
+        ));
+        assert!(item_matches_group_scope_with_sessions(
+            &group_item,
+            "grp-e01",
+            &["thr-main".to_owned()],
+            &GroupChatScope::Thread("thr-main".to_owned()),
+            &sessions,
+        ));
+        assert!(!item_matches_group_scope_with_sessions(
+            &group_item,
+            "grp-e01",
+            &["thr-main".to_owned()],
+            &GroupChatScope::Thread("thr-other".to_owned()),
+            &sessions,
+        ));
+        assert!(!item_matches_group_scope_with_sessions(
+            &home_item,
+            "grp-e01",
+            &["thr-main".to_owned()],
+            &GroupChatScope::ThisGroup,
+            &sessions,
+        ));
+
+        let rpc: super::super::BotRpcCall = Arc::new(|_| Ok(BotRpcResponse::Ok));
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.bots = vec![cfg];
+                v.bot_sessions = sessions;
+                v.group_panel.reset_for_group(
+                    "grp-e01".to_owned(),
+                    vec![bot_id.clone()],
+                    vec!["thr-main".to_owned()],
+                );
+                v.group_panel.all_items = vec![group_item.clone(), home_item.clone()];
+                v.group_panel.closed_loaded_key =
+                    Some(("grp-e01".to_owned(), vec![bot_id.clone()]));
+                v.group_panel.closed_loaded_host = Some(v.host.clone());
+                v.sync_group_items_backing();
+
+                // Default `ThisGroup` scope counts only the 1 group-created NeedsYou item.
+                assert_eq!(v.group_panel_attention_count(), 1);
+
+                // Switching to `AllTheirWork` counts both group and home NeedsYou items.
+                v.set_group_chat_scope(GroupChatScope::AllTheirWork, cx);
+                assert_eq!(v.group_panel_attention_count(), 2);
+
+                // Switching to another thread with no items yields 0 (never contradicting empty list).
+                v.set_group_chat_scope(GroupChatScope::Thread("thr-other".to_owned()), cx);
+                assert_eq!(v.group_panel_attention_count(), 0);
             });
         });
     }

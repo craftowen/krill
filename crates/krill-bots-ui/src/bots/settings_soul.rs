@@ -1262,7 +1262,7 @@ impl View {
         out
     }
 
-    /// Krill's bot schedules, as rows with a switch and Remove, then Add.
+    /// Krill's bot schedules, as rows with Run-now, Edit, Enable switch and Remove, then Add/Edit form (`D-01`).
     pub(super) fn render_schedules_page(
         &mut self,
         bot: &BotConfig,
@@ -1271,6 +1271,7 @@ impl View {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let saving = self.settings.saving;
+        let is_editing = self.settings.sched_editing_id.is_some();
         let rows: Vec<Row> = self
             .settings
             .schedules
@@ -1280,19 +1281,70 @@ impl View {
                 let ent = cx.entity();
                 let (bid_t, sid_t) = (bot.id.clone(), sched.id.clone());
                 let (bid_d, sid_d) = (bot.id.clone(), sched.id.clone());
+                let (bid_r, sid_r) = (bot.id.clone(), sched.id.clone());
+                let sched_for_edit = sched.clone();
                 let armed_del = self.settings.sched_delete_armed.as_deref() == Some(&sched.id);
+                let tz_label = sched
+                    .timezone
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(
+                        || super::settings::schedule_tz_local_label().to_owned(),
+                        ToOwned::to_owned,
+                    );
                 Row::new(
                     SharedString::from(format!("bot-schedule-{idx}")),
                     Some(ui::icons::CALENDAR_CLOCK_SVG),
                     sched.name.clone(),
                 )
-                .detail(format!("{} · {}", sched.cron, sched.prompt))
+                .detail(format!("{} ({tz_label}) · {}", sched.cron, sched.prompt))
                 .wrap_detail()
                 .end(
                     div()
                         .flex()
                         .items_center()
                         .gap_1()
+                        .child(
+                            Button::new(SharedString::from(format!("bots-sched-run-{idx}")))
+                                .debug_selector(move || format!("bots-sched-run-{idx}"))
+                                .ghost()
+                                .xsmall()
+                                .icon(
+                                    Icon::new(gpui_kit_assets::IconName::Play)
+                                        .size(px(ui::ICON_XS)),
+                                )
+                                .tooltip(crate::i18n::catalog::bot_home::RUN_NOW.get())
+                                .accessibility_label(format!(
+                                    "{} ({})",
+                                    sched.name,
+                                    crate::i18n::catalog::bot_home::RUN_NOW.get()
+                                ))
+                                .disabled(saving || bot.paused)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.run_schedule_now(bid_r.clone(), sid_r.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("bots-sched-edit-{idx}")))
+                                .debug_selector(move || format!("bots-sched-edit-{idx}"))
+                                .ghost()
+                                .xsmall()
+                                .icon(
+                                    Icon::new(gpui_kit_assets::IconName::Pencil)
+                                        .size(px(ui::ICON_XS)),
+                                )
+                                .tooltip(text::SV_EDIT.get())
+                                .accessibility_label(format!(
+                                    "{} ({})",
+                                    sched.name,
+                                    text::SV_EDIT.get()
+                                ))
+                                .disabled(saving)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_edit_schedule(&sched_for_edit, window, cx);
+                                })),
+                        )
                         .child(row_switch(
                             p,
                             SharedString::from(format!("bots-sched-toggle-{idx}")),
@@ -1377,6 +1429,13 @@ impl View {
                             .min_w(px(120.))
                             .max_w_full()
                             .child(Input::new(i).small())
+                    }))
+                    .children(self.settings.sched_tz_input.as_ref().map(|i| {
+                        div()
+                            .flex_1()
+                            .min_w(px(140.))
+                            .max_w_full()
+                            .child(Input::new(i).small())
                     })),
             )
             .children(
@@ -1386,20 +1445,44 @@ impl View {
                     .map(|i| Input::new(i).small()),
             )
             .child(
-                div().flex().justify_end().child(
-                    ui::secondary("bots-sched-add", text::SCHEDULE_ADD_BTN.get())
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .when(is_editing, |d| {
+                        d.child(
+                            ui::ghost("bots-sched-cancel-edit", text::CANCEL.get())
+                                .debug_selector(|| "bots-sched-cancel-edit".into())
+                                .small()
+                                .disabled(saving)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_edit_schedule(window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        if is_editing {
+                            ui::primary("bots-sched-add", text::SAVE.get())
+                        } else {
+                            ui::secondary("bots-sched-add", text::SCHEDULE_ADD_BTN.get())
+                        }
                         .debug_selector(|| "bots-sched-add".into())
                         .small()
                         .disabled(saving)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.add_schedule(add_bot.clone(), cx);
                         })),
-                ),
+                    ),
             );
         Self::settings_screen("bot-settings-schedules-page")
             .child(list)
             .child(Self::inset_frame(
-                Some(Self::group_title(text::SCHEDULE_ADD_BTN.get())),
+                Some(Self::group_title(if is_editing {
+                    super::settings::schedule_edit_heading()
+                } else {
+                    text::SCHEDULE_ADD_BTN.get()
+                })),
                 None,
                 form,
                 None,

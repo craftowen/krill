@@ -49,6 +49,34 @@ pub fn localized_template_name(tpl: &BotTemplate) -> &'static str {
     tpl.name
 }
 
+/// Returns the localized description for `lang`: when `lang == Language::Ko` and `raw` matches a
+/// stock built-in template's English description, returns its Korean description without mutating
+/// user-edited custom descriptions (`B-02`).
+#[must_use]
+pub fn localized_bot_description_for_lang(raw: &str, lang: Language) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if lang == Language::Ko
+        && let Some(tpl) = BUILTIN_BOT_TEMPLATES
+            .iter()
+            .find(|t| t.description.trim() == trimmed)
+        && let Some(ko) = bot_template_ko(tpl.id)
+    {
+        return ko.description.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Returns the Korean localized description when locale is `ko` and `raw` matches a stock
+/// built-in template's English description; user-edited custom descriptions pass through intact
+/// (`B-02`).
+#[must_use]
+pub fn localized_bot_description(raw: &str) -> String {
+    localized_bot_description_for_lang(raw, i18n::language())
+}
+
 #[must_use]
 pub fn localized_template_description(tpl: &BotTemplate) -> &'static str {
     if is_korean()
@@ -1437,5 +1465,28 @@ mod tests {
             category_label(BotTemplateCategory::Ops)
         );
         assert_ne!(narrow_back_label(None), text::CAT_ALL.get());
+    }
+
+    #[test]
+    fn b02_stock_template_description_localizes_in_korean_without_mutating_custom_text() {
+        let stock_tpl = BUILTIN_BOT_TEMPLATES
+            .iter()
+            .find(|t| bot_template_ko(t.id).is_some())
+            .expect("built-in template with Korean localization");
+        let ko = bot_template_ko(stock_tpl.id).unwrap();
+
+        assert_eq!(
+            localized_bot_description_for_lang(stock_tpl.description, Language::Ko),
+            ko.description
+        );
+        assert_eq!(
+            localized_bot_description_for_lang("Custom user description", Language::Ko),
+            "Custom user description"
+        );
+        assert_eq!(localized_bot_description_for_lang("   ", Language::Ko), "");
+        assert_eq!(
+            localized_bot_description_for_lang(stock_tpl.description, Language::En),
+            stock_tpl.description.trim()
+        );
     }
 }

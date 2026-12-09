@@ -15,9 +15,43 @@ use krill_proto::bots::{
     FieldPatch, UpdateBotExtrasParams, UpdateBotParams,
 };
 
-use crate::i18n::catalog::bot_settings_ux as ux;
-use crate::i18n::catalog::bots as text;
+use crate::i18n::{
+    Language,
+    catalog::{bot_home as hm, bot_settings_ux as ux, bots as text},
+};
 use crate::ui;
+
+pub(super) fn ko_or_en(ko: &'static str, en: &'static str) -> &'static str {
+    if crate::i18n::language() == Language::Ko {
+        ko
+    } else {
+        en
+    }
+}
+
+pub(super) fn schedule_tz_placeholder() -> &'static str {
+    ko_or_en(
+        "시간대 (선택, 예: Asia/Seoul)",
+        "Timezone (optional, e.g. Asia/Seoul)",
+    )
+}
+
+pub(super) fn schedule_tz_local_label() -> &'static str {
+    ko_or_en("로컬 시간대", "Local")
+}
+
+pub(super) fn schedule_edit_heading() -> &'static str {
+    ko_or_en("스케줄 편집", "Edit schedule")
+}
+
+/// Non-blocking notice shown in Bot Settings after runtime/model/workspace changes (`D-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RuntimeChangeNotice {
+    /// Model or effort changed while a Home session is live (applies to new chats unless restarted).
+    ModelOrEffortPendingRestart,
+    /// Agent runtime or linked project changed, resetting the active bot session.
+    SessionReset,
+}
 
 use super::avatar;
 use super::rpc::{
@@ -62,6 +96,8 @@ pub(super) struct SettingsState {
     pub(super) emoji_input: Option<Entity<InputState>>,
     pub(super) model_input: Option<Entity<InputState>>,
     pub(super) workspace_input: Option<Entity<InputState>>,
+    /// Selected linked project / workspace path in the Modal Settings tab (`D-03`).
+    pub(super) workspace: Option<String>,
     pub(super) agent_id: String,
     pub(super) effort: String,
     pub(super) permission_mode: Permission,
@@ -74,10 +110,20 @@ pub(super) struct SettingsState {
     pub(super) sched_name_input: Option<Entity<InputState>>,
     pub(super) sched_cron_input: Option<Entity<InputState>>,
     pub(super) sched_prompt_input: Option<Entity<InputState>>,
+    /// Optional IANA timezone input for adding or editing a schedule (`D-01`).
+    pub(super) sched_tz_input: Option<Entity<InputState>>,
+    /// Schedule ID currently loaded into the form for inline editing (`D-01`).
+    pub(super) sched_editing_id: Option<String>,
     pub(super) avatar_cache: BTreeMap<BotId, Arc<gpui::Image>>,
     /// `BotConfig::updated_at_ms` when `avatar_cache` was populated so unchanged uploads skip `GetBotAvatar`.
     pub(super) avatar_stamp_cache: BTreeMap<BotId, u64>,
     pub(super) saving: bool,
+    /// Monotonic token for the active settings save task so `saving` clears unconditionally when
+    /// the owning save settles (`D-02`).
+    pub(super) save_seq: u64,
+    pub(super) active_save_seq: Option<u64>,
+    /// Non-blocking feedback banner after runtime/model/workspace changes (`D-05`).
+    pub(super) runtime_change_notice: Option<(BotId, RuntimeChangeNotice)>,
     /// The panel's settings list or one of its pages (Orca's settings view).
     pub(super) page: super::settings_root::SettingsPage,
     /// Memory opens on History (from a tidy-up's review) instead of What it knows.
@@ -147,7 +193,28 @@ impl SettingsState {
         self.inline_name_input = None;
         self.inline_name_sub = None;
         self.sched_delete_armed = None;
+        self.sched_editing_id = None;
         self.topic_discard_armed = None;
+    }
+
+    pub(super) fn begin_save(&mut self) -> u64 {
+        self.save_seq = self.save_seq.wrapping_add(1).max(1);
+        let tok = self.save_seq;
+        self.saving = true;
+        self.active_save_seq = Some(tok);
+        tok
+    }
+
+    pub(super) fn finish_save(&mut self, tok: u64) {
+        if self.active_save_seq == Some(tok) || self.active_save_seq.is_none() {
+            self.saving = false;
+            self.active_save_seq = None;
+        }
+    }
+
+    pub(super) fn clear_saving(&mut self) {
+        self.saving = false;
+        self.active_save_seq = None;
     }
 
     pub(super) fn has_dirty_edits(&self, app: &App) -> bool {
@@ -184,7 +251,17 @@ impl SettingsState {
         }
         if self.workspace_input.as_ref().is_some_and(|i| {
             i.read(app).value().as_str() != base.workspace.as_deref().unwrap_or("")
-        }) {
+        }) || self
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            != base
+                .workspace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
             return true;
         }
         self.agent_id != krill_proto::agent::canonical_id(&base.agent_id)
@@ -203,11 +280,18 @@ impl SettingsState {
     }
 
     pub(super) fn sync_from_bot(&mut self, bot: &BotConfig) {
+        let switched = self.synced_bot_id.as_ref() != Some(&bot.id);
         self.synced_bot_id = Some(bot.id.clone());
         self.loaded_bot = Some(bot.clone());
         krill_proto::agent::canonical_id(&bot.agent_id).clone_into(&mut self.agent_id);
         self.effort = bot.effort.clone().unwrap_or_default();
         self.permission_mode = bot.permission_mode;
+        self.workspace = bot
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         self.avatar_color = bot
             .avatar_color
             .as_deref()
@@ -216,6 +300,9 @@ impl SettingsState {
         self.avatar_color_loaded = self.avatar_color;
         self.notifications = bot.notifications;
         self.schedules.clone_from(&bot.schedules);
+        if switched {
+            self.sched_editing_id = None;
+        }
         self.needs_sync_from_bot = true;
         self.force_sync = true;
     }
@@ -229,6 +316,7 @@ impl SettingsState {
             || opt_input_composing(self.sched_name_input.as_ref(), window, app)
             || opt_input_composing(self.sched_cron_input.as_ref(), window, app)
             || opt_input_composing(self.sched_prompt_input.as_ref(), window, app)
+            || opt_input_composing(self.sched_tz_input.as_ref(), window, app)
             || opt_input_composing(self.look_focus_input.as_ref(), window, app)
             || opt_input_composing(self.memory_add_input.as_ref(), window, app)
             || opt_input_composing(self.inline_name_input.as_ref(), window, app)
@@ -256,6 +344,7 @@ impl SettingsState {
                 &self.sched_prompt_input,
                 text::SCHEDULE_PROMPT_PLACEHOLDER.get(),
             ),
+            (&self.sched_tz_input, schedule_tz_placeholder()),
         ];
         for (slot, placeholder) in updates {
             if let Some(input) = slot {
@@ -326,6 +415,11 @@ impl View {
                 InputState::new(window, cx).placeholder(text::SCHEDULE_PROMPT_PLACEHOLDER.get())
             }));
         }
+        if self.settings.sched_tz_input.is_none() {
+            self.settings.sched_tz_input = Some(
+                cx.new(|cx| InputState::new(window, cx).placeholder(schedule_tz_placeholder())),
+            );
+        }
         if self.settings.synced_bot_id.as_ref() != Some(&bot.id) {
             self.settings.sync_from_bot(bot);
         }
@@ -360,40 +454,6 @@ impl View {
                 i.update(cx, |s, cx| s.set_value(v, window, cx));
             }
         }
-    }
-
-    fn pick_settings_workspace(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(text::FIELD_WORKSPACE.get().into()),
-        });
-        let win_handle = window.window_handle();
-        let req_host = self.host.clone();
-        let req_bot = self.selected_bot_id.clone();
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let path_str = path.to_string_lossy().into_owned();
-                win_handle
-                    .update(cx, |_, window, cx| {
-                        this.update(cx, |this, cx| {
-                            if this.host != req_host || this.selected_bot_id != req_bot {
-                                return;
-                            }
-                            if let Some(input) = &this.settings.workspace_input {
-                                input.update(cx, |s, cx| s.set_value(path_str, window, cx));
-                            }
-                            cx.notify();
-                        })
-                        .ok();
-                    })
-                    .ok();
-            }
-        })
-        .detach();
     }
 
     pub(super) fn pick_and_upload_avatar(
@@ -495,7 +555,7 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
-        self.settings.saving = true;
+        let save_tok = self.settings.begin_save();
         self.error = None;
         self.notice = None;
         self.settings_save_task = Some(cx.spawn(async move |this, cx| {
@@ -528,13 +588,12 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.settings.finish_save(save_tok);
                 if this.host != req_host {
+                    cx.notify();
                     return;
                 }
                 let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id);
-                if same_bot {
-                    this.settings.saving = false;
-                }
                 match res {
                     Ok(BotRpcResponse::Bot(updated)) => {
                         this.settings.avatar_cache.remove(&bot_id);
@@ -606,10 +665,14 @@ impl View {
             .workspace_input
             .as_ref()
             .map(|i| i.read(cx).value().trim().to_owned())
-        {
+            .or_else(|| {
+                self.settings
+                    .workspace
+                    .as_deref()
+                    .map(|s| s.trim().to_owned())
+            }) {
             Some(v) if !v.is_empty() => FieldPatch::Set(v),
-            Some(_) => FieldPatch::Clear,
-            None => FieldPatch::Unchanged,
+            Some(_) | None => FieldPatch::Clear,
         };
         let valid_efforts = effort_options_for_model(
             &self.settings.agent_id,
@@ -656,12 +719,14 @@ impl View {
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
         let bot_id_check = params.bot_id.clone();
-        let prev_agent = self
-            .bots
-            .iter()
-            .find(|b| b.id == params.bot_id)
-            .map(|b| krill_proto::agent::canonical_id(&b.agent_id).to_owned());
-        self.settings.saving = true;
+        let prev_bot = self.bots.iter().find(|b| b.id == params.bot_id);
+        let prev_agent = prev_bot.map(|b| krill_proto::agent::canonical_id(&b.agent_id).to_owned());
+        let prev_workspace = prev_bot
+            .and_then(|b| b.workspace.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let save_tok = self.settings.begin_save();
         self.error = None;
         self.notice = None;
         self.settings_save_task = Some(cx.spawn(async move |this, cx| {
@@ -684,23 +749,28 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.settings.finish_save(save_tok);
                 if this.host != req_host {
+                    cx.notify();
                     return;
                 }
                 let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id_check);
-                if same_bot {
-                    this.settings.saving = false;
-                }
                 match res {
                     Ok((updated, extras_err)) => {
                         let provider_changed = prev_agent.as_deref().is_some_and(|prev| {
                             prev != krill_proto::agent::canonical_id(&updated.agent_id)
                         });
+                        let next_workspace = updated
+                            .workspace
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let workspace_changed = prev_workspace.as_deref() != next_workspace;
                         if same_bot {
                             this.settings.sync_from_bot(&updated);
                         }
-                        if provider_changed {
-                            if same_bot {
+                        if provider_changed || workspace_changed {
+                            if provider_changed && same_bot {
                                 this.settings.agent_models = None;
                                 this.settings.models_loading_for = None;
                                 this.settings.models_task = None;
@@ -730,6 +800,65 @@ impl View {
         cx.notify();
     }
 
+    /// Loads an existing schedule into the Add/Edit form for inline editing (`D-01`).
+    pub fn start_edit_schedule(
+        &mut self,
+        sched: &BotScheduleConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.sched_editing_id = Some(sched.id.clone());
+        self.settings.sched_delete_armed = None;
+        if let Some(i) = &self.settings.sched_name_input {
+            let v = sched.name.clone();
+            i.update(cx, |s, cx| s.set_value(v, window, cx));
+        }
+        if let Some(i) = &self.settings.sched_cron_input {
+            let v = sched.cron.clone();
+            i.update(cx, |s, cx| s.set_value(v, window, cx));
+        }
+        if let Some(i) = &self.settings.sched_prompt_input {
+            let v = sched.prompt.clone();
+            i.update(cx, |s, cx| s.set_value(v, window, cx));
+        }
+        if let Some(i) = &self.settings.sched_tz_input {
+            let v = sched.timezone.clone().unwrap_or_default();
+            i.update(cx, |s, cx| s.set_value(v, window, cx));
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Cancels an in-progress schedule edit and clears the form inputs (`D-01`).
+    pub fn cancel_edit_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.sched_editing_id = None;
+        for i in [
+            &self.settings.sched_name_input,
+            &self.settings.sched_cron_input,
+            &self.settings.sched_prompt_input,
+            &self.settings.sched_tz_input,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            i.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Triggers an immediate run of `schedule_id` via `BotRpcRequest::RunScheduleNow` (`D-01`).
+    pub fn run_schedule_now(&mut self, bot_id: BotId, schedule_id: String, cx: &mut Context<Self>) {
+        self.home_rpc(
+            BotRpcRequest::RunScheduleNow {
+                bot_id,
+                schedule_id,
+            },
+            Some(hm::RUN_QUEUED.get()),
+            cx,
+        );
+    }
+
     pub fn add_schedule(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
         if self.settings.saving {
             return;
@@ -752,20 +881,35 @@ impl View {
             .as_ref()
             .map(|i| i.read(cx).value().trim().to_owned())
             .unwrap_or_default();
+        let timezone = self
+            .settings
+            .sched_tz_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_owned())
+            .filter(|s| !s.is_empty());
         if name.is_empty() || cron.is_empty() || prompt.is_empty() {
             self.error = Some(SharedString::from(text::ERR_EMPTY_SCHEDULE.get()));
             cx.notify();
             return;
         }
         let mut next = self.settings.schedules.clone();
-        next.push(BotScheduleConfig {
-            id: format!("sched-{}", now_unix_ms()),
-            name,
-            cron,
-            prompt,
-            enabled: true,
-            timezone: None,
-        });
+        if let Some(edit_id) = self.settings.sched_editing_id.as_deref()
+            && let Some(slot) = next.iter_mut().find(|s| s.id == edit_id)
+        {
+            slot.name = name;
+            slot.cron = cron;
+            slot.prompt = prompt;
+            slot.timezone = timezone;
+        } else {
+            next.push(BotScheduleConfig {
+                id: format!("sched-{}", now_unix_ms()),
+                name,
+                cron,
+                prompt,
+                enabled: true,
+                timezone,
+            });
+        }
         self.persist_schedules(bot_id, next, true, cx);
     }
 
@@ -798,6 +942,9 @@ impl View {
     }
 
     pub fn remove_schedule(&mut self, bot_id: BotId, schedule_id: &str, cx: &mut Context<Self>) {
+        if self.settings.sched_editing_id.as_deref() == Some(schedule_id) {
+            self.settings.sched_editing_id = None;
+        }
         let mut next = self.settings.schedules.clone();
         next.retain(|s| s.id != schedule_id);
         self.persist_schedules(bot_id, next, false, cx);
@@ -835,7 +982,7 @@ impl View {
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
         let bot_id_check = params.bot_id.clone();
-        self.settings.saving = true;
+        let save_tok = self.settings.begin_save();
         self.error = None;
         self.notice = None;
         let up_bot = bot_id_check.clone();
@@ -857,18 +1004,18 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.settings.finish_save(save_tok);
                 if this.host != req_host {
+                    cx.notify();
                     return;
                 }
                 let same_bot = this.selected_bot_id.as_ref() == Some(&bot_id_check);
-                if same_bot {
-                    this.settings.saving = false;
-                }
                 match res {
                     Ok(BotRpcResponse::Bot(updated)) => {
                         if same_bot {
                             this.settings.schedules.clone_from(&updated.schedules);
                             if clear_inputs {
+                                this.settings.sched_editing_id = None;
                                 let handle = this.window_handle;
                                 clear_input_on_window(
                                     &mut this.settings.sched_name_input,
@@ -882,6 +1029,11 @@ impl View {
                                 );
                                 clear_input_on_window(
                                     &mut this.settings.sched_prompt_input,
+                                    handle,
+                                    cx,
+                                );
+                                clear_input_on_window(
+                                    &mut this.settings.sched_tz_input,
                                     handle,
                                     cx,
                                 );
@@ -1246,35 +1398,65 @@ impl View {
                                     .map(|i| Input::new(i).small()),
                             ),
                     )
-                    .child(
+                    .child({
+                        let current_ws = self
+                            .settings
+                            .workspace_input
+                            .as_ref()
+                            .map(|i| i.read(cx).value().trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| self.settings.workspace.clone());
+                        let (current_idx, choices) = super::settings_root::linked_project_choices(
+                            &self.available_projects,
+                            current_ws.as_deref(),
+                            text::SV_NONE.get(),
+                        );
+                        let menu_choices: Vec<(usize, SharedString)> = choices
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (_, label))| (i, label.clone()))
+                            .collect();
+                        let paths: Vec<Option<String>> =
+                            choices.into_iter().map(|(p, _)| p).collect();
+                        let ent = cx.entity();
                         div()
                             .flex_1()
                             .min_w(px(240.))
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(ui::field_label(text::FIELD_WORKSPACE.get(), None, p))
+                            .child(ui::field_label(text::SV_LINKED_PROJECT.get(), None, p))
+                            .child(super::settings_root::row_select(
+                                "bots-settings-linked-project-select",
+                                text::SV_LINKED_PROJECT.get(),
+                                current_idx,
+                                menu_choices,
+                                |b| {
+                                    b.small().w_full().debug_selector(|| {
+                                        "bots-settings-linked-project-select".into()
+                                    })
+                                },
+                                move |idx, window, cx| {
+                                    let Some(next_path) = paths.get(idx).cloned() else {
+                                        return;
+                                    };
+                                    ent.update(cx, |this, cx| {
+                                        this.settings.workspace.clone_from(&next_path);
+                                        if let Some(input) = &this.settings.workspace_input {
+                                            let val = next_path.unwrap_or_default();
+                                            input.update(cx, |s, cx| s.set_value(val, window, cx));
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            ))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .children(self.settings.workspace_input.as_ref().map(|i| {
-                                        div().flex_1().min_w_0().child(Input::new(i).small())
-                                    }))
-                                    .child(
-                                        ui::secondary(
-                                            "bots-settings-pick-workspace",
-                                            text::CHOOSE_FOLDER.get(),
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.pick_settings_workspace(window, cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    ),
+                                    .text_size(ui::TEXT_2XS)
+                                    .text_color(p.muted_foreground)
+                                    .child(text::SV_LINKED_PROJECT_DESC.get()),
+                            )
+                    }),
             )
             .child(
                 div()
@@ -1393,10 +1575,19 @@ impl View {
             for (idx, sched) in self.settings.schedules.iter().enumerate() {
                 let sid_toggle = sched.id.clone();
                 let sid_del = sched.id.clone();
+                let sid_run = sched.id.clone();
+                let sched_for_edit = sched.clone();
                 let bid_toggle = bot.id.clone();
                 let bid_del = bot.id.clone();
+                let bid_run = bot.id.clone();
                 let aria_lbl = format!("{} ({})", sched.name, text::ENABLE_LABEL.get());
                 let armed_del = self.settings.sched_delete_armed.as_deref() == Some(&sched.id);
+                let tz_label = sched
+                    .timezone
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| schedule_tz_local_label().to_owned(), ToOwned::to_owned);
                 sched_list = sched_list.child(
                     div()
                         .w_full()
@@ -1419,8 +1610,9 @@ impl View {
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .child(
                                             div()
                                                 .text_size(ui::TEXT_XS)
@@ -1432,7 +1624,8 @@ impl View {
                                             p,
                                             ui::BadgeTone::Muted,
                                             sched.cron.clone(),
-                                        )),
+                                        ))
+                                        .child(ui::badge(p, ui::BadgeTone::Muted, tz_label)),
                                 )
                                 .child(
                                     div()
@@ -1443,6 +1636,36 @@ impl View {
                         )
                         .child(
                             ui::controls()
+                                .child(
+                                    ui::ghost(
+                                        SharedString::from(format!("bots-sched-run-{idx}")),
+                                        hm::RUN_NOW.get(),
+                                    )
+                                    .debug_selector(move || format!("bots-sched-run-{idx}"))
+                                    .disabled(self.settings.saving || bot.paused)
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.run_schedule_now(
+                                                bid_run.clone(),
+                                                sid_run.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    ui::ghost(
+                                        SharedString::from(format!("bots-sched-edit-{idx}")),
+                                        text::SV_EDIT.get(),
+                                    )
+                                    .debug_selector(move || format!("bots-sched-edit-{idx}"))
+                                    .disabled(self.settings.saving)
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.start_edit_schedule(&sched_for_edit, window, cx);
+                                        },
+                                    )),
+                                )
                                 .child({
                                     let ent = cx.entity();
                                     ui::switch(
@@ -1485,6 +1708,7 @@ impl View {
             }
         }
 
+        let is_editing_sched = self.settings.sched_editing_id.is_some();
         let schedules_card = ui::card(p)
             .debug_selector(|| "bots-settings-schedules-card".into())
             .flex()
@@ -1520,6 +1744,13 @@ impl View {
                                     .min_w(px(120.))
                                     .max_w_full()
                                     .child(Input::new(i).small())
+                            }))
+                            .children(self.settings.sched_tz_input.as_ref().map(|i| {
+                                div()
+                                    .flex_1()
+                                    .min_w(px(150.))
+                                    .max_w_full()
+                                    .child(Input::new(i).small())
                             })),
                     )
                     .child(
@@ -1533,13 +1764,32 @@ impl View {
                                     .as_ref()
                                     .map(|i| div().flex_1().min_w_0().child(Input::new(i).small())),
                             )
+                            .when(is_editing_sched, |d| {
+                                d.child(
+                                    ui::ghost("bots-sched-cancel-edit", text::CANCEL.get())
+                                        .debug_selector(|| "bots-sched-cancel-edit".into())
+                                        .disabled(self.settings.saving)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_edit_schedule(window, cx);
+                                        })),
+                                )
+                            })
                             .child(
-                                ui::secondary("bots-sched-add", text::SCHEDULE_ADD_BTN.get())
-                                    .debug_selector(|| "bots-sched-add".into())
-                                    .disabled(self.settings.saving)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                ui::secondary(
+                                    "bots-sched-add",
+                                    if is_editing_sched {
+                                        text::SAVE.get()
+                                    } else {
+                                        text::SCHEDULE_ADD_BTN.get()
+                                    },
+                                )
+                                .debug_selector(|| "bots-sched-add".into())
+                                .disabled(self.settings.saving)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.add_schedule(bot_id_sched_add.clone(), cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             );
@@ -1678,6 +1928,126 @@ mod tests {
                 alpha.schedules.len(),
                 1,
                 "stale completion from previous host must not mutate current host bots"
+            );
+            assert!(
+                !v.settings.saving,
+                "D-02: settings.saving must clear unconditionally when save task settles"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn d01_schedule_edit_preserves_id_and_timezone_and_d03_workspace_change_retires_sessions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_id = BotId::new("sched-ws-bot").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "Alpha", "claude", 1_700_000_000_000).unwrap();
+        bot.workspace = Some("/work/repo-a".to_owned());
+        bot.schedules = vec![BotScheduleConfig {
+            id: "sched-existing".to_owned(),
+            name: "Morning".to_owned(),
+            cron: "0 9 * * *".to_owned(),
+            prompt: "Summarize".to_owned(),
+            enabled: false,
+            timezone: Some("Asia/Seoul".to_owned()),
+        }];
+        let bots_state = Arc::new(Mutex::new(vec![bot]));
+        let bs = bots_state.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bs.lock().unwrap().clone())),
+            BotRpcRequest::UpdateBot(params) => {
+                let mut list = bs.lock().unwrap();
+                let target = list.iter_mut().find(|b| b.id == params.bot_id).unwrap();
+                if let Some(schedules) = &params.schedules {
+                    target.schedules.clone_from(schedules);
+                }
+                match &params.workspace {
+                    FieldPatch::Set(w) => target.workspace = Some(w.clone()),
+                    FieldPatch::Clear => target.workspace = None,
+                    FieldPatch::Unchanged => {}
+                }
+                Ok(BotRpcResponse::Bot(Box::new(target.clone())))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.run_until_parked();
+
+        // D-01: load existing schedule into edit form, update name & timezone, preserve ID & enabled=false.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.confirm_select_bot(bot_id.clone(), cx);
+                let cur = v.selected_bot().unwrap().clone();
+                v.ensure_settings_inputs(&cur, window, cx);
+                let existing = cur.schedules[0].clone();
+                v.start_edit_schedule(&existing, window, cx);
+                assert_eq!(
+                    v.settings.sched_editing_id.as_deref(),
+                    Some("sched-existing")
+                );
+                assert_eq!(
+                    v.settings
+                        .sched_tz_input
+                        .as_ref()
+                        .map(|i| i.read(cx).value().to_string()),
+                    Some("Asia/Seoul".to_owned())
+                );
+                if let Some(i) = &v.settings.sched_name_input {
+                    i.update(cx, |s, cx| s.set_value("Evening".to_owned(), window, cx));
+                }
+                if let Some(i) = &v.settings.sched_tz_input {
+                    i.update(cx, |s, cx| s.set_value("UTC".to_owned(), window, cx));
+                }
+                v.add_schedule(bot_id.clone(), cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        view.read_with(vcx, |v, _| {
+            assert!(v.settings.sched_editing_id.is_none());
+            assert_eq!(v.settings.schedules.len(), 1);
+            let s = &v.settings.schedules[0];
+            assert_eq!(s.id, "sched-existing");
+            assert_eq!(s.name, "Evening");
+            assert_eq!(s.timezone.as_deref(), Some("UTC"));
+            assert!(!s.enabled, "editing must preserve existing enabled flag");
+        });
+
+        // D-03: changing workspace via Modal save_bot_settings must retire cached bot_sessions.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.bot_sessions.push(krill_proto::bots::BotSessionSummary {
+                    session_id: krill_proto::SessionId(99),
+                    bot_id: bot_id.clone(),
+                    link_id: None,
+                    pid: 123,
+                    live: true,
+                    working: false,
+                    label: "Alpha".to_owned(),
+                    created_at_ms: 1_700_000_000_000,
+                    kind: krill_proto::bots::BotSessionKind::Home,
+                    last_error: None,
+                });
+                v.settings.workspace = Some("/work/repo-b".to_owned());
+                if let Some(i) = &v.settings.workspace_input {
+                    i.update(cx, |s, cx| {
+                        s.set_value("/work/repo-b".to_owned(), window, cx);
+                    });
+                }
+                v.save_bot_settings(bot_id.clone(), cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        view.read_with(vcx, |v, _| {
+            assert!(
+                v.bot_sessions.iter().all(|s| s.bot_id != bot_id),
+                "D-03: workspace change in Modal settings must retire cached bot_sessions"
             );
         });
     }
