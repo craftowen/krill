@@ -807,7 +807,12 @@ impl Shell {
             && thread.title != "Main thread"
             && !thread.title.trim().is_empty()
         {
-            return Some(format!("{group_name} · {}", thread.title));
+            let title = if thread.title == "New thread" {
+                text::GRP_THREAD_NEW.get()
+            } else {
+                thread.title.as_str()
+            };
+            return Some(format!("{group_name} · {title}"));
         }
         Some(group_name.to_owned())
     }
@@ -2898,6 +2903,8 @@ impl Shell {
                 let selected = active_tid == Some(thr.thread_id.as_str());
                 let label = if thr.title.trim().is_empty() || thr.title == "Main thread" {
                     text::GRP_THREAD_MAIN.get().to_owned()
+                } else if thr.title == "New thread" {
+                    text::GRP_THREAD_NEW.get().to_owned()
                 } else {
                     thr.title.clone()
                 };
@@ -2925,6 +2932,8 @@ impl Shell {
                         let thr = &threads[idx];
                         let label = if thr.title.trim().is_empty() || thr.title == "Main thread" {
                             text::GRP_THREAD_MAIN.get().to_owned()
+                        } else if thr.title == "New thread" {
+                            text::GRP_THREAD_NEW.get().to_owned()
                         } else {
                             thr.title.clone()
                         };
@@ -3354,17 +3363,22 @@ impl Shell {
         now: u64,
         p: &ui::Palette,
     ) -> gpui::Stateful<gpui::Div> {
-        let age = ui::format_short_time_ago_secs(msg.created_at_ms / 1000, now / 1000);
+        let age = ui::format_short_time_ago_secs_localized(msg.created_at_ms / 1000, now / 1000);
+        // E-02: Align via a flex column (`flex_col().items_end()`) matching 1:1 chat's `user_col`,
+        // instead of a flex row (`flex().justify_end()`), so Taffy measures `SelectableText`
+        // against definite available width rather than probing narrow min-content width (~170px).
         div()
             .id(SharedString::from(format!("grp-owner-{}", msg.message_id)))
             .w_full()
             .min_w_0()
             .flex()
-            .justify_end()
+            .flex_col()
+            .items_end()
             .child(
                 div()
+                    .debug_selector(|| "grp-owner-bubble".into())
                     .min_w_0()
-                    .max_w(px(540.))
+                    .max_w(gpui::relative(0.80))
                     .overflow_hidden()
                     .px_3p5()
                     .py_2p5()
@@ -3391,7 +3405,6 @@ impl Shell {
                             .min_w_0()
                             .text_size(ui::TEXT_MD)
                             .text_color(p.foreground)
-                            .whitespace_normal()
                             .child(gpui_component::SelectableText::new(
                                 SharedString::from(format!(
                                     "grp-owner-text-{pid}-{}",
@@ -3449,7 +3462,7 @@ impl Shell {
         } else if !is_member {
             text::GRP_MEMBER_REMOVED.get().to_owned()
         } else {
-            ui::format_short_time_ago_secs(msg.created_at_ms / 1000, now / 1000)
+            ui::format_short_time_ago_secs_localized(msg.created_at_ms / 1000, now / 1000)
         };
 
         let msg_id_toggle = msg.message_id.clone();
@@ -4683,6 +4696,7 @@ impl Shell {
                                     .debug_selector(|| "group-composer-stop".into())
                                     .icon(Icon::default().data(ui::icons::STOP_SQUARE_SVG))
                                     .tooltip(text::GROUP_STOP_BTN.get())
+                                    .accessibility_label(text::GROUP_STOP_BTN.get())
                                     .secondary()
                                     .rounded(px(999.))
                                     .disabled(stopping_all)
@@ -4699,6 +4713,7 @@ impl Shell {
                                 .debug_selector(|| "group-composer-send".into())
                                 .icon(IconName::ArrowUp)
                                 .tooltip(ctext::SEND.get())
+                                .accessibility_label(text::GRP_SEND_BTN.get())
                                 .primary()
                                 .rounded(px(999.))
                                 .disabled(!can_send)
@@ -5493,5 +5508,53 @@ mod tests {
             None
         );
         assert_eq!(draft_to_restore_after_failed_send("", ""), None);
+    }
+
+    #[gpui::test]
+    fn e02_e05_group_owner_bubble_compact_height_and_new_thread_localized(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render, Window};
+
+        struct OwnerBubbleHarness {
+            msg: BotGroupMessage,
+        }
+        impl Render for OwnerBubbleHarness {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let p = ui::palette(cx);
+                div().w(px(760.)).h(px(400.)).flex().flex_col().p_4().child(
+                    Shell::render_owner_message(1, &self.msg, 1_700_000_005_000, p),
+                )
+            }
+        }
+
+        let prev_lang = krill_app_core::i18n::language();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            krill_app_core::i18n::set_language(krill_app_core::i18n::Language::Ko, cx);
+        });
+        let msg = BotGroupMessage {
+            message_id: "m-e02".into(),
+            group_id: "grp-1".into(),
+            thread_id: "thr-1".into(),
+            sender_id: "owner".into(),
+            sender_name: "owner".into(),
+            body: "두 번째 스레드 테스트 메시지입니다.".into(),
+            created_at_ms: 1_700_000_000_000,
+            mentions: Vec::new(),
+            in_progress: false,
+        };
+        let (_view, vcx) = cx.add_window_view(|_, _| OwnerBubbleHarness { msg });
+        vcx.run_until_parked();
+        let bounds = vcx
+            .debug_bounds("grp-owner-bubble")
+            .expect("owner bubble bounds must be measured");
+        assert!(
+            bounds.size.height < px(80.),
+            "E-02: 1-line Korean group owner bubble must stay compact (<80px, not 170px), got {:?}",
+            bounds.size
+        );
+        assert_eq!(text::GRP_THREAD_NEW.get(), "새 스레드");
+        cx.update(|cx| krill_app_core::i18n::set_language(prev_lang, cx));
     }
 }

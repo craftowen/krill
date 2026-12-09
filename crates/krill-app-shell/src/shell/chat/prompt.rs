@@ -597,6 +597,7 @@ impl Shell {
         let pane = dispatch.pane;
         let session = dispatch.session;
         let pending_id = dispatch.pending_id;
+        let local_slash = dispatch.local_slash;
         let prompt_text = dispatch.submitted_payload.clone();
         let host_name: Option<String> = match &key.0 {
             krill_app_core::hosts::HostId::Local => {
@@ -630,11 +631,19 @@ impl Shell {
             match res {
                 Ok(krill_proto::bots::BotRpcResponse::Ok) => {
                     // Daemon already completed `deliver_and_confirm_submit` synchronously.
-                    // Release `prompt_tasks` immediately and mark the optimistic bubble `Queued`
-                    // so follow-up messages are never blocked waiting for JSONL flush; the active
-                    // chat poller + immediate poll below will reconcile it into the transcript.
+                    // Release `prompt_tasks` immediately and mark the optimistic bubble `Submitted`
+                    // (NOT `Queued`, so idle/accepted prompts never show `"대기열에 등록됨 X"`).
+                    // For local slash commands like `/clear`, confirm immediately.
                     this.update(cx, |this, cx| {
-                        this.mark_pending_prompt_queued(&task_key, pending_id, cx);
+                        if local_slash {
+                            this.chat.prompt_tasks.remove(&task_key);
+                            this.chat.prompt_failed.remove(&task_key);
+                            this.chat.prompt_error_messages.remove(&task_key);
+                            this.confirm_pending_prompt(&task_key, pending_id);
+                            cx.notify();
+                        } else {
+                            this.mark_pending_prompt_submitted(&task_key, pending_id, cx);
+                        }
                         if this.layout.pane_exists(pane) {
                             this.poll_session_chat(pane, session, cx);
                         }
@@ -672,7 +681,16 @@ impl Shell {
                             this.on_chat_session_rebound(&host, session, new_sid, cx);
                             (host.clone(), new_sid)
                         };
-                        this.mark_pending_prompt_queued(&rebound_key, pending_id, cx);
+                        if local_slash {
+                            this.chat.prompt_tasks.remove(&task_key);
+                            this.chat.prompt_tasks.remove(&rebound_key);
+                            this.chat.prompt_failed.remove(&rebound_key);
+                            this.chat.prompt_error_messages.remove(&rebound_key);
+                            this.confirm_pending_prompt(&rebound_key, pending_id);
+                            cx.notify();
+                        } else {
+                            this.mark_pending_prompt_submitted(&rebound_key, pending_id, cx);
+                        }
                         let poll_pane = this.chat_pane(&rebound_key).unwrap_or(pane);
                         this.poll_session_chat(poll_pane, new_sid, cx);
                         this.refresh_bots_for_host(&host, true, cx);

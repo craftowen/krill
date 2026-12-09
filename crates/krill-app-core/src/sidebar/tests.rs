@@ -8457,6 +8457,98 @@ fn set_bot_sessions_rebuilds_hidden_bot_worktrees(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn linked_project_bot_session_is_excluded_from_projects_section(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    let project_path = PathBuf::from("/workspace/dummy-project");
+    let bot_meta = krill_ui::bot_types::BotSessionMeta {
+        bot_id: krill_proto::bots::BotId::new("bot-haesol").unwrap(),
+        bot_name: "해솔 감사봇".into(),
+        emoji: None,
+        avatar_color: None,
+    };
+
+    // Seed local project with 1 regular session + 1 linked-project bot session (worktree)
+    // + 1 cwd-only bot session + 1 loose bot session, plus a remote linked-project bot session.
+    let regular_session = session(10, AgentState::Done, Some("/workspace/dummy-project"));
+    let bot_wt_session = session(11, AgentState::Working, Some("/workspace/dummy-project"));
+    let mut bot_cwd_session = session(12, AgentState::Done, None);
+    bot_cwd_session.cwd = Some(PathBuf::from("/workspace/bot-cwd-only"));
+    let bot_loose_session = session(13, AgentState::Done, None);
+
+    view.update(vcx, |s, cx| {
+        s.snapshot = Snapshot {
+            sessions: vec![
+                regular_session.clone(),
+                bot_wt_session.clone(),
+                bot_cwd_session.clone(),
+                bot_loose_session.clone(),
+            ],
+            trees: BTreeMap::from([(project_path.clone(), vec![project_path.clone()])]),
+        };
+        s.rebuild(cx);
+        s.set_remote_snapshot_for_test(
+            "audit-remote",
+            HostStatus::Connected,
+            Snapshot {
+                sessions: vec![session(21, AgentState::Done, Some("/remote/demo-proj"))],
+                trees: BTreeMap::from([(
+                    PathBuf::from("/remote/demo-proj"),
+                    vec![PathBuf::from("/remote/demo-proj")],
+                )]),
+            },
+            cx,
+        );
+        s.set_bot_sessions(
+            HostId::Local,
+            BTreeMap::from([
+                (SessionId(11), bot_meta.clone()),
+                (SessionId(12), bot_meta.clone()),
+                (SessionId(13), bot_meta.clone()),
+            ]),
+            cx,
+        );
+        s.set_bot_sessions(
+            HostId::Remote("audit-remote".into()),
+            BTreeMap::from([(SessionId(21), bot_meta)]),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+
+    view.read_with(vcx, |s, _| {
+        let session_ids: Vec<SessionId> = s
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Session(sess, _) => Some(sess.id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            session_ids.contains(&SessionId(10)),
+            "regular project session must stay visible in Projects: {session_ids:?}"
+        );
+        for leaked in [SessionId(11), SessionId(12), SessionId(13), SessionId(21)] {
+            assert!(
+                !session_ids.contains(&leaked),
+                "B-01: bot session {leaked:?} must NEVER leak into Projects rows: {session_ids:?}"
+            );
+        }
+        assert!(
+            !s.rows.iter().any(|r| matches!(r, Row::Loose)),
+            "B-01: loose bot session must not spawn a Loose group in Projects"
+        );
+        assert!(
+            !s.rows.iter().any(
+                |r| matches!(r, Row::Folder(p) if p == &PathBuf::from("/workspace/bot-cwd-only"))
+            ),
+            "B-01: cwd-only bot session must not spawn a Folder row in Projects"
+        );
+    });
+}
+
+#[gpui::test]
 fn remote_worktree_hides_and_ignores_local_pin_and_rename(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));

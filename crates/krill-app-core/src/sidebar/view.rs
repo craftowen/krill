@@ -3157,6 +3157,7 @@ impl Sidebar {
             .aria_label(text::PROJECTS.get())
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .py_1()
             .child(content)
     }
@@ -3602,6 +3603,7 @@ impl Render for Sidebar {
                 div()
                     .id("sidebar-header")
                     .debug_selector(|| "sidebar-header".into())
+                    .flex_none()
                     .h(ui::SIDEBAR_HEADER_HEIGHT)
                     .pl_3()
                     .pr_1p5()

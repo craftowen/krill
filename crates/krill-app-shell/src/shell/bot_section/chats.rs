@@ -85,7 +85,8 @@ impl Shell {
         } else if chat.working && (!foldable || open) {
             None
         } else {
-            (chat.at_ms > 0).then(|| ui::format_short_time_ago_secs(chat.at_ms / 1000, now_secs()))
+            (chat.at_ms > 0)
+                .then(|| ui::format_short_time_ago_secs_localized(chat.at_ms / 1000, now_secs()))
         };
         let display_title: SharedString = if chat.home {
             text::SB_HOME_CHAT_EXACT.get().into()
@@ -487,7 +488,7 @@ impl Shell {
             AgentState::Done
         };
         let age = (worker.at_ms > 0)
-            .then(|| ui::format_short_time_ago_secs(worker.at_ms / 1000, now_secs()));
+            .then(|| ui::format_short_time_ago_secs_localized(worker.at_ms / 1000, now_secs()));
         div()
             .id(SharedString::from(elem_id))
             .debug_selector(move || sel.clone())
