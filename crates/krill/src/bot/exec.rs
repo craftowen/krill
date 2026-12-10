@@ -17,10 +17,10 @@ use krill_proto::bots::catalog::{
 use krill_proto::bots::home::append_memory_fact;
 use krill_proto::bots::package::{BotPackageExportOptions, import_bot_zip};
 use krill_proto::bots::{
-    AskAdvice, AskAdviceCode, BotConfig, BotId, BotItem, BotItemDecision, BotItemLink,
-    BotItemStatus, BotItemsPage, BotMcpAuthKind, BotMcpToolConfig, BotRpcRequest, BotRpcResponse,
-    BotScheduleConfig, BotSlug, CreateBotItemParams, CreateBotParams, CreateBotV2Params,
-    FieldPatch, GoogleServicesConfig, MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams,
+    AskAdvice, AskAdviceCode, BotConfig, BotGroupReplyAudience, BotId, BotItem, BotItemDecision,
+    BotItemLink, BotItemStatus, BotItemsPage, BotMcpAuthKind, BotMcpToolConfig, BotRpcRequest,
+    BotRpcResponse, BotScheduleConfig, BotSlug, CreateBotItemParams, CreateBotParams,
+    CreateBotV2Params, FieldPatch, GoogleServicesConfig, MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams,
     UpdateBotItemParams, UpdateBotParams, bot_item_ask_advice, bot_item_ask_advice_without,
     validate_bot_slug,
 };
@@ -517,19 +517,68 @@ where
             bot,
             item_id,
             text,
-            option_index,
+            option_indices,
             decision_id,
             request_id,
+            skip_remaining,
             json,
         } => {
             let (_, qualified) = qualify_item_id(client, bot.as_deref(), &item_id)?;
-            let resp = client.call(BotRpcRequest::AnswerBotItem {
-                item_id: qualified,
-                answer_text: text,
-                option_index,
-                decision_id,
-                request_id,
-            })?;
+            let (answer_text, option_index, use_extended) = if option_indices.len() > 1 {
+                let fetched = client.call(BotRpcRequest::GetBotItem {
+                    item_id: qualified.clone(),
+                })?;
+                let BotRpcResponse::Item(item) = fetched else {
+                    return Err(CliError::fail("unexpected reply for GetBotItem"));
+                };
+                let decision =
+                    resolve_answer_decision(&item, decision_id.as_deref()).ok_or_else(|| {
+                        CliError::usage(format!(
+                            "item '{}' has no matching decision for multiple --option flags",
+                            item.uid
+                        ))
+                    })?;
+                let mut labels = Vec::with_capacity(option_indices.len());
+                for &idx in &option_indices {
+                    let Some(label) = usize::try_from(idx)
+                        .ok()
+                        .and_then(|i| decision.options.get(i))
+                    else {
+                        return Err(CliError::usage(format!(
+                            "--option {idx} out of range (decision has {} options)",
+                            decision.options.len()
+                        )));
+                    };
+                    labels.push(label.as_str());
+                }
+                let joined = labels.join(", ");
+                let combined = match text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(extra) => format!("{joined}\n{extra}"),
+                    None => joined,
+                };
+                (Some(combined), None, true)
+            } else {
+                (text, option_indices.first().copied(), skip_remaining)
+            };
+            let req = if use_extended {
+                BotRpcRequest::AnswerBotItemWithOptions {
+                    item_id: qualified,
+                    answer_text,
+                    option_index,
+                    decision_id,
+                    request_id,
+                    skip_remaining,
+                }
+            } else {
+                BotRpcRequest::AnswerBotItem {
+                    item_id: qualified,
+                    answer_text,
+                    option_index,
+                    decision_id,
+                    request_id,
+                }
+            };
+            let resp = client.call(req)?;
             let BotRpcResponse::Item(item) = resp else {
                 return Err(CliError::fail("unexpected reply for AnswerBotItem"));
             };
@@ -1173,15 +1222,29 @@ where
             sender,
             text,
             reply_mode,
+            to_bot,
             json,
         } => {
-            let resp = client.call(BotRpcRequest::SendGroupMessage {
-                group_id,
-                thread_id,
-                sender: sender.unwrap_or_else(|| "owner".to_owned()),
-                text,
-                reply_mode,
-            })?;
+            let sender = sender.unwrap_or_else(|| "owner".to_owned());
+            let req = if let Some(target_bot) = to_bot {
+                let bot_id = resolve_bot_id(client, &target_bot)?;
+                BotRpcRequest::SendGroupMessageWithAudience {
+                    group_id,
+                    thread_id,
+                    sender,
+                    text,
+                    audience: BotGroupReplyAudience::Bot { bot_id },
+                }
+            } else {
+                BotRpcRequest::SendGroupMessage {
+                    group_id,
+                    thread_id,
+                    sender,
+                    text,
+                    reply_mode,
+                }
+            };
+            let resp = client.call(req)?;
             match resp {
                 BotRpcResponse::GroupMessagePosted {
                     message,
@@ -2936,6 +2999,26 @@ fn list_filtered_items_page(
         total_count,
         unseen_count,
     })
+}
+
+fn resolve_answer_decision<'a>(
+    item: &'a BotItem,
+    decision_id: Option<&str>,
+) -> Option<&'a BotItemDecision> {
+    if let Some((ev_raw, dec_raw)) = decision_id.and_then(|s| s.trim().split_once(':'))
+        && let (Ok(ev_id), Ok(dec_idx)) = (ev_raw.parse::<u64>(), dec_raw.parse::<usize>())
+    {
+        return item
+            .events
+            .iter()
+            .find(|e| e.id == ev_id)
+            .and_then(|e| e.decisions.get(dec_idx));
+    }
+    item.events
+        .iter()
+        .rev()
+        .find(|e| !e.decisions.is_empty())
+        .and_then(|e| e.decisions.first())
 }
 
 fn resolve_reply_file_paths(files: Vec<String>) -> Result<Vec<String>, CliError> {

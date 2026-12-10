@@ -127,6 +127,31 @@ pub(super) fn tidy_run(entry: &krill_proto::bots::BotMemoryHistoryEntry) -> Tidy
     }
 }
 
+/// Derives valid effort levels for an Antigravity (`agy`) model from the daemon's discovered
+/// `ListAgentModels` catalog. Returns `vec![""]` (unsupported) for standalone models with no
+/// `<family>-<effort>` variants in `choices`.
+pub(super) fn agy_effort_options_from_choices(
+    choices: &[krill_proto::bots::BotAgentModel],
+    model_id: &str,
+) -> Vec<&'static str> {
+    const ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+    let (family, _) = krill_proto::agent::strip_agy_effort_suffix(model_id.trim());
+    let mut out = vec![""];
+    if family.is_empty() {
+        return out;
+    }
+    for &lvl in ORDER {
+        let present = choices.iter().any(|m| {
+            let (cand_fam, cand_lvl) = krill_proto::agent::strip_agy_effort_suffix(&m.id);
+            cand_fam == family && cand_lvl == Some(lvl)
+        });
+        if present {
+            out.push(lvl);
+        }
+    }
+    out
+}
+
 impl View {
     pub(super) fn render_settings_subpage(
         &mut self,
@@ -356,12 +381,40 @@ impl View {
                     .map_or_else(|| id.to_owned(), |m| m.label.clone())
             },
         );
-        let effort_options = effort_options_for_model(runtime_canon, current.as_deref());
+        let effort_options = if runtime_canon == "agy"
+            && let Some(cur_id) = current.as_deref()
+            && !choices.is_empty()
+        {
+            agy_effort_options_from_choices(&choices, cur_id)
+        } else {
+            effort_options_for_model(runtime_canon, current.as_deref())
+        };
         let supports_effort = effort_options.len() > 1;
         // The agent's own list is still on its way: show it on the trigger (DESK-20).
         let models_loading = self.settings.models_loading_for.as_deref() == Some(runtime_canon);
+        let model_notice: Option<SharedString> = if choices.is_empty()
+            && !models_loading
+            && crate::agent_models::prefers_discovered(runtime_canon)
+        {
+            self.settings
+                .agent_models
+                .as_ref()
+                .filter(|(a, _)| krill_proto::agent::canonical_id(a) == runtime_canon)
+                .and_then(|(_, found)| found.reason.clone())
+                .or_else(|| {
+                    self.settings
+                        .models_error
+                        .as_ref()
+                        .filter(|(a, _)| krill_proto::agent::canonical_id(a) == runtime_canon)
+                        .map(|(_, err)| err.clone())
+                })
+                .map(Into::into)
+        } else {
+            None
+        };
         let this = cx.weak_entity();
         let bot_id_model = bot.id.clone();
+        let choices_for_menu = choices.clone();
         let model_button = Button::new("bot-settings-agent-model")
             .debug_selector(|| "bot-settings-agent-model".into())
             .outline()
@@ -379,22 +432,53 @@ impl View {
                 let pick = |choice: Option<String>| {
                     let this = this.clone();
                     let bot_id = bot_id_model.clone();
+                    let choices_snapshot = choices_for_menu.clone();
                     move |_: &ClickEvent, _: &mut Window, cx: &mut gpui::App| {
                         let choice = choice.clone();
+                        let choices_snapshot = choices_snapshot.clone();
                         this.update(cx, |v, cx| {
                             let Some(params) =
                                 v.bots.iter().find(|b| b.id == bot_id).map(|current| {
                                     // Clear any separate effort override that is unsupported for
-                                    // the newly selected model (including suffixed `agy` models).
+                                    // the newly selected model (including Default or standalone
+                                    // `agy` models so stale effort never stays attached).
                                     let canon = krill_proto::agent::canonical_id(&current.agent_id);
-                                    let valid_efforts =
-                                        effort_options_for_model(canon, choice.as_deref());
-                                    let clear_effort = current
+                                    let has_effort = current
                                         .effort
                                         .as_deref()
                                         .map(str::trim)
-                                        .filter(|e| !e.is_empty())
-                                        .is_some_and(|e| !valid_efforts.contains(&e));
+                                        .is_some_and(|e| !e.is_empty());
+                                    let clear_effort = if canon == "agy" {
+                                        if !has_effort {
+                                            false
+                                        } else if let Some(cid) = choice.as_deref() {
+                                            let valid = if choices_snapshot.is_empty() {
+                                                effort_options_for_model(canon, Some(cid))
+                                            } else {
+                                                agy_effort_options_from_choices(
+                                                    &choices_snapshot,
+                                                    cid,
+                                                )
+                                            };
+                                            current
+                                                .effort
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .is_some_and(|e| !valid.contains(&e))
+                                        } else {
+                                            // Switching `agy` back to Default must clear effort.
+                                            true
+                                        }
+                                    } else {
+                                        let valid_efforts =
+                                            effort_options_for_model(canon, choice.as_deref());
+                                        current
+                                            .effort
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|e| !e.is_empty())
+                                            .is_some_and(|e| !valid_efforts.contains(&e))
+                                    };
                                     UpdateBotParams {
                                         model: choice.clone().map_or(
                                             krill_proto::bots::FieldPatch::Clear,
@@ -514,6 +598,44 @@ impl View {
                         d.child(div().flex_1().min_w(px(120.)).child(effort_select))
                     }),
             )
+            .children(model_notice.map(|msg| {
+                let retry_agent = runtime_canon.to_owned();
+                div()
+                    .id("bot-settings-agent-models-notice")
+                    .debug_selector(|| "bot-settings-agent-models-notice".into())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(p.muted_foreground)
+                            .child(msg),
+                    )
+                    .child(
+                        div()
+                            .id("bot-settings-agent-models-retry")
+                            .debug_selector(|| "bot-settings-agent-models-retry".into())
+                            .role(gpui::Role::Button)
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .flex_none()
+                            .text_size(ui::TEXT_XS)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .underline()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.agent_models = None;
+                                this.settings.models_error = None;
+                                this.settings.models_retry_after.remove(&retry_agent);
+                                this.ensure_agent_models(&retry_agent, cx);
+                            }))
+                            .child(text::RETRY.get()),
+                    )
+            }))
             .child(if has_overrides {
                 div()
                     .id("bot-settings-agent-use-defaults")
@@ -569,6 +691,7 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         let agent = canon.to_owned();
         self.settings.models_loading_for = Some(agent.clone());
         self.settings.models_task = Some(cx.spawn(async move |this, cx| {
@@ -580,7 +703,8 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.host != req_host
+                if this.host_gen != origin_host_gen
+                    || this.host != req_host
                     || this.settings.models_loading_for.as_deref() != Some(agent.as_str())
                 {
                     return;
@@ -590,9 +714,18 @@ impl View {
                 match reply {
                     Ok(BotRpcResponse::AgentModels(models)) => {
                         this.settings.models_retry_after.remove(&agent);
+                        this.settings.models_error = None;
                         this.settings.agent_models = Some((agent, models));
                     }
-                    _ => {
+                    Ok(_) => {
+                        this.settings.models_error =
+                            Some((agent.clone(), super::rpc::unexpected_response_error()));
+                        this.settings
+                            .models_retry_after
+                            .insert(agent, super::now_unix_ms().saturating_add(10_000));
+                    }
+                    Err(err) => {
+                        this.settings.models_error = Some((agent.clone(), err));
                         // Back off briefly instead of permanently caching an empty list on transient errors.
                         this.settings
                             .models_retry_after

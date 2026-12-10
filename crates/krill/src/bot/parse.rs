@@ -152,9 +152,10 @@ pub(crate) enum BotCommand {
         bot: Option<String>,
         item_id: String,
         text: Option<String>,
-        option_index: Option<u32>,
+        option_indices: Vec<u32>,
         decision_id: Option<String>,
         request_id: Option<String>,
+        skip_remaining: bool,
         json: bool,
     },
     ItemsComment {
@@ -342,6 +343,7 @@ pub(crate) enum BotCommand {
         sender: Option<String>,
         text: String,
         reply_mode: Option<BotGroupReplyMode>,
+        to_bot: Option<String>,
         json: bool,
     },
     GroupsStop {
@@ -2242,13 +2244,16 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
         "answer" => {
             let mut item_id: Option<String> = None;
             let mut text: Option<String> = None;
-            let mut option_index: Option<u32> = None;
+            let mut option_indices: Vec<u32> = Vec::new();
             let mut decision_id: Option<String> = None;
             let mut request_id: Option<String> = None;
+            let mut skip_remaining = false;
             let mut idx = 0usize;
             while let Some(arg) = tail.get(idx) {
                 if arg == "--json" {
                     json = true;
+                } else if arg == "--skip-remaining" {
+                    skip_remaining = true;
                 } else if let Some(val) = take_opt(tail, &mut idx, "--bot")? {
                     bot = Some(val.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--text")? {
@@ -2260,7 +2265,9 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                     let n = val
                         .parse::<u32>()
                         .map_err(|_| CliError::usage("--option must be a non-negative integer"))?;
-                    option_index = Some(n);
+                    if !option_indices.contains(&n) {
+                        option_indices.push(n);
+                    }
                 } else if let Some(val) = take_opt(tail, &mut idx, "--decision-id")? {
                     decision_id = Some(val.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--request-id")? {
@@ -2278,7 +2285,7 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
             }
             let item_id =
                 item_id.ok_or_else(|| CliError::usage("items answer requires <item-id>"))?;
-            if text.as_ref().is_none_or(|t| t.trim().is_empty()) && option_index.is_none() {
+            if text.as_ref().is_none_or(|t| t.trim().is_empty()) && option_indices.is_empty() {
                 return Err(CliError::usage(
                     "items answer requires --text <str> (or <text>) or --option <idx>",
                 ));
@@ -2287,9 +2294,10 @@ fn parse_items(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
                 bot: bot.or_else(|| default_bot.map(str::to_owned)),
                 item_id,
                 text,
-                option_index,
+                option_indices,
                 decision_id,
                 request_id,
+                skip_remaining,
                 json,
             })
         }
@@ -2933,6 +2941,7 @@ fn parse_groups(args: &[String], default_bot: Option<&str>) -> Result<BotCommand
             let mut sender: Option<String> = None;
             let mut text: Option<String> = None;
             let mut reply_mode: Option<BotGroupReplyMode> = None;
+            let mut to_bot: Option<String> = None;
             let mut json = false;
             let mut idx = 0usize;
             while let Some(arg) = tail.get(idx) {
@@ -2946,6 +2955,8 @@ fn parse_groups(args: &[String], default_bot: Option<&str>) -> Result<BotCommand
                     text = Some(val.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--reply-mode")? {
                     reply_mode = Some(parse_reply_mode(val)?);
+                } else if let Some(val) = take_opt(tail, &mut idx, "--to-bot")? {
+                    to_bot = Some(val.to_owned());
                 } else if !arg.starts_with('-') && group_id.is_none() {
                     group_id = Some(arg.clone());
                 } else if !arg.starts_with('-') && text.is_none() {
@@ -2962,12 +2973,28 @@ fn parse_groups(args: &[String], default_bot: Option<&str>) -> Result<BotCommand
             let text = text
                 .filter(|t| !t.trim().is_empty())
                 .ok_or_else(|| CliError::usage("groups send requires <message> or --text <str>"))?;
+            if reply_mode == Some(BotGroupReplyMode::Selected) && to_bot.is_none() {
+                return Err(CliError::usage(
+                    "groups send --reply-mode selected requires --to-bot <bot>",
+                ));
+            }
+            if to_bot.is_some()
+                && matches!(
+                    reply_mode,
+                    Some(BotGroupReplyMode::Mentions | BotGroupReplyMode::All)
+                )
+            {
+                return Err(CliError::usage(
+                    "groups send --to-bot cannot be combined with --reply-mode mentions|all",
+                ));
+            }
             Ok(BotCommand::GroupsSend {
                 group_id,
                 thread_id,
                 sender: sender.or_else(|| default_bot.map(ToOwned::to_owned)),
                 text,
                 reply_mode,
+                to_bot,
                 json,
             })
         }

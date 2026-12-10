@@ -24,7 +24,46 @@ use krill_proto::screen::Msg as _;
 use crate::remote::Target;
 
 const IO_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Budget for RPCs that may wake/start a bot session (exceeds daemon `PREAMBLE_SERIAL_WAIT = 32s`).
+const IO_WAKE_READ_TIMEOUT: Duration = Duration::from_secs(50);
+/// Budget for group messages that may wake multiple member bots sequentially.
+const IO_GROUP_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn unwrap_capabilities(mut req: &BotRpcRequest) -> &BotRpcRequest {
+    while let BotRpcRequest::WithCapabilities { request, .. } = req {
+        req = request;
+    }
+    req
+}
+
+pub(crate) fn read_timeout_for(req: &BotRpcRequest) -> Duration {
+    match unwrap_capabilities(req) {
+        BotRpcRequest::SendGroupMessage { .. }
+        | BotRpcRequest::SendGroupMessageWithAudience { .. } => IO_GROUP_READ_TIMEOUT,
+        BotRpcRequest::SendBotChatPrompt { .. }
+        | BotRpcRequest::AnswerBotItem { .. }
+        | BotRpcRequest::AnswerBotItemWithOptions { .. }
+        | BotRpcRequest::StartBotSession { .. }
+        | BotRpcRequest::StartSuggestion { .. }
+        | BotRpcRequest::RunScheduleNow { .. }
+        | BotRpcRequest::DecideAccessRequest { .. }
+        | BotRpcRequest::RedeemPairingCode { .. }
+        | BotRpcRequest::RetryBotKickoff { .. }
+        | BotRpcRequest::SendBotRunAgain { .. }
+        | BotRpcRequest::SendBotMail { .. }
+        | BotRpcRequest::ResetBotChat { .. } => IO_WAKE_READ_TIMEOUT,
+        _ => IO_READ_TIMEOUT,
+    }
+}
+
+fn map_socket_io_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(io::ErrorKind::TimedOut, "timed out")
+    } else {
+        err
+    }
+}
 
 pub(crate) const USAGE: &str = "\
 usage: krill [--host <user@host>] bot <subcommand> [options]
@@ -78,7 +117,7 @@ Items Inbox:
                  | update <item-id> [--status <st>] [--note <text>] [--title <t>] [--body <b>] [--done-means <d>]
                           [--comment <c> | --comment-file <path>] [--close-note <n>] [--snooze <until>|--unsnooze]
                           [--ask <q> | --question <q> [--option <opt>... [--recommended <idx>] [--multi]]]
-                 | answer <item-id> [--text <str> | --option <idx>] [--decision-id <id>] [--request-id <id>]
+                 | answer <item-id> [--text <str> | --option <idx>...] [--decision-id <id>] [--request-id <id>] [--skip-remaining]
                  | comment <item-id> (<text> | --text <text> | --text-file <path>) [--author <name>]
                  | snooze <item-id> <until> | unsnooze <item-id>
                  | link <item-id> (<dispatch|pr|url|file> <target> | <kind>:<target>)
@@ -100,7 +139,7 @@ Look Around, Schedules, Sessions & Messaging:
           | update <id> [--name <n>] [--description <d>] [--members <a,b>]
           | rm <id> | reorder <id1,id2,...> | new-thread <id> [--title <t>]
           | read <id> [--thread <tid>] [--limit <N>]
-          | send <id> [--thread <tid>] [--from <sender>] [--reply-mode mentions|all|selected] <msg>
+          | send <id> [--thread <tid>] [--from <sender>] [--reply-mode mentions|all|selected] [--to-bot <bot>] <msg>
           | stop <id> [--thread <tid>]] [--json]
 
 Connectors, Tracker Routing, Composio & Access:
@@ -178,6 +217,31 @@ impl DaemonBotClient {
         Self { target, conn: None }
     }
 
+    #[cfg(all(test, unix))]
+    fn with_test_stream(stream: std::os::unix::net::UnixStream) -> Self {
+        Self {
+            target: Target::establish(None).unwrap_or_else(|_| unreachable!()),
+            conn: Some(Connection {
+                stream,
+                server: krill_proto::ipc::ServerHello {
+                    proto_min: 1,
+                    proto_max: 1,
+                    features: FEAT_CONTROL | FEAT_BOTS,
+                    instance_id: 0,
+                    build: "test".to_owned(),
+                },
+                daemon_identity: None,
+                machine_identity: None,
+                negotiated: krill_proto::ipc::Negotiated {
+                    proto: 1,
+                    features: FEAT_CONTROL | FEAT_BOTS,
+                },
+                launched: false,
+                holder_status: None,
+            }),
+        }
+    }
+
     fn ensure_connected(&mut self) -> Result<&mut Connection, CliError> {
         if self.conn.is_none() {
             let hello = daemon::client_hello(ClientRole::Cli, "krill-bot");
@@ -217,37 +281,61 @@ pub(crate) fn format_session_refusal(
     refusal.message_en(host.or(Some("this computer")))
 }
 
+#[derive(Debug)]
+struct SendOnceError {
+    err: CliError,
+    capability_fallback: bool,
+}
+
+impl From<CliError> for SendOnceError {
+    fn from(err: CliError) -> Self {
+        Self {
+            err,
+            capability_fallback: false,
+        }
+    }
+}
+
 impl DaemonBotClient {
-    fn send_once(&mut self, request: &BotRpcRequest) -> Result<BotRpcResponse, CliError> {
+    fn send_once(&mut self, request: &BotRpcRequest) -> Result<BotRpcResponse, SendOnceError> {
         let encoded = Request::Bot(request.clone())
             .encode()
             .map_err(|e| CliError::fail(format!("encode bot request: {e}")))?;
+        let read_timeout = read_timeout_for(request);
         let conn = self.ensure_connected()?;
+        conn.stream
+            .set_read_timeout(Some(read_timeout))
+            .map_err(|e| CliError::fail(e.to_string()))?;
         if let Err(err) = conn.stream.write_all(&encoded) {
             self.conn = None;
-            return Err(CliError::fail(format!("send bot request to krilld: {err}")));
+            let err = map_socket_io_error(err);
+            return Err(CliError::fail(format!("send bot request to krilld: {err}")).into());
         }
         let frame = match ipc::read_frame(&mut conn.stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 self.conn = None;
-                return Err(CliError::fail("krilld closed connection before replying"));
+                return Err(CliError::fail("krilld closed connection before replying").into());
             }
             Err(err) => {
                 self.conn = None;
-                return Err(CliError::fail(format!("read bot reply from krilld: {err}")));
+                let err = map_socket_io_error(err);
+                return Err(CliError::fail(format!("read bot reply from krilld: {err}")).into());
             }
         };
         let reply = Reply::decode(frame.0, &frame.1)
             .map_err(|e| CliError::fail(format!("decode bot reply: {e}")))?;
         match reply {
-            Reply::Bot(BotRpcResponse::Error(msg)) => Err(CliError::fail(msg)),
-            Reply::Bot(BotRpcResponse::SessionRefused(refusal)) => Err(CliError::fail(
-                format_session_refusal(&refusal, self.target.host()),
-            )),
+            Reply::Bot(BotRpcResponse::Error(msg)) => Err(CliError::fail(msg).into()),
+            Reply::Bot(BotRpcResponse::SessionRefused(refusal)) => {
+                Err(CliError::fail(format_session_refusal(&refusal, self.target.host())).into())
+            }
             Reply::Bot(resp) => Ok(resp),
-            Reply::Failed(failure) => Err(CliError::fail(failure.to_string())),
-            _ => Err(CliError::fail("unexpected non-bot reply from krilld")),
+            Reply::Failed(failure) => Err(SendOnceError {
+                capability_fallback: matches!(failure, krill_proto::control::Failure::BadRequest),
+                err: CliError::fail(failure.to_string()),
+            }),
+            _ => Err(CliError::fail("unexpected non-bot reply from krilld").into()),
         }
     }
 }
@@ -267,11 +355,16 @@ impl BotClient for DaemonBotClient {
                     .collect(),
                 request: Box::new(request.clone()),
             };
-            if let Ok(resp) = self.send_once(&wrapped) {
-                return Ok(resp);
+            match self.send_once(&wrapped) {
+                Ok(resp) => return Ok(resp),
+                Err(SendOnceError {
+                    capability_fallback: true,
+                    ..
+                }) => {}
+                Err(SendOnceError { err, .. }) => return Err(err),
             }
         }
-        self.send_once(&request)
+        self.send_once(&request).map_err(|e| e.err)
     }
 }
 

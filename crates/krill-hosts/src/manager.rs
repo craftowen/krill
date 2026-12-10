@@ -28,7 +28,7 @@ const OFFLINE_BACKOFF: Duration = Duration::from_secs(60);
 /// 살아 있는 터널에서 요청이 이만큼 잇달아 시간 초과될 때만 터널을 내린다.
 /// 한 번에 내리면 느린 원격(Windows git 감시 등)마다 ssh를 새로 맺는다: 2026-12-03 tp-pc에서 한 시간에 약 775회.
 /// 정말 멈춘 터널은 이 횟수를 채우거나 ssh `ServerAlive`가 끊어 `reap_dead_tunnel`이 거둔다.
-const TIMEOUTS_BEFORE_TUNNEL_DROP: u32 = 3;
+const TIMEOUTS_BEFORE_TUNNEL_DROP: u32 = 5;
 /// SSH 인증 실패(잠긴 `ssh-agent`·키 미등록·암호 필요) 전용 느린 지수 백오프: 2분 → 5분 → 10분 상한.
 /// 원격 fail2ban/CrowdSec이 사용자 IP를 차단하지 않도록 빠른 네트워크 재시도와 분리한다.
 const AUTH_BACKOFF_SCHEDULE: [Duration; 3] = [

@@ -22,7 +22,7 @@ use crate::i18n::catalog::bot_settings_ux as ux;
 use crate::i18n::catalog::bots as text;
 use crate::ui;
 
-use super::rpc::call_checked;
+use super::rpc::{call_checked, call_checked_on};
 use super::{
     OpenSession, View, clear_input_on_window, opt_input_composing, opt_textarea_composing,
 };
@@ -58,6 +58,8 @@ const SYNC_BOT_CONFIG: u8 = 1 << 3;
 )]
 pub(super) struct SoulMemoryState {
     pub(super) loaded_bot_id: Option<BotId>,
+    pub(super) soul_loaded_ok: bool,
+    pub(super) memory_loaded_ok: bool,
     pub(super) soul_loaded: String,
     pub(super) memory_loaded: String,
     pub(super) soul_input: Option<Entity<TextareaState>>,
@@ -120,9 +122,19 @@ impl SoulMemoryState {
         active
     }
 
+    pub(super) fn is_soul_loaded(&self, bot_id: &BotId) -> bool {
+        self.loaded_bot_id.as_ref() == Some(bot_id) && self.soul_loaded_ok
+    }
+
+    pub(super) fn is_memory_loaded(&self, bot_id: &BotId) -> bool {
+        self.loaded_bot_id.as_ref() == Some(bot_id) && self.memory_loaded_ok
+    }
+
     pub(super) fn set_loaded(&mut self, soul: String, memory: String) {
         self.soul_loaded = soul;
         self.memory_loaded = memory;
+        self.soul_loaded_ok = false;
+        self.memory_loaded_ok = false;
         self.request_sync(SYNC_SOUL | SYNC_MEMORY);
         self.deletion_violation = None;
         self.armed_forget = None;
@@ -131,6 +143,8 @@ impl SoulMemoryState {
 
     pub(super) fn reset_for_bot_switch(&mut self) {
         self.loaded_bot_id = None;
+        self.soul_loaded_ok = false;
+        self.memory_loaded_ok = false;
         self.config_bot_id = None;
         self.soul_loaded.clear();
         self.memory_loaded.clear();
@@ -176,6 +190,10 @@ impl SoulMemoryState {
             same_bot && (self.saving_soul_content.is_some() || self.has_unsaved_soul_edits(app));
         let memory_dirty = same_bot && self.has_unsaved_memory_edits(app);
         let editing_fact_active = same_bot && self.editing_fact.is_some();
+        if !same_bot {
+            self.soul_loaded_ok = false;
+            self.memory_loaded_ok = false;
+        }
         self.loaded_bot_id = Some(bot_id.clone());
         if !memory_dirty && !editing_fact_active {
             self.deletion_violation = None;
@@ -183,6 +201,7 @@ impl SoulMemoryState {
             self.editing_fact = None;
         }
         if let Some(s) = soul {
+            self.soul_loaded_ok = true;
             if !same_bot || self.saving_soul_content.is_none() {
                 self.soul_loaded = s;
             }
@@ -191,6 +210,7 @@ impl SoulMemoryState {
             }
         }
         if let Some(m) = memory {
+            self.memory_loaded_ok = true;
             self.memory_loaded = m;
             if !memory_dirty {
                 self.request_sync(SYNC_MEMORY);
@@ -492,6 +512,9 @@ impl View {
         content: String,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.soul_memory.is_soul_loaded(&bot_id) {
+            return false;
+        }
         if self.soul_memory.busy {
             // Queue latest unsaved SOUL edit while a prior save is in flight so rapid
             // blur/tab/back navigation never drops final changes (`BOT-22`), while returning
@@ -580,7 +603,7 @@ impl View {
         clear_quick_add: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.soul_memory.busy {
+        if self.soul_memory.busy || !self.soul_memory.is_memory_loaded(&bot_id) {
             return false;
         }
         if let Err(violation) = validate_memory_edit(&self.soul_memory.memory_loaded, &content) {
@@ -1382,6 +1405,7 @@ impl View {
         let rpc = self.rpc.clone();
         let origin_host_gen = self.host_gen;
         let req_host = self.host.clone();
+        let host_name = self.refusal_host_name();
         let bot_id_key = bot_id.clone();
         self.soul_memory.look_around_running.insert(bot_id.clone());
         self.error = None;
@@ -1390,7 +1414,11 @@ impl View {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    call_checked(&rpc, &BotRpcRequest::RunLookAround { bot_id: bot_id_bg })
+                    call_checked_on(
+                        &rpc,
+                        &BotRpcRequest::RunLookAround { bot_id: bot_id_bg },
+                        host_name.as_deref(),
+                    )
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -1741,7 +1769,9 @@ impl View {
                     .child(
                         ui::secondary("bots-save-soul", text::SAVE_SOUL_BTN.get())
                             .debug_selector(|| "bots-save-soul".into())
-                            .disabled(self.soul_memory.busy)
+                            .disabled(
+                                self.soul_memory.busy || !self.soul_memory.is_soul_loaded(&bot.id),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let content = this
                                     .soul_memory
@@ -1826,7 +1856,10 @@ impl View {
                     .child(
                         ui::secondary("bots-save-memory", text::SAVE_MEMORY_BTN.get())
                             .debug_selector(|| "bots-save-memory".into())
-                            .disabled(self.soul_memory.busy)
+                            .disabled(
+                                self.soul_memory.busy
+                                    || !self.soul_memory.is_memory_loaded(&bot.id),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let content = this
                                     .soul_memory
@@ -2681,7 +2714,7 @@ impl View {
                                                 .debug_selector(move || {
                                                     format!("bots-suggestion-start-{sidx}")
                                                 })
-                                                .disabled(self.soul_memory.busy)
+                                                .disabled(self.soul_memory.busy || bot.paused)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.start_suggestion(
                                                         bot_start.clone(),

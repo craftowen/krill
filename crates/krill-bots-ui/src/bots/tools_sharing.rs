@@ -1305,7 +1305,8 @@ impl View {
                                         bot_id: id,
                                         kickoff: None,
                                         host: req_host.clone(),
-                                        warning: None,
+                                        warning: (!partial_errors.is_empty())
+                                            .then(|| super::join_errors(&partial_errors)),
                                         bot: first_bot.map(Box::new),
                                         as_draft: false,
                                     });

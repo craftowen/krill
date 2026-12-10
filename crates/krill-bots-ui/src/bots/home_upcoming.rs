@@ -129,10 +129,23 @@ pub(super) fn automation_rows(
 }
 
 /// Like [`automation_rows`], wording any schedule run refusal for `host_name`.
+#[cfg(test)]
 pub(super) fn automation_rows_on(
     bot: &BotConfig,
     up: Option<&BotUpcoming>,
     looking: bool,
+    look_error: Option<&str>,
+    host_name: Option<&str>,
+    now: u64,
+) -> Vec<AutoRow> {
+    automation_rows_on_with_tidy(bot, up, looking, false, look_error, host_name, now)
+}
+
+pub(super) fn automation_rows_on_with_tidy(
+    bot: &BotConfig,
+    up: Option<&BotUpcoming>,
+    looking: bool,
+    tidy_running: bool,
     look_error: Option<&str>,
     host_name: Option<&str>,
     now: u64,
@@ -146,8 +159,12 @@ pub(super) fn automation_rows_on(
             title: text::HM_TIDY_MEMORY.get().to_owned(),
             on: bot.memory_tidy.enabled,
             failed: None,
-            running: false,
-            next_at: ahead(up.and_then(|u| u.tidy_next_ms)),
+            running: tidy_running,
+            next_at: if tidy_running {
+                None
+            } else {
+                ahead(up.and_then(|u| u.tidy_next_ms))
+            },
             exact_next: false,
             last_at: up.and_then(|u| u.tidy_last_ms),
             interval_secs: bot.memory_tidy.interval_secs,
@@ -393,7 +410,9 @@ impl View {
         let req_bot = bot_id.clone();
         self.error = None;
         self.notice = None;
-        self.items.home_rpc_task = Some(cx.spawn(async move |this, cx| {
+        self.items.home_rpc_seq = self.items.home_rpc_seq.wrapping_add(1).max(1);
+        let task_id = self.items.home_rpc_seq;
+        let task = cx.spawn(async move |this, cx| {
             let (res, up) = cx
                 .background_executor()
                 .spawn(async move {
@@ -406,6 +425,7 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.items.home_rpc_tasks.remove(&task_id);
                 if this.host != req_host || this.items.rpc_gen != req_gen {
                     return;
                 }
@@ -440,7 +460,8 @@ impl View {
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.items.home_rpc_tasks.insert(task_id, task);
     }
 
     fn run_row_action(&mut self, bot: &BotConfig, action: RowAction, cx: &mut Context<Self>) {
@@ -566,7 +587,9 @@ impl View {
                 let tick = this.update(cx, |this, cx| {
                     if this.group_panel.active {
                         // Group panel has no single-bot `GetBotUpcoming`, but needs minute
-                        // ticks so expired snoozes leave `Group::Snoozed` (`BOT-37`).
+                        // ticks so expired snoozes leave `Group::Snoozed` (`BOT-37`) and newly
+                        // created or answered group items stay fresh.
+                        this.refresh_group_panel_items(cx);
                         cx.notify();
                         return None;
                     }
@@ -631,10 +654,11 @@ impl View {
     /// The bot's Automations rows as Home shows them.
     pub(super) fn home_automation_rows(&self, bot: &BotConfig, now: u64) -> Vec<AutoRow> {
         let host_name = self.refusal_host_name();
-        automation_rows_on(
+        automation_rows_on_with_tidy(
             bot,
             self.items.upcoming.as_ref(),
             self.soul_memory.is_looking_around(&bot.id),
+            self.soul_memory.tidy_running,
             self.items.look_error.as_deref(),
             host_name.as_deref(),
             now,
@@ -1174,11 +1198,13 @@ impl View {
                         d.invisible()
                             .group_hover("bot-home-suggestions-head", gpui::Styled::visible)
                     })
-                    .child(
+                    .child({
+                        let bot_paused = bot.paused;
                         Button::new("bot-home-look-now")
                             .debug_selector(|| "bot-home-look-now".into())
                             .ghost()
                             .xsmall()
+                            .disabled(bot_paused && !looking)
                             .icon(
                                 Icon::new(if looking {
                                     IconName::LoaderCircle
@@ -1197,12 +1223,12 @@ impl View {
                                         this.items.folds.remove("suggestions");
                                     }
                                     cx.notify();
-                                } else {
+                                } else if !bot_paused {
                                     this.items.look_steps_open = true;
                                     this.look_now(look_bot.clone(), cx);
                                 }
-                            })),
-                    ),
+                            }))
+                    }),
             );
         let mut section = div()
             .debug_selector(|| "bot-home-suggestions-section".into())
@@ -1215,7 +1241,11 @@ impl View {
         }
         // Orca `BotLookSteps`: while looking around, show compact progress steps under the header.
         if looking && self.items.look_steps_open {
-            let sources = super::View::added_connectors(bot);
+            let enabled_set = bot.connectors.enabled_sources();
+            let sources: Vec<_> = super::View::added_connectors(bot)
+                .into_iter()
+                .filter(|s| enabled_set.contains(s))
+                .collect();
             let mut steps = div()
                 .debug_selector(|| "bot-home-look-steps".into())
                 .mx_2()
@@ -1413,15 +1443,19 @@ impl View {
                     .gap_1()
                     .opacity(if hovered { 1.0 } else { 0.72 })
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
+                    .child({
+                        let bot_paused = bot.paused;
                         ui::secondary(SharedString::from(start_sel.clone()), hm::START.get())
                             .debug_selector(move || start_sel.clone())
                             .xsmall()
+                            .disabled(bot_paused)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.start_suggestion(start_bot.clone(), start_id.clone(), cx);
-                            })),
-                    )
+                                if !bot_paused {
+                                    this.start_suggestion(start_bot.clone(), start_id.clone(), cx);
+                                }
+                            }))
+                    })
                     .child(
                         Button::new(SharedString::from(dismiss_sel.clone()))
                             .debug_selector(move || dismiss_sel.clone())
