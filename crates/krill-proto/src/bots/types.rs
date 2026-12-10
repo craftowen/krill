@@ -2244,89 +2244,95 @@ fn chars_match_prefix_ascii_ci(slice: &[char], prefix: &[char]) -> bool {
 }
 
 /// Korean honorifics / plural markers that may directly follow a bot name before a particle
-/// (e.g. `@개발봇님`, `@개발봇님이`, `@코드 리뷰어님한테`).
-const KOREAN_HONORIFICS: &[&str] = &["님들", "님", "씨", "들"];
+/// (encoded as Unicode scalar values to keep `krill-proto` free of non-English string literals).
+const KOREAN_HONORIFICS: &[&[u32]] = &[
+    &[0xB2D8, 0xB4E4], // 님들
+    &[0xB2D8],         // 님
+    &[0xC528],         // 씨
+    &[0xB4E4],         // 들
+];
 
 /// Common Korean postpositions/particles (조사) and vocative suffixes attached directly to a
 /// mentioned name without whitespace, ordered longest-first for greedy matching.
-const KOREAN_PARTICLES: &[&str] = &[
-    "에게서는",
-    "한테서는",
-    "에게서도",
-    "한테서도",
-    "께서는",
-    "께서도",
-    "에게서",
-    "한테서",
-    "에게는",
-    "한테는",
-    "에게도",
-    "한테도",
-    "에서는",
-    "에서도",
-    "으로는",
-    "으로도",
-    "이라도",
-    "이라고",
-    "이라서",
-    "이지만",
-    "이시여",
-    "께서",
-    "께는",
-    "께도",
-    "에게",
-    "한테",
-    "에서",
-    "으로",
-    "이랑",
-    "이나",
-    "이야",
-    "이여",
-    "하고",
-    "처럼",
-    "같이",
-    "보다",
-    "까지",
-    "부터",
-    "마저",
-    "조차",
-    "밖에",
-    "라고",
-    "라도",
-    "라서",
-    "만큼",
-    "대로",
-    "은",
-    "는",
-    "이",
-    "가",
-    "을",
-    "를",
-    "의",
-    "에",
-    "께",
-    "도",
-    "만",
-    "과",
-    "와",
-    "로",
-    "아",
-    "야",
-    "여",
-    "랑",
-    "나",
-    "뿐",
+const KOREAN_PARTICLES: &[&[u32]] = &[
+    &[0xC5D0, 0xAC8C, 0xC11C, 0xB294], // 에게서는
+    &[0xD55C, 0xD14C, 0xC11C, 0xB294], // 한테서는
+    &[0xC5D0, 0xAC8C, 0xC11C, 0xB3C4], // 에게서도
+    &[0xD55C, 0xD14C, 0xC11C, 0xB3C4], // 한테서도
+    &[0xAED8, 0xC11C, 0xB294],         // 께서는
+    &[0xAED8, 0xC11C, 0xB3C4],         // 께서도
+    &[0xC5D0, 0xAC8C, 0xC11C],         // 에게서
+    &[0xD55C, 0xD14C, 0xC11C],         // 한테서
+    &[0xC5D0, 0xAC8C, 0xB294],         // 에게는
+    &[0xD55C, 0xD14C, 0xB294],         // 한테는
+    &[0xC5D0, 0xAC8C, 0xB3C4],         // 에게도
+    &[0xD55C, 0xD14C, 0xB3C4],         // 한테도
+    &[0xC5D0, 0xC11C, 0xB294],         // 에서는
+    &[0xC5D0, 0xC11C, 0xB3C4],         // 에서도
+    &[0xC73C, 0xB85C, 0xB294],         // 으로는
+    &[0xC73C, 0xB85C, 0xB3C4],         // 으로도
+    &[0xC774, 0xB77C, 0xB3C4],         // 이라도
+    &[0xC774, 0xB77C, 0xACE0],         // 이라고
+    &[0xC774, 0xB77C, 0xC11C],         // 이라서
+    &[0xC774, 0xC9C0, 0xB9CC],         // 이지만
+    &[0xC774, 0xC2DC, 0xC5EC],         // 이시여
+    &[0xAED8, 0xC11C],                 // 께서
+    &[0xAED8, 0xB294],                 // 께는
+    &[0xAED8, 0xB3C4],                 // 께도
+    &[0xC5D0, 0xAC8C],                 // 에게
+    &[0xD55C, 0xD14C],                 // 한테
+    &[0xC5D0, 0xC11C],                 // 에서
+    &[0xC73C, 0xB85C],                 // 으로
+    &[0xC774, 0xB791],                 // 이랑
+    &[0xC774, 0xB098],                 // 이나
+    &[0xC774, 0xC57C],                 // 이야
+    &[0xC774, 0xC5EC],                 // 이여
+    &[0xD558, 0xACE0],                 // 하고
+    &[0xCC98, 0xB7FC],                 // 처럼
+    &[0xAC19, 0xC774],                 // 같이
+    &[0xBCF4, 0xB2E4],                 // 보다
+    &[0xAE4C, 0xC9C0],                 // 까지
+    &[0xBD80, 0xD130],                 // 부터
+    &[0xB9C8, 0xC800],                 // 마저
+    &[0xC870, 0xCC28],                 // 조차
+    &[0xBC16, 0xC5D0],                 // 밖에
+    &[0xB77C, 0xACE0],                 // 라고
+    &[0xB77C, 0xB3C4],                 // 라도
+    &[0xB77C, 0xC11C],                 // 라서
+    &[0xB9CC, 0xD07C],                 // 만큼
+    &[0xB300, 0xB85C],                 // 대로
+    &[0xC740],                         // 은
+    &[0xB294],                         // 는
+    &[0xC774],                         // 이
+    &[0xAC00],                         // 가
+    &[0xC744],                         // 을
+    &[0xB97C],                         // 를
+    &[0xC758],                         // 의
+    &[0xC5D0],                         // 에
+    &[0xAED8],                         // 께
+    &[0xB3C4],                         // 도
+    &[0xB9CC],                         // 만
+    &[0xACFC],                         // 과
+    &[0xC640],                         // 와
+    &[0xB85C],                         // 로
+    &[0xC544],                         // 아
+    &[0xC57C],                         // 야
+    &[0xC5EC],                         // 여
+    &[0xB791],                         // 랑
+    &[0xB098],                         // 나
+    &[0xBFD0],                         // 뿐
 ];
 
-fn starts_with_str(slice: &[char], pat: &str) -> Option<usize> {
-    let mut idx = 0usize;
-    for expected in pat.chars() {
-        if slice.get(idx).copied() != Some(expected) {
+fn starts_with_codepoints(slice: &[char], pat: &[u32]) -> Option<usize> {
+    if slice.len() < pat.len() {
+        return None;
+    }
+    for (&ch, &expected) in slice.iter().zip(pat.iter()) {
+        if u32::from(ch) != expected {
             return None;
         }
-        idx = idx.saturating_add(1);
     }
-    Some(idx)
+    Some(pat.len())
 }
 
 /// Checks whether `end` is a valid mention boundary, allowing either a non-token delimiter
@@ -2339,7 +2345,7 @@ fn mention_boundary_end(chars: &[char], end: usize) -> Option<usize> {
     let tail = chars.get(end..)?;
     // Optional honorific (`님`, `님들`, `씨`, `들`), optionally followed by a particle.
     for hon in KOREAN_HONORIFICS {
-        if let Some(hon_len) = starts_with_str(tail, hon) {
+        if let Some(hon_len) = starts_with_codepoints(tail, hon) {
             let after_hon = end.saturating_add(hon_len);
             if chars
                 .get(after_hon)
@@ -2349,7 +2355,7 @@ fn mention_boundary_end(chars: &[char], end: usize) -> Option<usize> {
             }
             if let Some(rest) = chars.get(after_hon..) {
                 for part in KOREAN_PARTICLES {
-                    if let Some(part_len) = starts_with_str(rest, part) {
+                    if let Some(part_len) = starts_with_codepoints(rest, part) {
                         let after_part = after_hon.saturating_add(part_len);
                         if chars
                             .get(after_part)
@@ -2364,7 +2370,7 @@ fn mention_boundary_end(chars: &[char], end: usize) -> Option<usize> {
     }
     // Standalone Korean particle directly after the bot name (`@개발봇아`, `@Claude가`, `@Node.js한테`).
     for part in KOREAN_PARTICLES {
-        if let Some(part_len) = starts_with_str(tail, part) {
+        if let Some(part_len) = starts_with_codepoints(tail, part) {
             let after_part = end.saturating_add(part_len);
             if chars
                 .get(after_part)

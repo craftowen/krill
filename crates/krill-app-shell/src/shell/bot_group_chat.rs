@@ -152,10 +152,7 @@ fn optimistic_message_matches_server(
 }
 
 fn grp_targets_paused_hint() -> &'static str {
-    match krill_app_core::i18n::language() {
-        krill_app_core::i18n::Language::Ko => "대상 봇이 일시정지 상태여서 응답하지 않았습니다.",
-        krill_app_core::i18n::Language::En => "Target bots are paused, so nobody replied.",
-    }
+    text::GRP_TARGETS_PAUSED_HINT.get()
 }
 
 fn classify_no_reply_hint(
