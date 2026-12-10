@@ -98,6 +98,10 @@ done
 
 [[ "$(uname -s)" == "Darwin" ]] || { echo "macOS only" >&2; exit 2; }
 [[ "$(uname -m)" == "arm64" ]] || { echo "Krill supports Apple Silicon Macs only" >&2; exit 2; }
+if [[ ! "${REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || "${REPO}" == *".."* ]]; then
+    echo "invalid --repo (expected owner/name): ${REPO}" >&2
+    exit 2
+fi
 command -v shasum >/dev/null || { echo "shasum not found" >&2; exit 2; }
 
 # -----------------------------------------------------------------------------
@@ -584,7 +588,7 @@ else
     esac
     TARBALL="${WORK}/source.tar.gz"
     ui_step_start "01" "04" "$(msg "소스 아카이브 다운로드 중 (${REF})" "Downloading the source archive (${REF})")"
-    if ! curl -fsSL --connect-timeout 15 "https://codeload.github.com/${REPO}/tar.gz/${REF}" -o "${TARBALL}"; then
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 "https://codeload.github.com/${REPO}/tar.gz/${REF}" -o "${TARBALL}"; then
         ui_step_fail "01" "04" "$(msg "소스 아카이브 다운로드에 실패했습니다" "Source archive download failed")" "${REF}"
         exit 1
     fi
