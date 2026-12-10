@@ -510,12 +510,7 @@ impl BotsManager {
         // L-04: Emit redacted structured diagnostics when a bot RPC fails or is refused.
         match &resp {
             BotRpcResponse::Error(msg) => {
-                let err_kind = msg.split(':').next().unwrap_or("error").trim();
-                let err_kind = if err_kind.len() > 64 {
-                    "error"
-                } else {
-                    err_kind
-                };
+                let err_kind = redacted_err_kind(msg);
                 tracing::warn!(rpc = req_kind, kind = err_kind, "bot RPC returned error");
             }
             BotRpcResponse::SessionRefused(refusal) => {
@@ -706,7 +701,7 @@ impl BotsManager {
                     tracing::warn!(
                         bot_id = %bot_id,
                         session = session_id.0,
-                        error = %err,
+                        kind = redacted_err_kind(&err),
                         "dormant home bot session resume failed on SendBotChatPrompt; starting fresh Home session"
                     );
                 }
@@ -808,7 +803,7 @@ impl BotsManager {
                     tracing::warn!(
                         bot_id = %bot_id,
                         session = session_id.0,
-                        error = %err,
+                        kind = redacted_err_kind(&err),
                         "dormant home bot session resume failed on OpenBotSession; starting fresh Home session"
                     );
                 }
@@ -1897,7 +1892,7 @@ impl BotsManager {
                                     tracing::warn!(
                                         bot = %bot.id,
                                         tool = %old_tool.id,
-                                        error = %err,
+                                        kind = ?err.kind(),
                                         "failed to revoke removed MCP tool OAuth credentials"
                                     );
                                 }
@@ -3055,8 +3050,7 @@ impl BotsManager {
                             .revoke_by_secret_ref(&bots, &secret_ref)
                         {
                             tracing::warn!(
-                                secret_ref = %secret_ref,
-                                error = %err,
+                                kind = ?err.kind(),
                                 "failed to revoke MCP OAuth credentials after secret deletion"
                             );
                         }
@@ -3660,7 +3654,7 @@ impl BotsManager {
                         tracing::warn!(
                             group = %plan.group.id,
                             bot = %target.id.as_str(),
-                            error = %err,
+                            kind = ?err.kind(),
                             "failed reserving pending group dispatch slot"
                         );
                         continue;
@@ -3695,7 +3689,7 @@ impl BotsManager {
                                 tracing::warn!(
                                     group = %group_id,
                                     bot = %target.id.as_str(),
-                                    error = %err,
+                                    kind = redacted_err_kind(&err),
                                     "group dispatch failed for target bot"
                                 );
                                 mgr_t
@@ -3772,7 +3766,7 @@ impl BotsManager {
                     tracing::warn!(
                         group = %plan.group.id,
                         bot = %target.id.as_str(),
-                        error = %err,
+                        kind = redacted_err_kind(&err),
                         "group dispatch failed for target bot"
                     );
                     self.groups
@@ -3852,7 +3846,7 @@ impl BotsManager {
                         tracing::warn!(
                             group = %group_id,
                             bot = %target.id.as_str(),
-                            error = %err,
+                            kind = ?err.kind(),
                             "failed binding pending group dispatch slot"
                         );
                     }
@@ -3968,7 +3962,7 @@ impl BotsManager {
             && let Err(err) = mgr.respawn_finished_workers()
         {
             tracing::warn!(
-                error = %err,
+                kind = ?err.kind(),
                 "failed to respawn finished connector workers"
             );
         }
@@ -4734,6 +4728,15 @@ impl Drop for InFlightScheduleGuard<'_> {
 }
 
 /// Returns a redacted static label for a [`BotRpcRequest`] variant (for structured L-04 logs).
+fn redacted_err_kind(msg: &str) -> &str {
+    let head = msg.split(':').next().unwrap_or("error").trim();
+    if head.is_empty() || head.len() > 64 || head.contains('/') || head.contains('\\') {
+        "error"
+    } else {
+        head
+    }
+}
+
 const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
     match req {
         BotRpcRequest::ListBots => "ListBots",

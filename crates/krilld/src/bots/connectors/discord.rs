@@ -1171,7 +1171,7 @@ fn handle_message_create(
                     tracing::debug!(
                         bot_id = bot_id.as_str(),
                         channel_id,
-                        err = %err,
+                        kind = ?err.kind(),
                         "Discord resolve_channel_meta failed without persisted thread fallback"
                     );
                 }

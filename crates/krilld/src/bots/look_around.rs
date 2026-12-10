@@ -456,8 +456,7 @@ impl SchedulerStateStore {
                     }
                     Err(err) => {
                         tracing::warn!(
-                            path = %self.path.display(),
-                            error = %err,
+                            kind = ?err.classify(),
                             "corrupt scheduler-state.json; falling back to default state"
                         );
                         PersistedSchedulerState::default()
