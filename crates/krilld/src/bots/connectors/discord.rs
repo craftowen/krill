@@ -8,7 +8,7 @@
 //! `MESSAGE_CREATE`, `INTERACTION_CREATE`). Outbound replies use REST `POST`/`PATCH` with safe
 //! 2,000-character chunking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -26,11 +26,14 @@ use zeroize::Zeroizing;
 
 use crate::bots::connectors::policy_for_api_base;
 use crate::bots::connectors::router::{
-    ConversationRouter, DeliveryTarget, InboundRouteOutcome, PlatformSender, classify_error,
-    now_ms, sanitize_error_for_status,
+    ConversationRouter, DeliveryTarget, PlatformSender, classify_error, now_ms,
+    sanitize_error_for_status,
 };
 use crate::bots::connectors::ws_client::{WsClient, WsEvent};
-use crate::bots::connectors::{ConnectorBridge, InboundExternalMessage, StopFlag};
+use crate::bots::connectors::{
+    ConnectorBridge, INBOUND_DISPATCH_DRAIN_TIMEOUT, InboundDispatcher, InboundExternalMessage,
+    StopFlag, WorkerDoneGuard, WorkerDoneSignal,
+};
 use crate::bots::http_client::{self, HttpMethod, HttpRequest, MultipartField, SsrfPolicy};
 use crate::session::lock;
 
@@ -66,6 +69,7 @@ pub struct DiscordSender {
     bot_token: Zeroizing<String>,
     ssrf_policy: SsrfPolicy,
     channel_cache: ChannelMetaCache,
+    stop: Option<Arc<StopFlag>>,
 }
 
 impl std::fmt::Debug for DiscordSender {
@@ -86,20 +90,50 @@ impl DiscordSender {
             bot_token,
             ssrf_policy,
             channel_cache: Mutex::new(BTreeMap::new()),
+            stop: None,
         }
     }
 
-    fn send_with_rate_limit<F>(mut make_req: F) -> io::Result<http_client::HttpResponse>
+    pub(crate) fn with_stop(mut self, stop: Arc<StopFlag>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn send_http(&self, req: &HttpRequest) -> io::Result<http_client::HttpResponse> {
+        if let Some(ref stop) = self.stop {
+            let slot = stop.register_socket_slot();
+            http_client::send_interruptible(req, Some(stop.cancel_flag()), Some(slot.slot()))
+        } else {
+            http_client::send(req)
+        }
+    }
+
+    fn wait_retry(&self, wait: Duration) -> io::Result<()> {
+        if let Some(ref stop) = self.stop {
+            if stop.wait(wait) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Discord request cancelled during retry wait",
+                ));
+            }
+        } else {
+            thread::sleep(wait);
+        }
+        Ok(())
+    }
+
+    fn send_with_rate_limit<F>(&self, mut make_req: F) -> io::Result<http_client::HttpResponse>
     where
         F: FnMut() -> io::Result<HttpRequest>,
     {
         for attempt in 0..=MAX_DISCORD_RATE_RETRIES {
             let req = make_req()?;
-            let resp = http_client::send(&req)
+            let resp = self
+                .send_http(&req)
                 .map_err(|err| io::Error::new(err.kind(), "Discord REST transport error"))?;
             if resp.status == 429 && attempt < MAX_DISCORD_RATE_RETRIES {
                 let wait = parse_discord_retry_after(&resp);
-                thread::sleep(wait);
+                self.wait_retry(wait)?;
                 continue;
             }
             return Ok(resp);
@@ -125,7 +159,7 @@ impl DiscordSender {
         } else {
             None
         };
-        let resp = Self::send_with_rate_limit(|| {
+        let resp = self.send_with_rate_limit(|| {
             let mut req = HttpRequest::new(method, &url)
                 .with_timeout(API_REQUEST_TIMEOUT)
                 .with_ssrf_policy(self.ssrf_policy);
@@ -163,15 +197,14 @@ impl DiscordSender {
     }
 
     /// Resolves `(channel_type, parent_id)` lazily via cached `GET /channels/{id}`.
-    /// Transient REST errors are NOT cached so subsequent messages can retry metadata lookup.
-    fn resolve_channel_meta(&self, channel_id: &str) -> (Option<u64>, Option<String>) {
+    /// Transient REST errors return `Err` and are NOT cached so callers can fall back to
+    /// persisted thread links and retry metadata lookup on subsequent messages.
+    fn resolve_channel_meta(&self, channel_id: &str) -> io::Result<(Option<u64>, Option<String>)> {
         if let Some(cached) = lock(&self.channel_cache).get(channel_id).cloned() {
-            return cached;
+            return Ok(cached);
         }
         let path = format!("/channels/{}", http_client::percent_encode(channel_id));
-        let Ok(val) = self.request_json(HttpMethod::Get, &path, None, true) else {
-            return (None, None);
-        };
+        let val = self.request_json(HttpMethod::Get, &path, None, true)?;
         let ctype = val.get("type").and_then(Value::as_u64);
         let parent = val
             .get("parent_id")
@@ -185,7 +218,7 @@ impl DiscordSender {
             cache.remove(&first);
         }
         cache.insert(channel_id.to_owned(), resolved.clone());
-        resolved
+        Ok(resolved)
     }
 
     /// Calls `GET /gateway/bot` to discover the Discord Gateway WebSocket URL.
@@ -386,7 +419,7 @@ impl PlatformSender for DiscordSender {
                 data,
             });
         }
-        let resp = Self::send_with_rate_limit(|| {
+        let resp = self.send_with_rate_limit(|| {
             Ok(HttpRequest::post_multipart(&url, &fields)?
                 .with_header("Authorization", format!("Bot {}", self.bot_token.as_str()))
                 .with_timeout(API_REQUEST_TIMEOUT)
@@ -479,12 +512,14 @@ pub(crate) fn spawn_discord_worker(
     bridge: Arc<dyn ConnectorBridge>,
     router: Arc<ConversationRouter>,
     stop: Arc<StopFlag>,
+    done: Arc<WorkerDoneSignal>,
 ) -> io::Result<JoinHandle<()>> {
     let thread_name = format!("bot-dc-{}", bot.slug.as_str());
     thread::Builder::new()
         .name(thread_name)
         .stack_size(WORKER_STACK_SIZE)
         .spawn(move || {
+            let _done_guard = WorkerDoneGuard::new(done);
             let bot_id = bot.id.clone();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_discord_loop(&bot, &bot_token, &sender, &bridge, &router, &stop);
@@ -539,7 +574,7 @@ fn run_discord_loop_with_timeouts(
     hello_timeout: Duration,
 ) {
     let mut session = GatewaySession::default();
-    let mut participated_threads: BTreeSet<String> = BTreeSet::new();
+    let dispatcher = InboundDispatcher::new(format!("bot-dc-{}", bot.slug.as_str()));
     let mut backoff_ms: u64 = 1_000;
     let mut consecutive_resume_failures: u32 = 0;
     let mut consecutive_reconnects: u32 = 0;
@@ -556,7 +591,9 @@ fn run_discord_loop_with_timeouts(
             None,
         );
 
-        let attempting_resume = session.can_resume() && session.resume_gateway_url.is_some();
+        // Unify URL selection and OP_RESUME handshake on `session.can_resume()` so omitting
+        // `resume_gateway_url` can never cause an unbounded OP_RESUME loop (C-14).
+        let attempting_resume = session.can_resume();
         let raw_url = if attempting_resume && let Some(ref resume_url) = session.resume_gateway_url
         {
             resume_url.clone()
@@ -589,12 +626,18 @@ fn run_discord_loop_with_timeouts(
         };
 
         let gateway_url = append_gateway_query(&raw_url);
-        let mut ws = match WsClient::connect_with_policy(
+        let ws_connect_slot = stop.register_socket_slot();
+        let ws_res = WsClient::connect_with_policy_interruptible(
             &gateway_url,
             &[],
             WS_CONNECT_TIMEOUT,
             sender.ssrf_policy,
-        ) {
+            Some(stop.cancel_flag()),
+            Some(ws_connect_slot.slot()),
+        );
+        drop(ws_connect_slot);
+
+        let mut ws = match ws_res {
             Ok(client) => client,
             Err(err) => {
                 if stop.is_stopped() {
@@ -635,9 +678,11 @@ fn run_discord_loop_with_timeouts(
         let mut custom_reconnect_wait: Option<Duration> = None;
         let mut fatal_close = false;
         let mut resumed_or_ready = false;
+        let mut reported_error = false;
 
         while !stop.is_stopped() {
             if heartbeat_interval.is_none() && Instant::now() >= hello_deadline {
+                reported_error = true;
                 report_status(
                     bridge,
                     &bot.id,
@@ -700,8 +745,9 @@ fn run_discord_loop_with_timeouts(
                                 Some(Instant::now() + Duration::from_millis(initial_jitter_ms));
                             awaiting_ack = false;
 
-                            let handshake = if let (Some(sid), Some(seq)) =
-                                (session.session_id.as_deref(), session.seq)
+                            let handshake = if attempting_resume
+                                && let (Some(sid), Some(seq)) =
+                                    (session.session_id.as_deref(), session.seq)
                             {
                                 json!({
                                     "op": OP_RESUME,
@@ -737,16 +783,18 @@ fn run_discord_loop_with_timeouts(
                         }
                         OP_HEARTBEAT_ACK => {
                             awaiting_ack = false;
-                            report_status(
-                                bridge,
-                                &bot.id,
-                                true,
-                                ConnectorHealthState::Connected,
-                                session.account_label.clone(),
-                                Some(now_ms()),
-                                None,
-                                None,
-                            );
+                            if resumed_or_ready {
+                                report_status(
+                                    bridge,
+                                    &bot.id,
+                                    true,
+                                    ConnectorHealthState::Connected,
+                                    session.account_label.clone(),
+                                    Some(now_ms()),
+                                    None,
+                                    None,
+                                );
+                            }
                         }
                         OP_RECONNECT => {
                             immediate_reconnect = true;
@@ -766,21 +814,73 @@ fn run_discord_loop_with_timeouts(
                             let event_name =
                                 frame.get("t").and_then(Value::as_str).unwrap_or_default();
                             let data = frame.get("d").unwrap_or(&Value::Null);
-                            handle_dispatch(
-                                &bot.id,
-                                event_name,
-                                data,
-                                &mut session,
-                                sender,
-                                bridge,
-                                router,
-                                &mut participated_threads,
-                            );
-                            if event_name == "READY" || event_name == "RESUMED" {
-                                backoff_ms = 1_000;
-                                consecutive_resume_failures = 0;
-                                consecutive_reconnects = 0;
-                                resumed_or_ready = true;
+                            match event_name {
+                                "READY" | "RESUMED" => {
+                                    handle_dispatch(
+                                        &bot.id,
+                                        event_name,
+                                        data,
+                                        &mut session,
+                                        sender,
+                                        bridge,
+                                        router,
+                                    );
+                                    backoff_ms = 1_000;
+                                    consecutive_resume_failures = 0;
+                                    consecutive_reconnects = 0;
+                                    resumed_or_ready = true;
+                                }
+                                "MESSAGE_CREATE" => {
+                                    let channel_key = data
+                                        .get("channel_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    let key = format!("msg:{channel_key}");
+                                    let bot_id_owned = bot.id.clone();
+                                    let bot_uid_owned = session.bot_user_id.clone();
+                                    let data_owned = data.clone();
+                                    let sender_owned = Arc::clone(sender);
+                                    let bridge_owned = Arc::clone(bridge);
+                                    let router_owned = Arc::clone(router);
+                                    if !dispatcher.submit(key, move || {
+                                        handle_message_create(
+                                            &bot_id_owned,
+                                            bot_uid_owned.as_deref(),
+                                            &data_owned,
+                                            &sender_owned,
+                                            &bridge_owned,
+                                            &router_owned,
+                                        );
+                                    }) {
+                                        tracing::warn!(
+                                            bot_id = bot.id.as_str(),
+                                            "Discord inbound dispatch queue full; dropping MESSAGE_CREATE"
+                                        );
+                                    }
+                                }
+                                "INTERACTION_CREATE" => {
+                                    let int_id =
+                                        data.get("id").and_then(Value::as_str).unwrap_or_default();
+                                    let key = format!("int:{int_id}");
+                                    let bot_id_owned = bot.id.clone();
+                                    let data_owned = data.clone();
+                                    let sender_owned = Arc::clone(sender);
+                                    let router_owned = Arc::clone(router);
+                                    if !dispatcher.submit(key, move || {
+                                        handle_interaction_create(
+                                            &bot_id_owned,
+                                            &data_owned,
+                                            &sender_owned,
+                                            &router_owned,
+                                        );
+                                    }) {
+                                        tracing::warn!(
+                                            bot_id = bot.id.as_str(),
+                                            "Discord inbound dispatch queue full; dropping INTERACTION_CREATE"
+                                        );
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         _ => {}
@@ -791,6 +891,8 @@ fn run_discord_loop_with_timeouts(
                         if matches!(c, 4004 | 4010 | 4011 | 4012 | 4013 | 4014) {
                             session.clear_resume();
                             fatal_close = true;
+                            reported_error = true;
+                            stop.mark_fatal();
                             let err_msg = format!("Discord gateway close {c}");
                             report_status(
                                 bridge,
@@ -811,6 +913,7 @@ fn run_discord_loop_with_timeouts(
                 Err(err) => {
                     if !stop.is_stopped() {
                         let raw = err.to_string();
+                        reported_error = true;
                         report_status(
                             bridge,
                             &bot.id,
@@ -847,16 +950,42 @@ fn run_discord_loop_with_timeouts(
         }
         let skip_backoff = immediate_reconnect && consecutive_reconnects < 2;
         if let Some(wait_dur) = custom_reconnect_wait {
+            if !reported_error {
+                report_status(
+                    bridge,
+                    &bot.id,
+                    false,
+                    ConnectorHealthState::Disconnected,
+                    session.account_label.clone(),
+                    None,
+                    None,
+                    None,
+                );
+            }
             if stop.wait(wait_dur) {
                 break;
             }
         } else if !skip_backoff {
+            if !reported_error {
+                report_status(
+                    bridge,
+                    &bot.id,
+                    false,
+                    ConnectorHealthState::Disconnected,
+                    session.account_label.clone(),
+                    None,
+                    None,
+                    None,
+                );
+            }
             if stop.wait(Duration::from_millis(backoff_ms)) {
                 break;
             }
             backoff_ms = backoff_ms.saturating_mul(2).min(30_000);
         }
     }
+
+    dispatcher.shutdown_and_drain(INBOUND_DISPATCH_DRAIN_TIMEOUT);
 
     if stop.is_stopped() {
         report_status(
@@ -872,7 +1001,6 @@ fn run_discord_loop_with_timeouts(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "Discord event dispatch context")]
 fn handle_dispatch(
     bot_id: &BotId,
     event_name: &str,
@@ -881,7 +1009,6 @@ fn handle_dispatch(
     sender: &Arc<DiscordSender>,
     bridge: &Arc<dyn ConnectorBridge>,
     router: &Arc<ConversationRouter>,
-    participated_threads: &mut BTreeSet<String>,
 ) {
     match event_name {
         "READY" => {
@@ -934,7 +1061,6 @@ fn handle_dispatch(
                 sender,
                 bridge,
                 router,
-                participated_threads,
             );
         }
         "INTERACTION_CREATE" => {
@@ -951,7 +1077,6 @@ fn handle_message_create(
     sender: &Arc<DiscordSender>,
     bridge: &Arc<dyn ConnectorBridge>,
     router: &Arc<ConversationRouter>,
-    participated_threads: &mut BTreeSet<String>,
 ) {
     let Some(author) = data.get("author") else {
         return;
@@ -1013,7 +1138,10 @@ fn handle_message_create(
 
     // Short-circuit unmentioned guild messages outside participated threads BEFORE calling
     // `GET /channels/{id}` so busy servers never trigger spurious REST calls or 429 sleeps (CORE-15).
-    if guild_id.is_some() && !mentions_bot && !participated_threads.contains(channel_id) {
+    if guild_id.is_some()
+        && !mentions_bot
+        && !router.is_participated_discord_thread(bot_id, channel_id)
+    {
         return;
     }
 
@@ -1025,16 +1153,35 @@ fn handle_message_create(
 
     // Regular guild text channels under a category also carry `parent_id`, so resolve channel
     // metadata whenever `channel_type` is absent and no explicit `thread` object exists (MB-12).
+    // On transient REST errors, fall back to persisted thread links (C-13).
+    let mut fallback_thread_parent: Option<String> = None;
     if guild_id.is_some() && channel_type.is_none() && thread_obj_parent_id.is_none() {
-        let (fetched_type, fetched_parent) = sender.resolve_channel_meta(channel_id);
-        channel_type = fetched_type;
-        if fetched_parent.is_some() {
-            parent_id = fetched_parent;
+        match sender.resolve_channel_meta(channel_id) {
+            Ok((fetched_type, fetched_parent)) => {
+                channel_type = fetched_type;
+                if fetched_parent.is_some() {
+                    parent_id = fetched_parent;
+                }
+            }
+            Err(err) => {
+                if let Some(known_parent) = router.find_discord_thread_parent(bot_id, channel_id) {
+                    fallback_thread_parent = Some(known_parent.clone());
+                    parent_id = Some(known_parent);
+                } else {
+                    tracing::debug!(
+                        bot_id = bot_id.as_str(),
+                        channel_id,
+                        err = %err,
+                        "Discord resolve_channel_meta failed without persisted thread fallback"
+                    );
+                }
+            }
         }
     }
 
     let is_thread = matches!(channel_type, Some(10..=12))
-        || (channel_type.is_none() && thread_obj_parent_id.is_some());
+        || (channel_type.is_none()
+            && (thread_obj_parent_id.is_some() || fallback_thread_parent.is_some()));
     let gate_channel_id = if is_thread {
         parent_id.as_deref().unwrap_or(channel_id)
     } else {
@@ -1055,7 +1202,8 @@ fn handle_message_create(
     }
 
     if guild_id.is_some() {
-        let in_participated_thread = is_thread && participated_threads.contains(channel_id);
+        let in_participated_thread =
+            is_thread && router.is_participated_discord_thread(bot_id, channel_id);
         if !mentions_bot && !in_participated_thread {
             return;
         }
@@ -1098,15 +1246,7 @@ fn handle_message_create(
         external_message_id: msg_id,
         acts_for,
     };
-    let outcome = router.handle_inbound_message(inbound, target, sender.as_ref());
-    if is_thread && matches!(outcome, InboundRouteOutcome::Dispatched(_)) {
-        if participated_threads.len() >= 1_024
-            && let Some(first) = participated_threads.iter().next().cloned()
-        {
-            participated_threads.remove(&first);
-        }
-        participated_threads.insert(channel_id.to_owned());
-    }
+    let _ = router.handle_inbound_message(inbound, target, sender.as_ref());
 }
 
 fn handle_interaction_create(
@@ -1128,6 +1268,11 @@ fn handle_interaction_create(
     let channel_id = data
         .get("channel_id")
         .and_then(Value::as_str)
+        .or_else(|| {
+            data.get("channel")
+                .and_then(|c| c.get("id"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or_default();
     let guild_id = data.get("guild_id").and_then(Value::as_str);
     let mut channel_type = data
@@ -1147,19 +1292,30 @@ fn handle_interaction_create(
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
     });
+    let mut fallback_thread_parent: Option<String> = None;
     if guild_id.is_some()
         && !channel_id.is_empty()
         && channel_type.is_none()
         && thread_obj_parent_id.is_none()
     {
-        let (fetched_type, fetched_parent) = sender.resolve_channel_meta(channel_id);
-        channel_type = fetched_type;
-        if fetched_parent.is_some() {
-            parent_id = fetched_parent;
+        match sender.resolve_channel_meta(channel_id) {
+            Ok((fetched_type, fetched_parent)) => {
+                channel_type = fetched_type;
+                if fetched_parent.is_some() {
+                    parent_id = fetched_parent;
+                }
+            }
+            Err(_) => {
+                if let Some(known_parent) = router.find_discord_thread_parent(bot_id, channel_id) {
+                    fallback_thread_parent = Some(known_parent.clone());
+                    parent_id = Some(known_parent);
+                }
+            }
         }
     }
     let is_thread = matches!(channel_type, Some(10..=12))
-        || (channel_type.is_none() && thread_obj_parent_id.is_some());
+        || (channel_type.is_none()
+            && (thread_obj_parent_id.is_some() || fallback_thread_parent.is_some()));
     let gate_channel_id = if is_thread {
         parent_id.as_deref().unwrap_or(channel_id)
     } else {
@@ -1242,20 +1398,77 @@ fn append_gateway_query(base: &str) -> String {
     out
 }
 
+fn find_discord_bot_mention(text: &str, uid: &str) -> Option<(usize, usize)> {
+    if uid.is_empty() {
+        return None;
+    }
+    let plain = format!("<@{uid}>");
+    let nick = format!("<@!{uid}>");
+    let plain_hit = text.find(&plain).map(|pos| (pos, pos + plain.len()));
+    let nick_hit = text.find(&nick).map(|pos| (pos, pos + nick.len()));
+    match (plain_hit, nick_hit) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+fn strip_discord_leading_separators(rest: &str) -> &str {
+    let mut s = rest.trim_start_matches([' ', '\t']);
+    if let Some(after) = s.strip_prefix(':').or_else(|| s.strip_prefix(',')) {
+        s = after.trim_start_matches([' ', '\t']);
+    } else if let Some(after) = s.strip_prefix('-')
+        && (after.is_empty() || after.starts_with([' ', '\t', '\r', '\n']))
+    {
+        s = after.trim_start_matches([' ', '\t']);
+    }
+    if let Some(after) = s.strip_prefix("\r\n") {
+        s = after;
+    } else if let Some(after) = s.strip_prefix('\n') {
+        s = after;
+    }
+    s
+}
+
 fn strip_discord_bot_mention(text: &str, bot_user_id: Option<&str>) -> String {
-    let mut s = text.trim().to_owned();
+    let mut cur = text.to_owned();
     if let Some(uid) = bot_user_id {
-        for tok in [format!("<@{uid}>"), format!("<@!{uid}>")] {
-            if s.contains(&tok) {
-                s = s.replace(&tok, " ");
+        while let Some((start, end)) = find_discord_bot_mention(&cur, uid) {
+            let before = cur.get(..start).unwrap_or_default();
+            let after = cur.get(end..).unwrap_or_default();
+            if before.trim().is_empty() {
+                cur = strip_discord_leading_separators(after).to_owned();
+            } else {
+                let prev_is_hspace = before.ends_with([' ', '\t']);
+                let next_is_hspace = after.starts_with([' ', '\t']);
+                let next_is_eol = after.is_empty() || after.starts_with(['\r', '\n']);
+                let prev_is_newline = before.ends_with('\n');
+                let mut rebuilt = String::with_capacity(cur.len());
+                if prev_is_hspace && next_is_hspace {
+                    rebuilt.push_str(before);
+                    rebuilt.push_str(after.trim_start_matches([' ', '\t']));
+                } else if prev_is_hspace && next_is_eol {
+                    rebuilt.push_str(before.trim_end_matches([' ', '\t']));
+                    rebuilt.push_str(after);
+                } else if prev_is_newline && next_is_hspace {
+                    rebuilt.push_str(before);
+                    rebuilt.push_str(after.trim_start_matches([' ', '\t']));
+                } else {
+                    rebuilt.push_str(before);
+                    rebuilt.push_str(after);
+                }
+                cur = rebuilt;
             }
         }
     }
-    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized
-        .trim_start_matches([':', ',', '-'])
-        .trim()
-        .to_owned()
+    if cur.trim().is_empty() {
+        return String::new();
+    }
+    let trimmed_end = cur.trim_end();
+    if trimmed_end.contains('\n') {
+        trimmed_end.trim_start_matches(['\r', '\n']).to_owned()
+    } else {
+        trimmed_end.trim_start().to_owned()
+    }
 }
 
 fn discord_random_u64() -> u64 {
@@ -1968,16 +2181,16 @@ mod tests {
             Zeroizing::new("tok".to_owned()),
         ));
 
-        // Transient error returns (None, None) and is NOT cached.
-        assert_eq!(sender.resolve_channel_meta("th-1"), (None, None));
+        // Transient error returns Err and is NOT cached.
+        assert!(sender.resolve_channel_meta("th-1").is_err());
         // Next call retries and gets real thread metadata, which IS cached.
         assert_eq!(
-            sender.resolve_channel_meta("th-1"),
+            sender.resolve_channel_meta("th-1").unwrap(),
             (Some(11), Some("ch-parent".to_owned()))
         );
         // Third call hits cache (no extra HTTP request).
         assert_eq!(
-            sender.resolve_channel_meta("th-1"),
+            sender.resolve_channel_meta("th-1").unwrap(),
             (Some(11), Some("ch-parent".to_owned()))
         );
 
@@ -2002,7 +2215,6 @@ mod tests {
         bot.paused = true;
         let bridge: Arc<dyn ConnectorBridge> = Arc::new(DenyBridge(bot));
         let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge)));
-        let mut participated = BTreeSet::new();
         let event = json!({
             "id": "m-1",
             "guild_id": "g-1",
@@ -2013,16 +2225,8 @@ mod tests {
             "author": { "id": "u-evil", "username": "evil" },
             "mentions": [{ "id": "900" }]
         });
-        handle_message_create(
-            &bot_id,
-            Some("900"),
-            &event,
-            &sender,
-            &bridge,
-            &router,
-            &mut participated,
-        );
-        assert!(participated.is_empty());
+        handle_message_create(&bot_id, Some("900"), &event, &sender, &bridge, &router);
+        assert!(!router.is_participated_discord_thread(&bot_id, "th-99"));
     }
 
     #[test]
@@ -2148,7 +2352,6 @@ mod tests {
             Zeroizing::new("tok".to_owned()),
         ));
 
-        let mut participated = BTreeSet::new();
         // Payload omits `channel_type`, so DiscordSender fetches `GET /channels/ch-general`
         // returning `type: 0, parent_id: "cat-999"`.
         let mention_ev = json!({
@@ -2166,7 +2369,6 @@ mod tests {
             &sender,
             &bridge_dyn,
             &router,
-            &mut participated,
         );
         srv.join().unwrap();
 
@@ -2175,7 +2377,7 @@ mod tests {
         assert_eq!(dispatched[0].channel_id, "ch-general");
         assert_eq!(dispatched[0].thread_id, None);
         assert!(
-            participated.is_empty(),
+            !router.is_participated_discord_thread(&bot_id, "ch-general"),
             "regular guild text channel must NOT be added to participated_threads"
         );
         drop(dispatched);
@@ -2196,7 +2398,6 @@ mod tests {
             &sender,
             &bridge_dyn,
             &router,
-            &mut participated,
         );
         assert_eq!(lock(&bridge.dispatched).len(), 1);
     }
@@ -2596,7 +2797,6 @@ mod tests {
             bot_user_id: Some("bot-uid-999".to_owned()),
             account_label: Some("DcQuiet".to_owned()),
         };
-        let mut participated_threads = BTreeSet::new();
         let unmentioned_msg = json!({
             "id": "m-1",
             "guild_id": "g-1",
@@ -2614,7 +2814,6 @@ mod tests {
             &sender,
             &bridge,
             &router,
-            &mut participated_threads,
         );
 
         stop_srv.store(true, std::sync::atomic::Ordering::Release);
@@ -2623,6 +2822,443 @@ mod tests {
             rest_hits.load(std::sync::atomic::Ordering::Acquire),
             0,
             "unmentioned guild MESSAGE_CREATE must NOT trigger GET /channels/{{id}} REST calls"
+        );
+    }
+
+    #[test]
+    fn strip_discord_bot_mention_preserves_multiline_code_indentation_and_leading_punctuation() {
+        let code = "- item 1\n  - item 2\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```";
+        assert_eq!(strip_discord_bot_mention(code, Some("900")), code);
+        assert_eq!(
+            strip_discord_bot_mention("--flag=1", Some("900")),
+            "--flag=1"
+        );
+        assert_eq!(strip_discord_bot_mention(":colon", Some("900")), ":colon");
+        assert_eq!(strip_discord_bot_mention(",comma", Some("900")), ",comma");
+        assert_eq!(
+            strip_discord_bot_mention("<@!900>: fix bug", Some("900")),
+            "fix bug"
+        );
+        assert_eq!(
+            strip_discord_bot_mention("<@900> - run tests", Some("900")),
+            "run tests"
+        );
+        assert_eq!(
+            strip_discord_bot_mention("<@900> --all", Some("900")),
+            "--all"
+        );
+        assert_eq!(
+            strip_discord_bot_mention("<@900>\n- bullet 1\n  - bullet 2", Some("900")),
+            "- bullet 1\n  - bullet 2"
+        );
+    }
+
+    #[test]
+    fn discord_429_retry_is_interruptible_by_stop_flag() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_http(&mut sock);
+            let body = r#"{"retry_after":30.0}"#;
+            let wire = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(wire.as_bytes()).unwrap();
+        });
+
+        let stop = Arc::new(StopFlag::default());
+        let stop_bg = Arc::clone(&stop);
+        let cancel_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            stop_bg.signal();
+        });
+
+        let sender =
+            DiscordSender::new(&format!("http://{addr}"), Zeroizing::new("tok".to_owned()))
+                .with_stop(stop);
+        let started = Instant::now();
+        let err = sender.fetch_gateway_url().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "429 retry wait must wake immediately on StopFlag (elapsed={:?})",
+            started.elapsed()
+        );
+        cancel_thread.join().unwrap();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn discord_transient_channel_meta_error_falls_back_to_persisted_thread_and_nested_interaction_channel()
+     {
+        struct ThreadFallbackBridge {
+            bot: BotConfig,
+            persisted: Vec<krill_proto::bots::ExternalConversationLink>,
+            dispatched: Mutex<Vec<InboundExternalMessage>>,
+            gates: Mutex<Vec<(String, String)>>,
+        }
+        impl ConnectorBridge for ThreadFallbackBridge {
+            fn dispatch_external_message(
+                &self,
+                msg: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                let link = krill_proto::bots::ExternalConversationLink {
+                    id: "lnk-dc-th".to_owned(),
+                    bot_id: msg.bot_id.clone(),
+                    source: msg.source,
+                    workspace_id: msg.workspace_id.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    thread_id: msg.thread_id.clone(),
+                    session_id: Some(SessionId(91)),
+                    acts_for: msg.acts_for.clone(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                };
+                lock(&self.dispatched).push(msg);
+                Ok(DispatchOutcome {
+                    link,
+                    session_id: SessionId(91),
+                    started_new_session: false,
+                })
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                bot_id: &BotId,
+                source: ExternalSource,
+                workspace_id: Option<&str>,
+                channel_id: &str,
+                thread_id: Option<&str>,
+                acts_for: ActsFor,
+            ) -> io::Result<krill_proto::bots::ExternalConversationLink> {
+                Ok(krill_proto::bots::ExternalConversationLink {
+                    id: "lnk-dc-th".to_owned(),
+                    bot_id: bot_id.clone(),
+                    source,
+                    workspace_id: workspace_id.map(ToOwned::to_owned),
+                    channel_id: channel_id.to_owned(),
+                    thread_id: thread_id.map(ToOwned::to_owned),
+                    session_id: Some(SessionId(91)),
+                    acts_for,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                })
+            }
+            fn list_links(
+                &self,
+                bot_id: Option<&BotId>,
+            ) -> io::Result<Vec<krill_proto::bots::ExternalConversationLink>> {
+                Ok(self
+                    .persisted
+                    .iter()
+                    .filter(|l| bot_id.is_none_or(|id| &l.bot_id == id))
+                    .cloned()
+                    .collect())
+            }
+            fn reply_orchestration_gate(
+                &self,
+                gate_id: &str,
+                decision: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                lock(&self.gates).push((gate_id.to_owned(), decision.to_owned()));
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                (&self.bot.id == bot_id).then(|| self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let _ = read_http(&mut sock);
+                let (status, body) = if idx == 0 {
+                    // GET /channels/th-77 fails transiently with 500!
+                    ("500 Internal Server Error", r#"{"message":"transient"}"#)
+                } else {
+                    // Interaction callback succeeds.
+                    ("204 No Content", "")
+                };
+                let wire = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(wire.as_bytes()).unwrap();
+            }
+        });
+
+        let bot_id = BotId::new("dc-th-fb").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "DcFb", "claude", 1_000).unwrap();
+        bot.connectors.discord.allowed_guild_ids = vec!["g-1".to_owned()];
+        bot.connectors.discord.allowed_channel_ids = vec!["ch-parent".to_owned()];
+
+        let bridge = Arc::new(ThreadFallbackBridge {
+            bot,
+            persisted: vec![krill_proto::bots::ExternalConversationLink {
+                id: "lnk-dc-th".to_owned(),
+                bot_id: bot_id.clone(),
+                source: ExternalSource::Discord,
+                workspace_id: Some("g-1".to_owned()),
+                channel_id: "ch-parent".to_owned(),
+                thread_id: Some("th-77".to_owned()),
+                session_id: Some(SessionId(91)),
+                acts_for: ActsFor::Owner,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }],
+            dispatched: Mutex::new(Vec::new()),
+            gates: Mutex::new(Vec::new()),
+        });
+        let bridge_dyn: Arc<dyn ConnectorBridge> = bridge.clone();
+        let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge_dyn)));
+        let sender = Arc::new(DiscordSender::new(
+            &format!("http://{addr}"),
+            Zeroizing::new("tok".to_owned()),
+        ));
+
+        // 1. Unmentioned thread follow-up when GET /channels/th-77 returns 500 MUST fall back to
+        // persisted link `(ch-parent, Some(th-77))` and dispatch cleanly!
+        let thread_msg = json!({
+            "id": "m-77",
+            "guild_id": "g-1",
+            "channel_id": "th-77",
+            "content": "follow up without mention",
+            "mentions": [],
+            "author": { "id": "u-1", "username": "alice" }
+        });
+        handle_message_create(
+            &bot_id,
+            Some("900"),
+            &thread_msg,
+            &sender,
+            &bridge_dyn,
+            &router,
+        );
+        let disp = lock(&bridge.dispatched);
+        assert_eq!(disp.len(), 1);
+        assert_eq!(disp[0].channel_id, "ch-parent");
+        assert_eq!(disp[0].thread_id.as_deref(), Some("th-77"));
+        drop(disp);
+
+        // 2. INTERACTION_CREATE omitting top-level channel_id falls back to channel.id!
+        let nested_int = json!({
+            "type": 3,
+            "id": "int-nested-1",
+            "token": "tok-int-1",
+            "guild_id": "g-1",
+            "channel": { "id": "ch-parent", "type": 0 },
+            "member": { "user": { "id": "u-1", "username": "alice" } },
+            "data": { "custom_id": "gate:g-nested:approve" }
+        });
+        handle_interaction_create(&bot_id, &nested_int, &sender, &router);
+        assert_eq!(
+            *lock(&bridge.gates),
+            vec![("g-nested".to_owned(), "approve".to_owned())]
+        );
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn discord_resume_without_resume_url_falls_back_to_identify_and_gates_connected_on_ready() {
+        struct ResumeStatusBridge {
+            bot: BotConfig,
+            statuses: Mutex<Vec<BotConnectorStatus>>,
+        }
+        impl ConnectorBridge for ResumeStatusBridge {
+            fn dispatch_external_message(
+                &self,
+                _: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                Err(io::Error::other("unused"))
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+                _: ActsFor,
+            ) -> io::Result<krill_proto::bots::ExternalConversationLink> {
+                Err(io::Error::other("unused"))
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, st: BotConnectorStatus) {
+                lock(&self.statuses).push(st);
+            }
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                (&self.bot.id == bot_id).then(|| self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+        }
+
+        let rest_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rest_addr = rest_listener.local_addr().unwrap();
+        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let stop = Arc::new(StopFlag::default());
+        let stop_rest = Arc::clone(&stop);
+
+        let rest_srv = thread::spawn(move || {
+            rest_listener.set_nonblocking(true).ok();
+            while !stop_rest.is_stopped() {
+                match rest_listener.accept() {
+                    Ok((mut sock, _)) => {
+                        sock.set_nonblocking(false).ok();
+                        sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let _ = read_http(&mut sock);
+                        let body = format!(r#"{{"url":"ws://{ws_addr}"}}"#);
+                        let wire = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(wire.as_bytes()).ok();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let seen_ops = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_ops_bg = Arc::clone(&seen_ops);
+        let stop_ws = Arc::clone(&stop);
+        let ws_srv = thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut sock, _) = ws_listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                accept_ws_test_handshake(&mut sock).unwrap();
+                write_server_frame(
+                    &mut sock,
+                    true,
+                    1,
+                    br#"{"op":10,"d":{"heartbeat_interval":5000}}"#,
+                )
+                .unwrap();
+                // Send premature HEARTBEAT_ACK before READY/RESUMED: must NOT report Connected yet!
+                if idx == 0 {
+                    write_server_frame(&mut sock, true, 1, br#"{"op":11,"d":null}"#).unwrap();
+                }
+                let (_, frame) = read_client_frame(&mut sock).unwrap();
+                let parsed: Value = serde_json::from_slice(&frame).unwrap();
+                let op = parsed.get("op").and_then(Value::as_u64).unwrap_or(99);
+                lock(&seen_ops_bg).push(op);
+
+                if idx == 0 {
+                    // Send READY WITHOUT `resume_gateway_url` (C-14 trigger!), then OP_RECONNECT.
+                    write_server_frame(
+                        &mut sock,
+                        true,
+                        1,
+                        br#"{"op":0,"s":1,"t":"READY","d":{"session_id":"sess-no-url","user":{"id":"900","username":"krill"}}}"#,
+                    )
+                    .unwrap();
+                    write_server_frame(&mut sock, true, 1, br#"{"op":7,"d":null}"#).unwrap();
+                } else if idx == 1 || idx == 2 {
+                    // Reject OP_RESUME with non-4007/4009 close (e.g. 4000): after 2 failures,
+                    // client MUST clear resume state and send OP_IDENTIFY on idx == 3!
+                    write_server_frame(&mut sock, true, 0x8, &[0x0f, 0xa0]).unwrap();
+                } else {
+                    stop_ws.signal();
+                }
+                drop(sock);
+            }
+        });
+
+        let bot_id = BotId::new("dc-c14").unwrap();
+        let bot = BotConfig::new(bot_id, "DcC14", "claude", 1_000).unwrap();
+        let bridge = Arc::new(ResumeStatusBridge {
+            bot: bot.clone(),
+            statuses: Mutex::new(Vec::new()),
+        });
+        let bridge_dyn: Arc<dyn ConnectorBridge> = bridge.clone();
+        let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge_dyn)));
+        let sender = Arc::new(DiscordSender::new(
+            &format!("http://{rest_addr}"),
+            Zeroizing::new("tok".to_owned()),
+        ));
+        let tok = Zeroizing::new("tok".to_owned());
+        run_discord_loop_with_timeouts(
+            &bot,
+            &tok,
+            &sender,
+            &bridge_dyn,
+            &router,
+            &stop,
+            Duration::from_secs(5),
+        );
+
+        ws_srv.join().unwrap();
+        rest_srv.join().unwrap();
+
+        // Expected ops: IDENTIFY (2) -> RESUME (6) -> RESUME (6) -> cleared -> IDENTIFY (2)!
+        assert_eq!(
+            *lock(&seen_ops),
+            vec![OP_IDENTIFY, OP_RESUME, OP_RESUME, OP_IDENTIFY]
+        );
+        // Disconnected status must appear during backoff between failed resume attempts.
+        assert!(
+            lock(&bridge.statuses)
+                .iter()
+                .any(|s| s.state == ConnectorHealthState::Disconnected)
         );
     }
 }

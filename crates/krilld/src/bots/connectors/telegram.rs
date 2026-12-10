@@ -6,6 +6,7 @@
 //! messages, forum `message_thread_id`, and `callback_query` inline-keyboard gate approvals.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -18,6 +19,7 @@ use krill_proto::bots::{
     BotConfig, BotConnectorStatus, BotConnectorTestResult, BotErrorCategory, BotId,
     ConnectorHealthState, ExternalSource,
 };
+use ring::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -27,7 +29,10 @@ use crate::bots::connectors::router::{
     ConversationRouter, DeliveryTarget, PlatformSender, chunk_text_utf16, classify_error, now_ms,
     sanitize_error_for_status,
 };
-use crate::bots::connectors::{ConnectorBridge, InboundExternalMessage, StopFlag};
+use crate::bots::connectors::{
+    ConnectorBridge, INBOUND_DISPATCH_DRAIN_TIMEOUT, InboundDispatcher, InboundExternalMessage,
+    StopFlag, StopSocketSlot, WorkerDoneGuard, WorkerDoneSignal,
+};
 use crate::bots::http_client::{self, HttpRequest, MultipartField, RequestCancelSlot, SsrfPolicy};
 use crate::session::lock;
 
@@ -42,13 +47,21 @@ const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_HTTP_TIMEOUT: Duration = Duration::from_secs(TELEGRAM_POLL_TIMEOUT_SECS + 10);
 const MAX_INBOUND_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_OUTBOUND_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
+const MAX_TELEGRAM_RATE_RETRIES: usize = 2;
 const CONNECTORS_STATE_FILE: &str = "connectors-state.json";
 static INBOX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PersistedTelegramOffset {
+    Tagged { identity: String, offset: i64 },
+    Legacy(i64),
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ConnectorsStateFile {
     #[serde(default)]
-    telegram_offsets: BTreeMap<BotId, i64>,
+    telegram_offsets: BTreeMap<BotId, PersistedTelegramOffset>,
 }
 
 fn state_file_lock() -> &'static Mutex<()> {
@@ -56,7 +69,24 @@ fn state_file_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn load_persisted_offset(state_root: Option<&Path>, bot_id: &BotId) -> Option<i64> {
+fn telegram_token_identity(token: &str) -> String {
+    let hash = digest::digest(&digest::SHA256, token.trim().as_bytes());
+    let mut out = String::with_capacity(7 + 32);
+    out.push_str("sha256:");
+    for b in hash.as_ref().iter().take(16) {
+        write!(out, "{b:02x}").ok();
+    }
+    out
+}
+
+fn write_state_file(path: &Path, state: &ConnectorsStateFile) {
+    if let Ok(mut bytes) = serde_json::to_vec_pretty(state) {
+        bytes.push(b'\n');
+        krill_proto::os::write_atomic_0600(path, &bytes).ok();
+    }
+}
+
+fn load_persisted_offset(state_root: Option<&Path>, bot_id: &BotId, identity: &str) -> Option<i64> {
     let root = state_root?;
     let _g = lock(state_file_lock());
     let path = root.join(CONNECTORS_STATE_FILE);
@@ -65,11 +95,35 @@ fn load_persisted_offset(state_root: Option<&Path>, bot_id: &BotId) -> Option<i6
         return None;
     }
     let raw = fs::read_to_string(&path).ok()?;
-    let parsed: ConnectorsStateFile = serde_json::from_str(&raw).ok()?;
-    parsed.telegram_offsets.get(bot_id).copied()
+    let mut parsed: ConnectorsStateFile = serde_json::from_str(&raw).ok()?;
+    match parsed.telegram_offsets.get(bot_id).cloned()? {
+        PersistedTelegramOffset::Tagged {
+            identity: stored_id,
+            offset,
+        } if stored_id == identity => Some(offset),
+        PersistedTelegramOffset::Tagged { .. } => {
+            // Bot token identity changed: reset stale offset so the new Telegram bot's
+            // lower `update_id` sequence is never swallowed.
+            parsed.telegram_offsets.remove(bot_id);
+            write_state_file(&path, &parsed);
+            None
+        }
+        PersistedTelegramOffset::Legacy(offset) => {
+            // Upgrade legacy untagged offset in place so future token swaps detect changes.
+            parsed.telegram_offsets.insert(
+                bot_id.clone(),
+                PersistedTelegramOffset::Tagged {
+                    identity: identity.to_owned(),
+                    offset,
+                },
+            );
+            write_state_file(&path, &parsed);
+            Some(offset)
+        }
+    }
 }
 
-fn persist_offset(state_root: Option<&Path>, bot_id: &BotId, offset: i64) {
+fn persist_offset(state_root: Option<&Path>, bot_id: &BotId, identity: &str, offset: i64) {
     let Some(root) = state_root else {
         return;
     };
@@ -81,14 +135,46 @@ fn persist_offset(state_root: Option<&Path>, bot_id: &BotId, offset: i64) {
         .and_then(|_| fs::read_to_string(&path).ok())
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
-    let prev = state.telegram_offsets.get(bot_id).copied().unwrap_or(0);
-    if offset <= prev && state.telegram_offsets.contains_key(bot_id) {
+    if let Some(PersistedTelegramOffset::Tagged {
+        identity: prev_id,
+        offset: prev,
+    }) = state.telegram_offsets.get(bot_id)
+        && prev_id == identity
+        && offset <= *prev
+    {
         return;
     }
-    state.telegram_offsets.insert(bot_id.clone(), offset);
-    if let Ok(mut bytes) = serde_json::to_vec_pretty(&state) {
-        bytes.push(b'\n');
-        krill_proto::os::write_atomic_0600(&path, &bytes).ok();
+    state.telegram_offsets.insert(
+        bot_id.clone(),
+        PersistedTelegramOffset::Tagged {
+            identity: identity.to_owned(),
+            offset,
+        },
+    );
+    write_state_file(&path, &state);
+}
+
+/// Removes persisted Telegram offset state for a deleted `bot_id` from `connectors-state.json`.
+pub fn prune_bot_state(state_root: Option<&Path>, bot_id: &BotId) {
+    let Some(root) = state_root else {
+        return;
+    };
+    let _g = lock(state_file_lock());
+    let path = root.join(CONNECTORS_STATE_FILE);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut state) = serde_json::from_str::<ConnectorsStateFile>(&raw) else {
+        return;
+    };
+    if state.telegram_offsets.remove(bot_id).is_some() {
+        write_state_file(&path, &state);
     }
 }
 
@@ -97,6 +183,7 @@ pub struct TelegramSender {
     api_base: String,
     token: Zeroizing<String>,
     ssrf_policy: SsrfPolicy,
+    stop: Option<Arc<StopFlag>>,
 }
 
 impl std::fmt::Debug for TelegramSender {
@@ -112,6 +199,14 @@ enum TgCallError {
     Other(io::Error),
 }
 
+fn telegram_retry_delay(secs: u64) -> Duration {
+    if secs == 0 {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_secs(secs.min(30))
+    }
+}
+
 impl TelegramSender {
     #[must_use]
     pub fn new(api_base: &str, token: Zeroizing<String>) -> Self {
@@ -121,18 +216,64 @@ impl TelegramSender {
             api_base: base,
             token,
             ssrf_policy,
+            stop: None,
         }
+    }
+
+    pub(crate) fn with_stop(mut self, stop: Arc<StopFlag>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    pub(crate) fn token_identity(&self) -> String {
+        telegram_token_identity(self.token.as_str())
     }
 
     fn endpoint(&self, method: &str) -> String {
         format!("{}/bot{}/{method}", self.api_base, self.token.as_str())
     }
 
+    fn send_http(&self, req: &HttpRequest) -> io::Result<http_client::HttpResponse> {
+        if let Some(ref stop) = self.stop {
+            let slot = stop.register_socket_slot();
+            http_client::send_interruptible(req, Some(stop.cancel_flag()), Some(slot.slot()))
+        } else {
+            http_client::send(req)
+        }
+    }
+
+    fn wait_retry(&self, wait: Duration) -> io::Result<()> {
+        if let Some(ref stop) = self.stop {
+            if stop.wait(wait) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Telegram request cancelled during retry wait",
+                ));
+            }
+        } else {
+            thread::sleep(wait);
+        }
+        Ok(())
+    }
+
     fn call_json(&self, method: &str, payload: &Value, timeout: Duration) -> io::Result<Value> {
-        self.call_json_internal(method, payload, timeout, None, None)
-            .map_err(|err| match err {
-                TgCallError::RetryAfter(_, e) | TgCallError::Other(e) => e,
-            })
+        for attempt in 0..=MAX_TELEGRAM_RATE_RETRIES {
+            let slot: Option<StopSocketSlot> =
+                self.stop.as_ref().map(StopFlag::register_socket_slot);
+            let cancel = self.stop.as_ref().map(|s| s.cancel_flag().as_ref());
+            let sock_ref = slot.as_ref().map(StopSocketSlot::slot);
+            match self.call_json_internal(method, payload, timeout, cancel, sock_ref) {
+                Ok(val) => return Ok(val),
+                Err(TgCallError::RetryAfter(wait_secs, _))
+                    if attempt < MAX_TELEGRAM_RATE_RETRIES =>
+                {
+                    drop(slot);
+                    self.wait_retry(telegram_retry_delay(wait_secs))?;
+                }
+                Err(TgCallError::RetryAfter(_, e) | TgCallError::Other(e)) => return Err(e),
+            }
+        }
+        Err(io::Error::other("Telegram API retry limit reached"))
     }
 
     fn call_json_internal(
@@ -179,9 +320,15 @@ impl TelegramSender {
             .unwrap_or_else(|| format!("Telegram API HTTP {code}"));
         let sanitized = sanitize_error_for_status(&desc);
         let io_err = io::Error::other(format!("HTTP {code}: {sanitized}"));
-        if code == 429
-            && let Some(wait) = parsed.parameters.and_then(|p| p.retry_after)
-        {
+        if code == 429 {
+            let wait = parsed
+                .parameters
+                .and_then(|p| p.retry_after)
+                .or_else(|| {
+                    resp.header("retry-after")
+                        .and_then(|h| h.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(1);
             return Err(TgCallError::RetryAfter(wait, io_err));
         }
         Err(TgCallError::Other(io_err))
@@ -259,16 +406,16 @@ impl TelegramSender {
         expected_mime: Option<&str>,
         declared_size: Option<u64>,
         bot_home: &Path,
-    ) -> Option<String> {
+    ) -> Result<String, String> {
         if let Some(sz) = declared_size
             && usize::try_from(sz).unwrap_or(usize::MAX) > MAX_INBOUND_ATTACHMENT_BYTES
         {
-            return None;
+            return Err("Attachment is too large (maximum supported size is 10 MiB).".to_owned());
         }
         if let Some(mime) = expected_mime
             && !is_safe_attachment_mime(mime)
         {
-            return None;
+            return Err("Executable binary attachments are not supported.".to_owned());
         }
         let meta = self
             .call_json(
@@ -276,10 +423,16 @@ impl TelegramSender {
                 &json!({ "file_id": file_id }),
                 API_REQUEST_TIMEOUT,
             )
-            .ok()?;
-        let file_path = meta.get("file_path").and_then(Value::as_str)?;
+            .map_err(|_| {
+                "Could not download that attachment from Telegram. Please try again.".to_owned()
+            })?;
+        let Some(file_path) = meta.get("file_path").and_then(Value::as_str) else {
+            return Err(
+                "Telegram did not provide a downloadable path for that attachment.".to_owned(),
+            );
+        };
         if file_path.contains("..") || file_path.trim().is_empty() {
-            return None;
+            return Err("Rejected attachment with an invalid file path.".to_owned());
         }
         let download_url = format!(
             "{}/file/bot{}/{}",
@@ -287,17 +440,21 @@ impl TelegramSender {
             self.token.as_str(),
             file_path.trim_start_matches('/')
         );
-        let resp = http_client::send(
-            &HttpRequest::get(download_url)
-                .with_timeout(API_REQUEST_TIMEOUT)
-                .with_max_response_bytes(MAX_INBOUND_ATTACHMENT_BYTES)
-                .with_ssrf_policy(self.ssrf_policy),
-        )
-        .ok()?;
+        let resp = self
+            .send_http(
+                &HttpRequest::get(download_url)
+                    .with_timeout(API_REQUEST_TIMEOUT)
+                    .with_max_response_bytes(MAX_INBOUND_ATTACHMENT_BYTES)
+                    .with_ssrf_policy(self.ssrf_policy),
+            )
+            .map_err(|_| {
+                "Could not download that attachment (it may exceed the 10 MiB limit).".to_owned()
+            })?;
         if !resp.is_success() || resp.body.is_empty() {
-            return None;
+            return Err("Could not download that attachment from Telegram.".to_owned());
         }
         save_attachment_to_inbox(bot_home, suggested_name, file_path, &resp.body)
+            .ok_or_else(|| "Could not save that attachment to the bot inbox.".to_owned())
     }
 
     /// Acknowledges an inline-keyboard `callback_query` click.
@@ -485,25 +642,47 @@ impl PlatformSender for TelegramSender {
                 content_type: Some("application/octet-stream".to_owned()),
                 data,
             });
-            let req = HttpRequest::post_multipart(self.endpoint("sendDocument"), &fields)?
-                .with_timeout(API_REQUEST_TIMEOUT)
-                .with_ssrf_policy(self.ssrf_policy);
-            let resp = http_client::send(&req).map_err(|err| {
-                io::Error::new(err.kind(), "Telegram sendDocument transport error")
-            })?;
-            let parsed: TgEnvelope = resp.json().unwrap_or(TgEnvelope {
-                ok: false,
-                result: None,
-                description: Some(format!("HTTP {}", resp.status)),
-                error_code: Some(u32::from(resp.status)),
-                parameters: None,
-            });
-            if !(resp.is_success() && parsed.ok) {
-                let desc = parsed
-                    .description
-                    .unwrap_or_else(|| format!("HTTP {}", resp.status));
-                return Err(io::Error::other(sanitize_error_for_status(&desc)));
-            }
+            let parsed = {
+                let mut ok_env: Option<TgEnvelope> = None;
+                for attempt in 0..=MAX_TELEGRAM_RATE_RETRIES {
+                    let req = HttpRequest::post_multipart(self.endpoint("sendDocument"), &fields)?
+                        .with_timeout(API_REQUEST_TIMEOUT)
+                        .with_ssrf_policy(self.ssrf_policy);
+                    let resp = self.send_http(&req).map_err(|err| {
+                        io::Error::new(err.kind(), "Telegram sendDocument transport error")
+                    })?;
+                    let env: TgEnvelope = resp.json().unwrap_or(TgEnvelope {
+                        ok: false,
+                        result: None,
+                        description: Some(format!("HTTP {}", resp.status)),
+                        error_code: Some(u32::from(resp.status)),
+                        parameters: None,
+                    });
+                    if resp.is_success() && env.ok {
+                        ok_env = Some(env);
+                        break;
+                    }
+                    let code = env.error_code.unwrap_or(u32::from(resp.status));
+                    if code == 429 && attempt < MAX_TELEGRAM_RATE_RETRIES {
+                        let wait_secs = env
+                            .parameters
+                            .and_then(|p| p.retry_after)
+                            .or_else(|| {
+                                resp.header("retry-after")
+                                    .and_then(|h| h.trim().parse::<u64>().ok())
+                            })
+                            .unwrap_or(1);
+                        self.wait_retry(telegram_retry_delay(wait_secs))?;
+                        continue;
+                    }
+                    let desc = env
+                        .description
+                        .unwrap_or_else(|| format!("HTTP {}", resp.status));
+                    return Err(io::Error::other(sanitize_error_for_status(&desc)));
+                }
+                ok_env
+                    .ok_or_else(|| io::Error::other("Telegram sendDocument retry limit reached"))?
+            };
             if let Some(mid) = parsed
                 .result
                 .as_ref()
@@ -627,7 +806,7 @@ pub struct TgMediaFile {
 
 fn is_safe_attachment_mime(mime: &str) -> bool {
     let lower = mime.trim().to_ascii_lowercase();
-    !lower.contains("x-msdownload") && !lower.contains("x-executable") && !lower.contains("x-sh")
+    !lower.contains("x-msdownload") && !lower.contains("x-executable")
 }
 
 const MAX_ATTACHMENT_NAME_BYTES: usize = 160;
@@ -708,12 +887,14 @@ pub(crate) fn spawn_telegram_worker(
     bridge: Arc<dyn ConnectorBridge>,
     router: Arc<ConversationRouter>,
     stop: Arc<StopFlag>,
+    done: Arc<WorkerDoneSignal>,
 ) -> io::Result<JoinHandle<()>> {
     let thread_name = format!("bot-tg-{}", bot.slug.as_str());
     thread::Builder::new()
         .name(thread_name)
         .stack_size(WORKER_STACK_SIZE)
         .spawn(move || {
+            let _done_guard = WorkerDoneGuard::new(done);
             let bot_id = bot.id.clone();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_telegram_loop(&bot, &sender, &bridge, &router, &stop);
@@ -739,6 +920,16 @@ pub(crate) fn spawn_telegram_worker(
         })
 }
 
+fn telegram_update_dispatch_key(update: &TgUpdate) -> String {
+    if let Some(ref cq) = update.callback_query {
+        return format!("cb:{}", cq.id);
+    }
+    if let Some(ref msg) = update.message {
+        return format!("msg:{}:{}", msg.chat.id, msg.message_thread_id.unwrap_or(0));
+    }
+    format!("upd:{}", update.update_id)
+}
+
 fn run_telegram_loop(
     bot: &BotConfig,
     sender: &Arc<TelegramSender>,
@@ -749,25 +940,30 @@ fn run_telegram_loop(
     let mut account_label = match sender.get_me() {
         Ok(label) => label,
         Err(err) => {
-            let raw = err.to_string();
-            let cat = classify_error(&raw);
-            report_status(
-                bridge,
-                &bot.id,
-                false,
-                ConnectorHealthState::Error,
-                None,
-                None,
-                Some(sanitize_error_for_status(&raw)),
-                Some(cat),
-            );
+            if !stop.is_stopped() {
+                let raw = err.to_string();
+                let cat = classify_error(&raw);
+                report_status(
+                    bridge,
+                    &bot.id,
+                    false,
+                    ConnectorHealthState::Error,
+                    None,
+                    None,
+                    Some(sanitize_error_for_status(&raw)),
+                    Some(cat),
+                );
+            }
             None
         }
     };
 
     let state_root = bridge.connector_state_root();
-    let mut offset: Option<i64> = load_persisted_offset(state_root.as_deref(), &bot.id);
+    let token_identity = sender.token_identity();
+    let mut offset: Option<i64> =
+        load_persisted_offset(state_root.as_deref(), &bot.id, &token_identity);
     let mut backoff_ms: u64 = 1_000;
+    let dispatcher = InboundDispatcher::new(format!("bot-tg-{}", bot.slug.as_str()));
 
     while !stop.is_stopped() {
         match sender.get_updates_with_retry_info(
@@ -797,10 +993,28 @@ fn run_telegram_loop(
                         break;
                     }
                     let next = update.update_id.saturating_add(1);
-                    handle_update(&bot.id, sender, bridge, router, update);
+                    let dispatch_key = telegram_update_dispatch_key(&update);
+                    let bot_id_owned = bot.id.clone();
+                    let sender_owned = Arc::clone(sender);
+                    let bridge_owned = Arc::clone(bridge);
+                    let router_owned = Arc::clone(router);
+                    if !dispatcher.submit(dispatch_key, move || {
+                        handle_update(
+                            &bot_id_owned,
+                            &sender_owned,
+                            &bridge_owned,
+                            &router_owned,
+                            update,
+                        );
+                    }) {
+                        // Bounded queue is momentarily full: pause briefly and re-fetch on the
+                        // next poll without advancing `offset`.
+                        stop.wait(Duration::from_millis(25));
+                        break;
+                    }
                     let updated_off = offset.map_or(next, |prev| prev.max(next));
                     offset = Some(updated_off);
-                    persist_offset(state_root.as_deref(), &bot.id, updated_off);
+                    persist_offset(state_root.as_deref(), &bot.id, &token_identity, updated_off);
                 }
             }
             Err(err) => {
@@ -835,6 +1049,8 @@ fn run_telegram_loop(
             }
         }
     }
+
+    dispatcher.shutdown_and_drain(INBOUND_DISPATCH_DRAIN_TIMEOUT);
 
     report_status(
         bridge,
@@ -982,22 +1198,49 @@ fn handle_update(
     let bot_id_owned = bot_id.clone();
     let bridge_owned = Arc::clone(bridge);
     let sender_owned = Arc::clone(sender);
+    let target_for_notice = target.clone();
     router.handle_inbound_message_with_loader(
         inbound,
         target,
         sender.as_ref(),
         move |allowed_msg| {
-            if let Some(att) = pending_attachment
-                && let Some(bot_home) = bridge_owned.bot_home_dir(&bot_id_owned)
-                && let Some(path) = sender_owned.download_attachment_to_inbox(
+            if let Some(att) = pending_attachment {
+                let Some(bot_home) = bridge_owned.bot_home_dir(&bot_id_owned) else {
+                    tracing::warn!(
+                        bot_id = bot_id_owned.as_str(),
+                        file_name = att.suggested_name.as_str(),
+                        "Telegram attachment dropped: bot home directory unavailable"
+                    );
+                    if !has_explicit_text {
+                        sender_owned
+                            .send_message(
+                                &target_for_notice,
+                                "Could not save that attachment right now. Please try again.",
+                            )
+                            .ok();
+                    }
+                    return has_explicit_text;
+                };
+                match sender_owned.download_attachment_to_inbox(
                     &att.file_id,
                     &att.suggested_name,
                     att.mime_type.as_deref(),
                     att.file_size,
                     &bot_home,
-                )
-            {
-                allowed_msg.attachments.push(path);
+                ) {
+                    Ok(path) => allowed_msg.attachments.push(path),
+                    Err(reason) => {
+                        tracing::warn!(
+                            bot_id = bot_id_owned.as_str(),
+                            file_name = att.suggested_name.as_str(),
+                            reason = reason.as_str(),
+                            "Telegram attachment rejected or failed download"
+                        );
+                        if !has_explicit_text {
+                            sender_owned.send_message(&target_for_notice, &reason).ok();
+                        }
+                    }
+                }
             }
             has_explicit_text || !allowed_msg.attachments.is_empty()
         },
@@ -1484,8 +1727,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let bot_id = BotId::new("tg-w3").unwrap();
-        persist_offset(Some(&dir), &bot_id, 555);
-        assert_eq!(load_persisted_offset(Some(&dir), &bot_id), Some(555));
+        let ident = telegram_token_identity("123456:tok");
+        persist_offset(Some(&dir), &bot_id, &ident, 555);
+        assert_eq!(
+            load_persisted_offset(Some(&dir), &bot_id, &ident),
+            Some(555)
+        );
 
         let mock = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = mock.local_addr().unwrap();
@@ -1839,5 +2086,226 @@ mod tests {
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn telegram_offset_resets_on_token_swap_preserves_legacy_json_and_prunes_on_delete() {
+        let dir = std::env::temp_dir().join(format!("krill-tg-offset-swap-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bot_id = BotId::new("tg-swap").unwrap();
+        let state_path = dir.join(CONNECTORS_STATE_FILE);
+        // 1. Legacy connectors-state.json (plain i64) loads cleanly and upgrades to tagged format.
+        std::fs::write(&state_path, r#"{"telegram_offsets":{"tg-swap":900000}}"#).unwrap();
+        let id_a = telegram_token_identity("111111:secret-bot-a");
+        let id_b = telegram_token_identity("222222:secret-bot-b");
+        assert_eq!(
+            load_persisted_offset(Some(&dir), &bot_id, &id_a),
+            Some(900_000)
+        );
+        // Same identity still returns 900_000.
+        assert_eq!(
+            load_persisted_offset(Some(&dir), &bot_id, &id_a),
+            Some(900_000)
+        );
+        // 2. Swapping Telegram bot token resets offset to None and allows lower new update_ids!
+        assert_eq!(load_persisted_offset(Some(&dir), &bot_id, &id_b), None);
+        persist_offset(Some(&dir), &bot_id, &id_b, 42);
+        assert_eq!(load_persisted_offset(Some(&dir), &bot_id, &id_b), Some(42));
+        // 3. prune_bot_state deletes entry on DeleteBot.
+        prune_bot_state(Some(&dir), &bot_id);
+        assert_eq!(load_persisted_offset(Some(&dir), &bot_id, &id_b), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn telegram_sender_retries_429_on_send_message_and_send_files() {
+        let dir = std::env::temp_dir().join(format!("krill-tg-429-retry-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let fpath = dir.join("doc.txt");
+        std::fs::write(&fpath, b"retry doc").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (_path, _body) = read_http_req(&mut sock);
+                let (status, body) = match idx {
+                    0 | 2 => (
+                        "429 Too Many Requests",
+                        r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":0}}"#,
+                    ),
+                    1 => ("200 OK", r#"{"ok":true,"result":{"message_id":701}}"#),
+                    _ => ("200 OK", r#"{"ok":true,"result":{"message_id":702}}"#),
+                };
+                let wire = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(wire.as_bytes()).unwrap();
+            }
+        });
+
+        let sender = TelegramSender::new(
+            &format!("http://{addr}"),
+            Zeroizing::new("123456:tok".to_owned()),
+        );
+        let target = DeliveryTarget {
+            source: ExternalSource::Telegram,
+            workspace_id: None,
+            channel_id: "-1001".to_owned(),
+            thread_id: None,
+            reply_to_message_id: None,
+        };
+        assert_eq!(sender.send_message(&target, "chunk 1").unwrap(), "701");
+        assert_eq!(
+            sender
+                .send_files(&target, &[fpath.to_string_lossy().into_owned()], None)
+                .unwrap()
+                .as_deref(),
+            Some("702")
+        );
+        srv.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn telegram_allows_shell_script_attachments_and_notifies_on_rejected_attachment_only() {
+        struct RejectBridge {
+            bot: BotConfig,
+            home: std::path::PathBuf,
+        }
+        impl ConnectorBridge for RejectBridge {
+            fn dispatch_external_message(
+                &self,
+                _: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                Err(io::Error::other("unexpected dispatch"))
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn bot_home_dir(&self, _: &BotId) -> Option<std::path::PathBuf> {
+                Some(self.home.clone())
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+                _: ActsFor,
+            ) -> io::Result<krill_proto::bots::ExternalConversationLink> {
+                Err(io::Error::other("unused"))
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                (&self.bot.id == bot_id).then(|| self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+        }
+
+        assert!(is_safe_attachment_mime("text/x-shellscript"));
+        assert!(is_safe_attachment_mime("application/x-sh"));
+        assert!(!is_safe_attachment_mime("application/x-msdownload"));
+        assert!(!is_safe_attachment_mime("application/x-executable"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_notices = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let notices_bg = Arc::clone(&sent_notices);
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (path, body) = read_http_req(&mut sock);
+            assert!(path.ends_with("/sendMessage"));
+            lock(&notices_bg).push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+            let resp = r#"{"ok":true,"result":{"message_id":1}}"#;
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp}",
+                resp.len()
+            );
+            sock.write_all(wire.as_bytes()).unwrap();
+        });
+
+        let bot_id = BotId::new("tg-rej").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "TgRej", "claude", 1_000).unwrap();
+        let bridge: Arc<dyn ConnectorBridge> = Arc::new(RejectBridge {
+            bot,
+            home: std::env::temp_dir(),
+        });
+        let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge)));
+        let sender = Arc::new(TelegramSender::new(
+            &format!("http://{addr}"),
+            Zeroizing::new("123456:tok".to_owned()),
+        ));
+
+        // Oversized (>10 MiB) attachment-only message must notify user instead of silently dropping.
+        let update = TgUpdate {
+            update_id: 1,
+            message: Some(TgMessage {
+                message_id: 9,
+                message_thread_id: None,
+                from: Some(TgUser {
+                    id: 42,
+                    is_bot: false,
+                    first_name: "Dev".to_owned(),
+                    username: None,
+                }),
+                chat: TgChat { id: 42 },
+                text: None,
+                caption: None,
+                document: Some(TgDocument {
+                    file_id: "big-file".to_owned(),
+                    file_name: Some("dump.tar".to_owned()),
+                    mime_type: Some("application/x-tar".to_owned()),
+                    file_size: Some(20 * 1024 * 1024),
+                }),
+                photo: None,
+                audio: None,
+                voice: None,
+            }),
+            callback_query: None,
+        };
+        handle_update(&bot_id, &sender, &bridge, &router, update);
+        srv.join().unwrap();
+        let notices = lock(&sent_notices);
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("10 MiB")
+        );
     }
 }

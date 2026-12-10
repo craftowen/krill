@@ -10,12 +10,15 @@
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ring::digest;
 use ring::rand::{SecureRandom as _, SystemRandom};
 
-use crate::bots::http_client::{SsrfPolicy, connect_with_deadline, tls_client_config};
+use crate::bots::http_client::{
+    RequestCancelSlot, SsrfPolicy, connect_with_deadline, tls_client_config,
+};
 
 const OP_CONT: u8 = 0x0;
 const OP_TEXT: u8 = 0x1;
@@ -236,6 +239,26 @@ impl WsClient {
         timeout: Duration,
         policy: SsrfPolicy,
     ) -> io::Result<Self> {
+        Self::connect_with_policy_interruptible(url, extra_headers, timeout, policy, None, None)
+    }
+
+    /// Connects using an explicit [`SsrfPolicy`] while supporting cooperative cancellation via
+    /// `cancel` and immediate socket shutdown via `active_socket` during handshake/TLS/upgrade.
+    pub fn connect_with_policy_interruptible(
+        url: &str,
+        extra_headers: &[(String, String)],
+        timeout: Duration,
+        policy: SsrfPolicy,
+        cancel: Option<&AtomicBool>,
+        active_socket: Option<&RequestCancelSlot>,
+    ) -> io::Result<Self> {
+        let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "WebSocket connect cancelled",
+            ));
+        }
         let parsed = parse_ws_url(url)?;
         validate_extra_headers(extra_headers)?;
 
@@ -243,6 +266,23 @@ impl WsClient {
         let deadline = Instant::now() + total_timeout;
         let tcp = connect_with_deadline(&parsed.host, parsed.port, deadline, policy)?;
         tcp.set_nodelay(true).ok();
+
+        let _cancel_guard = if let Some(slot) = active_socket {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = tcp.try_clone().ok();
+            }
+            if is_cancelled() {
+                tcp.shutdown(Shutdown::Both).ok();
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "WebSocket connect cancelled",
+                ));
+            }
+            Some(ActiveWsSocketGuard { slot: Some(slot) })
+        } else {
+            None
+        };
+
         let initial_rem = deadline
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1));
@@ -280,6 +320,12 @@ impl WsClient {
         }
         req.push_str("\r\n");
 
+        if is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "WebSocket handshake cancelled before write",
+            ));
+        }
         let write_rem = deadline.saturating_duration_since(Instant::now());
         if write_rem.is_zero() {
             return Err(io::Error::new(
@@ -288,8 +334,18 @@ impl WsClient {
             ));
         }
         transport.tcp().set_write_timeout(Some(write_rem)).ok();
-        transport.write_all(req.as_bytes())?;
-        transport.flush()?;
+        if let Err(err) = transport
+            .write_all(req.as_bytes())
+            .and_then(|()| transport.flush())
+        {
+            if is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "WebSocket handshake cancelled during write",
+                ));
+            }
+            return Err(err);
+        }
 
         // Read handshake response while preserving any trailing WebSocket frame bytes.
         let mut raw = Vec::with_capacity(1024);
@@ -304,6 +360,12 @@ impl WsClient {
                     "WebSocket handshake response exceeds limit",
                 ));
             }
+            if is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "WebSocket upgrade handshake cancelled",
+                ));
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(io::Error::new(
@@ -311,16 +373,56 @@ impl WsClient {
                     "WebSocket upgrade handshake exceeded deadline",
                 ));
             }
-            let rem = deadline.saturating_duration_since(now);
+            let rem = deadline
+                .saturating_duration_since(now)
+                .min(POLL_SLICE_MAX)
+                .max(Duration::from_millis(1));
             transport.tcp().set_read_timeout(Some(rem)).ok();
-            let n = read_retry(&mut transport, &mut tmp)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "EOF during WebSocket upgrade handshake",
-                ));
+            match read_retry(&mut transport, &mut tmp) {
+                Ok(0) => {
+                    if is_cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "WebSocket upgrade handshake cancelled",
+                        ));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF during WebSocket upgrade handshake",
+                    ));
+                }
+                Ok(n) => {
+                    raw.extend_from_slice(tmp.get(..n).unwrap_or_default());
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if is_cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "WebSocket upgrade handshake cancelled",
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "WebSocket upgrade handshake exceeded deadline",
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if is_cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "WebSocket upgrade handshake cancelled",
+                        ));
+                    }
+                    return Err(err);
+                }
             }
-            raw.extend_from_slice(tmp.get(..n).unwrap_or_default());
         };
 
         let head_bytes = raw.get(..header_end).unwrap_or_default();
@@ -783,6 +885,20 @@ fn encode_masked(opcode: u8, body: &[u8], mask: [u8; 4]) -> io::Result<Vec<u8>> 
     Ok(frame)
 }
 
+struct ActiveWsSocketGuard<'a> {
+    slot: Option<&'a RequestCancelSlot>,
+}
+
+impl Drop for ActiveWsSocketGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = None;
+        }
+    }
+}
+
 fn read_retry(stream: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         match stream.read(buf) {
@@ -1026,5 +1142,48 @@ pub(crate) mod tests {
             let err = parse_ws_url(bad).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "url: {bad:?}");
         }
+    }
+
+    #[test]
+    fn connect_with_policy_interruptible_aborts_stalling_handshake_promptly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _n1 = sock.read(&mut buf).unwrap_or(0);
+            // Stall intentionally without sending HTTP 101 until peer shuts down.
+            let _n2 = sock.read(&mut buf).unwrap_or(0);
+        });
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let slot: RequestCancelSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+        let slot_bg = std::sync::Arc::clone(&slot);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Release);
+            crate::bots::http_client::cancel_active_request(&slot_bg);
+        });
+
+        let started = Instant::now();
+        let err = WsClient::connect_with_policy_interruptible(
+            &format!("ws://{addr}/stall"),
+            &[],
+            Duration::from_secs(15),
+            SsrfPolicy::AllowLoopback,
+            Some(&cancel),
+            Some(&slot),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "interruptible WS connect must abort well before 15s timeout (elapsed={:?})",
+            started.elapsed()
+        );
+
+        canceller.join().unwrap();
+        server.join().unwrap();
     }
 }
