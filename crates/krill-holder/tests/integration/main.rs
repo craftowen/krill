@@ -9,7 +9,7 @@ mod handoff_env;
 #[cfg(unix)]
 mod link;
 mod size_budget;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 mod stop_signals;
 #[cfg(unix)]
 mod teardown;

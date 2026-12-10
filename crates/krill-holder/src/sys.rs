@@ -5,14 +5,12 @@
 )]
 
 use std::io;
-#[cfg(target_os = "macos")]
-use std::os::fd::BorrowedFd;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 #[cfg(target_os = "macos")]
-use std::time::Duration;
+use std::{os::fd::BorrowedFd, time::Duration};
 
 use krill_proto::SessionId;
 #[cfg(target_os = "macos")]
@@ -30,28 +28,44 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{catch_stop_signals, children, close_inherited, kq, start_time, wait};
 
-/// 자식이 새 세션을 만들고(setsid) stdin(PTY slave)을 제어 터미널로 잡게 한다(MK-004 결정 3).
+/// 프로세스 신호 마스크를 비운다(async-signal-safe). Linux `signalfd`의 `SIGCHLD` 차단이 자식으로 새는 것을 막는다.
+pub(crate) fn clear_sigmask() {
+    let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: 스택의 쓰기 가능한 sigset_t를 빈 집합으로 초기화한다(async-signal-safe).
+    unsafe { libc::sigemptyset(set.as_mut_ptr()) };
+    // SAFETY: 위에서 초기화한 빈 sigset_t를 읽기만 하며 이전 마스크는 받지 않는다(async-signal-safe).
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, set.as_ptr(), std::ptr::null_mut()) };
+}
+
+/// 자식이 exec 전에 신호 마스크를 비우게 한다(std `Command`는 Linux `SIGCHLD` 등 차단 마스크를 물려준다).
+pub fn reset_child_signals(cmd: &mut Command) {
+    let hook = || {
+        clear_sigmask();
+        Ok(())
+    };
+    // SAFETY: sigemptyset·pthread_sigmask만 호출한다(async-signal-safe, 할당·락 없음).
+    unsafe { cmd.pre_exec(hook) };
+}
+
+/// 자식이 새 세션을 만들고(setsid) stdin(PTY slave)을 제어 터미널로 잡으며 신호 마스크를 비운다(MK-004 결정 3).
 pub fn set_controlling_tty(cmd: &mut Command) {
     let hook = || {
+        clear_sigmask();
         rustix::process::setsid()?;
-        // fd 0은 std가 dup2한 PTY slave다.
         rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
         Ok(())
     };
-    // SAFETY: 훅은 setsid·ioctl 시스템 호출만 한다(async-signal-safe, 할당·락 없음, CONVENTIONS U7).
-    unsafe {
-        cmd.pre_exec(hook);
-    }
+    // SAFETY: sigemptyset·pthread_sigmask·setsid·ioctl만 호출한다(async-signal-safe, 할당·락 없음, CONVENTIONS U7).
+    unsafe { cmd.pre_exec(hook) };
 }
 
 /// 받은 종료 신호와 보낸 pid(`신호 << 32 | pid`, 없으면 0). macOS 처리기만 적는다(Linux는 기본 동작으로 끝난다).
 pub static STOPPED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 #[cfg(target_os = "macos")]
-/// 종료 신호(TERM·HUP·INT) 처리기. 적기만 하고 종료는 이벤트 루프가 `EVFILT_SIGNAL`로 깨어 로그를 남긴 뒤 한다.
-/// `SIG_IGN`과 달리 exec 때 기본값으로 돌아가 krilld·세션에 물려지지 않는다. `SA_RESTART`: 링크 IO가 EINTR로 안 깨진다. 끝으로 신호 마스크를 비운다: std `Command`는 마스크를 물려주고, 앱은 이 신호들을 막은 dispatch 작업 스레드에서 holder를 띄운다.
+/// 종료 신호(TERM·HUP·INT) 처리기(이벤트 루프 `EVFILT_SIGNAL`로 로그 후 종료, `SA_RESTART`) 후 신호 마스크를 비운다.
 pub fn catch_stop_signals() {
     extern "C" fn note(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
-        // SAFETY: SA_SIGINFO 처리기에 커널이 넘긴 siginfo다(널이면 0). 원자 저장만 한다(async-signal-safe, panic 없음).
+        // SAFETY: 커널이 넘긴 siginfo(널이면 0)에서 원자 저장만 한다(async-signal-safe, panic 없음).
         let from = unsafe { info.as_ref() }.map_or(0, |i| i.si_pid);
         STOPPED.store(i64::from(signal) << 32 | i64::from(from), Ordering::Relaxed);
     }
@@ -61,11 +75,10 @@ pub fn catch_stop_signals() {
         sa_flags: libc::SA_SIGINFO | libc::SA_RESTART,
     };
     for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
-        // SAFETY: `action`은 유효한 sigaction이고 이전 값은 받지 않는다. 실패하면 그 신호는 기본 동작(로그 없이 종료)으로 남는다.
+        // SAFETY: 유효한 sigaction 전달(이전 값 미수신). 실패 시 기본 동작으로 남는다.
         unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
     }
-    // SAFETY: 빈 집합을 읽기만 하고 이전 값은 받지 않는다. 처리기를 건 뒤라 막혀 있던 신호도 처리기로 간다.
-    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &0, std::ptr::null_mut()) };
+    clear_sigmask();
 }
 
 #[cfg(target_os = "macos")]
@@ -77,22 +90,16 @@ pub fn wait(
     timeout: Option<Duration>,
 ) -> io::Result<()> {
     out.clear();
-    // SAFETY: 등록하는 fd 필터는 krilld 링크 소켓뿐이다. 그 fd가 닫히면 커널이 knote를 지우므로
-    // (kqueue(2) "Calling close() … will remove any kevents that reference the descriptor")
-    // 닫힌 fd를 가리키는 이벤트가 남지 않는다.
+    // SAFETY: 등록 fd는 krilld 링크 소켓뿐이며 close 시 커널이 knote를 제거해 댕글링 이벤트가 없다.
     match unsafe { kevent(kq, changes, rustix::buffer::spare_capacity(out), timeout) } {
         Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
         Err(e) => Err(e.into()),
     }
 }
 
-/// exec 핸드오프 상태를 새 이미지에 넘기는 환경변수. krilld·세션에는 넘기지 않는다.
-///
-/// 형식(공백으로 나눈 10진수 줄): 첫 줄 `req krilld_pid link_fd listener_fd(-1=없음) streak upgrading(0|1)`,
-/// 이어서 세션마다 `id pid master_fd [status]`(status는 끝난 세션만, pid가 음수면 `Adopt`한 세션).
-/// 쓰는 쪽은 `Holder::exec_self`. 이름은 영구다: 운영 중인 구 holder가 이 이름으로 새 이미지를 exec한다(개명 감사).
+/// exec 핸드오프 상태 환경변수(`Holder::exec_self`, 영구 이름; krilld·세션에는 넘기지 않음).
 pub const STATE_ENV: &str = "MK_HOLDER_STATE";
-/// 개명 도중 잠시 쓴 이름. 그때 빌드된 운영 holder가 이 이름으로 exec하므로 읽기만 한다.
+/// 개명 과도기 호환 읽기 전용 이름.
 pub const STATE_ENV_ALT: &str = "KRILL_HOLDER_STATE";
 
 /// 앞 이미지에게서 물려받은 holder 상태.
@@ -202,12 +209,8 @@ pub fn children(pid: Pid) -> Vec<Pid> {
 }
 
 #[cfg(target_os = "macos")]
-/// 띄운 쪽에게서 물려받은 fd 3 이상을 모두 닫는다(OWE-485). `--detach` 새 기동에서 `main` 첫머리에 한 번만 부른다.
-///
-/// macOS std는 `pipe()` 뒤 CLOEXEC를 따로 걸고 `posix_spawn`에 `CLOEXEC_DEFAULT`를 주지 않는다. 그래서 다중
-/// 스레드 기동자(앱)가 holder를 띄우는 순간 다른 스레드가 만든 CLOEXEC 전 fd가 holder로 새고, 닫지 않으면
-/// krilld·세션까지 데몬 수명 내내 남의 fd를 쥔다. launchd 경로는 0~2만 주고, 핸드오프 fd는 [`STATE_ENV`]로
-/// 넘어오므로(`--detach` 없음) 이 함수와 겹치지 않는다.
+/// 띄운 쪽에게서 물려받은 fd 3 이상을 모두 닫는다(OWE-485, `--detach` 기동 `main` 첫머리).
+/// macOS `posix_spawn`은 CLOEXEC 전 남의 fd가 샐 수 있어 모두 닫는다(핸드오프 fd는 `STATE_ENV` 경로라 겹치지 않음).
 pub fn close_inherited() -> io::Result<()> {
     let me = rustix::process::getpid().as_raw_pid();
     // SAFETY: 버퍼 없이 부르면 커널은 아무것도 쓰지 않고 필요한 바이트 수만 돌려준다(libproc 관례).
@@ -223,7 +226,7 @@ pub fn close_inherited() -> io::Result<()> {
     ];
     let size =
         libc::c_int::try_from(buf.len() * size_of::<libc::proc_fdinfo>()).map_err(|_| bad())?;
-    // SAFETY: `buf`는 `size`바이트짜리 proc_fdinfo 배열이다. 커널은 최대 `size`바이트를 쓰고 쓴 바이트 수를 돌려준다.
+    // SAFETY: `buf`는 `size`바이트 proc_fdinfo 배열이며 커널은 최대 `size`바이트를 쓴다.
     let got =
         unsafe { libc::proc_pidinfo(me, libc::PROC_PIDLISTFDS, 0, buf.as_mut_ptr().cast(), size) };
     buf.truncate(
@@ -231,8 +234,7 @@ pub fn close_inherited() -> io::Result<()> {
             / size_of::<libc::proc_fdinfo>(),
     );
     for fd in buf.iter().map(|f| f.proc_fd).filter(|fd| *fd > 2) {
-        // SAFETY: `main` 첫머리라 이 프로세스의 어떤 값도 3 이상 fd를 소유하지 않는다(std 런타임은 fd를 쥐지
-        // 않는다). 단일 스레드라 목록을 읽은 뒤 새 fd가 생기지 않는다.
+        // SAFETY: `main` 첫머리 단일 스레드라 3 이상 fd를 소유한 값이 없다.
         unsafe { libc::close(fd) };
     }
     Ok(())
@@ -240,9 +242,7 @@ pub fn close_inherited() -> io::Result<()> {
 
 fn adopt(fd: i64) -> io::Result<OwnedFd> {
     let fd = i32::try_from(fd).map_err(|_| bad())?;
-    // SAFETY: 앞 이미지가 CLOEXEC를 풀고 STATE_ENV에 적어 넘긴 fd다. 시작 때 한 번만 불리고
-    // (`take_handoff`), 번호가 겹치지 않고 0~2가 아님을 위에서 확인했다. 이 프로세스의 다른 값은
-    // 이 번호를 소유하지 않는다.
+    // SAFETY: 앞 이미지가 STATE_ENV로 넘긴 fd로 시작 시 1회 호출, 0~2·중복 없음 검증 완료.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     fcntl_setfd(&fd, FdFlags::CLOEXEC)?; // 닫힌 번호면 EBADF
     Ok(fd)

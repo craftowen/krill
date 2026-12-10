@@ -87,3 +87,58 @@ fn holder_started_with_blocked_signals_still_obeys_term() {
     assert!(child_obeyed, "holder의 자식이 TERM을 받지 못했다");
     assert!(holder_obeyed, "holder가 TERM을 받지 못했다");
 }
+
+#[test]
+fn holder_unblocks_sigchld_and_stop_signals_for_spawned_child() {
+    let dir = std::env::temp_dir().join(format!(
+        "krill-child-sigmask-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let result_file = dir.join("sigmask.txt");
+    let check_script = format!(
+        "my $old = POSIX::SigSet->new(); sigprocmask(SIG_SETMASK, undef, $old) or die; \
+         my @bad = grep {{ $old->ismember($_) }} (SIGCHLD, SIGTERM, SIGHUP, SIGINT); \
+         open my $fh, '>', '{}' or die; print $fh (@bad ? join(',', @bad) : 'clean'); close $fh; \
+         sleep 60;",
+        result_file.display()
+    );
+    let mut holder = Command::new("/usr/bin/perl")
+        .args([
+            "-MPOSIX",
+            "-e",
+            "sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGCHLD, SIGTERM, SIGHUP, SIGINT)) or die; exec @ARGV",
+            HOLDER,
+            "/usr/bin/perl",
+            "-MPOSIX",
+            "-e",
+            &check_script,
+        ])
+        .env("KRILL_STATE_DIR", &dir)
+        .env("HOME", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let got = wait_until(|| result_file.exists());
+    let holder_pid = holder.id();
+    let child = child_of(holder_pid);
+    holder.kill().ok();
+    holder.wait().ok();
+    if let Some(p) = child {
+        kill_process(Pid::from_raw(p).unwrap(), Signal::KILL).ok();
+    }
+    let content = std::fs::read_to_string(&result_file).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(got, "holder spawned child did not write signal mask report");
+    assert_eq!(
+        content, "clean",
+        "child inherited blocked signals: {content}"
+    );
+}

@@ -5403,3 +5403,77 @@ fn orphaned_pending_handoffs_are_pruned_or_failed_and_never_spin_forever() {
     drop(reg);
     fs::remove_dir_all(root).ok();
 }
+
+#[test]
+fn closed_completed_account_handoffs_are_pruned_and_hidden_while_unclosed_preserved() {
+    let root = std::env::temp_dir().join(format!(
+        "kas-closed-completed-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let home = root.join("home");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let (reg, _procs) = kept_sessions_fixture(&state_dir, &[]);
+    assert!(lock(&reg.ids).ensure_ready());
+
+    // Chain 10 -> 20 -> 30 (will be closed) and 40 -> 50 (stays unclosed).
+    for (from, to) in [
+        (SessionId(10), SessionId(20)),
+        (SessionId(20), SessionId(30)),
+        (SessionId(40), SessionId(50)),
+    ] {
+        lock(&reg.account_handoffs).insert(
+            from,
+            SessionHandoff {
+                from,
+                to: Some(to),
+                account_id: "acct-b".into(),
+                error: None,
+            },
+        );
+    }
+    reg.save_account_handoffs().unwrap();
+
+    // Before 30 is closed, both chains remain visible in snapshot.
+    let mut snap_before = AccountsSnapshot::default();
+    reg.account_switch_snapshot(&mut snap_before);
+    assert_eq!(snap_before.details.handoffs.len(), 3);
+
+    // Explicitly close 30: snapshot immediately omits 10 -> 20 -> 30, keeps 40 -> 50.
+    reg.mark_closed(SessionId(30));
+    let mut snap_closed = AccountsSnapshot::default();
+    reg.account_switch_snapshot(&mut snap_closed);
+    assert_eq!(snap_closed.details.handoffs.len(), 1);
+    assert_eq!(snap_closed.details.handoffs[0].from, SessionId(40));
+
+    // Closing session removal prunes 10 -> 20 -> 30 durably while keeping 40 -> 50.
+    reg.forget_failed_account_handoff(SessionId(30), true);
+    assert_eq!(lock(&reg.account_handoffs).len(), 1);
+    assert!(lock(&reg.account_handoffs).contains_key(&SessionId(40)));
+    let persisted: Vec<SessionHandoff> =
+        serde_json::from_slice(&fs::read(state_dir.join(FILE)).unwrap()).unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].from, SessionId(40));
+
+    // Boot recovery also prunes pre-existing closed-target Completed handoffs from disk.
+    reg.mark_closed(SessionId(50));
+    drop(reg);
+    let (reg2, _procs2) = kept_sessions_fixture(&state_dir, &[]);
+    reg2.recover_account_work(&home);
+    assert!(
+        lock(&reg2.account_handoffs).is_empty(),
+        "boot recovery must prune closed-target Completed handoffs"
+    );
+    let persisted_after: Vec<SessionHandoff> =
+        serde_json::from_slice(&fs::read(state_dir.join(FILE)).unwrap()).unwrap();
+    assert!(persisted_after.is_empty());
+
+    drop(reg2);
+    fs::remove_dir_all(root).ok();
+}

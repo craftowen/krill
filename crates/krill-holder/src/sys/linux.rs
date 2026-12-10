@@ -207,7 +207,7 @@ fn add(
     }
 }
 
-/// SIGCHLD를 막고 signalfd로 받는다. 막힌 마스크는 자식에게 가지 않는다(std `Command`가 exec 전에 마스크를 비운다).
+/// SIGCHLD를 막고 signalfd로 받는다. 자식(krilld·세션)은 `pre_exec`에서 `clear_sigmask`로 마스크를 비운다.
 fn sigchld_fd() -> io::Result<OwnedFd> {
     let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
     // SAFETY: `set`은 이 함수 스택의 쓰기 가능한 sigset_t다. sigemptyset이 초기화한다.
@@ -291,5 +291,7 @@ mod tests {
     }
 }
 
-/// Linux는 종료 신호 처리기를 걸지 않는다(기본 동작으로 끝나고 보낸 pid는 0).
-pub fn catch_stop_signals() {}
+/// Linux는 종료 신호 처리기를 걸지 않되, 부모가 막아 둔 신호 마스크는 비운다.
+pub fn catch_stop_signals() {
+    super::clear_sigmask();
+}

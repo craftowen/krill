@@ -3484,3 +3484,81 @@ fn stopped_stable_history_cache_unfreezes_when_resized_taller() {
     assert_eq!(pane.scroll_offset(), 3);
     assert_eq!(pane.shown().rows[0], row("hist-2"));
 }
+
+#[test]
+fn read_normalizes_would_block_to_timed_out() {
+    let (mut a, _b) = UnixStream::pair().unwrap();
+    a.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    let err = read(&mut a).unwrap_err();
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::TimedOut,
+        "socket read timeout must normalize WouldBlock to TimedOut, got {err:?}"
+    );
+}
+
+#[test]
+fn ensure_session_checks_list_before_hibernation_wake_for_live_sessions() {
+    use krill_proto::control::{FEAT_HIBERNATION, Info, Program, Reply, Request};
+    use std::os::unix::net::UnixListener;
+
+    let dir = std::path::Path::new("/tmp").join(format!("mk-pl-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("d.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let hello = ipc::ServerHello {
+            proto_min: ipc::PROTO_MIN,
+            proto_max: ipc::PROTO_MAX,
+            features: FEAT_CONTROL | FEAT_HIBERNATION | FEAT_RESUME,
+            build: "test".into(),
+            instance_id: 1,
+        };
+        let hello_bytes = hello.encode().unwrap();
+        // 1st connection: daemon::connect's probe_watch handshake.
+        let (mut probe, _) = listener.accept().unwrap();
+        probe.write_all(&hello_bytes).unwrap();
+        let (k, b) = ipc::read_frame(&mut probe).unwrap().unwrap();
+        let _ = ipc::ClientHello::decode(k, &b).unwrap();
+        drop(probe);
+
+        // 2nd connection: actual control request stream.
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(&hello_bytes).unwrap();
+        let (k, b) = ipc::read_frame(&mut stream).unwrap().unwrap();
+        let _ = ipc::ClientHello::decode(k, &b).unwrap();
+
+        let (k, b) = ipc::read_frame(&mut stream).unwrap().unwrap();
+        let req = Request::decode(k, &b).unwrap();
+        assert_eq!(
+            req,
+            Request::List,
+            "live session restore must query Request::List before Request::Hibernation"
+        );
+        let reply = Reply::Sessions(vec![Info {
+            session: SessionId(42),
+            pid: 123,
+            status: None,
+        }]);
+        stream.write_all(&reply.encode().unwrap()).unwrap();
+    });
+
+    let paths = krill_proto::daemon::Paths {
+        socket: sock,
+        holder: dir.join("krill-holder"),
+        krilld: dir.join("krilld"),
+    };
+    let create = Create {
+        account: None,
+        program: Program::Login,
+        cwd: b"/tmp".to_vec(),
+        cols: 80,
+        rows: 24,
+    };
+    let (id, created) = ensure_live_session_in(&paths, Some(SessionId(42)), &create).unwrap();
+    assert_eq!((id, created), (SessionId(42), false));
+    server.join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -554,3 +554,74 @@ fn post_guard_recheck_vetoes_unbound_session_and_vetoed_marker_is_removed() {
     assert!(!reg.sleeping(SessionId(21)));
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn wake_hibernated_does_not_block_unrelated_sessions_while_resuming() {
+    use krill_proto::control::{Create, Program, Reply};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let dir = std::env::temp_dir().join(format!(
+        "krill-wake-nonblocking-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let reg = Arc::new(Registry::new(None, Some(&dir)));
+    let peer = crate::scope::Peer {
+        pid: None,
+        scope: crate::scope::Scope::Full,
+    };
+    let create = Create {
+        account: None,
+        program: Program::Login,
+        cwd: Vec::new(),
+        cols: 80,
+        rows: 24,
+    };
+
+    // Simulate Session 100 mid-wake via its per-session slot.
+    let slot: WakeSlot = Arc::new((Mutex::new(None), Condvar::new()));
+    lock(&reg.hibernation)
+        .waking
+        .insert(SessionId(100), Arc::clone(&slot));
+
+    // Unrelated Session 200 must return immediately without blocking on Session 100's wake.
+    let started = Instant::now();
+    let reply = reg
+        .wake_hibernated(&peer, SessionId(200), create.clone())
+        .unwrap();
+    assert_eq!(reply, Reply::Hibernation { session: None });
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "unrelated session wake must not block on another session's resume"
+    );
+
+    // Concurrent caller for the SAME Session 100 waits on the slot and receives its outcome.
+    let reg_waiter = Arc::clone(&reg);
+    let create_waiter = create;
+    let waiter = std::thread::spawn(move || {
+        let waiter_peer = crate::scope::Peer {
+            pid: None,
+            scope: crate::scope::Scope::Full,
+        };
+        reg_waiter.wake_hibernated(&waiter_peer, SessionId(100), create_waiter)
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    {
+        let (mu, cvar) = &*slot;
+        *lock(mu) = Some(Ok(Some(SessionId(101))));
+        cvar.notify_all();
+    }
+    assert_eq!(
+        waiter.join().unwrap().unwrap(),
+        Reply::Hibernation {
+            session: Some(SessionId(101))
+        }
+    );
+    lock(&reg.hibernation).waking.remove(&SessionId(100));
+    fs::remove_dir_all(&dir).ok();
+}
