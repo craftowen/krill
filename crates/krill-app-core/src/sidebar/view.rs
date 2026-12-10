@@ -1127,7 +1127,9 @@ impl Sidebar {
                                 .count()
                         });
                 let meta = self.project_header_meta(&row_host, path, p);
-                let host_inline = self.project_host_inline(index, &row_host, cx);
+                let host_inline = (!self.is_under_host_header(index, &row_host))
+                    .then(|| self.project_host_inline(index, &row_host, cx))
+                    .flatten();
                 let aria = match &meta.host_label {
                     Some(host_label) => format!(
                         "{} {} — {} {wt_count}",
@@ -1273,7 +1275,9 @@ impl Sidebar {
                 let fold_row_host = row_host.clone();
                 let closed = self.is_collapsed_on(&row_host, path);
                 let meta = self.project_header_meta(&row_host, path, p);
-                let host_inline = self.project_host_inline(index, &row_host, cx);
+                let host_inline = (!self.is_under_host_header(index, &row_host))
+                    .then(|| self.project_host_inline(index, &row_host, cx))
+                    .flatten();
                 let aria = match &meta.host_label {
                     Some(host_label) => {
                         format!("{} {} — {}", text::FOLDER.get(), meta.name, host_label)
@@ -2149,40 +2153,19 @@ impl Sidebar {
             && self.card_list.contains_row(index + 1);
         let pinned = row_host.is_local() && self.prefs.get(path).is_some_and(|p| p.pinned);
         let name = self.name_on(&row_host, path);
-        // 이름을 바꿨으면 브랜치를 옆에 따로 보인다(스크린 리더 및 대량 행 모드).
-        let branch = self
-            .branch_on(&row_host, path)
-            .filter(|b| *b != name)
-            .map(str::to_owned);
-        let custom_name = row_host
-            .is_local()
-            .then(|| self.custom_worktree_name(path))
-            .flatten();
         let raw_branch = self.branch_on(&row_host, path);
         let folder_name = basename(path);
-        let auto_title = row_host
-            .is_local()
-            .then(|| self.worktree_auto_title(path))
-            .flatten();
-        let card_title = if let Some(custom) =
-            custom_name.filter(|n| !krill_proto::git::is_default_branch_or_worktree_name(n))
-        {
-            custom.to_owned()
-        } else if is_default_tree {
-            raw_branch.unwrap_or(&folder_name).to_owned()
-        } else if let Some(b) =
-            raw_branch.filter(|b| !krill_proto::git::is_default_branch_or_worktree_name(b))
-        {
-            b.rsplit('/').next().unwrap_or(b).replace('-', " ")
-        } else if let Some(auto) = auto_title {
-            auto.to_owned()
-        } else if let Some(custom) = custom_name {
-            custom.to_owned()
-        } else if let Some(b) = raw_branch {
-            b.rsplit('/').next().unwrap_or(b).replace('-', " ")
+        let (card_title, project_badge_text) =
+            self.worktree_card_title_and_project_badge(&row_host, path);
+        let a11y_name = if self.options.group_by != super::GroupBy::Repo && is_default_tree {
+            card_title.as_str()
         } else {
-            folder_name.replace('-', " ")
+            name.as_str()
         };
+        // 이름을 바꿨거나 프로젝트명을 제목으로 쓰면 브랜치를 옆에 따로 보인다(스크린 리더 및 대량 행 모드).
+        let branch = raw_branch
+            .filter(|b| !b.eq_ignore_ascii_case(a11y_name))
+            .map(str::to_owned);
         let branch_subtitle = raw_branch.map_or_else(|| folder_name, str::to_owned);
         let mut unread = false;
         let mut summary_pairs = Vec::new();
@@ -2229,8 +2212,8 @@ impl Sidebar {
             .then(|| super::external::checkpoint_parts_from_store(&self.disk.store, path))
             .flatten();
         let checkpoint_badge = card_checkpoint_parts.as_ref().and_then(|p| p.label(false));
-        let mut label = super::external::worktree_a11y_label(text::TITLE.get(), &name, comment);
-        for part in [branch.clone(), checkpoint_badge]
+        let mut label = super::external::worktree_a11y_label(text::TITLE.get(), a11y_name, comment);
+        for part in [project_badge_text.clone(), branch.clone(), checkpoint_badge]
             .into_iter()
             .flatten()
             .chain(states)
@@ -2387,9 +2370,38 @@ impl Sidebar {
                 .child(text_str)
         });
 
+        let make_project_badge = |max_width: f32| {
+            project_badge_text.as_ref().map(|proj| {
+                let proj_label = proj.clone();
+                div()
+                    .id(("project-badge", index))
+                    .role(gpui::Role::Status)
+                    .aria_label(proj_label.clone())
+                    .debug_selector(move || format!("project-badge-{index}"))
+                    .min_w_0()
+                    .max_w(px(max_width))
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(ui::RADIUS_XS)
+                    .bg(p.worktree_sidebar_accent)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(ui::TEXT_2XS)
+                    .text_color(p.muted_foreground)
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .with_size(ui::ICON_XS)
+                            .flex_none()
+                            .text_color(p.muted_foreground),
+                    )
+                    .child(div().min_w_0().truncate().child(proj_label))
+            })
+        };
+
         let host_badge = props
             .host
-            .then(|| self.host_badge_for(&row_host, path))
+            .then(|| self.host_badge_for_row(index, &row_host, path))
             .flatten()
             .map(|hb| {
                 div()
@@ -2532,6 +2544,7 @@ impl Sidebar {
                                         .flex()
                                         .items_center()
                                         .gap_1()
+                                        .children(make_project_badge(96.))
                                         .children(host_badge)
                                         .children(issue_badge)
                                         .children(ports_badge)
@@ -2592,10 +2605,12 @@ impl Sidebar {
                 }));
         }
 
+        let project_badge = make_project_badge(180.);
         let checkpoint_visible = card_checkpoint_parts
             .as_ref()
             .is_some_and(|parts| parts.label(has_issue_badge).is_some() || parts.unread);
         let has_badges = checkpoint_visible
+            || project_badge.is_some()
             || host_badge.is_some()
             || issue_badge.is_some()
             || ports_badge.is_some();
@@ -2751,7 +2766,7 @@ impl Sidebar {
                         ),
                 )
             })
-            // 배지 줄: 체크포인트·캐시 타이머·호스트·이슈·포트·PR (있을 때만)
+            // 배지 줄: 소속 프로젝트·체크포인트·캐시 타이머·호스트·이슈·포트 (있을 때만)
             .when(has_badges && !is_editing_this, |d| {
                 d.child(
                     div()
@@ -2761,6 +2776,7 @@ impl Sidebar {
                         .flex_wrap()
                         .items_center()
                         .gap_2()
+                        .children(project_badge)
                         .children(checkpoint_pill)
                         .children(host_badge)
                         .children(issue_badge)

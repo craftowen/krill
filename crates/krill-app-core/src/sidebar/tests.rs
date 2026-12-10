@@ -8985,24 +8985,105 @@ fn group_by_repo_omits_duplicate_host_badges_and_non_repo_keeps_them(cx: &mut Te
             .is_some()
     );
 
-    // Non-Repo groupings retain host badges on worktree cards.
+    // Under GroupBy::WorkspaceStatus and GroupBy::None, connected remote hosts are grouped
+    // under Row::HostHeader accordions, so nested worktree cards omit duplicate host badges.
     for group_by in [GroupBy::WorkspaceStatus, GroupBy::None] {
         view.update(vcx, |s, cx| s.set_group_by(group_by, cx));
         vcx.run_until_parked();
-        view.read_with(vcx, |s, _| {
-            assert_eq!(
-                s.host_badge_for(&remote, Path::new("/remote/app"))
-                    .as_deref(),
-                Some("Mac Studio"),
-                "remote worktree must keep host badge under {group_by:?}"
+        let (local_idx, remote_idx) = view.read_with(vcx, |s, _| {
+            assert!(
+                s.rows
+                    .iter()
+                    .any(|r| matches!(r, Row::HostHeader { host, .. } if host == &HostId::Local)),
+                "local HostHeader must render under {group_by:?}"
             );
             assert!(
-                s.host_badge_for(&HostId::Local, Path::new("/local/app"))
-                    .is_some(),
-                "local worktree must keep host badge under {group_by:?} when remote is connected"
+                s.rows
+                    .iter()
+                    .any(|r| matches!(r, Row::HostHeader { host, .. } if host == &remote)),
+                "remote HostHeader must render under {group_by:?}"
             );
+            assert_eq!(
+                s.host_badge_for(&remote, Path::new("/remote/app")),
+                None,
+                "remote worktree under HostHeader must omit duplicate host badge under {group_by:?}"
+            );
+            assert_eq!(
+                s.host_badge_for(&HostId::Local, Path::new("/local/app")),
+                None,
+                "local worktree under HostHeader must omit duplicate host badge under {group_by:?}"
+            );
+            let local_wt = s
+                .rows
+                .iter()
+                .enumerate()
+                .position(|(i, r)| s.row_host(i) == &HostId::Local && matches!(r, Row::Worktree(_)))
+                .unwrap();
+            let remote_wt = s
+                .rows
+                .iter()
+                .enumerate()
+                .position(|(i, r)| s.row_host(i) == &remote && matches!(r, Row::Worktree(_)))
+                .unwrap();
+            (local_wt, remote_wt)
         });
+        assert!(
+            vcx.debug_bounds(sel("host-badge", local_idx)).is_none(),
+            "local card under HostHeader must not render host-badge under {group_by:?}"
+        );
+        assert!(
+            vcx.debug_bounds(sel("host-badge", remote_idx)).is_none(),
+            "remote card under HostHeader must not render host-badge under {group_by:?}"
+        );
     }
+
+    // When cards are mixed across hosts without a Row::HostHeader parent, host badges stay visible.
+    view.update(vcx, |s, cx| {
+        s.rows.retain(|r| !matches!(r, Row::HostHeader { .. }));
+        s.row_hosts = s
+            .rows
+            .iter()
+            .map(|r| match r {
+                Row::Worktree(p) if p.starts_with("/remote") => remote.clone(),
+                Row::Folder(p) if p.starts_with("/remote") => remote.clone(),
+                Row::Session(sess, _) if sess.id == SessionId(10) || sess.id == SessionId(11) => {
+                    remote.clone()
+                }
+                _ => HostId::Local,
+            })
+            .collect();
+        s.sync_viewport();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let (mixed_local, mixed_remote) = view.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.host_badge_for(&remote, Path::new("/remote/app"))
+                .as_deref(),
+            Some("Mac Studio"),
+            "remote worktree without HostHeader must keep host badge"
+        );
+        assert!(
+            s.host_badge_for(&HostId::Local, Path::new("/local/app"))
+                .is_some(),
+            "local worktree without HostHeader must keep host badge when remote is connected"
+        );
+        let local_wt = s
+            .rows
+            .iter()
+            .enumerate()
+            .position(|(i, r)| s.row_host(i) == &HostId::Local && matches!(r, Row::Worktree(_)))
+            .unwrap();
+        let remote_wt = s
+            .rows
+            .iter()
+            .enumerate()
+            .position(|(i, r)| s.row_host(i) == &remote && matches!(r, Row::Worktree(_)))
+            .unwrap();
+        (local_wt, remote_wt)
+    });
+    assert!(vcx.debug_bounds(sel("host-badge", mixed_local)).is_some());
+    assert!(vcx.debug_bounds(sel("host-badge", mixed_remote)).is_some());
 }
 
 #[gpui::test]
@@ -9374,4 +9455,516 @@ fn projects_on_filters_removed_and_bot_homes_and_sorts_by_name(cx: &mut TestAppC
             ]
         );
     });
+}
+
+#[gpui::test]
+fn sidebar_shows_project_names_and_hides_duplicate_host_badges_across_all_six_modes(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    vcx.simulate_resize(gpui::size(gpui::px(360.), gpui::px(1400.)));
+
+    let studio = HostId::Remote("macstudio".into());
+    let mini = HostId::Remote("macmini".into());
+
+    let local_billing = PathBuf::from("/local/billing-core");
+    let local_billing_wt = PathBuf::from("/local/worktrees/billing-core-feat-sync");
+    let local_ops = PathBuf::from("/local/ops-portal");
+
+    let remote_tax = PathBuf::from("/srv/tax-scraper-core");
+    let remote_tax_wt = PathBuf::from("/srv/worktrees/tax-scraper-fix-vat");
+    let remote_invoice = PathBuf::from("/srv/invoice-engine");
+
+    let mini_docs = PathBuf::from("/mini/krill-docs");
+
+    view.update(vcx, |s, cx| {
+        s.snapshot = Snapshot {
+            sessions: vec![
+                session(1, AgentState::Working, Some("/local/billing-core")),
+                session(2, AgentState::Done, Some("/local/ops-portal")),
+            ],
+            trees: BTreeMap::from([
+                (
+                    local_billing.clone(),
+                    vec![local_billing.clone(), local_billing_wt.clone()],
+                ),
+                (local_ops.clone(), vec![local_ops.clone()]),
+            ]),
+        };
+        s.meta = BTreeMap::from([
+            (
+                local_billing.clone(),
+                Tree {
+                    branch: Some("main".into()),
+                    dirty: None,
+                },
+            ),
+            (
+                local_billing_wt.clone(),
+                Tree {
+                    branch: Some("feat/local-sync".into()),
+                    dirty: None,
+                },
+            ),
+            (
+                local_ops.clone(),
+                Tree {
+                    branch: Some("main".into()),
+                    dirty: None,
+                },
+            ),
+        ]);
+        s.project_visuals.insert(
+            local_billing.clone(),
+            external::ProjectVisualMeta {
+                display_name: Some("로컬 빌링".into()),
+                badge_color: None,
+                icon: None,
+            },
+        );
+        s.remote_visuals.insert(
+            (studio.clone(), remote_invoice.clone()),
+            external::ProjectVisualMeta {
+                display_name: Some("청구서 엔진".into()),
+                badge_color: None,
+                icon: None,
+            },
+        );
+        s.remote_hosts = vec![
+            RemoteHost {
+                id: "macstudio".into(),
+                label: "macstudio".into(),
+                status: HostStatus::Connected,
+                snapshot: Snapshot {
+                    sessions: vec![
+                        session(10, AgentState::Working, Some("/srv/tax-scraper-core")),
+                        session(11, AgentState::Done, Some("/srv/invoice-engine")),
+                    ],
+                    trees: BTreeMap::from([
+                        (
+                            remote_tax.clone(),
+                            vec![remote_tax.clone(), remote_tax_wt.clone()],
+                        ),
+                        (remote_invoice.clone(), vec![remote_invoice.clone()]),
+                    ]),
+                },
+                meta: BTreeMap::from([
+                    (
+                        remote_tax.clone(),
+                        Tree {
+                            branch: Some("main".into()),
+                            dirty: None,
+                        },
+                    ),
+                    (
+                        remote_tax_wt.clone(),
+                        Tree {
+                            branch: Some("fix/vat-report".into()),
+                            dirty: None,
+                        },
+                    ),
+                    (
+                        remote_invoice.clone(),
+                        Tree {
+                            branch: Some("main".into()),
+                            dirty: None,
+                        },
+                    ),
+                ]),
+                source: None,
+                error: None,
+            },
+            RemoteHost {
+                id: "macmini".into(),
+                label: "맥미니".into(),
+                status: HostStatus::Connected,
+                snapshot: Snapshot {
+                    sessions: vec![session(20, AgentState::Done, Some("/mini/krill-docs"))],
+                    trees: BTreeMap::from([(mini_docs.clone(), vec![mini_docs.clone()])]),
+                },
+                meta: BTreeMap::from([(
+                    mini_docs.clone(),
+                    Tree {
+                        branch: Some("main".into()),
+                        dirty: None,
+                    },
+                )]),
+                source: None,
+                error: None,
+            },
+        ];
+        s.set_worktree_status(
+            local_billing.clone(),
+            krill_proto::orchestration::WorkspaceStatus::InProgress,
+            cx,
+        );
+        s.set_worktree_status(
+            remote_tax.clone(),
+            krill_proto::orchestration::WorkspaceStatus::InProgress,
+            cx,
+        );
+        s.rebuild(cx);
+    });
+    vcx.run_until_parked();
+
+    let sel = |prefix: &str, idx: usize| -> &'static str { format!("{prefix}-{idx}").leak() };
+    let find_wt = |s: &Sidebar, host: &HostId, target: &Path| {
+        s.rows
+            .iter()
+            .enumerate()
+            .position(|(i, r)| {
+                s.row_host(i) == host && matches!(r, Row::Worktree(p) if p == target)
+            })
+            .unwrap_or_else(|| panic!("missing worktree {target:?} on {host:?}"))
+    };
+
+    for group_by in [GroupBy::None, GroupBy::WorkspaceStatus, GroupBy::Repo] {
+        for layout in [CardLayout::Detailed, CardLayout::Compact] {
+            view.update(vcx, |s, cx| {
+                s.set_group_by(group_by, cx);
+                s.set_card_layout(layout, cx);
+            });
+            vcx.run_until_parked();
+
+            let indices = view.read_with(vcx, |s, _| {
+                let idx_local_billing = find_wt(s, &HostId::Local, &local_billing);
+                let idx_local_billing_wt = find_wt(s, &HostId::Local, &local_billing_wt);
+                let idx_local_ops = find_wt(s, &HostId::Local, &local_ops);
+                let idx_remote_tax = find_wt(s, &studio, &remote_tax);
+                let idx_remote_tax_wt = find_wt(s, &studio, &remote_tax_wt);
+                let idx_remote_invoice = find_wt(s, &studio, &remote_invoice);
+                let idx_mini_docs = find_wt(s, &mini, &mini_docs);
+
+                if group_by == GroupBy::Repo {
+                    // GroupBy::Repo renders Row::Repository headers for all local & remote repos.
+                    for (host, repo) in [
+                        (&HostId::Local, &local_billing),
+                        (&HostId::Local, &local_ops),
+                        (&studio, &remote_tax),
+                        (&studio, &remote_invoice),
+                        (&mini, &mini_docs),
+                    ] {
+                        assert!(
+                            s.rows.iter().enumerate().any(|(i, r)| {
+                                s.row_host(i) == host
+                                    && matches!(r, Row::Repository(p) if p == repo)
+                            }),
+                            "missing Row::Repository({repo:?}) for {host:?} under {group_by:?}/{layout:?}"
+                        );
+                    }
+                    assert!(
+                        !s.rows.iter().any(|r| matches!(r, Row::HostHeader { .. })),
+                        "GroupBy::Repo must not render HostHeader rows"
+                    );
+                    assert_eq!(
+                        s.worktree_card_title_and_project_badge(&studio, &remote_tax),
+                        ("main".into(), None)
+                    );
+                    assert_eq!(
+                        s.worktree_card_title_and_project_badge(&studio, &remote_tax_wt),
+                        ("vat report".into(), None)
+                    );
+                } else {
+                    // GroupBy::None / GroupBy::WorkspaceStatus:
+                    // Default worktrees show project display_name (or repo basename) on Line 1,
+                    // NOT 'main', and non-default child worktrees show parent project badge.
+                    assert_eq!(
+                        s.worktree_card_title_and_project_badge(&HostId::Local, &local_billing),
+                        ("로컬 빌링".into(), None),
+                        "local default worktree must prefer projects.toml display_name under {group_by:?}/{layout:?}"
+                    );
+                    assert_eq!(
+                        s.worktree_card_title_and_project_badge(&HostId::Local, &local_ops),
+                        ("ops-portal".into(), None),
+                        "local default worktree without display_name must use repo basename under {group_by:?}/{layout:?}"
+                    );
+                    assert_eq!(
+                        s.worktree_card_title_and_project_badge(&studio, &remote_tax),
+                        ("tax-scraper-core".into(), None),
+                        "remote default worktree must use repo basename instead of 'main' under {group_by:?}/{layout:?}"
+                    );
+                    assert_eq!(
+                        s.worktree_card_title_and_project_badge(&studio, &remote_invoice),
+                        ("청구서 엔진".into(), None),
+                        "remote default worktree must prefer display_name under {group_by:?}/{layout:?}"
+                    );
+                    assert_eq!(
+                        s.worktree_card_title_and_project_badge(&mini, &mini_docs),
+                        ("krill-docs".into(), None),
+                        "second remote default worktree must show repo basename under {group_by:?}/{layout:?}"
+                    );
+                    assert_eq!(
+                        s.worktree_card_title_and_project_badge(&HostId::Local, &local_billing_wt),
+                        ("local sync".into(), Some("로컬 빌링".into())),
+                        "local child worktree must keep branch title and expose parent project badge under {group_by:?}/{layout:?}"
+                    );
+                    assert_eq!(
+                        s.worktree_card_title_and_project_badge(&studio, &remote_tax_wt),
+                        ("vat report".into(), Some("tax-scraper-core".into())),
+                        "remote child worktree must keep branch title and expose parent project badge under {group_by:?}/{layout:?}"
+                    );
+                    for host in [&HostId::Local, &studio, &mini] {
+                        assert!(
+                            s.rows
+                                .iter()
+                                .any(|r| matches!(r, Row::HostHeader { host: h, .. } if h == host)),
+                            "HostHeader missing for {host:?} under {group_by:?}/{layout:?}"
+                        );
+                    }
+                }
+
+                // Every worktree card across ALL 6 modes must have ZERO duplicate host_badge
+                // (Repo shows remote device inline on Repository header; None/WorkspaceStatus nest under HostHeader).
+                for (idx, host, path) in [
+                    (idx_local_billing, &HostId::Local, &local_billing),
+                    (idx_local_billing_wt, &HostId::Local, &local_billing_wt),
+                    (idx_local_ops, &HostId::Local, &local_ops),
+                    (idx_remote_tax, &studio, &remote_tax),
+                    (idx_remote_tax_wt, &studio, &remote_tax_wt),
+                    (idx_remote_invoice, &studio, &remote_invoice),
+                    (idx_mini_docs, &mini, &mini_docs),
+                ] {
+                    assert_eq!(
+                        s.host_badge_for_row(idx, host, path),
+                        None,
+                        "duplicate host_badge leaked for {path:?} on {host:?} under {group_by:?}/{layout:?}"
+                    );
+                }
+
+                (
+                    idx_local_billing,
+                    idx_local_billing_wt,
+                    idx_local_ops,
+                    idx_remote_tax,
+                    idx_remote_tax_wt,
+                    idx_remote_invoice,
+                    idx_mini_docs,
+                )
+            });
+
+            let (
+                idx_local_billing,
+                idx_local_billing_wt,
+                idx_local_ops,
+                idx_remote_tax,
+                idx_remote_tax_wt,
+                idx_remote_invoice,
+                idx_mini_docs,
+            ) = indices;
+
+            for idx in [
+                idx_local_billing,
+                idx_local_billing_wt,
+                idx_local_ops,
+                idx_remote_tax,
+                idx_remote_tax_wt,
+                idx_remote_invoice,
+                idx_mini_docs,
+            ] {
+                assert!(
+                    vcx.debug_bounds(sel("host-badge", idx)).is_none(),
+                    "host-badge-{idx} must not render under {group_by:?}/{layout:?}"
+                );
+            }
+
+            if group_by == GroupBy::Repo {
+                assert!(
+                    vcx.debug_bounds(sel("project-badge", idx_remote_tax_wt))
+                        .is_none()
+                );
+                assert!(
+                    vcx.debug_bounds(sel("worktree-branch", idx_remote_tax))
+                        .is_none()
+                );
+            } else {
+                // Default worktrees now display project name on Line 1 and branch ('main') on Line 2.
+                for idx in [
+                    idx_local_billing,
+                    idx_local_ops,
+                    idx_remote_tax,
+                    idx_remote_invoice,
+                    idx_mini_docs,
+                ] {
+                    assert!(
+                        vcx.debug_bounds(sel("worktree-branch", idx)).is_some(),
+                        "default worktree branch subtitle ('main') must render for row {idx} under {group_by:?}/{layout:?}"
+                    );
+                    assert!(
+                        vcx.debug_bounds(sel("project-badge", idx)).is_none(),
+                        "default worktree must not duplicate project badge for row {idx} under {group_by:?}/{layout:?}"
+                    );
+                }
+                // Non-default child worktrees render project-badge in both Detailed and Compact layouts.
+                for idx in [idx_local_billing_wt, idx_remote_tax_wt] {
+                    assert!(
+                        vcx.debug_bounds(sel("project-badge", idx)).is_some(),
+                        "child worktree must render project-badge-{idx} under {group_by:?}/{layout:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Custom-renamed local default worktree under GroupBy::None keeps custom title on Line 1
+    // and exposes parent project name in project-badge.
+    view.update(vcx, |s, cx| {
+        s.set_group_by(GroupBy::None, cx);
+        s.set_card_layout(CardLayout::Detailed, cx);
+        s.prefs.insert(
+            local_ops.clone(),
+            Preference {
+                pinned: false,
+                name: "긴급 배포".into(),
+            },
+        );
+        s.rebuild(cx);
+    });
+    vcx.run_until_parked();
+    let renamed_idx = view.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.worktree_card_title_and_project_badge(&HostId::Local, &local_ops),
+            ("긴급 배포".into(), Some("ops-portal".into()))
+        );
+        find_wt(s, &HostId::Local, &local_ops)
+    });
+    assert!(
+        vcx.debug_bounds(sel("project-badge", renamed_idx))
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds(sel("worktree-branch", renamed_idx))
+            .is_some()
+    );
+
+    // Narrow 240px viewport truncation & non-overlap check in both Detailed and Compact layouts
+    // with a long project display_name.
+    vcx.simulate_resize(gpui::size(gpui::px(240.), gpui::px(1400.)));
+    view.update(vcx, |s, cx| {
+        s.remote_visuals.insert(
+            (studio.clone(), remote_tax.clone()),
+            external::ProjectVisualMeta {
+                display_name: Some("super-long-enterprise-tax-scraper-platform-core".into()),
+                badge_color: None,
+                icon: None,
+            },
+        );
+        s.set_group_by(GroupBy::None, cx);
+        s.rebuild(cx);
+    });
+    for layout in [CardLayout::Detailed, CardLayout::Compact] {
+        view.update(vcx, |s, cx| s.set_card_layout(layout, cx));
+        vcx.run_until_parked();
+        let (idx_tax, idx_tax_wt) = view.read_with(vcx, |s, _| {
+            (
+                find_wt(s, &studio, &remote_tax),
+                find_wt(s, &studio, &remote_tax_wt),
+            )
+        });
+        let card_default = vcx
+            .debug_bounds(sel("worktree-card", idx_tax))
+            .expect("default card bounds at 240px");
+        let title_default = vcx
+            .debug_bounds(sel("worktree-title", idx_tax))
+            .expect("default title bounds at 240px");
+        assert!(
+            f32::from(title_default.size.width) > 20.0
+                && f32::from(title_default.origin.x + title_default.size.width)
+                    <= f32::from(card_default.origin.x + card_default.size.width) + 1.0,
+            "default title ({title_default:?}) must stay legible and inside card ({card_default:?}) in {layout:?}"
+        );
+        let card_child = vcx
+            .debug_bounds(sel("worktree-card", idx_tax_wt))
+            .expect("child card bounds at 240px");
+        let title_child = vcx
+            .debug_bounds(sel("worktree-title", idx_tax_wt))
+            .expect("child title bounds at 240px");
+        let badge_child = vcx
+            .debug_bounds(sel("project-badge", idx_tax_wt))
+            .expect("child project badge bounds at 240px");
+        assert!(
+            f32::from(badge_child.size.width) > 20.0
+                && f32::from(badge_child.origin.x + badge_child.size.width)
+                    <= f32::from(card_child.origin.x + card_child.size.width) + 1.0,
+            "child project badge ({badge_child:?}) must stay clipped inside card ({card_child:?}) in {layout:?}"
+        );
+        if layout == CardLayout::Compact {
+            assert!(
+                f32::from(title_child.origin.x + title_child.size.width)
+                    <= f32::from(badge_child.origin.x) + 1.0,
+                "compact title ({title_child:?}) must not overlap project badge ({badge_child:?})"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn sidebar_filters_and_persistence_preserve_group_by(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let dir = std::env::temp_dir().join(format!(
+        "krill-sidebar-group-by-audit-{}",
+        std::process::id()
+    ));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let sidebar_bin = dir.join("sidebar.bin");
+
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(Some(sidebar_bin.clone())));
+    let repo_a = PathBuf::from("/work/alpha");
+    let studio = HostId::Remote("macstudio".into());
+
+    // Default must start at GroupBy::Repo, and toggling all filters + reset_filters must never flip it.
+    view.update(vcx, |s, cx| {
+        assert_eq!(s.options().group_by, GroupBy::Repo);
+        s.toggle_hide_sleeping(cx);
+        s.toggle_always_show_default_branch(cx);
+        s.toggle_hide_automation(cx);
+        s.toggle_hide_cli(cx);
+        s.toggle_repo_filter(repo_a.clone(), cx);
+        s.toggle_host_filter(&studio, cx);
+        assert_eq!(s.options().group_by, GroupBy::Repo);
+        s.reset_filters(cx);
+        assert_eq!(s.options().group_by, GroupBy::Repo);
+    });
+    vcx.run_until_parked();
+
+    let restored = Sidebar::new_loaded(Some(sidebar_bin.clone()));
+    assert_eq!(
+        restored.options().group_by,
+        GroupBy::Repo,
+        "persisted sidebar.bin must stay GroupBy::Repo after filter toggles and reset"
+    );
+
+    // Explicit non-Repo choice must also survive filter resets and reload intact.
+    view.update(vcx, |s, cx| {
+        s.set_group_by(GroupBy::WorkspaceStatus, cx);
+        s.toggle_hide_sleeping(cx);
+        s.reset_filters(cx);
+        assert_eq!(s.options().group_by, GroupBy::WorkspaceStatus);
+    });
+    vcx.run_until_parked();
+
+    let restored_status = Sidebar::new_loaded(Some(sidebar_bin.clone()));
+    assert_eq!(restored_status.options().group_by, GroupBy::WorkspaceStatus);
+
+    // Pre-init startup filter toggle (before disk load finishes) must not overwrite persisted group_by.
+    let (release, held) = tokio::sync::oneshot::channel();
+    let startup_view = cx.new(|_| Sidebar::new(Some(sidebar_bin.clone())));
+    startup_view.update(cx, |s, cx| {
+        s.disk.next_initial_io = Some(held);
+        assert!(!s.disk.initialized);
+        s.toggle_hide_cli(cx);
+    });
+    release.send(()).ok();
+    cx.run_until_parked();
+    startup_view.read_with(cx, |s, _| {
+        assert!(s.disk.initialized);
+        assert_eq!(
+            s.options().group_by,
+            GroupBy::WorkspaceStatus,
+            "pre-init filter edit must preserve persisted group_by from sidebar.bin"
+        );
+        assert!(s.options().filters.hide_cli);
+    });
+    fs::remove_dir_all(&dir).ok();
 }

@@ -3736,6 +3736,67 @@ impl Sidebar {
             .map_or_else(|| basename(path), str::to_owned)
     }
 
+    /// 워크트리가 속한 프로젝트 표시명(`projects.toml`의 `display_name` 우선, 없으면 저장소 디렉터리 basename).
+    pub(super) fn worktree_project_name_on(&self, host: &HostId, path: &Path) -> Option<String> {
+        let repo = self.repo_for_worktree_on(host, path)?;
+        let name = self.project_header_name_on(host, &repo);
+        (!name.trim().is_empty()).then_some(name)
+    }
+
+    /// 워크트리 카드 1행 제목과 보조 프로젝트 배지 텍스트를 결정한다.
+    ///
+    /// - `GroupBy::Repo`에서는 상위 `Row::Repository` 헤더가 이미 프로젝트명을 보이므로
+    ///   기본 워크트리 제목은 브랜치명(`main` 등)을 유지하고 프로젝트 배지를 달지 않는다.
+    /// - `GroupBy::None`·`GroupBy::WorkspaceStatus`에서는 기본 워크트리(커스텀 이름 미지정 시)
+    ///   1행 제목에 프로젝트 표시명을 쓰고, 자식/비기본 워크트리(또는 커스텀 이름을 지정한 기본
+    ///   워크트리)에는 보조 프로젝트 배지를 함께 돌려 소속 프로젝트를 즉시 구분하게 한다.
+    pub(super) fn worktree_card_title_and_project_badge(
+        &self,
+        host: &HostId,
+        path: &Path,
+    ) -> (String, Option<String>) {
+        let is_default_tree = self.snapshot_for(host).trees.contains_key(path);
+        let custom_name = host
+            .is_local()
+            .then(|| self.custom_worktree_name(path))
+            .flatten();
+        let raw_branch = self.branch_on(host, path);
+        let folder_name = basename(path);
+        let auto_title = host
+            .is_local()
+            .then(|| self.worktree_auto_title(path))
+            .flatten();
+        let project_name = (self.options.group_by != GroupBy::Repo)
+            .then(|| self.worktree_project_name_on(host, path))
+            .flatten();
+        let card_title = if let Some(custom) =
+            custom_name.filter(|n| !krill_proto::git::is_default_branch_or_worktree_name(n))
+        {
+            custom.to_owned()
+        } else if is_default_tree {
+            if let Some(project) = project_name.as_deref() {
+                project.to_owned()
+            } else {
+                raw_branch.unwrap_or(&folder_name).to_owned()
+            }
+        } else if let Some(b) =
+            raw_branch.filter(|b| !krill_proto::git::is_default_branch_or_worktree_name(b))
+        {
+            b.rsplit('/').next().unwrap_or(b).replace('-', " ")
+        } else if let Some(auto) = auto_title {
+            auto.to_owned()
+        } else if let Some(custom) = custom_name {
+            custom.to_owned()
+        } else if let Some(b) = raw_branch {
+            b.rsplit('/').next().unwrap_or(b).replace('-', " ")
+        } else {
+            folder_name.replace('-', " ")
+        };
+        let project_badge =
+            project_name.filter(|project| !card_title.trim().eq_ignore_ascii_case(project.trim()));
+        (card_title, project_badge)
+    }
+
     pub(super) fn is_collapsed_on(&self, host: &HostId, path: &Path) -> bool {
         if host.is_local() {
             return self.collapsed.contains(path);
