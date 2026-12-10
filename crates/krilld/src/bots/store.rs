@@ -1428,6 +1428,12 @@ impl BotStore {
             BOT_MEMORY_SEED.to_owned()
         };
         let updated = append_memory_fact(&old, fact, date, source);
+        if updated.len() > MAX_TEXT_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MEMORY.md exceeds maximum allowed size",
+            ));
+        }
         write_atomic_0600(&mem_path, updated.as_bytes())?;
         memory_history::record_change(
             &home,
@@ -1752,6 +1758,22 @@ impl BotStore {
                     self.write_json(BOTS_INDEX_FILE, &bots)?;
                 }
             }
+        } else {
+            let mut bots: Vec<BotConfig> = self.read_bots()?;
+            if let Some(bot) = bots.iter_mut().find(|b| b.id == decided.bot_id) {
+                let prev_len = bot.members.len();
+                bot.members.retain(|m| {
+                    !(m.source == decided.source
+                        && m.id == decided.sender_id
+                        && m.workspace_id == workspace_id)
+                });
+                if bot.members.len() != prev_len {
+                    bot.updated_at_ms = now_ms;
+                    let snapshot = bot.clone();
+                    init_bot_home(&self.root, &snapshot, None)?;
+                    self.write_json(BOTS_INDEX_FILE, &bots)?;
+                }
+            }
         }
 
         Ok(decided)
@@ -1989,6 +2011,26 @@ impl BotStore {
         all.retain(|s| &s.bot_id != bot_id);
         all.extend_from_slice(next);
         self.write_json(SUGGESTIONS_FILE, &all)
+    }
+
+    /// Atomically reads, mutates, and persists the suggestion slice for `bot_id` under `io_lock`.
+    /// The closure returns `(changed, value)`; `suggestions.json` is rewritten only when `changed`
+    /// is `true`.
+    pub fn mutate_suggestions<T>(
+        &self,
+        bot_id: &BotId,
+        f: impl FnOnce(&mut Vec<BotSuggestion>) -> io::Result<(bool, T)>,
+    ) -> io::Result<T> {
+        let _guard = lock(&self.io_lock);
+        let all: Vec<BotSuggestion> = self.read_json_or_default(SUGGESTIONS_FILE)?;
+        let (mut for_bot, mut others): (Vec<BotSuggestion>, Vec<BotSuggestion>) =
+            all.into_iter().partition(|s| &s.bot_id == bot_id);
+        let (changed, out) = f(&mut for_bot)?;
+        if changed {
+            others.extend(for_bot);
+            self.write_json(SUGGESTIONS_FILE, &others)?;
+        }
+        Ok(out)
     }
 
     // ---------- Export / Import Zip ----------
@@ -2378,20 +2420,20 @@ impl BotStore {
                 krill_proto::agent::canonical_id(trimmed)
             }
         };
-        let raw_agent = params
+        let explicit_agent = params
             .as_ref()
             .map(|p| p.base.agent_id.trim())
-            .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| cand.agent.trim());
-        let agent_id = if raw_agent.is_empty() {
-            "claude".to_owned()
-        } else if params
-            .as_ref()
-            .is_some_and(|p| !p.base.agent_id.trim().is_empty())
-        {
+            .filter(|a| !a.is_empty());
+        let agent_id = if let Some(raw_agent) = explicit_agent {
             self.validate_agent_id(raw_agent)?
         } else {
-            krill_proto::agent::canonical_id(raw_agent).to_owned()
+            let trimmed = cand.agent.trim();
+            if trimmed.is_empty() {
+                "claude".to_owned()
+            } else {
+                self.validate_agent_id(trimmed)
+                    .unwrap_or_else(|_| "claude".to_owned())
+            }
         };
         let provider_changed = agent_id != cand_agent;
 
@@ -2430,13 +2472,9 @@ impl BotStore {
             {
                 cfg.avatar_color = Some(color);
             }
-            if let Some(ws) = p
-                .base
-                .workspace
-                .map(|w| w.trim().to_owned())
-                .filter(|w| !w.is_empty())
-            {
-                cfg.workspace = Some(ws);
+            if let Some(raw_ws) = p.base.workspace.as_deref() {
+                cfg.workspace = validate_workspace_path(raw_ws)
+                    .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
             }
             if !p.base.description.trim().is_empty() {
                 p.base.description.trim().clone_into(&mut cfg.description);
@@ -2445,6 +2483,8 @@ impl BotStore {
                 cfg.skills = normalize_skill_list(&p.skills)?;
             }
         }
+        cfg.validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
 
         let home_path = self.bot_home(&cfg);
         let home_existed = home_path.exists();
@@ -2552,7 +2592,11 @@ impl BotStore {
             .iter_mut()
             .find(|b| &b.id == bot_id)
             .ok_or_else(|| not_found_bot(bot_id))?;
-        bot.members.retain(|m| m != member);
+        bot.members.retain(|m| {
+            !(m.source == member.source
+                && m.id == member.id
+                && m.workspace_id == member.workspace_id)
+        });
         bot.updated_at_ms = now_ms;
         let updated = bot.clone();
         init_bot_home(&self.root, &updated, None)?;
@@ -2567,13 +2611,10 @@ impl BotStore {
                 && r.source == member.source
                 && r.sender_id == member.id
                 && r.status == BotAccessRequestStatus::Approved
-                && match (
-                    &member.workspace_id,
-                    meta_map.get(&r.token).and_then(|m| m.workspace_id.as_ref()),
-                ) {
-                    (Some(want), Some(stored)) => want == stored,
-                    _ => true,
-                };
+                && meta_map
+                    .get(&r.token)
+                    .and_then(|m| m.workspace_id.as_deref())
+                    == member.workspace_id.as_deref();
             if matches_member {
                 removed_tokens.push(r.token.clone());
                 false
@@ -2852,9 +2893,10 @@ fn is_sender_allowed_with_workspace(
     if bot.members.iter().any(|m| {
         m.source == source
             && m.id == sender_id
-            && match (&m.workspace_id, workspace_id) {
+            && match (m.workspace_id.as_deref(), workspace_id) {
+                (None, _) => true,
                 (Some(expected), Some(actual)) => expected == actual,
-                _ => true,
+                (Some(_), None) => false,
             }
     }) {
         return true;
@@ -4600,6 +4642,436 @@ mod tests {
         };
         let bot = store.create_bot(valid, 3_000).unwrap();
         assert_eq!(bot.workspace.as_deref(), Some("/tmp/good-project"));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn d11_import_external_candidate_validates_agent_falls_back_to_claude_and_drops_model() {
+        let root = temp_dir("d11-import-agent");
+        let store = BotStore::new(root.clone());
+
+        // OpenClaw / Hermes / OpenBot directories whose `cand.agent` is a profile/folder name
+        // rather than a known Krill agent profile (including one with spaces).
+        let src_main = root.join("src-openclaw-main");
+        let src_spaces = root.join("src-openbot-spaces");
+        let src_codex = root.join("src-orca-codex");
+        for dir in [&src_main, &src_spaces, &src_codex] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("SOUL.md"), "# Bot\n\nHelpful assistant.\n").unwrap();
+        }
+        fs::write(
+            src_main.join("bot.json"),
+            r#"{"name":"OpenClaw Main","model":"foreign-provider/gpt-99"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_spaces.join("bot.json"),
+            r#"{"name":"OpenBot Space","model":"foreign-provider/deepseek-r9"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_codex.join("bot.json"),
+            r#"{"name":"Orca Codex","model":"gpt-5.3-codex"}"#,
+        )
+        .unwrap();
+
+        let candidates = vec![
+            ExternalBotCandidate {
+                app: ExternalBotSourceApp::OpenClaw,
+                path: src_main.to_string_lossy().into_owned(),
+                name: "OpenClaw Main".to_owned(),
+                agent: "main".to_owned(),
+                soul_preview: Some("# Bot".to_owned()),
+            },
+            ExternalBotCandidate {
+                app: ExternalBotSourceApp::OpenBot,
+                path: src_spaces.to_string_lossy().into_owned(),
+                name: "OpenBot Space".to_owned(),
+                agent: "My Agent Profile".to_owned(),
+                soul_preview: Some("# Bot".to_owned()),
+            },
+            ExternalBotCandidate {
+                app: ExternalBotSourceApp::Orca,
+                path: src_codex.to_string_lossy().into_owned(),
+                name: "Orca Codex".to_owned(),
+                agent: "codex".to_owned(),
+                soul_preview: Some("# Bot".to_owned()),
+            },
+        ];
+
+        let imported = store
+            .import_external_candidates_batch(&candidates, 1_000, |_| Ok(()))
+            .unwrap();
+        assert_eq!(imported.len(), 3);
+        assert_eq!(imported[0].agent_id, "claude");
+        assert_eq!(
+            imported[0].model, None,
+            "falling back from unknown agent 'main' to 'claude' must drop incompatible manifest.model"
+        );
+        assert_eq!(imported[1].agent_id, "claude");
+        assert_eq!(
+            imported[1].model, None,
+            "falling back from invalid agent with spaces must drop incompatible manifest.model"
+        );
+        assert_eq!(imported[2].agent_id, "codex");
+        assert_eq!(
+            imported[2].model.as_deref(),
+            Some("gpt-5.3-codex"),
+            "valid external agent profile must preserve manifest.model"
+        );
+
+        // Also verify ImportExternalBotCopy with empty params.base.agent_id falls back cleanly.
+        let copy = store
+            .import_external_bot_copy(
+                Some(ExternalBotSourceApp::OpenClaw),
+                &src_main.to_string_lossy(),
+                CreateBotV2Params {
+                    base: CreateBotParams {
+                        name: "Copied Main".to_owned(),
+                        agent_id: String::new(),
+                        description: String::new(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: None,
+                        initial_soul: None,
+                    },
+                    slug: None,
+                    avatar_color: None,
+                    skills: Vec::new(),
+                    events: Vec::new(),
+                },
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(copy.agent_id, "claude");
+        assert_eq!(copy.model, None);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn d14_workspace_isolation_decline_after_approve_and_remove_member_name_agnostic() {
+        let root = temp_dir("d14-access-control");
+        let store = BotStore::new(root.clone());
+
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Access Guard".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // 1. Approve Alice in workspace W1 ONLY.
+        let AccessDecision::Pending(req_w1) = store
+            .check_or_request_access_with_workspace(
+                &bot.id,
+                ExternalSource::Discord,
+                Some("W1"),
+                "U-alice",
+                "Alice Old Name",
+                "CH1",
+                1_100,
+            )
+            .unwrap()
+        else {
+            panic!("expected pending in W1");
+        };
+        store
+            .decide_access_request(&req_w1.token, true, 1_200)
+            .unwrap();
+        assert_eq!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Discord,
+                    Some("W1"),
+                    "U-alice",
+                    "Alice Old Name",
+                    "CH1",
+                    1_300,
+                )
+                .unwrap(),
+            AccessDecision::Allowed
+        );
+
+        // Workspace-scoped member (Some("W1")) MUST NOT be allowed when workspace_id is None (DM).
+        let AccessDecision::Pending(req_dm) = store
+            .check_or_request_access_with_workspace(
+                &bot.id,
+                ExternalSource::Discord,
+                None,
+                "U-alice",
+                "Alice Old Name",
+                "DM1",
+                1_400,
+            )
+            .unwrap()
+        else {
+            panic!("workspace-scoped member must not bypass None-workspace DM check");
+        };
+
+        // 2. Approve the DM request too, then decline req_w1 -> W1 member must be removed while DM stays.
+        store
+            .decide_access_request(&req_dm.token, true, 1_500)
+            .unwrap();
+        // Wait: now Alice has a None-workspace member which matches (None, _) => true; test decline on Bob!
+        let AccessDecision::Pending(bob_w1) = store
+            .check_or_request_access_with_workspace(
+                &bot.id,
+                ExternalSource::Slack,
+                Some("W1"),
+                "U-bob",
+                "Bob",
+                "C1",
+                1_600,
+            )
+            .unwrap()
+        else {
+            panic!("expected pending for Bob in W1");
+        };
+        let AccessDecision::Pending(bob_w2) = store
+            .check_or_request_access_with_workspace(
+                &bot.id,
+                ExternalSource::Slack,
+                Some("W2"),
+                "U-bob",
+                "Bob",
+                "C2",
+                1_650,
+            )
+            .unwrap()
+        else {
+            panic!("expected pending for Bob in W2");
+        };
+        store
+            .decide_access_request(&bob_w1.token, true, 1_700)
+            .unwrap();
+        store
+            .decide_access_request(&bob_w2.token, true, 1_750)
+            .unwrap();
+        // Flip Bob's W1 approval to Declined -> must remove Bob from bot.members in W1 only.
+        store
+            .decide_access_request(&bob_w1.token, false, 1_800)
+            .unwrap();
+        assert!(matches!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Slack,
+                    Some("W1"),
+                    "U-bob",
+                    "Bob",
+                    "C1",
+                    1_900,
+                )
+                .unwrap(),
+            AccessDecision::Denied(_)
+        ));
+        assert_eq!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Slack,
+                    Some("W2"),
+                    "U-bob",
+                    "Bob",
+                    "C2",
+                    1_950,
+                )
+                .unwrap(),
+            AccessDecision::Allowed
+        );
+
+        // 3. remove_member must match (source, id, workspace_id) ignoring display name AND must not
+        //    cross-revoke requests across Some("W1") vs None scopes.
+        let updated = store
+            .remove_member(
+                &bot.id,
+                &BotMember {
+                    id: "U-alice".to_owned(),
+                    name: String::new(), // mismatched / empty display name
+                    source: ExternalSource::Discord,
+                    workspace_id: None,
+                },
+                2_000,
+            )
+            .unwrap();
+        assert!(
+            !updated
+                .members
+                .iter()
+                .any(|m| m.source == ExternalSource::Discord
+                    && m.id == "U-alice"
+                    && m.workspace_id.is_none()),
+            "remove_member must remove None-scoped Alice regardless of display name"
+        );
+        assert!(
+            updated
+                .members
+                .iter()
+                .any(|m| m.source == ExternalSource::Discord
+                    && m.id == "U-alice"
+                    && m.workspace_id.as_deref() == Some("W1")),
+            "removing None-scoped Alice must keep W1-scoped Alice"
+        );
+        // W1 Approved request must still exist while None-scoped Approved request was deleted.
+        let reqs_after = store.list_access_requests(Some(&bot.id)).unwrap();
+        assert!(reqs_after.iter().any(|r| r.token == req_w1.token));
+        assert!(!reqs_after.iter().any(|r| r.token == req_dm.token));
+        // Removing Alice from W1 with a stale name also revokes her completely.
+        let updated2 = store
+            .remove_member(
+                &bot.id,
+                &BotMember {
+                    id: "U-alice".to_owned(),
+                    name: "Completely Different Name".to_owned(),
+                    source: ExternalSource::Discord,
+                    workspace_id: Some("W1".to_owned()),
+                },
+                2_100,
+            )
+            .unwrap();
+        assert!(
+            !updated2
+                .members
+                .iter()
+                .any(|m| m.source == ExternalSource::Discord && m.id == "U-alice")
+        );
+        assert!(matches!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Discord,
+                    Some("W1"),
+                    "U-alice",
+                    "Alice",
+                    "CH1",
+                    2_200,
+                )
+                .unwrap(),
+            AccessDecision::Pending(_)
+        ));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn d34_import_external_copy_validates_workspace_and_config_and_memory_append_enforces_cap() {
+        let root = temp_dir("d34-validation-caps");
+        let store = BotStore::new(root.clone());
+
+        let src_dir = root.join("ext-copy-src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("SOUL.md"), "# Ext\n\nHelpful bot.\n").unwrap();
+
+        // 1. Control char in workspace must be rejected by validate_workspace_path.
+        let bad_ws = store
+            .import_external_bot_copy(
+                Some(ExternalBotSourceApp::OpenClaw),
+                &src_dir.to_string_lossy(),
+                CreateBotV2Params {
+                    base: CreateBotParams {
+                        name: "BadWsCopy".to_owned(),
+                        agent_id: "claude".to_owned(),
+                        description: String::new(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: Some("/tmp/bad\nws".to_owned()),
+                        template_id: None,
+                        initial_soul: None,
+                    },
+                    slug: None,
+                    avatar_color: None,
+                    skills: Vec::new(),
+                    events: Vec::new(),
+                },
+                1_000,
+            )
+            .unwrap_err();
+        assert_eq!(bad_ws.kind(), io::ErrorKind::InvalidInput);
+
+        // 2. Oversized description must be rejected by cfg.validate().
+        let bad_desc = store
+            .import_external_bot_copy(
+                Some(ExternalBotSourceApp::OpenClaw),
+                &src_dir.to_string_lossy(),
+                CreateBotV2Params {
+                    base: CreateBotParams {
+                        name: "BadDescCopy".to_owned(),
+                        agent_id: "claude".to_owned(),
+                        description: "d".repeat(krill_proto::bots::BOT_DESCRIPTION_MAX_BYTES + 10),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: None,
+                        initial_soul: None,
+                    },
+                    slug: None,
+                    avatar_color: None,
+                    skills: Vec::new(),
+                    events: Vec::new(),
+                },
+                1_500,
+            )
+            .unwrap_err();
+        assert_eq!(bad_desc.kind(), io::ErrorKind::InvalidInput);
+        assert!(store.list_bots().unwrap().is_empty());
+
+        // 3. append_memory_fact_line must enforce MAX_TEXT_FILE_BYTES so MEMORY.md stays readable.
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "MemCapBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                2_000,
+            )
+            .unwrap();
+        let near_cap = format!("# Memory\n\n- {}", "x".repeat(MAX_TEXT_FILE_BYTES - 32));
+        store.update_memory(&bot.id, &near_cap, true).unwrap();
+        let err = store
+            .append_memory_fact_line(
+                &bot.id,
+                &"overflow-fact".repeat(16),
+                Some("2026-12-10"),
+                Some("test"),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // MEMORY.md must remain intact and readable.
+        assert_eq!(store.get_memory(&bot.id).unwrap(), near_cap);
 
         fs::remove_dir_all(&root).ok();
     }

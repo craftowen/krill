@@ -120,6 +120,7 @@ pub struct GoogleEndpoints {
     pub gmail_base_url: String,
     pub calendar_base_url: String,
     pub drive_base_url: String,
+    pub people_base_url: String,
 }
 
 impl Default for GoogleEndpoints {
@@ -130,6 +131,7 @@ impl Default for GoogleEndpoints {
             gmail_base_url: "https://gmail.googleapis.com".to_owned(),
             calendar_base_url: "https://www.googleapis.com".to_owned(),
             drive_base_url: "https://www.googleapis.com".to_owned(),
+            people_base_url: "https://people.googleapis.com".to_owned(),
         }
     }
 }
@@ -993,6 +995,14 @@ pub fn test_google(
                 endpoints.drive_base_url.trim_end_matches('/')
             ),
         )
+    } else if services.contacts {
+        (
+            "Contacts",
+            format!(
+                "{}/v1/people/me?personFields=emailAddresses,names",
+                endpoints.people_base_url.trim_end_matches('/')
+            ),
+        )
     } else {
         (
             "Gmail",
@@ -1032,6 +1042,16 @@ pub fn test_google(
         && let Some(extracted) = val
             .get("emailAddress")
             .or_else(|| val.get("user").and_then(|u| u.get("emailAddress")))
+            .or_else(|| {
+                val.get("emailAddresses")
+                    .and_then(|arr| arr.get(0))
+                    .and_then(|e| e.get("value"))
+            })
+            .or_else(|| {
+                val.get("names")
+                    .and_then(|arr| arr.get(0))
+                    .and_then(|n| n.get("displayName"))
+            })
             .or_else(|| val.get("summary"))
             .or_else(|| val.get("id"))
             .and_then(serde_json::Value::as_str)
@@ -1650,6 +1670,7 @@ mod tests {
             gmail_base_url: format!("http://{mock_addr}"),
             calendar_base_url: format!("http://{mock_addr}"),
             drive_base_url: format!("http://{mock_addr}"),
+            people_base_url: format!("http://{mock_addr}"),
         };
 
         let done_flag = Arc::new(AtomicBool::new(false));
@@ -1786,6 +1807,7 @@ mod tests {
             gmail_base_url: format!("http://{addr}"),
             calendar_base_url: format!("http://{addr}"),
             drive_base_url: format!("http://{addr}"),
+            people_base_url: format!("http://{addr}"),
         };
 
         // Call #1-3: Gmail list, Gmail metadata, Calendar 200 (with timeMin).
@@ -1866,6 +1888,7 @@ mod tests {
             gmail_base_url: format!("http://{dead_addr}"),
             calendar_base_url: format!("http://{dead_addr}"),
             drive_base_url: format!("http://{dead_addr}"),
+            people_base_url: format!("http://{dead_addr}"),
         };
         assert!(!test_google(&bot, &secrets, &dead_ep, now_ms()).ok);
 
@@ -1901,6 +1924,7 @@ mod tests {
             gmail_base_url: format!("http://{addr}"),
             calendar_base_url: format!("http://{addr}"),
             drive_base_url: format!("http://{addr}"),
+            people_base_url: format!("http://{addr}"),
         };
 
         assert!(!test_google(&bot, &secrets, &ep, now_ms()).ok);
@@ -2064,6 +2088,7 @@ mod tests {
             gmail_base_url: format!("http://{addr}"),
             calendar_base_url: format!("http://{addr}"),
             drive_base_url: format!("http://{addr}"),
+            people_base_url: format!("http://{addr}"),
         };
 
         let checker = GoogleTriggerChecker::new(
@@ -2201,6 +2226,7 @@ mod tests {
             gmail_base_url: format!("http://{addr}"),
             calendar_base_url: format!("http://{addr}"),
             drive_base_url: format!("http://{addr}"),
+            people_base_url: format!("http://{addr}"),
         };
         let (auth_url, state) =
             start_google_oauth(&bot, Arc::clone(&secrets), ep.clone(), None).unwrap();
@@ -2283,6 +2309,7 @@ mod tests {
             gmail_base_url: format!("http://{addr2}"),
             calendar_base_url: format!("http://{addr2}"),
             drive_base_url: format!("http://{addr2}"),
+            people_base_url: format!("http://{addr2}"),
         };
         let checker = GoogleTriggerChecker::new(Arc::clone(&store), secrets, items, ep2);
         checker.reconcile();
@@ -2381,6 +2408,7 @@ mod tests {
             gmail_base_url: format!("http://{addr}"),
             calendar_base_url: format!("http://{addr}"),
             drive_base_url: format!("http://{addr}"),
+            people_base_url: format!("http://{addr}"),
         };
         let err = ensure_valid_access_token(&bot, &secrets, &ep, 100_000).unwrap_err();
         assert!(
@@ -2390,6 +2418,104 @@ mod tests {
 
         fs::set_permissions(&bots_root, fs::Permissions::from_mode(0o700)).ok();
         srv.join().ok();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn d32_test_google_contacts_only_probes_people_api() {
+        let dir = temp_dir("d32-contacts-only");
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let secrets = SecretVault::with_static_key(bots_root, [0x78; 32]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_path = Arc::new(Mutex::new(String::new()));
+        let saw_path_bg = Arc::clone(&saw_path);
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+            let first = req.lines().next().unwrap_or_default().to_owned();
+            *lock(&saw_path_bg) = first.clone();
+            let (status, body) = if first.starts_with("GET /v1/people/me?") {
+                (
+                    "200 OK",
+                    r#"{"resourceName":"people/123","emailAddresses":[{"value":"contacts-only@example.com"}],"names":[{"displayName":"Contacts User"}]}"#,
+                )
+            } else {
+                ("403 Forbidden", r#"{"error":"insufficient scopes"}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "ContactsBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let mut conn = bot.connectors.clone();
+        conn.google.enabled = true;
+        conn.google.services = GoogleServicesConfig {
+            gmail: false,
+            calendar: false,
+            drive: false,
+            docs: false,
+            sheets: false,
+            contacts: true,
+        };
+        store.set_connector_config(&bot.id, conn, 1_100).unwrap();
+        let bot = store.get_bot(&bot.id).unwrap().unwrap();
+        secrets
+            .set_secret(
+                &bot.id,
+                "google_oauth_tokens",
+                Zeroizing::new(
+                    r#"{"access_token":"contacts-token","expires_at_ms":9999999999999}"#.to_owned(),
+                ),
+            )
+            .unwrap();
+
+        let ep = GoogleEndpoints {
+            auth_base_url: "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
+            token_url: format!("http://{addr}/token"),
+            gmail_base_url: format!("http://{addr}"),
+            calendar_base_url: format!("http://{addr}"),
+            drive_base_url: format!("http://{addr}"),
+            people_base_url: format!("http://{addr}"),
+        };
+        let res = test_google(&bot, &secrets, &ep, 100_000);
+        srv.join().unwrap();
+
+        assert!(res.ok, "contacts-only Google test should succeed: {res:?}");
+        assert_eq!(
+            res.account_label.as_deref(),
+            Some("contacts-only@example.com")
+        );
+        assert!(
+            lock(&saw_path).starts_with("GET /v1/people/me?personFields=emailAddresses,names"),
+            "expected People API probe, saw: {}",
+            *lock(&saw_path)
+        );
+
         fs::remove_dir_all(&dir).ok();
     }
 }
