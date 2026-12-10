@@ -32,6 +32,8 @@ pub enum PromptKind {
         checked: Vec<usize>,
         is_plan_approval: bool,
         allows_other: bool,
+        #[serde(default)]
+        multi_select: bool,
     },
 }
 
@@ -489,6 +491,7 @@ fn detect_numbered_menu(rows: &[RowInfo]) -> Option<DetectedMenu> {
             checked,
             is_plan_approval,
             allows_other,
+            multi_select: has_checkboxes,
         },
         has_checkboxes,
         cursor_found,
@@ -779,6 +782,7 @@ Enter to select · Esc to cancel";
             checked,
             is_plan_approval,
             allows_other,
+            multi_select,
         }) = detect(&rows)
         else {
             panic!("expected numbered menu");
@@ -789,6 +793,7 @@ Enter to select · Esc to cancel";
         assert!(checked.is_empty());
         assert!(!is_plan_approval);
         assert!(!allows_other);
+        assert!(!multi_select);
 
         let steps = verify_and_plan(&rows, "git status", &PromptReply::Choice(1), false)
             .expect("choice 1 should plan down arrow + enter");
@@ -901,13 +906,47 @@ Pick targets:
 Space to toggle · Enter to submit";
         let rows = rows_from_str(screen);
         let Some(PromptKind::NumberedMenu {
-            checked, cursor, ..
+            checked,
+            cursor,
+            multi_select,
+            ..
         }) = detect(&rows)
         else {
             panic!("expected checkbox menu");
         };
         assert_eq!(cursor, 0);
         assert_eq!(checked, vec![0, 2]);
+        assert!(multi_select);
+
+        // Even when zero checkboxes are initially checked, `multi_select` must be true.
+        let unchecked_screen = "\
+Pick targets:
+❯ 1. [ ] macOS
+  2. [ ] Windows
+Space to toggle · Enter to submit";
+        let unchecked_rows = rows_from_str(unchecked_screen);
+        let Some(PromptKind::NumberedMenu {
+            checked: empty_checked,
+            multi_select: unchecked_multi,
+            ..
+        }) = detect(&unchecked_rows)
+        else {
+            panic!("expected unchecked checkbox menu");
+        };
+        assert!(empty_checked.is_empty());
+        assert!(unchecked_multi);
+
+        // Serde compatibility: older payloads omitting `multi_select` default to false.
+        let legacy_json = r#"{"kind":"numbered_menu","prompt":"Pick?","options":[],"cursor":0,"checked":[],"is_plan_approval":false,"allows_other":false}"#;
+        let decoded: PromptKind =
+            serde_json::from_str(legacy_json).expect("legacy JSON without multi_select");
+        assert!(matches!(
+            decoded,
+            PromptKind::NumberedMenu {
+                multi_select: false,
+                ..
+            }
+        ));
 
         let steps = verify_and_plan(
             &rows,

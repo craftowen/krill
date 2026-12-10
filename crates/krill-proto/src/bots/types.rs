@@ -2235,18 +2235,182 @@ fn is_mention_token_char(c: char) -> bool {
     c.is_alphanumeric() || c == '-' || c == '_'
 }
 
+fn chars_match_prefix_ascii_ci(slice: &[char], prefix: &[char]) -> bool {
+    slice.len() >= prefix.len()
+        && slice
+            .iter()
+            .zip(prefix.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Korean honorifics / plural markers that may directly follow a bot name before a particle
+/// (e.g. `@개발봇님`, `@개발봇님이`, `@코드 리뷰어님한테`).
+const KOREAN_HONORIFICS: &[&str] = &["님들", "님", "씨", "들"];
+
+/// Common Korean postpositions/particles (조사) and vocative suffixes attached directly to a
+/// mentioned name without whitespace, ordered longest-first for greedy matching.
+const KOREAN_PARTICLES: &[&str] = &[
+    "에게서는",
+    "한테서는",
+    "에게서도",
+    "한테서도",
+    "께서는",
+    "께서도",
+    "에게서",
+    "한테서",
+    "에게는",
+    "한테는",
+    "에게도",
+    "한테도",
+    "에서는",
+    "에서도",
+    "으로는",
+    "으로도",
+    "이라도",
+    "이라고",
+    "이라서",
+    "이지만",
+    "이시여",
+    "께서",
+    "께는",
+    "께도",
+    "에게",
+    "한테",
+    "에서",
+    "으로",
+    "이랑",
+    "이나",
+    "이야",
+    "이여",
+    "하고",
+    "처럼",
+    "같이",
+    "보다",
+    "까지",
+    "부터",
+    "마저",
+    "조차",
+    "밖에",
+    "라고",
+    "라도",
+    "라서",
+    "만큼",
+    "대로",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "의",
+    "에",
+    "께",
+    "도",
+    "만",
+    "과",
+    "와",
+    "로",
+    "아",
+    "야",
+    "여",
+    "랑",
+    "나",
+    "뿐",
+];
+
+fn starts_with_str(slice: &[char], pat: &str) -> Option<usize> {
+    let mut idx = 0usize;
+    for expected in pat.chars() {
+        if slice.get(idx).copied() != Some(expected) {
+            return None;
+        }
+        idx = idx.saturating_add(1);
+    }
+    Some(idx)
+}
+
+/// Checks whether `end` is a valid mention boundary, allowing either a non-token delimiter
+/// (whitespace/punctuation/EOF) or an attached Korean honorific/particle followed by a delimiter.
+/// Returns the character index immediately after the boundary-consuming suffix, if valid.
+fn mention_boundary_end(chars: &[char], end: usize) -> Option<usize> {
+    if chars.get(end).is_none_or(|c| !is_mention_token_char(*c)) {
+        return Some(end);
+    }
+    let tail = chars.get(end..)?;
+    // Optional honorific (`님`, `님들`, `씨`, `들`), optionally followed by a particle.
+    for hon in KOREAN_HONORIFICS {
+        if let Some(hon_len) = starts_with_str(tail, hon) {
+            let after_hon = end.saturating_add(hon_len);
+            if chars
+                .get(after_hon)
+                .is_none_or(|c| !is_mention_token_char(*c))
+            {
+                return Some(after_hon);
+            }
+            if let Some(rest) = chars.get(after_hon..) {
+                for part in KOREAN_PARTICLES {
+                    if let Some(part_len) = starts_with_str(rest, part) {
+                        let after_part = after_hon.saturating_add(part_len);
+                        if chars
+                            .get(after_part)
+                            .is_none_or(|c| !is_mention_token_char(*c))
+                        {
+                            return Some(after_part);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Standalone Korean particle directly after the bot name (`@개발봇아`, `@Claude가`, `@Node.js한테`).
+    for part in KOREAN_PARTICLES {
+        if let Some(part_len) = starts_with_str(tail, part) {
+            let after_part = end.saturating_add(part_len);
+            if chars
+                .get(after_part)
+                .is_none_or(|c| !is_mention_token_char(*c))
+            {
+                return Some(after_part);
+            }
+        }
+    }
+    None
+}
+
 /// Extracts mentioned group member IDs from message or draft text (`@everyone`, `@id`, `@slug`,
-/// `@name`, `@Full Name`, and `@Hyphenated-Name`), preserving first-seen order without duplicates.
+/// `@name`, `@Full Name`, `@Hyphenated-Name`, non-spaced names containing punctuation like
+/// `@Dr.Kim`/`@Node.js`/`@C++`, and Korean particle-suffixed forms like `@개발봇아`/`@Claude가`),
+/// preferring the longest match at each `@` and preserving first-seen order without duplicates.
 #[must_use]
 pub fn extract_group_mention_ids(text: &str, members: &[(&BotId, &str, &str)]) -> Vec<BotId> {
     let mut mentioned = Vec::new();
     let mut seen = BTreeSet::new();
     let chars: Vec<char> = text.chars().collect();
-    let spaced_names: Vec<(&BotId, Vec<char>)> = members
-        .iter()
-        .filter(|(_, _, name)| name.contains(' '))
-        .map(|(id, _, name)| (*id, name.chars().collect()))
-        .collect();
+    let everyone_chars: Vec<char> = "everyone".chars().collect();
+
+    // Build all non-empty candidate aliases per member so longest-first matching covers
+    // multi-word names, punctuation-containing names (`Dr.Kim`, `Node.js`, `QA/Dev`, `C++`),
+    // slugs, IDs, and hyphenated forms uniformly.
+    let mut member_aliases: Vec<(&BotId, Vec<Vec<char>>)> = Vec::with_capacity(members.len());
+    for (id, slug, name) in members {
+        let mut aliases: Vec<Vec<char>> = Vec::new();
+        let hyphen = name.replace(' ', "-");
+        for raw in [id.as_str(), *slug, *name, hyphen.as_str()] {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let alias_chars: Vec<char> = trimmed.chars().collect();
+            if !aliases.iter().any(|existing| {
+                existing.len() == alias_chars.len()
+                    && chars_match_prefix_ascii_ci(existing, &alias_chars)
+            }) {
+                aliases.push(alias_chars);
+            }
+        }
+        member_aliases.push((*id, aliases));
+    }
+
     let mut i = 0;
     while i < chars.len() {
         if chars.get(i).copied() == Some('@') {
@@ -2256,67 +2420,59 @@ pub fn extract_group_mention_ids(text: &str, members: &[(&BotId, &str, &str)]) -
                     .is_some_and(|c| !c.is_alphanumeric() && *c != '_');
             if prev_ok {
                 let start = i.saturating_add(1);
-                // Prefer the longest exact `@<Full Name With Spaces>` match with a word boundary
-                // after the name, so `@Ops Lead` does not spuriously dispatch `@Ops` when both exist.
-                let mut best_spaced_len = 0usize;
-                for (_, name_chars) in &spaced_names {
-                    let end = start.saturating_add(name_chars.len());
-                    if name_chars.len() > best_spaced_len
-                        && let Some(slice) = chars.get(start..end)
-                        && slice
-                            .iter()
-                            .zip(name_chars.iter())
-                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                        && chars.get(end).is_none_or(|c| !is_mention_token_char(*c))
-                    {
-                        best_spaced_len = name_chars.len();
-                    }
-                }
-                if best_spaced_len > 0 {
-                    let end = start.saturating_add(best_spaced_len);
-                    if let Some(slice) = chars.get(start..end) {
-                        for (id, name_chars) in &spaced_names {
-                            if name_chars.len() == best_spaced_len
-                                && slice
-                                    .iter()
-                                    .zip(name_chars.iter())
-                                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                                && seen.insert((*id).clone())
-                            {
-                                mentioned.push((*id).clone());
-                            }
+                let tail = chars.get(start..).unwrap_or_default();
+
+                // Find the longest matching alias across all members.
+                let mut best_len = 0usize;
+                let mut best_advance = start;
+                for (_, aliases) in &member_aliases {
+                    for alias in aliases {
+                        if alias.len() >= best_len
+                            && chars_match_prefix_ascii_ci(tail, alias)
+                            && let Some(after) =
+                                mention_boundary_end(&chars, start.saturating_add(alias.len()))
+                            && alias.len() > best_len
+                        {
+                            best_len = alias.len();
+                            best_advance = after;
                         }
                     }
-                    i = end;
-                    continue;
                 }
 
-                let mut end = start;
-                while end < chars.len() && chars.get(end).is_some_and(|c| is_mention_token_char(*c))
-                {
-                    end = end.saturating_add(1);
-                }
-                let token: String = chars.get(start..end).unwrap_or_default().iter().collect();
-                if token.eq_ignore_ascii_case("everyone") {
+                // Check `@everyone` — wins unless a strictly longer member alias matched.
+                let everyone_match = (everyone_chars.len() >= best_len)
+                    .then(|| {
+                        chars_match_prefix_ascii_ci(tail, &everyone_chars).then(|| {
+                            mention_boundary_end(&chars, start.saturating_add(everyone_chars.len()))
+                        })
+                    })
+                    .flatten()
+                    .flatten();
+
+                if let Some(after) = everyone_match {
                     for (id, _, _) in members {
                         if seen.insert((*id).clone()) {
                             mentioned.push((*id).clone());
                         }
                     }
-                } else if !token.is_empty() {
-                    for (id, slug, name) in members {
-                        if name.is_empty() && slug.is_empty() && id.as_str().is_empty() {
-                            continue;
-                        }
-                        let hyphen = name.replace(' ', "-");
-                        let matched = id.as_str().eq_ignore_ascii_case(&token)
-                            || slug.eq_ignore_ascii_case(&token)
-                            || name.eq_ignore_ascii_case(&token)
-                            || hyphen.eq_ignore_ascii_case(&token);
-                        if matched && seen.insert((*id).clone()) {
+                    i = after;
+                    continue;
+                }
+
+                if best_len > 0 {
+                    for (id, aliases) in &member_aliases {
+                        let matched_best = aliases.iter().any(|alias| {
+                            alias.len() == best_len
+                                && chars_match_prefix_ascii_ci(tail, alias)
+                                && mention_boundary_end(&chars, start.saturating_add(alias.len()))
+                                    .is_some()
+                        });
+                        if matched_best && seen.insert((*id).clone()) {
                             mentioned.push((*id).clone());
                         }
                     }
+                    i = best_advance;
+                    continue;
                 }
             }
         }

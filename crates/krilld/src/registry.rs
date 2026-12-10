@@ -3197,6 +3197,7 @@ impl Registry {
                 bots.revoke_launch_token(launch.grant_token.as_ref());
             }
         };
+        let is_bot_session_resume = bot_launch.is_some() || allow_exited_agent_pty;
         let Launch { argv, mut env } = match stored {
             Some(s) => {
                 let Ok(agents) = self.agents.agents() else {
@@ -3292,7 +3293,8 @@ impl Registry {
                 // conversation found with session ID") and falls through to a raw login shell,
                 // dropping `initial_prompt` (such as a `Needs you` answer). Fall back to a fresh
                 // Claude session launch.
-                let is_bot_session_resume = bot_launch.is_some() || allow_exited_agent_pty;
+                let has_explicit_resume_id =
+                    resume_id.as_deref().is_some_and(|id| !id.trim().is_empty());
                 let claude_missing_conversation =
                     canonical == "claude" && is_bot_session_resume && {
                         let config_dir = account
@@ -3317,12 +3319,34 @@ impl Registry {
                                 }),
                         }
                     };
-                let (launch, session_id, account) = if claude_missing_conversation {
+                // D-07: Non-Claude bots (`codex`, `agy`, `opencode`, `pi`) without a persisted
+                // conversation ID would otherwise pass `--last`/`-c`/`--continue`, which either
+                // crashes to a bare login shell in an empty bot home or hijacks an unrelated
+                // conversation in a shared workspace. Launch fresh instead.
+                let non_claude_missing_conversation = is_bot_session_resume
+                    && !has_explicit_resume_id
+                    && matches!(canonical, "codex" | "agy" | "opencode" | "pi");
+                let missing_bot_conversation =
+                    claude_missing_conversation || non_claude_missing_conversation;
+                let fallback_mcp = if missing_bot_conversation && bot_launch.is_none() {
+                    instructions.map(|text| crate::agent::BotMcpLaunchConfig {
+                        instructions: Some(text.to_owned()),
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                };
+                let launch_mcp = bot_launch
+                    .as_ref()
+                    .map(|bl| &bl.mcp_cfg)
+                    .or(fallback_mcp.as_ref());
+                let (launch, session_id, account) = if missing_bot_conversation {
                     tracing::info!(
                         old_session = old.0,
                         new_session = session.0,
+                        agent = canonical,
                         resume_id = ?resume_id,
-                        "zero-turn claude session has no persisted conversation JSONL; launching fresh session instead of --resume"
+                        "zero-turn bot session has no persisted conversation handle; launching fresh session instead of resume"
                     );
                     let selected_account_id = account
                         .as_ref()
@@ -3335,7 +3359,7 @@ impl Registry {
                         state.as_deref(),
                         selected_account_id,
                         bot_launch.as_ref().map(|_| cwd_path.as_path()),
-                        bot_launch.as_ref().map(|bl| &bl.mcp_cfg),
+                        launch_mcp,
                     ) {
                         Ok(res) => res,
                         Err(e) => {
@@ -3379,12 +3403,13 @@ impl Registry {
                 // DAEMON-4: preserve predecessor launched_at and transcript_path across resume
                 // so chat polling's min_birth filter and direct transcript lookup never drop
                 // pre-resume conversation turns.
-                let preserved_transcript =
-                    if session_id.is_none() || resume_id.is_none() || session_id == resume_id {
-                        s.transcript_path.clone()
-                    } else {
-                        None
-                    };
+                let preserved_transcript = if missing_bot_conversation {
+                    None
+                } else if session_id.is_none() || resume_id.is_none() || session_id == resume_id {
+                    s.transcript_path.clone()
+                } else {
+                    None
+                };
                 if let Err(e) = self
                     .agents
                     .remember_resumed_session(
@@ -3410,7 +3435,16 @@ impl Registry {
                 launch
             }
             None => match c.program {
-                Program::Login => crate::agent::login_in(state.as_deref()),
+                Program::Login => {
+                    // D-01: Never spawn a bare login shell for a bot resume when stored agent
+                    // launch metadata is missing (which would execute `initial_prompt` as a shell
+                    // command). Return an error so callers fall back to fresh bot session spawn.
+                    if is_bot_session_resume {
+                        revoke_bot_grant(&mut bot_launch);
+                        return Err(Failure::UnknownAgent);
+                    }
+                    crate::agent::login_in(state.as_deref())
+                }
                 Program::Custom { program, args } => Shell::Custom { program, args }.launch(),
                 Program::Agent { id } => {
                     let (canonical, profile, permission) =
@@ -4692,7 +4726,7 @@ impl Registry {
     /// 레지스트리에서 지운다. PTY 리더는 남은 출력을 EOF까지 읽어 기록한 뒤 master를 닫는다.
     /// 지운 세션의 Claude 주입 settings도 함께 지운다(살아 있는 세션의 파일은 남는다).
     fn remove(&self, id: SessionId) {
-        let _commit = lock(&self.hook_commit);
+        let commit = lock(&self.hook_commit);
         let ids_durable = lock(&self.ids).ensure_ready();
         if ids_durable {
             self.discard_settings(id);
@@ -4711,6 +4745,9 @@ impl Registry {
         lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
         self.clear_sleeping(id);
         self.forget_failed_account_handoff(id, ids_durable);
+        // D-15: Release global `hook_commit` before bot cleanup runs disk writes and bot mutexes,
+        // matching `on_exited`, so closing a session never stalls concurrent IPC handshakes/hooks.
+        drop(commit);
         if let Some(bots) = self.bots_if_configured() {
             bots.on_session_removed(Some(self), id);
         }
@@ -5408,6 +5445,17 @@ impl Registry {
         id: SessionId,
         offset: u64,
     ) -> krill_proto::agent_history::ChatPollSnapshot {
+        self.chat_poll_inner(id, offset, false)
+    }
+
+    /// Invalidates cached negative (`None`) transcript lookups before polling so Turn-1 reply
+    /// extraction immediately sees a freshly created transcript file (`D-02`).
+    pub(crate) fn chat_poll_fresh(
+        &self,
+        id: SessionId,
+        offset: u64,
+    ) -> krill_proto::agent_history::ChatPollSnapshot {
+        crate::agent_history::chat::invalidate_negative_transcript_cache();
         self.chat_poll_inner(id, offset, false)
     }
 
@@ -6186,7 +6234,7 @@ impl Registry {
     }
 
     /// Dispatches a [`krill_proto::bots::BotRpcRequest`] carrying connection peer/observer context.
-    fn on_bot_rpc_for_peer(
+    pub(crate) fn on_bot_rpc_for_peer(
         &self,
         peer: &Peer,
         is_observer: bool,
@@ -6195,9 +6243,19 @@ impl Registry {
         use krill_proto::bots::{BotRpcRequest, BotRpcResponse};
         use krill_proto::voice::VoiceTargetKind;
         // 봇 채팅·그룹 채팅·항목 댓글 제출 시 자동 단어장 및 문맥 캐시 갱신(비차단).
-        match &req {
+        // D-35: Unwrap `WithCapabilities` and include `AnswerBotItemWithOptions`.
+        let voice_req = match &req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        match voice_req {
             BotRpcRequest::AddItemComment { item_id, text, .. }
             | BotRpcRequest::AnswerBotItem {
+                item_id,
+                answer_text: Some(text),
+                ..
+            }
+            | BotRpcRequest::AnswerBotItemWithOptions {
                 item_id,
                 answer_text: Some(text),
                 ..
@@ -6227,7 +6285,19 @@ impl Registry {
             Scope::Session(sid) => Some(sid),
             Scope::Full | Scope::Restricted => None,
         };
+        // D-24: External IPC N-1 clients sending bare item reads without `WithCapabilities` do not
+        // understand `BotItemStatus::Waiting` (discriminant 5) or trailing waiting metadata; treat
+        // them as empty capabilities so responses downgrade cleanly.
+        let bare_legacy_item_read = matches!(
+            req,
+            BotRpcRequest::ListItems { .. }
+                | BotRpcRequest::ListItemsPage { .. }
+                | BotRpcRequest::GetBotItem { .. }
+        );
         let resp = match self.bots() {
+            Ok(mgr) if bare_legacy_item_read => {
+                mgr.handle_rpc_for_peer_with_capabilities(self, peer_session, is_observer, &[], req)
+            }
             Ok(mgr) => mgr.handle_rpc_for_peer(self, peer_session, is_observer, req),
             Err(msg) => BotRpcResponse::Error(msg),
         };
@@ -6359,9 +6429,8 @@ impl Registry {
         lock(&self.state).sessions.get(&id).map(|e| e.pid)
     }
 
-    /// Resumes a dormant bot session through the full [`Self::resume`] path (`DAEMON-10`),
-    /// preserving conversation history, `launched_at`, `transcript_path`, daemon chat log,
-    /// bot MCP config, and rebinding `old -> new` with a readiness gate waiter (`DAEMON-9`).
+    /// Resumes a dormant bot session through the full [`Self::resume`] path (`DAEMON-10`).
+    #[cfg(test)]
     pub(crate) fn resume_bot_session(&self, old: SessionId) -> Result<(SessionId, u32), String> {
         self.resume_bot_session_with_prompt(old, None)
     }
@@ -6427,6 +6496,21 @@ impl Registry {
     /// Returns `true` if `id` is recorded as explicitly closed.
     pub(crate) fn is_session_closed(&self, id: SessionId) -> bool {
         self.is_closed(id)
+    }
+
+    /// Returns `true` if `krill-holder` is attached and its link is currently connected (`L-01`).
+    pub(crate) fn is_holder_connected(&self) -> bool {
+        self.holder.as_deref().is_some_and(Holder::is_connected)
+    }
+
+    /// Returns `true` if `id` is not closed/resumed and still has persisted agent launch metadata
+    /// so `resume_bot_session_with_prompt` can relaunch the bot's agent CLI rather than a bare
+    /// login shell (`D-01`).
+    pub(crate) fn is_bot_session_resumable(&self, id: SessionId) -> bool {
+        if self.is_closed(id) || lock(&self.state).resumed.contains(&id) {
+            return false;
+        }
+        self.agents.stored(id).ok().flatten().is_some()
     }
 
     /// Returns `true` if `id` is not closed/resumed and still has durable launch metadata or

@@ -2964,6 +2964,53 @@ fn extract_group_mention_ids_enforces_word_boundaries() {
 }
 
 #[test]
+fn extract_group_mention_ids_handles_korean_particles_and_punctuation_names() {
+    let dev = BotId::new("bot-dev").unwrap();
+    let claude = BotId::new("bot-claude").unwrap();
+    let reviewer = BotId::new("bot-reviewer").unwrap();
+    let dr_kim = BotId::new("bot-dr-kim").unwrap();
+    let node_js = BotId::new("bot-nodejs").unwrap();
+    let qa_dev = BotId::new("bot-qa-dev").unwrap();
+    let cpp = BotId::new("bot-cpp").unwrap();
+    let members = [
+        (&dev, "dev-bot", "개발봇"),
+        (&claude, "claude", "Claude"),
+        (&reviewer, "code-reviewer", "코드 리뷰어"),
+        (&dr_kim, "dr-kim", "Dr.Kim"),
+        (&node_js, "nodejs", "Node.js"),
+        (&qa_dev, "qa-dev", "QA/Dev"),
+        (&cpp, "cpp", "C++"),
+    ];
+
+    assert_eq!(
+        extract_group_mention_ids("@개발봇아 이거 봐줘", &members),
+        vec![dev.clone()]
+    );
+    assert_eq!(
+        extract_group_mention_ids("@개발봇한테 물어보고 @Claude가 정리해줘", &members),
+        vec![dev.clone(), claude.clone()]
+    );
+    assert_eq!(
+        extract_group_mention_ids("@코드 리뷰어님, @코드 리뷰어님한테도 공유해", &members),
+        vec![reviewer.clone()]
+    );
+    assert_eq!(
+        extract_group_mention_ids(
+            "Check @Dr.Kim, @Node.js한테, @QA/Dev!, and @C++랑 같이",
+            &members
+        ),
+        vec![dr_kim.clone(), node_js.clone(), qa_dev.clone(), cpp.clone()]
+    );
+    // Non-particle Hangul continuation must NOT false-match.
+    assert!(extract_group_mention_ids("@개발봇테스트 확인", &members).is_empty());
+    // `@everyone` works alongside punctuation and Korean suffixes.
+    assert_eq!(
+        extract_group_mention_ids("@everyone 확인 부탁해요", &members).len(),
+        members.len()
+    );
+}
+
+#[test]
 fn bot_item_waiting_serde_wire_and_legacy_downgrade() {
     assert_eq!(
         serde_json::to_string(&BotItemStatus::Waiting).unwrap(),

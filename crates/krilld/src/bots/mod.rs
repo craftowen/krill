@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -88,6 +89,7 @@ pub struct BotsManager {
     in_flight_suggestions: Mutex<HashSet<(BotId, String)>>,
     runtime_rehydrated: OnceLock<()>,
     boot_reconciled: OnceLock<()>,
+    connectors_boot_reconciled: AtomicBool,
     google_endpoints: GoogleEndpoints,
     tracker_endpoints: TrackerEndpoints,
     composio_base_url: String,
@@ -161,6 +163,7 @@ impl BotsManager {
             in_flight_suggestions: Mutex::new(HashSet::new()),
             runtime_rehydrated: OnceLock::new(),
             boot_reconciled: OnceLock::new(),
+            connectors_boot_reconciled: AtomicBool::new(false),
             google_endpoints,
             tracker_endpoints,
             composio_base_url,
@@ -217,9 +220,41 @@ impl BotsManager {
             return;
         }
         self.ensure_runtime_rehydrated(registry);
-        self.groups
-            .reconcile_live_sessions(|sid| registry.is_bot_session_live(sid));
+        // D-08: Reconcile persisted active group turns against active/queued runtime turns,
+        // recovering any final reply written while `krilld` was restarting before pruning orphans.
+        let boot_ts = now_ms();
+        self.groups.reconcile_active_turns(
+            |sid, seq| {
+                registry.is_bot_session_live(sid) && self.runtime.is_turn_active_or_queued(sid, seq)
+            },
+            |bot_id, sid, _seq| {
+                self.runtime
+                    .extract_missed_reply_for_session(registry, &self.store, bot_id, sid)
+            },
+            boot_ts,
+        );
         self.reconcile_enabled_workers();
+        // D-10: Re-register surviving live `owner_turn_pending` external-linked turns in
+        // `ConversationRouter::active_turns` so their replies route back to the originating
+        // Telegram/Discord/Slack thread instead of being dropped or mirrored to Slack desktop.
+        let pending_external = self.runtime.live_pending_external_turns(registry);
+        if !pending_external.is_empty() {
+            let mgr = self.connectors.get().cloned().or_else(|| {
+                let cm = self.connector_manager();
+                if !self.connectors_boot_reconciled.swap(true, Ordering::AcqRel) {
+                    cm.reload(None).ok();
+                }
+                Some(Arc::clone(cm))
+            });
+            if let Some(mgr) = mgr {
+                for (bot_id, sid, link_id, active_seq) in pending_external {
+                    if let Ok(Some(link)) = self.store.get_link(&link_id) {
+                        mgr.router()
+                            .ensure_active_turn_seq(bot_id, sid, active_seq, &link);
+                    }
+                }
+            }
+        }
         // DAEMON-11: Drain any persisted queued turns on live idle sessions (e.g. whose
         // in-flight turn finished during restart and was reconciled to `owner_turn_pending = false`).
         self.runtime.drain_pending_idle_turns(
@@ -457,15 +492,36 @@ impl BotsManager {
             caps = Some(capabilities);
             current = *request;
         }
+        let req_kind = bot_rpc_variant_name(&current);
         let mut resp = if let Ok(resp) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_rpc(registry, peer_session, is_observer, current)
             })) {
             resp
         } else {
-            tracing::warn!("bot RPC handler panicked; isolated");
+            tracing::warn!(rpc = req_kind, "bot RPC handler panicked; isolated");
             BotRpcResponse::Error("internal bot RPC panic".to_owned())
         };
+        // L-04: Emit redacted structured diagnostics when a bot RPC fails or is refused.
+        match &resp {
+            BotRpcResponse::Error(msg) => {
+                let err_kind = msg.split(':').next().unwrap_or("error").trim();
+                let err_kind = if err_kind.len() > 64 {
+                    "error"
+                } else {
+                    err_kind
+                };
+                tracing::warn!(rpc = req_kind, kind = err_kind, "bot RPC returned error");
+            }
+            BotRpcResponse::SessionRefused(refusal) => {
+                tracing::warn!(
+                    rpc = req_kind,
+                    code = ?refusal.code,
+                    "bot RPC refused session launch"
+                );
+            }
+            _ => {}
+        }
         if let Some(capabilities) = caps
             && !client_supports_item_waiting(&capabilities)
         {
@@ -591,11 +647,6 @@ impl BotsManager {
                 "prompt must not be empty".to_owned(),
             ));
         }
-        if registry.is_bot_session_live(session_id) {
-            self.runtime
-                .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)?;
-            return Ok(None);
-        }
         let bot = self
             .store
             .get_bot(bot_id)
@@ -603,6 +654,18 @@ impl BotsManager {
             .ok_or_else(|| {
                 runtime::BotStartError::Other(format!("bot not found: {}", bot_id.as_str()))
             })?;
+        // D-19: Always enforce `bot.paused` BEFORE delivering to a live session so paused bots
+        // with still-live PTYs reject prompts consistently.
+        if bot.paused {
+            return Err(runtime::BotStartError::Refused(
+                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+            ));
+        }
+        if registry.is_bot_session_live(session_id) {
+            self.runtime
+                .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)?;
+            return Ok(None);
+        }
         match self.runtime.bot_for_session(session_id) {
             Some(ref owner) if owner == bot_id => {}
             Some(_) => {
@@ -619,23 +682,46 @@ impl BotsManager {
                 )));
             }
         }
-        if bot.paused {
-            return Err(runtime::BotStartError::Refused(
-                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
-            ));
-        }
-        let home_lock = (self.runtime.session_kind(session_id) == Some(BotSessionKind::Home))
-            .then(|| self.runtime.home_launch_lock(bot_id));
+        let is_home_kind = self.runtime.session_kind(session_id) == Some(BotSessionKind::Home);
+        let home_lock = is_home_kind.then(|| self.runtime.home_launch_lock(bot_id));
         let _home_guard = home_lock.as_ref().map(|m| lock(m));
         if registry.is_bot_session_live(session_id) {
             self.runtime
                 .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)?;
             return Ok(None);
         }
-        if !registry.is_session_closed(session_id) && registry.is_session_resumable(session_id) {
-            let (new_sid, pid) = registry
-                .resume_bot_session_with_prompt(session_id, Some(trimmed))
-                .map_err(runtime::BotStartError::Other)?;
+        // D-01 / D-07: Only resume dormant sessions that still have persisted agent launch metadata
+        // (`is_bot_session_resumable`); if resume fails or metadata is missing on a Home binding,
+        // start a fresh Home session cleanly so 1:1 chat never loops on a dead binding.
+        if !registry.is_session_closed(session_id) && registry.is_bot_session_resumable(session_id)
+        {
+            match registry.resume_bot_session_with_prompt(session_id, Some(trimmed)) {
+                Ok((new_sid, pid)) => return Ok(Some((new_sid, pid))),
+                Err(err) if is_home_kind && registry.is_holder_connected() => {
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        session = session_id.0,
+                        error = %err,
+                        "dormant home bot session resume failed on SendBotChatPrompt; starting fresh Home session"
+                    );
+                }
+                Err(err) => return Err(runtime::BotStartError::Other(err)),
+            }
+        }
+        if is_home_kind && registry.is_holder_connected() {
+            let (new_sid, pid) = self.runtime.start_bot_session_with_kind(
+                registry,
+                &self.store,
+                &self.secrets,
+                &self.tool_relay,
+                &self.composio_base_url,
+                bot_id,
+                None,
+                Some(trimmed),
+                None,
+                BotSessionKind::Home,
+            )?;
+            self.runtime.demote_home_binding(session_id);
             return Ok(Some((new_sid, pid)));
         }
         Err(runtime::BotStartError::Other(
@@ -689,11 +775,16 @@ impl BotsManager {
                 )));
             }
         }
-        let home_lock = (self.runtime.session_kind(session_id) == Some(BotSessionKind::Home))
-            .then(|| self.runtime.home_launch_lock(bot_id));
+        let is_home_kind = self.runtime.session_kind(session_id) == Some(BotSessionKind::Home);
+        let home_lock = is_home_kind.then(|| self.runtime.home_launch_lock(bot_id));
         let _home_guard = home_lock.as_ref().map(|m| lock(m));
         if registry.is_bot_session_live(session_id) {
             if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+                if bot.paused {
+                    return Err(runtime::BotStartError::Refused(
+                        krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                    ));
+                }
                 self.runtime
                     .deliver_owner_prompt(registry, &self.store, bot_id, session_id, p)?;
             }
@@ -704,10 +795,36 @@ impl BotsManager {
                 krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
             ));
         }
-        if !registry.is_session_closed(session_id) && registry.is_session_resumable(session_id) {
-            return registry
-                .resume_bot_session_with_prompt(session_id, prompt)
-                .map_err(runtime::BotStartError::Other);
+        if !registry.is_session_closed(session_id) && registry.is_bot_session_resumable(session_id)
+        {
+            match registry.resume_bot_session_with_prompt(session_id, prompt) {
+                Ok(res) => return Ok(res),
+                Err(err) if is_home_kind => {
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        session = session_id.0,
+                        error = %err,
+                        "dormant home bot session resume failed on OpenBotSession; starting fresh Home session"
+                    );
+                }
+                Err(err) => return Err(runtime::BotStartError::Other(err)),
+            }
+        }
+        if is_home_kind {
+            let (new_sid, pid) = self.runtime.start_bot_session_with_kind(
+                registry,
+                &self.store,
+                &self.secrets,
+                &self.tool_relay,
+                &self.composio_base_url,
+                bot_id,
+                None,
+                prompt,
+                None,
+                BotSessionKind::Home,
+            )?;
+            self.runtime.demote_home_binding(session_id);
+            return Ok((new_sid, pid));
         }
         Err(runtime::BotStartError::Other(
             "bot session is not resumable; start a new chat instead".to_owned(),
@@ -720,6 +837,9 @@ impl BotsManager {
         if !self.runtime.is_bot_session(session_id) {
             return;
         }
+        // D-02: Invalidate negative transcript lookup cache when a bot hook arrives (especially
+        // `Stop`), so both `extract_final_reply` and desktop `chat_poll` see Turn-1 transcripts.
+        crate::agent_history::chat::invalidate_negative_transcript_cache();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let turn_err = self.runtime.on_hook_event_with_groups(
                 registry,
@@ -988,6 +1108,14 @@ impl BotsManager {
             }
 
             self.reconcile_enabled_workers_for(&bots);
+            // D-05: Reconcile any hookless bot session whose `AgentState::Done` settled without
+            // emitting a `Working -> Done` monitor edge so `owner_turn_pending` & queues unstick.
+            self.runtime.reconcile_settled_hookless_turns(
+                registry,
+                &self.store,
+                self.connectors.get().map(Arc::as_ref),
+                Some(self.groups.as_ref()),
+            );
             let pending_cuts = self.runtime.pending_unnotified_restart_cuts();
             if !pending_cuts.is_empty() {
                 self.report_pending_restart_cuts(&pending_cuts);
@@ -1220,11 +1348,27 @@ impl BotsManager {
                 let (Some(mgr), Some(reg)) = (mgr_w.upgrade(), reg_w.upgrade()) else {
                     return;
                 };
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // L-01 / L-04: Log scheduled run errors and panics instead of dropping via `.ok()`.
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     mgr.run_schedule_locked(&reg, &bot_id, &sched, Some(minute))
-                        .ok();
-                }))
-                .ok();
+                })) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            bot_id = %bot_id,
+                            schedule_id = %sched.id,
+                            code = ?err.refusal().map(|r| r.code),
+                            "scheduled bot run failed"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            bot_id = %bot_id,
+                            schedule_id = %sched.id,
+                            "scheduled bot run panicked; isolated"
+                        );
+                    }
+                }
             });
         if spawned.is_err() {
             lock(&self.in_flight_schedules).remove(&key_err);
@@ -1285,14 +1429,7 @@ impl BotsManager {
                 .ok();
             return Err(err);
         }
-        if self.schedule_session_turn_running(registry, bot_id, &sched.id)
-            || minute.is_some_and(|minute| {
-                !self
-                    .scheduler_state
-                    .try_claim_cron_minute(bot_id, &sched.id, minute)
-                    .unwrap_or(false)
-            })
-        {
+        if self.schedule_session_turn_running(registry, bot_id, &sched.id) {
             return Ok(());
         }
         let key = (bot_id.clone(), sched.id.clone());
@@ -1307,6 +1444,40 @@ impl BotsManager {
                 None => None,
             }
         };
+        // L-01: Check holder liveness BEFORE claiming `cron_claimed_minute` when a fresh spawn is
+        // needed, so a transient `NoHolder` / orphaned daemon does not burn the schedule slot.
+        if let Some(m) = minute {
+            if target.is_none() && !registry.is_holder_connected() {
+                let err = runtime::BotStartError::Refused(
+                    krill_proto::bots::BotSessionRefusal::spawn_failed(
+                        &bot.agent_id,
+                        "krill-holder is not connected; cannot create sessions",
+                    ),
+                );
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    schedule_id = %sched.id,
+                    "deferring cron minute claim while krill-holder is disconnected"
+                );
+                self.scheduler_state
+                    .record_schedule_error(
+                        bot_id,
+                        &sched.id,
+                        err.message(),
+                        err.refusal().cloned(),
+                        now_ms(),
+                    )
+                    .ok();
+                return Err(err);
+            }
+            if !self
+                .scheduler_state
+                .try_claim_cron_minute(bot_id, &sched.id, m)
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+        }
         if let Some(sid) = target {
             match self
                 .runtime
@@ -1359,6 +1530,12 @@ impl BotsManager {
                 Ok(())
             }
             Err(err) => {
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    schedule_id = %sched.id,
+                    code = ?err.refusal().map(|r| r.code),
+                    "scheduled bot session start failed"
+                );
                 self.scheduler_state
                     .record_schedule_error(
                         bot_id,
@@ -1875,40 +2052,63 @@ impl BotsManager {
                 bot_id,
                 session_id,
                 prompt,
-            } => match self
-                .deliver_or_resume_owner_prompt_with_pid_in(registry, &bot_id, session_id, &prompt)
-            {
-                Ok(resumed) => {
-                    let target_sid = resumed.map_or(session_id, |(sid, _)| sid);
-                    // DAEMON-21: Match `SendInput` parity by acknowledging retained handoff
-                    // and recording prompt history in `session-prompts.json`.
-                    registry.acknowledge_retained_handoff(target_sid);
-                    if !prompt.trim().is_empty()
-                        && let Some(dir) = registry.state_dir()
-                    {
-                        krill_proto::git::record_session_prompt(
-                            &dir,
-                            target_sid,
-                            &prompt,
-                            crate::status::now_ns(),
-                        )
-                        .ok();
-                    }
-                    // FLOW-4: a dormant chat that auto-resumed into a new session reports the
-                    // rebind so the client polls the new session instead of the dead one.
-                    match resumed {
-                        Some((new_sid, pid)) if new_sid != session_id => {
-                            BotRpcResponse::SessionStarted {
-                                bot_id,
-                                session_id: new_sid,
-                                pid,
-                            }
+            } => {
+                // D-06: Route `/clear` and `/new` through `clear_owner_chat_in` +
+                // `clear_chat_session` so they reset the bot conversation without wedging
+                // `owner_turn_pending = true`.
+                let trimmed_cmd = prompt.trim();
+                if (trimmed_cmd.eq_ignore_ascii_case("/clear")
+                    || trimmed_cmd.eq_ignore_ascii_case("/new"))
+                    && registry.is_bot_session_live(session_id)
+                {
+                    return match self.clear_owner_chat_in(
+                        registry,
+                        &bot_id,
+                        session_id,
+                        trimmed_cmd,
+                    ) {
+                        Ok(()) => {
+                            registry.clear_chat_session(session_id).ok();
+                            BotRpcResponse::Ok
                         }
-                        _ => BotRpcResponse::Ok,
-                    }
+                        Err(err) => err.into_rpc_response(),
+                    };
                 }
-                Err(err) => err.into_rpc_response(),
-            },
+                match self.deliver_or_resume_owner_prompt_with_pid_in(
+                    registry, &bot_id, session_id, &prompt,
+                ) {
+                    Ok(resumed) => {
+                        let target_sid = resumed.map_or(session_id, |(sid, _)| sid);
+                        // DAEMON-21: Match `SendInput` parity by acknowledging retained handoff
+                        // and recording prompt history in `session-prompts.json`.
+                        registry.acknowledge_retained_handoff(target_sid);
+                        if !prompt.trim().is_empty()
+                            && let Some(dir) = registry.state_dir()
+                        {
+                            krill_proto::git::record_session_prompt(
+                                &dir,
+                                target_sid,
+                                &prompt,
+                                crate::status::now_ns(),
+                            )
+                            .ok();
+                        }
+                        // FLOW-4: a dormant chat that auto-resumed into a new session reports the
+                        // rebind so the client polls the new session instead of the dead one.
+                        match resumed {
+                            Some((new_sid, pid)) if new_sid != session_id => {
+                                BotRpcResponse::SessionStarted {
+                                    bot_id,
+                                    session_id: new_sid,
+                                    pid,
+                                }
+                            }
+                            _ => BotRpcResponse::Ok,
+                        }
+                    }
+                    Err(err) => err.into_rpc_response(),
+                }
+            }
             BotRpcRequest::RenameBotChat {
                 bot_id,
                 session_id,
@@ -2258,17 +2458,19 @@ impl BotsManager {
                 bot_id,
                 suggestion_id,
             } => {
-                // FLOW-16: a second Start while the first is still spawning must not open a
-                // duplicate session (the suggestion is only dismissed once the session starts).
+                // FLOW-16 / D-34: Guard `in_flight_suggestions` with a Drop guard so a panic
+                // caught by `catch_unwind` never permanently wedges the suggestion.
                 let key = (bot_id.clone(), suggestion_id.clone());
                 if !lock(&self.in_flight_suggestions).insert(key.clone()) {
                     return BotRpcResponse::Error(format!(
                         "suggestion is already starting: {suggestion_id}"
                     ));
                 }
-                let resp = self.start_suggestion(registry, bot_id, &suggestion_id, ts);
-                lock(&self.in_flight_suggestions).remove(&key);
-                resp
+                let _guard = InFlightScheduleGuard {
+                    in_flight: &self.in_flight_suggestions,
+                    key,
+                };
+                self.start_suggestion(registry, bot_id, &suggestion_id, ts)
             }
             BotRpcRequest::MarkUpNextSeen { bot_id } => {
                 match look_around::mark_up_next_seen(&self.scheduler_state, bot_id.as_ref(), ts) {
@@ -3263,7 +3465,13 @@ impl BotsManager {
                     }
                     Err(err) => return BotRpcResponse::Error(err.to_string()),
                 };
-                BotRpcResponse::McpOAuth(self.mcp_oauth_mgr().status(&bot, &tool_id))
+                let mut status = self.mcp_oauth_mgr().status(&bot, &tool_id);
+                // D-35: Do not expose live pending OAuth `auth_url` (`state`/`code_challenge`)
+                // to read-only observers.
+                if is_observer {
+                    status.auth_url = None;
+                }
+                BotRpcResponse::McpOAuth(status)
             }
             BotRpcRequest::CancelMcpOAuth { bot_id, tool_id } => {
                 match self.store.get_bot(&bot_id) {
@@ -3387,6 +3595,117 @@ impl BotsManager {
         plan: groups::GroupDispatchPlan,
         ts: u64,
     ) -> BotRpcResponse {
+        if plan.target_bots.is_empty() {
+            return BotRpcResponse::GroupMessagePosted {
+                message: plan.posted_message,
+                dispatched_bots: Vec::new(),
+            };
+        }
+
+        // L-03 / D-09: Reserve pending `in_progress` turn slots synchronously and fan out multi-bot
+        // wakes concurrently on background threads so the IPC RPC returns promptly instead of
+        // blocking `N * PREAMBLE_SERIAL_WAIT` (exceeding 30s CLI / 50s Desktop timeouts).
+        if let (Some(mgr), Some(reg)) = (
+            self.self_weak.get().and_then(Weak::upgrade),
+            self.registry_weak().upgrade(),
+        ) {
+            let mut dispatched_bots = Vec::with_capacity(plan.target_bots.len());
+            for target in plan.target_bots {
+                if let Err(err) = self.groups.record_pending_dispatch(
+                    &plan.group.id,
+                    &plan.thread.thread_id,
+                    &target,
+                    ts,
+                ) {
+                    tracing::warn!(
+                        group = %plan.group.id,
+                        bot = %target.id.as_str(),
+                        error = %err,
+                        "failed reserving pending group dispatch slot"
+                    );
+                }
+                let target_id = target.id.clone();
+                let mgr_t = Arc::clone(&mgr);
+                let reg_t = Arc::clone(&reg);
+                let group_id = plan.group.id.clone();
+                let thread_id = plan.thread.thread_id.clone();
+                let prompt = plan.prompt_for_bot.clone();
+                let spawned = std::thread::Builder::new()
+                    .name(format!("bot-grp-dispatch-{}", target_id.as_str()))
+                    .stack_size(512 * 1024)
+                    .spawn(move || {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            mgr_t.deliver_group_target(
+                                &reg_t, &group_id, &thread_id, &target, &prompt, ts,
+                            )
+                        }));
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    group = %group_id,
+                                    bot = %target.id.as_str(),
+                                    error = %err,
+                                    "group dispatch failed for target bot"
+                                );
+                                mgr_t
+                                    .groups
+                                    .record_dispatch_failure(
+                                        &group_id,
+                                        &thread_id,
+                                        &target,
+                                        &err,
+                                        now_ms(),
+                                    )
+                                    .ok();
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    group = %group_id,
+                                    bot = %target.id.as_str(),
+                                    "group dispatch panicked for target bot; isolated"
+                                );
+                                mgr_t
+                                    .groups
+                                    .record_dispatch_failure(
+                                        &group_id,
+                                        &thread_id,
+                                        &target,
+                                        "internal dispatch panic",
+                                        now_ms(),
+                                    )
+                                    .ok();
+                            }
+                        }
+                    });
+                if spawned.is_ok() {
+                    dispatched_bots.push(target_id);
+                } else {
+                    tracing::warn!(
+                        group = %plan.group.id,
+                        bot = %target_id.as_str(),
+                        "failed spawning async group dispatch thread"
+                    );
+                    if let Ok(Some(bot_cfg)) = self.store.get_bot(&target_id) {
+                        self.groups
+                            .record_dispatch_failure(
+                                &plan.group.id,
+                                &plan.thread.thread_id,
+                                &bot_cfg,
+                                "failed to spawn group dispatch worker",
+                                ts,
+                            )
+                            .ok();
+                    }
+                }
+            }
+            return BotRpcResponse::GroupMessagePosted {
+                message: plan.posted_message,
+                dispatched_bots,
+            };
+        }
+
+        // Fallback for standalone unit tests without a bound `Weak<Registry>`.
         let mut dispatched_bots = Vec::new();
         for target in &plan.target_bots {
             match self.deliver_group_target(
@@ -3402,6 +3721,7 @@ impl BotsManager {
                     tracing::warn!(
                         group = %plan.group.id,
                         bot = %target.id.as_str(),
+                        error = %err,
                         "group dispatch failed for target bot"
                     );
                     self.groups
@@ -3509,7 +3829,15 @@ impl BotsManager {
                     || b.connectors.github.enabled
                     || b.connectors.linear.enabled)
         });
-        if any_chat_conn && self.connectors.get().is_none() {
+        // D-25: Track `connectors_boot_reconciled` separately from `self.connectors.get()` so
+        // an early `TestConnector` / `PostBotReply` / single-bot `reconcile_for_bot` call before
+        // `boot_recover` never causes all other bots' connectors to stay permanently unstarted.
+        if any_chat_conn
+            && (self.connectors.get().is_none()
+                || !self.connectors_boot_reconciled.load(Ordering::Acquire))
+        {
+            self.connectors_boot_reconciled
+                .store(true, Ordering::Release);
             self.connector_manager().reload(None).ok();
         }
     }
@@ -3855,15 +4183,25 @@ impl BotsManager {
                     .name(format!("bot-item-wake-{item_num}"))
                     .stack_size(512 * 1024)
                     .spawn(move || {
-                        if mgr
-                            .wake_bot_for_item_answer(&reg, &outcome_for_wake, ts)
-                            .is_err()
-                        {
-                            tracing::warn!(
-                                bot_id = %outcome_for_wake.item.owner_bot_id,
-                                item_uid = %outcome_for_wake.item.uid,
-                                "failed to deliver async item answer wake prompt"
-                            );
+                        // D-34: Isolate panics inside the async item-answer wake thread.
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            mgr.wake_bot_for_item_answer(&reg, &outcome_for_wake, ts)
+                        })) {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                tracing::warn!(
+                                    bot_id = %outcome_for_wake.item.owner_bot_id,
+                                    item_uid = %outcome_for_wake.item.uid,
+                                    "failed to deliver async item answer wake prompt"
+                                );
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    bot_id = %outcome_for_wake.item.owner_bot_id,
+                                    item_uid = %outcome_for_wake.item.uid,
+                                    "async item answer wake panicked; isolated"
+                                );
+                            }
                         }
                     });
                 if spawned.is_ok() {
@@ -3905,23 +4243,41 @@ impl BotsManager {
         if let Some(origin) = outcome.origin_session_id
             && self.runtime.session_belongs_to_bot(origin, &bot.id)
         {
-            let delivered = if let Some((group_id, thread_id)) =
-                self.runtime.group_key_for_session(origin)
-            {
-                self.deliver_group_target(registry, &group_id, &thread_id, &bot, &wake_prompt, ts)
-            } else if registry.is_bot_session_live(origin) {
-                self.runtime
-                    .deliver_turn(registry, &self.store, origin, &bot.id, &wake_prompt)
-            } else if self.runtime.session_kind(origin) != Some(BotSessionKind::Home)
-                && !registry.is_session_closed(origin)
-                && registry.is_session_resumable(origin)
-            {
-                registry
-                    .resume_bot_session_with_prompt(origin, Some(&wake_prompt))
-                    .map(|_| ())
-            } else {
-                Err("originating session is gone".to_owned())
-            };
+            let delivered =
+                if let Some((group_id, thread_id)) = self.runtime.group_key_for_session(origin) {
+                    // D-18: Validate that the group still exists and `bot` is still a member before
+                    // dispatching into the group room; otherwise fall back cleanly to Home.
+                    let group_still_valid = self
+                        .store
+                        .get_group(&group_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|g| g.bot_ids.contains(&bot.id));
+                    if group_still_valid {
+                        self.deliver_group_target(
+                            registry,
+                            &group_id,
+                            &thread_id,
+                            &bot,
+                            &wake_prompt,
+                            ts,
+                        )
+                    } else {
+                        Err("originating group was deleted or bot was removed".to_owned())
+                    }
+                } else if registry.is_bot_session_live(origin) {
+                    self.runtime
+                        .deliver_turn(registry, &self.store, origin, &bot.id, &wake_prompt)
+                } else if self.runtime.session_kind(origin) != Some(BotSessionKind::Home)
+                    && !registry.is_session_closed(origin)
+                    && registry.is_bot_session_resumable(origin)
+                {
+                    registry
+                        .resume_bot_session_with_prompt(origin, Some(&wake_prompt))
+                        .map(|_| ())
+                } else {
+                    Err("originating session is gone".to_owned())
+                };
             if delivered.is_ok() {
                 return Ok(());
             }
@@ -4240,6 +4596,48 @@ struct InFlightScheduleGuard<'a> {
 impl Drop for InFlightScheduleGuard<'_> {
     fn drop(&mut self) {
         lock(self.in_flight).remove(&self.key);
+    }
+}
+
+/// Returns a redacted static label for a [`BotRpcRequest`] variant (for structured L-04 logs).
+const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
+    match req {
+        BotRpcRequest::ListBots => "ListBots",
+        BotRpcRequest::GetBot { .. } => "GetBot",
+        BotRpcRequest::CreateBot(_) => "CreateBot",
+        BotRpcRequest::CreateBotV2(_) => "CreateBotV2",
+        BotRpcRequest::UpdateBot(_) => "UpdateBot",
+        BotRpcRequest::DeleteBot { .. } => "DeleteBot",
+        BotRpcRequest::GetSoul { .. } => "GetSoul",
+        BotRpcRequest::SetSoul { .. } => "SetSoul",
+        BotRpcRequest::GetMemory { .. } => "GetMemory",
+        BotRpcRequest::StartBotSession { .. } => "StartBotSession",
+        BotRpcRequest::SendBotChatPrompt { .. } => "SendBotChatPrompt",
+        BotRpcRequest::StopBotSession { .. } => "StopBotSession",
+        BotRpcRequest::ResetBotChat { .. } => "ResetBotChat",
+        BotRpcRequest::RetryBotKickoff { .. } => "RetryBotKickoff",
+        BotRpcRequest::SendBotRunAgain { .. } => "SendBotRunAgain",
+        BotRpcRequest::SendBotMail { .. } => "SendBotMail",
+        BotRpcRequest::SendGroupMessage { .. } => "SendGroupMessage",
+        BotRpcRequest::SendGroupMessageWithAudience { .. } => "SendGroupMessageWithAudience",
+        BotRpcRequest::CreateGroup { .. } => "CreateGroup",
+        BotRpcRequest::UpdateGroup { .. } => "UpdateGroup",
+        BotRpcRequest::DeleteGroup { .. } => "DeleteGroup",
+        BotRpcRequest::ClearGroupThread { .. } => "ClearGroupThread",
+        BotRpcRequest::StopGroup { .. } => "StopGroup",
+        BotRpcRequest::StopGroupMember { .. } => "StopGroupMember",
+        BotRpcRequest::RunScheduleNow { .. } => "RunScheduleNow",
+        BotRpcRequest::StartSuggestion { .. } => "StartSuggestion",
+        BotRpcRequest::CreateItem(_) => "CreateItem",
+        BotRpcRequest::UpdateItem(_) => "UpdateItem",
+        BotRpcRequest::AnswerBotItem { .. } => "AnswerBotItem",
+        BotRpcRequest::AnswerBotItemWithOptions { .. } => "AnswerBotItemWithOptions",
+        BotRpcRequest::TestConnector { .. } => "TestConnector",
+        BotRpcRequest::StartMcpOAuth { .. } => "StartMcpOAuth",
+        BotRpcRequest::McpOAuthStatus { .. } => "McpOAuthStatus",
+        BotRpcRequest::ImportExternalBots { .. } => "ImportExternalBots",
+        BotRpcRequest::ImportExternalBotCopy { .. } => "ImportExternalBotCopy",
+        _ => "BotRpc",
     }
 }
 
@@ -4708,6 +5106,14 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         .and_then(Value::as_str)
                         .map_or_else(|| decision.question.clone(), ToOwned::to_owned)
                 });
+                // D-22: Attach `group:{gid}:{tid}` link and record `items.chat_id` provenance
+                // matching RPC `CreateItem` so Group Items panels & resumed-session wakes work.
+                let group_link = ctx.session_id.and_then(|sid| {
+                    mgr.runtime.group_key_for_session(sid).map(|(gid, tid)| {
+                        krill_proto::bots::BotItemLink::Dispatch(format!("group:{gid}:{tid}"))
+                    })
+                });
+                let links = group_link.iter().cloned().collect();
                 let item = mgr
                     .items
                     .create_item_with_ask(
@@ -4723,7 +5129,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                                 .and_then(Value::as_str)
                                 .map(ToOwned::to_owned),
                             status,
-                            links: Vec::new(),
+                            links,
                             waiting_reason,
                         },
                         ask_comment.as_deref(),
@@ -4732,6 +5138,15 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         ts,
                     )
                     .map_err(|e| e.to_string())?;
+                let item = if let Some(sid) = ctx.session_id {
+                    mgr.items
+                        .record_session_and_group_provenance(&item.uid, sid, group_link.as_ref())
+                        .ok()
+                        .flatten()
+                        .unwrap_or(item)
+                } else {
+                    item
+                };
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -4795,6 +5210,19 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         ts,
                     )
                     .map_err(|e| e.to_string())?;
+                // D-22: Record `chat_id` + `group:{gid}:{tid}` provenance on MCP `items_update`.
+                let item = if let Some(sid) = ctx.session_id {
+                    let group_link = mgr.runtime.group_key_for_session(sid).map(|(gid, tid)| {
+                        krill_proto::bots::BotItemLink::Dispatch(format!("group:{gid}:{tid}"))
+                    });
+                    mgr.items
+                        .record_session_and_group_provenance(&item.uid, sid, group_link.as_ref())
+                        .ok()
+                        .flatten()
+                        .unwrap_or(item)
+                } else {
+                    item
+                };
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -5070,7 +5498,12 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
                     .unwrap_or(question.clone());
-                // FLOW-18: one write per call; `decisions` alone moves an item to `NeedsYou`.
+                // FLOW-18 / D-22: one write per call + record `chat_id` and `group:{gid}:{tid}`.
+                let group_link = ctx.session_id.and_then(|sid| {
+                    mgr.runtime.group_key_for_session(sid).map(|(gid, tid)| {
+                        krill_proto::bots::BotItemLink::Dispatch(format!("group:{gid}:{tid}"))
+                    })
+                });
                 let asked = if let Some(raw_eid) = existing_id {
                     let eid = qualify_bot_item_id(&ctx.bot_id, raw_eid);
                     ensure_bot_owns_item(&mgr.items, &ctx.bot_id, &eid)?;
@@ -5124,7 +5557,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                                     .and_then(Value::as_str)
                                     .map(ToOwned::to_owned),
                                 status: Some(BotItemStatus::NeedsYou),
-                                links: Vec::new(),
+                                links: group_link.iter().cloned().collect(),
                                 waiting_reason: None,
                             },
                             Some(&ask_comment),
@@ -5133,6 +5566,15 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                             ts,
                         )
                         .map_err(|e| e.to_string())?
+                };
+                let asked = if let Some(sid) = ctx.session_id {
+                    mgr.items
+                        .record_session_and_group_provenance(&asked.uid, sid, group_link.as_ref())
+                        .ok()
+                        .flatten()
+                        .unwrap_or(asked)
+                } else {
+                    asked
                 };
                 reg.notify_orch();
                 let raw = serde_json::to_string(&asked).map_err(|e| e.to_string())?;
@@ -10243,5 +10685,206 @@ mod tests {
         assert!(listed.iter().any(|s| s.id == created[0].id));
 
         fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d01_d19_d22_d24_d35_l01_daemon_bot_regressions() {
+        let state = std::env::temp_dir().join(format!(
+            "krill-daemon-bot-reg-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::remove_dir_all(&state).ok();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(krill_proto::bots::CreateBotParams {
+                name: "Reg Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        // D-01: `.noindex`-only dir without stored agent launch metadata is NOT bot-resumable
+        // and `resume_bot_session_with_prompt` must refuse instead of spawning `Program::Login`.
+        let no_meta_sid = SessionId(7701);
+        std::fs::create_dir_all(state.join("sessions/7701.noindex")).unwrap();
+        assert!(reg.is_session_resumable(no_meta_sid));
+        assert!(!reg.is_bot_session_resumable(no_meta_sid));
+        assert!(
+            reg.resume_bot_session_with_prompt(no_meta_sid, Some("rm -rf /tmp/nope"))
+                .is_err()
+        );
+
+        // D-19: Live session of a paused bot must refuse `SendBotChatPrompt`.
+        let live_sid = SessionId(7702);
+        let _peer = reg
+            .insert_mock_live_session_for_test(live_sid, state.clone())
+            .unwrap();
+        let patch_paused = |paused: bool| UpdateBotParams {
+            bot_id: bot.id.clone(),
+            name: None,
+            description: None,
+            agent_id: None,
+            emoji: FieldPatch::Unchanged,
+            avatar: FieldPatch::Unchanged,
+            model: FieldPatch::Unchanged,
+            effort: FieldPatch::Unchanged,
+            permission_mode: None,
+            workspace: FieldPatch::Unchanged,
+            paused: Some(paused),
+            first_run_completed: None,
+            notifications: None,
+            look_around: None,
+            memory_tidy: None,
+            schedules: None,
+            mcp_tools: None,
+        };
+        mgr.store.update_bot(patch_paused(true), now_ms()).unwrap();
+        let paused_resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: live_sid,
+                prompt: "hello while paused".to_owned(),
+            },
+        );
+        assert!(
+            matches!(
+                paused_resp,
+                BotRpcResponse::SessionRefused(ref r)
+                    if r.code == krill_proto::bots::BotRefusalCode::BotPaused
+            ),
+            "D-19: expected BotPaused refusal on live session, got {paused_resp:?}"
+        );
+        mgr.store.update_bot(patch_paused(false), now_ms()).unwrap();
+
+        // D-22: MCP `items_create` from a group session records both `group:{gid}:{tid}` link
+        // and `items.chat_id` provenance (so `rebind_chat_session` updates it).
+        let grp = mgr
+            .store
+            .create_group("MCP Group", vec![bot.id.clone()], String::new(), now_ms())
+            .unwrap();
+        mgr.runtime.register_live_session_for_test(
+            live_sid,
+            bot.id.clone(),
+            BotSessionKind::Group,
+            Some((grp.id.clone(), "thr-mcp-1".to_owned())),
+        );
+        let handler = DaemonBuiltinMcpHandler {
+            registry: Arc::downgrade(&reg),
+            manager: Arc::downgrade(&mgr),
+        };
+        let created_json = handler
+            .call_tool(
+                &BuiltinMcpCallContext {
+                    bot_id: bot.id.clone(),
+                    session_id: Some(live_sid),
+                    link: None,
+                },
+                "items_create",
+                &json!({ "title": "MCP group task" }),
+            )
+            .expect("items_create via MCP");
+        let created_val: Value = serde_json::from_str(&created_json).unwrap();
+        let created_uid = created_val["uid"].as_str().unwrap().to_owned();
+        let stored_item = mgr.items.get_item(&created_uid).unwrap().unwrap();
+        assert!(
+            stored_item
+                .links
+                .contains(&krill_proto::bots::BotItemLink::Dispatch(format!(
+                    "group:{}:thr-mcp-1",
+                    grp.id
+                ))),
+            "D-22: MCP items_create must attach group dispatch link: {:?}",
+            stored_item.links
+        );
+        let rebound = mgr
+            .items
+            .rebind_chat_session(live_sid, SessionId(7799))
+            .unwrap();
+        assert_eq!(
+            rebound, 1,
+            "D-22: MCP items_create must record items.chat_id"
+        );
+
+        // D-24: Bare `ListItems` via `Registry::on_bot_rpc_for_peer` downgrades `Waiting` -> `Working`.
+        let wait_item = mgr
+            .items
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "Waiting task".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Waiting),
+                    links: Vec::new(),
+                    waiting_reason: Some("blocked on CI".to_owned()),
+                },
+                &BotItemActor::Owner {
+                    device: Some("test".to_owned()),
+                },
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(wait_item.status, BotItemStatus::Waiting);
+        let legacy_peer = crate::scope::Peer {
+            pid: None,
+            scope: crate::scope::Scope::Full,
+        };
+        let bare_resp = reg.on_bot_rpc_for_peer(
+            &legacy_peer,
+            false,
+            BotRpcRequest::ListItems {
+                bot_id: Some(bot.id.clone()),
+                include_closed: false,
+            },
+        );
+        let BotRpcResponse::Items(bare_items) = bare_resp else {
+            panic!("expected Items, got {bare_resp:?}");
+        };
+        let bare_wait = bare_items.iter().find(|i| i.uid == wait_item.uid).unwrap();
+        assert_eq!(
+            bare_wait.status,
+            BotItemStatus::Working,
+            "D-24: bare ListItems from N-1 client must downgrade Waiting -> Working"
+        );
+        assert_eq!(bare_wait.waiting_reason, None);
+
+        // L-01: Disconnected holder must NOT claim `cron_claimed_minute` during scheduled run.
+        let sched = krill_proto::bots::BotScheduleConfig {
+            id: "sched-l01".to_owned(),
+            name: "Nightly".to_owned(),
+            cron: "0 2 * * *".to_owned(),
+            prompt: "Run nightly check".to_owned(),
+            enabled: true,
+            timezone: None,
+        };
+        let sched_res = mgr.run_schedule_locked(&reg, &bot.id, &sched, Some(12_345));
+        assert!(sched_res.is_err());
+        assert!(
+            mgr.scheduler_state
+                .try_claim_cron_minute(&bot.id, &sched.id, 12_345)
+                .unwrap(),
+            "L-01: disconnected holder must not burn cron_claimed_minute"
+        );
+
+        mgr.shutdown();
+        std::fs::remove_dir_all(&state).ok();
     }
 }
