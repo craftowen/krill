@@ -96,12 +96,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ "$(uname -s)" == "Darwin" ]] || { echo "macOS only" >&2; exit 2; }
-[[ "$(uname -m)" == "arm64" ]] || { echo "Krill supports Apple Silicon Macs only" >&2; exit 2; }
 if [[ ! "${REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || "${REPO}" == *".."* ]]; then
     echo "invalid --repo (expected owner/name): ${REPO}" >&2
     exit 2
 fi
+[[ "$(uname -s)" == "Darwin" ]] || { echo "macOS only" >&2; exit 2; }
+[[ "$(uname -m)" == "arm64" ]] || { echo "Krill supports Apple Silicon Macs only" >&2; exit 2; }
 command -v shasum >/dev/null || { echo "shasum not found" >&2; exit 2; }
 
 # -----------------------------------------------------------------------------
