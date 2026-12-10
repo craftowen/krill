@@ -3649,32 +3649,44 @@ impl BotsManager {
         ) {
             let mut dispatched_bots = Vec::with_capacity(plan.target_bots.len());
             for target in plan.target_bots {
-                if let Err(err) = self.groups.record_pending_dispatch(
+                let placeholder_id = match self.groups.record_pending_dispatch(
                     &plan.group.id,
                     &plan.thread.thread_id,
                     &target,
                     ts,
                 ) {
-                    tracing::warn!(
-                        group = %plan.group.id,
-                        bot = %target.id.as_str(),
-                        error = %err,
-                        "failed reserving pending group dispatch slot"
-                    );
-                }
+                    Ok(id) => id,
+                    Err(err) => {
+                        tracing::warn!(
+                            group = %plan.group.id,
+                            bot = %target.id.as_str(),
+                            error = %err,
+                            "failed reserving pending group dispatch slot"
+                        );
+                        continue;
+                    }
+                };
                 let target_id = target.id.clone();
+                let target_on_spawn_err = target.clone();
                 let mgr_t = Arc::clone(&mgr);
                 let reg_t = Arc::clone(&reg);
                 let group_id = plan.group.id.clone();
                 let thread_id = plan.thread.thread_id.clone();
                 let prompt = plan.prompt_for_bot.clone();
+                let placeholder_t = placeholder_id.clone();
                 let spawned = std::thread::Builder::new()
                     .name(format!("bot-grp-dispatch-{}", target_id.as_str()))
                     .stack_size(512 * 1024)
                     .spawn(move || {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            mgr_t.deliver_group_target(
-                                &reg_t, &group_id, &thread_id, &target, &prompt, ts,
+                            mgr_t.deliver_group_target_with_placeholder(
+                                &reg_t,
+                                &group_id,
+                                &thread_id,
+                                &target,
+                                &prompt,
+                                ts,
+                                Some(&placeholder_t),
                             )
                         }));
                         match res {
@@ -3688,10 +3700,11 @@ impl BotsManager {
                                 );
                                 mgr_t
                                     .groups
-                                    .record_dispatch_failure(
+                                    .record_dispatch_failure_for_pending(
                                         &group_id,
                                         &thread_id,
                                         &target,
+                                        &placeholder_t,
                                         &err,
                                         now_ms(),
                                     )
@@ -3705,10 +3718,11 @@ impl BotsManager {
                                 );
                                 mgr_t
                                     .groups
-                                    .record_dispatch_failure(
+                                    .record_dispatch_failure_for_pending(
                                         &group_id,
                                         &thread_id,
                                         &target,
+                                        &placeholder_t,
                                         "internal dispatch panic",
                                         now_ms(),
                                     )
@@ -3724,17 +3738,16 @@ impl BotsManager {
                         bot = %target_id.as_str(),
                         "failed spawning async group dispatch thread"
                     );
-                    if let Ok(Some(bot_cfg)) = self.store.get_bot(&target_id) {
-                        self.groups
-                            .record_dispatch_failure(
-                                &plan.group.id,
-                                &plan.thread.thread_id,
-                                &bot_cfg,
-                                "failed to spawn group dispatch worker",
-                                ts,
-                            )
-                            .ok();
-                    }
+                    self.groups
+                        .record_dispatch_failure_for_pending(
+                            &plan.group.id,
+                            &plan.thread.thread_id,
+                            &target_on_spawn_err,
+                            &placeholder_id,
+                            "failed to spawn group dispatch worker",
+                            ts,
+                        )
+                        .ok();
                 }
             }
             return BotRpcResponse::GroupMessagePosted {
@@ -3793,15 +3806,63 @@ impl BotsManager {
         prompt: &str,
         ts: u64,
     ) -> Result<(), String> {
+        self.deliver_group_target_with_placeholder(
+            registry, group_id, thread_id, target, prompt, ts, None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "group target delivery with optional pending placeholder"
+    )]
+    fn deliver_group_target_with_placeholder(
+        &self,
+        registry: &Registry,
+        group_id: &str,
+        thread_id: &str,
+        target: &BotConfig,
+        prompt: &str,
+        ts: u64,
+        pending_placeholder_id: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(pid) = pending_placeholder_id
+            && !self.groups.is_pending_dispatch_active(pid)
+        {
+            return Ok(());
+        }
         let registered = std::cell::Cell::new(None::<(SessionId, u64)>);
+        let cancelled_mid_wake = std::cell::Cell::new(None::<(SessionId, u64)>);
         let mut on_bound = |sid: SessionId, turn_seq: u64| {
-            if registered.get().is_some() {
+            if registered.get().is_some() || cancelled_mid_wake.get().is_some() {
                 return;
             }
-            self.groups
-                .record_turn_started_seq(group_id, thread_id, target, sid, Some(turn_seq), ts)
-                .ok();
-            registered.set(Some((sid, turn_seq)));
+            if let Some(pid) = pending_placeholder_id {
+                match self.groups.record_turn_started_for_pending(
+                    group_id,
+                    thread_id,
+                    target,
+                    pid,
+                    sid,
+                    Some(turn_seq),
+                    ts,
+                ) {
+                    Ok(true) => registered.set(Some((sid, turn_seq))),
+                    Ok(false) => cancelled_mid_wake.set(Some((sid, turn_seq))),
+                    Err(err) => {
+                        tracing::warn!(
+                            group = %group_id,
+                            bot = %target.id.as_str(),
+                            error = %err,
+                            "failed binding pending group dispatch slot"
+                        );
+                    }
+                }
+            } else {
+                self.groups
+                    .record_turn_started_seq(group_id, thread_id, target, sid, Some(turn_seq), ts)
+                    .ok();
+                registered.set(Some((sid, turn_seq)));
+            }
         };
         let mut on_rollback = |sid: SessionId, turn_seq: u64| {
             if registered.get() == Some((sid, turn_seq)) {
@@ -3826,8 +3887,34 @@ impl BotsManager {
             Some(&mut on_rollback),
         ) {
             Ok((sid, turn_seq, _)) => {
-                if registered.get().is_none() {
+                if registered.get().is_none() && cancelled_mid_wake.get().is_none() {
                     on_bound(sid, turn_seq);
+                }
+                if let Some((cancel_sid, _)) = cancelled_mid_wake.get() {
+                    // The pending dispatch was cancelled mid-wake by StopGroup/StopGroupMember/
+                    // ClearGroupThread/DeleteGroup/UpdateGroup/DeleteBot: stop or interrupt the
+                    // session cleanly without creating a ghost group bubble.
+                    let still_member = self
+                        .store
+                        .get_group(group_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|g| g.bot_ids.contains(&target.id));
+                    if still_member {
+                        self.runtime
+                            .interrupt_group_turn(registry, &self.store, &target.id, cancel_sid)
+                            .ok();
+                    } else {
+                        let stopped = self.runtime.stop_sessions_for_group_bots(
+                            registry,
+                            &self.tool_relay,
+                            group_id,
+                            std::slice::from_ref(&target.id),
+                        );
+                        for stopped_sid in stopped {
+                            self.cleanup_removed_session(stopped_sid, now_ms());
+                        }
+                    }
                 }
                 Ok(())
             }

@@ -1160,6 +1160,17 @@ fn run_slack_loop_with_timings(
     );
 }
 
+fn try_claim_seen_event(seen_events: &mut VecDeque<String>, dedup_key: String) -> bool {
+    if seen_events.iter().any(|k| k == &dedup_key) {
+        return false;
+    }
+    if seen_events.len() >= DEDUP_RING_CAPACITY {
+        seen_events.pop_front();
+    }
+    seen_events.push_back(dedup_key);
+    true
+}
+
 fn handle_events_api_locked(
     bot_id: &BotId,
     bot_user_id: Option<&str>,
@@ -1169,18 +1180,18 @@ fn handle_events_api_locked(
     payload: &Value,
     seen_events: &Mutex<VecDeque<String>>,
 ) {
-    let mut seen = lock(seen_events);
-    handle_events_api(
+    handle_events_api_with_dedup(
         bot_id,
         bot_user_id,
         sender,
         bridge,
         router,
         payload,
-        &mut seen,
+        |dedup_key| try_claim_seen_event(&mut lock(seen_events), dedup_key),
     );
 }
 
+#[cfg(test)]
 fn handle_events_api(
     bot_id: &BotId,
     bot_user_id: Option<&str>,
@@ -1189,6 +1200,26 @@ fn handle_events_api(
     router: &Arc<ConversationRouter>,
     payload: &Value,
     seen_events: &mut VecDeque<String>,
+) {
+    handle_events_api_with_dedup(
+        bot_id,
+        bot_user_id,
+        sender,
+        bridge,
+        router,
+        payload,
+        |dedup_key| try_claim_seen_event(seen_events, dedup_key),
+    );
+}
+
+fn handle_events_api_with_dedup(
+    bot_id: &BotId,
+    bot_user_id: Option<&str>,
+    sender: &Arc<SlackSender>,
+    bridge: &Arc<dyn ConnectorBridge>,
+    router: &Arc<ConversationRouter>,
+    payload: &Value,
+    mut claim_seen: impl FnMut(String) -> bool,
 ) {
     let Some(event) = payload.get("event") else {
         return;
@@ -1267,15 +1298,12 @@ fn handle_events_api(
     let ts = event.get("ts").and_then(Value::as_str);
 
     // Deduplicate dual delivery of `app_mention` + `message` for the same `(channel, ts)`.
+    // Lock is acquired only inside `claim_seen` and dropped before any HTTP or BotRuntime I/O.
     if let Some(msg_ts) = ts {
         let dedup_key = format!("{channel_id}:{msg_ts}");
-        if seen_events.iter().any(|k| k == &dedup_key) {
+        if !claim_seen(dedup_key) {
             return;
         }
-        if seen_events.len() >= DEDUP_RING_CAPACITY {
-            seen_events.pop_front();
-        }
-        seen_events.push_back(dedup_key);
     }
 
     let cleaned = strip_slack_bot_mention(raw_text, bot_user_id);
@@ -3217,5 +3245,246 @@ mod tests {
         let disp = lock(&bridge.dispatched);
         assert_eq!(disp.len(), 1);
         assert_eq!(disp[0].text, "hello after auth recovery");
+    }
+
+    #[test]
+    fn handle_events_api_locked_drops_seen_events_before_dispatch_io() {
+        use krill_proto::bots::ExternalConversationLink;
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicBool;
+
+        struct BlockingChannelBridge {
+            bot: BotConfig,
+            entered_a: (Mutex<bool>, Condvar),
+            release_a: (Mutex<bool>, Condvar),
+            b_dispatched: (Mutex<bool>, Condvar),
+        }
+
+        impl ConnectorBridge for BlockingChannelBridge {
+            fn dispatch_external_message(
+                &self,
+                msg: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                if msg.channel_id == "C_SLOW" {
+                    *lock(&self.entered_a.0) = true;
+                    self.entered_a.1.notify_all();
+                    let mut g = lock(&self.release_a.0);
+                    while !*g {
+                        g = self.release_a.1.wait(g).unwrap();
+                    }
+                } else if msg.channel_id == "C_FAST" {
+                    *lock(&self.b_dispatched.0) = true;
+                    self.b_dispatched.1.notify_all();
+                }
+                Ok(DispatchOutcome {
+                    link: ExternalConversationLink {
+                        id: format!("lnk-{}", msg.channel_id),
+                        bot_id: self.bot.id.clone(),
+                        source: ExternalSource::Slack,
+                        workspace_id: msg.workspace_id,
+                        channel_id: msg.channel_id,
+                        thread_id: msg.thread_id,
+                        session_id: Some(SessionId(55)),
+                        acts_for: ActsFor::Owner,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    },
+                    session_id: SessionId(55),
+                    started_new_session: false,
+                })
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                bot_id: &BotId,
+                source: ExternalSource,
+                workspace_id: Option<&str>,
+                channel_id: &str,
+                thread_id: Option<&str>,
+                acts_for: ActsFor,
+            ) -> io::Result<ExternalConversationLink> {
+                Ok(ExternalConversationLink {
+                    id: format!("lnk-{channel_id}"),
+                    bot_id: bot_id.clone(),
+                    source,
+                    workspace_id: workspace_id.map(ToOwned::to_owned),
+                    channel_id: channel_id.to_owned(),
+                    thread_id: thread_id.map(ToOwned::to_owned),
+                    session_id: Some(SessionId(55)),
+                    acts_for,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                })
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, _: &BotId) -> Option<BotConfig> {
+                Some(self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+        }
+
+        let bot_id = BotId::new("sl-nolock").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "SlNoLock", "claude", 1_000).unwrap();
+        let bridge = Arc::new(BlockingChannelBridge {
+            bot,
+            entered_a: (Mutex::new(false), Condvar::new()),
+            release_a: (Mutex::new(false), Condvar::new()),
+            b_dispatched: (Mutex::new(false), Condvar::new()),
+        });
+        let bridge_dyn: Arc<dyn ConnectorBridge> = bridge.clone();
+        let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge_dyn)));
+        // Point sender to an unreachable localhost port? Better: resolve_sender_name fails fast on
+        // invalid URL or cached name; use an immediate-EOF local listener so resolve_sender_name
+        // returns quickly without waiting on DNS/timeouts.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let api_stop = Arc::new(AtomicBool::new(false));
+        let api_stop_bg = Arc::clone(&api_stop);
+        let api_thread = thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            while !api_stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let _ = read_http(&mut stream);
+                        let body = r#"{"ok":true,"ts":"999.1","user":{"real_name":"Alice"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(resp.as_bytes()).ok();
+                        stream.flush().ok();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let sender = Arc::new(SlackSender::new(
+            &format!("http://{api_addr}"),
+            Zeroizing::new("xoxb-nolock".to_owned()),
+        ));
+        let seen = Arc::new(Mutex::new(VecDeque::<String>::new()));
+
+        let slow_payload = json!({
+            "team_id": "T1",
+            "event": {
+                "type": "app_mention",
+                "user": "U1",
+                "channel": "C_SLOW",
+                "text": "<@U_BOT> slow task",
+                "ts": "100.1"
+            }
+        });
+        let fast_payload = json!({
+            "team_id": "T1",
+            "event": {
+                "type": "app_mention",
+                "user": "U2",
+                "channel": "C_FAST",
+                "text": "<@U_BOT> fast task",
+                "ts": "100.2"
+            }
+        });
+
+        let bot_id_a = bot_id.clone();
+        let sender_a = Arc::clone(&sender);
+        let bridge_a = Arc::clone(&bridge_dyn);
+        let router_a = Arc::clone(&router);
+        let seen_a = Arc::clone(&seen);
+        let t_slow = thread::spawn(move || {
+            handle_events_api_locked(
+                &bot_id_a,
+                Some("U_BOT"),
+                &sender_a,
+                &bridge_a,
+                &router_a,
+                &slow_payload,
+                &seen_a,
+            );
+        });
+
+        // Wait until slow event is blocked inside `dispatch_external_message`.
+        {
+            let g = lock(&bridge.entered_a.0);
+            let (g, _) = bridge
+                .entered_a
+                .1
+                .wait_timeout_while(g, Duration::from_secs(3), |entered| !*entered)
+                .unwrap();
+            assert!(*g, "slow event must reach dispatch_external_message");
+        }
+
+        // Fast event on another channel MUST complete while slow event is still blocked!
+        let bot_id_b = bot_id.clone();
+        let sender_b = Arc::clone(&sender);
+        let bridge_b = Arc::clone(&bridge_dyn);
+        let router_b = Arc::clone(&router);
+        let seen_b = Arc::clone(&seen);
+        let t_fast = thread::spawn(move || {
+            handle_events_api_locked(
+                &bot_id_b,
+                Some("U_BOT"),
+                &sender_b,
+                &bridge_b,
+                &router_b,
+                &fast_payload,
+                &seen_b,
+            );
+        });
+        {
+            let g = lock(&bridge.b_dispatched.0);
+            let (g, _) = bridge
+                .b_dispatched
+                .1
+                .wait_timeout_while(g, Duration::from_secs(3), |done| !*done)
+                .unwrap();
+            assert!(
+                *g,
+                "seen_events lock must NOT be held across dispatch I/O and block other channels"
+            );
+        }
+
+        // Duplicate slow event must still be deduplicated cleanly while slow event is running.
+        assert!(lock(&seen).iter().any(|k| k == "C_SLOW:100.1"));
+        assert!(lock(&seen).iter().any(|k| k == "C_FAST:100.2"));
+
+        *lock(&bridge.release_a.0) = true;
+        bridge.release_a.1.notify_all();
+        t_fast.join().unwrap();
+        t_slow.join().unwrap();
+        api_stop.store(true, Ordering::Release);
+        api_thread.join().unwrap();
     }
 }

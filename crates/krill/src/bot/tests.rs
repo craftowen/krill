@@ -4045,8 +4045,214 @@ fn l06_groups_send_selected_and_items_answer_multi_and_skip_remaining() {
             item_id,
             answer_text: Some(ans),
             option_index: None,
+            decision_id: Some(dec_id),
             skip_remaining: true,
             ..
-        }) if item_id == "bot-pr-1#42" && ans == "Staging, Prod"
+        }) if item_id == "bot-pr-1#42" && ans == "Staging, Prod" && dec_id == "7:0"
     ));
+
+    // 5. Multi-question `NeedsYou` item: multi-`--option` aligns with daemon `items.rs`
+    //    (first unanswered decision when omitted, numeric `--decision-id 1`, question-text match,
+    //    explicit canonical `ev:idx`, and rejects unknown `--decision-id` instead of falling back).
+    let mut two_q_item = sample_item();
+    two_q_item.events.push(BotItemEvent {
+        id: 12,
+        item_uid: two_q_item.uid.clone(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Bot {
+            bot_id: BotId::new("bot-pr-1").unwrap(),
+            session_id: None,
+        },
+        text: "Two decisions".into(),
+        decisions: vec![
+            BotItemDecision {
+                question: "Environments?".into(),
+                options: vec!["Dev".into(), "Stage".into(), "Prod".into()],
+                recommended: Some(0),
+                multi: true,
+            },
+            BotItemDecision {
+                question: "Channels?".into(),
+                options: vec!["Slack".into(), "Email".into(), "Pager".into()],
+                recommended: Some(0),
+                multi: true,
+            },
+        ],
+        created_at_ms: 100,
+    });
+
+    // 5a. Omitted `--decision-id` on unanswered Q0 sends `decision_id: Some("12:0")`.
+    let mut c_5a = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "items", "bot-pr-1", "answer", "42", "--option", "0", "--option", "2",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5a,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        c_5a.recorded.get(2),
+        Some(BotRpcRequest::AnswerBotItemWithOptions {
+            answer_text: Some(ans),
+            decision_id: Some(dec_id),
+            skip_remaining: false,
+            ..
+        }) if ans == "Dev, Prod" && dec_id == "12:0"
+    ));
+
+    // 5b. Numeric `--decision-id 1` resolves Q1 options and sends `Some("12:1")`.
+    let mut c_5b = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "answer",
+                "42",
+                "--decision-id",
+                "1",
+                "--option",
+                "0",
+                "--option",
+                "2",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5b,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        c_5b.recorded.get(2),
+        Some(BotRpcRequest::AnswerBotItemWithOptions {
+            answer_text: Some(ans),
+            decision_id: Some(dec_id),
+            ..
+        }) if ans == "Slack, Pager" && dec_id == "12:1"
+    ));
+
+    // 5c. Question-text `--decision-id "Channels?"` resolves Q1 options and sends `Some("12:1")`.
+    let mut c_5c = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "answer",
+                "42",
+                "--decision-id",
+                "Channels?",
+                "--option",
+                "1",
+                "--option",
+                "2",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5c,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        c_5c.recorded.get(2),
+        Some(BotRpcRequest::AnswerBotItemWithOptions {
+            answer_text: Some(ans),
+            decision_id: Some(dec_id),
+            ..
+        }) if ans == "Email, Pager" && dec_id == "12:1"
+    ));
+
+    // 5d. Once Q0 is answered, omitted `--decision-id` advances automatically to Q1 (`12:1`).
+    let mut q0_answered = two_q_item.clone();
+    q0_answered.events.push(BotItemEvent {
+        id: 13,
+        item_uid: q0_answered.uid.clone(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Owner { device: None },
+        text: "Environments? → Dev, Prod".into(),
+        decisions: Vec::new(),
+        created_at_ms: 110,
+    });
+    let mut c_5d = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(q0_answered.clone()))),
+        Ok(BotRpcResponse::Item(Box::new(q0_answered))),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "items", "bot-pr-1", "answer", "42", "--option", "0", "--option", "1",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5d,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        c_5d.recorded.get(2),
+        Some(BotRpcRequest::AnswerBotItemWithOptions {
+            answer_text: Some(ans),
+            decision_id: Some(dec_id),
+            ..
+        }) if ans == "Slack, Email" && dec_id == "12:1"
+    ));
+
+    // 5e. Unknown `--decision-id` fails with usage error instead of falling back to Q0.
+    let mut c_5e = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item))),
+    ]);
+    let err = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "answer",
+                "42",
+                "--decision-id",
+                "nonexistent",
+                "--option",
+                "0",
+                "--option",
+                "1",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5e,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, 2, "unknown --decision-id must return usage error");
 }

@@ -535,9 +535,13 @@ fn run_inbound_dispatcher_worker(
     struct ActiveWorkerGuard {
         state: Arc<Mutex<DispatcherState>>,
         idle_cv: Arc<Condvar>,
+        released: bool,
     }
     impl Drop for ActiveWorkerGuard {
         fn drop(&mut self) {
+            if self.released {
+                return;
+            }
             let mut st = lock(&self.state);
             st.active_workers = st.active_workers.saturating_sub(1);
             if st.active_workers == 0 {
@@ -546,9 +550,10 @@ fn run_inbound_dispatcher_worker(
         }
     }
 
-    let _guard = ActiveWorkerGuard {
+    let mut guard = ActiveWorkerGuard {
         state: Arc::clone(state),
         idle_cv: Arc::clone(idle_cv),
+        released: false,
     };
     loop {
         let next = {
@@ -557,17 +562,21 @@ fn run_inbound_dispatcher_worker(
                 .pending
                 .iter()
                 .position(|(k, _)| !st.in_flight_keys.contains(k));
-            match idx {
-                Some(i) => {
-                    if let Some((key, job)) = st.pending.remove(i) {
-                        st.in_flight_keys.insert(key.clone());
-                        Some((key, job))
-                    } else {
-                        None
-                    }
+            let claimed = idx.and_then(|i| st.pending.remove(i)).map(|(key, job)| {
+                st.in_flight_keys.insert(key.clone());
+                (key, job)
+            });
+            if claimed.is_none() {
+                // Decrement `active_workers` atomically under `state` before releasing the lock
+                // so a concurrent `submit` can never observe a stale `active_workers == max_workers`
+                // and leave a pending job stranded with zero running workers.
+                st.active_workers = st.active_workers.saturating_sub(1);
+                if st.active_workers == 0 {
+                    idle_cv.notify_all();
                 }
-                None => None,
+                guard.released = true;
             }
+            claimed
         };
         let Some((key, job)) = next else {
             break;
@@ -2289,5 +2298,44 @@ mod tests {
         }
         dispatcher.shutdown_and_drain(Duration::from_secs(2));
         assert_eq!(*lock(&order), vec![1, 3]);
+    }
+
+    #[test]
+    fn inbound_dispatcher_never_strands_jobs_across_worker_exit_boundaries() {
+        const TOTAL: usize = 120;
+        let dispatcher = InboundDispatcher {
+            state: Arc::new(Mutex::new(DispatcherState {
+                pending: VecDeque::new(),
+                in_flight_keys: BTreeSet::new(),
+                active_workers: 0,
+                closed: false,
+            })),
+            idle_cv: Arc::new(Condvar::new()),
+            max_workers: 1,
+            max_queued: 256,
+            thread_prefix: "test-toctou".to_owned(),
+        };
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Rapidly submit single-job waves spaced tightly around worker exit to hammer the
+        // `active_workers` decrement / `submit` TOCTOU window.
+        for i in 0..TOTAL {
+            let c = Arc::clone(&completed);
+            assert!(dispatcher.submit(format!("k:{i}"), move || {
+                c.fetch_add(1, Ordering::AcqRel);
+            }));
+            if i % 3 == 0 {
+                thread::yield_now();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while completed.load(Ordering::Acquire) < TOTAL && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            completed.load(Ordering::Acquire),
+            TOTAL,
+            "every submitted job must run with zero stranded pending items"
+        );
+        dispatcher.shutdown_and_drain(Duration::from_secs(2));
     }
 }

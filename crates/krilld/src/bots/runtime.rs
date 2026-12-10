@@ -1866,25 +1866,30 @@ impl BotRuntime {
         &self,
         registry: &Registry,
     ) -> Vec<LivePendingExternalTurn> {
-        let sessions = lock(&self.inner.sessions);
-        let meta_map = lock(&self.inner.turn_meta);
-        sessions
-            .iter()
-            .filter_map(|(&sid, b)| {
-                let link_id = b.link_id.as_ref()?;
-                if !b.owner_turn_pending || !registry.is_bot_session_live(sid) {
-                    return None;
-                }
-                let active_seq = meta_map.get(&sid).and_then(|m| m.active_turn_seq);
-                Some(LivePendingExternalTurn {
-                    bot_id: b.bot_id.clone(),
-                    session_id: sid,
-                    link_id: link_id.clone(),
-                    active_seq,
-                    status_message_id: b.status_message_id.clone(),
+        // Snapshot under `sessions -> turn_meta` and release before querying `Registry`.
+        let mut candidates: Vec<LivePendingExternalTurn> = {
+            let sessions = lock(&self.inner.sessions);
+            let meta_map = lock(&self.inner.turn_meta);
+            sessions
+                .iter()
+                .filter_map(|(&sid, b)| {
+                    let link_id = b.link_id.as_ref()?;
+                    if !b.owner_turn_pending {
+                        return None;
+                    }
+                    let active_seq = meta_map.get(&sid).and_then(|m| m.active_turn_seq);
+                    Some(LivePendingExternalTurn {
+                        bot_id: b.bot_id.clone(),
+                        session_id: sid,
+                        link_id: link_id.clone(),
+                        active_seq,
+                        status_message_id: b.status_message_id.clone(),
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        };
+        candidates.retain(|t| registry.is_bot_session_live(t.session_id));
+        candidates
     }
 
     /// Periodic settle reconciliation for hookless bot sessions (`D-05`): finalizes any pending
@@ -1898,7 +1903,9 @@ impl BotRuntime {
         groups: Option<&GroupCoordinator>,
     ) -> usize {
         let now = now_ms();
-        let candidates: Vec<SessionId> = {
+        // Snapshot candidates under `sessions -> turn_controls -> turn_meta` and release all
+        // `RuntimeInner` locks BEFORE querying `Registry` (which may run `AgyLookup::Sync` / OS checks).
+        let pending_snapshot: Vec<(SessionId, u64)> = {
             let sessions = lock(&self.inner.sessions);
             let controls = lock(&self.inner.turn_controls);
             let meta_map = lock(&self.inner.turn_meta);
@@ -1916,23 +1923,24 @@ impl BotRuntime {
                         .map_or(b.created_at_ms, |m| m.last_activity_at_ms);
                     Some((sid, last_activity_at_ms))
                 })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .filter_map(|(sid, last_activity_at_ms)| {
-                    if !registry.is_bot_session_live(sid) || registry.agent_working(sid) {
-                        return None;
-                    }
-                    let st = registry.mobile_session_status(sid)?;
-                    let since_ms = st.since_unix_ns / 1_000_000;
-                    let settled = st.state == krill_proto::control::AgentState::Done
-                        && st.source.is_some()
-                        && last_activity_at_ms > 0
-                        && since_ms > last_activity_at_ms
-                        && now.saturating_sub(since_ms) >= HOOKLESS_SETTLE_GRACE_MS;
-                    settled.then_some(sid)
-                })
                 .collect()
         };
+        let candidates: Vec<SessionId> = pending_snapshot
+            .into_iter()
+            .filter_map(|(sid, last_activity_at_ms)| {
+                if !registry.is_bot_session_live(sid) || registry.agent_working(sid) {
+                    return None;
+                }
+                let st = registry.mobile_session_status(sid)?;
+                let since_ms = st.since_unix_ns / 1_000_000;
+                let settled = st.state == krill_proto::control::AgentState::Done
+                    && st.source.is_some()
+                    && last_activity_at_ms > 0
+                    && since_ms > last_activity_at_ms
+                    && now.saturating_sub(since_ms) >= HOOKLESS_SETTLE_GRACE_MS;
+                settled.then_some(sid)
+            })
+            .collect();
         let count = candidates.len();
         for sid in candidates {
             self.on_inferred_turn_done(registry, store, connectors, groups, sid);
@@ -5978,26 +5986,27 @@ impl RuntimeInner {
         let (Some(reg), Some(store)) = (reg, store) else {
             return;
         };
-        let should_finalize = {
+        // Snapshot pending turn state and release `RuntimeInner` locks BEFORE querying `Registry`.
+        let Some(last_activity_at_ms) = ({
             let sessions = lock(&self.sessions);
             let meta_map = lock(&self.turn_meta);
-            let Some(b) = sessions.get(&session_id) else {
-                return;
-            };
-            if !b.owner_turn_pending {
-                return;
-            }
-            let last_activity_at_ms = meta_map
-                .get(&session_id)
-                .map_or(b.created_at_ms, |m| m.last_activity_at_ms);
-            !reg.agent_working(session_id)
-                && reg.is_bot_session_live(session_id)
-                && reg.mobile_session_status(session_id).is_some_and(|st| {
-                    st.state == krill_proto::control::AgentState::Done
-                        && st.source.is_some()
-                        && (st.since_unix_ns / 1_000_000) >= last_activity_at_ms
+            sessions.get(&session_id).and_then(|b| {
+                b.owner_turn_pending.then(|| {
+                    meta_map
+                        .get(&session_id)
+                        .map_or(b.created_at_ms, |m| m.last_activity_at_ms)
                 })
+            })
+        }) else {
+            return;
         };
+        let should_finalize = !reg.agent_working(session_id)
+            && reg.is_bot_session_live(session_id)
+            && reg.mobile_session_status(session_id).is_some_and(|st| {
+                st.state == krill_proto::control::AgentState::Done
+                    && st.source.is_some()
+                    && (st.since_unix_ns / 1_000_000) >= last_activity_at_ms
+            });
         if should_finalize {
             let rt = BotRuntime {
                 inner: Arc::clone(self),

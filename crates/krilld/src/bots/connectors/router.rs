@@ -2191,12 +2191,12 @@ pub fn sanitize_error_for_status(raw: &str) -> String {
         || lower.contains("ya29.")
         || lower.contains("1//")
         || lower.contains("bearer ")
-        || lower.contains("bot ")
         || lower.contains("authorization")
         || lower.contains("/users/")
         || lower.contains("/home/")
         || lower.contains(":\\")
         || contains_raw_telegram_token(trimmed)
+        || contains_raw_discord_token(trimmed)
     {
         return match classify_error(trimmed) {
             BotErrorCategory::SignedOut => "authentication failed".to_owned(),
@@ -2223,6 +2223,60 @@ fn contains_raw_telegram_token(raw: &str) -> bool {
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(**c, b'-' | b'_'))
             .count();
         if digits_left >= 5 && tok_right >= 35 {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_raw_discord_token(raw: &str) -> bool {
+    let is_token_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let bytes = raw.as_bytes();
+    // 1. Check `"Bot <token>"` auth-header prefixes without matching normal English prose
+    //    like `"Forbidden: bot was blocked by the user"` or `"bot session timed out"`.
+    for (i, _) in raw.char_indices() {
+        let word_boundary = i
+            .checked_sub(1)
+            .and_then(|p| bytes.get(p))
+            .is_none_or(|b| !b.is_ascii_alphanumeric());
+        if word_boundary
+            && bytes
+                .get(i..i.saturating_add(4))
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"bot "))
+            && let Some(rest) = raw.get(i.saturating_add(4)..)
+        {
+            let next_word = rest.split_whitespace().next().unwrap_or("");
+            let tok = next_word
+                .trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\''));
+            if !tok.is_empty() && tok.bytes().all(|b| is_token_byte(b) || b == b'.') {
+                let segs: Vec<&str> = tok.split('.').collect();
+                let all_non_empty = segs.iter().all(|s| !s.is_empty());
+                if all_non_empty && (segs.len() >= 3 || (segs.len() == 2 && tok.len() >= 16)) {
+                    return true;
+                }
+                if tok.len() >= 24
+                    && tok.bytes().any(|b| {
+                        b.is_ascii_digit() || b.is_ascii_uppercase() || b == b'_' || b == b'-'
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Check bare 3-segment Discord tokens (`<b64_id>.<b64_ts>.<b64_hmac>`).
+    for token in raw.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))) {
+        let mut segs = token.split('.');
+        if let (Some(s1), Some(s2), Some(s3), None) =
+            (segs.next(), segs.next(), segs.next(), segs.next())
+            && s1.len() >= 18
+            && s2.len() >= 4
+            && s3.len() >= 20
+            && s1.bytes().all(is_token_byte)
+            && s2.bytes().all(is_token_byte)
+            && s3.bytes().all(is_token_byte)
+        {
             return true;
         }
     }
@@ -4873,10 +4927,35 @@ mod tests {
         );
         assert_eq!(lock(&sender.sent).len(), 2);
 
-        // Redaction checks for github_pat_ and Discord Bot auth prefix.
+        // Redaction checks for github_pat_ and Discord Bot auth prefix / bare token.
         let pat = sanitize_error_for_status("github_pat_11SECRETVALUE failed 401");
         assert!(!pat.contains("11SECRETVALUE") && !pat.contains("github_pat_"));
         let dc = sanitize_error_for_status("Authorization: Bot MTIz.secret.token failed 401");
         assert!(!dc.contains("MTIz") && !dc.contains("secret"));
+        let dc_bare_prefix = sanitize_error_for_status("Bot MTIz.secret.token rejected");
+        assert!(!dc_bare_prefix.contains("MTIz") && !dc_bare_prefix.contains("secret"));
+        let bare_dc_msg = format!(
+            "gateway failed with {}.{}.{}",
+            "MTIzNDU2".repeat(3),
+            "GhIjKl",
+            "abcdef012".repeat(3),
+        );
+        let dc_bare_tok = sanitize_error_for_status(&bare_dc_msg);
+        assert!(!dc_bare_tok.contains("MTIz") && !dc_bare_tok.contains("GhIjKl"));
+
+        // Ordinary Telegram/daemon messages containing the English word "bot " MUST NOT be redacted.
+        for normal in [
+            "Forbidden: bot was blocked by the user",
+            "Forbidden: bot was kicked from the group chat",
+            "bot session timed out",
+            "bot not found",
+            "bot v1.2 failed to reply",
+        ] {
+            assert_eq!(
+                sanitize_error_for_status(normal),
+                normal,
+                "normal non-secret error containing 'bot ' must be preserved verbatim"
+            );
+        }
     }
 }

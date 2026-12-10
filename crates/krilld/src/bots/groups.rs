@@ -718,7 +718,7 @@ impl GroupCoordinator {
         thread_id: &str,
         bot: &BotConfig,
         now_ms: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<String> {
         let _io = lock(&self.io_lock);
         self.ensure_loaded_locked()?;
         let mut guard = lock(&self.state);
@@ -744,13 +744,105 @@ impl GroupCoordinator {
             thread_id: thread_id.to_owned(),
             bot_id: bot.id.clone(),
             session_id: PENDING_DISPATCH_SESSION_ID,
-            placeholder_message_id: placeholder_id,
+            placeholder_message_id: placeholder_id.clone(),
             started_at_ms: now_ms,
             turn_seq: None,
         });
         prune_thread_messages(&mut data.messages, group_id, thread_id);
         self.persist_locked(data)?;
-        Ok(())
+        Ok(placeholder_id)
+    }
+
+    /// Returns `true` if the async pending dispatch slot identified by `placeholder_id` has not
+    /// been cancelled by `StopGroup`, `StopGroupMember`, `ClearGroupThread`, `DeleteGroup`,
+    /// `UpdateGroup`, or `DeleteBot`.
+    #[must_use]
+    pub(crate) fn is_pending_dispatch_active(&self, placeholder_id: &str) -> bool {
+        let _io = lock(&self.io_lock);
+        if self.ensure_loaded_locked().is_err() {
+            return false;
+        }
+        let guard = lock(&self.state);
+        guard.as_ref().is_some_and(|data| {
+            data.turns.iter().any(|t| {
+                t.placeholder_message_id == placeholder_id
+                    && t.session_id == PENDING_DISPATCH_SESSION_ID
+            })
+        })
+    }
+
+    /// Binds a specific reserved pending dispatch slot (`placeholder_id`) to `(session_id, turn_seq)`.
+    ///
+    /// Returns `Ok(true)` if the slot was still pending and bound in place, or `Ok(false)` if it
+    /// was already cancelled (in which case NO new `ActiveGroupTurn` or bubble is created).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "group pending slot binding context"
+    )]
+    pub(crate) fn record_turn_started_for_pending(
+        &self,
+        group_id: &str,
+        thread_id: &str,
+        bot: &BotConfig,
+        placeholder_id: &str,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+        now_ms: u64,
+    ) -> io::Result<bool> {
+        let _io = lock(&self.io_lock);
+        self.ensure_loaded_locked()?;
+        let mut guard = lock(&self.state);
+        let data = guard
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing state"))?;
+
+        let Some(pending_idx) = data.turns.iter().position(|t| {
+            t.placeholder_message_id == placeholder_id
+                && t.group_id == group_id
+                && t.thread_id == thread_id
+                && t.bot_id == bot.id
+                && t.session_id == PENDING_DISPATCH_SESSION_ID
+        }) else {
+            return Ok(false);
+        };
+        if let Some(turn) = data.turns.get_mut(pending_idx) {
+            turn.session_id = session_id;
+            turn.turn_seq = turn_seq;
+            turn.started_at_ms = now_ms;
+        }
+        let mut replaced_placeholders = Vec::new();
+        data.turns.retain(|t| {
+            if t.placeholder_message_id == placeholder_id {
+                return true;
+            }
+            let same_slot =
+                t.group_id == group_id && t.thread_id == thread_id && t.bot_id == bot.id;
+            if !same_slot || t.session_id == PENDING_DISPATCH_SESSION_ID {
+                return true;
+            }
+            let keep_distinct_queued_turn = t.session_id == session_id
+                && matches!((t.turn_seq, turn_seq), (Some(existing), Some(incoming)) if existing != incoming);
+            if keep_distinct_queued_turn {
+                true
+            } else {
+                replaced_placeholders.push(t.placeholder_message_id.clone());
+                false
+            }
+        });
+        if !replaced_placeholders.is_empty() {
+            data.messages.retain(|m| {
+                !(replaced_placeholders.contains(&m.message_id)
+                    && m.in_progress
+                    && m.body.trim().is_empty())
+            });
+            for msg in &mut data.messages {
+                if replaced_placeholders.contains(&msg.message_id) && msg.in_progress {
+                    msg.in_progress = false;
+                }
+            }
+        }
+        self.persist_locked(data)?;
+        Ok(true)
     }
 
     pub(crate) fn record_turn_started_seq(
@@ -881,6 +973,72 @@ impl GroupCoordinator {
         prune_thread_messages(&mut data.messages, group_id, thread_id);
         self.persist_locked(data)?;
         Ok(())
+    }
+
+    /// Converts a specific still-pending async dispatch slot (`placeholder_id`) into a visible
+    /// `[dispatch failed: ...]` message. If the slot was already cancelled (by stop/clear/delete/
+    /// member removal), returns `Ok(None)` without injecting a ghost failure message.
+    pub(crate) fn record_dispatch_failure_for_pending(
+        &self,
+        group_id: &str,
+        thread_id: &str,
+        bot: &BotConfig,
+        placeholder_id: &str,
+        error: &str,
+        now_ms: u64,
+    ) -> io::Result<Option<BotGroupMessage>> {
+        let _io = lock(&self.io_lock);
+        self.ensure_loaded_locked()?;
+        let mut guard = lock(&self.state);
+        let data = guard
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing state"))?;
+
+        let Some(pending_idx) = data.turns.iter().position(|t| {
+            t.placeholder_message_id == placeholder_id
+                && t.group_id == group_id
+                && t.thread_id == thread_id
+                && t.bot_id == bot.id
+                && t.session_id == PENDING_DISPATCH_SESSION_ID
+        }) else {
+            return Ok(None);
+        };
+        data.turns.remove(pending_idx);
+        let body = format!("[dispatch failed: {}]", error.trim());
+        let msg = if let Some(existing) = data
+            .messages
+            .iter_mut()
+            .find(|m| m.message_id == placeholder_id)
+        {
+            body.clone_into(&mut existing.body);
+            existing.in_progress = false;
+            existing.created_at_ms = now_ms;
+            existing.clone()
+        } else {
+            let msg = BotGroupMessage {
+                message_id: placeholder_id.to_owned(),
+                group_id: group_id.to_owned(),
+                thread_id: thread_id.to_owned(),
+                sender_id: bot.id.as_str().to_owned(),
+                sender_name: bot.name.clone(),
+                body,
+                mentions: Vec::new(),
+                created_at_ms: now_ms,
+                in_progress: false,
+            };
+            data.messages.push(msg.clone());
+            msg
+        };
+        if let Some(t) = data
+            .threads
+            .iter_mut()
+            .find(|t| t.group_id == group_id && t.thread_id == thread_id)
+        {
+            t.updated_at_ms = now_ms;
+        }
+        prune_thread_messages(&mut data.messages, group_id, thread_id);
+        self.persist_locked(data)?;
+        Ok(Some(msg))
     }
 
     /// Records a visible dispatch failure note in a group thread when a targeted bot could not
@@ -2964,6 +3122,174 @@ mod tests {
             .collect();
         prune_global_messages(&mut many);
         assert_eq!(many.len(), MAX_TOTAL_GROUP_MESSAGES);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn pending_dispatch_cancelled_by_stop_clear_delete_or_member_removal_never_creates_ghost_turn()
+    {
+        let root = temp_dir("pending-cancel-race");
+        let store = BotStore::new(root.clone());
+        let mk_bot = |name: &str| {
+            store
+                .create_bot(
+                    CreateBotParams {
+                        name: name.to_owned(),
+                        agent_id: "claude".to_owned(),
+                        description: String::new(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: None,
+                        initial_soul: None,
+                    },
+                    1_000,
+                )
+                .unwrap()
+        };
+        let alice = mk_bot("Alice");
+        let bob = mk_bot("Bob");
+        let grp = store
+            .create_group(
+                "Cancel Race",
+                vec![alice.id.clone(), bob.id.clone()],
+                String::new(),
+                1_000,
+            )
+            .unwrap();
+        let groups = GroupCoordinator::new(root.clone());
+        let plan = groups
+            .prepare_message_dispatch(
+                &store,
+                &grp.id,
+                None,
+                "owner",
+                "hello both",
+                Some(BotGroupReplyMode::All),
+                1_010,
+            )
+            .unwrap();
+
+        // 1. StopGroup cancels Alice's pending slot -> mid-wake bind AND failure must both no-op.
+        let pid_a = groups
+            .record_pending_dispatch(&grp.id, &plan.thread.thread_id, &alice, 1_015)
+            .unwrap();
+        assert!(groups.is_pending_dispatch_active(&pid_a));
+        groups
+            .stop_group(&store, &grp.id, Some(&plan.thread.thread_id))
+            .unwrap();
+        assert!(!groups.is_pending_dispatch_active(&pid_a));
+        assert!(
+            !groups
+                .record_turn_started_for_pending(
+                    &grp.id,
+                    &plan.thread.thread_id,
+                    &alice,
+                    &pid_a,
+                    SessionId(401),
+                    Some(1),
+                    1_020,
+                )
+                .unwrap(),
+            "cancelled pending slot must refuse late bind without creating a ghost ActiveGroupTurn"
+        );
+        assert!(
+            groups
+                .record_dispatch_failure_for_pending(
+                    &grp.id,
+                    &plan.thread.thread_id,
+                    &alice,
+                    &pid_a,
+                    "late spawn error",
+                    1_025,
+                )
+                .unwrap()
+                .is_none(),
+            "cancelled pending slot must not inject a ghost [dispatch failed] message"
+        );
+        let room = groups
+            .read_group_room(
+                &store,
+                &grp.id,
+                Some(&plan.thread.thread_id),
+                None,
+                Some(20),
+            )
+            .unwrap();
+        assert!(room.active_turns.is_empty());
+        assert!(
+            !room
+                .messages
+                .iter()
+                .any(|m| m.in_progress || m.body.contains("dispatch failed"))
+        );
+
+        // 2. Removing Bob from the group via UpdateGroup cancels Bob's pending slot cleanly.
+        let pid_b = groups
+            .record_pending_dispatch(&grp.id, &plan.thread.thread_id, &bob, 1_030)
+            .unwrap();
+        let updated_grp = GroupCoordinator::update_group(
+            &store,
+            &grp.id,
+            None,
+            None,
+            Some(vec![alice.id.clone()]),
+            1_035,
+        )
+        .unwrap();
+        let _ = groups.prune_removed_members_for_updated_group(&updated_grp);
+        assert!(!groups.is_pending_dispatch_active(&pid_b));
+        assert!(
+            !groups
+                .record_turn_started_for_pending(
+                    &grp.id,
+                    &plan.thread.thread_id,
+                    &bob,
+                    &pid_b,
+                    SessionId(402),
+                    Some(1),
+                    1_040,
+                )
+                .unwrap()
+        );
+
+        // 3. Uncancelled pending slot still binds in place and converts failures in place.
+        let pid_ok = groups
+            .record_pending_dispatch(&grp.id, &plan.thread.thread_id, &alice, 1_045)
+            .unwrap();
+        assert!(
+            groups
+                .record_turn_started_for_pending(
+                    &grp.id,
+                    &plan.thread.thread_id,
+                    &alice,
+                    &pid_ok,
+                    SessionId(403),
+                    Some(2),
+                    1_050,
+                )
+                .unwrap()
+        );
+        let pid_fail = groups
+            .record_pending_dispatch(&grp.id, &plan.thread.thread_id, &alice, 1_055)
+            .unwrap();
+        let fail_msg = groups
+            .record_dispatch_failure_for_pending(
+                &grp.id,
+                &plan.thread.thread_id,
+                &alice,
+                &pid_fail,
+                "missing binary",
+                1_060,
+            )
+            .unwrap()
+            .expect("active pending slot must convert failure in place");
+        assert_eq!(fail_msg.message_id, pid_fail);
+        assert!(fail_msg.body.contains("missing binary"));
 
         fs::remove_dir_all(&root).ok();
     }
