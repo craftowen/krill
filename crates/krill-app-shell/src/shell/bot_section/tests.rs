@@ -5578,3 +5578,514 @@ fn store_bot_avatars_for_host_caches_uploads_and_prunes_switched_to_mascot(
         );
     });
 }
+
+#[gpui::test]
+fn s01_s05_s07_s13_s14_s17_s19_u19_bot_section_and_lifecycle_regressions(cx: &mut TestAppContext) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::SessionId;
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupReplyAudience, BotGroupSummary, BotRpcRequest, BotRpcResponse,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct StaticSource(krill_app_core::sidebar::Snapshot);
+    impl krill_app_core::sidebar::Source for StaticSource {
+        fn fetch(&self) -> std::io::Result<krill_app_core::sidebar::Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let (view, cx) = open(cx, state_path("s01-s19-bot-section-regressions"));
+    let bot_a = bot("alpha", "Alpha", "", vec![chat("alpha", 701, "")]);
+    let bot_a_id = bot_a.id.clone();
+
+    // S-01 & S-07: Bot home/bound panes are protected from automatic prune on Exited, and
+    // background bot sessions are never auto-imported as raw terminal tabs.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let bg_sid = SessionId(702);
+            let mut b = bot_a.clone();
+            b.sessions.push(krill_proto::bots::BotSessionSummary {
+                session_id: bg_sid,
+                bot_id: bot_a_id.clone(),
+                link_id: None,
+                pid: 42,
+                live: true,
+                working: false,
+                label: "Alpha (group:grp-bg:thr-1)".into(),
+                created_at_ms: 2_000,
+                kind: krill_proto::bots::BotSessionKind::Group,
+                last_error: None,
+            });
+            s.apply_sidebar_state(0, vec![b], Vec::new(), cx);
+            let pane = s.layout.focused().unwrap();
+            s.change(true, cx, |l| l.set_session(pane, SessionId(701)));
+            assert!(
+                s.blocks_session_prune(pane, &HostId::Local, SessionId(701), cx),
+                "S-01: bot-bound/home panes must block automatic reconcile prune"
+            );
+            let repo_dir = std::path::PathBuf::from("/tmp/s07-shared-repo");
+            let snap = krill_app_core::sidebar::Snapshot {
+                sessions: vec![
+                    krill_app_core::sidebar::Session {
+                        id: SessionId(701),
+                        status: krill_proto::control::AgentStatus {
+                            state: krill_proto::control::AgentState::Exited,
+                            source: Some(krill_proto::control::Source::Process),
+                            agent: "claude".into(),
+                            ..krill_proto::control::AgentStatus::UNKNOWN
+                        },
+                        worktree: None,
+                        cwd: Some(repo_dir.clone()),
+                        account: None,
+                    },
+                    krill_app_core::sidebar::Session {
+                        id: bg_sid,
+                        status: krill_proto::control::AgentStatus {
+                            state: krill_proto::control::AgentState::Working,
+                            agent: "claude".into(),
+                            ..krill_proto::control::AgentStatus::UNKNOWN
+                        },
+                        worktree: None,
+                        cwd: Some(repo_dir.clone()),
+                        account: None,
+                    },
+                ],
+                trees: std::collections::BTreeMap::new(),
+            };
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(StaticSource(snap)), cx);
+            });
+            s.reconcile_workspace_sessions(cx);
+            assert!(
+                s.layout.pane_exists(pane),
+                "S-01: Exited bot Home tab must stay open after reconcile_workspace_sessions"
+            );
+            assert!(
+                !s.layout.sessions_for_host(&HostId::Local).contains(&bg_sid),
+                "S-07: background Group bot session must never be auto-imported as a terminal tab"
+            );
+            let _ = window;
+        });
+    });
+
+    // S-19: `start_bot_session_in_on` rejects paused bots even when `kickoff.is_some()`.
+    let rpc_calls = Arc::new(AtomicUsize::new(0));
+    let rpc_calls_ref = Arc::clone(&rpc_calls);
+    view.update(cx, |s, cx| {
+        let mut paused_bot = bot_a.clone();
+        paused_bot.paused = true;
+        s.apply_sidebar_state(0, vec![paused_bot], Vec::new(), cx);
+        s.bot_rpc_override = Some(Arc::new(move |req| {
+            if matches!(req, BotRpcRequest::StartBotSession { .. }) {
+                rpc_calls_ref.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(BotRpcResponse::Ok)
+        }));
+        s.start_bot_session_in_on(
+            &HostId::Local,
+            bot_a_id.clone(),
+            Some("kickoff text".into()),
+            None,
+            cx,
+        );
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(krill_app_core::i18n::catalog::bots::OPEN_CHAT_PAUSED_TOOLTIP.get())
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        rpc_calls.load(Ordering::SeqCst),
+        0,
+        "S-19: paused bot kickoff must be guarded locally without hitting StartBotSession RPC"
+    );
+
+    // S-17: `set_bot_paused_on` error rolls back `sidebar_bots` and `bot_ui.hosts`.
+    view.update(cx, |s, cx| {
+        s.apply_sidebar_state(0, vec![bot_a.clone()], Vec::new(), cx);
+        s.bot_rpc_override = Some(Arc::new(|req| match req {
+            BotRpcRequest::UpdateBot(_) => Err("daemon write failed".into()),
+            _ => Err("transient".into()),
+        }));
+        s.set_bot_paused_on(&HostId::Local, bot_a_id.clone(), true, cx);
+        assert!(s.sidebar_bots[0].paused);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(
+            !s.sidebar_bots[0].paused,
+            "S-17: failed set_bot_paused_on must roll back sidebar_bots.paused"
+        );
+        assert!(
+            !s.bot_ui.hosts[&HostId::Local].snapshot.bots[0].paused,
+            "S-17: failed set_bot_paused_on must roll back bot_ui.hosts snapshot paused"
+        );
+    });
+
+    // S-05: `insert_optimistic_bot` bumps host generation and clears in-flight state so a stale
+    // pre-create fetch cannot overwrite the new bot.
+    view.update(cx, |s, _| {
+        let entry = s.bot_ui.hosts.entry(HostId::Local).or_default();
+        entry.in_flight = true;
+        entry.dirty = true;
+        let gen_before = entry.generation;
+        let cfg = krill_proto::bots::BotConfig::new(
+            krill_proto::bots::BotId::new("fresh-bot").unwrap(),
+            "Fresh Bot",
+            "claude",
+            1_000,
+        )
+        .unwrap();
+        s.insert_optimistic_bot(&HostId::Local, &cfg);
+        let entry_after = &s.bot_ui.hosts[&HostId::Local];
+        assert_ne!(
+            entry_after.generation, gen_before,
+            "S-05: insert_optimistic_bot must bump host generation to invalidate stale fetches"
+        );
+        assert!(!entry_after.in_flight);
+    });
+
+    // S-13: `cleanup_deleted_bot_on` purges bot_notes/bot_souls, removes emptied groups & closes
+    // their panes, and `rebuild_merged_sidebar_bots` closes orphaned group panes when synced.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let solo_grp = BotGroupChat {
+                id: "grp-solo".into(),
+                name: "Solo".into(),
+                bot_ids: vec![bot_a_id.clone()],
+                description: String::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            let orphan_grp = BotGroupChat {
+                id: "grp-orphan".into(),
+                name: "Orphan".into(),
+                bot_ids: vec![krill_proto::bots::BotId::new("other").unwrap()],
+                description: String::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            s.apply_sidebar_state(
+                0,
+                vec![bot_a.clone()],
+                vec![
+                    BotGroupSummary {
+                        group: solo_grp.clone(),
+                        reply_audience: BotGroupReplyAudience::All,
+                        threads: Vec::new(),
+                        latest_message: None,
+                        active_turns: Vec::new(),
+                    },
+                    BotGroupSummary {
+                        group: orphan_grp.clone(),
+                        reply_audience: BotGroupReplyAudience::All,
+                        threads: Vec::new(),
+                        latest_message: None,
+                        active_turns: Vec::new(),
+                    },
+                ],
+                cx,
+            );
+            s.chat
+                .bot_souls
+                .insert((HostId::Local, bot_a_id.clone()), "persona".into());
+            s.chat.bot_notes.insert(
+                (HostId::Local, bot_a_id.clone()),
+                (std::time::Instant::now(), Vec::new()),
+            );
+            s.open_bot_group(&solo_grp.id, None, Some(window), cx);
+            s.open_bot_group(&orphan_grp.id, None, Some(window), cx);
+            s.cleanup_deleted_bot_on(&HostId::Local, &bot_a_id, cx);
+            assert!(
+                !s.chat
+                    .bot_souls
+                    .contains_key(&(HostId::Local, bot_a_id.clone())),
+                "S-13: cleanup_deleted_bot_on must remove bot_souls"
+            );
+            assert!(
+                !s.chat
+                    .bot_notes
+                    .contains_key(&(HostId::Local, bot_a_id.clone())),
+                "S-13: cleanup_deleted_bot_on must remove bot_notes"
+            );
+            assert!(
+                !s.sidebar_groups.iter().any(|g| g.group.id == "grp-solo"),
+                "S-13: emptied group must be pruned when its last member bot is deleted"
+            );
+            // Simulate daemon refresh confirming `grp-orphan` was deleted elsewhere.
+            if let Some(h) = s.bot_ui.hosts.get_mut(&HostId::Local) {
+                h.groups.clear();
+                h.groups_synced = true;
+                h.last_error = None;
+                h.unsupported = None;
+            }
+            s.rebuild_merged_sidebar_bots(&[HostId::Local], true, cx);
+            assert!(
+                !s.bot_ui
+                    .group_chat
+                    .rooms
+                    .keys()
+                    .any(|k| k.group_id == "grp-orphan"),
+                "S-13: orphaned group chat room must close once synced refresh confirms deletion"
+            );
+        });
+    });
+
+    // S-14: `refresh_bot_hosts_after_sync` clears failure backoff for reconnected hosts.
+    view.update(cx, |s, cx| {
+        let entry = s.bot_ui.hosts.entry(HostId::Local).or_default();
+        entry.consecutive_failures = 5;
+        entry.next_retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        s.refresh_bot_hosts_after_sync(&[HostId::Local], cx);
+        let entry = &s.bot_ui.hosts[&HostId::Local];
+        assert_eq!(entry.consecutive_failures, 0);
+        assert!(entry.next_retry_at.is_none());
+    });
+
+    // U-19: unexpected `CreateGroup` response surfaces `ERR_UNEXPECTED_DAEMON_RESPONSE`.
+    cx.update(|window, cx| {
+        use gpui::AppContext as _;
+        let dialog = cx.new(|cx| {
+            krill_bots_ui::bots::BotGroupMembersDialog::new_group(
+                vec![bot_a.clone()],
+                std::collections::HashMap::new(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |s, cx| {
+            s.bot_ui.group_dialog_host = Some(HostId::Local);
+            s.notice = None;
+            s.bot_rpc_override = Some(Arc::new(|_| Ok(BotRpcResponse::Ok)));
+            s.on_group_dialog_event(
+                dialog,
+                &krill_bots_ui::bots::group_dialog::Event::Create {
+                    name: "Bad Reply".into(),
+                    bot_ids: vec![bot_a_id.clone()],
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(krill_app_core::i18n::catalog::bots::ERR_UNEXPECTED_DAEMON_RESPONSE.get()),
+            "U-19: unexpected Ok(_) on CreateGroup must surface ERR_UNEXPECTED_DAEMON_RESPONSE"
+        );
+    });
+}
+
+#[gpui::test]
+fn s03_s04_s11_s15_group_chat_ui_and_rpc_regressions(cx: &mut TestAppContext) {
+    use super::super::bot_group_chat::GroupRoomKey;
+    use krill_app_core::hosts::HostId;
+    use krill_app_core::i18n::catalog::bots as text;
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupMessage, BotGroupReplyAudience, BotGroupRoomView, BotId,
+        BotRpcRequest, BotRpcResponse,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let (view, cx) = open(cx, state_path("s03-s15-group-ui-regressions"));
+    let grp = BotGroupChat {
+        id: "grp-reg".into(),
+        name: "Reg Crew".into(),
+        bot_ids: vec![BotId::new("alice").unwrap(), BotId::new("bob").unwrap()],
+        description: String::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: grp.id.clone(),
+        thread_id: None,
+    };
+
+    // S-11: Unavailable daemon (`bot_rpc_on == None`) sets `error = DAEMON_UNAVAILABLE` and
+    // renders `bot-group-error-state` instead of misleading `bot-group-empty-state`.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = None;
+            s.open_bot_group(&grp.id, None, Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(
+            s.bot_ui.group_chat.rooms[&key].error.as_deref(),
+            Some(text::DAEMON_UNAVAILABLE.get()),
+            "S-11: unavailable daemon must set room.error = DAEMON_UNAVAILABLE"
+        );
+    });
+    assert!(
+        cx.debug_bounds("bot-group-error-state").is_some(),
+        "S-11: unavailable daemon must render bot-group-error-state"
+    );
+    assert!(
+        cx.debug_bounds("bot-group-empty-state").is_none(),
+        "S-11: unavailable daemon must NOT render misleading bot-group-empty-state"
+    );
+
+    // S-03, S-04, S-15:
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+    let clear_calls_ref = Arc::clone(&clear_calls);
+    let send_mode = Arc::new(AtomicUsize::new(0));
+    let send_mode_ref = Arc::clone(&send_mode);
+    let grp_rpc = grp.clone();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::SendGroupMessageWithAudience { text, .. } => {
+            if send_mode_ref.load(Ordering::SeqCst) == 1 {
+                return Err("cannot talk to krilld: timed out".into());
+            }
+            Ok(BotRpcResponse::GroupMessagePosted {
+                message: BotGroupMessage {
+                    message_id: "m-no-dispatch".into(),
+                    group_id: grp_rpc.id.clone(),
+                    thread_id: "thr-1".into(),
+                    sender_id: "owner".into(),
+                    sender_name: "You".into(),
+                    body: text.clone(),
+                    mentions: Vec::new(),
+                    created_at_ms: now_ms,
+                    in_progress: false,
+                },
+                dispatched_bots: Vec::new(),
+            })
+        }
+        BotRpcRequest::ReadGroupRoom { .. } => {
+            let msgs = if send_mode_ref.load(Ordering::SeqCst) == 1 {
+                vec![BotGroupMessage {
+                    message_id: "m-persisted-timeout".into(),
+                    group_id: grp_rpc.id.clone(),
+                    thread_id: "thr-1".into(),
+                    sender_id: "owner".into(),
+                    sender_name: "You".into(),
+                    body: "timed out but saved".into(),
+                    mentions: Vec::new(),
+                    created_at_ms: now_ms,
+                    in_progress: false,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(BotRpcResponse::GroupRoom(BotGroupRoomView {
+                group: grp_rpc.clone(),
+                reply_audience: BotGroupReplyAudience::Mentions,
+                threads: Vec::new(),
+                active_thread_id: Some("thr-1".into()),
+                messages: msgs,
+                has_earlier: false,
+                active_turns: Vec::new(),
+            }))
+        }
+        BotRpcRequest::ClearGroupThread { .. } => {
+            clear_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(BotRpcResponse::GroupRoom(BotGroupRoomView {
+                group: grp_rpc.clone(),
+                reply_audience: BotGroupReplyAudience::Mentions,
+                threads: Vec::new(),
+                active_thread_id: Some("thr-1".into()),
+                messages: Vec::new(),
+                has_earlier: false,
+                active_turns: Vec::new(),
+            }))
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let pane = cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            s.sidebar_bots = vec![
+                bot("alice", "Alice", "", vec![]),
+                bot("bob", "Bob", "", vec![]),
+            ];
+            let pane = s.layout.focused().unwrap();
+            let inp = s.bot_ui.group_chat.rooms[&key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            inp.update(cx, |st, cx| {
+                st.set_value("hello without mention", window, cx);
+            });
+            s.send_group_composer_message(key.clone(), window, cx);
+            assert!(
+                s.bot_ui.group_chat.rooms[&key]
+                    .pending_optimistic_messages
+                    .iter()
+                    .any(|m| m.message_id.starts_with("local-optimistic-")),
+                "S-04: send must push an optimistic owner bubble BEFORE RPC resolves"
+            );
+            pane
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("group-no-reply-hint").is_some(),
+        "S-03: empty dispatched_bots must render actionable group-no-reply-hint banner"
+    );
+
+    // S-04: Timeout where daemon persisted message reconciles cleanly without error/draft restore.
+    send_mode.store(1, Ordering::SeqCst);
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let inp = s.bot_ui.group_chat.rooms[&key]
+                .composer
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            inp.update(cx, |st, cx| {
+                st.set_value("timed out but saved", window, cx);
+            });
+            s.send_group_composer_message(key.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        let room_st = &s.bot_ui.group_chat.rooms[&key];
+        assert!(
+            room_st.action_error.is_none(),
+            "S-04: timeout reconciled against persisted message must not show GRP_SEND_FAILED"
+        );
+        assert!(
+            room_st.draft.is_empty()
+                && room_st
+                    .composer
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .read(cx)
+                    .value()
+                    .is_empty(),
+            "S-04: reconciled timeout must not restore draft and trigger duplicate send"
+        );
+    });
+
+    // S-15: `clear_group_pane_thread` (`Cmd+K`) invokes `ClearGroupThread`.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.clear_group_pane_thread(pane, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        clear_calls.load(Ordering::SeqCst),
+        1,
+        "S-15: Cmd+K clear_group_pane_thread must invoke ClearGroupThread RPC"
+    );
+}

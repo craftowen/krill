@@ -2717,30 +2717,37 @@ fn chat_phase2b_queue_steer_stop_cooldown_and_banners_work_end_to_end(cx: &mut T
     .into_owned();
     assert!(dispatched.contains("queued task"));
 
-    // While Working again, clicking Send (`desktop-chat-send`) dispatches directly to the PTY
-    // without staging in `chat-queued-strip`.
+    // S-08: While Working again, clicking Send (`desktop-chat-send`) uses `Auto` (same as Enter)
+    // and stages cleanly in `chat-queued-strip` instead of injecting mid-turn into the busy PTY.
     sent.lock().unwrap().clear();
     set_phase2b_session_state(&shell, cx, AgentState::Working, 300);
     cx.update(|window, cx| {
         input.update(cx, |state, cx| {
-            state.set_value("direct follow-up", window, cx);
+            state.set_value("queued via click", window, cx);
         });
     });
     cx.run_until_parked();
-    let direct_send_btn = cx
+    let send_btn = cx
         .debug_bounds("desktop-chat-send")
         .expect("Send button stays clickable while Working with a draft");
-    cx.simulate_click(direct_send_btn.center(), gpui::Modifiers::default());
+    cx.simulate_click(send_btn.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     assert!(input.read_with(cx, |s, _| s.value().is_empty()));
-    assert!(cx.debug_bounds("chat-queued-strip").is_none());
     assert!(
-        sent.lock()
-            .unwrap()
-            .iter()
-            .any(|bytes| String::from_utf8_lossy(bytes).contains("direct follow-up")),
-        "clicking Send while Working must dispatch directly to the agent PTY"
+        cx.debug_bounds("chat-queued-strip").is_some(),
+        "S-08: clicking Send while Working must queue cleanly like Enter"
     );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "S-08: clicking Send while Working must not inject raw bytes mid-turn"
+    );
+    shell.update(cx, |s, cx| {
+        if let Some(log) = s.chat.logs.get_mut(&local_key(SESSION)) {
+            log.queued_prompts.clear();
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
 
     // While Working again, Steer sends immediately without queuing into chat-queued-strip.
     sent.lock().unwrap().clear();
@@ -8842,10 +8849,11 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
     });
     assert!(sent.lock().unwrap().is_empty());
 
-    // 2. Active (unpaused) bot with Exited agent state blocks submission, shows Exited banner,
-    //    and clicking Resume replaces the exited pane in place (no duplicate stranded dead tab)
-    //    while carrying over the unsent composer draft.
-    cx.update(|window, cx| {
+    // 2. Exited session WITHOUT Bot RPC still blocks submission and preserves the draft,
+    //    while an active (unpaused) exited bot WITH Bot RPC unblocks `SendBotChatPrompt` auto-resume
+    //    (`S-02`) AND still renders `chat-bot-exited-banner` whose Resume replaces Home in place
+    //    (preserving unsent draft + updating `rebind_bot_session_ui`).
+    let saved_rpc = cx.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let mut b = bot_for(SESSION, false);
             b.sessions[0].live = false;
@@ -8867,21 +8875,31 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
             s.sidebar.update(cx, |sb, cx| {
                 sb.connect_source(Arc::new(StaticSource(snap)), cx);
             });
+            let rpc_backup = s.bot_rpc_override.take();
             let input = s.ensure_chat_input(key.clone(), window, cx);
             input.update(cx, |st, cx| st.set_value("keep exited draft", window, cx));
             s.submit_chat_prompt(&key, window, cx);
             assert_eq!(
                 input.read(cx).value().as_ref(),
                 "keep exited draft",
-                "exited session must not clear or submit composer draft"
+                "exited session without Bot RPC must not clear or submit composer draft"
             );
             assert_eq!(
                 s.chat_submit_blocked_reason(&key, cx),
                 Some(ChatSubmitBlock::ExitedSession)
             );
+            // Restore Bot RPC: S-02 unblocks composer for `SendBotChatPrompt` auto-resume.
+            s.bot_rpc_override = rpc_backup.clone();
+            assert_eq!(
+                s.chat_submit_blocked_reason(&key, cx),
+                None,
+                "S-02: non-paused exited bot with Bot RPC must allow SendBotChatPrompt auto-resume"
+            );
             cx.notify();
-        });
+            rpc_backup
+        })
     });
+    let _ = saved_rpc;
     cx.run_until_parked();
     assert!(
         !shell.read_with(cx, Shell::has_notifications),
@@ -8913,6 +8931,79 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
             s.chat.inputs[&new_key].0.read(cx).value().as_ref(),
             "keep exited draft",
             "unsent draft in exited pane must carry over into the resumed session"
+        );
+        assert!(
+            s.sidebar_bots[0]
+                .sessions
+                .iter()
+                .filter(|sess| sess.session_id == SessionId(9988))
+                .count()
+                == 1,
+            "S-02: rebind_bot_session_ui must not duplicate resumed session entries"
+        );
+    });
+
+    // 3. S-02: Dormant secondary (`BotSessionKind::Chat`) bot session resumes via specific-session
+    //    `resume_bot_chat_session_in_pane_on` (never calling `StartBotSession` or hijacking Home).
+    let secondary_sid = SessionId(4455);
+    let secondary_resumed: Arc<Mutex<Vec<SessionId>>> = Arc::new(Mutex::new(Vec::new()));
+    let secondary_resumed_ref = Arc::clone(&secondary_resumed);
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let mut b = bot_for(SessionId(9988), false);
+            b.sessions.push(krill_proto::bots::BotSessionSummary {
+                session_id: secondary_sid,
+                bot_id: b.id.clone(),
+                link_id: None,
+                pid: 0,
+                live: false,
+                working: false,
+                label: "Secondary Task".into(),
+                created_at_ms: 2_000,
+                kind: krill_proto::bots::BotSessionKind::Chat,
+                last_error: None,
+            });
+            s.sidebar_bots = vec![b];
+            s.bot_ui.resume_bot_session_override = Some(Arc::new(move |_host, old| {
+                secondary_resumed_ref.lock().unwrap().push(old);
+                Ok(SessionId(4466))
+            }));
+            s.change(true, cx, |l| l.set_session(initial_pane, secondary_sid));
+            s.set_pane_chat_view(initial_pane, true, cx);
+            attach_live_test_pane(s, initial_pane, secondary_sid, cx);
+            let sec_key = local_key(secondary_sid);
+            s.chat.logs.entry(sec_key.clone()).or_default();
+            let input = s.ensure_chat_input(sec_key, window, cx);
+            input.update(cx, |st, cx| st.set_value("secondary draft", window, cx));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let sec_resume_btn = cx
+        .debug_bounds("chat-bot-exited-resume")
+        .expect("secondary exited chat must render chat-bot-exited-resume");
+    cx.simulate_click(sec_resume_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        started.lock().unwrap().len(),
+        1,
+        "S-02: secondary chat Resume must NOT invoke StartBotSession"
+    );
+    assert_eq!(
+        secondary_resumed.lock().unwrap().as_slice(),
+        &[secondary_sid],
+        "S-02: secondary chat Resume must resume the exact secondary session ID"
+    );
+    shell.read_with(cx, |s, cx| {
+        assert_eq!(s.layout.session(initial_pane), Some(SessionId(4466)));
+        assert_eq!(
+            s.chat.inputs[&local_key(SessionId(4466))]
+                .0
+                .read(cx)
+                .value()
+                .as_ref(),
+            "secondary draft",
+            "S-02: secondary chat Resume must preserve draft on rebound session"
         );
     });
 }
@@ -10011,4 +10102,193 @@ fn chat_composer_context_badge_prompt_cache_timer_and_fork_rewind_controls(
             ..
         } if *session == SESSION
     )));
+}
+
+#[gpui::test]
+fn s06_s09_s10_s12_s19_bot_chat_side_chat_interrupt_reconcile_and_clear_regressions(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{BotRpcRequest, BotRpcResponse};
+    use std::sync::{Arc, Mutex};
+
+    struct StaticSource(krill_app_core::sidebar::Snapshot);
+    impl krill_app_core::sidebar::Source for StaticSource {
+        fn fetch(&self) -> std::io::Result<krill_app_core::sidebar::Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let (shell, cx) = fixture(cx, "s06-s09-s10-s12-s19", Vec::new());
+    let key = local_key(SESSION);
+    let raw_pty_sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let raw_pty_ref = Arc::clone(&raw_pty_sent);
+    let bot_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bot_prompts_ref = Arc::clone(&bot_prompts);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        if let BotRpcRequest::SendBotChatPrompt { prompt, .. } = req {
+            bot_prompts_ref.lock().unwrap().push(prompt.clone());
+        }
+        Ok(BotRpcResponse::Ok)
+    });
+
+    let pane = cx.update(|_window, cx| {
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            attach_live_test_pane(s, pane, SESSION, cx);
+            s.chat.send_input = Some(Box::new(move |bytes| {
+                raw_pty_ref.lock().unwrap().push(bytes);
+                true
+            }));
+            s.bot_rpc_override = Some(rpc);
+            s.sidebar_bots = vec![bot_for(SESSION, false)];
+            let snap = krill_app_core::sidebar::Snapshot {
+                sessions: vec![krill_app_core::sidebar::Session {
+                    id: SESSION,
+                    status: krill_proto::control::AgentStatus {
+                        state: krill_proto::control::AgentState::Working,
+                        agent: "claude".into(),
+                        since_unix_ns: 100,
+                        ..krill_proto::control::AgentStatus::UNKNOWN
+                    },
+                    worktree: None,
+                    cwd: None,
+                    account: None,
+                }],
+                trees: std::collections::BTreeMap::new(),
+            };
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(StaticSource(snap)), cx);
+            });
+            pane
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            // S-06: `/btw` while `Working` on a bot chat must NOT queue or hit `SendBotChatPrompt`.
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            s.chat
+                .side_chat_mode
+                .insert(key.clone(), side_chat::SideChatPrefix::btw());
+            input.update(cx, |st, cx| st.set_value("quick side check", window, cx));
+            s.submit_chat_prompt(&key, window, cx);
+            assert!(
+                s.chat.logs[&key].queued_prompts.is_empty(),
+                "S-06: /btw during Working must never queue into bot chat"
+            );
+            assert_eq!(input.read(cx).value().as_ref(), "quick side check");
+            assert_eq!(
+                s.notice.as_deref(),
+                Some(ctext::SIDE_CHAT_UNSUPPORTED_NOTICE.get())
+            );
+            // Pre-staged `/btw` in queued_prompts must also be rejected on steer/flush.
+            s.notice = None;
+            s.chat
+                .logs
+                .entry(key.clone())
+                .or_default()
+                .queued_prompts
+                .push_back(QueuedChatPrompt {
+                    id: 777,
+                    display_text: "/btw staged".into(),
+                    submitted_payload: "/btw staged".into(),
+                    attachments: Vec::new(),
+                });
+            s.steer_queued_chat_prompt(&key, 777, window, cx);
+            assert!(s.chat.logs[&key].queued_prompts.is_empty());
+            assert_eq!(
+                s.notice.as_deref(),
+                Some(ctext::SIDE_CHAT_UNSUPPORTED_NOTICE.get())
+            );
+            // S-09: Bound bot chat with in-flight `prompt_tasks` + `Working` still allows Stop.
+            let dummy_task = cx.spawn(async move |_, _| {});
+            s.chat.prompt_tasks.insert(key.clone(), dummy_task);
+            assert!(
+                s.interrupt_chat_turn(&key, cx),
+                "S-09: bound bot chat must allow interrupt even while SendBotChatPrompt task is in flight"
+            );
+            s.chat.prompt_tasks.remove(&key);
+            s.chat.stop_cooldown.remove(&key);
+            // S-09: When desktop PTY is unlinked and no daemon target exists, surface error banner.
+            s.chat.send_input = Some(Box::new(|_| false));
+            assert!(!s.interrupt_chat_turn(&key, cx));
+            assert!(s.chat.prompt_failed.contains(&key));
+            s.chat.prompt_failed.remove(&key);
+            s.chat.prompt_error_messages.remove(&key);
+        });
+    });
+    cx.run_until_parked();
+    assert!(bot_prompts.lock().unwrap().is_empty());
+
+    // S-12: `/clear` on a LINKED 1:1 bot chat routes through `SendBotChatPrompt` (not raw PTY).
+    raw_pty_sent.lock().unwrap().clear();
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let snap = krill_app_core::sidebar::Snapshot {
+                sessions: vec![krill_app_core::sidebar::Session {
+                    id: SESSION,
+                    status: krill_proto::control::AgentStatus {
+                        state: krill_proto::control::AgentState::Done,
+                        agent: "claude".into(),
+                        since_unix_ns: 200,
+                        ..krill_proto::control::AgentStatus::UNKNOWN
+                    },
+                    worktree: None,
+                    cwd: None,
+                    account: None,
+                }],
+                trees: std::collections::BTreeMap::new(),
+            };
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(StaticSource(snap)), cx);
+            });
+            s.execute_chat_clear(&key, pane, Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        bot_prompts.lock().unwrap().as_slice(),
+        &["/clear".to_owned()],
+        "S-12: /clear on linked bot chat must route via SendBotChatPrompt"
+    );
+    assert!(
+        raw_pty_sent.lock().unwrap().is_empty(),
+        "S-12: /clear on bound bot chat must not bypass SendBotChatPrompt with raw PTY writes"
+    );
+
+    // S-10 & S-19: Unbound `!log.bound` `Submitted` pending card exposes elapsed time (`S-19`)
+    // and evicts cleanly on `Working -> Done` (`S-10`) without staying stuck forever.
+    shell.update(cx, |s, cx| {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(2_000, |d| d.as_secs());
+        let log = s.chat.logs.entry(key.clone()).or_default();
+        log.bound = false;
+        s.chat.pending_prompts.insert(
+            key.clone(),
+            vec![PendingChatPrompt {
+                id: 501,
+                origin_item: 0,
+                submitted_payload: "unbound prompt".into(),
+                display_text: "unbound prompt".into(),
+                attachments: Vec::new(),
+                status: PendingStatus::Submitted,
+                submitted_at_ms: now_secs.saturating_sub(15).saturating_mul(1_000),
+            }],
+        );
+        let elapsed = s.live_turn_elapsed_secs(&key, None, cx);
+        assert!(
+            (14..=17).contains(&elapsed),
+            "S-19: live_turn_elapsed_secs must count from PendingStatus::Submitted submitted_at_ms, got {elapsed}"
+        );
+        s.chat.pending_saw_working.insert((key.clone(), 501));
+        s.reconcile_pending_prompts_on_poll_with_state(
+            &key,
+            Some(krill_proto::control::AgentState::Done),
+        );
+        assert!(
+            s.chat.pending_prompts.get(&key).is_none_or(Vec::is_empty),
+            "S-10: unbound Submitted card must evict when turn completes (Working -> Done)"
+        );
+    });
 }

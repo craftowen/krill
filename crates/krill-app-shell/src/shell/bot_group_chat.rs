@@ -123,6 +123,79 @@ pub(super) enum ComposerFocus {
     Focus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GroupNoReplyHint {
+    NoMentionInMentionsMode,
+    AllTargetsPaused { bot_ids: Vec<BotId> },
+    NoMembers,
+}
+
+const LOCAL_OPTIMISTIC_MSG_PREFIX: &str = "local-optimistic-";
+
+fn is_group_send_timeout_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("wouldblock")
+        || lower.contains("os error 35")
+}
+
+fn optimistic_message_matches_server(
+    pending: &krill_proto::bots::BotGroupMessage,
+    server: &krill_proto::bots::BotGroupMessage,
+) -> bool {
+    server.message_id == pending.message_id
+        || (pending.message_id.starts_with(LOCAL_OPTIMISTIC_MSG_PREFIX)
+            && server.sender_id == pending.sender_id
+            && server.body.trim() == pending.body.trim()
+            && server.created_at_ms.saturating_add(60_000) >= pending.created_at_ms)
+}
+
+fn grp_targets_paused_hint() -> &'static str {
+    match krill_app_core::i18n::language() {
+        krill_app_core::i18n::Language::Ko => "대상 봇이 일시정지 상태여서 응답하지 않았습니다.",
+        krill_app_core::i18n::Language::En => "Target bots are paused, so nobody replied.",
+    }
+}
+
+fn classify_no_reply_hint(
+    audience: &BotGroupReplyAudience,
+    mentions: &[BotId],
+    members: &[SidebarBot],
+) -> GroupNoReplyHint {
+    if members.is_empty() {
+        return GroupNoReplyHint::NoMembers;
+    }
+    let targeted: Vec<&SidebarBot> = if mentions.is_empty() {
+        match audience {
+            BotGroupReplyAudience::All => members.iter().collect(),
+            BotGroupReplyAudience::Bot { bot_id } => {
+                members.iter().filter(|m| &m.id == bot_id).collect()
+            }
+            BotGroupReplyAudience::Mentions => Vec::new(),
+        }
+    } else {
+        members
+            .iter()
+            .filter(|m| mentions.contains(&m.id))
+            .collect()
+    };
+    if targeted.is_empty() {
+        return GroupNoReplyHint::NoMentionInMentionsMode;
+    }
+    let paused_ids: Vec<BotId> = targeted
+        .iter()
+        .filter(|m| m.paused)
+        .map(|m| m.id.clone())
+        .collect();
+    if paused_ids.len() == targeted.len() && !paused_ids.is_empty() {
+        return GroupNoReplyHint::AllTargetsPaused {
+            bot_ids: paused_ids,
+        };
+    }
+    GroupNoReplyHint::NoMentionInMentionsMode
+}
+
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -142,6 +215,8 @@ pub(super) struct RoomState {
     pub stopping_bots: HashSet<BotId>,
     pub error: Option<String>,
     pub action_error: Option<String>,
+    /// Inline actionable hint shown when a sent message dispatched zero bots (`S-03`).
+    pub no_reply_hint: Option<GroupNoReplyHint>,
     pub composer: Option<(Entity<TextareaState>, [Subscription; 2])>,
     pub draft: String,
     pub mention_selected: usize,
@@ -185,6 +260,8 @@ pub(super) struct BotGroupUiState {
     poll_timer: Option<Task<()>>,
     /// In-flight `NewGroupThread`; a second click while it runs is ignored (no duplicate threads).
     pub(super) create_thread_task: Option<Task<()>>,
+    /// Monotonic counter for local optimistic message placeholders (`S-04`).
+    pub(super) next_optimistic_seq: u64,
 }
 
 /// Returns true when a bot session's label belongs to `group_id` (and `thread_id`, if specified),
@@ -423,22 +500,48 @@ pub fn reply_picker_summary(
             return text::GRP_ALL_AND_N.format(&[("n", &mentions.len().to_string())]);
         }
         if mentions.len() == members.len() && members.len() > 1 {
+            if members.iter().all(|b| b.paused) {
+                return format!(
+                    "{} · {}",
+                    text::GRP_ALL_BOTS.get(),
+                    text::PAUSED_BADGE.get()
+                );
+            }
             return text::GRP_ALL_BOTS.get().to_owned();
         }
         if mentions.len() == 1
             && let Some(bot) = members.iter().find(|b| b.id == mentions[0])
         {
+            if bot.paused {
+                return format!("{} · {}", bot.name, text::PAUSED_BADGE.get());
+            }
             return bot.name.clone();
         }
         return text::GRP_N_MENTIONED.format(&[("n", &mentions.len().to_string())]);
     }
     match audience {
-        BotGroupReplyAudience::All => text::GRP_ALL_BOTS.get().to_owned(),
+        BotGroupReplyAudience::All => {
+            if !members.is_empty() && members.iter().all(|b| b.paused) {
+                format!(
+                    "{} · {}",
+                    text::GRP_ALL_BOTS.get(),
+                    text::PAUSED_BADGE.get()
+                )
+            } else {
+                text::GRP_ALL_BOTS.get().to_owned()
+            }
+        }
         BotGroupReplyAudience::Mentions => text::GRP_ONLY_MENTIONED.get().to_owned(),
         BotGroupReplyAudience::Bot { bot_id } => {
             members.iter().find(|b| &b.id == bot_id).map_or_else(
                 || text::GRP_ONLY_MENTIONED.get().to_owned(),
-                |b| b.name.clone(),
+                |b| {
+                    if b.paused {
+                        format!("{} · {}", b.name, text::PAUSED_BADGE.get())
+                    } else {
+                        b.name.clone()
+                    }
+                },
             )
         }
     }
@@ -1205,7 +1308,8 @@ impl Shell {
                         let now = now_unix_ms();
                         for key in visible {
                             let active = this.bot_ui.group_chat.rooms.get(&key).is_some_and(|r| {
-                                r.room.as_ref().is_some_and(|v| !v.active_turns.is_empty())
+                                r.sending
+                                    || r.room.as_ref().is_some_and(|v| !v.active_turns.is_empty())
                                     || !r.member_items.is_empty()
                             });
                             let stale_ms = if active { 800 } else { 3000 };
@@ -1290,7 +1394,20 @@ impl Shell {
     }
 
     pub(in crate::shell) fn poll_group_room(&mut self, key: GroupRoomKey, cx: &mut Context<Self>) {
-        let Some(rpc) = self.bot_rpc_on(&key.host) else {
+        // S-11: When the local daemon is down (`Link != Up`) or `bot_rpc_on` is unavailable,
+        // surface `DAEMON_UNAVAILABLE` instead of silently leaving `room = None, error = None`
+        // (which renders a misleading empty conversation).
+        #[cfg(not(test))]
+        let local_down = key.host.is_local() && self.link != super::Link::Up;
+        #[cfg(test)]
+        let local_down = false;
+        let Some(rpc) = (!local_down).then(|| self.bot_rpc_on(&key.host)).flatten() else {
+            let state = self.bot_ui.group_chat.rooms.entry(key).or_default();
+            state.loading = false;
+            if state.room.is_none() {
+                state.error = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            }
+            cx.notify();
             return;
         };
         let target_for_sessions = self.resolved_target_for_host(&key.host);
@@ -1396,13 +1513,13 @@ impl Shell {
                         state.reply_audience = view.reply_audience.clone();
                         state.error = None;
                         let mut merged = merge_polled_room(state.room.as_ref(), view);
-                        // CHAT-12: Retain any optimistic messages posted before the initial poll
-                        // until the daemon snapshot includes them.
+                        // CHAT-12 / S-04: Retain optimistic messages until the daemon snapshot
+                        // includes the matching message_id or persisted owner body.
                         state.pending_optimistic_messages.retain(|pending| {
                             !merged
                                 .messages
                                 .iter()
-                                .any(|m| m.message_id == pending.message_id)
+                                .any(|m| optimistic_message_matches_server(pending, m))
                         });
                         for pending in &state.pending_optimistic_messages {
                             merged.messages.push(pending.clone());
@@ -1428,7 +1545,7 @@ impl Shell {
                             !merged
                                 .messages
                                 .iter()
-                                .any(|m| m.message_id == pending.message_id)
+                                .any(|m| optimistic_message_matches_server(pending, m))
                         });
                         for pending in &state.pending_optimistic_messages {
                             merged.messages.push(pending.clone());
@@ -1485,13 +1602,19 @@ impl Shell {
                             .retain(|sid, _| active_sids.contains(sid));
                         let next_tail_msg = state.room.as_ref().and_then(|r| r.messages.last());
                         let next_tail = next_tail_msg.map(|m| m.message_id.clone());
-                        let live_preview_len = state
-                            .room
-                            .as_ref()
-                            .and_then(|r| r.active_turns.last())
-                            .and_then(|t| state.member_items.get(&t.session_id))
-                            .and_then(|items| live_preview_from_items(items))
-                            .map_or(0, |s| s.len());
+                        // S-18: Aggregate live streaming previews across ALL active turns so
+                        // parallel bot replies keep auto-scrolling as any turn grows.
+                        let live_preview_len: usize = state.room.as_ref().map_or(0, |r| {
+                            r.active_turns
+                                .iter()
+                                .filter_map(|t| state.member_items.get(&t.session_id))
+                                .map(|items| {
+                                    items.len().saturating_add(
+                                        live_preview_from_items(items).map_or(0, |s| s.len()),
+                                    )
+                                })
+                                .sum()
+                        });
                         let next_tail_sig = next_tail_msg
                             .map(|m| (m.message_id.clone(), m.body.len(), live_preview_len));
                         if is_focused && let Some(m) = next_tail_msg {
@@ -1678,10 +1801,7 @@ impl Shell {
                     }
                     cx.notify();
                 }
-                InputEvent::PressEnter {
-                    secondary: false,
-                    shift: false,
-                } => {
+                InputEvent::PressEnter { shift: false, .. } => {
                     if Self::chat_input_is_composing(state, window, cx) {
                         return;
                     }
@@ -1892,6 +2012,7 @@ impl Shell {
         let prev_room_audience = state.reply_audience.clone();
         state.reply_audience = audience.clone();
         state.action_error = None;
+        state.no_reply_hint = None;
         state.poll_gen = state.poll_gen.wrapping_add(1);
         let prev_sidebar_audience = self
             .sidebar_groups
@@ -1959,6 +2080,248 @@ impl Shell {
         self.send_group_composer_message_with_ime(key, true, window, cx);
     }
 
+    /// Executes `ClearGroupThread` for a focused group chat pane (`S-15`: `Cmd+K` / `ClearPane`).
+    pub(super) fn clear_group_pane_thread(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.layout.group_pane(pane).cloned() else {
+            return;
+        };
+        let key = GroupRoomKey {
+            host: self.layout.host(pane).clone(),
+            group_id: target.group_id,
+            thread_id: target.thread_id,
+        };
+        let Some(rpc) = self.bot_rpc_on(&key.host) else {
+            let state = self.bot_ui.group_chat.rooms.entry(key).or_default();
+            state.action_error = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
+            return;
+        };
+        let input = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(&key)
+            .and_then(|s| s.composer.as_ref().map(|(c, _)| c.clone()));
+        let state = self.bot_ui.group_chat.rooms.entry(key.clone()).or_default();
+        if state.sending {
+            return;
+        }
+        state.sending = true;
+        state.action_error = None;
+        state.no_reply_hint = None;
+        let tid = resolved_thread_id(&key, Some(state));
+        Self::clear_group_thread_for_key(key, tid, rpc, input, None, window, cx);
+    }
+
+    fn clear_group_thread_for_key(
+        key: GroupRoomKey,
+        tid: Option<String>,
+        rpc: krill_bots_ui::bots::BotRpcCall,
+        input: Option<Entity<TextareaState>>,
+        sent_draft: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gid = key.group_id.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    call_checked(
+                        &rpc,
+                        &BotRpcRequest::ClearGroupThread {
+                            group_id: gid,
+                            thread_id: tid,
+                        },
+                    )
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let had_focus = input.as_ref().is_some_and(|inp| {
+                    gpui::Focusable::focus_handle(inp.read(cx), cx).is_focused(window)
+                });
+                let mut restore_draft: Option<String> = None;
+                let mut preserved_draft = String::new();
+                let mut rotated_view: Option<(String, BotGroupRoomView)> = None;
+                if let Some(room_state) = this.bot_ui.group_chat.rooms.get_mut(&key) {
+                    room_state.sending = false;
+                    room_state.poll_gen = room_state.poll_gen.wrapping_add(1);
+                    match res {
+                        Ok(BotRpcResponse::GroupRoom(view)) => {
+                            preserved_draft.clone_from(&room_state.draft);
+                            let rotates = view.active_thread_id.as_deref().is_some_and(|tid| {
+                                key.thread_id.is_some() && key.thread_id.as_deref() != Some(tid)
+                            });
+                            if rotates && let Some(fresh_tid) = view.active_thread_id.clone() {
+                                rotated_view = Some((fresh_tid, view));
+                            } else {
+                                room_state.reply_audience = view.reply_audience.clone();
+                                room_state.room = Some(view);
+                                room_state.pending_optimistic_messages.clear();
+                                room_state.expanded_turns.clear();
+                                room_state.member_items.clear();
+                                room_state.approval_in_flight.clear();
+                                room_state.stopping_all = false;
+                                room_state.stopping_bots.clear();
+                                room_state.follow_paused = false;
+                                room_state.load_earlier_scroll.cancel();
+                                room_state.last_tail_message_id = None;
+                                room_state.last_tail_sig = None;
+                                room_state.initial_scrolled.set(false);
+                                room_state.error = None;
+                                room_state.no_reply_hint = None;
+                            }
+                        }
+                        Ok(_) => {
+                            tracing::warn!(
+                                host = %key.host,
+                                group_id = %key.group_id,
+                                "clear group thread returned unexpected daemon response"
+                            );
+                            room_state.action_error = Some(
+                                text::GRP_SEND_FAILED
+                                    .format(&[("err", text::ERR_UNEXPECTED_DAEMON_RESPONSE.get())]),
+                            );
+                            if let Some(ref draft) = sent_draft
+                                && let Some(restored) =
+                                    draft_to_restore_after_failed_send(&room_state.draft, draft)
+                            {
+                                room_state.draft.clone_from(&restored);
+                                restore_draft = Some(restored);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                host = %key.host,
+                                group_id = %key.group_id,
+                                error = %err,
+                                "clear group thread failed"
+                            );
+                            room_state.action_error =
+                                Some(text::GRP_SEND_FAILED.format(&[("err", &err)]));
+                            if let Some(ref draft) = sent_draft
+                                && let Some(restored) =
+                                    draft_to_restore_after_failed_send(&room_state.draft, draft)
+                            {
+                                room_state.draft.clone_from(&restored);
+                                restore_draft = Some(restored);
+                            }
+                        }
+                    }
+                }
+                if let Some(restored) = restore_draft
+                    && let Some(inp) = input
+                {
+                    let cursor_pos = byte_offset_to_position(&restored, restored.len());
+                    inp.update(cx, |s, cx| {
+                        s.set_value(restored, window, cx);
+                        s.set_cursor_position(cursor_pos, window, cx);
+                    });
+                }
+                let host = key.host.clone();
+                let next_key = if let Some((fresh_tid, view)) = rotated_view {
+                    let target_gid = key.group_id.clone();
+                    let fresh_tid_owned = fresh_tid.clone();
+                    this.change(true, cx, |l| {
+                        let panes: Vec<PaneId> =
+                            (0..l.tabs().len()).flat_map(|i| l.tab_panes(i)).collect();
+                        for p in panes {
+                            if l.host(p) == &key.host
+                                && l.group_pane(p).is_some_and(|g| {
+                                    g.group_id == target_gid && g.thread_id == key.thread_id
+                                })
+                            {
+                                l.set_group_pane(
+                                    p,
+                                    Some(GroupPaneTarget {
+                                        group_id: target_gid.clone(),
+                                        thread_id: Some(fresh_tid_owned.clone()),
+                                    }),
+                                );
+                            }
+                        }
+                    });
+                    let next_key = GroupRoomKey {
+                        host: key.host.clone(),
+                        group_id: key.group_id.clone(),
+                        thread_id: Some(fresh_tid),
+                    };
+                    this.voice.rebind_target(
+                        &super::voice::VoiceComposerTarget::Group(key.clone()),
+                        &super::voice::VoiceComposerTarget::Group(next_key.clone()),
+                    );
+                    let next_composer = {
+                        let next_room = this
+                            .bot_ui
+                            .group_chat
+                            .rooms
+                            .entry(next_key.clone())
+                            .or_default();
+                        next_room.sending = false;
+                        next_room.poll_gen = next_room.poll_gen.wrapping_add(1);
+                        next_room.reply_audience = view.reply_audience.clone();
+                        next_room.room = Some(view);
+                        next_room.pending_optimistic_messages.clear();
+                        next_room.draft.clone_from(&preserved_draft);
+                        next_room.expanded_turns.clear();
+                        next_room.member_items.clear();
+                        next_room.approval_in_flight.clear();
+                        next_room.stopping_all = false;
+                        next_room.stopping_bots.clear();
+                        next_room.follow_paused = false;
+                        next_room.load_earlier_scroll.cancel();
+                        next_room.last_tail_message_id = None;
+                        next_room.last_tail_sig = None;
+                        next_room.initial_scrolled.set(false);
+                        next_room.error = None;
+                        next_room.action_error = None;
+                        next_room.no_reply_hint = None;
+                        if had_focus {
+                            next_room.focus_composer = ComposerFocus::Focus;
+                        }
+                        next_room.composer.as_ref().map(|(inp, _)| inp.clone())
+                    };
+                    if let Some(inp) = next_composer {
+                        let cursor_pos =
+                            byte_offset_to_position(&preserved_draft, preserved_draft.len());
+                        inp.update(cx, |s, cx| {
+                            s.set_value(preserved_draft, window, cx);
+                            s.set_cursor_position(cursor_pos, window, cx);
+                            if had_focus {
+                                s.focus(window, cx);
+                            }
+                        });
+                    }
+                    let old_still_open = (0..this.layout.tabs().len())
+                        .flat_map(|i| this.layout.tab_panes(i))
+                        .any(|p| {
+                            this.layout.host(p) == &key.host
+                                && this.layout.group_pane(p).is_some_and(|g| {
+                                    g.group_id == key.group_id && g.thread_id == key.thread_id
+                                })
+                        });
+                    if !old_still_open {
+                        this.bot_ui.group_chat.rooms.remove(&key);
+                    }
+                    next_key
+                } else {
+                    key.clone()
+                };
+                this.poll_group_room(next_key, cx);
+                this.refresh_bots_for_host(&host, true, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn send_group_composer_message_with_ime(
         &mut self,
         key: GroupRoomKey,
@@ -1994,6 +2357,7 @@ impl Shell {
                 state.draft = live_val;
             }
         }
+        let members_snapshot = self.group_members_for_key(&key);
         let Some(state) = self.bot_ui.group_chat.rooms.get_mut(&key) else {
             return;
         };
@@ -2005,6 +2369,7 @@ impl Shell {
         let sent_draft = state.draft.clone();
         state.sending = true;
         state.action_error = None;
+        state.no_reply_hint = None;
         // DESK-19: Clear the composer optimistically so typing a follow-up while the RPC is in
         // flight starts from a clean box; restore `sent_draft` on error only if still empty.
         state.draft.clear();
@@ -2019,186 +2384,38 @@ impl Shell {
         // Intercept `/clear` as a local group-thread reset (`BOT-05`) rather than posting literal
         // `"/clear"` as an owner message to member bots.
         if text_body.eq_ignore_ascii_case("/clear") {
-            cx.notify();
-            cx.spawn_in(window, async move |this, cx| {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        call_checked(
-                            &rpc,
-                            &BotRpcRequest::ClearGroupThread {
-                                group_id: gid,
-                                thread_id: tid,
-                            },
-                        )
-                    })
-                    .await;
-                this.update_in(cx, |this, window, cx| {
-                    let had_focus = input.as_ref().is_some_and(|inp| {
-                        gpui::Focusable::focus_handle(inp.read(cx), cx).is_focused(window)
-                    });
-                    let mut restore_draft: Option<String> = None;
-                    let mut preserved_draft = String::new();
-                    let mut rotated_view: Option<(String, BotGroupRoomView)> = None;
-                    if let Some(room_state) = this.bot_ui.group_chat.rooms.get_mut(&key) {
-                        room_state.sending = false;
-                        room_state.poll_gen = room_state.poll_gen.wrapping_add(1);
-                        match res {
-                            Ok(BotRpcResponse::GroupRoom(view)) => {
-                                preserved_draft.clone_from(&room_state.draft);
-                                let rotates = view.active_thread_id.as_deref().is_some_and(|tid| {
-                                    key.thread_id.is_some() && key.thread_id.as_deref() != Some(tid)
-                                });
-                                if rotates && let Some(fresh_tid) = view.active_thread_id.clone() {
-                                    rotated_view = Some((fresh_tid, view));
-                                } else {
-                                    room_state.reply_audience = view.reply_audience.clone();
-                                    room_state.room = Some(view);
-                                    room_state.pending_optimistic_messages.clear();
-                                    room_state.expanded_turns.clear();
-                                    room_state.member_items.clear();
-                                    room_state.approval_in_flight.clear();
-                                    room_state.stopping_all = false;
-                                    room_state.stopping_bots.clear();
-                                    room_state.follow_paused = false;
-                                    room_state.load_earlier_scroll.cancel();
-                                    room_state.last_tail_message_id = None;
-                                    room_state.last_tail_sig = None;
-                                    room_state.initial_scrolled.set(false);
-                                    room_state.error = None;
-                                }
-                            }
-                            Ok(_) => {
-                                room_state.action_error = Some(text::GRP_SEND_FAILED.format(&[(
-                                    "err",
-                                    text::ERR_UNEXPECTED_DAEMON_RESPONSE.get(),
-                                )]));
-                                if let Some(restored) = draft_to_restore_after_failed_send(
-                                    &room_state.draft,
-                                    &sent_draft,
-                                ) {
-                                    room_state.draft.clone_from(&restored);
-                                    restore_draft = Some(restored);
-                                }
-                            }
-                            Err(err) => {
-                                room_state.action_error =
-                                    Some(text::GRP_SEND_FAILED.format(&[("err", &err)]));
-                                if let Some(restored) = draft_to_restore_after_failed_send(
-                                    &room_state.draft,
-                                    &sent_draft,
-                                ) {
-                                    room_state.draft.clone_from(&restored);
-                                    restore_draft = Some(restored);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(restored) = restore_draft
-                        && let Some(inp) = input
-                    {
-                        let cursor_pos = byte_offset_to_position(&restored, restored.len());
-                        inp.update(cx, |s, cx| {
-                            s.set_value(restored, window, cx);
-                            s.set_cursor_position(cursor_pos, window, cx);
-                        });
-                    }
-                    let host = key.host.clone();
-                    let next_key = if let Some((fresh_tid, view)) = rotated_view {
-                        let target_gid = key.group_id.clone();
-                        let fresh_tid_owned = fresh_tid.clone();
-                        this.change(true, cx, |l| {
-                            let panes: Vec<PaneId> =
-                                (0..l.tabs().len()).flat_map(|i| l.tab_panes(i)).collect();
-                            for p in panes {
-                                if l.host(p) == &key.host
-                                    && l.group_pane(p).is_some_and(|g| {
-                                        g.group_id == target_gid && g.thread_id == key.thread_id
-                                    })
-                                {
-                                    l.set_group_pane(
-                                        p,
-                                        Some(GroupPaneTarget {
-                                            group_id: target_gid.clone(),
-                                            thread_id: Some(fresh_tid_owned.clone()),
-                                        }),
-                                    );
-                                }
-                            }
-                        });
-                        let next_key = GroupRoomKey {
-                            host: key.host.clone(),
-                            group_id: key.group_id.clone(),
-                            thread_id: Some(fresh_tid),
-                        };
-                        this.voice.rebind_target(
-                            &super::voice::VoiceComposerTarget::Group(key.clone()),
-                            &super::voice::VoiceComposerTarget::Group(next_key.clone()),
-                        );
-                        let next_composer = {
-                            let next_room = this
-                                .bot_ui
-                                .group_chat
-                                .rooms
-                                .entry(next_key.clone())
-                                .or_default();
-                            next_room.sending = false;
-                            next_room.poll_gen = next_room.poll_gen.wrapping_add(1);
-                            next_room.reply_audience = view.reply_audience.clone();
-                            next_room.room = Some(view);
-                            next_room.pending_optimistic_messages.clear();
-                            next_room.draft.clone_from(&preserved_draft);
-                            next_room.expanded_turns.clear();
-                            next_room.member_items.clear();
-                            next_room.approval_in_flight.clear();
-                            next_room.stopping_all = false;
-                            next_room.stopping_bots.clear();
-                            next_room.follow_paused = false;
-                            next_room.load_earlier_scroll.cancel();
-                            next_room.last_tail_message_id = None;
-                            next_room.last_tail_sig = None;
-                            next_room.initial_scrolled.set(false);
-                            next_room.error = None;
-                            next_room.action_error = None;
-                            if had_focus {
-                                next_room.focus_composer = ComposerFocus::Focus;
-                            }
-                            next_room.composer.as_ref().map(|(inp, _)| inp.clone())
-                        };
-                        if let Some(inp) = next_composer {
-                            let cursor_pos =
-                                byte_offset_to_position(&preserved_draft, preserved_draft.len());
-                            inp.update(cx, |s, cx| {
-                                s.set_value(preserved_draft, window, cx);
-                                s.set_cursor_position(cursor_pos, window, cx);
-                                if had_focus {
-                                    s.focus(window, cx);
-                                }
-                            });
-                        }
-                        let old_still_open = (0..this.layout.tabs().len())
-                            .flat_map(|i| this.layout.tab_panes(i))
-                            .any(|p| {
-                                this.layout.host(p) == &key.host
-                                    && this.layout.group_pane(p).is_some_and(|g| {
-                                        g.group_id == key.group_id && g.thread_id == key.thread_id
-                                    })
-                            });
-                        if !old_still_open {
-                            this.bot_ui.group_chat.rooms.remove(&key);
-                        }
-                        next_key
-                    } else {
-                        key.clone()
-                    };
-                    this.poll_group_room(next_key, cx);
-                    this.refresh_bots_for_host(&host, true, cx);
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
+            Self::clear_group_thread_for_key(key, tid, rpc, input, Some(sent_draft), window, cx);
             return;
+        }
+
+        // S-04: Append a local optimistic owner bubble BEFORE invoking the RPC so the user's
+        // message never vanishes while bots cold-start, and reconcile by id/body on reply/poll.
+        self.bot_ui.group_chat.next_optimistic_seq =
+            self.bot_ui.group_chat.next_optimistic_seq.wrapping_add(1);
+        let opt_id = format!(
+            "{LOCAL_OPTIMISTIC_MSG_PREFIX}{}",
+            self.bot_ui.group_chat.next_optimistic_seq
+        );
+        let opt_created_ms = now_unix_ms();
+        let opt_mentions = extract_draft_mentions(&text_body, &members_snapshot);
+        if let Some(state) = self.bot_ui.group_chat.rooms.get_mut(&key) {
+            state
+                .pending_optimistic_messages
+                .push(krill_proto::bots::BotGroupMessage {
+                    message_id: opt_id.clone(),
+                    group_id: gid.clone(),
+                    thread_id: tid.clone().unwrap_or_else(|| "main".to_owned()),
+                    sender_id: "owner".to_owned(),
+                    sender_name: text::GRP_YOU_SENDER.get().to_owned(),
+                    body: text_body.clone(),
+                    mentions: opt_mentions,
+                    created_at_ms: opt_created_ms,
+                    in_progress: false,
+                });
+            state.follow_paused = false;
+            state.load_earlier_scroll.cancel();
+            state.initial_scrolled.set(true);
+            state.scroll.scroll_to_bottom();
         }
 
         let voice_text = text_body.clone();
@@ -2209,11 +2426,25 @@ impl Shell {
         );
         cx.notify();
 
+        let sent_audience = audience.clone();
         cx.spawn_in(window, async move |this, cx| {
+            enum GroupSendOutcome {
+                Posted {
+                    message: krill_proto::bots::BotGroupMessage,
+                    dispatched_bots: Vec<BotId>,
+                },
+                ConfirmedAfterTimeout(BotGroupRoomView),
+                Unexpected,
+                Failed(String),
+            }
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    call_checked(
+                    let rpc_verify = rpc.clone();
+                    let gid_verify = gid.clone();
+                    let tid_verify = tid.clone();
+                    let body_verify = text_body.clone();
+                    match call_checked(
                         &rpc,
                         &BotRpcRequest::SendGroupMessageWithAudience {
                             group_id: gid,
@@ -2222,16 +2453,65 @@ impl Shell {
                             text: text_body,
                             audience,
                         },
-                    )
+                    ) {
+                        Ok(BotRpcResponse::GroupMessagePosted {
+                            message,
+                            dispatched_bots,
+                        }) => GroupSendOutcome::Posted {
+                            message,
+                            dispatched_bots,
+                        },
+                        Ok(_) => GroupSendOutcome::Unexpected,
+                        Err(err) if is_group_send_timeout_error(&err) => {
+                            // S-04: Multi-bot cold starts can outlast the client RPC timeout AFTER
+                            // `krilld` already persisted the owner message. Verify via a room read
+                            // before surfacing a failure or restoring the draft for a duplicate resend.
+                            if let Ok(BotRpcResponse::GroupRoom(view)) = call_checked(
+                                &rpc_verify,
+                                &BotRpcRequest::ReadGroupRoom {
+                                    group_id: gid_verify,
+                                    thread_id: tid_verify,
+                                    before_message_id: None,
+                                    limit: Some(20),
+                                },
+                            ) && view.messages.iter().any(|m| {
+                                m.sender_id == "owner"
+                                    && m.body.trim() == body_verify.trim()
+                                    && m.created_at_ms.saturating_add(15_000) >= opt_created_ms
+                            }) {
+                                return GroupSendOutcome::ConfirmedAfterTimeout(view);
+                            }
+                            GroupSendOutcome::Failed(err)
+                        }
+                        Err(err) => GroupSendOutcome::Failed(err),
+                    }
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                let members_now = this.group_members_for_key(&key);
                 let mut restore_draft: Option<String> = None;
                 if let Some(room_state) = this.bot_ui.group_chat.rooms.get_mut(&key) {
                     room_state.sending = false;
                     room_state.poll_gen = room_state.poll_gen.wrapping_add(1);
+                    room_state
+                        .pending_optimistic_messages
+                        .retain(|m| m.message_id != opt_id);
                     match res {
-                        Ok(BotRpcResponse::GroupMessagePosted { message, .. }) => {
+                        GroupSendOutcome::Posted {
+                            message,
+                            dispatched_bots,
+                        } => {
+                            // S-03: Surface an actionable inline hint when zero bots were dispatched
+                            // (e.g. default `Mentions` mode without `@`, or paused targets).
+                            room_state.no_reply_hint = if dispatched_bots.is_empty() {
+                                Some(classify_no_reply_hint(
+                                    &sent_audience,
+                                    &message.mentions,
+                                    &members_now,
+                                ))
+                            } else {
+                                None
+                            };
                             if let Some(room) = &mut room_state.room {
                                 room.active_thread_id
                                     .get_or_insert_with(|| message.thread_id.clone());
@@ -2262,7 +2542,30 @@ impl Shell {
                                 room_state.load_earlier_scroll.cancel();
                             }
                         }
-                        Ok(_) => {
+                        GroupSendOutcome::ConfirmedAfterTimeout(view) => {
+                            tracing::warn!(
+                                host = %key.host,
+                                group_id = %key.group_id,
+                                "group message send timed out on RPC, but daemon already persisted message; reconciled cleanly"
+                            );
+                            room_state.action_error = None;
+                            room_state.error = None;
+                            room_state.reply_audience = view.reply_audience.clone();
+                            let merged = merge_polled_room(room_state.room.as_ref(), view);
+                            room_state.last_tail_message_id =
+                                merged.messages.last().map(|m| m.message_id.clone());
+                            room_state.room = Some(merged);
+                            room_state.follow_paused = false;
+                            room_state.load_earlier_scroll.cancel();
+                            room_state.initial_scrolled.set(true);
+                            room_state.scroll.scroll_to_bottom();
+                        }
+                        GroupSendOutcome::Unexpected => {
+                            tracing::warn!(
+                                host = %key.host,
+                                group_id = %key.group_id,
+                                "group message send returned unexpected daemon response"
+                            );
                             room_state.action_error = Some(
                                 text::GRP_SEND_FAILED
                                     .format(&[("err", text::ERR_UNEXPECTED_DAEMON_RESPONSE.get())]),
@@ -2274,7 +2577,13 @@ impl Shell {
                                 restore_draft = Some(restored);
                             }
                         }
-                        Err(err) => {
+                        GroupSendOutcome::Failed(err) => {
+                            tracing::warn!(
+                                host = %key.host,
+                                group_id = %key.group_id,
+                                error = %err,
+                                "group message send failed"
+                            );
                             room_state.action_error =
                                 Some(text::GRP_SEND_FAILED.format(&[("err", &err)]));
                             if let Some(restored) =
@@ -2671,6 +2980,12 @@ impl Shell {
             .rooms
             .get(&key)
             .and_then(|r| r.action_error.clone());
+        let no_reply_hint = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(&key)
+            .and_then(|r| r.no_reply_hint.clone());
         let dismissible_action_error = action_error.is_some();
         let error_msg = action_error.or(poll_error);
         let expanded_turns = self
@@ -2845,6 +3160,93 @@ impl Shell {
                     })
             }))
             .child(body)
+            .children(no_reply_hint.map(|hint| {
+                let dismiss_key = key.clone();
+                let switch_key = key.clone();
+                let resume_key = key.clone();
+                let resume_host = key.host.clone();
+                let (hint_text, action_btn): (&str, Option<AnyElement>) = match hint {
+                    GroupNoReplyHint::NoMentionInMentionsMode => (
+                        text::GRP_NO_MENTIONED_HINT.get(),
+                        Some(
+                            Button::new(SharedString::from(format!(
+                                "group-no-reply-switch-all-{pid}"
+                            )))
+                            .debug_selector(|| "group-no-reply-switch-all".into())
+                            .outline()
+                            .xsmall()
+                            .label(text::GRP_ALL_BOTS.get())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_group_reply_audience(
+                                    switch_key.clone(),
+                                    BotGroupReplyAudience::All,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element(),
+                        ),
+                    ),
+                    GroupNoReplyHint::AllTargetsPaused { bot_ids } => (
+                        grp_targets_paused_hint(),
+                        Some(
+                            Button::new(SharedString::from(format!(
+                                "group-no-reply-resume-bots-{pid}"
+                            )))
+                            .debug_selector(|| "group-no-reply-resume-bots".into())
+                            .outline()
+                            .xsmall()
+                            .label(ctext::PAUSED_RESUME.get())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                for bid in &bot_ids {
+                                    this.set_bot_paused_on(&resume_host, bid.clone(), false, cx);
+                                }
+                                if let Some(room) =
+                                    this.bot_ui.group_chat.rooms.get_mut(&resume_key)
+                                {
+                                    room.no_reply_hint = None;
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        ),
+                    ),
+                    GroupNoReplyHint::NoMembers => (text::GRP_NO_MENTIONED_HINT.get(), None),
+                };
+                div()
+                    .id(SharedString::from(format!("group-no-reply-hint-{pid}")))
+                    .debug_selector(|| "group-no-reply-hint".into())
+                    .mx_4()
+                    .mb_1()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(ui::RADIUS_MD)
+                    .border_1()
+                    .border_color(p.warning.opacity(0.4))
+                    .bg(p.warning.opacity(0.1))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.foreground)
+                    .child(div().flex_1().min_w_0().child(hint_text))
+                    .children(action_btn)
+                    .child(
+                        Button::new(SharedString::from(format!("group-no-reply-dismiss-{pid}")))
+                            .debug_selector(|| "group-no-reply-dismiss".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(room) =
+                                    this.bot_ui.group_chat.rooms.get_mut(&dismiss_key)
+                                {
+                                    room.no_reply_hint = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
+            }))
             .children(approval_dock)
             .child(composer)
             .into_any_element()
@@ -3111,16 +3513,30 @@ impl Shell {
             .get(key)
             .map(|r| r.pending_optimistic_messages.clone())
             .unwrap_or_default();
-        let messages: Vec<krill_proto::bots::BotGroupMessage> = match room {
+        let mut messages: Vec<krill_proto::bots::BotGroupMessage> = match room {
             Some(r) => r.messages.clone(),
-            None => buffered,
+            None => Vec::new(),
         };
+        for pending in buffered {
+            if !messages
+                .iter()
+                .any(|m| optimistic_message_matches_server(&pending, m))
+            {
+                messages.push(pending);
+            }
+        }
         let loading = self
             .bot_ui
             .group_chat
             .rooms
             .get(key)
             .is_some_and(|r| r.loading);
+        let poll_err = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(key)
+            .and_then(|r| r.error.clone());
         let has_earlier = room.is_some_and(|r| r.has_earlier);
 
         if messages.is_empty() {
@@ -3144,6 +3560,43 @@ impl Shell {
                         cx,
                     ))
                     .child(text::GRP_LOADING.get())
+                    .into_any_element();
+            }
+            // S-11: Do not render a fake empty conversation when room history failed to load
+            // (e.g. local daemon unavailable or network error).
+            if room.is_none()
+                && let Some(err) = poll_err
+            {
+                let retry_key = key.clone();
+                return div()
+                    .id(SharedString::from(format!("bot-group-error-state-{pid}")))
+                    .debug_selector(|| "bot-group-error-state".into())
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .px_6()
+                    .gap_2()
+                    .child(
+                        div()
+                            .max_w(px(380.))
+                            .text_center()
+                            .text_size(ui::TEXT_SM)
+                            .text_color(p.muted_foreground)
+                            .child(err),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("bot-group-retry-{pid}")))
+                            .debug_selector(|| "bot-group-retry".into())
+                            .outline()
+                            .xsmall()
+                            .label(ctext::RETRY_TURN.get())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.poll_group_room(retry_key.clone(), cx);
+                            })),
+                    )
                     .into_any_element();
             }
             let member_ids: Vec<BotId> = group.map_or_else(Vec::new, |g| g.bot_ids.clone());
@@ -4317,7 +4770,16 @@ impl Shell {
                                                 .items_center()
                                                 .gap_2()
                                                 .child(av)
-                                                .child(div().min_w_0().truncate().child(name)),
+                                                .child(div().min_w_0().truncate().child(name))
+                                                .when(bot.paused, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(ui::TEXT_XS)
+                                                            .text_color(p.warning)
+                                                            .child(text::PAUSED_BADGE.get()),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -4387,22 +4849,25 @@ impl Shell {
                 let bid = bot.id.clone();
                 let k = key_picker.clone();
                 let t = this_picker.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(bot.name.clone())
-                        .checked(checked)
-                        .on_click(move |_, _, cx| {
-                            t.update(cx, |s, cx| {
-                                s.set_group_reply_audience(
-                                    k.clone(),
-                                    BotGroupReplyAudience::Bot {
-                                        bot_id: bid.clone(),
-                                    },
-                                    cx,
-                                );
-                            })
-                            .ok();
-                        }),
-                );
+                let item_label = if bot.paused {
+                    format!("{} ({})", bot.name, text::PAUSED_BADGE.get())
+                } else {
+                    bot.name.clone()
+                };
+                menu = menu.item(PopupMenuItem::new(item_label).checked(checked).on_click(
+                    move |_, _, cx| {
+                        t.update(cx, |s, cx| {
+                            s.set_group_reply_audience(
+                                k.clone(),
+                                BotGroupReplyAudience::Bot {
+                                    bot_id: bid.clone(),
+                                },
+                                cx,
+                            );
+                        })
+                        .ok();
+                    },
+                ));
             }
             let k_all = key_picker.clone();
             let t_all = this_picker.clone();
@@ -4503,9 +4968,10 @@ impl Shell {
             }))
             .on_action(
                 cx.listener(|_, action: &gpui_component::input::Enter, _, cx| {
-                    // Consume plain Enter so GPUI does not fall through to text-input `\n`,
-                    // while letting Shift+Enter (newline) and Secondary+Shift+Enter (ToggleZoomPane) propagate.
-                    if action.secondary || action.shift {
+                    // Consume plain Enter and Cmd+Enter (`secondary && !shift`) so GPUI does not
+                    // fall through to `\n`, while letting Shift+Enter (newline) and
+                    // Secondary+Shift+Enter (ToggleZoomPane) propagate (`S-15`).
+                    if action.shift {
                         cx.propagate();
                     }
                 }),
@@ -5556,5 +6022,97 @@ mod tests {
         );
         assert_eq!(text::GRP_THREAD_NEW.get(), "새 스레드");
         cx.update(|cx| krill_app_core::i18n::set_language(prev_lang, cx));
+    }
+
+    #[test]
+    fn s03_s04_group_no_reply_hint_paused_picker_and_optimistic_reconcile() {
+        let mut alice = sample_bot("b1", "alice", "Alice");
+        let mut bob = sample_bot("b2", "bob", "Bob");
+        alice.paused = true;
+        bob.paused = false;
+        let members = vec![alice.clone(), bob.clone()];
+
+        // S-03: Mentions mode without mention -> NoMentionInMentionsMode.
+        assert_eq!(
+            classify_no_reply_hint(&BotGroupReplyAudience::Mentions, &[], &members),
+            GroupNoReplyHint::NoMentionInMentionsMode
+        );
+        // S-03: Targeting paused bot -> AllTargetsPaused with exact paused bot_id.
+        assert_eq!(
+            classify_no_reply_hint(
+                &BotGroupReplyAudience::Bot {
+                    bot_id: alice.id.clone(),
+                },
+                &[],
+                &members
+            ),
+            GroupNoReplyHint::AllTargetsPaused {
+                bot_ids: vec![alice.id.clone()],
+            }
+        );
+        // S-03: Mentioning paused bot directly -> AllTargetsPaused.
+        assert_eq!(
+            classify_no_reply_hint(
+                &BotGroupReplyAudience::Mentions,
+                std::slice::from_ref(&alice.id),
+                &members
+            ),
+            GroupNoReplyHint::AllTargetsPaused {
+                bot_ids: vec![alice.id.clone()],
+            }
+        );
+        // S-03: reply_picker_summary indicates paused target.
+        let paused_summary = reply_picker_summary(
+            &BotGroupReplyAudience::Bot {
+                bot_id: alice.id.clone(),
+            },
+            "",
+            &members,
+        );
+        assert!(
+            paused_summary.contains(text::PAUSED_BADGE.get()),
+            "S-03: paused reply target summary must show paused badge, got {paused_summary:?}"
+        );
+        let all_paused = vec![alice.clone()];
+        let all_paused_summary = reply_picker_summary(&BotGroupReplyAudience::All, "", &all_paused);
+        assert!(
+            all_paused_summary.contains(text::PAUSED_BADGE.get()),
+            "S-03: All audience when every member is paused must show paused badge"
+        );
+
+        // S-04: Timeout detector and optimistic message matching.
+        assert!(is_group_send_timeout_error(
+            "cannot talk to krilld: timed out"
+        ));
+        assert!(is_group_send_timeout_error(
+            "Resource temporarily unavailable (os error 35)"
+        ));
+        assert!(!is_group_send_timeout_error("group not found"));
+        let pending = BotGroupMessage {
+            message_id: format!("{LOCAL_OPTIMISTIC_MSG_PREFIX}1"),
+            group_id: "grp-1".into(),
+            thread_id: "thr-1".into(),
+            sender_id: "owner".into(),
+            sender_name: "You".into(),
+            body: "hello team".into(),
+            mentions: Vec::new(),
+            created_at_ms: 100_000,
+            in_progress: false,
+        };
+        let persisted = BotGroupMessage {
+            message_id: "srv-msg-1".into(),
+            group_id: "grp-1".into(),
+            thread_id: "thr-1".into(),
+            sender_id: "owner".into(),
+            sender_name: "You".into(),
+            body: "hello team".into(),
+            mentions: Vec::new(),
+            created_at_ms: 101_000,
+            in_progress: false,
+        };
+        assert!(
+            optimistic_message_matches_server(&pending, &persisted),
+            "S-04: local optimistic placeholder must reconcile with daemon-persisted owner message"
+        );
     }
 }

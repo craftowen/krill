@@ -3657,6 +3657,8 @@ impl Shell {
         cx: &App,
     ) -> bool {
         self.expecting_account_replacement(pane, host, session, cx)
+            || self.is_bot_bound_session(host, session, cx)
+            || self.is_bot_home_pane(pane)
     }
 
     /// 상태바·새 세션·설정 진입 시 우선할 계정 대상 호스트.
@@ -5037,27 +5039,54 @@ impl Shell {
         from: krill_proto::SessionId,
         to: krill_proto::SessionId,
     ) -> bool {
+        fn rebind_sessions(
+            sessions: &mut Vec<krill_proto::bots::BotSessionSummary>,
+            from: krill_proto::SessionId,
+            to: krill_proto::SessionId,
+        ) -> bool {
+            let Some(from_idx) = sessions.iter().position(|s| s.session_id == from) else {
+                return false;
+            };
+            if let Some(to_idx) = sessions.iter().position(|s| s.session_id == to)
+                && to_idx != from_idx
+            {
+                let old = sessions.remove(from_idx);
+                let adjusted_to = if from_idx < to_idx {
+                    to_idx - 1
+                } else {
+                    to_idx
+                };
+                if let Some(target) = sessions.get_mut(adjusted_to) {
+                    target.live = true;
+                    target.last_error = None;
+                    if target.label.is_empty() && !old.label.is_empty() {
+                        target.label = old.label;
+                    }
+                    if old.kind == krill_proto::bots::BotSessionKind::Home {
+                        target.kind = krill_proto::bots::BotSessionKind::Home;
+                    }
+                }
+            } else if let Some(session) = sessions.get_mut(from_idx) {
+                session.session_id = to;
+                session.live = true;
+                session.last_error = None;
+            }
+            true
+        }
+
         let mut touched = false;
         for bot in &mut self.sidebar_bots {
             if &bot.host != host {
                 continue;
             }
-            for session in &mut bot.sessions {
-                if session.session_id == from {
-                    session.session_id = to;
-                    session.live = true;
-                    touched = true;
-                }
+            if rebind_sessions(&mut bot.sessions, from, to) {
+                touched = true;
             }
         }
         if let Some(entry) = self.bot_ui.hosts.get_mut(host) {
             for bot in &mut entry.snapshot.bots {
-                for session in &mut bot.sessions {
-                    if session.session_id == from {
-                        session.session_id = to;
-                        session.live = true;
-                        touched = true;
-                    }
+                if rebind_sessions(&mut bot.sessions, from, to) {
+                    touched = true;
                 }
             }
         }
@@ -10347,7 +10376,13 @@ impl Render for Shell {
                 if this.has_blocking_overlay() || this.dashboard.is_some() {
                     return;
                 }
-                // A-12: Wire `Cmd+K` (`ClearPane`) cleanly in chat view to execute `/clear`.
+                // A-12 / S-15: Wire `Cmd+K` (`ClearPane`) cleanly in group chat and 1:1 chat views.
+                if let Some(pane) = this.layout.focused()
+                    && this.is_group_pane(pane)
+                {
+                    this.clear_group_pane_thread(pane, window, cx);
+                    return;
+                }
                 if this.is_active_chat_view_in(cx) {
                     if let Some(pane) = this.layout.focused()
                         && let Some(key) = this.chat_key(pane)
