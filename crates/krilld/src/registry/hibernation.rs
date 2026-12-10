@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use krill_proto::SessionId;
@@ -62,10 +63,14 @@ pub(crate) enum IdleStopDecision {
 }
 
 type SettingsStamp = Option<(SystemTime, u64)>;
+type WakeOutcome = Result<Option<SessionId>, krill_proto::control::Failure>;
+type WakeSlot = Arc<(Mutex<Option<WakeOutcome>>, Condvar)>;
 
 #[derive(Default)]
 pub(super) struct Clock {
     woken: HashMap<SessionId, SessionId>,
+    /// Per-session in-flight wake deduplication so waking session A never blocks session B.
+    waking: HashMap<SessionId, WakeSlot>,
     /// Tracks when each session first entered its current idle epoch (`(since_unix_ns, observed_at)`).
     idle_since: HashMap<SessionId, (u64, Instant)>,
     last_sweep: Option<Instant>,
@@ -270,28 +275,84 @@ impl Registry {
         create: krill_proto::control::Create,
     ) -> Result<krill_proto::control::Reply, krill_proto::control::Failure> {
         use krill_proto::control::{Failure, Reply};
-        // 동시에 두 창이 열려도 한 번만 재개한다.
-        let mut clock = lock(&self.hibernation);
+        struct WakeGuard<'a> {
+            registry: &'a Registry,
+            old: SessionId,
+            slot: WakeSlot,
+            finished: bool,
+        }
+        impl Drop for WakeGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    lock(&self.registry.hibernation).waking.remove(&self.old);
+                    let (mu, cvar) = &*self.slot;
+                    *lock(mu) = Some(Err(Failure::BadRequest));
+                    cvar.notify_all();
+                }
+            }
+        }
         if !peer.authorize("hibernation", old, &self.audit) {
             return Err(Failure::Denied);
         }
-        if let Some(&session) = clock.woken.get(&old) {
-            return Ok(Reply::Hibernation {
-                session: Some(session),
-            });
-        }
-        if !self.sleeping(old) {
-            return Ok(Reply::Hibernation { session: None });
-        }
-        match self.resume(peer, old, create)? {
-            Reply::Resumed { session, .. } => {
-                clock.woken.insert(old, session);
-                Ok(Reply::Hibernation {
+        // Per-session in-flight claim: concurrent callers for the SAME `old` wait only on that
+        // session's slot while callers for other sessions never block on `self.resume(...)`.
+        let slot: WakeSlot = {
+            let mut clock = lock(&self.hibernation);
+            if let Some(&session) = clock.woken.get(&old) {
+                return Ok(Reply::Hibernation {
                     session: Some(session),
-                })
+                });
             }
-            _ => Err(Failure::BadRequest),
+            if let Some(existing) = clock.waking.get(&old).cloned() {
+                drop(clock);
+                let (mu, cvar) = &*existing;
+                let mut done = lock(mu);
+                while done.is_none() {
+                    done = cvar
+                        .wait(done)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                return match done.as_ref().copied() {
+                    Some(Ok(session)) => Ok(Reply::Hibernation { session }),
+                    Some(Err(failure)) => Err(failure),
+                    None => Err(Failure::BadRequest),
+                };
+            }
+            if !self.sleeping(old) {
+                return Ok(Reply::Hibernation { session: None });
+            }
+            let slot: WakeSlot = Arc::new((Mutex::new(None), Condvar::new()));
+            clock.waking.insert(old, Arc::clone(&slot));
+            slot
+        };
+
+        let mut guard = WakeGuard {
+            registry: self,
+            old,
+            slot: Arc::clone(&slot),
+            finished: false,
+        };
+
+        let outcome: WakeOutcome = match self.resume(peer, old, create) {
+            Ok(Reply::Resumed { session, .. }) => Ok(Some(session)),
+            Ok(_) => Err(Failure::BadRequest),
+            Err(failure) => Err(failure),
+        };
+
+        {
+            let mut clock = lock(&self.hibernation);
+            clock.waking.remove(&old);
+            if let Ok(Some(session)) = outcome {
+                clock.woken.insert(old, session);
+            }
         }
+        guard.finished = true;
+        {
+            let (mu, cvar) = &*slot;
+            *lock(mu) = Some(outcome);
+            cvar.notify_all();
+        }
+        outcome.map(|session| Reply::Hibernation { session })
     }
 
     /// Runs one periodic idle auto-stop sweep for idle bot chat sessions.

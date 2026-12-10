@@ -34,13 +34,7 @@ impl super::Shell {
                 link_ui::HostCommand::Open => {}
             }
             Some(entity.update(cx, |this, cx| {
-                this.open_settings(krill_app_core::settings::AdminTab::Machines, None, cx);
-                if let Some(settings) = this.settings() {
-                    settings.update(cx, |view, cx| {
-                        view.show_machine_add(krill_app_core::machines::AddMethod::Invite, cx);
-                    });
-                }
-                this.activate_host_window(cx);
+                this.open_pairing_overlay(cx);
                 true
             }))
         });
@@ -65,8 +59,29 @@ impl super::Shell {
         }
     }
 
+    /// 원격 Krill 페어링 설정 페이지를 열고 메인 창을 앞으로 가져온다.
+    pub(crate) fn open_pairing_overlay(&mut self, cx: &mut Context<Self>) {
+        self.open_settings(krill_app_core::settings::AdminTab::Machines, None, cx);
+        if let Some(settings) = self.settings() {
+            settings.update(cx, |view, cx| {
+                view.show_machine_add(krill_app_core::machines::AddMethod::Invite, cx);
+            });
+        }
+        self.activate_host_window(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_open_settings(&self) -> bool {
+        self.settings().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_onboarding_modal_or_pending(&self) -> bool {
+        self.onboarding.is_some() || self.pending.onboarding.is_some()
+    }
+
     /// 점검 모달 요청. 열려 있으면 앞으로 가져오고, 닫혀 있으면 렌더에서 연다.
-    pub(super) fn request_onboarding(
+    pub(crate) fn request_onboarding(
         &mut self,
         cmd: &onboarding::HostCommand,
         cx: &mut Context<Self>,
@@ -77,6 +92,7 @@ impl super::Shell {
             return;
         }
         self.pending.onboarding = Some(env.clone());
+        self.activate_host_window(cx);
         cx.notify();
     }
 

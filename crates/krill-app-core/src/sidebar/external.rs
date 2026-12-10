@@ -2121,7 +2121,7 @@ fn discover_claude_worktrees(repo: &Path) -> Vec<PathBuf> {
             .take(MAX_CLAUDE_WORKTREES)
             .map(|e| {
                 let p = e.path();
-                fs::canonicalize(&p).unwrap_or(p)
+                krill_proto::os::canonicalize(&p).unwrap_or(p)
             })
             .collect()
     });

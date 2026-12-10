@@ -238,8 +238,29 @@ class InstallerLanguageTests(unittest.TestCase):
 
     def test_install_sh_rejects_untrusted_manifest_url_and_requires_https(self):
         script = (PACKAGING / "install.sh").read_text(encoding="utf-8")
-        self.assertIn("--proto '=https' --proto-redir '=https'", script)
         self.assertIn("MANIFEST_SHA256", script)
+        curl_lines = [
+            (number, line)
+            for number, line in enumerate(script.splitlines(), 1)
+            if not line.lstrip().startswith(("#", '"', "'"))
+            and re.search(r'(?<!command -v )\bcurl\s+-', line)
+        ]
+        self.assertGreaterEqual(len(curl_lines), 3, "expected release + source curl invocations")
+        for number, line in curl_lines:
+            self.assertIn(
+                "--proto '=https' --proto-redir '=https'",
+                line,
+                f"install.sh:{number} curl invocation missing HTTPS-only flags: {line.strip()}",
+            )
+        for bad_repo in ("../evil/repo", "craftowen/krill/extra", "http://evil.example/a", "a b/c"):
+            with self.subTest(bad_repo=bad_repo):
+                res = subprocess.run(
+                    ["bash", str(PACKAGING / "install.sh"), "--release", "--no-open", "--repo", bad_repo],
+                    env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LANG": "C"},
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(res.returncode, 2, f"expected exit 2 for --repo {bad_repo!r}: {res.stderr}")
+                self.assertIn("invalid --repo", res.stderr)
         with tempfile.TemporaryDirectory(prefix="krill-manifest-guard-") as tmp:
             fake = Path(tmp)
             curl_log = fake / "curl.log"

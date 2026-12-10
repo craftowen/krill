@@ -117,9 +117,17 @@ pub fn upgrade_daemon(
     target.upgrade(hello)
 }
 
-/// 프레임 하나를 기다린다. 닫혔으면 `UnexpectedEof`.
+/// 프레임 하나를 기다린다. 닫혔으면 `UnexpectedEof`, 소켓 읽기 시간 초과(`WouldBlock`)는 `TimedOut`.
 fn read(s: &mut UnixStream) -> io::Result<(u8, Vec<u8>)> {
-    ipc::read_frame(s)?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    ipc::read_frame(s)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                io::Error::from(io::ErrorKind::TimedOut)
+            } else {
+                e
+            }
+        })?
+        .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
 }
 
 /// 세션을 만드는 요청(Create·Resume·Hibernation)을 쓰기 시작한 뒤 답을 받지 못했다(쓰기 중 끊김·끊김·응답 시간
@@ -367,6 +375,11 @@ fn known_session(
     if list.iter().any(|i| i.session == id) {
         return Ok((Some(Found::Live(id, false)), id));
     }
+    if let Some(create) = wake_create
+        && let Some(woken) = hibernation::wake(&mut |req| call(s, req), features, id, create)?
+    {
+        return Ok((Some(Found::Live(woken, true)), id));
+    }
     let effective_id = if features & krill_proto::usage::FEAT_PROVIDER_DETAILS != 0 {
         account_handoff(target, id)?.unwrap_or(id)
     } else {
@@ -429,17 +442,6 @@ fn resolve_observed_session_inner(
     let mut conn = reconnect_conn(target, FEAT_CONTROL)?;
     let features = conn.negotiated.features;
     conn.stream.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
-    if let Some(woken) = hibernation::wake(
-        &mut |req| call(&mut conn.stream, req),
-        features,
-        session,
-        create,
-    )? {
-        let launch = preload_launch
-            .then(|| preload_agent_launch(conn, woken, false))
-            .flatten();
-        return Ok((Found::Live(woken, true), launch));
-    }
     let (found, effective_id) = known_session(
         target,
         &mut conn.stream,
@@ -582,14 +584,6 @@ fn ensure_session_attempt(
     conn.stream.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
     let mut effective_want = want;
     if let Some(id) = want {
-        if let Some(session) =
-            hibernation::wake(&mut |req| call(&mut conn.stream, req), features, id, create)?
-        {
-            let launch = preload_launch
-                .then(|| preload_agent_launch(conn, session, false))
-                .flatten();
-            return Ok((Found::Live(session, true), launch));
-        }
         let (found, effective_id) = known_session(
             target,
             &mut conn.stream,

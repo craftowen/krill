@@ -245,7 +245,7 @@ fn row_menu(
             for target in Target::ALL {
                 let (this, folder) = (this.clone(), folder.clone());
                 menu = menu.item(
-                    PopupMenuItem::new(format!("{}{}", target.label(), text::OPEN_IN.get()))
+                    PopupMenuItem::new(text::OPEN_IN.format(&[("app", target.label())]))
                         .icon(IconName::ExternalLink)
                         .on_click(move |_, _, cx| {
                             this.update(cx, |s, cx| s.open_in(target, folder.clone(), cx))

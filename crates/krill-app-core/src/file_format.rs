@@ -246,7 +246,7 @@ pub fn open_default_command(path: &Path) -> Command {
     #[cfg(windows)]
     {
         let mut cmd = explorer();
-        cmd.arg(path);
+        cmd.arg(windows_explorer_path(path));
         cmd
     }
     #[cfg(not(windows))]
@@ -306,11 +306,40 @@ pub fn reveal_command(path: &Path) -> Command {
         use std::os::windows::process::CommandExt as _;
         // explorer는 `/select,`와 경로를 한 인자로 받아 따옴표를 직접 해석한다. Windows 경로에는 `"`가 올 수 없다.
         let mut cmd = explorer();
-        cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+        cmd.raw_arg(format!(
+            "/select,\"{}\"",
+            windows_explorer_path(path).display()
+        ));
         cmd
     }
     #[cfg(not(windows))]
     open_command(&["-R"], path)
+}
+
+/// Normalizes a Windows path for `explorer.exe`: strips Win32 verbatim prefixes (`\\?\`,
+/// `\\?\UNC\`) and converts forward slashes to backslashes because `explorer.exe` rejects both.
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_windows_explorer_path(raw: &str) -> String {
+    let stripped = if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    stripped.replace('/', "\\")
+}
+
+#[cfg(windows)]
+fn windows_explorer_path(path: &Path) -> std::path::PathBuf {
+    let shell = krill_proto::os::shell_path(path);
+    match shell.to_str() {
+        Some(text) => std::path::PathBuf::from(normalize_windows_explorer_path(text)),
+        None => shell,
+    }
 }
 
 #[cfg(windows)]

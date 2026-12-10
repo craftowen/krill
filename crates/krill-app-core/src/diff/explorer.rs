@@ -2890,11 +2890,9 @@ fn row_context_menu(
         let path = row.path.clone();
         let weak = weak.clone();
         menu = menu.item(
-            PopupMenuItem::new(format!(
-                "{}{}",
-                target.label(),
-                crate::i18n::catalog::sidebar::OPEN_IN.get()
-            ))
+            PopupMenuItem::new(
+                crate::i18n::catalog::sidebar::OPEN_IN.format(&[("app", target.label())]),
+            )
             .icon(IconName::ExternalLink)
             .on_click(move |_, _, cx| {
                 weak.update(cx, |panel, cx| {

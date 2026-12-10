@@ -47,7 +47,8 @@ actions!(
         ZoomOut,
         ZoomReset,
         FocusSearch,
-        ToggleMobileButton
+        ToggleMobileButton,
+        CloseSettingsWindow
     ]
 );
 
@@ -1170,6 +1171,7 @@ fn own_bindings() -> Vec<KeyBinding> {
         crate::keys::bind("cmd--", ZoomOut, None),
         crate::keys::bind("cmd-0", ZoomReset, None),
         crate::keys::bind("cmd-f", FocusSearch, Some(SEARCH_CONTEXT)),
+        crate::keys::bind("cmd-w", CloseSettingsWindow, Some(WINDOW_CONTEXT)),
     ]
 }
 
@@ -1548,6 +1550,11 @@ pub fn init_actions(cx: &mut App) {
     }
     cx.set_global(MobileButtonActionRegistered);
     cx.on_action(|_: &ToggleMobileButton, cx| toggle_mobile_button(cx));
+    cx.bind_keys([crate::keys::bind(
+        "cmd-w",
+        CloseSettingsWindow,
+        Some(WINDOW_CONTEXT),
+    )]);
 }
 
 /// 설정을 읽어 적용하고, 1초마다 파일 변경을 보는 태스크를 띄운다. 앱 기본 키를 모두 묶은 뒤에
@@ -3871,6 +3878,8 @@ fn canonical_repo_key(raw: &str) -> String {
 
 /// ⌘F([`FocusSearch`])가 설정 창 안에서만 동작하게 하는 키 문맥. 셸의 터미널 찾기 ⌘F와 겹치지 않는다.
 const SEARCH_CONTEXT: &str = "AdminSettings";
+/// 단독 설정 OS 창(`own_window == true`)에서만 macOS 표준 ⌘W([`CloseSettingsWindow`])가 창을 닫게 하는 키 문맥.
+const WINDOW_CONTEXT: &str = "AdminSettingsWindow";
 
 /// 파괴적 동작 버튼의 무장(첫 클릭) 유지 시간. 지나면 다시 처음부터 두 번 눌러야 한다.
 const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -13833,10 +13842,15 @@ impl Render for SettingsView {
             self.search_focus.anchor.scroll_to(window, cx);
             window.on_next_frame(|window, _| window.refresh());
         }
+        let mut key_context = gpui::KeyContext::new_with_defaults();
+        key_context.add(SEARCH_CONTEXT);
+        if frame.own_window {
+            key_context.add(WINDOW_CONTEXT);
+        }
         div()
             .id("admin-center")
             .debug_selector(|| "admin-center".into())
-            .key_context(SEARCH_CONTEXT)
+            .key_context(key_context)
             .capture_action(
                 cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
                     if this.input_is_composing(window, cx) {
@@ -13893,6 +13907,11 @@ impl Render for SettingsView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.focus_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseSettingsWindow, window, cx| {
+                if this.shortcuts.target.is_none() {
+                    close_settings_page_for(Some(cx.entity_id()), window, cx);
+                }
             }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if this.handle_voice_shortcut_key(ev, cx) {

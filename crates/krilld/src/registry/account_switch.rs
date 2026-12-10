@@ -1029,7 +1029,8 @@ impl Registry {
         }
         let active_handoff = self.agents.account_binding_retiring(session)
             || lock(&self.account_active_handoffs).contains_key(&session);
-        let inspect = {
+        let session_closed = self.is_closed(session);
+        let (inspect, completed_candidates) = {
             let handoffs = lock(&self.account_handoffs);
             let mut ids = std::collections::BTreeSet::new();
             if let Some(handoff) = handoffs.get(&session) {
@@ -1056,9 +1057,20 @@ impl Registry {
                 ids.insert((from, false));
                 ids.insert((session, true));
             }
-            ids
+            let mut completed = Vec::new();
+            if session_closed {
+                for (&from, handoff) in handoffs.iter() {
+                    if matches!(handoff.outcome(), HandoffOutcome::Completed { .. })
+                        && let Some(target) = handoffs.resolve_completed_target(from)
+                        && target == session
+                    {
+                        completed.push((from, target));
+                    }
+                }
+            }
+            (ids, completed)
         };
-        if inspect.is_empty() {
+        if inspect.is_empty() && completed_candidates.is_empty() {
             return;
         }
         let mut ended = std::collections::BTreeSet::new();
@@ -1069,8 +1081,24 @@ impl Registry {
                 ended.insert(id);
             }
         }
-        let removed =
+        let mut closed_targets = std::collections::BTreeSet::new();
+        for (from, target) in completed_candidates {
+            if !self.agents.account_binding_retiring(from)
+                && !lock(&self.account_active_handoffs).contains_key(&from)
+                && self.account_original_ended(from)
+            {
+                ended.insert(from);
+                closed_targets.insert(target);
+            }
+        }
+        let mut removed =
             lock(&self.account_handoffs).on_session_removed(session, |id| ended.contains(&id));
+        if !closed_targets.is_empty() {
+            removed |= lock(&self.account_handoffs).prune_closed_completed(
+                |id| ended.contains(&id),
+                |id| closed_targets.contains(&id),
+            );
+        }
         if removed {
             lock(&self.account_work.pending)
                 .retain(|scope, _| !matches!(scope, SwitchScope::Session(id, _) if *id == session));
@@ -1134,6 +1162,7 @@ impl Registry {
     }
 
     pub(super) fn account_switch_snapshot(&self, snapshot: &mut AccountsSnapshot) {
+        let closed_ledger = self.closed_ledger.snapshot();
         let handoffs = lock(&self.account_handoffs);
         let replacements = lock(&self.account_replacements);
         let active_handoffs = lock(&self.account_active_handoffs);
@@ -1142,6 +1171,11 @@ impl Registry {
         let is_ended = |id: SessionId| {
             state.exited.contains_key(&id)
                 || (!state.sessions.contains_key(&id) && !state.unregistered_kept.contains(&id))
+        };
+        let is_closed = |id: SessionId| {
+            state.closed.contains(&id)
+                || closed_ledger.contains(id)
+                || self.store.as_ref().is_some_and(|s| s.is_closed(id))
         };
         snapshot.details.handoffs = handoffs
             .values()
@@ -1154,6 +1188,14 @@ impl Registry {
                         || self.agents.account_binding_retiring(handoff.from))
                 {
                     return true;
+                }
+                if matches!(handoff.outcome(), HandoffOutcome::Completed { .. })
+                    && is_ended(handoff.from)
+                    && handoffs
+                        .resolve_completed_target(handoff.from)
+                        .is_some_and(is_closed)
+                {
+                    return false;
                 }
                 !ledger::is_prunable_when_ended(handoff, is_ended)
             })
@@ -1656,14 +1698,20 @@ impl Registry {
         let ids_durable = lock(&self.ids).ensure_ready();
         if self.holder.is_some() && ids_durable {
             let mut candidates = std::collections::BTreeSet::new();
+            let mut completed_targets = std::collections::BTreeSet::new();
             for handoff in &saved {
                 candidates.insert((handoff.from, false));
-                if let HandoffOutcome::RetainedReplacement {
-                    replacement: Some(rep),
-                    ..
-                } = handoff.outcome()
-                {
-                    candidates.insert((rep, true));
+                match handoff.outcome() {
+                    HandoffOutcome::RetainedReplacement {
+                        replacement: Some(rep),
+                        ..
+                    } => {
+                        candidates.insert((rep, true));
+                    }
+                    HandoffOutcome::Completed { replacement } => {
+                        completed_targets.insert(replacement);
+                    }
+                    _ => {}
                 }
             }
             let mut ended = std::collections::BTreeSet::new();
@@ -1673,7 +1721,18 @@ impl Registry {
                     ended.insert(id);
                 }
             }
-            lock(&self.account_handoffs).prune_dead(|id| ended.contains(&id));
+            let closed_targets: std::collections::BTreeSet<_> = completed_targets
+                .into_iter()
+                .filter(|&id| !recovery.blocks(id) && self.is_closed(id))
+                .collect();
+            let mut handoffs = lock(&self.account_handoffs);
+            handoffs.prune_dead(|id| ended.contains(&id));
+            if !closed_targets.is_empty() {
+                handoffs.prune_closed_completed(
+                    |id| ended.contains(&id),
+                    |id| closed_targets.contains(&id),
+                );
+            }
         }
         let state_dir = self.state_dir();
         let snapshot = accounts::refresh_accounts(home, state_dir.as_deref());

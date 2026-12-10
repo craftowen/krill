@@ -721,20 +721,48 @@ pub(crate) fn run_piped_ssh_with_timeout(
     stdin_bytes: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> io::Result<std::process::Output> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static JOBS: AtomicUsize = AtomicUsize::new(0);
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+    const MAX_WORKERS: usize = 4;
+    static JOBS: Mutex<usize> = Mutex::new(0);
+    static RELEASED: Condvar = Condvar::new();
     struct Permit;
     impl Drop for Permit {
         fn drop(&mut self) {
-            JOBS.fetch_sub(1, Ordering::AcqRel);
+            let mut active = JOBS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = active.saturating_sub(1);
+            RELEASED.notify_one();
         }
     }
-    JOBS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-        (n < 4).then_some(n + 1)
-    })
-    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "managed SSH workers busy"))?;
+    let deadline = Instant::now() + timeout;
+    let mut active = JOBS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *active >= MAX_WORKERS {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "managed SSH workers busy",
+            ));
+        };
+        let (guard, wait) = RELEASED
+            .wait_timeout(active, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active = guard;
+        if wait.timed_out() && *active >= MAX_WORKERS {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "managed SSH workers busy",
+            ));
+        }
+    }
+    *active += 1;
+    drop(active);
     let _permit = Permit;
-    run_piped_command_with_timeout(ssh_bin, args, stdin_bytes, timeout)
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    run_piped_command_with_timeout(ssh_bin, args, stdin_bytes, remaining)
 }
 
 #[cfg(unix)]

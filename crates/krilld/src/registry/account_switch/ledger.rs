@@ -172,12 +172,52 @@ impl HandoffLedger {
         changed
     }
 
+    pub(super) fn resolve_completed_target(&self, start: SessionId) -> Option<SessionId> {
+        let mut target = self.entries.get(&start)?.to?;
+        let max_hops = self.entries.len().saturating_add(1);
+        for _ in 0..max_hops {
+            let Some(next) = self.entries.get(&target).and_then(|h| h.to) else {
+                break;
+            };
+            if next == target {
+                break;
+            }
+            target = next;
+        }
+        Some(target)
+    }
+
     pub(super) fn prune_dead(&mut self, is_ended: impl Fn(SessionId) -> bool) -> bool {
         let dead: Vec<_> = self
             .entries
             .iter()
             .filter_map(|(&from, handoff)| {
                 is_prunable_when_ended(handoff, &is_ended).then_some(from)
+            })
+            .collect();
+        let mut changed = false;
+        for from in dead {
+            changed |= self.remove(&from).is_some();
+        }
+        changed
+    }
+
+    /// Prunes `Completed` alias entries whose original session has ended and whose final resolved
+    /// replacement target is explicitly closed (so neither cold view nor resume can use the alias).
+    pub(super) fn prune_closed_completed(
+        &mut self,
+        is_ended: impl Fn(SessionId) -> bool,
+        is_closed: impl Fn(SessionId) -> bool,
+    ) -> bool {
+        let dead: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(&from, handoff)| {
+                if !matches!(handoff.outcome(), HandoffOutcome::Completed { .. }) {
+                    return None;
+                }
+                let target = self.resolve_completed_target(from)?;
+                (is_ended(from) && is_closed(target)).then_some(from)
             })
             .collect();
         let mut changed = false;

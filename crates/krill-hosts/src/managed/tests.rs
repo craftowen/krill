@@ -906,3 +906,71 @@ krill-version=0.3.24\n";
         LingerStatus::NotApplicable
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn fifth_concurrent_ssh_worker_waits_for_slot_instead_of_immediate_would_block() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!(
+        "krill-ssh-wait-slot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let release = dir.join("release");
+    let sleeper = dir.join("sleeper.sh");
+    std::fs::write(
+        &sleeper,
+        format!(
+            "#!/bin/sh\ntouch \"$1\"\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho ok\n",
+            release.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let fast = dir.join("fast.sh");
+    std::fs::write(&fast, "#!/bin/sh\necho fifth-ok\n").unwrap();
+    std::fs::set_permissions(&fast, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let marker = dir.join(format!("slot-{i}"));
+        let prog = sleeper.clone().into_os_string();
+        handles.push(std::thread::spawn(move || {
+            run_piped_ssh_with_timeout(
+                &prog,
+                &[marker.to_string_lossy().into_owned()],
+                None,
+                Duration::from_secs(10),
+            )
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (0..4).any(|i| !dir.join(format!("slot-{i}")).exists()) {
+        assert!(Instant::now() < deadline, "4 SSH workers did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let rel = release.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        std::fs::write(&rel, "").unwrap();
+    });
+
+    let fifth = run_piped_ssh_with_timeout(fast.as_os_str(), &[], None, Duration::from_secs(5))
+        .expect("5th SSH worker must wait for a released slot instead of instant WouldBlock");
+    assert!(fifth.status.success());
+    assert_eq!(String::from_utf8_lossy(&fifth.stdout).trim(), "fifth-ok");
+
+    releaser.join().unwrap();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

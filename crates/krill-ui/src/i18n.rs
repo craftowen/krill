@@ -1880,7 +1880,7 @@ catalog! {
         NEW_WORKTREE => ("새 워크트리", "New worktree"),
         REPOSITORY => ("저장소", "Repository"),
         DIRTY_COUNT => ("미커밋 {n}개", "{n} uncommitted"),
-        OPEN_IN => ("에서 열기", "Open in"),
+        OPEN_IN => ("{app}에서 열기", "Open in {app}"),
         FOLD => ("접기", "Collapse"),
         UNFOLD => ("펼치기", "Expand"),
         STATE_0 => ("작업 중", "Working"),
@@ -6358,6 +6358,24 @@ mod platform_shortcut_tests {
                 "missing English translation for {}",
                 message.id
             );
+        }
+    }
+
+    #[test]
+    fn open_in_and_pinned_close_detail_format_correctly_in_ko_and_en() {
+        assert_eq!(
+            catalog::sidebar::OPEN_IN.format_in(Language::Ko, &[("app", "VS Code")]),
+            "VS Code에서 열기"
+        );
+        assert_eq!(
+            catalog::sidebar::OPEN_IN.format_in(Language::En, &[("app", "VS Code")]),
+            "Open in VS Code"
+        );
+        for lang in [Language::Ko, Language::En] {
+            let formatted =
+                catalog::shell::PINNED_CLOSE_DETAIL.format_in(lang, &[("title", "my-tab")]);
+            assert!(formatted.contains("my-tab"), "{formatted}");
+            assert!(!formatted.contains("{title}"), "{formatted}");
         }
     }
 }

@@ -467,12 +467,13 @@ impl Holder {
             )?;
             fcntl_setfd(&ours, FdFlags::CLOEXEC)?;
             fcntl_setfd(&theirs, FdFlags::CLOEXEC)?;
-            let child = Command::new(&self.krilld_path)
-                .args(&self.krilld_args)
+            let mut cmd = Command::new(&self.krilld_path);
+            cmd.args(&self.krilld_args)
                 .env_remove(sys::STATE_ENV)
                 .env_remove(sys::STATE_ENV_ALT)
-                .stdin(Stdio::from(theirs))
-                .spawn()?;
+                .stdin(Stdio::from(theirs));
+            sys::reset_child_signals(&mut cmd);
+            let child = cmd.spawn()?;
             io::Result::Ok((child_pid(&child)?, ours))
         })();
         let (pid, sock) = match started {
