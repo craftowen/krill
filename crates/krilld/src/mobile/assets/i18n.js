@@ -1210,6 +1210,8 @@
     "Share what you want this bot to focus on first.": "이 봇이 먼저 집중할 내용을 알려주세요.",
     All: "전체",
     "In progress": "작업 중",
+    Submit: "제출",
+    "No bots could reply. Targeted bots may be paused or unavailable.": "응답할 수 있는 봇이 없습니다. 대상 봇이 일시정지되었거나 사용할 수 없는 상태일 수 있습니다.",
   };
   function detectLanguage() {
     const nav = globalThis.navigator;

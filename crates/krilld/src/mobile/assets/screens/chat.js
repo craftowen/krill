@@ -24,13 +24,17 @@ const raw = String(err?.message || err || "").trim();
 if (!raw)
 return tr("Request failed. Check the desktop connection and try again.");
 if (
-/os error|Broken pipe|Connection refused|Connection reset|unexpected control reply|unexpected daemon reply|unexpected daemon response|invalid mobile authentication or frame|\bbad request\b|Session \d+:|Usage API|\bHTTP\s*\d{3}\b|\/Users\/|\/home\/|\/var\/|\/tmp\/|\.sock\b/i.test(
+/os error|Broken pipe|Connection refused|Connection reset|unexpected control reply|unexpected daemon reply|unexpected daemon response|invalid mobile authentication or frame|\bbad request\b|Session \d+:|Usage API|\.sock\b|sqlite|rusqlite|secrets\.enc|vault|dpapi|keychain/i.test(
 raw,
 )
 ) {
 return tr("Request failed. Check the desktop connection and try again.");
 }
-return tr(raw);
+const redacted = raw.replace(
+/(?:\/(?:Users|home|var|tmp|Volumes)\/|[A-Za-z]:\\)[^\s'"`),;\]]+/gi,
+"[path]",
+);
+return tr(redacted);
 }
 const EFFORT_SHORT = new Map([
 ["none", "None"],
@@ -2738,13 +2742,16 @@ closeSuggestions();
 return;
 }
 closeSuggestions();
-const useBotFallback = Boolean(
+const canBotModelFallback = Boolean(
 botSession &&
-isSessionExited() &&
 typeof opts.loadBotModels === "function" &&
 typeof opts.onPickBotModel === "function",
 );
-if (!useBotFallback && !capability("composer_models")) return;
+let useBotFallback = Boolean(canBotModelFallback && isSessionExited());
+if (!useBotFallback && !capability("composer_models")) {
+if (canBotModelFallback) useBotFallback = true;
+else return;
+}
 globalThis.document?.activeElement?.blur?.();
 const context = scope(),
 version = suggestVersion,
@@ -2761,7 +2768,13 @@ const [, discovered] = await Promise.all([
 refreshStatus(true).catch(() => { /* demock: allow refreshStatus already resets composerStatus/syncAgent; keep picker usable */ }),
 discover("composer_models"),
 ]);
+if (!discovered?.supported && canBotModelFallback) {
+useBotFallback = true;
+if (picker) picker.botFallback = true;
+data = await opts.loadBotModels();
+} else {
 data = discovered;
+}
 }
 if (!active() || version !== suggestVersion || scope() !== context)
 return;
@@ -3055,6 +3068,20 @@ paintChoices(nextItems);
 }
 }
 if (!botFallback && active()) refreshStatus(true).catch(() => {});
+if (
+!botFallback &&
+botSession &&
+typeof opts.onPickBotModel === "function"
+) {
+const syncModel = id || modelHint || null;
+Promise.resolve(
+opts.onPickBotModel({
+model: syncModel,
+effort: nextEffort,
+silentSync: true,
+}),
+).catch(() => {});
+}
 } else if (active() && version === suggestVersion) {
 if (prevSheetState) modelSheetState = prevSheetState;
 queuedEffort = null;
@@ -3966,7 +3993,31 @@ switchedSid > 0 &&
 switchedSid !== sessionId
 ) {
 targetSessionId = switchedSid;
+if (!rpcRes?.cleared) {
+const cache = state.chatCache || (state.chatCache = new Map());
+let nextEntry = cache.get(switchedSid);
+if (!nextEntry) {
+nextEntry = {
+offset: 0,
+items: [],
+agent: entry.agent || "",
+bound: false,
+pages: [],
+attachments: [],
+};
+cache.set(switchedSid, nextEntry);
+}
+nextEntry.progress = {
+...progress,
+phase: "accepted",
+canConfirm: Boolean(nextEntry.loaded && nextEntry.bound),
+generation: nextEntry.generation || "",
+ids: new Set((nextEntry.items || []).map((item) => item.id)),
+};
+}
 opts.onSessionSwitch?.(switchedSid);
+const mountedNext = state.chatCache?.get?.(switchedSid);
+mountedNext?.notifyComposer?.();
 }
 let didClear = false;
 if (rpcRes?.cleared) {
@@ -4641,6 +4692,15 @@ liveCard.hidden =
 !liveQuestion || Boolean(activeQuestionKey && following && !entry.live);
 syncComposerHeight();
 }
+function findTrailingPermissionIndex() {
+for (let idx = entry.items.length - 1; idx >= 0; idx--) {
+const item = entry.items[idx];
+if (item.kind === "permission") return idx;
+if (item.kind === "reasoning" || item.kind === "question") continue;
+break;
+}
+return -1;
+}
 let fallbackPermCard = null,
 fallbackPermMode = null,
 fallbackPermBusy = false;
@@ -4649,6 +4709,62 @@ if (lp?.kind === "numbered_menu" && Array.isArray(lp.options) && lp.options.leng
 if (lp.is_plan_approval) children.push(el("span", t("Plan approval"), "chat-plan-badge"));
 children.push(el("p", itemText || lp.prompt || "", "chat-p"));
 const row = el("div", undefined, "chat-perm-actions");
+if (lp.multi_select) {
+const selected = new Set();
+const checkedList = Array.isArray(lp.checked) ? lp.checked : [];
+lp.options.forEach((opt, optIdx) => {
+if (opt?.checked || checkedList.includes(optIdx)) selected.add(optIdx);
+});
+const submitBtn = button(
+t("Submit"),
+() =>
+run(async () => {
+setBusy(true);
+try {
+await ctx.rpc({
+action: "live_prompt_reply",
+session: sessionId,
+expected_prompt: lp.prompt || itemText || "",
+multi_selected: [...selected].sort((a, b) => a - b),
+});
+if (!disposed) {
+await pollNow();
+await refreshStatus(true);
+}
+} finally {
+setBusy(false);
+}
+}),
+"primary small",
+);
+const syncMulti = () => {
+submitBtn.disabled = isBusy || state.connection?.phase !== "ready" || selected.size === 0;
+};
+lp.options.forEach((opt, optIdx) => {
+const baseLabel = opt.label || String(optIdx + 1);
+const paintBtn = (btn) => {
+const on = selected.has(optIdx);
+btn.textContent = `${on ? "☑ " : "☐ "}${baseLabel}`;
+btn.className = on ? "primary small" : "secondary small";
+btn.setAttribute("aria-pressed", String(on));
+};
+const b = button(
+baseLabel,
+() => {
+if (selected.has(optIdx)) selected.delete(optIdx);
+else selected.add(optIdx);
+paintBtn(b);
+syncMulti();
+},
+"secondary small",
+);
+paintBtn(b);
+b.disabled = isBusy || state.connection?.phase !== "ready";
+row.append(b);
+});
+syncMulti();
+row.append(submitBtn);
+} else {
 lp.options.forEach((opt, optIdx) => {
 const b = button(
 opt.label || String(optIdx + 1),
@@ -4675,6 +4791,7 @@ optIdx === 0 ? "primary small" : "secondary small",
 b.disabled = isBusy || state.connection?.phase !== "ready";
 row.append(b);
 });
+}
 children.push(row);
 if (lp.allows_other) {
 const otherIdx = lp.options.findIndex((o) => isWriteInLabel(o?.label));
@@ -4766,7 +4883,7 @@ return false;
 function syncLiveFallbackPrompt() {
 const statusLp = matchesChatAgent(entry.composerStatus?.agent) ? entry.composerStatus?.live_prompt : null;
 const lp = capability("live_prompt_reply") ? statusLp : null;
-const hasPermItem = entry.items.some((it) => it.kind === "permission");
+const hasPermItem = findTrailingPermissionIndex() >= 0;
 const show = Boolean(
 lp &&
 ((lp.kind === "numbered_menu" && Array.isArray(lp.options) && lp.options.length) || lp.kind === "yes_no") &&
@@ -6006,9 +6123,7 @@ else if (kind === "permission") {
 let permBusy = false,
 permMode = null;
 function syncPermission() {
-const lastPermIdx = entry.items.findLastIndex(
-(it) => it.kind === "permission",
-),
+const lastPermIdx = findTrailingPermissionIndex(),
 isLatest =
 lastPermIdx >= 0 &&
 itemKey(entry.items[lastPermIdx], lastPermIdx) === key,
@@ -6977,10 +7092,24 @@ syncChatSubscription();
 refreshStatus(true).catch(() => {});
 }
 function handlePush(p) {
+if (disposed || !p || p.session !== sessionId) return;
+if (p.push === "chat_stale") {
+subscribedOffset = null;
+requestLatest();
 if (
-disposed ||
-!p ||
-p.session !== sessionId ||
+active() &&
+isVisible() &&
+!state.cached &&
+!entry.clearing &&
+!earlierPending &&
+!entry.live &&
+state.connection?.phase === "ready"
+) {
+pollNow();
+}
+return;
+}
+if (
 !active() ||
 !isVisible() ||
 state.cached ||
@@ -6990,11 +7119,6 @@ entry.live ||
 state.connection?.phase !== "ready"
 )
 return;
-if (p.push === "chat_stale") {
-requestLatest();
-pollNow();
-return;
-}
 if (p.push !== "chat_delta" || !p.data || typeof p.data !== "object")
 return;
 const res = p.data;
