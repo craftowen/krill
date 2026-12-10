@@ -683,7 +683,8 @@ fn returned_retention(value: &Value, requested: Option<u16>) -> Result<u16, Erro
 }
 
 fn canonical(file: &str) -> Result<String, Error> {
-    let path = fs::canonicalize(file).map_err(|e| Error::Fail(format!("{file}: {e}")))?;
+    let path = krill_proto::os::canonicalize(Path::new(file))
+        .map_err(|e| Error::Fail(format!("{file}: {e}")))?;
     path.into_os_string()
         .into_string()
         .map_err(|_| Error::Fail(format!("{file}: path must be UTF-8")))

@@ -718,3 +718,19 @@ fn remote_placeholder_uses_this_pc_labels_and_keeps_button_bounds_stable_during_
     visual.run_until_parked();
     assert!(cancelled.load(Ordering::SeqCst));
 }
+
+#[test]
+fn normalize_windows_explorer_path_strips_verbatim_and_converts_slashes() {
+    assert_eq!(
+        normalize_windows_explorer_path(r"\\?\C:\Users\owen/docs/report.html"),
+        r"C:\Users\owen\docs\report.html"
+    );
+    assert_eq!(
+        normalize_windows_explorer_path(r"\\?\UNC\server\share/dir/file.md"),
+        r"\\server\share\dir\file.md"
+    );
+    assert_eq!(
+        normalize_windows_explorer_path(r"C:\repo\src/main.rs"),
+        r"C:\repo\src\main.rs"
+    );
+}
