@@ -31,6 +31,8 @@ impl gpui::Global for StartupBounds {}
 pub(super) struct OpeningWindow {
     pub(super) pending: bool,
     pub(super) session: Option<krill_proto::SessionId>,
+    pub(super) onboarding: Option<krill_app_core::onboarding::Env>,
+    pub(super) open_pairing: bool,
 }
 impl gpui::Global for OpeningWindow {}
 
@@ -93,7 +95,7 @@ pub fn run() -> std::process::ExitCode {
         }
         cx.set_global(OpeningWindow {
             pending: true,
-            session: None,
+            ..OpeningWindow::default()
         });
         // Resolve startup files and helper paths while the application event loop stays responsive.
         let startup = cx.background_spawn(async {
@@ -201,9 +203,12 @@ pub fn run() -> std::process::ExitCode {
                 let opening = cx.global_mut::<OpeningWindow>();
                 opening.pending = false;
                 let session = opening.session.take();
+                let onboarding = opening.onboarding.take();
+                let open_pairing = std::mem::take(&mut opening.open_pairing);
                 if session.is_some() {
                     open_from_menu(session, cx, |_| {});
                 }
+                deliver_pending_overlays(onboarding, open_pairing, cx);
             });
         })
         .detach();
@@ -258,6 +263,12 @@ pub(super) fn request_open_from_menu(session: Option<krill_proto::SessionId>, cx
         .any(|window| window.downcast::<shell::Shell>().is_some())
     {
         open_from_menu(session, cx, |_| {});
+        if cx.has_global::<OpeningWindow>() {
+            let opening = cx.global_mut::<OpeningWindow>();
+            let onboarding = opening.onboarding.take();
+            let open_pairing = std::mem::take(&mut opening.open_pairing);
+            deliver_pending_overlays(onboarding, open_pairing, cx);
+        }
         return;
     }
     if !cx.has_global::<OpeningWindow>() {
@@ -283,12 +294,73 @@ pub(super) fn request_open_from_menu(session: Option<krill_proto::SessionId>, cx
             let opening = cx.global_mut::<OpeningWindow>();
             opening.pending = false;
             let session = opening.session.take();
+            let onboarding = opening.onboarding.take();
+            let open_pairing = std::mem::take(&mut opening.open_pairing);
             open_from_menu(session, cx, |cx| {
                 let _ = new_window(cx);
             });
+            deliver_pending_overlays(onboarding, open_pairing, cx);
         });
     })
     .detach();
+}
+
+/// 메인 `Shell` 창이 닫혀 있을 때 예약된 점검/페어링 오버레이를 새로 열린 메인 창에 전달한다.
+pub(super) fn deliver_pending_overlays(
+    onboarding: Option<krill_app_core::onboarding::Env>,
+    open_pairing: bool,
+    cx: &mut App,
+) {
+    if onboarding.is_none() && !open_pairing {
+        return;
+    }
+    let Some(window) = cx
+        .windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<shell::Shell>())
+    else {
+        return;
+    };
+    if let Some(env) = onboarding {
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .request_onboarding(&krill_app_core::onboarding::HostCommand::Open { env }, cx);
+            })
+            .ok();
+    }
+    if open_pairing {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.open_pairing_overlay(cx);
+            })
+            .ok();
+    }
+}
+
+/// 메인 `Shell` 창이 없을 때 `Checks…`·원격 Krill 페어링 요청이 무시되지 않도록 메인 창을 열어 이어준다.
+/// `Shell::register_overlay_hosts`가 뒤에 등록되므로 살아 있는 메인 창이 있으면 항상 그쪽이 먼저 처리한다.
+fn register_fallback_overlay_hosts(cx: &mut App) {
+    krill_app_core::onboarding::register_host(cx, |cmd, cx| {
+        let krill_app_core::onboarding::HostCommand::Open { env } = cmd;
+        if !cx.has_global::<OpeningWindow>() {
+            cx.set_global(OpeningWindow::default());
+        }
+        cx.global_mut::<OpeningWindow>().onboarding = Some(env.clone());
+        request_open_from_menu(None, cx);
+        Some(true)
+    });
+    krill_app_core::link_ui::register_host(cx, |cmd, cx| {
+        match cmd {
+            krill_app_core::link_ui::HostCommand::Open => {}
+        }
+        if !cx.has_global::<OpeningWindow>() {
+            cx.set_global(OpeningWindow::default());
+        }
+        cx.global_mut::<OpeningWindow>().open_pairing = true;
+        request_open_from_menu(None, cx);
+        Some(true)
+    });
 }
 
 pub(super) fn new_window(cx: &mut App) -> Option<WindowHandle<shell::Shell>> {
@@ -446,6 +518,7 @@ pub(super) fn init(cx: &mut App) {
     krill_app_core::ui::apply(gpui_component::ThemeMode::Dark, cx);
     shell::bind_keys(cx);
     krill_app_core::onboarding::init_actions(cx);
+    register_fallback_overlay_hosts(cx);
     // macOS stays in the menu bar/Dock. Windows starts with last-window quit;
     // menu_bar::init switches to explicit quit only after its tray icon succeeds.
     cx.set_quit_mode(QuitMode::Default);
@@ -517,9 +590,9 @@ pub(super) fn init(cx: &mut App) {
                 cx.defer(move |cx| {
                     shell.update(cx, shell::Shell::request_close).ok();
                 });
-            } else if let Some(floating) = window.downcast::<shell::popout::Floating>() {
+            } else {
                 cx.defer(move |cx| {
-                    floating
+                    window
                         .update(cx, |_, window, _| window.remove_window())
                         .ok();
                 });

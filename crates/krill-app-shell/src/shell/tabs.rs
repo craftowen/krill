@@ -2293,13 +2293,13 @@ impl Shell {
                             .font_family(ui::FONT_UI)
                             .text_color(p.muted_foreground)
                             .truncate()
-                            .child(label),
+                            .child(label.clone()),
                     )
                     .child(
                         div()
                             .text_size(ui::TEXT_SM)
                             .text_color(p.muted_foreground)
-                            .child(text::PINNED_CLOSE_DETAIL.get()),
+                            .child(text::PINNED_CLOSE_DETAIL.format(&[("title", label.as_str())])),
                     ),
             )
             .child(

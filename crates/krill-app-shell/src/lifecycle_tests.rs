@@ -549,3 +549,134 @@ fn view_menu_show_mobile_button_tracks_state_toggle_and_language(cx: &mut gpui::
     });
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[gpui::test]
+fn close_window_and_cmd_w_close_standalone_settings_window(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "mk-settings-close-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    cx.update(|cx| {
+        init(cx);
+        krill_app_core::settings::init_at(Some(dir.clone()), cx);
+        krill_app_core::settings::open_window_at_tab(
+            krill_app_core::settings::AdminTab::Appearance,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let win = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<krill_app_core::settings::SettingsView>())
+            .expect("standalone SettingsView window must be open");
+        win.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.dispatch_action(&CloseWindow);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            cx.windows().is_empty(),
+            "File -> Close Window must close an active standalone SettingsView window"
+        );
+        // Reopen standalone SettingsView and verify macOS cmd-w (CloseSettingsWindow) closes it.
+        krill_app_core::settings::open_window_at_tab(
+            krill_app_core::settings::AdminTab::Appearance,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let settings_window = cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<krill_app_core::settings::SettingsView>())
+            .expect("standalone SettingsView window must reopen")
+    });
+    cx.update_window(settings_window.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(krill_app_core::settings::CloseSettingsWindow), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            cx.windows().is_empty(),
+            "CloseSettingsWindow (cmd-w) must close standalone SettingsView window"
+        );
+    });
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[gpui::test]
+fn open_checks_and_pairing_queue_shell_reopen_when_no_shell_window_exists(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = std::env::temp_dir().join(format!(
+        "mk-overlay-fallback-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    cx.update(|cx| {
+        init(cx);
+        krill_app_core::settings::init_at(Some(dir.clone()), cx);
+        // Mark window-open as in-flight so fallback hosts queue the overlays without
+        // invoking `new_window`/`connect_daemon` against a live host daemon in unit tests.
+        cx.set_global(OpeningWindow {
+            pending: true,
+            ..OpeningWindow::default()
+        });
+        assert!(cx.windows().is_empty());
+        let env = krill_app_core::onboarding::Env {
+            shell: "/bin/sh".into(),
+            krill: dir.join("krill"),
+            state: dir.clone(),
+            default_state: Some(dir.clone()),
+            home: dir.clone(),
+            state_overridden: true,
+        };
+        krill_app_core::onboarding::open_checks(&env, cx);
+        krill_app_core::link_ui::open_pairing(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let opening = cx.global_mut::<OpeningWindow>();
+        let onboarding = opening.onboarding.take();
+        let open_pairing = std::mem::take(&mut opening.open_pairing);
+        opening.pending = false;
+        assert!(
+            onboarding.is_some(),
+            "open_checks fallback must queue onboarding when no Shell window exists"
+        );
+        assert!(
+            open_pairing,
+            "open_pairing fallback must queue pairing when no Shell window exists"
+        );
+        let shell_win = open_shell(cx, None).expect("isolated test shell must open");
+        deliver_pending_overlays(onboarding, open_pairing, cx);
+        shell_win
+            .update(cx, |shell, _, _| {
+                assert!(
+                    shell.has_open_settings(),
+                    "deliver_pending_overlays must open Machines/Pairing settings in the reopened Shell"
+                );
+                assert!(
+                    shell.has_onboarding_modal_or_pending(),
+                    "deliver_pending_overlays must queue onboarding checks in the reopened Shell"
+                );
+            })
+            .unwrap();
+    });
+    std::fs::remove_dir_all(dir).ok();
+}
