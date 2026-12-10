@@ -10,8 +10,8 @@ use super::{LockGuard, invalid};
 #[cfg(unix)]
 use crate::os::fs::OpenOptionsExt as _;
 
-pub const AGENT_DESKTOP_VERSION: &str = "1.4.0";
-pub const AGENT_DESKTOP_TAG: &str = "v1.4.0";
+pub const AGENT_DESKTOP_VERSION: &str = "1.4.1";
+pub const AGENT_DESKTOP_TAG: &str = "v1.4.1";
 pub const AGENT_DESKTOP_REPO: &str = "vercel-labs/agent-desktop";
 pub const MAX_AGENT_DESKTOP_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -84,13 +84,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::MacosArm64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.4.0-aarch64-apple-darwin.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.0/agent-desktop-v1.4.0-aarch64-apple-darwin.tar.gz",
-        sha256_hex: "39f611c44c6e1b3619356bc081f535030b3e096df7e8a39994eb9667417a6fb2",
+        archive_name: "agent-desktop-v1.4.1-aarch64-apple-darwin.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-aarch64-apple-darwin.tar.gz",
+        sha256_hex: "2954c39e95c9091092f3a7422be3c996cb272022dcc4e1bbe4ebb2263f61c038",
         sha256_bytes: [
-            0x39, 0xf6, 0x11, 0xc4, 0x4c, 0x6e, 0x1b, 0x36, 0x19, 0x35, 0x6b, 0xc0, 0x81, 0xf5,
-            0x35, 0x03, 0x0b, 0x3e, 0x09, 0x6d, 0xf7, 0xe8, 0xa3, 0x99, 0x94, 0xeb, 0x96, 0x67,
-            0x41, 0x7a, 0x6f, 0xb2,
+            0x29, 0x54, 0xc3, 0x9e, 0x95, 0xc9, 0x09, 0x10, 0x92, 0xf3, 0xa7, 0x42, 0x2b, 0xe3,
+            0xc9, 0x96, 0xcb, 0x27, 0x20, 0x22, 0xdc, 0xc4, 0xe1, 0xbb, 0xe4, 0xeb, 0xb2, 0x26,
+            0x3f, 0x61, 0xc0, 0x38,
         ],
         main_binary: "agent-desktop",
         colocated_helper: Some("agent-desktop-macos-helper"),
@@ -98,13 +98,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::MacosX64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.4.0-x86_64-apple-darwin.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.0/agent-desktop-v1.4.0-x86_64-apple-darwin.tar.gz",
-        sha256_hex: "4ebddfbb7f0bb46d6ae08a46f30a02a14943cef0a6bbdefcc5aa9508018c59f6",
+        archive_name: "agent-desktop-v1.4.1-x86_64-apple-darwin.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-x86_64-apple-darwin.tar.gz",
+        sha256_hex: "d8d0b4705f353ac666c4ce775c72d2d196c16d63514aa75a36b6a903b9f77710",
         sha256_bytes: [
-            0x4e, 0xbd, 0xdf, 0xbb, 0x7f, 0x0b, 0xb4, 0x6d, 0x6a, 0xe0, 0x8a, 0x46, 0xf3, 0x0a,
-            0x02, 0xa1, 0x49, 0x43, 0xce, 0xf0, 0xa6, 0xbb, 0xde, 0xfc, 0xc5, 0xaa, 0x95, 0x08,
-            0x01, 0x8c, 0x59, 0xf6,
+            0xd8, 0xd0, 0xb4, 0x70, 0x5f, 0x35, 0x3a, 0xc6, 0x66, 0xc4, 0xce, 0x77, 0x5c, 0x72,
+            0xd2, 0xd1, 0x96, 0xc1, 0x6d, 0x63, 0x51, 0x4a, 0xa7, 0x5a, 0x36, 0xb6, 0xa9, 0x03,
+            0xb9, 0xf7, 0x77, 0x10,
         ],
         main_binary: "agent-desktop",
         colocated_helper: Some("agent-desktop-macos-helper"),
@@ -112,13 +112,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::LinuxArm64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.4.0-aarch64-unknown-linux-gnu.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.0/agent-desktop-v1.4.0-aarch64-unknown-linux-gnu.tar.gz",
-        sha256_hex: "40132c7eb6d9e4393137ba6a6700848c3114966cd75fea45618bbd72e0be898d",
+        archive_name: "agent-desktop-v1.4.1-aarch64-unknown-linux-gnu.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-aarch64-unknown-linux-gnu.tar.gz",
+        sha256_hex: "f249f9fe0ed4018eca51803b10d59a97daf9187c18c86d6b7d395b39f7dadc06",
         sha256_bytes: [
-            0x40, 0x13, 0x2c, 0x7e, 0xb6, 0xd9, 0xe4, 0x39, 0x31, 0x37, 0xba, 0x6a, 0x67, 0x00,
-            0x84, 0x8c, 0x31, 0x14, 0x96, 0x6c, 0xd7, 0x5f, 0xea, 0x45, 0x61, 0x8b, 0xbd, 0x72,
-            0xe0, 0xbe, 0x89, 0x8d,
+            0xf2, 0x49, 0xf9, 0xfe, 0x0e, 0xd4, 0x01, 0x8e, 0xca, 0x51, 0x80, 0x3b, 0x10, 0xd5,
+            0x9a, 0x97, 0xda, 0xf9, 0x18, 0x7c, 0x18, 0xc8, 0x6d, 0x6b, 0x7d, 0x39, 0x5b, 0x39,
+            0xf7, 0xda, 0xdc, 0x06,
         ],
         main_binary: "agent-desktop",
         colocated_helper: Some("agent-desktop-linux-clipboard-owner"),
@@ -126,13 +126,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::LinuxX64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.4.0-x86_64-unknown-linux-gnu.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.0/agent-desktop-v1.4.0-x86_64-unknown-linux-gnu.tar.gz",
-        sha256_hex: "f602cc8c33374a99bdb03d9af3ebe1abc36b0216d18c6914cb780960139cf6f3",
+        archive_name: "agent-desktop-v1.4.1-x86_64-unknown-linux-gnu.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-x86_64-unknown-linux-gnu.tar.gz",
+        sha256_hex: "c23fe4e4bcc59dc3775482a623c73c7984c62b2f8dd0ffdec0a92e6bebff6605",
         sha256_bytes: [
-            0xf6, 0x02, 0xcc, 0x8c, 0x33, 0x37, 0x4a, 0x99, 0xbd, 0xb0, 0x3d, 0x9a, 0xf3, 0xeb,
-            0xe1, 0xab, 0xc3, 0x6b, 0x02, 0x16, 0xd1, 0x8c, 0x69, 0x14, 0xcb, 0x78, 0x09, 0x60,
-            0x13, 0x9c, 0xf6, 0xf3,
+            0xc2, 0x3f, 0xe4, 0xe4, 0xbc, 0xc5, 0x9d, 0xc3, 0x77, 0x54, 0x82, 0xa6, 0x23, 0xc7,
+            0x3c, 0x79, 0x84, 0xc6, 0x2b, 0x2f, 0x8d, 0xd0, 0xff, 0xde, 0xc0, 0xa9, 0x2e, 0x6b,
+            0xeb, 0xff, 0x66, 0x05,
         ],
         main_binary: "agent-desktop",
         colocated_helper: Some("agent-desktop-linux-clipboard-owner"),
@@ -140,13 +140,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::WindowsArm64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.4.0-aarch64-pc-windows-msvc.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.0/agent-desktop-v1.4.0-aarch64-pc-windows-msvc.tar.gz",
-        sha256_hex: "acc9a548e0363799fb23db382f8347b2bc8f7942bbd000cd97942ab724658bb7",
+        archive_name: "agent-desktop-v1.4.1-aarch64-pc-windows-msvc.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-aarch64-pc-windows-msvc.tar.gz",
+        sha256_hex: "7e8962f55c58cd52e21363bd3b45cf41073bdc53f80df59ce340a3d8c6e6c1b2",
         sha256_bytes: [
-            0xac, 0xc9, 0xa5, 0x48, 0xe0, 0x36, 0x37, 0x99, 0xfb, 0x23, 0xdb, 0x38, 0x2f, 0x83,
-            0x47, 0xb2, 0xbc, 0x8f, 0x79, 0x42, 0xbb, 0xd0, 0x00, 0xcd, 0x97, 0x94, 0x2a, 0xb7,
-            0x24, 0x65, 0x8b, 0xb7,
+            0x7e, 0x89, 0x62, 0xf5, 0x5c, 0x58, 0xcd, 0x52, 0xe2, 0x13, 0x63, 0xbd, 0x3b, 0x45,
+            0xcf, 0x41, 0x07, 0x3b, 0xdc, 0x53, 0xf8, 0x0d, 0xf5, 0x9c, 0xe3, 0x40, 0xa3, 0xd8,
+            0xc6, 0xe6, 0xc1, 0xb2,
         ],
         main_binary: "agent-desktop.exe",
         colocated_helper: None,
@@ -154,13 +154,13 @@ pub const PINNED_ASSETS: &[AgentDesktopAsset] = &[
     AgentDesktopAsset {
         target: AgentDesktopTarget::WindowsX64,
         version: AGENT_DESKTOP_VERSION,
-        archive_name: "agent-desktop-v1.4.0-x86_64-pc-windows-msvc.tar.gz",
-        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.0/agent-desktop-v1.4.0-x86_64-pc-windows-msvc.tar.gz",
-        sha256_hex: "d06458d3780ff3e39816940d863e3e81cb3b5150ce35d9da482b36f0f832dcad",
+        archive_name: "agent-desktop-v1.4.1-x86_64-pc-windows-msvc.tar.gz",
+        url: "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-x86_64-pc-windows-msvc.tar.gz",
+        sha256_hex: "6eedf935ad62b73bd8fe2ce029d870694455f9a0b26bc5a548d4e0eebf8a0f7d",
         sha256_bytes: [
-            0xd0, 0x64, 0x58, 0xd3, 0x78, 0x0f, 0xf3, 0xe3, 0x98, 0x16, 0x94, 0x0d, 0x86, 0x3e,
-            0x3e, 0x81, 0xcb, 0x3b, 0x51, 0x50, 0xce, 0x35, 0xd9, 0xda, 0x48, 0x2b, 0x36, 0xf0,
-            0xf8, 0x32, 0xdc, 0xad,
+            0x6e, 0xed, 0xf9, 0x35, 0xad, 0x62, 0xb7, 0x3b, 0xd8, 0xfe, 0x2c, 0xe0, 0x29, 0xd8,
+            0x70, 0x69, 0x44, 0x55, 0xf9, 0xa0, 0xb2, 0x6b, 0xc5, 0xa5, 0x48, 0xd4, 0xe0, 0xee,
+            0xbf, 0x8a, 0x0f, 0x7d,
         ],
         main_binary: "agent-desktop.exe",
         colocated_helper: None,

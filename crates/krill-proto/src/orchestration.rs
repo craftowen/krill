@@ -5671,6 +5671,11 @@ mod tests {
             "wait --surface",
             "data.disposition",
             "agent-desktop-guest",
+            "details.typing",
+            "TEXT_DROPPED",
+            "agent-desktop mcp",
+            "TREE_TOO_LARGE",
+            "--window-xy",
         ] {
             assert!(computer.content.contains(sub), "{sub}");
         }
