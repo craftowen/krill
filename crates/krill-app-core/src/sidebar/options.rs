@@ -1661,13 +1661,52 @@ impl Sidebar {
         set.into_iter().collect()
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) fn has_host_header_for(&self, host: &HostId) -> bool {
+        self.rows
+            .iter()
+            .any(|row| matches!(row, Row::HostHeader { host: h, .. } if h == host))
+    }
+
+    pub(super) fn is_under_host_header(&self, index: usize, host: &HostId) -> bool {
+        let end = index.min(self.rows.len());
+        self.rows[..end]
+            .iter()
+            .rev()
+            .find_map(|row| match row {
+                Row::HostHeader { host: h, .. } => Some(h == host),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(all(test, unix))]
     pub(super) fn host_badge_for(&self, host: &HostId, path: &Path) -> Option<String> {
+        self.host_badge_with_nesting(host, path, self.has_host_header_for(host))
+    }
+
+    pub(super) fn host_badge_for_row(
+        &self,
+        index: usize,
+        host: &HostId,
+        path: &Path,
+    ) -> Option<String> {
+        self.host_badge_with_nesting(host, path, self.is_under_host_header(index, host))
+    }
+
+    fn host_badge_with_nesting(
+        &self,
+        host: &HostId,
+        path: &Path,
+        under_host_header: bool,
+    ) -> Option<String> {
         if let Some(custom) = self.worktree_hosts.get(path) {
-            return Some(custom.clone());
+            return (!under_host_header).then(|| custom.clone());
         }
-        // 프로젝트 기준 보기에서는 각 프로젝트 헤더 우측에 원격 기기명이 이미 표시되므로
+        // 프로젝트 기준 보기에서는 각 프로젝트 헤더 우측에 원격 기기명이 이미 표시되고,
+        // 호스트 아코디언(Row::HostHeader) 하위에서는 상위 헤더가 기기를 이미 구분하므로
         // 하위 워크트리 카드에 중복 호스트 배지를 달지 않는다.
-        if self.options.group_by == GroupBy::Repo {
+        if self.options.group_by == GroupBy::Repo || under_host_header {
             return None;
         }
         match host {
