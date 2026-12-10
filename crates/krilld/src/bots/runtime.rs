@@ -446,7 +446,7 @@ impl BotRuntime {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn register_live_session_for_test(
         &self,
         session_id: SessionId,
@@ -539,7 +539,7 @@ impl BotRuntime {
         &self.inner.sessions
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_turn_meta_for_test(
         &self,
         sid: SessionId,
@@ -554,7 +554,7 @@ impl BotRuntime {
         meta.failed_turn = failed_turn;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn persist_bindings_for_test(&self) {
         self.inner.persist_bindings();
     }

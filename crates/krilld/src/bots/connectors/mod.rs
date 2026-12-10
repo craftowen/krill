@@ -1102,7 +1102,7 @@ impl ConnectorManager {
         telegram::prune_bot_state(self.bridge.connector_state_root().as_deref(), bot_id);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn insert_finished_worker_for_test(
         &self,
         bot_id: BotId,
@@ -1130,7 +1130,7 @@ impl ConnectorManager {
         );
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn has_live_worker_for_test(&self, bot_id: &BotId, source: ExternalSource) -> bool {
         lock(&self.workers)
             .get(&(bot_id.clone(), source))

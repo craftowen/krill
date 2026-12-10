@@ -77,7 +77,7 @@ impl GitHubSender {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn new_with_gh_cli_bin(api_base: &str, gh_bin: PathBuf) -> Self {
         let base = api_base.trim_end_matches('/').to_owned();
         let ssrf_policy = policy_for_api_base(&base);

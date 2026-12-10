@@ -6430,7 +6430,7 @@ impl Registry {
     }
 
     /// Resumes a dormant bot session through the full [`Self::resume`] path (`DAEMON-10`).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn resume_bot_session(&self, old: SessionId) -> Result<(SessionId, u32), String> {
         self.resume_bot_session_with_prompt(old, None)
     }
