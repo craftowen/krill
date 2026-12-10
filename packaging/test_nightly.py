@@ -976,5 +976,52 @@ class NotifyTests(unittest.TestCase):
             self.assertEqual(text.count("Krill nightly"), 2)
 
 
+class VolumeProbeTests(unittest.TestCase):
+    def test_probe_volume_access_times_out_without_blocking_parent(self):
+        started = time.monotonic()
+        with self.assertRaisesRegex(nightly.NightlyError, r"timed out after 0\.2s"):
+            nightly.probe_volume_access(
+                Path("/Volumes/krill-build"),
+                Path("/Volumes/krill-build/nightly"),
+                Path("/Volumes/krill-build/targets/nightly"),
+                timeout=0.2,
+                probe_script="import time; time.sleep(10)",
+            )
+        self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_probe_volume_access_rejects_unmounted_and_out_of_volume_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(nightly.NightlyError, "not mounted"):
+                nightly.probe_volume_access(
+                    root / "not-a-mount",
+                    root / "not-a-mount/nightly",
+                    root / "not-a-mount/targets/nightly",
+                    timeout=5,
+                )
+            script = (
+                "import sys; from pathlib import Path; "
+                "v = Path(sys.argv[1]).resolve(); r = Path(sys.argv[2]).resolve(); t = Path(sys.argv[3]).resolve(); "
+                "sys.stderr.write(f'nightly work and Cargo targets must stay on {v}\\n') "
+                "if (v not in r.parents or (v / 'targets') not in t.parents) else None; "
+                "sys.exit(11 if (v not in r.parents or (v / 'targets') not in t.parents) else 0)"
+            )
+            with self.assertRaisesRegex(nightly.NightlyError, "must stay on"):
+                nightly.probe_volume_access(
+                    root,
+                    root / "nightly",
+                    Path("/tmp/outside-target"),
+                    timeout=5,
+                    probe_script=script,
+                )
+            nightly.probe_volume_access(
+                root,
+                root / "nightly",
+                root / "targets/nightly",
+                timeout=5,
+                probe_script=script,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

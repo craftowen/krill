@@ -35,6 +35,8 @@ DISPATCH_ATTEMPTS = 3
 DISPATCH_RETRY_DELAY = 15
 # `start`가 분리 실행한 실행기의 즉시 실패(잠금·설정 오류)를 기다려 확인하는 초.
 START_GRACE = 5
+# 외장 빌드 볼륨(/Volumes/krill-build) I/O·TCC 블로킹 시 잠금을 오래 점유하지 않도록 제한하는 프로브 타임아웃(초).
+VOLUME_PROBE_TIMEOUT = 15
 AUTHORIZATION = "사용자 지시: 매일 한국시간 자정 dev 전체 검증 후 main·태그·릴리스 자동 배포"
 # `start`가 사용자 출고 지시를 실행기에 넘기는 환경 변수. 보호 ref push 사유로 쓴다.
 REASON_ENV = "KRILL_RELEASE_REASON"
@@ -172,23 +174,72 @@ def launch_agent(runner, config, logs):
     }
 
 
+_VOLUME_PROBE_SCRIPT = """\
+import os, sys, tempfile
+from pathlib import Path
+volume = Path(sys.argv[1]).resolve()
+targets = volume / "targets"
+if not os.path.ismount(volume):
+    sys.stderr.write(f"external build volume is not mounted: {volume}\\n")
+    sys.exit(10)
+root = Path(sys.argv[2]).resolve()
+target = Path(sys.argv[3]).resolve()
+if volume not in root.parents or targets not in target.parents:
+    sys.stderr.write(f"nightly work and Cargo targets must stay on {volume}\\n")
+    sys.exit(11)
+root.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryFile(dir=root) as probe:
+    probe.write(b"nightly volume access check")
+"""
+
+
+def probe_volume_access(volume, run_root, target_dir, timeout=VOLUME_PROBE_TIMEOUT,
+                        probe_script=_VOLUME_PROBE_SCRIPT):
+    """외장 볼륨 마운트·경로 경계·쓰기 접근을 자식 프로세스로 타임아웃 제한해 확인한다.
+
+    macOS 이동식 볼륨 TCC 대기나 APFS I/O 멈춤은 부모 프로세스의 동기 syscall을 영구 블로킹할 수 있어
+    별도 자식 프로세스에서 검사하고, 초과 시 kill만 보낸 뒤 즉시 실패해 run.lock/publish.lock을 놓는다.
+    """
+    proc = subprocess.Popen(
+        [sys.executable, "-c", probe_script, str(volume), str(run_root), str(target_dir)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+        raise NightlyError(
+            f"external build volume access timed out after {timeout}s: {volume}"
+        ) from None
+    stderr = ""
+    if proc.stderr is not None:
+        try:
+            stderr = proc.stderr.read().strip()
+        finally:
+            proc.stderr.close()
+    if rc != 0:
+        raise NightlyError(
+            stderr or f"external build volume access check failed (exit {rc}): {volume}"
+        )
+
+
 def preflight(config):
     if sys.platform != "darwin":
         raise NightlyError("nightly release requires macOS")
     if datetime.now().astimezone().utcoffset() != timedelta(hours=9):
         raise NightlyError("launchd calendar must run in the Mac's Asia/Seoul timezone")
-    if not os.path.ismount(VOLUME):
-        raise NightlyError(f"external build volume is not mounted: {VOLUME}")
-    root = Path(config["run_root"]).resolve()
-    target = Path(config["target_dir"]).resolve()
-    if VOLUME not in root.parents or TARGETS not in target.parents:
-        raise NightlyError("nightly work and Cargo targets must stay on /Volumes/krill-build")
     # launchd는 Documents 접근 권한을 상속하지 않는다. 런타임 입력은 원격 dev뿐이다.
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", config["repo"]):
         raise NightlyError("invalid GitHub repository")
-    root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryFile(dir=root) as probe:
-        probe.write(b"nightly volume access check")
+    probe_volume_access(VOLUME, config["run_root"], config["target_dir"])
+    target = Path(config["target_dir"]).resolve()
     for name in ("git", "gh", "cargo", "cargo-nextest", "cargo-deny", "zsh", "lockf", "codesign", "sccache"):
         if not shutil.which(name):
             raise NightlyError(f"required tool is missing: {name}")
